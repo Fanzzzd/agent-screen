@@ -3,11 +3,14 @@
 
 pub mod android;
 pub mod frame;
+pub(crate) mod ios_capture;
 pub mod ios_mirroring;
 pub mod ios_sim;
 pub mod ios_usb;
+pub mod remote;
 pub mod scrcpy;
 pub mod stream;
+pub mod wda;
 pub mod window_input;
 
 use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform, ScrollDirection};
@@ -19,6 +22,70 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Rate-limits repeated warning messages by logical key while logging every
+/// first occurrence and every message change immediately.
+pub(super) struct WarnThrottle {
+    entries: Mutex<HashMap<String, (String, Instant)>>,
+    interval: Duration,
+}
+
+impl WarnThrottle {
+    pub(super) fn new(interval: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            interval,
+        }
+    }
+
+    /// Returns `true` when `msg` should be emitted for `key` at `now`.
+    fn should_emit_at(&self, key: &str, msg: &str, now: Instant) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_msg, last_at)) = guard.get(key)
+            && prev_msg == msg
+            && now.saturating_duration_since(*last_at) < self.interval
+        {
+            return false;
+        }
+        guard.insert(key.to_string(), (msg.to_string(), now));
+        true
+    }
+
+    pub(super) fn warn(&self, key: &str, msg: &str) {
+        if self.should_emit_at(key, msg, Instant::now()) {
+            log::warn!("{msg}");
+        }
+    }
+
+    pub(super) fn clear(&self, key: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+}
+
+fn cleanup_child_and_readers(
+    label: &str,
+    child: &mut std::process::Child,
+    out_reader: std::thread::JoinHandle<Vec<u8>>,
+    err_reader: std::thread::JoinHandle<Vec<u8>>,
+) {
+    if let Err(err) = child.kill()
+        && err.kind() != std::io::ErrorKind::InvalidInput
+    {
+        log::warn!("phone: failed to kill {label}: {err}");
+    }
+    if let Err(err) = child.wait() {
+        log::warn!("phone: failed to reap {label}: {err}");
+    }
+    if out_reader.join().is_err() {
+        log::warn!("phone: {label} stdout reader thread panicked during cleanup");
+    }
+    if err_reader.join().is_err() {
+        log::warn!("phone: {label} stderr reader thread panicked during cleanup");
+    }
+}
 
 /// Run an external CLI helper (`adb`, `xcrun`, `idevice_id`, …) with a hard
 /// wall-clock timeout and concurrent stdout/stderr draining so hung mobile
@@ -32,7 +99,8 @@ pub fn run_cmd_with_timeout<S: AsRef<OsStr>>(
     let label = program
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("command");
+        .unwrap_or("command")
+        .to_string();
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -43,17 +111,23 @@ pub fn run_cmd_with_timeout<S: AsRef<OsStr>>(
 
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
+    let out_label = label.clone();
     let out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = p.read_to_end(&mut buf);
+        if let Some(ref mut p) = out_pipe
+            && let Err(err) = p.read_to_end(&mut buf)
+        {
+            log::warn!("phone: {out_label} stdout read error: {err}");
         }
         buf
     });
+    let err_label = label.clone();
     let err_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe {
-            let _ = p.read_to_end(&mut buf);
+        if let Some(ref mut p) = err_pipe
+            && let Err(err) = p.read_to_end(&mut buf)
+        {
+            log::warn!("phone: {err_label} stderr read error: {err}");
         }
         buf
     });
@@ -64,26 +138,26 @@ pub fn run_cmd_with_timeout<S: AsRef<OsStr>>(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_reader.join();
-                    let _ = err_reader.join();
+                    cleanup_child_and_readers(&label, &mut child, out_reader, err_reader);
                     return Err(format!("{label} timed out after {}s", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_reader.join();
-                let _ = err_reader.join();
+                cleanup_child_and_readers(&label, &mut child, out_reader, err_reader);
                 return Err(format!("{label} wait error: {e}"));
             }
         }
     };
 
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let stdout = out_reader.join().map_err(|_| {
+        log::warn!("phone: {label} stdout reader thread panicked");
+        format!("{label} stdout reader thread panicked")
+    })?;
+    let stderr = err_reader.join().map_err(|_| {
+        log::warn!("phone: {label} stderr reader thread panicked");
+        format!("{label} stderr reader thread panicked")
+    })?;
     Ok(Output {
         status,
         stdout,
@@ -214,26 +288,47 @@ pub(crate) fn is_test_phone(id: &str) -> bool {
         .contains_key(id)
 }
 
-/// Discover all connected phones across all 4 backends concurrently.
-/// Blocking: call off the main thread.
+/// Discover all connected phones across all local and remote backends
+/// concurrently. Blocking: call off the main thread.
 pub fn discover_all() -> Vec<PhoneInfo> {
-    let h_android = std::thread::spawn(android::discover);
+    let h_android = std::thread::spawn(|| {
+        let mut devs = android::discover();
+        remote::merge_remote_android(&mut devs);
+        devs
+    });
     let h_usb = std::thread::spawn(ios_usb::discover);
     let h_mirror = std::thread::spawn(ios_mirroring::discover);
     let h_sim = std::thread::spawn(ios_sim::discover);
+    let h_remote_ios = std::thread::spawn(remote::discover_remote_ios);
 
     let mut all = Vec::new();
-    if let Ok(list) = h_android.join() {
-        all.extend(list);
+    match h_android.join() {
+        Ok(list) => all.extend(list),
+        Err(_) => log::warn!("phone: android discovery thread panicked"),
     }
-    if let Ok(list) = h_usb.join() {
-        all.extend(list);
+    match h_usb.join() {
+        Ok(list) => all.extend(list),
+        Err(_) => log::warn!("phone: ios_usb discovery thread panicked"),
     }
-    if let Ok(list) = h_mirror.join() {
-        all.extend(list);
+    match h_mirror.join() {
+        Ok(list) => all.extend(list),
+        Err(_) => log::warn!("phone: ios_mirroring discovery thread panicked"),
     }
-    if let Ok(list) = h_sim.join() {
-        all.extend(list);
+    match h_sim.join() {
+        Ok(list) => all.extend(list),
+        Err(_) => log::warn!("phone: ios_sim discovery thread panicked"),
+    }
+    match h_remote_ios.join() {
+        Ok(list) => {
+            for info in list {
+                if let Some(existing) = all.iter_mut().find(|p| p.id == info.id) {
+                    *existing = info;
+                } else {
+                    all.push(info);
+                }
+            }
+        }
+        Err(_) => log::warn!("phone: remote_ios discovery thread panicked"),
     }
     let synthetic: Vec<PhoneInfo> = test_phones()
         .lock()
@@ -424,7 +519,108 @@ fn pressed_targets() -> &'static Mutex<PressMap<DirectScreenTarget>> {
     PRESSED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-type ViewerQueueMap = HashMap<PhoneId, std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>;
+type TypeDone = Box<dyn FnOnce(Result<ActionOutput, String>) + Send>;
+
+enum ViewerQueueItem {
+    Drag {
+        info: PhoneInfo,
+        x: f64,
+        y: f64,
+        on_done: Option<ScrollDone>,
+    },
+    Type {
+        info: PhoneInfo,
+        text: String,
+        screenshot: bool,
+        on_done: Option<TypeDone>,
+    },
+    Job(Box<dyn FnOnce() + Send>),
+}
+
+#[derive(Default)]
+struct ViewerInputQueue {
+    items: std::collections::VecDeque<ViewerQueueItem>,
+}
+
+impl ViewerInputQueue {
+    fn push_drag(&mut self, info: PhoneInfo, x: f64, y: f64, on_done: Option<ScrollDone>) {
+        if let Some(ViewerQueueItem::Drag {
+            info: prev_info,
+            x: prev_x,
+            y: prev_y,
+            on_done: prev_done,
+        }) = self.items.back_mut()
+            && prev_info.id == info.id
+        {
+            *prev_info = info;
+            *prev_x = x;
+            *prev_y = y;
+            if let Some(old_cb) = prev_done.take() {
+                old_cb(Ok(()));
+            }
+            *prev_done = on_done;
+            return;
+        }
+        self.items.push_back(ViewerQueueItem::Drag {
+            info,
+            x,
+            y,
+            on_done,
+        });
+    }
+
+    fn push_type(
+        &mut self,
+        info: PhoneInfo,
+        text: String,
+        screenshot: bool,
+        on_done: Option<TypeDone>,
+    ) {
+        if !screenshot
+            && let Some(ViewerQueueItem::Type {
+                info: prev_info,
+                text: prev_text,
+                screenshot: prev_shot,
+                on_done: prev_done,
+            }) = self.items.back_mut()
+            && !*prev_shot
+            && prev_info.id == info.id
+        {
+            *prev_info = info;
+            prev_text.push_str(&text);
+            if let Some(old_cb) = prev_done.take() {
+                old_cb(Ok(ActionOutput {
+                    note: None,
+                    apps: None,
+                    shot: None,
+                }));
+            }
+            *prev_done = on_done;
+            return;
+        }
+        self.items.push_back(ViewerQueueItem::Type {
+            info,
+            text,
+            screenshot,
+            on_done,
+        });
+    }
+
+    fn push_job(&mut self, job: Box<dyn FnOnce() + Send>) {
+        self.items.push_back(ViewerQueueItem::Job(job));
+    }
+
+    fn pop_front(&mut self) -> Option<ViewerQueueItem> {
+        self.items.pop_front()
+    }
+}
+
+struct ViewerInputWorker {
+    queue: Mutex<ViewerInputQueue>,
+    ready: std::sync::Condvar,
+}
+
+type ViewerQueueMap = HashMap<PhoneId, std::sync::Arc<ViewerInputWorker>>;
 
 fn viewer_queues() -> &'static Mutex<ViewerQueueMap> {
     static QUEUES: OnceLock<Mutex<ViewerQueueMap>> = OnceLock::new();
@@ -443,10 +639,22 @@ struct PendingScroll {
     on_done: Option<ScrollDone>,
 }
 
+/// Debounce window at the start of an `IosUsb` Viewer scroll burst so a tiny
+/// initial trackpad tick coalesces with follow-up ticks before locking WDA.
+const IOS_USB_SCROLL_DEBOUNCE: Duration = Duration::from_millis(40);
+/// Cap accumulated `IosUsb` Viewer scroll delta per WDA flick burst so trackpad
+/// inertia cannot saturate and queue multi-second overshoots.
+const IOS_USB_SCROLL_MAX_DELTA: f64 = 6.0;
+/// Ignore post-`Ended` macOS momentum ticks for this window until a fresh
+/// `ScrollPhase::Began` starts a new trackpad gesture.
+const IOS_USB_MOMENTUM_COOLDOWN: Duration = Duration::from_millis(550);
+
 struct ScrollQueueState<T = DirectScreenTarget> {
     items: std::collections::VecDeque<PendingScroll>,
     generation: u64,
     active: Option<ScrollGesture<T>>,
+    ios_debounce_until: Option<Instant>,
+    ios_ended_at: Option<Instant>,
 }
 
 impl<T> Default for ScrollQueueState<T> {
@@ -455,8 +663,18 @@ impl<T> Default for ScrollQueueState<T> {
             items: std::collections::VecDeque::new(),
             generation: 0,
             active: None,
+            ios_debounce_until: None,
+            ios_ended_at: None,
         }
     }
+}
+
+fn clamp_ios_delta(delta: f64) -> f64 {
+    delta.clamp(-IOS_USB_SCROLL_MAX_DELTA, IOS_USB_SCROLL_MAX_DELTA)
+}
+
+fn scroll_direction_reversed(prev: f64, next: f64) -> bool {
+    prev.abs() >= 0.35 && next.abs() >= 0.35 && prev.signum() != next.signum()
 }
 
 impl<T> ScrollQueueState<T> {
@@ -487,7 +705,101 @@ impl<T> ScrollQueueState<T> {
         }
     }
 
-    fn push(&mut self, item: PendingScroll) {
+    fn push_ios_usb(&mut self, mut item: PendingScroll, now: Instant) {
+        use window_input::ScrollPhase;
+        match item.phase {
+            ScrollPhase::Began => {
+                self.ios_ended_at = None;
+                self.items.clear();
+                self.ios_debounce_until = None;
+                if item.dx != 0.0 || item.dy != 0.0 {
+                    item.dx = clamp_ios_delta(item.dx);
+                    item.dy = clamp_ios_delta(item.dy);
+                    self.items.push_back(item);
+                    self.ios_debounce_until = Some(now + IOS_USB_SCROLL_DEBOUNCE);
+                } else if let Some(cb) = item.on_done {
+                    cb(Ok(()));
+                }
+            }
+            ScrollPhase::Changed | ScrollPhase::None => {
+                if item.phase == ScrollPhase::Changed
+                    && self.ios_ended_at.is_some_and(|ended| {
+                        now.saturating_duration_since(ended) < IOS_USB_MOMENTUM_COOLDOWN
+                    })
+                {
+                    if let Some(cb) = item.on_done {
+                        cb(Ok(()));
+                    }
+                    return;
+                }
+                self.ios_ended_at = None;
+                if let Some(back) = self.items.back_mut()
+                    && back.info.id == item.info.id
+                {
+                    let reversed = scroll_direction_reversed(back.dy, item.dy)
+                        || scroll_direction_reversed(back.dx, item.dx);
+                    back.info = item.info;
+                    back.x = item.x;
+                    back.y = item.y;
+                    if reversed {
+                        back.dx = clamp_ios_delta(item.dx);
+                        back.dy = clamp_ios_delta(item.dy);
+                    } else {
+                        back.dx = clamp_ios_delta(back.dx + item.dx);
+                        back.dy = clamp_ios_delta(back.dy + item.dy);
+                    }
+                    if let Some(old_cb) = back.on_done.take() {
+                        old_cb(Ok(()));
+                    }
+                    back.on_done = item.on_done;
+                    return;
+                }
+                self.items.clear();
+                item.dx = clamp_ios_delta(item.dx);
+                item.dy = clamp_ios_delta(item.dy);
+                self.items.push_back(item);
+                self.ios_debounce_until = Some(now + IOS_USB_SCROLL_DEBOUNCE);
+            }
+            ScrollPhase::Ended => {
+                self.ios_ended_at = Some(now);
+                // Flush any accumulated debounce burst immediately when fingers lift.
+                self.ios_debounce_until = None;
+                if let Some(back) = self.items.back_mut()
+                    && back.info.id == item.info.id
+                {
+                    if item.dx != 0.0 || item.dy != 0.0 {
+                        let reversed = scroll_direction_reversed(back.dy, item.dy)
+                            || scroll_direction_reversed(back.dx, item.dx);
+                        if reversed {
+                            back.dx = clamp_ios_delta(item.dx);
+                            back.dy = clamp_ios_delta(item.dy);
+                        } else {
+                            back.dx = clamp_ios_delta(back.dx + item.dx);
+                            back.dy = clamp_ios_delta(back.dy + item.dy);
+                        }
+                        back.x = item.x;
+                        back.y = item.y;
+                    }
+                    if let Some(old_cb) = back.on_done.take() {
+                        old_cb(Ok(()));
+                    }
+                    back.on_done = item.on_done;
+                } else if item.dx.abs() >= 0.35 || item.dy.abs() >= 0.35 {
+                    item.dx = clamp_ios_delta(item.dx);
+                    item.dy = clamp_ios_delta(item.dy);
+                    self.items.push_back(item);
+                } else if let Some(cb) = item.on_done {
+                    cb(Ok(()));
+                }
+            }
+        }
+    }
+
+    fn push_at(&mut self, item: PendingScroll, now: Instant) {
+        if item.info.platform == PhonePlatform::IosUsb {
+            self.push_ios_usb(item, now);
+            return;
+        }
         use window_input::ScrollPhase;
         match item.phase {
             ScrollPhase::Began => {
@@ -535,9 +847,15 @@ impl<T> ScrollQueueState<T> {
         }
     }
 
+    fn push(&mut self, item: PendingScroll) {
+        self.push_at(item, Instant::now());
+    }
+
     fn clear_and_bump(&mut self) -> u64 {
         self.items.clear();
         self.active = None;
+        self.ios_debounce_until = None;
+        self.ios_ended_at = None;
         self.generation = self.generation.wrapping_add(1);
         self.generation
     }
@@ -620,7 +938,7 @@ fn dispatch_scroll_with_tracking<T: Copy>(
 ) -> Result<(), String> {
     use window_input::ScrollPhase;
     let DirectInput::Scroll { phase, .. } = input else {
-        return Ok(());
+        return Err("expected scroll input".into());
     };
     match phase {
         ScrollPhase::Began => {
@@ -796,12 +1114,14 @@ pub fn release_direct_press(phone_id: &str, x: f64, y: f64, click_count: i64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(phone_id);
-    if let Some((entry, _)) = active {
-        let _ = send_direct_to_target(
+    if let Some((entry, _)) = active
+        && let Err(err) = send_direct_to_target(
             entry.target,
             entry.screen,
             DirectInput::PointerUp { x, y, click_count },
-        );
+        )
+    {
+        log::warn!("phone: failed to release held direct press for {phone_id}: {err}");
     }
 }
 
@@ -845,6 +1165,53 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
     )
 }
 
+/// Map coalesced Viewer wheel deltas into a WDA scroll direction and capped
+/// magnitude (`1..=6`), dropping tiny noise ticks below threshold.
+fn ios_usb_coalesced_scroll(dx: f64, dy: f64) -> Option<(ScrollDirection, u32)> {
+    if dx.abs() < 0.35 && dy.abs() < 0.35 {
+        return None;
+    }
+    let (dir, mag) = if dy.abs() >= dx.abs() {
+        (
+            if dy < 0.0 {
+                ScrollDirection::Down
+            } else {
+                ScrollDirection::Up
+            },
+            dy.abs(),
+        )
+    } else {
+        (
+            if dx < 0.0 {
+                ScrollDirection::Right
+            } else {
+                ScrollDirection::Left
+            },
+            dx.abs(),
+        )
+    };
+    Some((dir, (mag.round() as u32).clamp(1, 6)))
+}
+
+fn cancel_pending_ios_usb_scroll(phone_id: &str) {
+    if !phone_id.starts_with("ios-usb:") {
+        return;
+    }
+    if let Some(worker) = viewer_scroll_workers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(phone_id)
+        .cloned()
+    {
+        worker
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_and_bump();
+        worker.ready.notify_one();
+    }
+}
+
 fn dispatch_scroll_for_worker(
     info: &PhoneInfo,
     input: DirectInput,
@@ -854,14 +1221,61 @@ fn dispatch_scroll_for_worker(
     if is_test_phone(&info.id) {
         return dispatch_direct(info, input);
     }
-    let screen = info.screen_size;
-    dispatch_scroll_with_tracking(
-        &worker.state,
-        popped_gen,
-        input,
-        || direct_window(info).map(|target| DirectScreenTarget { target, screen }),
-        |entry, input| send_direct_to_target(entry.target, entry.screen, input),
-    )
+    match info.platform {
+        PhonePlatform::Android => {
+            if worker
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
+                != popped_gen
+            {
+                return Ok(());
+            }
+            scrcpy::dispatch_direct(info, input)
+        }
+        PhonePlatform::IosUsb => {
+            if worker
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
+                != popped_gen
+            {
+                return Ok(());
+            }
+            let DirectInput::Scroll { x, y, dx, dy, .. } = input else {
+                return Err("expected scroll input".into());
+            };
+            let Some((dir, amount)) = ios_usb_coalesced_scroll(dx, dy) else {
+                return Ok(());
+            };
+            let req = ActionRequest {
+                kind: ActionKind::Scroll,
+                coordinate: Some((x, y)),
+                start_coordinate: None,
+                duration_ms: None,
+                scroll_direction: Some(dir),
+                scroll_amount: Some(amount),
+                text: None,
+                key: None,
+                app: None,
+                url: None,
+                screenshot: false,
+            };
+            perform(info, &req).map(|_| ())
+        }
+        PhonePlatform::IphoneMirroring | PhonePlatform::IosSimulator => {
+            let screen = info.screen_size;
+            dispatch_scroll_with_tracking(
+                &worker.state,
+                popped_gen,
+                input,
+                || direct_window(info).map(|target| DirectScreenTarget { target, screen }),
+                |entry, input| send_direct_to_target(entry.target, entry.screen, input),
+            )
+        }
+    }
 }
 
 /// Queue a Viewer scroll event on a dedicated per-phone coalescing scroll
@@ -881,6 +1295,11 @@ pub fn enqueue_viewer_scroll(
         phase,
     } = input
     else {
+        log::warn!(
+            "phone: enqueue_viewer_scroll called with non-scroll input for {}",
+            info.id
+        );
+        on_done(Err("expected scroll input".into()));
         return;
     };
     let phone_id = info.id.clone();
@@ -897,19 +1316,34 @@ pub fn enqueue_viewer_scroll(
             });
             let worker_bg = worker.clone();
             let name = format!("phone-scroll-{phone_id}");
-            let _ = std::thread::Builder::new().name(name).spawn(move || {
+            if let Err(err) = std::thread::Builder::new().name(name).spawn(move || {
                 loop {
                     let (item, popped_gen) = {
                         let mut guard = worker_bg.state.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.items.is_empty() {
-                            guard = worker_bg
-                                .ready
-                                .wait(guard)
-                                .unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if guard.items.is_empty() {
+                                guard = worker_bg
+                                    .ready
+                                    .wait(guard)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            if let Some(until) = guard.ios_debounce_until {
+                                let now = Instant::now();
+                                if now < until {
+                                    let (next_guard, _) = worker_bg
+                                        .ready
+                                        .wait_timeout(guard, until - now)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    guard = next_guard;
+                                    continue;
+                                }
+                                guard.ios_debounce_until = None;
+                            }
+                            let item = guard.items.pop_front().unwrap();
+                            let gen_id = guard.generation;
+                            break (item, gen_id);
                         }
-                        let item = guard.items.pop_front().unwrap();
-                        let gen_id = guard.generation;
-                        (item, gen_id)
                     };
                     let input = DirectInput::Scroll {
                         x: item.x,
@@ -928,7 +1362,11 @@ pub fn enqueue_viewer_scroll(
                         cb(result);
                     }
                 }
-            });
+            }) {
+                log::warn!("phone: failed to spawn scroll worker for {phone_id}: {err}");
+                on_done(Err(format!("failed to start scroll worker: {err}")));
+                return;
+            }
             map.insert(phone_id, worker.clone());
             worker
         }
@@ -948,51 +1386,177 @@ pub fn enqueue_viewer_scroll(
     worker.ready.notify_one();
 }
 
+fn viewer_input_worker(phone_id: &str) -> Result<std::sync::Arc<ViewerInputWorker>, String> {
+    let mut map = viewer_queues().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(phone_id) {
+        return Ok(existing.clone());
+    }
+    let worker = std::sync::Arc::new(ViewerInputWorker {
+        queue: Mutex::new(ViewerInputQueue::default()),
+        ready: std::sync::Condvar::new(),
+    });
+    let worker_bg = worker.clone();
+    let name = format!("phone-input-{phone_id}");
+    std::thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            loop {
+                let item = {
+                    let mut guard = worker_bg.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.items.is_empty() {
+                        guard = worker_bg
+                            .ready
+                            .wait(guard)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    guard.pop_front().unwrap()
+                };
+                match item {
+                    ViewerQueueItem::Drag {
+                        info,
+                        x,
+                        y,
+                        on_done,
+                    } => {
+                        let mut res = Ok(());
+                        window_input::as_user(|| {
+                            res = dispatch_direct(&info, DirectInput::PointerDrag { x, y });
+                        });
+                        if let Some(cb) = on_done {
+                            cb(res);
+                        }
+                    }
+                    ViewerQueueItem::Type {
+                        info,
+                        text,
+                        screenshot,
+                        on_done,
+                    } => {
+                        let req = ActionRequest {
+                            kind: ActionKind::Type,
+                            coordinate: None,
+                            start_coordinate: None,
+                            duration_ms: None,
+                            scroll_direction: None,
+                            scroll_amount: None,
+                            text: Some(text),
+                            key: None,
+                            app: None,
+                            url: None,
+                            screenshot,
+                        };
+                        let mut res = Err(String::new());
+                        window_input::as_user(|| {
+                            res = perform(&info, &req);
+                        });
+                        if let Some(cb) = on_done {
+                            cb(res);
+                        }
+                    }
+                    ViewerQueueItem::Job(task) => {
+                        window_input::as_user(task);
+                    }
+                }
+            }
+        })
+        .map_err(|err| {
+            log::warn!("phone: failed to spawn input worker for {phone_id}: {err}");
+            format!("failed to start phone input worker: {err}")
+        })?;
+    map.insert(phone_id.to_string(), worker.clone());
+    Ok(worker)
+}
+
 /// Queue a Viewer input job onto a dedicated FIFO worker thread per phone so
 /// mouse down/drag/up, scroll events, and keystrokes always execute in strict
 /// order without spawning competing threads. The input is the user's own
 /// (`window_input::as_user`).
 pub fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'static) {
-    use std::sync::mpsc;
-    let tx = {
-        let mut map = viewer_queues().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(phone_id) {
-            existing.clone()
-        } else {
-            let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
-            let name = format!("phone-input-{phone_id}");
-            let _ = std::thread::Builder::new().name(name).spawn(move || {
-                while let Ok(task) = rx.recv() {
-                    window_input::as_user(task);
-                }
-            });
-            map.insert(phone_id.to_string(), tx.clone());
-            tx
+    cancel_pending_ios_usb_scroll(phone_id);
+    let worker = match viewer_input_worker(phone_id) {
+        Ok(w) => w,
+        Err(err) => {
+            log::warn!("phone: dropping viewer input job for {phone_id}: {err}");
+            return;
         }
     };
-    let _ = tx.send(Box::new(job));
+    {
+        let mut guard = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_job(Box::new(job));
+    }
+    worker.ready.notify_one();
+}
+
+/// Queue a Viewer `PointerDrag` onto the per-phone FIFO worker, coalescing
+/// consecutive queued drags to the latest coordinate while preserving strict
+/// ordering with `PointerDown` and `PointerUp`.
+pub fn enqueue_viewer_drag(
+    info: PhoneInfo,
+    x: f64,
+    y: f64,
+    on_done: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    cancel_pending_ios_usb_scroll(&info.id);
+    let worker = match viewer_input_worker(&info.id) {
+        Ok(w) => w,
+        Err(err) => {
+            on_done(Err(err));
+            return;
+        }
+    };
+    {
+        let mut guard = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_drag(info, x, y, Some(Box::new(on_done)));
+    }
+    worker.ready.notify_one();
+}
+
+/// Queue a Viewer `ActionKind::Type` onto the per-phone FIFO worker, batching
+/// consecutive non-screenshot typing events into a single `Type` call.
+pub fn enqueue_viewer_type(
+    info: PhoneInfo,
+    text: String,
+    screenshot: bool,
+    on_done: impl FnOnce(Result<ActionOutput, String>) + Send + 'static,
+) {
+    cancel_pending_ios_usb_scroll(&info.id);
+    let worker = match viewer_input_worker(&info.id) {
+        Ok(w) => w,
+        Err(err) => {
+            on_done(Err(err));
+            return;
+        }
+    };
+    {
+        let mut guard = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push_type(info, text, screenshot, Some(Box::new(on_done)));
+    }
+    worker.ready.notify_one();
 }
 
 pub fn shutdown() {
+    wda::shutdown_all();
     ios_usb::shutdown_tunnels();
 }
 
-/// At launch, off the main thread: stop the tunnels an earlier run of this
-/// instance listed and left behind when it ended without [`shutdown`].
+/// At launch, off the main thread: stop any orphaned tunnels an earlier run of
+/// this instance left behind when it ended without [`shutdown`].
 pub fn reap_leftovers() {
-    std::thread::spawn(ios_usb::reap_leftover_tunnels);
+    if let Err(err) = std::thread::Builder::new()
+        .name("phone-reap-leftovers".into())
+        .spawn(ios_usb::reap_leftover_tunnels)
+    {
+        log::warn!("phone: failed to spawn leftover-tunnel cleanup thread: {err}");
+    }
 }
 
 /// Whether Peek, the Viewer or the Help Card shows phone `id`, which
-/// keeps its tunnels after its Agent Session ends. Main thread only.
+/// keeps its stream and connections alive after its Agent Session ends.
+/// Main thread only.
 pub fn shown(id: &str, cx: &gpui::App) -> bool {
     stream::global().is_some_and(|s| s.read(cx).wanted(id))
 }
 
-/// Stop what using phone `phone_id` started: a USB iPhone's `iproxy`
-/// tunnels. Called when the phone goes away, or when no Agent Session
-/// uses it and nothing shows it ([`shown`]); using or showing it again
-/// starts them on demand.
 /// Pop any active tracked press for `phone_id` and release it at its last
 /// tracked point via `send`. Used by [`released`] on the phone's FIFO thread.
 fn release_tracked_press<T: Copy>(
@@ -1004,18 +1568,23 @@ fn release_tracked_press<T: Copy>(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(phone_id);
-    if let Some((entry, (x, y))) = active {
-        let _ = send(
+    if let Some((entry, (x, y))) = active
+        && let Err(err) = send(
             entry,
             DirectInput::PointerUp {
                 x,
                 y,
                 click_count: 1,
             },
-        );
+        )
+    {
+        log::warn!("phone: failed to release tracked press for {phone_id}: {err}");
     }
 }
 
+/// Stop what using phone `phone_id` started (active direct input gestures and
+/// USB iPhone WDA sessions/connections). Called when the phone goes away, or
+/// when no Agent Session uses it and nothing shows it ([`shown`]).
 pub fn released(phone_id: &str) {
     // Discard any pending or active Simulator scroll gesture atomically under
     // its queue mutex, bumping generation so no in-flight lookup or popped
@@ -1035,22 +1604,35 @@ pub fn released(phone_id: &str) {
     // Never discard an active Viewer press synchronously outside the phone's
     // FIFO input queue: if a PointerUp is already queued it must finish first;
     // otherwise release any leftover held press on the same FIFO thread.
-    let existing_tx = viewer_queues()
+    let existing_worker = viewer_queues()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(phone_id)
         .cloned();
-    if let Some(tx) = existing_tx {
+    if let Some(worker) = existing_worker {
         let pid = phone_id.to_string();
-        let _ = tx.send(Box::new(move || {
-            release_tracked_press(pressed_targets(), &pid, |entry, input| {
-                send_direct_to_target(entry.target, entry.screen, input)
-            });
-        }));
+        {
+            let mut guard = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push_job(Box::new(move || {
+                release_tracked_press(pressed_targets(), &pid, |entry, input| {
+                    send_direct_to_target(entry.target, entry.screen, input)
+                });
+            }));
+        }
+        worker.ready.notify_one();
     }
     if let Some(udid) = phone_id.strip_prefix("ios-usb:") {
         ios_usb::stop_tunnels(udid);
     }
+}
+
+/// Tear down both cached sessions and any managed WDA runner when a phone
+/// actually disconnects or is removed by the user.
+pub fn disconnected(phone_id: &str) {
+    if let Some(udid) = phone_id.strip_prefix("ios-usb:") {
+        wda::stop_for_device(udid);
+    }
+    released(phone_id);
 }
 
 #[cfg(test)]
@@ -1532,5 +2114,188 @@ mod tests {
         assert_eq!(q.items[0].phase, ScrollPhase::Ended);
         assert_eq!(q.items[1].phase, ScrollPhase::Changed);
         assert_eq!(q.items[1].dy, -9.0);
+    }
+
+    #[test]
+    fn viewer_input_queue_coalesces_drags_and_types_while_preserving_down_and_up() {
+        let info = PhoneInfo {
+            id: "ios-usb:udid-1".into(),
+            platform: PhonePlatform::IosUsb,
+            name: "iPhone".into(),
+            serial: "udid-1".into(),
+            os_version: None,
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        let mut q = ViewerInputQueue::default();
+        // PointerDown (Job) -> 3 consecutive PointerDrags -> PointerUp (Job):
+        // the 3 drags coalesce to the latest coordinate without touching Down/Up.
+        q.push_job(Box::new(|| {}));
+        q.push_drag(info.clone(), 10.0, 20.0, None);
+        q.push_drag(info.clone(), 15.0, 30.0, None);
+        q.push_drag(info.clone(), 25.0, 45.0, None);
+        q.push_job(Box::new(|| {}));
+        assert_eq!(q.items.len(), 3);
+        assert!(matches!(q.pop_front(), Some(ViewerQueueItem::Job(_))));
+        match q.pop_front() {
+            Some(ViewerQueueItem::Drag { x, y, .. }) => assert_eq!((x, y), (25.0, 45.0)),
+            _ => panic!("expected coalesced Drag"),
+        }
+        assert!(matches!(q.pop_front(), Some(ViewerQueueItem::Job(_))));
+
+        // Consecutive non-screenshot Type items merge into a single batch, while
+        // a screenshot-bearing Type stays separate.
+        q.push_type(info.clone(), "h".into(), false, None);
+        q.push_type(info.clone(), "i".into(), false, None);
+        q.push_type(info.clone(), "!".into(), false, None);
+        q.push_type(info, "?".into(), true, None);
+        assert_eq!(q.items.len(), 2);
+        match q.pop_front() {
+            Some(ViewerQueueItem::Type {
+                text, screenshot, ..
+            }) => {
+                assert_eq!(text, "hi!");
+                assert!(!screenshot);
+            }
+            _ => panic!("expected batched Type"),
+        }
+        match q.pop_front() {
+            Some(ViewerQueueItem::Type {
+                text, screenshot, ..
+            }) => {
+                assert_eq!(text, "?");
+                assert!(screenshot);
+            }
+            _ => panic!("expected screenshot Type"),
+        }
+    }
+
+    #[test]
+    fn ios_usb_coalesced_scroll_maps_accumulated_deltas_to_direction_and_clamped_amount() {
+        assert_eq!(ios_usb_coalesced_scroll(0.1, -0.2), None);
+        assert_eq!(
+            ios_usb_coalesced_scroll(0.0, -2.6),
+            Some((ScrollDirection::Down, 3))
+        );
+        assert_eq!(
+            ios_usb_coalesced_scroll(0.0, 0.4),
+            Some((ScrollDirection::Up, 1))
+        );
+        assert_eq!(
+            ios_usb_coalesced_scroll(0.0, -45.0),
+            Some((ScrollDirection::Down, 6))
+        );
+        assert_eq!(
+            ios_usb_coalesced_scroll(-4.2, 1.0),
+            Some((ScrollDirection::Right, 4))
+        );
+        assert_eq!(
+            ios_usb_coalesced_scroll(3.8, -0.5),
+            Some((ScrollDirection::Left, 4))
+        );
+    }
+
+    #[test]
+    fn ios_usb_scroll_queue_debounces_caps_reverses_and_drops_post_ended_momentum() {
+        use window_input::ScrollPhase;
+        let info = PhoneInfo {
+            id: "ios-usb:udid-scroll".into(),
+            platform: PhonePlatform::IosUsb,
+            name: "iPhone".into(),
+            serial: "udid-scroll".into(),
+            os_version: None,
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        let mk = |phase: ScrollPhase, dx: f64, dy: f64| PendingScroll {
+            info: info.clone(),
+            x: 500.0,
+            y: 1200.0,
+            dx,
+            dy,
+            phase,
+            on_done: None,
+        };
+
+        let mut q: ScrollQueueState<u32> = ScrollQueueState::default();
+        let t0 = Instant::now();
+
+        // 1. Began + rapid Changed ticks coalesce into ONE capped burst with 40ms debounce.
+        q.push_at(mk(ScrollPhase::Began, 0.0, -0.5), t0);
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.ios_debounce_until, Some(t0 + IOS_USB_SCROLL_DEBOUNCE));
+        q.push_at(
+            mk(ScrollPhase::Changed, 0.0, -4.0),
+            t0 + Duration::from_millis(10),
+        );
+        q.push_at(
+            mk(ScrollPhase::Changed, 0.0, -10.0),
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.items[0].dy, -IOS_USB_SCROLL_MAX_DELTA);
+        // Follow-up ticks do not push debounce deadline forward.
+        assert_eq!(q.ios_debounce_until, Some(t0 + IOS_USB_SCROLL_DEBOUNCE));
+
+        // 2. Reversing scroll direction replaces stale queued delta instead of dragging old momentum.
+        q.push_at(
+            mk(ScrollPhase::Changed, 0.0, 2.0),
+            t0 + Duration::from_millis(25),
+        );
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.items[0].dy, 2.0);
+
+        // 3. Ended flushes debounce immediately and suppresses post-Ended macOS momentum ticks.
+        let t_end = t0 + Duration::from_millis(30);
+        q.push_at(mk(ScrollPhase::Ended, 0.0, 0.0), t_end);
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.ios_debounce_until, None);
+        let flushed = q.items.pop_front().unwrap();
+        assert_eq!(flushed.dy, 2.0);
+
+        // Momentum ticks within cooldown are ignored.
+        q.push_at(
+            mk(ScrollPhase::Changed, 0.0, 3.0),
+            t_end + Duration::from_millis(100),
+        );
+        assert!(q.items.is_empty());
+
+        // A fresh Began immediately cancels momentum cooldown and starts a new burst.
+        let t_new = t_end + Duration::from_millis(120);
+        q.push_at(mk(ScrollPhase::Began, 0.0, 0.0), t_new);
+        assert!(q.items.is_empty());
+        q.push_at(
+            mk(ScrollPhase::Changed, 0.0, -2.5),
+            t_new + Duration::from_millis(5),
+        );
+        assert_eq!(q.items.len(), 1);
+        assert_eq!(q.items[0].dy, -2.5);
+
+        // 4. Clearing (click/action) drops queued scrolls and bumps generation.
+        let gen_before = q.generation;
+        q.clear_and_bump();
+        assert!(q.items.is_empty());
+        assert_eq!(q.ios_debounce_until, None);
+        assert!(q.generation > gen_before);
+    }
+
+    #[test]
+    fn warn_throttle_emits_first_change_and_after_interval_and_resets_on_clear() {
+        let throttle = WarnThrottle::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+        assert!(throttle.should_emit_at("k", "err A", t0));
+        assert!(!throttle.should_emit_at("k", "err A", t0 + Duration::from_secs(10)));
+        // Message change emits immediately.
+        assert!(throttle.should_emit_at("k", "err B", t0 + Duration::from_secs(11)));
+        assert!(!throttle.should_emit_at("k", "err B", t0 + Duration::from_secs(40)));
+        // Interval elapsed emits again.
+        assert!(throttle.should_emit_at("k", "err B", t0 + Duration::from_secs(41)));
+        // Clearing resets suppression immediately.
+        throttle.clear("k");
+        assert!(throttle.should_emit_at("k", "err B", t0 + Duration::from_secs(42)));
     }
 }

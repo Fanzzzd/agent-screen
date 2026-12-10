@@ -489,23 +489,38 @@ fn crop(
 
 /// One window without what lies above or below it. Blocking.
 pub fn window(target: WindowTarget, size: (f64, f64)) -> Result<Shot, String> {
-    window_impl(target, None, size)
+    window_impl(target, None, size, Format::Jpeg, false)
 }
 
-/// A cropped region of one window (in window-local points) without what lies
-/// above or below it. Blocking.
-pub fn window_region(
+/// A cropped region of one window (in window-local points) encoded as PNG at
+/// the window's native backing pixel scale (`filter.point_pixel_scale()`), so
+/// Retina captures keep full clarity and magic bytes match `image/png`. Blocking.
+pub fn window_region_png(
     target: WindowTarget,
     source: crate::model::Rect,
     size: (f64, f64),
 ) -> Result<Shot, String> {
-    window_impl(target, Some(source), size)
+    window_impl(target, Some(source), size, Format::Png, true)
+}
+
+fn scaled_capture_dimensions(size: (f64, f64), scale: f64) -> (u32, u32) {
+    let s = if scale.is_finite() {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    (
+        (size.0.max(1.0) * s).round().max(1.0) as u32,
+        (size.1.max(1.0) * s).round().max(1.0) as u32,
+    )
 }
 
 fn window_impl(
     target: WindowTarget,
     source: Option<crate::model::Rect>,
     size: (f64, f64),
+    format: Format,
+    scale_by_backing: bool,
 ) -> Result<Shot, String> {
     let started = std::time::Instant::now();
     // The list shared with display screenshots: while displays record,
@@ -526,9 +541,15 @@ fn window_impl(
         .with_window(&window)
         .build()
         .map_err(|e| e.to_string())?;
+    let scale = if scale_by_backing {
+        f64::from(filter.point_pixel_scale())
+    } else {
+        1.0
+    };
+    let (cap_w, cap_h) = scaled_capture_dimensions(size, scale);
     let mut config = SCStreamConfiguration::new()
-        .with_width(size.0.max(1.0) as u32)
-        .with_height(size.1.max(1.0) as u32)
+        .with_width(cap_w)
+        .with_height(cap_h)
         .with_shows_cursor(false);
     let _ = config.set_ignores_shadows_single_window(true);
     if let Some(r) = source {
@@ -544,7 +565,7 @@ fn window_impl(
         listed.as_millis(),
         started.elapsed().as_millis()
     );
-    encode(&image, Format::Jpeg)
+    encode(&image, format)
 }
 
 /// The alpha of window `window_id` alone, `size` pixels, one byte a pixel,
@@ -980,6 +1001,28 @@ mod content_cache_tests {
             "expected high overlap between on_screen_frames_with_desktop ({}) and on_screen_ids ({}), got {overlap}",
             from_frames.len(),
             from_ids.len()
+        );
+    }
+
+    #[test]
+    fn png_encode_produces_png_magic_bytes_and_retina_scaling_clamps_cleanly() {
+        let png = plain((8.0, 8.0), Format::Png).expect("encode PNG");
+        assert_eq!(png.mime_type, "image/png");
+        assert!(
+            png.data.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "expected PNG magic header, got {:?}",
+            &png.data[..png.data.len().min(8)]
+        );
+        let jpg = plain((8.0, 8.0), Format::Jpeg).expect("encode JPEG");
+        assert_eq!(jpg.mime_type, "image/jpeg");
+        assert!(jpg.data.starts_with(&[0xFF, 0xD8]));
+
+        assert_eq!(scaled_capture_dimensions((428.0, 930.0), 1.0), (428, 930));
+        assert_eq!(scaled_capture_dimensions((428.0, 930.0), 2.0), (856, 1860));
+        assert_eq!(scaled_capture_dimensions((428.0, 930.0), 0.0), (428, 930));
+        assert_eq!(
+            scaled_capture_dimensions((428.0, 930.0), f64::NAN),
+            (428, 930)
         );
     }
 }

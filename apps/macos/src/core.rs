@@ -259,6 +259,8 @@ impl Core {
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         let mut phones = Phones::default();
         load_dismissed_phones_into(&mut phones);
+        #[cfg(target_os = "macos")]
+        crate::phone::remote::load_from_store();
         Core {
             displays,
             phones,
@@ -2710,14 +2712,28 @@ impl Core {
     // MARK: Connected phones
 
     /// Merge freshly discovered phones without dropping live session/Takeover state.
+    /// Removes phones absent from `discovered` immediately (used by debug/test
+    /// hooks that expect synchronous eviction).
     pub fn sync_phones(
         &mut self,
         discovered: Vec<PhoneInfo>,
         cx: &mut Context<Self>,
     ) -> Vec<PhoneId> {
+        self.sync_phones_with_grace(discovered, 1, cx)
+    }
+
+    /// Merge freshly discovered phones with consecutive-miss grace so a single
+    /// transient USB/ADB hiccup marks the device unavailable instead of
+    /// tearing down its live session, WDA runner, or Viewer.
+    pub fn sync_phones_with_grace(
+        &mut self,
+        discovered: Vec<PhoneInfo>,
+        max_misses: u8,
+        cx: &mut Context<Self>,
+    ) -> Vec<PhoneId> {
         let dismissed_before = self.phones.dismissed.clone();
         let persisted_before = self.phones.dismissed_to_json();
-        let gone = self.phones.sync(discovered);
+        let gone = self.phones.sync_with_grace(discovered, max_misses);
         let newly_dismissed: Vec<PhoneId> = self
             .phones
             .dismissed
@@ -2728,7 +2744,7 @@ impl Core {
             save_dismissed_phones(&self.phones);
         }
         for id in gone.iter().chain(newly_dismissed.iter()) {
-            crate::phone::released(id);
+            crate::phone::disconnected(id);
             self.phone_trees.remove(id);
             self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
         }
@@ -2879,7 +2895,7 @@ impl Core {
             }
         }
         for id in &affected {
-            crate::phone::released(id);
+            crate::phone::disconnected(id);
             self.phone_trees.remove(id);
             self.wake_phone_control(id, serde_json::json!({ "event": "disconnectedByUser" }));
         }

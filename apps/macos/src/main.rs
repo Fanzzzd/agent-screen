@@ -297,6 +297,8 @@ Usage:
   AgentScreen state dump [--instance <name>]
                           print the saved state's records and their databases' health as JSON,
                           reading only
+  AgentScreen share-ios [--udid <id>] [--bind 127.0.0.1|eramesh|tailscale|IP] [--start-wda]
+                          bridge a USB iPhone's WebDriverAgent over Tailscale or EraMesh
   AgentScreen diagnostics [--json]
                           report this CLI and the responding app without starting it
                           for the failing MCP process, use get_diagnostics in that session
@@ -490,6 +492,11 @@ fn main() {
         Some("permissions") => {
             let args: Vec<String> = lossy_args(std::env::args_os().skip(2));
             std::process::exit(permissions_cli(&args));
+        }
+        #[cfg(target_os = "macos")]
+        Some("share-ios") => {
+            let args: Vec<String> = lossy_args(std::env::args_os().skip(2));
+            std::process::exit(phone::remote::share_ios_cli(&args));
         }
         Some("state") => {
             let args: Vec<String> = lossy_args(std::env::args_os().skip(2));

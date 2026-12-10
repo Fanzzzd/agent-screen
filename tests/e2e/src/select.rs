@@ -127,8 +127,8 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/web/**", &[Viewer, Screenshots, Displays]),
     ("apps/macos/native/SkyLight.m", &[AgentInput, ViewerInput]),
     ("apps/macos/native/Playback.m", &[Recording]),
-    ("apps/macos/native/ProcSocket.m", &[Phones]),
     ("apps/macos/native/VideoDecoder.m", &[Phones]),
+    ("apps/macos/native/IosCapture.m", &[Phones]),
     ("apps/macos/native/AgentScreenPrivate.h", &[]),
     ("apps/macos/tests/**", &[Recording]),
     ("apps/macos/assets/**", &[]),
@@ -190,6 +190,8 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/peek.rs", &[Peek]),
     ("crates/model/src/phone.rs", &[Phones]),
     ("crates/model/src/phone_tree.rs", &[Phones]),
+    ("crates/model/src/remote_phone.rs", &[Phones]),
+    ("crates/model/src/wda.rs", &[Phones]),
     (
         "crates/model/src/physical_display.rs",
         &[Displays, InputQueue],

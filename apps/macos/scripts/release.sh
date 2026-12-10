@@ -33,7 +33,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-target="$(cd ../.. && pwd)/target"
+ROOT="$(cd ../.. && pwd)"
+target="$ROOT/target"
 channel="${AGENTSCREEN_CHANNEL:-stable}"
 case "$channel" in
   stable)
@@ -65,21 +66,30 @@ profile="${NOTARY_PROFILE:-agent-screen}"
 # The macOS the app needs: bundle.sh builds for it, and the appcast tells
 # older Macs to skip the update.
 minimum="$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" resources/Info.plist)"
+if [[ -z "$minimum" ]]; then
+  echo "error: resources/Info.plist has no LSMinimumSystemVersion" >&2
+  exit 1
+fi
 export MACOSX_DEPLOYMENT_TARGET="$minimum"
 
-identity="${AGENTSCREEN_SIGN_IDENTITY:-$(security find-identity -v -p codesigning |
-  awk -F'"' 'index($2, "Developer ID Application") == 1 { print $2; exit }')}"
-if [[ -z "$identity" ]]; then
+if [[ -n "${AGENTSCREEN_SIGN_IDENTITY:-}" ]]; then
+  identity="$AGENTSCREEN_SIGN_IDENTITY"
+else
+  identities="$(security find-identity -v -p codesigning)"
+  identity="$(awk -F'"' 'index($2, "Developer ID Application") == 1 { print $2; exit }' <<<"$identities")"
+fi
+if [[ -z "$identity" || "$identity" == "-" ]]; then
   echo "error: no Developer ID Application identity; notarization needs one" >&2
   exit 1
 fi
+echo "release.sh: signing with identity: $identity"
 
 if [[ -n "${NOTARY_KEY_ID:-}" ]]; then
   notary=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER")
 else
   notary=(--keychain-profile "$profile")
 fi
-if [[ "${NOTARIZE:-1}" != 0 ]] && ! check="$(xcrun notarytool history "${notary[@]}" 2>&1 >/dev/null)"; then
+if [[ "${NOTARIZE:-1}" != 0 ]] && ! check="$(xcrun notarytool history "${notary[@]}" 2>&1)"; then
   echo "error: notarytool refused the credentials; see the top of $0" >&2
   # notarytool's own message says why: a revoked key, an expired
   # membership, or an agreement waiting in App Store Connect.
@@ -87,14 +97,37 @@ if [[ "${NOTARIZE:-1}" != 0 ]] && ! check="$(xcrun notarytool history "${notary[
   exit 1
 fi
 
-AGENTSCREEN_SIGN_IDENTITY="$identity" scripts/bundle.sh release >/dev/null
+AGENTSCREEN_LOCAL_INSTALL=0 \
+AGENTSCREEN_REQUIRE_SIGNING=1 \
+AGENTSCREEN_SIGN_IDENTITY="$identity" \
+scripts/bundle.sh release
 app="$target/Agent Screen.app"
 plist="$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $bundle_version" "$plist"
+plutil -lint "$plist"
+# Ensure production release bundles always ship with Sparkle intact.
+if [[ ! -d "$app/Contents/Frameworks/Sparkle.framework" ]]; then
+  echo "error: release bundle is missing Sparkle.framework" >&2
+  exit 1
+fi
+if [[ "$(plutil -extract SUEnableAutomaticChecks raw "$plist")" != true ]] ||
+   [[ "$(plutil -extract SUAutomaticallyUpdate raw "$plist")" != true ]] ||
+   [[ -z "$(plutil -extract SUFeedURL raw "$plist")" ]]; then
+  echo "error: release bundle Info.plist is missing production Sparkle configuration" >&2
+  exit 1
+fi
 # Notarization wants the hardened runtime and a secure timestamp.
-codesign --force --options runtime --timestamp --sign "$identity" "$app" 2>/dev/null
-codesign --verify --strict "$app"
+codesign --force --options runtime --timestamp --entitlements "$ROOT/apps/macos/resources/AgentScreen.entitlements" --sign "$identity" "$app"
+codesign --verify --deep --strict "$app"
+codesign --verify --strict "$app/Contents/MacOS/agent-screen-colorsync"
+codesign --verify --strict "$app/Contents/MacOS/adb"
+entitlements_xml="$(codesign -d --entitlements - --xml "$app")"
+cam_entitlement="$(printf '%s' "$entitlements_xml" | plutil -extract 'com\.apple\.security\.device\.camera' raw -)"
+if [[ "$cam_entitlement" != true ]]; then
+  echo "error: release bundle is missing com.apple.security.device.camera=true entitlement (got '$cam_entitlement')" >&2
+  exit 1
+fi
 
 dmg="$target/AgentScreen-$version.dmg"
 stage="$(mktemp -d)"

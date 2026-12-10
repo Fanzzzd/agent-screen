@@ -834,8 +834,8 @@ fn phone_tile(
     let group = format!("phone-tile-{phone_id}");
     let label = phone.label();
     let platform = t(
-        phone.info.platform.display_name_en(),
-        phone.info.platform.display_name_zh(),
+        phone.info.platform_label_en(),
+        phone.info.platform_label_zh(),
     );
     let (status_text, status_color) = if phone.takeover {
         (
@@ -889,12 +889,12 @@ fn phone_tile(
         ),
     );
     let picture = match frame {
-        Some(frame) => div()
+        Some(frame) if phone.info.available => div()
             .size_full()
             .child(surface(frame).object_fit(ObjectFit::Contain).size_full())
             .child(theme::round_corners(radius, theme.card))
             .into_any_element(),
-        None => div()
+        _ => div()
             .size_full()
             .bg(theme.screen_empty)
             .flex()

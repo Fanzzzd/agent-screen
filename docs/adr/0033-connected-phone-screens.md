@@ -24,7 +24,7 @@ A phone is a display an agent attaches to, as a User Display is. `DisplayKind` g
 
 ### Handles and registry
 
-Phones live in their own registry, `Core.phones` (`agent_screen_model::phone::Phones`), keyed by a stable `PhoneId` (`android:<serial>`, `ios-usb:<udid>`, `ios-mirroring:<id>`, `ios-sim:<udid>`). They never enter `Displays`, so ColorSync serials, parking, Spares, AeroSpace isolation, Review and window ownership never see them. Each phone gets a display handle from `PHONE_HANDLE_BASE` (`0x7E00_0000`) on first use, stable for the app's run, so a phone unplugged and plugged back keeps its `display_id`. The control seam routes a `displayId` to the phone when it is a phone handle and no real display has that id, before any window, menu or pop-up handling.
+Phones live in their own registry, `Core.phones` (`agent_screen_model::phone::Phones`), keyed by a stable `PhoneId` (`android:<serial>`, `ios-usb:<udid>`, `ios-mirror:<id>`, `ios-sim:<udid>`). They never enter `Displays`, so ColorSync serials, parking, Spares, AeroSpace isolation, Review and window ownership never see them. Each phone gets a display handle from `PHONE_HANDLE_BASE` (`0x7E00_0000`) on first use, stable for the app's run, so a phone unplugged and plugged back keeps its `display_id`. The control seam routes a `displayId` to the phone when it is a phone handle and no real display has that id, before any window, menu or pop-up handling.
 
 An iPhone on USB and in iPhone Mirroring is two entries in the registry, one physical phone (#378). iPhone Mirroring names no device, so `phone::mirrored_usb` pairs them by the name in the Mirroring window's title when it carries one, and otherwise when exactly one iPhone is on USB (iPads, reported as iPadOS, never pair). Peek and the Viewer's phone list use `Phones::shown`, which hides one of a pair (`phone::hidden_duplicates`): the one an Agent Session uses shows, then USB while WebDriverAgent answers, then iPhone Mirroring while its window is open, then USB. Agents keep both: `use_display` with `phone` counts the pair once for `"any"`, a name or several matches, either is reachable by its id or platform, and the `phones` list names the other entry in `samePhoneAs`.
 
@@ -32,8 +32,8 @@ An iPhone on USB and in iPhone Mirroring is two entries in the registry, one phy
 
 | Backend | Phones | Discovery | Capture | Input | Element tree |
 | --- | --- | --- | --- | --- | --- |
-| ADB | Android devices (USB, wireless) and emulators | `adb devices -l` | `adb exec-out screencap -p` | `adb shell input`, `am`, `monkey` | `uiautomator dump` |
-| WebDriverAgent | iPhones and iPads over USB | `idevice_id -l`, `ideviceinfo` | WDA `/screenshot` over a managed `iproxy` | WDA touch, keys and apps | WDA `/source` |
+| ADB | Android devices (USB, wireless, EraMesh / Tailscale) and emulators | bundled or system `adb devices -l` + saved remote endpoints | `scrcpy-server` H.264 / `adb exec-out screencap -p` | `scrcpy-server` touch, keys & `SET_CLIPBOARD` paste; `adb shell` fallback | `uiautomator dump` |
+| WebDriverAgent | iPhones and iPads over USB or remote TCP (EraMesh / Tailscale) | `idevice` `/var/run/usbmuxd` + `lockdownd` + saved remote endpoints | WDA MJPEG / `/screenshot` via `idevice` `IdeviceProvider` | `idevice::services::wda::WdaClient` touch, keys, apps (`installation_proxy`) | WDA `/source` |
 | iPhone Mirroring | An iPhone through macOS Continuity | the `com.apple.ScreenContinuity` window | ScreenCaptureKit window capture | SkyLight events posted to its process (ADR 0001) | none |
 | Xcode Simulator | Booted iOS Simulators | `xcrun simctl list devices booted -j` | `xcrun simctl io screenshot` | SkyLight events posted to `Simulator.app`; `simctl` for apps and URLs | none |
 
@@ -53,9 +53,13 @@ iPhone Mirroring and Simulator windows sit on the user's screen, so an agent's i
 
 A phone's Help Request and Control Request reach the user as a display's do. `request_help` opens a Help Request without a Takeover. The Help Card shows it with the phone's picture, which opens the Viewer, and Take Over (the Viewer, in a Takeover), Continue (the agent goes on) or Later (the card steps aside until the agent asks again). The card steps aside while the Viewer shows that phone, whose Take Over then stands out, and during a Takeover, which answers the request when the user hands back. `request_control` during a Takeover shows the Control Request card, beside the Viewer too, with Let It Continue or Keep Control. Phone Access Requests come first, then Control, then Help, after any display's card. Phones carry no Reply or Give a Window answers.
 
-### Tunnels
+### USB transports, remote mesh devices, and bundled helpers
 
-A USB iPhone's `iproxy` tunnels start on demand: when an agent uses the phone, or Peek, the Viewer or the Help Card shows it. They stop when the phone goes away, when Agent Screen quits, or when no Agent Session uses the phone and nothing shows it: an agent's session ending while the user watches the phone leaves the tunnel to the Viewer, and closing the Viewer stops it a moment later. Each instance lists the tunnels it started in `iproxy[-<instance>].pids` under its support folder, and a launch stops the listed ones a run left orphaned when it ended without quitting (killed, crashed or replaced by an install).
+Physical USB iPhones use the pure-Rust [`idevice`](https://github.com/jkcoxson/idevice) library (`apps/macos/src/phone/ios_usb.rs`): `UsbmuxdConnection` and `LockdownClient` handle discovery, `WdaClient` and `IdeviceProvider` drive WDA HTTP (port 8100) and MJPEG (port 9100) directly without `libimobiledevice` or `iproxy`, and `InstallationProxyClient` + `XCUITestService` launch any already-installed `WebDriverAgentRunner` directly over iOS 17+ userspace RSD or iOS 11-16 lockdown with zero Xcode required at launch time. When WDA is not installed yet (or a 7-day profile expires), `apps/macos/src/phone/wda.rs` falls back to one-click download, signing, and build via Xcode. One-shot startup cleanup still reaps any orphaned `iproxy` left in `iproxy[-<instance>].pids` by earlier versions of Agent Screen.
+
+Remote phones reachable over **EraMesh** (Mesh LAN IPs or member service forwards like `adb@pixel` / `wda@mac`) or **Tailscale** (`100.x.y.z` / `*.ts.net`) are configured in Add Device and persisted in `crates/store` (`remote-phones`, ADR 0035). Remote Android devices connect via `adb connect` and inherit full `scrcpy` streaming and input; remote iPhones use `TcpWdaProvider` over the same `WdaClient` and MJPEG pipeline. `AgentScreen share-ios` bridges a local USB iPhone's WDA HTTP and MJPEG ports onto loopback (`127.0.0.1`, ready for `eramesh export set`) or an explicit EraMesh/Tailscale address.
+
+Android USB and wireless connections bundle `adb` inside `Agent Screen.app/Contents/MacOS/adb` alongside `scrcpy-server` (preferring an existing system `adb` when present so port 5037 never conflicts with Android Studio or Homebrew), and inject Unicode/Chinese text over `scrcpy-server`'s `SET_CLIPBOARD(paste = true)` message without switching the phone's keyboard.
 
 ## Considered options
 

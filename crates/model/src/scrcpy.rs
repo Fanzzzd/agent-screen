@@ -23,9 +23,23 @@ const PTS_MASK: u64 = FLAG_KEY_FRAME - 1;
 /// The longest text one `INJECT_TEXT` message carries, in UTF-8 bytes.
 pub const INJECT_TEXT_MAX_LEN: usize = 300;
 
+/// The longest text one `SET_CLIPBOARD` message carries, in UTF-8 bytes
+/// (`SC_CONTROL_MSG_CLIPBOARD_TEXT_MAX_LENGTH = (1 << 18) - 14`).
+pub const SET_CLIPBOARD_MAX_LEN: usize = (1 << 18) - 14;
+
+/// Safe per-chunk ceiling for `SET_CLIPBOARD` pastes, in UTF-8 bytes. Keeping
+/// each write well under the 256 KiB wire maximum avoids tripping the control
+/// socket write timeout over high-latency Wi-Fi or mesh links.
+pub const SET_CLIPBOARD_CHUNK_LEN: usize = 32 * 1024;
+
+/// `ControlMessage.SEQUENCE_INVALID`: tell scrcpy-server no clipboard ack is
+/// requested.
+pub const CLIPBOARD_SEQUENCE_INVALID: u64 = 0;
+
 /// Pointer ids the client reserves (`control_msg.h`).
 pub const POINTER_ID_MOUSE: u64 = u64::MAX;
 pub const POINTER_ID_GENERIC_FINGER: u64 = u64::MAX - 1;
+pub const POINTER_ID_VIRTUAL_FINGER: u64 = u64::MAX - 2;
 
 /// One parsed 12-byte header of the video stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +71,7 @@ pub fn parse_header(h: &[u8; HEADER_LEN]) -> Header {
             client_resized: h[3] & 1 != 0,
         };
     }
-    let pts_flags = u64::from_be_bytes(h[0..8].try_into().unwrap_or([0; 8]));
+    let pts_flags = be64(&h[0..8]);
     let config = pts_flags & FLAG_CONFIG != 0;
     Header::Packet {
         pts: (!config).then_some(pts_flags & PTS_MASK),
@@ -78,9 +92,14 @@ fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
+fn be64(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
 // MARK: H.264 framing
 
 /// H.264 NAL unit types the client handles.
+pub const NAL_IDR: u8 = 5;
 pub const NAL_SPS: u8 = 7;
 pub const NAL_PPS: u8 = 8;
 pub const NAL_AUD: u8 = 9;
@@ -90,30 +109,52 @@ pub fn nal_type(nal: &[u8]) -> Option<u8> {
     nal.first().map(|b| b & 0x1f)
 }
 
-/// Split an Annex B byte stream at its `00 00 01` / `00 00 00 01` start
-/// codes. Bytes before the first start code and empty units are dropped;
-/// trailing zero bytes of each unit belong to the next start code.
-pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
+/// Visit each non-empty NAL unit in an Annex B byte stream split at `00 00 01`
+/// or `00 00 00 01` start codes without allocating an index vector. Bytes
+/// before the first start code and empty units are dropped; trailing zero bytes
+/// of each unit belong to the next start code.
+fn for_each_annex_b_nal<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8])) {
     let mut i = 0;
+    let mut body = loop {
+        if i + 3 > data.len() {
+            return;
+        }
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            break i + 3;
+        }
+        i += 1;
+    };
+    i = body;
     while i + 3 <= data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push((i, i + 3));
-            i += 3;
+            let mut end = i;
+            while end > body && data[end - 1] == 0 {
+                end -= 1;
+            }
+            if end > body {
+                f(&data[body..end]);
+            }
+            body = i + 3;
+            i = body;
         } else {
             i += 1;
         }
     }
-    let mut units = Vec::with_capacity(starts.len());
-    for (n, &(_, body)) in starts.iter().enumerate() {
-        let mut end = starts.get(n + 1).map_or(data.len(), |&(code, _)| code);
-        while end > body && data[end - 1] == 0 {
-            end -= 1;
-        }
-        if end > body {
-            units.push(&data[body..end]);
-        }
+    let mut end = data.len();
+    while end > body && data[end - 1] == 0 {
+        end -= 1;
     }
+    if end > body {
+        f(&data[body..end]);
+    }
+}
+
+/// Split an Annex B byte stream at its `00 00 01` / `00 00 00 01` start
+/// codes. Bytes before the first start code and empty units are dropped;
+/// trailing zero bytes of each unit belong to the next start code.
+pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
+    let mut units = Vec::new();
+    for_each_annex_b_nal(data, |nal| units.push(nal));
     units
 }
 
@@ -131,20 +172,189 @@ pub fn parameter_sets(data: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((sps?, pps?))
 }
 
+/// Whether an Annex B packet carries an H.264 IDR (key frame) slice.
+pub fn contains_idr(data: &[u8]) -> bool {
+    split_annex_b(data)
+        .into_iter()
+        .any(|nal| nal_type(nal) == Some(NAL_IDR))
+}
+
+/// Accumulates H.264 SPS and PPS across Annex B packets (some hardware encoders
+/// deliver SPS and PPS in separate config packets) and resets on a new
+/// `Header::Session` so stale parameter sets from a prior orientation are never
+/// mixed with new ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParameterSets {
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl ParameterSets {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear cached SPS and PPS at the start of a new capture session.
+    pub fn reset(&mut self) {
+        self.sps = None;
+        self.pps = None;
+    }
+
+    /// Inspect an Annex B packet for SPS/PPS NAL units. Returns `Some((sps, pps))`
+    /// whenever the packet carried at least one parameter set and both SPS and PPS
+    /// are now available.
+    pub fn update(&mut self, data: &[u8]) -> Option<(&[u8], &[u8])> {
+        let mut saw_param = false;
+        for nal in split_annex_b(data) {
+            match nal_type(nal) {
+                Some(NAL_SPS) => {
+                    self.sps = Some(nal.to_vec());
+                    saw_param = true;
+                }
+                Some(NAL_PPS) => {
+                    self.pps = Some(nal.to_vec());
+                    saw_param = true;
+                }
+                _ => {}
+            }
+        }
+        if !saw_param {
+            return None;
+        }
+        self.pair()
+    }
+
+    /// Return the currently cached `(sps, pps)` pair, if both are known.
+    pub fn pair(&self) -> Option<(&[u8], &[u8])> {
+        Some((self.sps.as_deref()?, self.pps.as_deref()?))
+    }
+}
+
+/// Decision for the next non-config H.264 packet while resynchronizing after a
+/// decoder reset or `Header::Session`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResyncAction {
+    /// Feed this packet to the decoder.
+    Decode,
+    /// Drop this buffered non-key frame while waiting for the fresh IDR frame.
+    Skip,
+    /// Too many non-key frames arrived without an IDR; surface a stream error.
+    Exhausted,
+}
+
+/// Gate that skips buffered non-key frames after `kVTInvalidSessionErr`,
+/// `reset_video()`, or a new `Header::Session` until a key frame arrives
+/// (bounded by `max_skip` so a wedged encoder still triggers recovery).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyframeResync {
+    awaiting: bool,
+    skipped: u32,
+    max_skip: u32,
+}
+
+impl Default for KeyframeResync {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_SKIP)
+    }
+}
+
+impl KeyframeResync {
+    /// ~2 seconds of buffered 60 FPS P-frames before declaring the encoder wedged.
+    pub const DEFAULT_MAX_SKIP: u32 = 120;
+
+    pub const fn new(max_skip: u32) -> Self {
+        Self {
+            awaiting: false,
+            skipped: 0,
+            max_skip,
+        }
+    }
+
+    /// Arm the gate so buffered P-frames are skipped until the next key frame.
+    pub fn arm(&mut self) {
+        self.awaiting = true;
+        self.skipped = 0;
+    }
+
+    pub const fn is_awaiting(&self) -> bool {
+        self.awaiting
+    }
+
+    pub const fn skipped(&self) -> u32 {
+        self.skipped
+    }
+
+    /// Advance the gate with the next non-config media packet.
+    pub fn on_packet(&mut self, key_frame: bool) -> ResyncAction {
+        if !self.awaiting {
+            return ResyncAction::Decode;
+        }
+        if key_frame {
+            self.awaiting = false;
+            self.skipped = 0;
+            return ResyncAction::Decode;
+        }
+        self.skipped = self.skipped.saturating_add(1);
+        if self.skipped > self.max_skip {
+            self.awaiting = false;
+            return ResyncAction::Exhausted;
+        }
+        ResyncAction::Skip
+    }
+}
+
 /// Re-frame an Annex B packet as AVCC (each unit prefixed with its 4-byte
 /// big-endian length), the form a `CMSampleBuffer` carries. Parameter sets
 /// and access unit delimiters stay out: the format description holds the
 /// former, and VideoToolbox needs neither in a sample.
 pub fn annex_b_to_avcc(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 16);
-    for nal in split_annex_b(data) {
-        if matches!(nal_type(nal), Some(NAL_SPS | NAL_PPS | NAL_AUD)) {
-            continue;
+    for_each_annex_b_nal(data, |nal| {
+        if !matches!(nal_type(nal), Some(NAL_SPS | NAL_PPS | NAL_AUD)) {
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
         }
-        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-        out.extend_from_slice(nal);
-    }
+    });
     out
+}
+
+/// Single-pass Annex B frame parser: updates `param_sets` (SPS/PPS), checks
+/// for H.264 IDR slices, and writes length-prefixed AVCC media NAL units into
+/// `avcc_out` while reusing `avcc_out`'s buffer allocation.
+///
+/// Returns `(param_changed, is_idr)` where `param_changed` is `true` when SPS
+/// or PPS changed in `packet` and both SPS and PPS are now available.
+pub fn parse_annex_b_frame_into(
+    param_sets: &mut ParameterSets,
+    packet: &[u8],
+    avcc_out: &mut Vec<u8>,
+) -> (bool, bool) {
+    avcc_out.clear();
+    let mut param_updated = false;
+    let mut is_idr = false;
+    for_each_annex_b_nal(packet, |nal| match nal_type(nal) {
+        Some(NAL_SPS) => {
+            if param_sets.sps.as_deref() != Some(nal) {
+                param_sets.sps = Some(nal.to_vec());
+                param_updated = true;
+            }
+        }
+        Some(NAL_PPS) => {
+            if param_sets.pps.as_deref() != Some(nal) {
+                param_sets.pps = Some(nal.to_vec());
+                param_updated = true;
+            }
+        }
+        Some(NAL_AUD) => {}
+        other => {
+            if other == Some(NAL_IDR) {
+                is_idr = true;
+            }
+            avcc_out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            avcc_out.extend_from_slice(nal);
+        }
+    });
+    (param_updated && param_sets.pair().is_some(), is_idr)
 }
 
 // MARK: Control messages
@@ -154,6 +364,7 @@ const MSG_INJECT_TEXT: u8 = 1;
 const MSG_INJECT_TOUCH_EVENT: u8 = 2;
 const MSG_INJECT_SCROLL_EVENT: u8 = 3;
 const MSG_BACK_OR_SCREEN_ON: u8 = 4;
+const MSG_SET_CLIPBOARD: u8 = 9;
 const MSG_RESET_VIDEO: u8 = 17;
 
 /// `AMOTION_EVENT_ACTION_*` values a touch carries.
@@ -263,10 +474,159 @@ pub fn back_or_screen_on(action: KeyAction) -> Vec<u8> {
     vec![MSG_BACK_OR_SCREEN_ON, action as u8]
 }
 
+/// `SET_CLIPBOARD`: 1-byte type (9), 8-byte BE sequence, 1-byte paste flag,
+/// 4-byte BE UTF-8 length, and up to [`SET_CLIPBOARD_MAX_LEN`] bytes of UTF-8,
+/// cut on a character boundary as `sc_control_msg_serialize` does.
+/// With `paste = true`, `scrcpy-server` sets the Android clipboard through
+/// Binder and injects `KEYCODE_PASTE` on Android 7.0+ without touching the
+/// user's active IME.
+pub fn set_clipboard(sequence: u64, paste: bool, text: &str) -> Vec<u8> {
+    let text = &text[..utf8_truncation_index(text, SET_CLIPBOARD_MAX_LEN)];
+    let mut buf = Vec::with_capacity(14 + text.len());
+    buf.push(MSG_SET_CLIPBOARD);
+    buf.extend_from_slice(&sequence.to_be_bytes());
+    buf.push(u8::from(paste));
+    buf.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    buf.extend_from_slice(text.as_bytes());
+    buf
+}
+
+/// Validate that `text` contains no unsupported control characters (allowing
+/// `\r`, `\n`, and `\t`) before dispatching a `SET_CLIPBOARD` paste.
+pub fn validate_clipboard_text(text: &str) -> Result<(), String> {
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\r' && c != '\n' && c != '\t')
+    {
+        return Err("text has control characters that cannot be typed on the phone".into());
+    }
+    Ok(())
+}
+
+/// Normalize and validate arbitrary UTF-8 text (including Chinese, emoji, and
+/// multiline text) for `SET_CLIPBOARD` paste, splitting across UTF-8 character
+/// boundaries into [`SET_CLIPBOARD_CHUNK_LEN`] chunks.
+pub fn clipboard_text_chunks(text: &str) -> Result<Vec<String>, String> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    validate_clipboard_text(text)?;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut rest = normalized.as_str();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let cut = utf8_truncation_index(rest, SET_CLIPBOARD_CHUNK_LEN).max(1);
+        let cut = (cut..=rest.len())
+            .find(|&i| rest.is_char_boundary(i))
+            .unwrap_or(rest.len());
+        out.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    Ok(out)
+}
+
 /// `RESET_VIDEO`: 1 byte. The server restarts its encoder, which opens with
 /// a fresh config packet and key frame.
 pub fn reset_video() -> Vec<u8> {
     vec![MSG_RESET_VIDEO]
+}
+
+// MARK: Device messages (server -> client on control socket)
+
+pub const DEVICE_MSG_TYPE_CLIPBOARD: u8 = 0;
+pub const DEVICE_MSG_TYPE_ACK_CLIPBOARD: u8 = 1;
+pub const DEVICE_MSG_TYPE_UHID_OUTPUT: u8 = 2;
+
+/// Maximum payload length for a device message (`SC_DEVICE_MSG_MAX_SIZE`).
+pub const DEVICE_MSG_MAX_SIZE: usize = 1 << 18;
+
+/// One device message sent by `scrcpy-server` over the control socket
+/// (`app/src/device_msg.c`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceMsg {
+    /// Type 0: clipboard text sent by the device.
+    Clipboard(String),
+    /// Type 1: server completed `SET_CLIPBOARD` for `sequence`.
+    AckClipboard(u64),
+    /// Type 2: UHID output report.
+    UhidOutput { id: u16, data: Vec<u8> },
+}
+
+/// Outcome of decoding one device message from the start of a byte stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceMsgParse {
+    Message { msg: DeviceMsg, consumed: usize },
+    Incomplete,
+    Invalid(String),
+}
+
+/// Deserialize one server-to-client device message from the front of `buf`.
+pub fn deserialize_device_msg(buf: &[u8]) -> DeviceMsgParse {
+    if buf.is_empty() {
+        return DeviceMsgParse::Incomplete;
+    }
+    match buf[0] {
+        DEVICE_MSG_TYPE_CLIPBOARD => {
+            if buf.len() < 5 {
+                return DeviceMsgParse::Incomplete;
+            }
+            let len = be32(&buf[1..5]) as usize;
+            if len > DEVICE_MSG_MAX_SIZE {
+                return DeviceMsgParse::Invalid(format!(
+                    "clipboard device message too large ({len} bytes)"
+                ));
+            }
+            let total = 5 + len;
+            if buf.len() < total {
+                return DeviceMsgParse::Incomplete;
+            }
+            let text = String::from_utf8_lossy(&buf[5..total]).into_owned();
+            DeviceMsgParse::Message {
+                msg: DeviceMsg::Clipboard(text),
+                consumed: total,
+            }
+        }
+        DEVICE_MSG_TYPE_ACK_CLIPBOARD => {
+            if buf.len() < 9 {
+                return DeviceMsgParse::Incomplete;
+            }
+            let seq = be64(&buf[1..9]);
+            DeviceMsgParse::Message {
+                msg: DeviceMsg::AckClipboard(seq),
+                consumed: 9,
+            }
+        }
+        DEVICE_MSG_TYPE_UHID_OUTPUT => {
+            if buf.len() < 5 {
+                return DeviceMsgParse::Incomplete;
+            }
+            let id = u16::from_be_bytes([buf[1], buf[2]]);
+            let size = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+            let total = 5 + size;
+            if buf.len() < total {
+                return DeviceMsgParse::Incomplete;
+            }
+            DeviceMsgParse::Message {
+                msg: DeviceMsg::UhidOutput {
+                    id,
+                    data: buf[5..total].to_vec(),
+                },
+                consumed: total,
+            }
+        }
+        other => DeviceMsgParse::Invalid(format!("unknown scrcpy device message type {other}")),
+    }
+}
+
+/// Deserialize an `ACK_CLIPBOARD` message (type `1` + 8-byte BE sequence).
+pub fn deserialize_ack_clipboard(buf: &[u8]) -> Option<u64> {
+    match deserialize_device_msg(buf) {
+        DeviceMsgParse::Message {
+            msg: DeviceMsg::AckClipboard(seq),
+            ..
+        } => Some(seq),
+        _ => None,
+    }
 }
 
 /// `sc_str_utf8_truncation_index`: the largest byte index `<= max_len`
@@ -299,12 +659,11 @@ pub fn text_chunks(text: &str) -> Vec<&str> {
 
 /// Whether the server can type `text` with `INJECT_TEXT`. It turns each
 /// character into key events through the virtual keyboard's character map,
-/// which only knows ASCII; other characters would be dropped one by one.
+/// which only knows printable ASCII (`\n` and `\t` inject `KEYCODE_ENTER` /
+/// `KEYCODE_TAB`, submitting forms or moving focus, so they go through
+/// clipboard paste instead).
 pub fn injectable_text(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_graphic() || c == ' ' || c == '\n' || c == '\t')
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
 }
 
 /// Map a point in the phone's screen pixels (`source`, which may name the
@@ -355,6 +714,7 @@ pub fn server_args(scid: u32, max_size: u32, bit_rate: u32) -> Vec<String> {
         format!("video_bit_rate={bit_rate}"),
         "audio=false".into(),
         "video_codec=h264".into(),
+        "video_codec_options=i-frame-interval=2,max-bframes=0,priority=0".into(),
         format!("max_size={max_size}"),
         "max_fps=60".into(),
         "tunnel_forward=true".into(),
@@ -574,7 +934,9 @@ mod tests {
 
     #[test]
     fn only_ascii_text_is_injectable() {
-        assert!(injectable_text("Hello, 100% sure!\n"));
+        assert!(injectable_text("Hello, 100% sure!"));
+        assert!(!injectable_text("Hello\nworld"));
+        assert!(!injectable_text("col1\tcol2"));
         assert!(!injectable_text("你好"));
         assert!(!injectable_text("café"));
         assert!(!injectable_text("\u{1b}"));
@@ -618,10 +980,214 @@ mod tests {
     }
 
     #[test]
+    fn set_clipboard_matches_control_msg_c_and_handles_unicode() {
+        let msg = set_clipboard(0, true, "你好!");
+        let expected_text = "你好!".as_bytes();
+        assert_eq!(msg.len(), 14 + expected_text.len());
+        assert_eq!(msg[0], 9);
+        assert_eq!(&msg[1..9], &0u64.to_be_bytes());
+        assert_eq!(msg[9], 1);
+        assert_eq!(&msg[10..14], &(expected_text.len() as u32).to_be_bytes());
+        assert_eq!(&msg[14..], expected_text);
+
+        assert_eq!(
+            clipboard_text_chunks("你好\r\n世界\r第二行\t🎉").unwrap(),
+            vec!["你好\n世界\n第二行\t🎉".to_string()]
+        );
+        assert!(validate_clipboard_text("你好\r\n世界\t🎉").is_ok());
+        assert!(validate_clipboard_text("bad\u{0}nul").is_err());
+        assert!(clipboard_text_chunks("bad\u{0}nul").is_err());
+        assert!(clipboard_text_chunks("bad\u{1b}esc").is_err());
+
+        // Chunks stay within SET_CLIPBOARD_CHUNK_LEN (32 KiB) on UTF-8 boundaries.
+        let big = "你".repeat(12_000); // 36,000 bytes
+        let chunks = clipboard_text_chunks(&big).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| c.len() <= SET_CLIPBOARD_CHUNK_LEN));
+        assert_eq!(chunks.concat(), big);
+    }
+
+    #[test]
+    fn deserialize_ack_clipboard() {
+        let mut ack = vec![DEVICE_MSG_TYPE_ACK_CLIPBOARD];
+        ack.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+        assert_eq!(
+            super::deserialize_ack_clipboard(&ack),
+            Some(0x0102_0304_0506_0708)
+        );
+        assert_eq!(
+            deserialize_device_msg(&ack),
+            DeviceMsgParse::Message {
+                msg: DeviceMsg::AckClipboard(0x0102_0304_0506_0708),
+                consumed: 9,
+            }
+        );
+        // Truncated ACK is incomplete.
+        assert_eq!(
+            deserialize_device_msg(&ack[..8]),
+            DeviceMsgParse::Incomplete
+        );
+        assert_eq!(super::deserialize_ack_clipboard(&ack[..8]), None);
+
+        // Clipboard device message (type 0) followed by ACK_CLIPBOARD in one buffer.
+        let mut stream = vec![DEVICE_MSG_TYPE_CLIPBOARD];
+        let payload = "hello 世界".as_bytes();
+        stream.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        stream.extend_from_slice(payload);
+        stream.extend_from_slice(&ack);
+        let first = deserialize_device_msg(&stream);
+        assert_eq!(
+            first,
+            DeviceMsgParse::Message {
+                msg: DeviceMsg::Clipboard("hello 世界".into()),
+                consumed: 5 + payload.len(),
+            }
+        );
+        let second = deserialize_device_msg(&stream[5 + payload.len()..]);
+        assert_eq!(
+            second,
+            DeviceMsgParse::Message {
+                msg: DeviceMsg::AckClipboard(0x0102_0304_0506_0708),
+                consumed: 9,
+            }
+        );
+
+        // Unknown type or oversized clipboard payload is invalid.
+        assert!(matches!(
+            deserialize_device_msg(&[99]),
+            DeviceMsgParse::Invalid(_)
+        ));
+        let mut huge = vec![DEVICE_MSG_TYPE_CLIPBOARD];
+        huge.extend_from_slice(&((DEVICE_MSG_MAX_SIZE as u32) + 1).to_be_bytes());
+        assert!(matches!(
+            deserialize_device_msg(&huge),
+            DeviceMsgParse::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn parameter_sets_merge_across_packets_and_reset_on_session() {
+        let sps_pkt = &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f];
+        let pps_pkt = &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80];
+        let sps2_pkt = &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28];
+        let pps2_pkt = &[0, 0, 0, 1, 0x68, 0xee, 0x38, 0x80];
+        let p_frame = &[0, 0, 0, 1, 0x41, 0x9a, 0x01];
+
+        let mut sets = ParameterSets::new();
+        // Split SPS then PPS across two config packets.
+        assert_eq!(sets.update(sps_pkt), None);
+        assert_eq!(
+            sets.update(pps_pkt),
+            Some((&[0x67, 0x42, 0x00, 0x1f][..], &[0x68, 0xce, 0x3c, 0x80][..]))
+        );
+        // Non-parameter packet does not trigger reconfigure.
+        assert_eq!(sets.update(p_frame), None);
+
+        // New Header::Session clears cached sets so old SPS never pairs with new PPS.
+        sets.reset();
+        assert_eq!(sets.pair(), None);
+        assert_eq!(sets.update(pps2_pkt), None);
+        assert_eq!(
+            sets.update(sps2_pkt),
+            Some((&[0x67, 0x64, 0x00, 0x28][..], &[0x68, 0xee, 0x38, 0x80][..]))
+        );
+    }
+
+    #[test]
+    fn keyframe_resync_skips_buffered_p_frames_until_idr_or_cap() {
+        let mut resync = KeyframeResync::new(3);
+        assert_eq!(resync.on_packet(false), ResyncAction::Decode);
+
+        // Arm after kVTInvalidSessionErr or reset_video(): skip buffered P-frames.
+        resync.arm();
+        assert!(resync.is_awaiting());
+        assert_eq!(resync.on_packet(false), ResyncAction::Skip);
+        assert_eq!(resync.on_packet(false), ResyncAction::Skip);
+        assert_eq!(resync.skipped(), 2);
+
+        // Fresh key frame clears the gate and decodes immediately.
+        assert_eq!(resync.on_packet(true), ResyncAction::Decode);
+        assert!(!resync.is_awaiting());
+        assert_eq!(resync.on_packet(false), ResyncAction::Decode);
+
+        // If no key frame ever arrives, bounded cap trips Exhausted.
+        resync.arm();
+        assert_eq!(resync.on_packet(false), ResyncAction::Skip);
+        assert_eq!(resync.on_packet(false), ResyncAction::Skip);
+        assert_eq!(resync.on_packet(false), ResyncAction::Skip);
+        assert_eq!(resync.on_packet(false), ResyncAction::Exhausted);
+        assert!(!resync.is_awaiting());
+
+        // IDR detection in Annex B stream.
+        assert!(contains_idr(STREAM));
+        assert!(!contains_idr(&[0, 0, 0, 1, 0x41, 0x9a]));
+    }
+
+    #[test]
+    fn single_pass_annex_b_into_updates_params_detects_idr_and_reuses_buffer() {
+        let mut sets = ParameterSets::new();
+        let mut avcc = Vec::with_capacity(128);
+        let base_ptr = avcc.as_ptr();
+        let base_cap = avcc.capacity();
+
+        // Split SPS then PPS config packets: param_changed becomes true once both exist.
+        let sps_only = &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f];
+        let pps_only = &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80];
+        assert_eq!(
+            parse_annex_b_frame_into(&mut sets, sps_only, &mut avcc),
+            (false, false)
+        );
+        assert!(avcc.is_empty());
+        assert_eq!(
+            parse_annex_b_frame_into(&mut sets, pps_only, &mut avcc),
+            (true, false)
+        );
+        assert!(avcc.is_empty());
+        assert_eq!(
+            sets.pair(),
+            Some((&[0x67, 0x42, 0x00, 0x1f][..], &[0x68, 0xce, 0x3c, 0x80][..]))
+        );
+
+        // STREAM carries identical SPS+PPS plus IDR and SEI: no param change, is_idr = true.
+        assert_eq!(
+            parse_annex_b_frame_into(&mut sets, STREAM, &mut avcc),
+            (false, true)
+        );
+        assert_eq!(avcc, annex_b_to_avcc(STREAM));
+        assert_eq!(avcc.as_ptr(), base_ptr);
+        assert_eq!(avcc.capacity(), base_cap);
+
+        // Plain P-frame with AUD: clears previous AVCC output in place with zero reallocation.
+        let p_frame = &[0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x41, 0x9a];
+        assert_eq!(
+            parse_annex_b_frame_into(&mut sets, p_frame, &mut avcc),
+            (false, false)
+        );
+        assert_eq!(avcc, vec![0, 0, 0, 2, 0x41, 0x9a]);
+        assert_eq!(avcc.as_ptr(), base_ptr);
+        assert_eq!(avcc.capacity(), base_cap);
+
+        // Changed SPS triggers param_changed = true.
+        let new_sps_and_idr = &[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        assert_eq!(
+            parse_annex_b_frame_into(&mut sets, new_sps_and_idr, &mut avcc),
+            (true, true)
+        );
+        assert_eq!(avcc, vec![0, 0, 0, 3, 0x65, 0x88, 0x84]);
+        assert_eq!(avcc.as_ptr(), base_ptr);
+    }
+
+    #[test]
     fn server_args_name_the_version_and_the_socket() {
-        let args = server_args(0x1234abcd, 1080, 4_000_000);
+        let args = server_args(0x1234abcd, 1080, 8_000_000);
         assert_eq!(args[0], "5.0.1");
         assert!(args.contains(&"scid=1234abcd".to_string()));
+        assert!(args.contains(&"video_bit_rate=8000000".to_string()));
+        assert!(args.contains(
+            &"video_codec_options=i-frame-interval=2,max-bframes=0,priority=0".to_string()
+        ));
         assert!(args.contains(&"tunnel_forward=true".to_string()));
         assert!(args.contains(&"audio=false".to_string()));
         assert_eq!(socket_name(0x1234abcd), "scrcpy_1234abcd");

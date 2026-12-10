@@ -1,110 +1,204 @@
-//! Physical iPhone/iPad over USB via WebDriverAgent (WDA / XCUITest).
+//! Physical iPhone/iPad control via WebDriverAgent (WDA / XCUITest) powered by
+//! the pure-Rust `idevice` library.
 //!
-//! Completely background: takes screenshots, reads the XCUI accessibility tree,
-//! and injects touches/swipes/keys directly over localhost HTTP/1.1 tunneled
-//! through `iproxy` without touching the Mac's mouse or keyboard.
+//! Zero external CLI dependencies (`libimobiledevice` / `iproxy` are not used):
+//! - Discovers USB devices over macOS `/var/run/usbmuxd` (`UsbmuxdConnection`)
+//!   and reads device metadata over `LockdownClient`.
+//! - Drives WDA HTTP (port 8100) and MJPEG live video (port 9100) directly
+//!   through `idevice`'s `IdeviceProvider` + `WdaClient` — for BOTH local USB
+//!   iPhones (`UsbmuxdProvider`) and remote EraMesh/Tailscale TCP WDA endpoints
+//!   (`TcpWdaProvider`).
+//! - Launches any already-installed `WebDriverAgentRunner` in pure Rust via
+//!   `InstallationProxyClient` + `XCUITestService` (iOS 17+ userspace RSD
+//!   tunnel and iOS 11-16 lockdown, zero `xcodebuild` / zero sudo).
 
 use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
 use agent_screen_model::phone::{
-    PhoneInfo, PhoneKey, PhonePlatform, TunnelRecord, allow_shared_wda_port, ios_usb_id,
-    is_leftover_tunnel, parse_tunnel_ledger, scroll_to_swipe, wda_point_scale, wda_type_timeout,
+    PhoneInfo, PhoneKey, PhonePlatform, allow_shared_wda_port, ios_usb_id, is_leftover_tunnel,
+    parse_tunnel_ledger, scroll_to_swipe, wda_type_timeout,
 };
 use agent_screen_model::phone_tree::{PhoneTree, parse_ios_xml};
-use base64::Engine;
+use agent_screen_model::remote_phone::{
+    DEFAULT_MJPEG_PORT, DEFAULT_WDA_PORT, RemoteEndpoint, RemoteIosTarget, parse_remote_ios_serial,
+};
+use agent_screen_model::wda::{
+    normalize_udid, select_installed_wda_bundle, try_parse_devicectl_devices,
+};
+use base64::Engine as _;
+use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
+use idevice::services::dvt::xctest::listener::XCUITestListener;
+use idevice::services::dvt::xctest::{TestConfig, WdaRunHandle, XCUITestService};
+use idevice::services::installation_proxy::InstallationProxyClient;
+use idevice::services::lockdown::LockdownClient;
+use idevice::services::wda::WdaPorts;
+use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice};
+use idevice::{Idevice, IdeviceError, IdeviceService, ReadWrite, pairing_file::PairingFile};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::pin::Pin;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const DEFAULT_WDA_PORT: u16 = 8100;
-const DEFAULT_MJPEG_PORT: u16 = 9100;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+const UI_TREE_TIMEOUT: Duration = Duration::from_secs(25);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEVICECTL_TIMEOUT: Duration = Duration::from_secs(4);
-const IDEVICE_TIMEOUT: Duration = Duration::from_secs(3);
-const TUNNEL_BIND_TIMEOUT: Duration = Duration::from_millis(400);
-const TUNNEL_BIND_ATTEMPTS: usize = 3;
+/// How long discovery caches a negative probe before checking again.
+const PROBE_TTL: Duration = Duration::from_secs(4);
+const FALLBACK_WARN_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_WDA_HEADER_BYTES: usize = 64 * 1024;
+const MAX_WDA_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Low-depth interactive snapshot limits so XCUICoordinate touch/swipe calls do
+/// not walk the full SpringBoard AX hierarchy (NEVER pass 0: XCTest treats 0 as
+/// unlimited).
+const SNAPSHOT_INTERACTIVE_DEPTH: i32 = 1;
+const SNAPSHOT_INTERACTIVE_CHILDREN: i32 = 1;
+/// Full-tree snapshot limits temporarily enabled only around `GET /source`.
+const SNAPSHOT_FULL_TREE_DEPTH: i32 = 50;
+const SNAPSHOT_FULL_TREE_CHILDREN: i32 = i32::MAX;
 
-unsafe extern "C" {
-    fn SSPidListensOnTcpPort(pid: i32, port: u16) -> bool;
+/// Shared Tokio runtime for `idevice` async transport and XCTest runners.
+pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("agent-screen-idevice")
+            .enable_all()
+            .build()
+            .expect("idevice tokio runtime")
+    })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ResolvedPort {
-    port: u16,
-    epoch: u64,
-    shared: bool,
+/// TCP `IdeviceProvider` for remote EraMesh/Tailscale WDA endpoints and local
+/// `AGENTSCREEN_WDA_URL` overrides.
+#[derive(Clone, Debug)]
+struct TcpWdaProvider {
+    host: String,
+    connect_timeout: Duration,
+    label: String,
 }
 
-struct Tunnel {
-    port: u16,
-    child: Child,
+impl IdeviceProvider for TcpWdaProvider {
+    fn connect(
+        &self,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+        let host = self.host.clone();
+        let label = self.label.clone();
+        let connect_timeout = self.connect_timeout;
+        Box::pin(async move {
+            let stream =
+                crate::phone::remote::connect_tcp_maybe_proxy(&host, port, connect_timeout)
+                    .await
+                    .map_err(|msg| IdeviceError::Socket(io::Error::other(msg)))?;
+            Ok(Idevice::new(Box::new(stream), label))
+        })
+    }
+
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn get_pairing_file(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+        Box::pin(async { Err(IdeviceError::NoEstablishedConnection) })
+    }
+}
+
+/// Endpoint addressing a specific iOS device's WDA server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WdaRoute {
+    /// Direct `/var/run/usbmuxd` connection bound to this exact UDID.
+    Usbmux { device_port: u16 },
+    /// Remote TCP WDA endpoint over EraMesh, Tailscale, or LAN.
+    RemoteTcp { http_port: u16, mjpeg_port: u16 },
+    /// Localhost TCP override (`AGENTSCREEN_WDA_URL` / `AGENTSCREEN_WDA_MJPEG_URL`),
+    /// guarded by `topology_epoch` so plugging in a second iPhone invalidates it.
+    SharedTcp { port: u16, epoch: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RouteKind {
+    Usbmux,
+    RemoteTcp,
+    SharedTcp,
+}
+
+impl WdaRoute {
+    fn cache_key(self) -> (RouteKind, u16) {
+        match self {
+            Self::Usbmux { device_port } => (RouteKind::Usbmux, device_port),
+            Self::RemoteTcp { http_port, .. } => (RouteKind::RemoteTcp, http_port),
+            Self::SharedTcp { port, .. } => (RouteKind::SharedTcp, port),
+        }
+    }
+}
+
+type HttpConnSlot = Arc<tokio::sync::Mutex<Option<Idevice>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum SnapshotMode {
+    #[default]
+    Interactive,
+    FullTree,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FallbackWarnKind {
+    LockdownPairing,
+    LockdownError,
+    EnvOverride,
 }
 
 #[derive(Default)]
 struct WdaState {
-    /// Active `iproxy <local>:8100 -u <udid>` tunnels by UDID.
-    tunnels: HashMap<String, Tunnel>,
-    /// Active `iproxy <local>:9100 -u <udid>` MJPEG live-stream tunnels by UDID.
-    mjpeg_tunnels: HashMap<String, Tunnel>,
-    /// Ports currently being bound by an in-flight `iproxy` spawn so concurrent
-    /// callers never race on the same candidate port.
-    pending_ports: HashSet<u16>,
-    /// Cached WDA session IDs keyed by `(udid, port)` so an endpoint switch
-    /// can never reuse another endpoint's session.
-    sessions: HashMap<(String, u16), String>,
-    /// Cached `(point_width, point_height, scale)` keyed by `(udid, port)`.
-    metrics: HashMap<(String, u16), (f64, f64, f64)>,
-    /// The last discovery probe's answer by UDID, when no tunnel was up:
-    /// discovery starts a tunnel only for the probe, so it waits a while
-    /// before starting another.
+    sessions: HashMap<(String, RouteKind, u16), String>,
+    configured_sessions: HashSet<(String, RouteKind, u16, String)>,
+    snapshot_modes: HashMap<(String, RouteKind, u16), SnapshotMode>,
+    metrics: HashMap<(String, RouteKind, u16), (f64, f64, f64)>,
+    fallback_warned: HashMap<(String, RouteKind, u16, FallbackWarnKind), Instant>,
+    usb_providers: HashMap<String, (u64, Arc<UsbmuxdProvider>)>,
+    http_conns: HashMap<(String, RouteKind, u16), HttpConnSlot>,
     probes: HashMap<String, (Instant, Option<(u32, u32)>)>,
-    next_port: u16,
-    next_mjpeg_port: u16,
-    /// Exact set of USB iOS UDIDs the latest discovery saw. Shared 8100/9100
-    /// ports are allowed only for that sole UDID when `len() == 1`.
+    probe_errors: HashMap<String, String>,
     connected_udids: BTreeSet<String>,
-    /// Monotonic discovery sequence so an older overlapping discovery cannot
-    /// overwrite a newer USB topology snapshot.
     last_discover_seq: u64,
-    /// Incremented on every `connected_udids` change so in-flight requests
-    /// from an older topology cannot repopulate cleared caches.
     topology_epoch: u64,
-    /// Per-UDID generation bumped by [`stop_tunnels`] so a tunnel spawned
-    /// off-lock before release cannot be installed after release.
-    stop_gen: HashMap<String, u64>,
-    /// Global generation bumped by [`shutdown_tunnels`].
-    shutdown_gen: u64,
-    /// Tunnels an earlier run's ledger listed, read before this run can
-    /// start one, until [`reap_leftover_tunnels`] has checked them.
-    leftovers: Vec<TunnelRecord>,
 }
 
 impl WdaState {
-    fn new_with_leftovers(leftovers: Vec<TunnelRecord>) -> Self {
-        Self {
-            next_port: 8101,
-            next_mjpeg_port: 9101,
-            leftovers,
-            ..Default::default()
-        }
+    fn session_key(serial: &str, route: WdaRoute) -> (String, RouteKind, u16) {
+        let (kind, port) = route.cache_key();
+        (serial.to_string(), kind, port)
+    }
+
+    fn conn_key(serial: &str, route: WdaRoute, port: u16) -> (String, RouteKind, u16) {
+        let (kind, _) = route.cache_key();
+        (serial.to_string(), kind, port)
+    }
+
+    fn configured_session_key(
+        serial: &str,
+        route: WdaRoute,
+        sid: &str,
+    ) -> (String, RouteKind, u16, String) {
+        let (kind, port) = route.cache_key();
+        (serial.to_string(), kind, port, sid.to_string())
     }
 
     fn allows_shared_port_for(&self, udid: &str) -> bool {
         allow_shared_wda_port(&self.connected_udids, udid)
     }
 
-    /// Publish the USB UDIDs seen by discovery sequence `seq`. Ignores stale
-    /// overlapping discoveries (`seq < last_discover_seq`). When the device set
-    /// changes, bumps `topology_epoch`, clears discovery probes, and drops any
-    /// cached sessions/metrics that belong to a departed device or a shared
-    /// port while preserving live dedicated per-UDID tunnel caches.
     fn publish_connected_udids(&mut self, seq: u64, udids: BTreeSet<String>) -> bool {
         if seq < self.last_discover_seq {
             return false;
@@ -115,235 +209,797 @@ impl WdaState {
         }
         self.connected_udids = udids;
         self.topology_epoch = self.topology_epoch.wrapping_add(1);
-        self.probes.clear();
+        let epoch = self.topology_epoch;
+        self.probes
+            .retain(|k, _| parse_remote_ios_serial(k).is_some());
+        self.probe_errors
+            .retain(|k, _| parse_remote_ios_serial(k).is_some());
         let connected = &self.connected_udids;
-        let tunnels = &self.tunnels;
-        let retain_dedicated = |udid: &String, port: u16| {
-            connected.contains(udid) && tunnels.get(udid).is_some_and(|t| t.port == port)
-        };
-        self.sessions
-            .retain(|(udid, port), _| retain_dedicated(udid, *port));
-        self.metrics
-            .retain(|(udid, port), _| retain_dedicated(udid, *port));
+        self.sessions.retain(|(serial, kind, _), _| {
+            *kind == RouteKind::RemoteTcp
+                || (*kind == RouteKind::Usbmux && connected.contains(serial))
+        });
+        self.configured_sessions.retain(|(serial, kind, _, _)| {
+            *kind == RouteKind::RemoteTcp
+                || (*kind == RouteKind::Usbmux && connected.contains(serial))
+        });
+        self.snapshot_modes.retain(|(serial, kind, _), _| {
+            *kind == RouteKind::RemoteTcp
+                || (*kind == RouteKind::Usbmux && connected.contains(serial))
+        });
+        self.metrics.retain(|(serial, kind, _), _| {
+            *kind == RouteKind::RemoteTcp
+                || (*kind == RouteKind::Usbmux && connected.contains(serial))
+        });
+        self.fallback_warned.retain(|(serial, kind, _, _), _| {
+            *kind == RouteKind::RemoteTcp
+                || (*kind == RouteKind::Usbmux && connected.contains(serial))
+        });
+        self.http_conns.retain(|(serial, kind, _), _| {
+            *kind == RouteKind::RemoteTcp
+                || (*kind == RouteKind::Usbmux && connected.contains(serial))
+        });
+        self.usb_providers
+            .retain(|udid, (cached_epoch, _)| *cached_epoch == epoch && connected.contains(udid));
         true
     }
 
-    fn stop_token(&self, udid: &str) -> (u64, u64) {
-        (
-            self.shutdown_gen,
-            self.stop_gen.get(udid).copied().unwrap_or(0),
-        )
-    }
-
-    fn bump_stop_gen(&mut self, udid: &str) {
-        self.stop_gen
-            .entry(udid.to_string())
-            .and_modify(|g| *g = g.wrapping_add(1))
-            .or_insert(1);
-    }
-
-    fn route_is_valid(&self, udid: &str, route: ResolvedPort) -> bool {
-        if !route.shared {
-            return true;
+    fn route_is_valid(&self, serial: &str, route: WdaRoute) -> bool {
+        match route {
+            WdaRoute::Usbmux { .. } | WdaRoute::RemoteTcp { .. } => true,
+            WdaRoute::SharedTcp { epoch, .. } => {
+                self.topology_epoch == epoch && self.allows_shared_port_for(serial)
+            }
         }
-        self.topology_epoch == route.epoch && self.allows_shared_port_for(udid)
     }
 
-    fn can_cache(&self, udid: &str, route: ResolvedPort) -> bool {
-        if self.topology_epoch != route.epoch {
+    fn can_cache(&self, serial: &str, route: WdaRoute) -> bool {
+        match route {
+            WdaRoute::RemoteTcp { .. } => true,
+            WdaRoute::Usbmux { .. } => self.connected_udids.contains(serial),
+            WdaRoute::SharedTcp { epoch, .. } => {
+                self.topology_epoch == epoch && self.allows_shared_port_for(serial)
+            }
+        }
+    }
+
+    fn record_session(&mut self, serial: &str, route: WdaRoute, sid: String) {
+        if self.can_cache(serial, route) {
+            let key = Self::session_key(serial, route);
+            let prev = self.sessions.insert(key.clone(), sid.clone());
+            if prev.as_deref() != Some(sid.as_str()) {
+                self.configured_sessions.retain(|(s, k, p, existing_sid)| {
+                    !(s == &key.0 && *k == key.1 && *p == key.2 && existing_sid != &sid)
+                });
+            }
+        }
+    }
+
+    fn is_session_configured(&self, serial: &str, route: WdaRoute, sid: &str) -> bool {
+        let key = Self::session_key(serial, route);
+        self.configured_sessions
+            .contains(&Self::configured_session_key(serial, route, sid))
+            && self
+                .snapshot_modes
+                .get(&key)
+                .copied()
+                .unwrap_or(SnapshotMode::Interactive)
+                == SnapshotMode::Interactive
+    }
+
+    fn mark_session_configured(&mut self, serial: &str, route: WdaRoute, sid: &str) {
+        if self.can_cache(serial, route) {
+            self.configured_sessions
+                .insert(Self::configured_session_key(serial, route, sid));
+            self.snapshot_modes
+                .insert(Self::session_key(serial, route), SnapshotMode::Interactive);
+        }
+    }
+
+    fn unmark_session_configured(&mut self, serial: &str, route: WdaRoute, sid: &str) {
+        self.configured_sessions
+            .remove(&Self::configured_session_key(serial, route, sid));
+    }
+
+    fn set_snapshot_mode(&mut self, serial: &str, route: WdaRoute, mode: SnapshotMode) {
+        if self.can_cache(serial, route) {
+            self.snapshot_modes
+                .insert(Self::session_key(serial, route), mode);
+        }
+    }
+
+    fn record_metric(&mut self, serial: &str, route: WdaRoute, metric: (f64, f64, f64)) {
+        if self.can_cache(serial, route) {
+            self.metrics
+                .insert(Self::session_key(serial, route), metric);
+        }
+    }
+
+    fn should_warn_fallback(
+        &mut self,
+        serial: &str,
+        route: WdaRoute,
+        kind: FallbackWarnKind,
+        now: Instant,
+    ) -> bool {
+        let (route_kind, port) = route.cache_key();
+        let key = (serial.to_string(), route_kind, port, kind);
+        if let Some(&last) = self.fallback_warned.get(&key)
+            && now.saturating_duration_since(last) < FALLBACK_WARN_INTERVAL
+        {
             return false;
         }
-        self.route_is_valid(udid, route)
+        self.fallback_warned.insert(key, now);
+        true
     }
 
-    fn record_session(&mut self, udid: &str, route: ResolvedPort, sid: String) {
-        if self.can_cache(udid, route) {
-            self.sessions.insert((udid.to_string(), route.port), sid);
+    fn clear_fallback_warn(&mut self, serial: &str, route: WdaRoute, kind: FallbackWarnKind) {
+        let (route_kind, port) = route.cache_key();
+        self.fallback_warned
+            .remove(&(serial.to_string(), route_kind, port, kind));
+    }
+
+    fn clear_session(&mut self, serial: &str, route: WdaRoute) {
+        let key = Self::session_key(serial, route);
+        self.sessions.remove(&key);
+        self.snapshot_modes.remove(&key);
+        self.configured_sessions
+            .retain(|(s, k, p, _)| !(s == &key.0 && *k == key.1 && *p == key.2));
+    }
+
+    fn http_conn_slot(&mut self, serial: &str, route: WdaRoute, port: u16) -> Option<HttpConnSlot> {
+        if !self.route_is_valid(serial, route) {
+            return None;
         }
+        let slot = self
+            .http_conns
+            .entry(Self::conn_key(serial, route, port))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)));
+        Some(Arc::clone(slot))
     }
 
-    fn record_metric(&mut self, udid: &str, route: ResolvedPort, metric: (f64, f64, f64)) {
-        if self.can_cache(udid, route) {
-            self.metrics.insert((udid.to_string(), route.port), metric);
-        }
-    }
-
-    fn record_probe(&mut self, udid: &str, epoch: u64, answer: Option<(u32, u32)>) {
-        if self.topology_epoch == epoch && self.connected_udids.contains(udid) {
+    fn record_probe(
+        &mut self,
+        serial: &str,
+        epoch: u64,
+        answer: Option<(u32, u32)>,
+        error: Option<String>,
+    ) {
+        if parse_remote_ios_serial(serial).is_some()
+            || (self.topology_epoch == epoch && self.connected_udids.contains(serial))
+        {
             self.probes
-                .insert(udid.to_string(), (Instant::now(), answer));
-        }
-    }
-
-    fn live_tunnel_port(&mut self, udid: &str, is_mjpeg: bool) -> Option<u16> {
-        let map = if is_mjpeg {
-            &mut self.mjpeg_tunnels
-        } else {
-            &mut self.tunnels
-        };
-        if let Some(tunnel) = map.get_mut(udid) {
-            if tunnel.child.try_wait().ok().flatten().is_none() {
-                return Some(tunnel.port);
-            }
-            map.remove(udid);
-        }
-        None
-    }
-
-    fn mjpeg_port_is_valid(&self, udid: &str, port: u16) -> bool {
-        if self.mjpeg_tunnels.get(udid).is_some_and(|t| t.port == port) {
-            return true;
-        }
-        self.allows_shared_port_for(udid)
-    }
-
-    fn port_in_use_by_state(&self, port: u16) -> bool {
-        self.pending_ports.contains(&port)
-            || self.tunnels.values().any(|t| t.port == port)
-            || self.mjpeg_tunnels.values().any(|t| t.port == port)
-    }
-
-    /// Pick and reserve a localhost port in the tunnel range that is neither
-    /// tracked by another tunnel/override nor currently bound by another
-    /// process.
-    fn reserve_free_port(&mut self, is_mjpeg: bool, env_ports: &[u16]) -> Option<u16> {
-        let (min, max) = if is_mjpeg { (9101, 9199) } else { (8101, 8199) };
-        let count = usize::from(max - min + 1);
-        for _ in 0..count {
-            let cursor = if is_mjpeg {
-                &mut self.next_mjpeg_port
-            } else {
-                &mut self.next_port
-            };
-            if *cursor < min || *cursor > max {
-                *cursor = min;
-            }
-            let port = *cursor;
-            *cursor = if port >= max { min } else { port + 1 };
-            if env_ports.contains(&port) || self.port_in_use_by_state(port) {
-                continue;
-            }
-            // Probe bind to skip ports occupied by any other local process.
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-                drop(listener);
-                self.pending_ports.insert(port);
-                return Some(port);
+                .insert(serial.to_string(), (Instant::now(), answer));
+            match (answer, error) {
+                (None, Some(msg)) => {
+                    self.probe_errors.insert(serial.to_string(), msg);
+                }
+                _ => {
+                    self.probe_errors.remove(serial);
+                }
             }
         }
-        None
     }
-}
-
-/// Whether `port` is still a valid MJPEG endpoint for `udid`. Dedicated
-/// per-UDID tunnels stay valid; shared ports (9100 / env override) become
-/// invalid as soon as USB topology changes away from `udid` as the sole device.
-pub fn mjpeg_port_is_valid(udid: &str, port: u16) -> bool {
-    state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .mjpeg_port_is_valid(udid, port)
-}
-
-fn env_override_ports() -> Vec<u16> {
-    ["AGENTSCREEN_WDA_URL", "AGENTSCREEN_WDA_MJPEG_URL"]
-        .into_iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .filter_map(|url| parse_local_port(&url))
-        .collect()
 }
 
 fn state() -> &'static Mutex<WdaState> {
     static STATE: OnceLock<Mutex<WdaState>> = OnceLock::new();
-    STATE.get_or_init(|| {
-        // Every tunnel starts under this lock, so the earlier run's ledger
-        // is read here, before the first save can overwrite it.
-        let leftovers = ledger_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|text| parse_tunnel_ledger(&text))
-            .unwrap_or_default();
-        Mutex::new(WdaState::new_with_leftovers(leftovers))
-    })
+    STATE.get_or_init(|| Mutex::new(WdaState::default()))
 }
 
-fn iproxy_path() -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let p = dir.join("iproxy");
-            if p.is_file() {
-                return Some(p);
-            }
+fn usbmuxd_addr() -> UsbmuxdAddr {
+    match UsbmuxdAddr::from_env_var() {
+        Ok(addr) => addr,
+        Err(err) => {
+            log::warn!(
+                "ios_usb: invalid USBMUXD_SOCKET_ADDRESS ({err}); falling back to default usbmuxd socket"
+            );
+            UsbmuxdAddr::default()
         }
     }
-    ["/opt/homebrew/bin/iproxy", "/usr/local/bin/iproxy"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
 }
 
-fn idevice_id_path() -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let p = dir.join("idevice_id");
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    ["/opt/homebrew/bin/idevice_id", "/usr/local/bin/idevice_id"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-}
-
-/// Discover physical iPhones/iPads connected over USB and check WDA reachability.
-pub fn discover() -> Vec<PhoneInfo> {
-    static DISCOVER_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = DISCOVER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut raw_devices = discover_via_devicectl();
-    if raw_devices.is_empty() {
-        raw_devices = discover_via_idevice();
-    }
-    let udids: BTreeSet<String> = raw_devices.iter().map(|(u, _, _)| u.clone()).collect();
+fn should_warn_fallback(serial: &str, route: WdaRoute, kind: FallbackWarnKind) -> bool {
     state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .publish_connected_udids(seq, udids);
-    let mut out = Vec::new();
-    let has_iproxy = iproxy_path().is_some();
-    for (udid, name, os_version) in raw_devices {
-        let (available, status_note, screen_size) = match probe_for_discovery(&udid) {
-            Some(size) => (true, None, size),
-            None => (
-                false,
-                Some(if has_iproxy {
-                    "Connected, but WebDriverAgent isn't answering. Run WebDriverAgentRunner on the iPhone from Xcode (port 8100, or set AGENTSCREEN_WDA_URL), or open iPhone Mirroring on this Mac."
-                } else {
-                    "Connected, but iproxy isn't installed, so WebDriverAgent can't be reached. Install it (brew install libimobiledevice) and run WebDriverAgentRunner on the iPhone from Xcode, or open iPhone Mirroring on this Mac."
-                }
-                .to_string()),
-                (1179, 2556),
-            ),
-        };
-        out.push(PhoneInfo {
-            id: ios_usb_id(&udid),
-            platform: PhonePlatform::IosUsb,
-            name,
-            serial: udid,
-            os_version,
-            screen_size,
-            available,
-            status_note,
-            is_physical: true,
-        });
+        .should_warn_fallback(serial, route, kind, Instant::now())
+}
+
+fn clear_fallback_warn(serial: &str, route: WdaRoute, kind: FallbackWarnKind) {
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_fallback_warn(serial, route, kind);
+}
+
+fn http_conn_slot(serial: &str, route: WdaRoute, port: u16) -> Option<HttpConnSlot> {
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .http_conn_slot(serial, route, port)
+}
+
+/// Clear cached discovery probe for `serial` so the next scan re-checks immediately.
+pub fn invalidate_probe(serial: &str) {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    st.probes.remove(serial);
+    st.probe_errors.remove(serial);
+}
+
+/// Fast async liveness check for `serial` (bypasses discovery probe cache).
+/// Safe to `.await` from inside `rt().block_on(...)` (e.g. `share-ios`).
+pub(crate) async fn probe_now_async(serial: &str) -> bool {
+    let route = resolve_wda_route(serial);
+    let (provider, ports) = match resolve_provider(serial, route, PROBE_TIMEOUT).await {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            log::debug!("ios_usb {serial}: probe_now resolve_provider failed: {err}");
+            return false;
+        }
+    };
+    let pool = http_conn_slot(serial, route, ports.http);
+    match raw_wda_json_pooled(
+        &*provider,
+        pool.as_ref(),
+        ports.http,
+        "GET",
+        "/status",
+        None,
+        PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(err) => {
+            log::debug!("ios_usb {serial}: probe_now GET /status failed: {err}");
+            false
+        }
     }
+}
+
+/// Fast synchronous liveness check for `serial` (bypasses discovery probe cache).
+pub fn probe_now(serial: &str) -> bool {
+    rt().block_on(probe_now_async(serial))
+}
+
+/// Probe a remote EraMesh/Tailscale iOS WDA endpoint and return its pixel size
+/// when reachable, or a human-actionable failure reason when unreachable.
+pub(crate) fn probe_remote_endpoint_detailed(
+    endpoint: &RemoteEndpoint,
+) -> Result<(u32, u32), String> {
+    let serial = endpoint.serial();
+    rt().block_on(probe_for_discovery_detailed_async(&serial))
+        .map_err(|err| {
+            if err.is_empty() {
+                format!(
+                    "Remote iPhone WDA at {} is unreachable over {}. Verify WebDriverAgent (or `AgentScreen share-ios`) is running and reachable over the mesh.",
+                    endpoint.addr_string(),
+                    endpoint.network.label(),
+                )
+            } else {
+                err
+            }
+        })
+}
+
+/// Outcome of trying to start an already-installed WDA runner over `idevice`.
+pub(crate) enum IdeviceWdaStart {
+    Started(WdaRunHandle),
+    NotInstalled,
+    Failed(String),
+}
+
+/// Outcome of starting an already-installed WDA runner whose Tokio task can be
+/// both awaited and explicitly aborted by `wda.rs`.
+pub(crate) enum ManagedIdeviceWdaStart {
+    Started(tokio::task::JoinHandle<Result<(), IdeviceError>>),
+    NotInstalled,
+    Failed(String),
+}
+
+enum PreparedWda {
+    Ready {
+        provider: Arc<UsbmuxdProvider>,
+        cfg: Box<TestConfig>,
+    },
+    NotInstalled,
+    Failed(String),
+}
+
+struct WdaBootstrapListener;
+
+impl XCUITestListener for WdaBootstrapListener {
+    async fn initialization_for_ui_testing_did_fail(
+        &mut self,
+        description: &str,
+    ) -> Result<(), IdeviceError> {
+        Err(IdeviceError::UnexpectedResponse(format!(
+            "UI testing initialization failed: {description}"
+        )))
+    }
+}
+
+async fn prepare_installed_wda(udid: &str) -> PreparedWda {
+    let provider = match usb_provider_for(udid, CONNECT_TIMEOUT).await {
+        Ok(p) => p,
+        Err(e) => return PreparedWda::Failed(e),
+    };
+    let mut install_proxy = match InstallationProxyClient::connect(&*provider).await {
+        Ok(c) => c,
+        Err(e) => {
+            let detail = match lockdown_pairing_note(&e) {
+                Some(note) => format!("installation_proxy failed ({note}): {e}"),
+                None => format!("installation_proxy failed: {e}"),
+            };
+            return PreparedWda::Failed(detail);
+        }
+    };
+    let apps = match install_proxy.get_apps(Some("User"), None).await {
+        Ok(a) => a,
+        Err(e) => {
+            return PreparedWda::Failed(format!("failed to list installed iOS apps: {e}"));
+        }
+    };
+    let pairs: Vec<(String, String)> = apps
+        .iter()
+        .filter_map(|(bundle_id, val)| {
+            let exec = val
+                .as_dictionary()?
+                .get("CFBundleExecutable")?
+                .as_string()?
+                .to_string();
+            Some((bundle_id.clone(), exec))
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(b, e)| (b.as_str(), e.as_str()))
+        .collect();
+    let Some(runner_bundle_id) = select_installed_wda_bundle(&refs).map(ToOwned::to_owned) else {
+        return PreparedWda::NotInstalled;
+    };
+    log::info!(
+        "wda {udid}: found installed runner {runner_bundle_id}; launching via idevice XCTest"
+    );
+    let cfg = match TestConfig::from_installation_proxy(&mut install_proxy, &runner_bundle_id, None)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return PreparedWda::Failed(format!(
+                "failed to build XCTest config for {runner_bundle_id}: {e}"
+            ));
+        }
+    };
+    drop(install_proxy);
+    PreparedWda::Ready {
+        provider,
+        cfg: Box::new(cfg),
+    }
+}
+
+/// Discover an already-installed `WebDriverAgentRunner` on USB iPhone `udid`
+/// via `InstallationProxyClient` and launch it directly in pure Rust via
+/// `XCUITestService::run_until_wda_ready` (zero `xcodebuild`, zero sudo).
+/// Safe to `.await` inside `rt()` (used by `share-ios --start-wda`).
+pub(crate) async fn start_installed_wda_async(
+    udid: &str,
+    readiness_timeout: Duration,
+) -> IdeviceWdaStart {
+    let (provider, cfg) = match prepare_installed_wda(udid).await {
+        PreparedWda::Ready { provider, cfg } => (provider, *cfg),
+        PreparedWda::NotInstalled => return IdeviceWdaStart::NotInstalled,
+        PreparedWda::Failed(e) => return IdeviceWdaStart::Failed(e),
+    };
+    let service = XCUITestService::new(provider);
+    match service.run_until_wda_ready(cfg, readiness_timeout).await {
+        Ok(handle) => IdeviceWdaStart::Started(handle),
+        Err(e) => IdeviceWdaStart::Failed(format!("idevice XCTest launch failed: {e}")),
+    }
+}
+
+/// Start an already-installed `WebDriverAgentRunner` on USB iPhone `udid` and
+/// return the spawned runner `JoinHandle` so `wda.rs` can both await unexpected
+/// exit and abort it cleanly on `stop_for_device` / `shutdown_all`.
+pub(crate) fn start_installed_wda_managed(
+    udid: &str,
+    readiness_timeout: Duration,
+) -> ManagedIdeviceWdaStart {
+    let udid_owned = udid.to_string();
+    rt().block_on(async move {
+        let (provider, cfg) = match prepare_installed_wda(&udid_owned).await {
+            PreparedWda::Ready { provider, cfg } => (provider, *cfg),
+            PreparedWda::NotInstalled => return ManagedIdeviceWdaStart::NotInstalled,
+            PreparedWda::Failed(e) => return ManagedIdeviceWdaStart::Failed(e),
+        };
+        let runner_provider: Arc<dyn IdeviceProvider> = provider.clone();
+        let task = tokio::spawn(async move {
+            let service = XCUITestService::new(runner_provider);
+            let mut listener = WdaBootstrapListener;
+            service.run(cfg, &mut listener, None).await
+        });
+        let deadline = Instant::now() + readiness_timeout;
+        loop {
+            if task.is_finished() {
+                let result = match task.await {
+                    Ok(res) => res,
+                    Err(e) => {
+                        return ManagedIdeviceWdaStart::Failed(format!(
+                            "idevice XCTest task join failed: {e}"
+                        ));
+                    }
+                };
+                return match result {
+                    Ok(()) => ManagedIdeviceWdaStart::Failed(
+                        "idevice XCTest runner exited before WebDriverAgent answered".into(),
+                    ),
+                    Err(e) => {
+                        ManagedIdeviceWdaStart::Failed(format!("idevice XCTest launch failed: {e}"))
+                    }
+                };
+            }
+            let last_err = match raw_wda_json(
+                &*provider,
+                DEFAULT_WDA_PORT,
+                "GET",
+                "/status",
+                None,
+                PROBE_TIMEOUT,
+            )
+            .await
+            {
+                Ok(_) => return ManagedIdeviceWdaStart::Started(task),
+                Err(err) => err,
+            };
+            if Instant::now() >= deadline {
+                task.abort();
+                return ManagedIdeviceWdaStart::Failed(format!(
+                    "idevice XCTest timed out waiting {}s for WebDriverAgent (last /status error: {last_err})",
+                    readiness_timeout.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+}
+
+/// Discover physical iPhones/iPads connected over USB via `idevice`'s
+/// `UsbmuxdConnection` + `LockdownClient` (falling back to `xcrun devicectl`
+/// ONLY when `/var/run/usbmuxd` itself fails) and probe WDA reachability
+/// concurrently across attached devices.
+pub fn discover() -> Vec<PhoneInfo> {
+    static DISCOVER_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = DISCOVER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+
+    let raw_devices = match discover_via_usbmux() {
+        Ok(devices) => devices,
+        Err(err) => {
+            log::warn!(
+                "ios_usb: usbmuxd discovery failed ({err}); falling back to xcrun devicectl"
+            );
+            discover_via_devicectl()
+        }
+    };
+
+    let udids: BTreeSet<String> = raw_devices.iter().map(|d| d.udid.clone()).collect();
+    if !udids.is_empty() {
+        super::ios_capture::prepare_cmio();
+    }
+    {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        st.publish_connected_udids(seq, udids);
+        if st.last_discover_seq == seq {
+            let epoch = st.topology_epoch;
+            for dev in &raw_devices {
+                if let Some(ref provider) = dev.provider
+                    && st.connected_udids.contains(&dev.udid)
+                {
+                    st.usb_providers
+                        .insert(dev.udid.clone(), (epoch, Arc::clone(provider)));
+                }
+            }
+        }
+    }
+
+    rt().block_on(futures::future::join_all(raw_devices.into_iter().map(
+        |dev| async move {
+            // Leave unknown dimensions as `(0, 0)` when unavailable so
+            // `Phones::sync` preserves any previously known resolution.
+            let (available, status_note, screen_size) = if let Some(lock_note) = dev.pairing_note {
+                (false, Some(lock_note), (0, 0))
+            } else {
+                match probe_for_discovery_detailed_async(&dev.udid).await {
+                    Ok(size) => (true, None, size),
+                    Err(err) => {
+                        log::debug!("ios_usb {}: WDA discovery probe failed: {err}", dev.udid);
+                        (
+                            false,
+                            Some(
+                                "Connected over USB, but WebDriverAgent isn't running on this iPhone. Click Start USB Control in Agent Screen, or open iPhone Mirroring on this Mac."
+                                    .to_string(),
+                            ),
+                            (0, 0),
+                        )
+                    }
+                }
+            };
+            PhoneInfo {
+                id: ios_usb_id(&dev.udid),
+                platform: PhonePlatform::IosUsb,
+                name: dev.name,
+                serial: dev.udid,
+                os_version: dev.os_version,
+                screen_size,
+                available,
+                status_note,
+                is_physical: true,
+            }
+        },
+    )))
+}
+
+struct DiscoveredIos {
+    udid: String,
+    name: String,
+    os_version: Option<String>,
+    pairing_note: Option<String>,
+    provider: Option<Arc<UsbmuxdProvider>>,
+}
+
+struct LockdownMeta {
+    class: Option<String>,
+    name: Option<String>,
+    version: Option<String>,
+    pairing_note: Option<String>,
+}
+
+fn dedup_usb_devices_max_id(devices: Vec<UsbmuxdDevice>) -> Vec<UsbmuxdDevice> {
+    let mut by_udid: HashMap<String, UsbmuxdDevice> = HashMap::new();
+    for dev in devices {
+        if dev.connection_type != Connection::Usb {
+            continue;
+        }
+        let key = normalize_udid(&dev.udid);
+        match by_udid.get(&key) {
+            Some(existing) if existing.device_id >= dev.device_id => {}
+            _ => {
+                by_udid.insert(key, dev);
+            }
+        }
+    }
+    let mut out: Vec<UsbmuxdDevice> = by_udid.into_values().collect();
+    out.sort_by_key(|a| normalize_udid(&a.udid));
     out
 }
 
-fn discover_via_devicectl() -> Vec<(String, String, Option<String>)> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+fn select_usb_device_for_udid(devices: Vec<UsbmuxdDevice>, udid: &str) -> Option<UsbmuxdDevice> {
+    let want = normalize_udid(udid);
+    devices
+        .into_iter()
+        .filter(|d| d.connection_type == Connection::Usb && normalize_udid(&d.udid) == want)
+        .max_by_key(|d| d.device_id)
+}
+
+fn lockdown_pairing_note(err: &IdeviceError) -> Option<String> {
+    match err {
+        IdeviceError::InvalidHostID => {
+            Some("Unlock your iPhone and tap Trust This Computer to connect.".to_string())
+        }
+        IdeviceError::DeviceLocked => Some("Unlock your iPhone to connect over USB.".to_string()),
+        IdeviceError::UnknownErrorType(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("passwordprotected")
+                || lower.contains("devicelocked")
+                || lower.contains("device locked")
+            {
+                Some("Unlock your iPhone to connect over USB.".to_string())
+            } else if lower.contains("invalidhostid")
+                || lower.contains("userdeniedpairing")
+                || lower.contains("pairing")
+                || lower.contains("trust")
+            {
+                Some("Unlock your iPhone and tap Trust This Computer to connect.".to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn discover_via_usbmux() -> Result<Vec<DiscoveredIos>, String> {
+    rt().block_on(async {
+        let addr = usbmuxd_addr();
+        let mut mux = tokio::time::timeout(CONNECT_TIMEOUT, addr.connect(0))
+            .await
+            .map_err(|_| "usbmuxd connect timed out".to_string())?
+            .map_err(|e| format!("usbmuxd connect failed: {e}"))?;
+        let devices = tokio::time::timeout(CONNECT_TIMEOUT, mux.get_devices())
+            .await
+            .map_err(|_| "usbmuxd get_devices timed out".to_string())?
+            .map_err(|e| format!("usbmuxd get_devices failed: {e}"))?;
+
+        let usb_devices = dedup_usb_devices_max_id(devices);
+        if usb_devices.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let lookups = usb_devices.into_iter().map(|dev| {
+            let addr = addr.clone();
+            async move {
+                let normalized_udid = normalize_udid(&dev.udid);
+                let provider = Arc::new(dev.to_provider(addr, "agent-screen"));
+                let meta = match tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    read_lockdown_metadata(&provider, &normalized_udid),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err("lockdown metadata timed out".to_string()),
+                };
+                (normalized_udid, provider, meta)
+            }
+        });
+        let results = futures::future::join_all(lookups).await;
+
+        let mut out = Vec::new();
+        for (normalized_udid, provider, meta) in results {
+            let route = WdaRoute::Usbmux {
+                device_port: DEFAULT_WDA_PORT,
+            };
+            let meta = match meta {
+                Ok(m) => {
+                    clear_fallback_warn(&normalized_udid, route, FallbackWarnKind::LockdownError);
+                    m
+                }
+                Err(err) => {
+                    if should_warn_fallback(
+                        &normalized_udid,
+                        route,
+                        FallbackWarnKind::LockdownError,
+                    ) {
+                        log::warn!(
+                            "ios_usb {normalized_udid}: skipping USB device because lockdown metadata failed: {err}"
+                        );
+                    }
+                    continue;
+                }
+            };
+            if !matches!(meta.class.as_deref(), Some("iPhone" | "iPad")) {
+                continue;
+            }
+            let short: String = normalized_udid.chars().take(8).collect();
+            let display_name = meta.name.unwrap_or_else(|| format!("iPhone ({short})"));
+            let os_version = match (meta.class.as_deref(), meta.version) {
+                (Some("iPad"), Some(v)) => Some(format!("iPadOS {v}")),
+                (Some("iPad"), None) => Some("iPadOS".to_string()),
+                (_, Some(v)) => Some(format!("iOS {v}")),
+                _ => None,
+            };
+            out.push(DiscoveredIos {
+                udid: normalized_udid,
+                name: display_name,
+                os_version,
+                pairing_note: meta.pairing_note,
+                provider: Some(provider),
+            });
+        }
+        Ok(out)
+    })
+}
+
+async fn read_lockdown_string(
+    lockdown: &mut LockdownClient,
+    key: &str,
+) -> Result<Option<String>, IdeviceError> {
+    let val = lockdown.get_value(Some(key), None).await?;
+    Ok(val.as_string().map(ToOwned::to_owned))
+}
+
+async fn read_lockdown_metadata(
+    provider: &UsbmuxdProvider,
+    udid: &str,
+) -> Result<LockdownMeta, String> {
+    let route = WdaRoute::Usbmux {
+        device_port: DEFAULT_WDA_PORT,
+    };
+    let mut lockdown = LockdownClient::connect(provider)
+        .await
+        .map_err(|e| format!("lockdown connect failed: {e}"))?;
+    let class = match read_lockdown_string(&mut lockdown, "DeviceClass").await {
+        Ok(v) => v,
+        Err(err) => {
+            if should_warn_fallback(udid, route, FallbackWarnKind::LockdownError) {
+                log::warn!("ios_usb {udid}: lockdown DeviceClass query failed: {err}");
+            }
+            None
+        }
+    };
+    let mut name_err = None;
+    let mut name = match read_lockdown_string(&mut lockdown, "DeviceName").await {
+        Ok(v) => v,
+        Err(err) => {
+            name_err = Some(err);
+            None
+        }
+    };
+    let mut version_err = None;
+    let mut version = match read_lockdown_string(&mut lockdown, "ProductVersion").await {
+        Ok(v) => v,
+        Err(err) => {
+            version_err = Some(err);
+            None
+        }
+    };
+    let pairing_note = match provider.get_pairing_file().await {
+        Ok(pair) => {
+            clear_fallback_warn(udid, route, FallbackWarnKind::LockdownPairing);
+            match lockdown.start_session(&pair).await {
+                Ok(_) => {
+                    if name.is_none() {
+                        match read_lockdown_string(&mut lockdown, "DeviceName").await {
+                            Ok(v) => {
+                                name = v;
+                                name_err = None;
+                            }
+                            Err(err) => name_err = Some(err),
+                        }
+                    }
+                    if version.is_none() {
+                        match read_lockdown_string(&mut lockdown, "ProductVersion").await {
+                            Ok(v) => {
+                                version = v;
+                                version_err = None;
+                            }
+                            Err(err) => version_err = Some(err),
+                        }
+                    }
+                    if (name_err.is_some() || version_err.is_some())
+                        && should_warn_fallback(udid, route, FallbackWarnKind::LockdownError)
+                    {
+                        log::warn!(
+                            "ios_usb {udid}: lockdown metadata read errors after session start (DeviceName: {:?}, ProductVersion: {:?})",
+                            name_err.as_ref().map(ToString::to_string),
+                            version_err.as_ref().map(ToString::to_string),
+                        );
+                    }
+                    if let Err(err) = lockdown.stop_session().await {
+                        log::warn!("ios_usb {udid}: lockdown stop_session failed: {err}");
+                    }
+                    None
+                }
+                Err(err) => {
+                    let note = lockdown_pairing_note(&err);
+                    if note.is_none()
+                        && should_warn_fallback(udid, route, FallbackWarnKind::LockdownError)
+                    {
+                        log::warn!("ios_usb {udid}: lockdown start_session failed: {err}");
+                    }
+                    note
+                }
+            }
+        }
+        Err(err) => {
+            if should_warn_fallback(udid, route, FallbackWarnKind::LockdownPairing) {
+                log::warn!(
+                    "ios_usb {udid}: could not read pairing record ({err}); marking device as needing trust"
+                );
+            }
+            Some("Unlock your iPhone and tap Trust This Computer to connect.".to_string())
+        }
+    };
+    Ok(LockdownMeta {
+        class,
+        name,
+        version,
+        pairing_note,
+    })
+}
+
+fn discover_via_devicectl() -> Vec<DiscoveredIos> {
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    // Discoveries can overlap (Peek's refresh and use_display), so each
-    // writes its own file.
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!(
         "agent-screen-devicectl-{}-{seq}.json",
@@ -357,426 +1013,57 @@ fn discover_via_devicectl() -> Vec<(String, String, Option<String>)> {
         tmp.as_os_str().to_os_string(),
     ];
     let out = super::run_cmd_with_timeout(Path::new("/usr/bin/xcrun"), &args, DEVICECTL_TIMEOUT);
-    let data = std::fs::read_to_string(&tmp).ok();
-    let _ = std::fs::remove_file(&tmp);
-    if !out.is_ok_and(|o| o.status.success()) {
-        return Vec::new();
+    let data = std::fs::read_to_string(&tmp);
+    if let Err(err) = std::fs::remove_file(&tmp)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "ios_usb: failed to remove temporary devicectl file {}: {err}",
+            tmp.display()
+        );
     }
-    let Some(data) = data else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<Value>(&data) else {
-        return Vec::new();
-    };
-    let Some(devices) = json.pointer("/result/devices").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut result = Vec::new();
-    for dev in devices {
-        let transport = dev
-            .pointer("/connectionProperties/transportType")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let pairing = dev
-            .pointer("/connectionProperties/pairingState")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let tunnel_state = dev
-            .pointer("/connectionProperties/tunnelState")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        // Only include actively connected/wired iOS devices (not offline paired history).
-        let connected = transport == "wired"
-            || tunnel_state == "connected"
-            || (pairing == "paired"
-                && transport == "localNetwork"
-                && tunnel_state != "unavailable");
-        if !connected {
-            continue;
+    let out = match out {
+        Ok(o) => o,
+        Err(err) => {
+            log::warn!("ios_usb: xcrun devicectl fallback failed to run: {err}");
+            return Vec::new();
         }
-        let platform = dev
-            .pointer("/hardwareProperties/platform")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let device_type = dev
-            .pointer("/hardwareProperties/deviceType")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if platform != "iOS" || !matches!(device_type, "iPhone" | "iPad") {
-            continue;
-        }
-        let Some(udid) = dev
-            .pointer("/hardwareProperties/udid")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let name = dev
-            .pointer("/deviceProperties/name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(device_type)
-            .to_string();
-        // iPadOS for an iPad: iPhone Mirroring never shows one
-        // (`phone::mirrored_usb`).
-        let os = if device_type == "iPad" {
-            "iPadOS"
-        } else {
-            "iOS"
-        };
-        // An iPad stays marked iPadOS even without a version number.
-        let os_version = match dev
-            .pointer("/deviceProperties/osVersionNumber")
-            .and_then(Value::as_str)
-        {
-            Some(v) => Some(format!("{os} {v}")),
-            None => (device_type == "iPad").then(|| os.to_string()),
-        };
-        result.push((udid.to_string(), name, os_version));
-    }
-    result
-}
-
-fn discover_via_idevice() -> Vec<(String, String, Option<String>)> {
-    let Some(bin) = idevice_id_path() else {
-        return Vec::new();
-    };
-    let Ok(out) = super::run_cmd_with_timeout(&bin, &["-l"], IDEVICE_TIMEOUT) else {
-        return Vec::new();
     };
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        log::warn!(
+            "ios_usb: xcrun devicectl fallback exited with {} ({})",
+            out.status,
+            stderr.trim()
+        );
         return Vec::new();
     }
-    let mut devices = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let udid = line.trim();
-        if udid.is_empty() {
-            continue;
+    let text = match data {
+        Ok(text) => text,
+        Err(err) => {
+            log::warn!(
+                "ios_usb: failed to read xcrun devicectl output {}: {err}",
+                tmp.display()
+            );
+            return Vec::new();
         }
-        let name = query_idevice_key(udid, "DeviceName")
-            .unwrap_or_else(|| format!("iPhone ({})", udid.chars().take(8).collect::<String>()));
-        // DeviceClass tells an iPad apart: iPhone Mirroring never shows one.
-        let os = match query_idevice_key(udid, "DeviceClass").as_deref() {
-            Some("iPad") => "iPadOS",
-            _ => "iOS",
-        };
-        let os_version = match query_idevice_key(udid, "ProductVersion") {
-            Some(v) => Some(format!("{os} {v}")),
-            None => (os == "iPadOS").then(|| os.to_string()),
-        };
-        devices.push((udid.to_string(), name, os_version));
-    }
-    devices
-}
-
-fn query_idevice_key(udid: &str, key: &str) -> Option<String> {
-    let bin = PathBuf::from("/opt/homebrew/bin/ideviceinfo");
-    let exe = if bin.is_file() {
-        bin
-    } else {
-        PathBuf::from("ideviceinfo")
     };
-    let out =
-        super::run_cmd_with_timeout(&exe, &["-u", udid, "-k", key], Duration::from_secs(2)).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!val.is_empty()).then_some(val)
-}
-
-/// A port that reaches WDA for `udid` without starting a new tunnel: prefers a
-/// live dedicated per-UDID tunnel, and only falls back to `AGENTSCREEN_WDA_URL`
-/// or default 8100 when `udid` is the sole connected USB device (verified both
-/// before and after probing).
-fn existing_wda_port(udid: &str) -> Option<ResolvedPort> {
-    let env_port = std::env::var("AGENTSCREEN_WDA_URL")
-        .ok()
-        .and_then(|url| parse_local_port(&url));
-    resolve_existing_port(state(), udid, false, env_port, |route| {
-        wda_get_for(udid, route, "/status", PROBE_TIMEOUT).is_ok()
-    })
-}
-
-fn resolve_existing_port(
-    state_mutex: &Mutex<WdaState>,
-    udid: &str,
-    is_mjpeg: bool,
-    env_port: Option<u16>,
-    probe_default: impl FnOnce(ResolvedPort) -> bool,
-) -> Option<ResolvedPort> {
-    let (allow_shared, epoch) = {
-        let mut st = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(port) = st.live_tunnel_port(udid, is_mjpeg) {
-            return Some(ResolvedPort {
-                port,
-                epoch: st.topology_epoch,
-                shared: false,
-            });
+    match try_parse_devicectl_devices(&text) {
+        Ok(devices) => devices
+            .into_iter()
+            .map(|dev| DiscoveredIos {
+                udid: dev.udid,
+                name: dev.name,
+                os_version: dev.os_version,
+                pairing_note: dev.pairing_note,
+                provider: None,
+            })
+            .collect(),
+        Err(err) => {
+            log::warn!("ios_usb: failed to parse xcrun devicectl JSON: {err}");
+            Vec::new()
         }
-        (st.allows_shared_port_for(udid), st.topology_epoch)
-    };
-    if !allow_shared {
-        return None;
     }
-    let default_port = if is_mjpeg {
-        DEFAULT_MJPEG_PORT
-    } else {
-        DEFAULT_WDA_PORT
-    };
-    let tentative = ResolvedPort {
-        port: default_port,
-        epoch,
-        shared: true,
-    };
-    let candidate = env_port.or_else(|| probe_default(tentative).then_some(default_port))?;
-    let mut st = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(port) = st.live_tunnel_port(udid, is_mjpeg) {
-        return Some(ResolvedPort {
-            port,
-            epoch: st.topology_epoch,
-            shared: false,
-        });
-    }
-    (st.topology_epoch == epoch && st.allows_shared_port_for(udid)).then_some(ResolvedPort {
-        port: candidate,
-        epoch,
-        shared: true,
-    })
-}
-
-fn pid_listens_on_port(pid: u32, port: u16) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: `SSPidListensOnTcpPort` queries macOS libproc for `pid`'s open
-    // socket descriptors using bounded buffers and takes no caller pointers.
-    unsafe { SSPidListensOnTcpPort(pid, port) }
-}
-
-fn wait_for_tunnel_bind(child: &mut Child, port: u16, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    let pid = child.id();
-    loop {
-        if child.try_wait().ok().flatten().is_some() {
-            return false;
-        }
-        if pid_listens_on_port(pid, port) {
-            return child.try_wait().ok().flatten().is_none();
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn spawn_verified_tunnel(
-    state_mutex: &Mutex<WdaState>,
-    udid: &str,
-    is_mjpeg: bool,
-) -> Option<Tunnel> {
-    let iproxy = iproxy_path()?;
-    let device_port = if is_mjpeg {
-        DEFAULT_MJPEG_PORT
-    } else {
-        DEFAULT_WDA_PORT
-    };
-    let env_ports = env_override_ports();
-    spawn_verified_tunnel_with(
-        state_mutex,
-        is_mjpeg,
-        &env_ports,
-        TUNNEL_BIND_TIMEOUT,
-        |port| {
-            Command::new(&iproxy)
-                .args([&format!("{port}:{device_port}"), "-u", udid])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()
-        },
-    )
-}
-
-fn spawn_verified_tunnel_with(
-    state_mutex: &Mutex<WdaState>,
-    is_mjpeg: bool,
-    env_ports: &[u16],
-    bind_timeout: Duration,
-    mut spawn_child: impl FnMut(u16) -> Option<Child>,
-) -> Option<Tunnel> {
-    for _ in 0..TUNNEL_BIND_ATTEMPTS {
-        let port = state_mutex
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reserve_free_port(is_mjpeg, env_ports)?;
-        let Some(mut child) = spawn_child(port) else {
-            state_mutex
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending_ports
-                .remove(&port);
-            return None;
-        };
-        if wait_for_tunnel_bind(&mut child, port, bind_timeout) {
-            return Some(Tunnel { port, child });
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        state_mutex
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_ports
-            .remove(&port);
-    }
-    None
-}
-
-/// Install a verified tunnel unless `stop_tunnels`/`shutdown_tunnels` ran while
-/// spawning or another thread already installed a live tunnel for `udid`.
-fn install_tunnel(
-    state_mutex: &Mutex<WdaState>,
-    udid: &str,
-    is_mjpeg: bool,
-    spawn_token: (u64, u64),
-    mut tunnel: Tunnel,
-    persist_ledger: bool,
-) -> Option<(u16, u64)> {
-    let port = tunnel.port;
-    let mut st = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    st.pending_ports.remove(&port);
-    if st.stop_token(udid) != spawn_token {
-        drop(st);
-        let _ = tunnel.child.kill();
-        let _ = tunnel.child.wait();
-        return None;
-    }
-    if let Some(existing_port) = st.live_tunnel_port(udid, is_mjpeg) {
-        let epoch = st.topology_epoch;
-        drop(st);
-        let _ = tunnel.child.kill();
-        let _ = tunnel.child.wait();
-        return Some((existing_port, epoch));
-    }
-    if is_mjpeg {
-        st.mjpeg_tunnels.insert(udid.to_string(), tunnel);
-    } else {
-        st.tunnels.insert(udid.to_string(), tunnel);
-    }
-    if persist_ledger {
-        save_ledger(&st);
-    }
-    Some((port, st.topology_epoch))
-}
-
-/// Resolve an existing route or spawn and install a verified per-UDID tunnel.
-/// Captures `stop_token` BEFORE the shared-port probe so a `stop_tunnels` or
-/// `shutdown_tunnels` call during a failed probe prevents spawning or installing
-/// a new tunnel for a released phone.
-fn resolve_or_spawn_tunnel(
-    state_mutex: &Mutex<WdaState>,
-    udid: &str,
-    is_mjpeg: bool,
-    env_port: Option<u16>,
-    persist_ledger: bool,
-    probe_default: impl FnOnce(ResolvedPort) -> bool,
-    spawn_tunnel: impl FnOnce() -> Option<Tunnel>,
-) -> Option<ResolvedPort> {
-    let spawn_token = state_mutex
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stop_token(udid);
-    if let Some(route) = resolve_existing_port(state_mutex, udid, is_mjpeg, env_port, probe_default)
-    {
-        return Some(route);
-    }
-    if state_mutex
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .stop_token(udid)
-        != spawn_token
-    {
-        return None;
-    }
-    let tunnel = spawn_tunnel()?;
-    let (port, epoch) = install_tunnel(
-        state_mutex,
-        udid,
-        is_mjpeg,
-        spawn_token,
-        tunnel,
-        persist_ledger,
-    )?;
-    Some(ResolvedPort {
-        port,
-        epoch,
-        shared: false,
-    })
-}
-
-/// Resolve a localhost port reaching WDA for `udid` while a session uses the
-/// phone, starting a verified per-UDID `iproxy` tunnel that lasts until
-/// [`stop_tunnels`].
-fn resolve_wda_port(udid: &str) -> Option<ResolvedPort> {
-    let env_port = std::env::var("AGENTSCREEN_WDA_URL")
-        .ok()
-        .and_then(|url| parse_local_port(&url));
-    resolve_or_spawn_tunnel(
-        state(),
-        udid,
-        false,
-        env_port,
-        true,
-        |route| wda_get_for(udid, route, "/status", PROBE_TIMEOUT).is_ok(),
-        || spawn_verified_tunnel(state(), udid, false),
-    )
-}
-
-/// How long discovery trusts a probe made through a tunnel of its own.
-const PROBE_TTL: Duration = Duration::from_secs(30);
-
-/// Whether WDA answers for `udid`, and the screen's size, for discovery.
-/// Discovery never leaves a tunnel running: without one already up, it
-/// starts a verified tunnel for the probe, stops it after, and reuses the
-/// answer for [`PROBE_TTL`].
-fn probe_for_discovery(udid: &str) -> Option<(u32, u32)> {
-    if let Some(route) = existing_wda_port(udid) {
-        return probe_wda(route, udid);
-    }
-    let epoch = {
-        let st = state().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, answer)) = st.probes.get(udid)
-            && at.elapsed() < PROBE_TTL
-        {
-            return *answer;
-        }
-        st.topology_epoch
-    };
-    let tunnel = spawn_verified_tunnel(state(), udid, false);
-    let answer = tunnel.and_then(|mut tunnel| {
-        let port = tunnel.port;
-        let route = ResolvedPort {
-            port,
-            epoch,
-            shared: false,
-        };
-        let answer = probe_wda(route, udid);
-        let _ = tunnel.child.kill();
-        let _ = tunnel.child.wait();
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        st.pending_ports.remove(&port);
-        st.sessions.remove(&(udid.to_string(), port));
-        st.metrics.remove(&(udid.to_string(), port));
-        answer
-    });
-    state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .record_probe(udid, epoch, answer);
-    answer
 }
 
 fn parse_local_port(url: &str) -> Option<u16> {
@@ -790,1220 +1077,3746 @@ fn parse_local_port(url: &str) -> Option<u16> {
     port_str.parse().ok()
 }
 
-fn ensure_route_valid_in(
-    state_mutex: &Mutex<WdaState>,
-    udid: &str,
-    route: ResolvedPort,
-) -> Result<(), String> {
-    if !route.shared {
-        return Ok(());
+fn resolve_wda_route(serial: &str) -> WdaRoute {
+    if let Some(RemoteIosTarget {
+        http_port,
+        mjpeg_port,
+        ..
+    }) = parse_remote_ios_serial(serial)
+    {
+        return WdaRoute::RemoteTcp {
+            http_port,
+            mjpeg_port,
+        };
     }
-    let st = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    if st.route_is_valid(udid, route) {
+    let usbmux_default = WdaRoute::Usbmux {
+        device_port: DEFAULT_WDA_PORT,
+    };
+    if let Ok(url) = std::env::var("AGENTSCREEN_WDA_URL")
+        && !url.trim().is_empty()
+    {
+        if let Some(port) = parse_local_port(&url) {
+            let st = state().lock().unwrap_or_else(|e| e.into_inner());
+            if st.allows_shared_port_for(serial) {
+                return WdaRoute::SharedTcp {
+                    port,
+                    epoch: st.topology_epoch,
+                };
+            }
+            drop(st);
+            if should_warn_fallback(serial, usbmux_default, FallbackWarnKind::EnvOverride) {
+                log::warn!(
+                    "ios_usb {serial}: ignoring AGENTSCREEN_WDA_URL={url} because multiple USB iPhones are connected; using per-device usbmuxd"
+                );
+            }
+        } else if should_warn_fallback(serial, usbmux_default, FallbackWarnKind::EnvOverride) {
+            log::warn!(
+                "ios_usb {serial}: ignoring malformed AGENTSCREEN_WDA_URL={url:?}; falling back to usbmuxd port {DEFAULT_WDA_PORT}"
+            );
+        }
+    }
+    usbmux_default
+}
+
+fn ensure_route_valid(serial: &str, route: WdaRoute) -> Result<(), String> {
+    if state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .route_is_valid(serial, route)
+    {
         Ok(())
     } else {
-        Err(
-            "USB iPhone topology changed while routing WebDriverAgent; retry on dedicated tunnel"
-                .to_string(),
-        )
+        Err("iPhone USB connection list changed; refusing shared WDA port".into())
     }
 }
 
-fn wda_get_for(
+async fn query_usb_provider_at(
+    addr: &UsbmuxdAddr,
     udid: &str,
-    route: ResolvedPort,
-    path: &str,
     timeout: Duration,
-) -> Result<Value, String> {
-    http_request_for(state(), udid, route, "GET", path, None, timeout)
+) -> Result<Arc<UsbmuxdProvider>, String> {
+    let mut mux = tokio::time::timeout(timeout, addr.connect(0))
+        .await
+        .map_err(|_| "usbmuxd connect timed out".to_string())?
+        .map_err(|e| format!("usbmuxd connect failed: {e}"))?;
+    let devices = tokio::time::timeout(timeout, mux.get_devices())
+        .await
+        .map_err(|_| "usbmuxd list devices timed out".to_string())?
+        .map_err(|e| format!("usbmuxd list devices failed: {e}"))?;
+    let dev = select_usb_device_for_udid(devices, udid)
+        .ok_or_else(|| format!("iPhone {udid} is not connected over USB"))?;
+    Ok(Arc::new(dev.to_provider(addr.clone(), "agent-screen")))
 }
 
-fn wda_post_for(
+fn invalidate_usb_provider(udid: &str) {
+    let key = normalize_udid(udid);
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .usb_providers
+        .remove(&key);
+}
+
+fn cache_usb_provider(udid: &str, expected_epoch: u64, provider: Arc<UsbmuxdProvider>) {
+    let key = normalize_udid(udid);
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.topology_epoch == expected_epoch
+        && (st.connected_udids.is_empty() || st.connected_udids.contains(&key))
+    {
+        st.usb_providers.insert(key, (expected_epoch, provider));
+    }
+}
+
+async fn usb_provider_for_cached(
     udid: &str,
-    route: ResolvedPort,
-    path: &str,
-    body: &Value,
     timeout: Duration,
-) -> Result<Value, String> {
-    let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
-    http_request_for(
-        state(),
-        udid,
-        route,
-        "POST",
-        path,
-        Some(payload.as_bytes()),
+) -> Result<(Arc<UsbmuxdProvider>, UsbmuxdAddr, bool), String> {
+    let addr = usbmuxd_addr();
+    let key = normalize_udid(udid);
+    let epoch_before = {
+        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((epoch, cached)) = st.usb_providers.get(&key)
+            && *epoch == st.topology_epoch
+        {
+            return Ok((Arc::clone(cached), cached.addr.clone(), true));
+        }
+        st.topology_epoch
+    };
+    let fresh = query_usb_provider_at(&addr, udid, timeout).await?;
+    cache_usb_provider(udid, epoch_before, Arc::clone(&fresh));
+    Ok((fresh, addr, false))
+}
+
+#[derive(Debug)]
+struct CachedUsbProvider {
+    udid: String,
+    addr: UsbmuxdAddr,
+    timeout: Duration,
+    current: Arc<Mutex<Arc<UsbmuxdProvider>>>,
+    from_cache: bool,
+    sync_global_cache: bool,
+}
+
+impl CachedUsbProvider {
+    fn new(
+        udid: String,
+        addr: UsbmuxdAddr,
+        timeout: Duration,
+        provider: Arc<UsbmuxdProvider>,
+        from_cache: bool,
+        sync_global_cache: bool,
+    ) -> Self {
+        Self {
+            udid,
+            addr,
+            timeout,
+            current: Arc::new(Mutex::new(provider)),
+            from_cache,
+            sync_global_cache,
+        }
+    }
+}
+
+impl IdeviceProvider for CachedUsbProvider {
+    fn connect(
+        &self,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+        let udid = self.udid.clone();
+        let addr = self.addr.clone();
+        let timeout = self.timeout;
+        let current = Arc::clone(&self.current);
+        let from_cache = self.from_cache;
+        let sync_global_cache = self.sync_global_cache;
+        Box::pin(async move {
+            let initial = Arc::clone(&current.lock().unwrap_or_else(|e| e.into_inner()));
+            match initial.connect(port).await {
+                Ok(idev) => Ok(idev),
+                Err(err) => {
+                    let is_conn_refused = matches!(
+                        err,
+                        IdeviceError::Usbmuxd(
+                            idevice::usbmuxd::errors::UsbmuxdError::ConnectionRefused
+                        )
+                    );
+                    if !from_cache && is_conn_refused {
+                        return Err(err);
+                    }
+                    let epoch_before = if sync_global_cache {
+                        invalidate_usb_provider(&udid);
+                        state()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .topology_epoch
+                    } else {
+                        0
+                    };
+                    let fresh = match query_usb_provider_at(&addr, &udid, timeout).await {
+                        Ok(fresh) => fresh,
+                        Err(refresh_err) => {
+                            log::warn!(
+                                "ios_usb {udid}: usbmuxd connect on port {port} failed ({err}); provider refresh also failed ({refresh_err})"
+                            );
+                            return Err(err);
+                        }
+                    };
+                    if sync_global_cache {
+                        cache_usb_provider(&udid, epoch_before, Arc::clone(&fresh));
+                    }
+                    let same_device = fresh.device_id == initial.device_id;
+                    *current.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&fresh);
+                    if is_conn_refused && same_device {
+                        return Err(err);
+                    }
+                    if !same_device {
+                        log::info!(
+                            "ios_usb {udid}: usbmuxd device_id updated {} -> {} after connect error ({err}); retrying port {port}",
+                            initial.device_id,
+                            fresh.device_id
+                        );
+                    } else {
+                        log::warn!(
+                            "ios_usb {udid}: usbmuxd connect on port {port} failed ({err}); retrying on device_id {}",
+                            fresh.device_id
+                        );
+                    }
+                    fresh.connect(port).await
+                }
+            }
+        })
+    }
+
+    fn label(&self) -> &str {
+        "agent-screen"
+    }
+
+    fn get_pairing_file(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+        let provider = Arc::clone(&self.current.lock().unwrap_or_else(|e| e.into_inner()));
+        provider.get_pairing_file()
+    }
+}
+
+/// Resolve a cached (per `topology_epoch`) or fresh `UsbmuxdProvider` bound to
+/// USB iPhone `udid`, picking the highest `device_id` when `usbmuxd`
+/// momentarily reports a stale entry after rapid unplug/replug.
+pub(crate) async fn usb_provider_for(
+    udid: &str,
+    timeout: Duration,
+) -> Result<Arc<UsbmuxdProvider>, String> {
+    let (provider, _, _) = usb_provider_for_cached(udid, timeout).await?;
+    Ok(provider)
+}
+
+async fn resolve_provider(
+    serial: &str,
+    route: WdaRoute,
+    timeout: Duration,
+) -> Result<(Arc<dyn IdeviceProvider>, WdaPorts), String> {
+    ensure_route_valid(serial, route)?;
+    match route {
+        WdaRoute::RemoteTcp {
+            http_port,
+            mjpeg_port,
+        } => {
+            let target = parse_remote_ios_serial(serial)
+                .ok_or_else(|| format!("invalid remote iOS serial: {serial}"))?;
+            let ports = WdaPorts {
+                http: http_port,
+                mjpeg: mjpeg_port,
+            };
+            let provider = Arc::new(TcpWdaProvider {
+                host: target.host,
+                connect_timeout: timeout,
+                label: format!("remote-wda:{serial}"),
+            });
+            Ok((provider, ports))
+        }
+        WdaRoute::SharedTcp { port, .. } => {
+            let ports = WdaPorts {
+                http: port,
+                mjpeg: DEFAULT_MJPEG_PORT,
+            };
+            let provider = Arc::new(TcpWdaProvider {
+                host: "127.0.0.1".to_string(),
+                connect_timeout: timeout,
+                label: format!("shared-wda:{port}"),
+            });
+            Ok((provider, ports))
+        }
+        WdaRoute::Usbmux { device_port } => {
+            let (provider, addr, from_cache) = usb_provider_for_cached(serial, timeout).await?;
+            let cached = Arc::new(CachedUsbProvider::new(
+                serial.to_string(),
+                addr,
+                timeout,
+                provider,
+                from_cache,
+                true,
+            ));
+            Ok((
+                cached,
+                WdaPorts {
+                    http: device_port,
+                    mjpeg: DEFAULT_MJPEG_PORT,
+                },
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+fn probe_for_discovery(serial: &str) -> Option<(u32, u32)> {
+    rt().block_on(probe_for_discovery_detailed_async(serial))
+        .ok()
+}
+
+async fn probe_for_discovery_detailed_async(serial: &str) -> Result<(u32, u32), String> {
+    let epoch = {
+        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, answer)) = st.probes.get(serial)
+            && at.elapsed() < PROBE_TTL
+        {
+            return match *answer {
+                Some(dims) => Ok(dims),
+                None => Err(st.probe_errors.get(serial).cloned().unwrap_or_default()),
+            };
+        }
+        st.topology_epoch
+    };
+
+    let route = resolve_wda_route(serial);
+    let result = probe_wda_dimensions_detailed(serial, route, PROBE_TIMEOUT).await;
+    let (answer, err) = match &result {
+        Ok(dims) => (Some(*dims), None),
+        Err(msg) => (None, Some(msg.clone())),
+    };
+
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_probe(serial, epoch, answer, err);
+    result
+}
+
+fn wda_session_settings_payload(route: WdaRoute) -> Value {
+    let quality = if matches!(route, WdaRoute::RemoteTcp { .. }) {
+        30
+    } else {
+        35
+    };
+    json!({
+        "settings": {
+            "waitForIdleTimeout": 0,
+            "animationCoolOffTimeout": 0,
+            "maxTypingFrequency": 1000,
+            "snapshotMaxDepth": SNAPSHOT_INTERACTIVE_DEPTH,
+            "snapshotMaxChildren": SNAPSHOT_INTERACTIVE_CHILDREN,
+            "shouldUseCompactResponses": true,
+            "mjpegServerFramerate": 60,
+            "mjpegScalingFactor": 100,
+            "mjpegServerScreenshotQuality": quality,
+            "mjpegFixOrientation": false,
+        }
+    })
+}
+
+fn wda_snapshot_limits_payload(mode: SnapshotMode) -> Value {
+    let (depth, children) = match mode {
+        SnapshotMode::Interactive => (SNAPSHOT_INTERACTIVE_DEPTH, SNAPSHOT_INTERACTIVE_CHILDREN),
+        SnapshotMode::FullTree => (SNAPSHOT_FULL_TREE_DEPTH, SNAPSHOT_FULL_TREE_CHILDREN),
+    };
+    json!({
+        "settings": {
+            "snapshotMaxDepth": depth,
+            "snapshotMaxChildren": children,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn set_wda_snapshot_mode(
+    serial: &str,
+    route: WdaRoute,
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    mode: SnapshotMode,
+    timeout: Duration,
+) -> Result<bool, WdaHttpError> {
+    if sid.is_empty() {
+        return Ok(false);
+    }
+    let payload = wda_snapshot_limits_payload(mode);
+    raw_wda_post_pooled(
+        provider,
+        pool,
+        port,
+        &format!("/session/{sid}/appium/settings"),
+        Some(&payload),
         timeout,
     )
-}
-
-fn probe_wda(route: ResolvedPort, udid: &str) -> Option<(u32, u32)> {
-    let status = wda_get_for(udid, route, "/status", PROBE_TIMEOUT).ok()?;
-    if let Some(sid) = status.get("sessionId").and_then(Value::as_str)
-        && !sid.is_empty()
-    {
-        state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_session(udid, route, sid.to_string());
-    }
-    let cached = state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .metrics
-        .get(&(udid.to_string(), route.port))
-        .copied();
-    if let Some((pw, ph, scale)) = cached {
-        return Some(((pw * scale).round() as u32, (ph * scale).round() as u32));
-    }
-    // Lightweight screen/window size check.
-    let (reported_scale, screen_pt) = query_wda_screen(route, udid, PROBE_TIMEOUT);
-    let logical = screen_pt.or_else(|| query_wda_window_size(route, udid, PROBE_TIMEOUT));
-    if let Some((w, h)) = logical {
-        let scale = wda_point_scale((0, 0), None, reported_scale);
-        state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_metric(udid, route, (w, h, scale));
-        return Some(((w * scale).round() as u32, (h * scale).round() as u32));
-    }
-    Some((1179, 2556))
-}
-
-fn invalidate_session(udid: &str, port: u16) {
+    .await?;
     state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .sessions
-        .remove(&(udid.to_string(), port));
+        .set_snapshot_mode(serial, route, mode);
+    Ok(true)
 }
 
-fn is_stale_session_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("invalid session id")
-        || lower.contains("session does not exist")
-        || lower.contains("nosuchsession")
-        || lower.contains("wda http 404")
-}
-
-fn wda_session_get(
-    route: ResolvedPort,
-    udid: &str,
-    suffix: &str,
+async fn apply_session_settings_if_needed(
+    serial: &str,
+    route: WdaRoute,
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
     timeout: Duration,
-) -> Result<Value, String> {
-    let sid = ensure_session(route, udid)?;
-    match wda_get_for(udid, route, &format!("/session/{sid}{suffix}"), timeout) {
-        Ok(v) => Ok(v),
-        Err(e) if is_stale_session_error(&e) => {
-            invalidate_session(udid, route.port);
-            let sid = ensure_session(route, udid)?;
-            wda_get_for(udid, route, &format!("/session/{sid}{suffix}"), timeout)
-        }
-        Err(e) => Err(e),
+) -> Result<(), WdaHttpError> {
+    if sid.is_empty() {
+        return Ok(());
     }
-}
-
-fn wda_session_post(
-    route: ResolvedPort,
-    udid: &str,
-    suffix: &str,
-    body: &Value,
-    timeout: Duration,
-) -> Result<Value, String> {
-    let sid = ensure_session(route, udid)?;
-    match wda_post_for(
-        udid,
-        route,
-        &format!("/session/{sid}{suffix}"),
-        body,
+    let already_configured = state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_session_configured(serial, route, sid);
+    if already_configured {
+        return Ok(());
+    }
+    let payload = wda_session_settings_payload(route);
+    raw_wda_post_pooled(
+        provider,
+        pool,
+        port,
+        &format!("/session/{sid}/appium/settings"),
+        Some(&payload),
         timeout,
-    ) {
-        Ok(v) => Ok(v),
-        Err(e) if is_stale_session_error(&e) => {
-            invalidate_session(udid, route.port);
-            let sid = ensure_session(route, udid)?;
-            wda_post_for(
-                udid,
-                route,
-                &format!("/session/{sid}{suffix}"),
-                body,
-                timeout,
-            )
-        }
-        Err(e) => Err(e),
-    }
-}
-
-fn query_wda_screen(
-    route: ResolvedPort,
-    udid: &str,
-    timeout: Duration,
-) -> (Option<f64>, Option<(f64, f64)>) {
-    let Ok(resp) = wda_session_get(route, udid, "/wda/screen", timeout) else {
-        return (None, None);
-    };
-    let Some(val) = resp.get("value") else {
-        return (None, None);
-    };
-    let scale = val.get("scale").and_then(Value::as_f64);
-    let size = val.get("screenSize").and_then(|sz| {
-        Some((
-            sz.get("width").and_then(Value::as_f64)?,
-            sz.get("height").and_then(Value::as_f64)?,
-        ))
-    });
-    (scale, size)
-}
-
-fn query_wda_window_size(route: ResolvedPort, udid: &str, timeout: Duration) -> Option<(f64, f64)> {
-    let resp = wda_session_get(route, udid, "/window/size", timeout).ok()?;
-    let val = resp.get("value")?;
-    let w = val.get("width").and_then(Value::as_f64)?;
-    let h = val.get("height").and_then(Value::as_f64)?;
-    (w > 0.0 && h > 0.0).then_some((w, h))
-}
-
-fn ensure_session(route: ResolvedPort, udid: &str) -> Result<String, String> {
-    ensure_route_valid_in(state(), udid, route)?;
-    if let Some(existing) = state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .sessions
-        .get(&(udid.to_string(), route.port))
-        .cloned()
-    {
-        return Ok(existing);
-    }
-    if let Ok(status) = wda_get_for(udid, route, "/status", HTTP_TIMEOUT)
-        && let Some(sid) = status.get("sessionId").and_then(Value::as_str)
-        && !sid.is_empty()
-    {
-        state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_session(udid, route, sid.to_string());
-        return Ok(sid.to_string());
-    }
-    let body = json!({ "capabilities": {} });
-    let resp = wda_post_for(udid, route, "/session", &body, HTTP_TIMEOUT)?;
-    let sid = resp
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .or_else(|| resp.pointer("/value/sessionId").and_then(Value::as_str))
-        .ok_or_else(|| "WDA did not return a sessionId".to_string())?
-        .to_string();
+    )
+    .await?;
     state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record_session(udid, route, sid.clone());
-    Ok(sid)
+        .mark_session_configured(serial, route, sid);
+    Ok(())
 }
 
-fn require_wda_port(udid: &str) -> Result<ResolvedPort, String> {
-    let route = resolve_wda_port(udid).ok_or_else(|| {
-        "WebDriverAgent is not reachable; start WDA on port 8100 or install iproxy (libimobiledevice).".to_string()
-    })?;
-    wda_get_for(udid, route, "/status", Duration::from_secs(2)).map_err(|e| {
-        format!(
-            "WebDriverAgent not responding on 127.0.0.1:{} ({e}). Run WebDriverAgentRunner on the iPhone via Xcode or set AGENTSCREEN_WDA_URL.",
-            route.port
+/// Ensure an active WDA session exists for `serial` and has our low-latency /
+/// 60 FPS MJPEG settings applied before port 9100 streaming begins.
+/// Reuses any existing `sessionId` reported by `GET /status` without killing it;
+/// only calls `POST /session` if `/status` reports no `sessionId`.
+pub(crate) async fn ensure_mjpeg_tuned_async(serial: &str) {
+    let route = resolve_wda_route(serial);
+    let (provider, ports) = match resolve_provider(serial, route, PROBE_TIMEOUT).await {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            log::warn!(
+                "ios_usb {serial}: skipping WDA MJPEG tuning because resolve_provider failed: {err}"
+            );
+            return;
+        }
+    };
+    let pool = http_conn_slot(serial, route, ports.http);
+    let cached_sid = state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .get(&WdaState::session_key(serial, route))
+        .cloned();
+    let sid = if let Some(sid) = cached_sid {
+        sid
+    } else {
+        let status_sid = match raw_wda_json_pooled(
+            &*provider,
+            pool.as_ref(),
+            ports.http,
+            "GET",
+            "/status",
+            None,
+            PROBE_TIMEOUT,
         )
-    })?;
-    Ok(route)
-}
-
-fn scale_for(route: ResolvedPort, udid: &str, pixel_size: Option<(u32, u32)>) -> f64 {
-    if let Some((pw, ph)) = pixel_size
-        && pw > 0
-        && ph > 0
-    {
-        let (reported_scale, screen_pt) = query_wda_screen(route, udid, HTTP_TIMEOUT);
-        let logical = screen_pt.or_else(|| query_wda_window_size(route, udid, HTTP_TIMEOUT));
-        if reported_scale.is_some() || logical.is_some() {
-            let scale = wda_point_scale((pw, ph), logical, reported_scale);
-            let (lw, lh) = logical.unwrap_or((pw as f64 / scale, ph as f64 / scale));
+        .await
+        {
+            Ok(status) => status
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            Err(err) => {
+                log::warn!(
+                    "ios_usb {serial}: GET /status failed before MJPEG tuning ({err}); creating fresh WDA session"
+                );
+                None
+            }
+        };
+        if let Some(sid) = status_sid {
             state()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_metric(udid, route, (lw, lh, scale));
-            return scale;
+                .record_session(serial, route, sid.clone());
+            sid
+        } else {
+            match force_new_session_id_with_pool(
+                serial,
+                route,
+                &*provider,
+                pool.as_ref(),
+                ports.http,
+            )
+            .await
+            {
+                Ok(sid) => sid,
+                Err(err) => {
+                    log::warn!(
+                        "ios_usb {serial}: failed to create WDA session for MJPEG tuning: {err}"
+                    );
+                    return;
+                }
+            }
+        }
+    };
+    if let Err(err) = apply_session_settings_if_needed(
+        serial,
+        route,
+        &*provider,
+        pool.as_ref(),
+        ports.http,
+        &sid,
+        PROBE_TIMEOUT,
+    )
+    .await
+    {
+        log::warn!(
+            "ios_usb {serial}: failed to apply WDA session settings for {sid} before MJPEG stream: {err}"
+        );
+    }
+}
+
+async fn probe_wda_dimensions_detailed(
+    serial: &str,
+    route: WdaRoute,
+    timeout: Duration,
+) -> Result<(u32, u32), String> {
+    let (provider, ports) = resolve_provider(serial, route, timeout).await?;
+    let pool = http_conn_slot(serial, route, ports.http);
+    let status = raw_wda_json_pooled(
+        &*provider,
+        pool.as_ref(),
+        ports.http,
+        "GET",
+        "/status",
+        None,
+        timeout,
+    )
+    .await
+    .map_err(|e| e.message)?;
+    // Cache and tune existing sessionId if WDA already has one, but NEVER mutate
+    // WDA with `POST /session` during passive discovery.
+    if let Some(sid) = status
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        match apply_session_settings_if_needed(
+            serial,
+            route,
+            &*provider,
+            pool.as_ref(),
+            ports.http,
+            sid,
+            timeout,
+        )
+        .await
+        {
+            Ok(()) => {
+                state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_session(serial, route, sid.to_string());
+            }
+            Err(err) => {
+                log::warn!(
+                    "ios_usb {serial}: failed to apply WDA session settings during discovery probe for {sid}: {err}"
+                );
+            }
         }
     }
+    // Once standalone `GET /status` succeeded, reuse cached display metrics so
+    // steady-state discovery polls make zero main-thread WDA calls.
+    {
+        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(pw, ph, scale)) = st.metrics.get(&WdaState::session_key(serial, route))
+            && pw > 0.0
+            && ph > 0.0
+        {
+            return Ok(((pw * scale).round() as u32, (ph * scale).round() as u32));
+        }
+    }
+    // Single canonical metrics path: `.withoutSession.standalone` `GET /wda/screens`
+    // (off WDA main thread, 0 AX snapshots, ~2-5 ms).
+    match query_wda_screens(&*provider, pool.as_ref(), ports.http, timeout).await {
+        Ok((pw, ph, scale)) => {
+            state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_metric(serial, route, (pw, ph, scale));
+            Ok(((pw * scale).round() as u32, (ph * scale).round() as u32))
+        }
+        Err(err) => {
+            log::warn!("ios_usb {serial}: GET /wda/screens failed during discovery: {err}");
+            Err(format!("WDA /wda/screens failed: {err}"))
+        }
+    }
+}
+
+async fn ensure_session_id(
+    serial: &str,
+    route: WdaRoute,
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+) -> Result<String, String> {
+    ensure_route_valid(serial, route)?;
+    let cached_sid = state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sessions
+        .get(&WdaState::session_key(serial, route))
+        .cloned();
+    if let Some(sid) = cached_sid {
+        if let Err(err) = apply_session_settings_if_needed(
+            serial,
+            route,
+            provider,
+            pool,
+            port,
+            &sid,
+            HTTP_TIMEOUT,
+        )
+        .await
+        {
+            log::warn!(
+                "ios_usb {serial}: failed to apply WDA session settings for cached session {sid}: {err}"
+            );
+        }
+        return Ok(sid);
+    }
+    match raw_wda_json_pooled(provider, pool, port, "GET", "/status", None, HTTP_TIMEOUT).await {
+        Ok(status) => {
+            if let Some(sid) = status
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let sid = sid.to_string();
+                state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_session(serial, route, sid.clone());
+                if let Err(err) = apply_session_settings_if_needed(
+                    serial,
+                    route,
+                    provider,
+                    pool,
+                    port,
+                    &sid,
+                    HTTP_TIMEOUT,
+                )
+                .await
+                {
+                    log::warn!(
+                        "ios_usb {serial}: failed to apply WDA session settings for status session {sid}: {err}"
+                    );
+                }
+                return Ok(sid);
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                "ios_usb {serial}: GET /status failed while resolving session ({err}); creating fresh WDA session"
+            );
+        }
+    }
+    force_new_session_id_with_pool(serial, route, provider, pool, port).await
+}
+
+async fn force_new_session_id_with_pool(
+    serial: &str,
+    route: WdaRoute,
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+) -> Result<String, String> {
+    ensure_route_valid(serial, route)?;
+    let sid = wda_start_session(provider, pool, port, HTTP_TIMEOUT)
+        .await
+        .map_err(|e| format!("WDA start_session failed: {e}"))?;
     state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .metrics
-        .get(&(udid.to_string(), route.port))
-        .map(|(_, _, s)| *s)
-        .unwrap_or(3.0)
+        .record_session(serial, route, sid.clone());
+    if let Err(err) =
+        apply_session_settings_if_needed(serial, route, provider, pool, port, &sid, HTTP_TIMEOUT)
+            .await
+    {
+        log::warn!(
+            "ios_usb {serial}: failed to apply WDA session settings for new session {sid}: {err}"
+        );
+    }
+    Ok(sid)
 }
 
-/// Capture a screenshot PNG via WDA `GET /screenshot`.
-pub fn capture(udid: &str) -> Result<PhoneShot, String> {
-    let route = require_wda_port(udid)?;
-    let resp = wda_get_for(udid, route, "/screenshot", HTTP_TIMEOUT)?;
-    let b64 = resp
+fn clear_session(serial: &str, route: WdaRoute) {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    st.clear_session(serial, route);
+}
+
+async fn wda_scale(
+    serial: &str,
+    route: WdaRoute,
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+) -> Result<(f64, f64), WdaHttpError> {
+    {
+        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(pw, ph, scale)) = st.metrics.get(&WdaState::session_key(serial, route))
+            && pw > 0.0
+            && ph > 0.0
+        {
+            return Ok((scale, scale));
+        }
+    }
+    match query_wda_screens(provider, pool, port, PROBE_TIMEOUT).await {
+        Ok((pw, ph, scale)) => {
+            state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_metric(serial, route, (pw, ph, scale));
+            Ok((scale, scale))
+        }
+        Err(err) => {
+            log::warn!(
+                "ios_usb {serial}: GET /wda/screens failed while resolving point scale: {err}"
+            );
+            Err(err)
+        }
+    }
+}
+
+fn parse_wda_screens_value(val: &Value) -> Result<(f64, f64, f64), String> {
+    let screens = val
+        .get("value")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "/wda/screens missing value array".to_string())?;
+    let main = screens
+        .iter()
+        .find(|entry| entry.get("isMain").and_then(Value::as_bool) == Some(true))
+        .ok_or_else(|| "/wda/screens missing main screen (isMain=true)".to_string())?;
+    let scale = main
+        .get("scale")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "/wda/screens main screen missing numeric scale".to_string())?;
+    let bounds = main
+        .get("bounds")
+        .ok_or_else(|| "/wda/screens main screen missing bounds".to_string())?;
+    let px_w = bounds
+        .get("width")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "/wda/screens main screen missing bounds.width".to_string())?;
+    let px_h = bounds
+        .get("height")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "/wda/screens main screen missing bounds.height".to_string())?;
+    if px_w > 0.0 && px_h > 0.0 && (1.0..=4.0).contains(&scale) {
+        Ok((px_w / scale, px_h / scale, scale))
+    } else {
+        Err(format!(
+            "/wda/screens out-of-range metrics (width={px_w}, height={px_h}, scale={scale})"
+        ))
+    }
+}
+
+async fn query_wda_screens(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    timeout: Duration,
+) -> Result<(f64, f64, f64), WdaHttpError> {
+    let val =
+        raw_wda_json_pooled(provider, pool, port, "GET", "/wda/screens", None, timeout).await?;
+    parse_wda_screens_value(&val).map_err(WdaHttpError::other)
+}
+
+#[derive(Debug)]
+struct WdaHttpError {
+    status: Option<u16>,
+    message: String,
+    timed_out: bool,
+}
+
+impl std::fmt::Display for WdaHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl WdaHttpError {
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            message: message.into(),
+            timed_out: false,
+        }
+    }
+
+    fn is_code_41(&self) -> bool {
+        is_wda_locked_error(&self.message)
+    }
+
+    fn is_stale_session(&self) -> bool {
+        !self.timed_out && !self.is_code_41() && is_stale_session_msg(&self.message)
+    }
+}
+
+fn is_wda_locked_error(msg: &str) -> bool {
+    msg.contains("Not authorized for performing UI testing actions") || msg.contains("Code=41")
+}
+
+fn is_stale_session_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("invalid session")
+        || lower.contains("session does not exist")
+        || lower.contains("no such session")
+        || lower.contains("local.pid.0")
+}
+
+fn extract_wda_error_message(val: &Value) -> Option<String> {
+    let inner = val.get("value")?;
+    match inner {
+        Value::Object(obj) => {
+            let err = obj.get("error").and_then(Value::as_str);
+            let msg = obj.get("message").and_then(Value::as_str);
+            match (err, msg) {
+                (Some(e), Some(m)) if !e.is_empty() && !m.is_empty() => Some(format!("{e}: {m}")),
+                (_, Some(m)) if !m.is_empty() => Some(m.to_string()),
+                (Some(e), _) if !e.is_empty() => Some(e.to_string()),
+                _ => Some(inner.to_string()),
+            }
+        }
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn try_decode_chunked_with_len(
+    data: &[u8],
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, usize)>, String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        let Some(line_rel) = data[i..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&data[i..i + line_rel])
+            .map_err(|_| "invalid UTF-8 in chunk size line".to_string())?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            return Err("empty chunk size".to_string());
+        }
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size '{size_hex}'"))?;
+        i += line_rel + 2;
+        if size == 0 {
+            if data[i..].starts_with(b"\r\n") {
+                return Ok(Some((out, i + 2)));
+            }
+            if data[i..].len() < 2 {
+                return Ok(None);
+            }
+            if let Some(pos) = data[i..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some((out, i + pos + 4)));
+            }
+            return Ok(None);
+        }
+        if out.len().saturating_add(size) > max_bytes {
+            return Err(format!("chunked response exceeds {max_bytes} bytes"));
+        }
+        let Some(chunk_end) = i.checked_add(size).and_then(|e| e.checked_add(2)) else {
+            return Err("chunk size overflow".to_string());
+        };
+        if data.len() < chunk_end {
+            return Ok(None);
+        }
+        if &data[i + size..chunk_end] != b"\r\n" {
+            return Err("missing CRLF after chunk data".to_string());
+        }
+        out.extend_from_slice(&data[i..i + size]);
+        i = chunk_end;
+    }
+}
+
+#[derive(Debug)]
+enum WdaRoundtripError {
+    Io(WdaHttpError),
+    Http(WdaHttpError),
+    HttpWithReusable(WdaHttpError, bool),
+}
+
+async fn send_and_recv_wda_json(
+    idev: &mut Idevice,
+    wire: &[u8],
+    path: &str,
+) -> Result<(Value, bool), WdaRoundtripError> {
+    idev.send_raw(wire).await.map_err(|e| {
+        WdaRoundtripError::Io(WdaHttpError::other(format!(
+            "WDA write failed on {path}: {e}"
+        )))
+    })?;
+
+    let mut resp = Vec::new();
+    let mut header_end: Option<usize> = None;
+    let mut content_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut is_http_10 = false;
+    let mut peer_wants_close = false;
+    let mut peer_wants_keep_alive = false;
+    let mut decoded_chunked: Option<(Vec<u8>, usize)> = None;
+    let mut saw_eof = false;
+
+    loop {
+        let chunk = idev.read_any(8192).await.map_err(|e| {
+            WdaRoundtripError::Io(WdaHttpError::other(format!(
+                "WDA read failed on {path}: {e}"
+            )))
+        })?;
+        if chunk.is_empty() {
+            saw_eof = true;
+            break;
+        }
+        resp.extend_from_slice(&chunk);
+        if header_end.is_none() {
+            if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+                let he = pos + 4;
+                header_end = Some(he);
+                let head = String::from_utf8_lossy(&resp[..pos]);
+                let status_line = head.lines().next().unwrap_or("");
+                is_http_10 = status_line.trim_start().starts_with("HTTP/1.0");
+                for line in head.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim();
+                        if key.eq_ignore_ascii_case("transfer-encoding") {
+                            if v.split(',')
+                                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                            {
+                                is_chunked = true;
+                            }
+                        } else if key.eq_ignore_ascii_case("content-length") {
+                            if content_len.is_none() {
+                                let raw_len = v.trim();
+                                let parsed = raw_len.parse::<usize>().map_err(|e| {
+                                    WdaRoundtripError::Http(WdaHttpError::other(format!(
+                                        "malformed WDA Content-Length '{raw_len}' on {path}: {e}"
+                                    )))
+                                })?;
+                                content_len = Some(parsed);
+                            }
+                        } else if key.eq_ignore_ascii_case("connection") {
+                            for tok in v.split(',') {
+                                let t = tok.trim();
+                                if t.eq_ignore_ascii_case("close") {
+                                    peer_wants_close = true;
+                                } else if t.eq_ignore_ascii_case("keep-alive") {
+                                    peer_wants_keep_alive = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !is_chunked
+                    && let Some(cl) = content_len
+                    && cl > MAX_WDA_RESPONSE_BYTES
+                {
+                    return Err(WdaRoundtripError::Http(WdaHttpError::other(format!(
+                        "WDA response on {path} exceeds {MAX_WDA_RESPONSE_BYTES} bytes ({cl})"
+                    ))));
+                }
+            } else if resp.len() > MAX_WDA_HEADER_BYTES {
+                return Err(WdaRoundtripError::Http(WdaHttpError::other(format!(
+                    "WDA response headers too large on {path}"
+                ))));
+            }
+        }
+        if let Some(he) = header_end {
+            if is_chunked {
+                if resp.len() - he > MAX_WDA_RESPONSE_BYTES + 1024 * 1024 {
+                    return Err(WdaRoundtripError::Http(WdaHttpError::other(format!(
+                        "WDA chunked response on {path} exceeds {MAX_WDA_RESPONSE_BYTES} bytes"
+                    ))));
+                }
+                match try_decode_chunked_with_len(&resp[he..], MAX_WDA_RESPONSE_BYTES) {
+                    Ok(Some(decoded)) => {
+                        decoded_chunked = Some(decoded);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(WdaRoundtripError::Http(WdaHttpError::other(format!(
+                            "WDA chunked decode error on {path}: {e}"
+                        ))));
+                    }
+                }
+            } else if let Some(cl) = content_len {
+                if resp.len() >= he.saturating_add(cl) {
+                    break;
+                }
+            } else if resp.len() - he > MAX_WDA_RESPONSE_BYTES {
+                return Err(WdaRoundtripError::Http(WdaHttpError::other(format!(
+                    "WDA response on {path} exceeds {MAX_WDA_RESPONSE_BYTES} bytes"
+                ))));
+            }
+        }
+    }
+
+    let Some(he) = header_end else {
+        let msg = if resp.is_empty() && saw_eof {
+            format!("unexpected EOF before WDA response headers on {path}")
+        } else {
+            format!("malformed WDA response on {path}")
+        };
+        return Err(if saw_eof && resp.is_empty() {
+            WdaRoundtripError::Io(WdaHttpError::other(msg))
+        } else {
+            WdaRoundtripError::Http(WdaHttpError::other(msg))
+        });
+    };
+    let status = String::from_utf8_lossy(&resp[..he])
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            WdaRoundtripError::Http(WdaHttpError::other(format!(
+                "malformed WDA status on {path}"
+            )))
+        })?;
+
+    let mut consumed_end = resp.len();
+    let mut explicit_framing_exact = false;
+    let body_slice: std::borrow::Cow<'_, [u8]> = if is_chunked {
+        let (decoded, chunk_consumed) = match decoded_chunked {
+            Some(pair) => pair,
+            None => try_decode_chunked_with_len(&resp[he..], MAX_WDA_RESPONSE_BYTES)
+                .map_err(|e| {
+                    WdaRoundtripError::Http(WdaHttpError::other(format!(
+                        "WDA chunked decode error on {path}: {e}"
+                    )))
+                })?
+                .ok_or_else(|| {
+                    let err =
+                        WdaHttpError::other(format!("truncated WDA chunked response on {path}"));
+                    if saw_eof {
+                        WdaRoundtripError::Io(err)
+                    } else {
+                        WdaRoundtripError::Http(err)
+                    }
+                })?,
+        };
+        consumed_end = he + chunk_consumed;
+        explicit_framing_exact = resp.len() == consumed_end;
+        std::borrow::Cow::Owned(decoded)
+    } else if let Some(cl) = content_len {
+        let end = he.checked_add(cl).ok_or_else(|| {
+            WdaRoundtripError::Http(WdaHttpError::other(format!(
+                "WDA Content-Length overflow on {path}"
+            )))
+        })?;
+        if resp.len() < end {
+            return Err(if saw_eof {
+                WdaRoundtripError::Io(WdaHttpError::other(format!(
+                    "truncated WDA response on {path} (expected {cl} bytes, got {})",
+                    resp.len() - he
+                )))
+            } else {
+                WdaRoundtripError::Http(WdaHttpError::other(format!(
+                    "truncated WDA response on {path} (expected {cl} bytes, got {})",
+                    resp.len() - he
+                )))
+            });
+        }
+        consumed_end = end;
+        explicit_framing_exact = resp.len() == end;
+        std::borrow::Cow::Borrowed(&resp[he..end])
+    } else {
+        std::borrow::Cow::Borrowed(&resp[he..])
+    };
+
+    let reusable = !saw_eof
+        && explicit_framing_exact
+        && resp.len() == consumed_end
+        && !peer_wants_close
+        && (!is_http_10 || peer_wants_keep_alive);
+
+    if !(200..300).contains(&status) {
+        let detail = serde_json::from_slice::<Value>(&body_slice)
+            .ok()
+            .and_then(|v| extract_wda_error_message(&v))
+            .or_else(|| {
+                let raw = String::from_utf8_lossy(&body_slice).trim().to_string();
+                (!raw.is_empty()).then(|| raw.chars().take(240).collect())
+            });
+        let message = match detail {
+            Some(d) => format!("WDA HTTP {status} on {path}: {d}"),
+            None => format!("WDA HTTP {status} on {path}"),
+        };
+        let err = WdaHttpError {
+            status: Some(status),
+            message,
+            timed_out: false,
+        };
+        return if reusable {
+            // Preserve the clean connection when HTTP framing was complete.
+            // Callers only see the error, so return `(val, reusable)` for success
+            // and let the error path know if it can reuse? Handle via wrapper below!
+            Err(WdaRoundtripError::HttpWithReusable(err, true))
+        } else {
+            Err(WdaRoundtripError::HttpWithReusable(err, false))
+        };
+    }
+
+    let val: Value = serde_json::from_slice(&body_slice).map_err(|e| {
+        WdaRoundtripError::HttpWithReusable(
+            WdaHttpError::other(format!("WDA JSON error on {path}: {e}")),
+            false,
+        )
+    })?;
+
+    let non_zero_status = match val.get("status") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) if n.as_i64() == Some(0) => None,
+        Some(Value::String(s)) if s == "0" => None,
+        Some(other) => Some(other.to_string()),
+    };
+    if let Some(json_status) = non_zero_status {
+        let detail =
+            extract_wda_error_message(&val).unwrap_or_else(|| format!("status={json_status}"));
+        return Err(WdaRoundtripError::HttpWithReusable(
+            WdaHttpError {
+                status: Some(status),
+                message: format!("WDA error (status={json_status}) on {path}: {detail}"),
+                timed_out: false,
+            },
+            reusable,
+        ));
+    }
+
+    Ok((val, reusable))
+}
+
+/// Bounded HTTP/1.1 JSON client for WebDriverAgent endpoints: wraps connect +
+/// IO inside `timeout`, reuses pooled keep-alive `Idevice` connections when
+/// `pool` is provided (transparently reconnecting once on stale socket EOF/error),
+/// caps response size at 16 MiB, slices exact `Content-Length`, decodes
+/// `Transfer-Encoding: chunked`, and extracts W3C/JSONWP errors.
+async fn raw_wda_json_pooled(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    method: &str,
+    path: &str,
+    payload: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value, WdaHttpError> {
+    let body = match payload {
+        Some(v) => serde_json::to_vec(v).map_err(|e| {
+            WdaHttpError::other(format!("failed to serialize WDA JSON body for {path}: {e}"))
+        })?,
+        None if method == "POST" => b"{}".to_vec(),
+        None => Vec::new(),
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut wire = Vec::with_capacity(head.len() + body.len());
+    wire.extend_from_slice(head.as_bytes());
+    wire.extend_from_slice(&body);
+
+    tokio::time::timeout(timeout, async {
+        let pooled = match pool {
+            Some(slot) => slot.lock().await.take(),
+            None => None,
+        };
+        let (mut idev, from_pool) = match pooled {
+            Some(existing) => (existing, true),
+            None => {
+                let fresh = provider.connect(port).await.map_err(|e| match e {
+                    IdeviceError::Socket(io_err) => WdaHttpError::other(io_err.to_string()),
+                    other => WdaHttpError::other(format!("WDA connect failed: {other}")),
+                })?;
+                (fresh, false)
+            }
+        };
+
+        let first_attempt = send_and_recv_wda_json(&mut idev, &wire, path).await;
+        let outcome = match first_attempt {
+            Err(WdaRoundtripError::Io(io_err)) if from_pool => {
+                log::debug!(
+                    "ios_usb: pooled WDA keep-alive socket closed on {path} ({io_err}); reconnecting once"
+                );
+                drop(idev);
+                let mut fresh = provider.connect(port).await.map_err(|e| match e {
+                    IdeviceError::Socket(io_err) => WdaHttpError::other(io_err.to_string()),
+                    other => WdaHttpError::other(format!("WDA connect failed: {other}")),
+                })?;
+                let res = send_and_recv_wda_json(&mut fresh, &wire, path).await;
+                (fresh, res)
+            }
+            other => (idev, other),
+        };
+
+        let (idev, res) = outcome;
+        match res {
+            Ok((val, reusable)) => {
+                if reusable && let Some(slot) = pool {
+                    let mut guard = slot.lock().await;
+                    if guard.is_none() {
+                        *guard = Some(idev);
+                    }
+                }
+                Ok(val)
+            }
+            Err(WdaRoundtripError::HttpWithReusable(err, reusable)) => {
+                if reusable && let Some(slot) = pool {
+                    let mut guard = slot.lock().await;
+                    if guard.is_none() {
+                        *guard = Some(idev);
+                    }
+                }
+                Err(err)
+            }
+            Err(WdaRoundtripError::Io(err) | WdaRoundtripError::Http(err)) => Err(err),
+        }
+    })
+    .await
+    .map_err(|_| WdaHttpError {
+        status: None,
+        message: format!("WDA request {path} timed out"),
+        timed_out: true,
+    })?
+}
+
+async fn raw_wda_json(
+    provider: &dyn IdeviceProvider,
+    port: u16,
+    method: &str,
+    path: &str,
+    payload: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value, WdaHttpError> {
+    raw_wda_json_pooled(provider, None, port, method, path, payload, timeout).await
+}
+
+async fn raw_wda_post_pooled(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    path: &str,
+    payload: Option<&Value>,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    raw_wda_json_pooled(provider, pool, port, "POST", path, payload, timeout)
+        .await
+        .map(|_| ())
+}
+
+async fn wda_start_session(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    timeout: Duration,
+) -> Result<String, WdaHttpError> {
+    let val = raw_wda_json_pooled(
+        provider,
+        pool,
+        port,
+        "POST",
+        "/session",
+        Some(&json!({ "capabilities": {} })),
+        timeout,
+    )
+    .await?;
+    val.get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("value")
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("sessionId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| WdaHttpError::other("WDA start_session returned no sessionId"))
+}
+
+async fn wda_screenshot(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<u8>, WdaHttpError> {
+    let path = match sid {
+        Some(s) => format!("/session/{s}/screenshot"),
+        None => "/screenshot".to_string(),
+    };
+    let val = raw_wda_json_pooled(provider, pool, port, "GET", &path, None, timeout).await?;
+    let b64 = val
         .get("value")
         .and_then(Value::as_str)
-        .ok_or_else(|| "WDA /screenshot returned no image value".to_string())?;
-    let png = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|e| format!("invalid WDA screenshot base64: {e}"))?;
-    let (width, height) = frame::png_dimensions(&png)
-        .ok_or_else(|| "WDA screenshot was not a valid PNG".to_string())?;
-    let _ = scale_for(route, udid, Some((width, height)));
-    Ok(PhoneShot { png, width, height })
+        .ok_or_else(|| WdaHttpError::other("WDA screenshot returned non-string value"))?;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| WdaHttpError::other(format!("WDA screenshot base64 error: {e}")))
 }
 
-/// Fetch and parse the live iOS XCUI accessibility hierarchy via WDA `/source`.
-pub fn ui_tree(udid: &str) -> Result<PhoneTree, String> {
-    let route = require_wda_port(udid)?;
-    let scale = scale_for(route, udid, None);
-    let resp = wda_get_for(udid, route, "/source", HTTP_TIMEOUT)?;
-    let xml = resp
-        .get("value")
+async fn wda_source(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    timeout: Duration,
+) -> Result<String, WdaHttpError> {
+    let val = raw_wda_json_pooled(
+        provider,
+        pool,
+        port,
+        "GET",
+        &format!("/session/{sid}/source"),
+        None,
+        timeout,
+    )
+    .await?;
+    val.get("value")
         .and_then(Value::as_str)
-        .ok_or_else(|| "WDA /source returned no XML hierarchy".to_string())?;
-    parse_ios_xml(xml, scale)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| WdaHttpError::other("WDA source returned non-string value"))
 }
 
-/// Execute an action on a USB-connected iPhone through WebDriverAgent.
-pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
-    let udid = &info.serial;
-    let route = require_wda_port(udid)?;
-    let scale = scale_for(route, udid, Some(info.screen_size));
-    let to_pt = |(x, y): (f64, f64)| (x / scale, y / scale);
-    let mut note = None;
-    let mut apps = None;
+#[allow(clippy::too_many_arguments)]
+async fn wda_tap(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    x: f64,
+    y: f64,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    let actions_payload = json!({
+        "actions": [{
+            "type": "pointer",
+            "id": "finger1",
+            "parameters": { "pointerType": "touch" },
+            "actions": [
+                {
+                    "type": "pointerMove",
+                    "duration": 0,
+                    "x": x.round() as i64,
+                    "y": y.round() as i64,
+                    "origin": "viewport",
+                },
+                { "type": "pointerDown", "button": 0 },
+                { "type": "pointerUp", "button": 0 },
+            ],
+        }]
+    });
+    raw_wda_post_pooled(
+        provider,
+        pool,
+        port,
+        &format!("/session/{sid}/actions"),
+        Some(&actions_payload),
+        timeout,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn wda_double_tap(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    x: f64,
+    y: f64,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    let actions_payload = json!({
+        "actions": [{
+            "type": "pointer",
+            "id": "finger1",
+            "parameters": { "pointerType": "touch" },
+            "actions": [
+                {
+                    "type": "pointerMove",
+                    "duration": 0,
+                    "x": x.round() as i64,
+                    "y": y.round() as i64,
+                    "origin": "viewport",
+                },
+                { "type": "pointerDown", "button": 0 },
+                { "type": "pointerUp", "button": 0 },
+                { "type": "pause", "duration": 100 },
+                { "type": "pointerDown", "button": 0 },
+                { "type": "pointerUp", "button": 0 },
+            ],
+        }]
+    });
+    raw_wda_post_pooled(
+        provider,
+        pool,
+        port,
+        &format!("/session/{sid}/actions"),
+        Some(&actions_payload),
+        timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wda_touch_and_hold(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    x: f64,
+    y: f64,
+    duration_ms: u64,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    let actions_payload = json!({
+        "actions": [{
+            "type": "pointer",
+            "id": "finger1",
+            "parameters": { "pointerType": "touch" },
+            "actions": [
+                {
+                    "type": "pointerMove",
+                    "duration": 0,
+                    "x": x.round() as i64,
+                    "y": y.round() as i64,
+                    "origin": "viewport",
+                },
+                { "type": "pointerDown", "button": 0 },
+                { "type": "pause", "duration": duration_ms },
+                { "type": "pointerUp", "button": 0 },
+            ],
+        }]
+    });
+    raw_wda_post_pooled(
+        provider,
+        pool,
+        port,
+        &format!("/session/{sid}/actions"),
+        Some(&actions_payload),
+        timeout,
+    )
+    .await
+}
+
+fn wda_swipe_actions_payload(start: (f64, f64), end: (f64, f64), duration_ms: u64) -> Value {
+    json!({
+        "actions": [{
+            "type": "pointer",
+            "id": "finger1",
+            "parameters": { "pointerType": "touch" },
+            "actions": [
+                {
+                    "type": "pointerMove",
+                    "duration": 0,
+                    "x": start.0.round() as i64,
+                    "y": start.1.round() as i64,
+                    "origin": "viewport",
+                },
+                { "type": "pointerDown", "button": 0 },
+                {
+                    "type": "pointerMove",
+                    "duration": duration_ms,
+                    "x": end.0.round() as i64,
+                    "y": end.1.round() as i64,
+                    "origin": "viewport",
+                },
+                { "type": "pointerUp", "button": 0 },
+            ],
+        }]
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wda_swipe(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    start: (f64, f64),
+    end: (f64, f64),
+    duration_ms: u64,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    let payload = wda_swipe_actions_payload(start, end, duration_ms);
+    raw_wda_post_pooled(
+        provider,
+        pool,
+        port,
+        &format!("/session/{sid}/actions"),
+        Some(&payload),
+        timeout,
+    )
+    .await
+}
+
+async fn wda_send_keys(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    text: &str,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    let payload = json!({
+        "value": text.chars().map(|ch| ch.to_string()).collect::<Vec<_>>(),
+        "frequency": 1000,
+    });
+    raw_wda_post_pooled(
+        provider,
+        pool,
+        port,
+        &format!("/session/{sid}/wda/keys"),
+        Some(&payload),
+        timeout,
+    )
+    .await
+}
+
+async fn wda_press_button(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    name: &str,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    raw_wda_post_pooled(
+        provider,
+        pool,
+        port,
+        &format!("/session/{sid}/wda/pressButton"),
+        Some(&json!({ "name": name })),
+        timeout,
+    )
+    .await
+}
+
+async fn query_wda_locked(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    timeout: Duration,
+) -> Result<bool, String> {
+    let val = raw_wda_json_pooled(provider, pool, port, "GET", "/wda/locked", None, timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    val.get("value")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("GET /wda/locked returned non-boolean value: {val}"))
+}
+
+async fn unlock_wda(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    // Session-independent `/wda/unlock` works directly while locked; on HTTP
+    // 500 (passcode-locked spinner timeout), return an actionable hint.
+    match raw_wda_post_pooled(provider, pool, port, "/wda/unlock", None, timeout).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.status == Some(500) => Err(WdaHttpError {
+            status: Some(500),
+            message: format!(
+                "iPhone screen woke up, but WDA cannot bypass a passcode lock; unlock the iPhone with Face ID, Touch ID, or passcode ({err})"
+            ),
+            timed_out: false,
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+async fn toggle_lock_or_wake(
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    timeout: Duration,
+) -> Result<(), WdaHttpError> {
+    match query_wda_locked(provider, pool, port, PROBE_TIMEOUT).await {
+        Ok(true) => unlock_wda(provider, pool, port, timeout).await,
+        Ok(false) => raw_wda_post_pooled(provider, pool, port, "/wda/lock", None, timeout).await,
+        Err(err) => {
+            log::warn!(
+                "ios_usb: GET /wda/locked failed ({err}); defaulting lock toggle to POST /wda/lock"
+            );
+            raw_wda_post_pooled(provider, pool, port, "/wda/lock", None, timeout).await
+        }
+    }
+}
+
+fn format_wda_capture_err(err: impl std::fmt::Display) -> String {
+    let msg = err.to_string();
+    if is_wda_locked_error(&msg) {
+        "iPhone is locked. Unlock your iPhone (or enable Settings -> Developer -> Enable UI Automation) to capture screenshots and send input."
+            .to_string()
+    } else {
+        format!("WDA screenshot failed: {msg}")
+    }
+}
+
+/// Capture a PNG screenshot from USB or remote TCP iPhone `serial` via WDA.
+pub fn capture(serial: &str) -> Result<PhoneShot, String> {
+    let route = resolve_wda_route(serial);
+    rt().block_on(async {
+        let (provider, ports) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
+        let pool = http_conn_slot(serial, route, ports.http);
+        let sid = ensure_session_id(serial, route, &*provider, pool.as_ref(), ports.http).await?;
+        let png = match wda_screenshot(
+            &*provider,
+            pool.as_ref(),
+            ports.http,
+            Some(&sid),
+            HTTP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(first_err) => {
+                if first_err.is_code_41() || first_err.timed_out {
+                    return Err(format_wda_capture_err(first_err));
+                }
+                log::warn!(
+                    "ios_usb {serial}: WDA screenshot failed on session {sid} ({first_err}); clearing session and retrying once"
+                );
+                clear_session(serial, route);
+                let fresh = force_new_session_id_with_pool(
+                    serial,
+                    route,
+                    &*provider,
+                    pool.as_ref(),
+                    ports.http,
+                )
+                .await?;
+                wda_screenshot(
+                    &*provider,
+                    pool.as_ref(),
+                    ports.http,
+                    Some(&fresh),
+                    HTTP_TIMEOUT,
+                )
+                .await
+                .map_err(format_wda_capture_err)?
+            }
+        };
+        let (width, height) =
+            frame::png_dimensions(&png).ok_or_else(|| "invalid PNG from WDA".to_string())?;
+        Ok(PhoneShot { png, width, height })
+    })
+}
+
+/// Dump the live XCUI accessibility hierarchy via WDA `/source`.
+///
+/// Temporarily raises `snapshotMaxDepth` / `snapshotMaxChildren` to full-tree
+/// limits around `GET /session/{sid}/source` and unconditionally restores the
+/// fast interactive `1 / 1` limits immediately afterward.
+pub fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
+    let route = resolve_wda_route(serial);
+    rt().block_on(async {
+        let (provider, ports) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
+        let pool = http_conn_slot(serial, route, ports.http);
+        let mut active_sid =
+            ensure_session_id(serial, route, &*provider, pool.as_ref(), ports.http).await?;
+        let (sx, _sy) = wda_scale(serial, route, &*provider, pool.as_ref(), ports.http)
+            .await
+            .map_err(|e| format!("WDA scale failed: {e}"))?;
+
+        let mut retried_stale = false;
+        let mut full_tree_enabled = false;
+        match set_wda_snapshot_mode(
+            serial,
+            route,
+            &*provider,
+            pool.as_ref(),
+            ports.http,
+            &active_sid,
+            SnapshotMode::FullTree,
+            HTTP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(applied) => full_tree_enabled = applied,
+            Err(err) if err.is_code_41() => return Err(format_wda_capture_err(err)),
+            Err(err) if err.is_stale_session() => {
+                log::warn!(
+                    "ios_usb {serial}: WDA snapshot limit update failed with stale session {active_sid} ({err}); recreating session"
+                );
+                retried_stale = true;
+                clear_session(serial, route);
+                active_sid = force_new_session_id_with_pool(
+                    serial,
+                    route,
+                    &*provider,
+                    pool.as_ref(),
+                    ports.http,
+                )
+                .await?;
+                match set_wda_snapshot_mode(
+                    serial,
+                    route,
+                    &*provider,
+                    pool.as_ref(),
+                    ports.http,
+                    &active_sid,
+                    SnapshotMode::FullTree,
+                    HTTP_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(applied) => full_tree_enabled = applied,
+                    Err(err2) => {
+                        log::warn!(
+                            "ios_usb {serial}: failed to raise WDA snapshot limits for fresh session {active_sid} ({err2}); proceeding with current settings"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "ios_usb {serial}: failed to raise WDA snapshot limits before /source ({err}); proceeding with current settings"
+                );
+            }
+        }
+
+        let xml_res = match wda_source(
+            &*provider,
+            pool.as_ref(),
+            ports.http,
+            &active_sid,
+            UI_TREE_TIMEOUT,
+        )
+        .await
+        {
+            Ok(s) => Ok(s),
+            Err(first_err) => {
+                if first_err.is_code_41() {
+                    Err(format_wda_capture_err(first_err))
+                } else if first_err.timed_out || !first_err.is_stale_session() || retried_stale {
+                    Err(format!("WDA source failed: {first_err}"))
+                } else {
+                    log::warn!(
+                        "ios_usb {serial}: WDA /source failed with stale session {active_sid} ({first_err}); recreating session and retrying once"
+                    );
+                    clear_session(serial, route);
+                    match force_new_session_id_with_pool(
+                        serial,
+                        route,
+                        &*provider,
+                        pool.as_ref(),
+                        ports.http,
+                    )
+                    .await
+                    {
+                        Ok(fresh) => {
+                            active_sid = fresh;
+                            full_tree_enabled = match set_wda_snapshot_mode(
+                                serial,
+                                route,
+                                &*provider,
+                                pool.as_ref(),
+                                ports.http,
+                                &active_sid,
+                                SnapshotMode::FullTree,
+                                HTTP_TIMEOUT,
+                            )
+                            .await
+                            {
+                                Ok(applied) => applied,
+                                Err(err) => {
+                                    log::warn!(
+                                        "ios_usb {serial}: failed to raise WDA snapshot limits for retried session {active_sid} ({err}); proceeding with current settings"
+                                    );
+                                    false
+                                }
+                            };
+                            wda_source(
+                                &*provider,
+                                pool.as_ref(),
+                                ports.http,
+                                &active_sid,
+                                UI_TREE_TIMEOUT,
+                            )
+                            .await
+                            .map_err(|e| {
+                                if e.is_code_41() {
+                                    format_wda_capture_err(e)
+                                } else {
+                                    format!("WDA source failed: {e}")
+                                }
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            }
+        };
+
+        if full_tree_enabled
+            && let Err(err) = set_wda_snapshot_mode(
+                serial,
+                route,
+                &*provider,
+                pool.as_ref(),
+                ports.http,
+                &active_sid,
+                SnapshotMode::Interactive,
+                PROBE_TIMEOUT,
+            )
+            .await
+        {
+            log::warn!(
+                "ios_usb {serial}: failed to restore interactive WDA snapshot limits (1/1) after /source ({err}); will re-apply on next action"
+            );
+            state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unmark_session_configured(serial, route, &active_sid);
+        }
+
+        let xml = xml_res?;
+        parse_ios_xml(&xml, sx)
+    })
+}
+
+async fn perform_action_once(
+    route: WdaRoute,
+    provider: &dyn IdeviceProvider,
+    pool: Option<&HttpConnSlot>,
+    port: u16,
+    sid: &str,
+    info: &PhoneInfo,
+    req: &ActionRequest,
+) -> Result<(Option<String>, Option<Vec<String>>), WdaHttpError> {
+    let serial = &info.serial;
     match req.kind {
         ActionKind::Tap => {
-            let (x, y) = to_pt(req.coordinate.ok_or("coordinate is required for tap")?);
-            wda_session_post(
-                route,
-                udid,
-                "/wda/tap",
-                &json!({ "x": x, "y": y }),
-                HTTP_TIMEOUT,
-            )?;
+            let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
+            let (px, py) = req
+                .coordinate
+                .ok_or_else(|| WdaHttpError::other("tap requires coordinate"))?;
+            wda_tap(provider, pool, port, sid, px / sx, py / sy, HTTP_TIMEOUT)
+                .await
+                .map(|()| (None, None))
         }
         ActionKind::DoubleTap => {
-            let (x, y) = to_pt(
-                req.coordinate
-                    .ok_or("coordinate is required for double_tap")?,
-            );
-            wda_session_post(
-                route,
-                udid,
-                "/wda/doubleTap",
-                &json!({ "x": x, "y": y }),
-                HTTP_TIMEOUT,
-            )?;
+            let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
+            let (px, py) = req
+                .coordinate
+                .ok_or_else(|| WdaHttpError::other("double_tap requires coordinate"))?;
+            wda_double_tap(provider, pool, port, sid, px / sx, py / sy, HTTP_TIMEOUT)
+                .await
+                .map(|()| (None, None))
         }
         ActionKind::LongPress => {
-            let (x, y) = to_pt(
-                req.coordinate
-                    .ok_or("coordinate is required for long_press")?,
-            );
-            let dur = req.duration_ms.unwrap_or(700).clamp(300, 5000) as f64 / 1000.0;
-            wda_session_post(
-                route,
-                udid,
-                "/wda/touchAndHold",
-                &json!({ "x": x, "y": y, "duration": dur }),
-                HTTP_TIMEOUT,
-            )?;
+            let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
+            let (px, py) = req
+                .coordinate
+                .ok_or_else(|| WdaHttpError::other("long_press requires coordinate"))?;
+            let duration_ms = req.duration_ms.unwrap_or(600).clamp(150, 5000);
+            let timeout = HTTP_TIMEOUT.max(Duration::from_millis(duration_ms.saturating_add(5000)));
+            wda_touch_and_hold(
+                provider,
+                pool,
+                port,
+                sid,
+                px / sx,
+                py / sy,
+                duration_ms,
+                timeout,
+            )
+            .await
+            .map(|()| (None, None))
         }
         ActionKind::Swipe => {
-            let (x1, y1) = to_pt(
-                req.start_coordinate
-                    .ok_or("start_coordinate is required for swipe")?,
-            );
-            let (x2, y2) = to_pt(req.coordinate.ok_or("coordinate is required for swipe")?);
-            let dur = req.duration_ms.unwrap_or(300).clamp(50, 5000) as f64 / 1000.0;
-            wda_session_post(
-                route,
-                udid,
-                "/wda/dragfromtoforduration",
-                &json!({
-                    "fromX": x1,
-                    "fromY": y1,
-                    "toX": x2,
-                    "toY": y2,
-                    "duration": dur
-                }),
-                HTTP_TIMEOUT,
-            )?;
+            let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
+            let (sx1, sy1) = req
+                .start_coordinate
+                .ok_or_else(|| WdaHttpError::other("swipe requires start_coordinate"))?;
+            let (sx2, sy2) = req
+                .coordinate
+                .ok_or_else(|| WdaHttpError::other("swipe requires coordinate"))?;
+            let duration_ms = req.duration_ms.unwrap_or(300).clamp(50, 5000);
+            let timeout = HTTP_TIMEOUT.max(Duration::from_millis(duration_ms.saturating_add(5000)));
+            wda_swipe(
+                provider,
+                pool,
+                port,
+                sid,
+                (sx1 / sx, sy1 / sy),
+                (sx2 / sx, sy2 / sy),
+                duration_ms,
+                timeout,
+            )
+            .await
+            .map(|()| (None, None))
         }
         ActionKind::Scroll => {
+            let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
             let dir = req
                 .scroll_direction
-                .ok_or("scroll_direction is required for scroll")?;
-            let amount = req.scroll_amount.unwrap_or(5);
-            let ((px1, py1), (px2, py2), dur_ms) =
-                scroll_to_swipe(req.coordinate, dir, amount, info.screen_size);
-            let (x1, y1) = to_pt((px1, py1));
-            let (x2, y2) = to_pt((px2, py2));
-            wda_session_post(
-                route,
-                udid,
-                "/wda/dragfromtoforduration",
-                &json!({
-                    "fromX": x1,
-                    "fromY": y1,
-                    "toX": x2,
-                    "toY": y2,
-                    "duration": dur_ms as f64 / 1000.0
-                }),
-                HTTP_TIMEOUT,
-            )?;
+                .ok_or_else(|| WdaHttpError::other("scroll requires scroll_direction"))?;
+            let amount = req.scroll_amount.unwrap_or(3);
+            let (start, end, ms) = scroll_to_swipe(req.coordinate, dir, amount, info.screen_size);
+            let timeout = HTTP_TIMEOUT.max(Duration::from_millis(ms.saturating_add(5000)));
+            wda_swipe(
+                provider,
+                pool,
+                port,
+                sid,
+                (start.0 / sx, start.1 / sy),
+                (end.0 / sx, end.1 / sy),
+                ms,
+                timeout,
+            )
+            .await
+            .map(|()| (None, None))
         }
         ActionKind::Type => {
-            let text = req.text.as_deref().ok_or("text is required for type")?;
-            let chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
-            let timeout = wda_type_timeout(chars.len());
-            wda_session_post(
-                route,
-                udid,
-                "/wda/keys",
-                &json!({ "value": chars }),
-                timeout,
-            )?;
+            let text = req
+                .text
+                .as_deref()
+                .ok_or_else(|| WdaHttpError::other("type requires text"))?;
+            if text.is_empty() {
+                return Ok((None, None));
+            }
+            let timeout = wda_type_timeout(text.chars().count());
+            wda_send_keys(provider, pool, port, sid, text, timeout)
+                .await
+                .map(|()| (None, None))
         }
         ActionKind::Key => {
-            let key_str = req.key.as_deref().ok_or("key is required for key")?;
-            let key = PhoneKey::parse(key_str)
-                .ok_or_else(|| format!("unsupported phone key: {key_str}"))?;
+            let raw = req
+                .key
+                .as_deref()
+                .ok_or_else(|| WdaHttpError::other("key requires text"))?;
+            let key = PhoneKey::parse(raw)
+                .ok_or_else(|| WdaHttpError::other(format!("unsupported phone key: {raw}")))?;
             match key {
-                PhoneKey::Home => {
-                    wda_post_for(udid, route, "/wda/homescreen", &json!({}), HTTP_TIMEOUT)?;
+                PhoneKey::Home => wda_press_button(provider, pool, port, sid, "home", HTTP_TIMEOUT)
+                    .await
+                    .map(|()| (None, None)),
+                PhoneKey::VolumeUp => {
+                    wda_press_button(provider, pool, port, sid, "volumeUp", HTTP_TIMEOUT)
+                        .await
+                        .map(|()| (None, None))
                 }
-                PhoneKey::Lock | PhoneKey::Power | PhoneKey::Sleep => {
-                    wda_session_post(route, udid, "/wda/lock", &json!({}), HTTP_TIMEOUT)?;
+                PhoneKey::VolumeDown => {
+                    wda_press_button(provider, pool, port, sid, "volumeDown", HTTP_TIMEOUT)
+                        .await
+                        .map(|()| (None, None))
                 }
-                PhoneKey::Unlock | PhoneKey::Wake => {
-                    wda_session_post(route, udid, "/wda/unlock", &json!({}), HTTP_TIMEOUT)?;
+                PhoneKey::Lock | PhoneKey::Power => {
+                    toggle_lock_or_wake(provider, pool, port, HTTP_TIMEOUT)
+                        .await
+                        .map(|()| (None, None))
                 }
-                PhoneKey::VolumeUp | PhoneKey::VolumeDown => {
-                    let name = key.wda_button().ok_or("no WDA button for this key")?;
-                    wda_session_post(
-                        route,
-                        udid,
-                        "/wda/pressButton",
-                        &json!({ "name": name }),
-                        HTTP_TIMEOUT,
-                    )?;
+                PhoneKey::Sleep => {
+                    raw_wda_post_pooled(provider, pool, port, "/wda/lock", None, HTTP_TIMEOUT)
+                        .await
+                        .map(|()| (None, None))
                 }
-                PhoneKey::Enter => {
-                    wda_session_post(
-                        route,
-                        udid,
-                        "/wda/keys",
-                        &json!({ "value": ["\n"] }),
-                        HTTP_TIMEOUT,
-                    )?;
-                }
+                PhoneKey::Unlock | PhoneKey::Wake => unlock_wda(provider, pool, port, HTTP_TIMEOUT)
+                    .await
+                    .map(|()| (None, None)),
+                PhoneKey::Enter => wda_send_keys(provider, pool, port, sid, "\n", HTTP_TIMEOUT)
+                    .await
+                    .map(|()| (None, None)),
                 PhoneKey::Backspace => {
-                    wda_session_post(
-                        route,
-                        udid,
-                        "/wda/keys",
-                        &json!({ "value": ["\u{0008}"] }),
-                        HTTP_TIMEOUT,
-                    )?;
+                    wda_send_keys(provider, pool, port, sid, "\u{0008}", HTTP_TIMEOUT)
+                        .await
+                        .map(|()| (None, None))
                 }
-                PhoneKey::Back => {
-                    // iOS has no hardware Back button; perform a standard left-edge back swipe.
-                    let (w, h) = (
-                        info.screen_size.0 as f64 / scale,
-                        info.screen_size.1 as f64 / scale,
-                    );
-                    wda_session_post(
-                        route,
-                        udid,
-                        "/wda/dragfromtoforduration",
-                        &json!({
-                            "fromX": 6.0,
-                            "fromY": h * 0.5,
-                            "toX": w * 0.72,
-                            "toY": h * 0.5,
-                            "duration": 0.25
-                        }),
-                        HTTP_TIMEOUT,
-                    )?;
-                    note = Some("Performed iOS edge-back swipe.".into());
+                PhoneKey::Escape => {
+                    wda_send_keys(provider, pool, port, sid, "\u{001b}", HTTP_TIMEOUT)
+                        .await
+                        .map(|()| (None, None))
                 }
-                other => {
-                    return Err(format!(
-                        "key {} is not supported by iOS WebDriverAgent",
-                        other.as_str()
-                    ));
-                }
+                PhoneKey::Tab => wda_send_keys(provider, pool, port, sid, "\t", HTTP_TIMEOUT)
+                    .await
+                    .map(|()| (None, None)),
+                other => Err(WdaHttpError::other(format!(
+                    "key '{}' is not supported on physical iOS over WDA",
+                    other.as_str()
+                ))),
             }
         }
         ActionKind::LaunchApp => {
-            let app = req.app.as_deref().ok_or("app bundle ID is required")?;
-            wda_session_post(
-                route,
-                udid,
-                "/wda/apps/launch",
-                &json!({ "bundleId": app }),
+            let bundle = req
+                .app
+                .as_deref()
+                .ok_or_else(|| WdaHttpError::other("launch_app requires app bundle ID"))?;
+            raw_wda_json_pooled(
+                provider,
+                pool,
+                port,
+                "POST",
+                &format!("/session/{sid}/wda/apps/launch"),
+                Some(&json!({ "bundleId": bundle })),
                 HTTP_TIMEOUT,
-            )?;
+            )
+            .await
+            .map(|_| (Some(format!("launched {bundle}")), None))
         }
         ActionKind::OpenUrl => {
-            let url = req.url.as_deref().ok_or("url is required")?;
-            wda_session_post(route, udid, "/url", &json!({ "url": url }), HTTP_TIMEOUT)?;
+            let url = req
+                .url
+                .as_deref()
+                .ok_or_else(|| WdaHttpError::other("open_url requires url"))?;
+            raw_wda_post_pooled(
+                provider,
+                pool,
+                port,
+                &format!("/session/{sid}/url"),
+                Some(&json!({ "url": url })),
+                HTTP_TIMEOUT,
+            )
+            .await
+            .map(|()| (Some(format!("opened {url}")), None))
         }
-        ActionKind::ListApps => {
-            if let Ok(resp) = wda_get_for(udid, route, "/wda/activeAppInfo", HTTP_TIMEOUT)
-                && let Some(bundle) = resp.pointer("/value/bundleId").and_then(Value::as_str)
-            {
-                apps = Some(vec![bundle.to_string()]);
-                note = Some("WebDriverAgent reports the currently active app bundle ID.".into());
-            } else {
-                apps = Some(Vec::new());
-            }
-        }
+        ActionKind::ListApps => Ok((None, None)),
     }
+}
+
+/// Execute an action on a USB or remote TCP iPhone via WebDriverAgent.
+pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
+    let serial = &info.serial;
+    let route = resolve_wda_route(serial);
+
+    let (note, apps) = if req.kind == ActionKind::Type {
+        let text = req.text.as_deref().ok_or("type requires text")?;
+        if text.is_empty() {
+            (None, None)
+        } else {
+            perform_via_wda(serial, route, info, req)?
+        }
+    } else if req.kind == ActionKind::ListApps {
+        rt().block_on(async {
+            if matches!(route, WdaRoute::Usbmux { .. }) {
+                let (provider, _) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
+                match InstallationProxyClient::connect(&*provider).await {
+                    Ok(mut proxy) => match proxy.get_apps(Some("User"), None).await {
+                        Ok(map) => {
+                            let mut ids: Vec<String> = map.into_keys().collect();
+                            ids.sort();
+                            Ok((None, Some(ids)))
+                        }
+                        Err(e) => Err(format!("installation_proxy list failed: {e}")),
+                    },
+                    Err(err) => {
+                        log::warn!(
+                            "ios_usb {serial}: installation_proxy connect failed while listing apps: {err}"
+                        );
+                        Ok((
+                            Some("Unlock and trust this iPhone to list installed apps.".into()),
+                            Some(Vec::new()),
+                        ))
+                    }
+                }
+            } else {
+                Ok((
+                    Some("App listing requires USB pairing; pass a bundle ID to launch.".into()),
+                    Some(Vec::new()),
+                ))
+            }
+        })?
+    } else {
+        perform_via_wda(serial, route, info, req)?
+    };
 
     let shot = if req.screenshot {
-        if !matches!(req.kind, ActionKind::ListApps) {
-            std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(120));
+        match capture(serial) {
+            Ok(shot) => Some(shot),
+            Err(err) => {
+                log::warn!("ios_usb {serial}: post-action screenshot failed: {err}");
+                None
+            }
         }
-        Some(capture(udid)?)
     } else {
         None
     };
+
     Ok(ActionOutput { note, apps, shot })
 }
 
-/// Stop the `iproxy` tunnels started for `udid`: nothing uses or shows
-/// the phone any more, or it went away. Called on the main thread: does
-/// nothing when no tunnel is up, and waits for the exits on a thread.
-pub fn stop_tunnels(udid: &str) {
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    // Always bump `stop_gen` even if no tunnel is installed yet so an off-lock
-    // spawn in flight for `udid` is discarded rather than installed after release.
-    st.bump_stop_gen(udid);
-    if !st.tunnels.contains_key(udid) && !st.mjpeg_tunnels.contains_key(udid) {
-        return;
-    }
-    let wda_tunnel = st.tunnels.remove(udid);
-    if let Some(t) = &wda_tunnel {
-        st.sessions.remove(&(udid.to_string(), t.port));
-        st.metrics.remove(&(udid.to_string(), t.port));
-    }
-    let tunnels = [wda_tunnel, st.mjpeg_tunnels.remove(udid)];
-    st.probes.remove(udid);
-    save_ledger(&st);
-    drop(st);
-    let udid = udid.to_string();
-    std::thread::spawn(move || {
-        for mut tunnel in tunnels.into_iter().flatten() {
-            let _ = tunnel.child.kill();
-            let _ = tunnel.child.wait();
-            log::debug!(
-                "phone ios-usb:{udid}: stopped the iproxy tunnel on port {}",
-                tunnel.port
-            );
+fn perform_via_wda(
+    serial: &str,
+    route: WdaRoute,
+    info: &PhoneInfo,
+    req: &ActionRequest,
+) -> Result<(Option<String>, Option<Vec<String>>), String> {
+    rt().block_on(async {
+        let (provider, ports) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
+        let pool = http_conn_slot(serial, route, ports.http);
+        let mut attempt = 0u8;
+        loop {
+            let sid = if attempt == 0 {
+                ensure_session_id(serial, route, &*provider, pool.as_ref(), ports.http).await?
+            } else {
+                force_new_session_id_with_pool(serial, route, &*provider, pool.as_ref(), ports.http)
+                    .await?
+            };
+            match perform_action_once(
+                route,
+                &*provider,
+                pool.as_ref(),
+                ports.http,
+                &sid,
+                info,
+                req,
+            )
+            .await
+            {
+                Ok(out) => return Ok(out),
+                Err(err) => {
+                    if err.is_code_41() {
+                        return Err(format_wda_capture_err(err));
+                    }
+                    if err.is_stale_session() && attempt == 0 {
+                        log::warn!(
+                            "ios_usb {serial}: WDA action {:?} failed with stale session {sid} ({err}); recreating session and retrying once",
+                            req.kind
+                        );
+                        attempt += 1;
+                        clear_session(serial, route);
+                        continue;
+                    }
+                    if err.is_stale_session() {
+                        clear_session(serial, route);
+                    }
+                    return Err(err.message);
+                }
+            }
         }
-    });
+    })
 }
 
-/// Tear down any spawned `iproxy` tunnels when Agent Screen quits.
+/// Clear cached WDA state for `serial` when no agent uses and no UI shows it.
+pub fn stop_tunnels(serial: &str) {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    st.sessions.retain(|(u, _, _), _| u != serial);
+    st.configured_sessions.retain(|(u, _, _, _)| u != serial);
+    st.snapshot_modes.retain(|(u, _, _), _| u != serial);
+    st.metrics.retain(|(u, _, _), _| u != serial);
+    st.fallback_warned.retain(|(u, _, _, _), _| u != serial);
+    st.usb_providers.remove(serial);
+    st.http_conns.retain(|(u, _, _), _| u != serial);
+    st.probes.remove(serial);
+    st.probe_errors.remove(serial);
+}
+
+/// Clear cached WDA state on shutdown.
 pub fn shutdown_tunnels() {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    st.shutdown_gen = st.shutdown_gen.wrapping_add(1);
-    for (_, mut tunnel) in st.tunnels.drain() {
-        let _ = tunnel.child.kill();
-        let _ = tunnel.child.wait();
-    }
-    for (_, mut tunnel) in st.mjpeg_tunnels.drain() {
-        let _ = tunnel.child.kill();
-        let _ = tunnel.child.wait();
-    }
-    save_ledger(&st);
+    st.sessions.clear();
+    st.configured_sessions.clear();
+    st.snapshot_modes.clear();
+    st.metrics.clear();
+    st.fallback_warned.clear();
+    st.usb_providers.clear();
+    st.http_conns.clear();
+    st.probes.clear();
+    st.probe_errors.clear();
 }
 
-/// Where this instance lists the `iproxy` tunnels it started, so the next
-/// launch can stop the ones a run left behind when it ended without its
-/// quit path (killed, crashed or replaced by an install).
-fn ledger_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+/// One-time migration cleanup for orphaned `iproxy` processes from older releases.
+pub fn reap_leftover_tunnels() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
     let name = match agent_screen_mcp::endpoint::instance() {
         Some(instance) => format!("iproxy-{instance}.pids"),
         None => "iproxy.pids".to_string(),
     };
-    Some(
-        PathBuf::from(home)
-            .join("Library/Application Support/Agent Screen")
-            .join(name),
-    )
-}
-
-fn save_ledger(st: &WdaState) {
-    let Some(path) = ledger_path() else {
-        return;
-    };
-    let record = |device_port: u16, (udid, t): (&String, &Tunnel)| TunnelRecord {
-        pid: t.child.id() as i32,
-        port: t.port,
-        device_port,
-        udid: udid.clone(),
-    };
-    // Leftovers not checked yet stay listed, should this run end first.
-    let lines: Vec<String> = st
-        .tunnels
-        .iter()
-        .map(|e| record(DEFAULT_WDA_PORT, e))
-        .chain(
-            st.mjpeg_tunnels
-                .iter()
-                .map(|e| record(DEFAULT_MJPEG_PORT, e)),
-        )
-        .chain(st.leftovers.iter().cloned())
-        .map(|r| r.line())
-        .collect();
-    let _ = if lines.is_empty() {
-        std::fs::remove_file(&path)
-    } else {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    let path = PathBuf::from(home)
+        .join("Library/Application Support/Agent Screen")
+        .join(name);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        Err(err) => {
+            log::warn!(
+                "ios_usb: failed to read legacy tunnel ledger {}: {err}",
+                path.display()
+            );
+            return;
         }
-        std::fs::write(&path, lines.join("\n") + "\n")
     };
-}
-
-/// Stop the `iproxy` tunnels an earlier run of this instance left behind:
-/// each ledger record whose pid is still an orphaned `iproxy` with the
-/// record's port and phone ([`is_leftover_tunnel`]). Any other process on
-/// that pid stays, and so does an `iproxy` this instance never listed.
-/// Blocking: call off the main thread.
-pub fn reap_leftover_tunnels() {
-    let leftovers = {
-        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut st.leftovers)
-    };
-    for record in &leftovers {
-        let Ok(out) = Command::new("/bin/ps")
+    for record in parse_tunnel_ledger(&text) {
+        let out = match Command::new("/bin/ps")
             .args(["-o", "ppid=,args=", "-p", &record.pid.to_string()])
             .stderr(Stdio::null())
             .output()
-        else {
-            continue;
+        {
+            Ok(out) => out,
+            Err(err) => {
+                log::warn!(
+                    "ios_usb: failed to invoke /bin/ps while checking legacy pid {}: {err}",
+                    record.pid
+                );
+                continue;
+            }
         };
         if !out.status.success()
-            || !is_leftover_tunnel(record, &String::from_utf8_lossy(&out.stdout))
+            || !is_leftover_tunnel(&record, &String::from_utf8_lossy(&out.stdout))
         {
             continue;
         }
-        // SIGKILL, as `Child::kill` sends: an orphaned iproxy left
-        // SIGTERM unanswered here (10 of them on 2026-12-04).
-        // SAFETY: plain kill(2) on a pid > 1 just checked to be the
-        // orphaned iproxy this instance recorded.
+        // SAFETY: kill(2) on a pid > 1 verified to be a leftover iproxy from this instance.
         unsafe { libc::kill(record.pid, libc::SIGKILL) };
-        log::info!(
-            "phone: stopped iproxy {} on port {}, left by an earlier run",
-            record.pid,
-            record.port
+    }
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "ios_usb: failed to remove legacy tunnel ledger {}: {err}",
+            path.display()
         );
     }
-    let st = state().lock().unwrap_or_else(|e| e.into_inner());
-    save_ledger(&st);
 }
 
-/// Resolve a localhost port reaching WDA's built-in MJPEG server (device port
-/// 9100), preferring a live dedicated per-UDID tunnel and spawning a verified
-/// `iproxy` tunnel if needed.
-///
-/// Mirrors Appium / go-ios / Sonic live-preview architecture: streaming
-/// continuous JPEG frames over `multipart/x-mixed-replace` achieves 15–30 FPS
-/// instead of HTTP `/screenshot` PNG polling.
-pub fn resolve_mjpeg_port(udid: &str) -> Option<u16> {
-    let env_port = std::env::var("AGENTSCREEN_WDA_MJPEG_URL")
-        .ok()
-        .and_then(|url| parse_local_port(&url));
-    resolve_or_spawn_tunnel(
-        state(),
-        udid,
-        true,
-        env_port,
-        true,
-        |route| {
-            if ensure_route_valid_in(state(), udid, route).is_err() {
-                return false;
-            }
-            let addr = SocketAddr::from(([127, 0, 0, 1], route.port));
-            TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
-                && ensure_route_valid_in(state(), udid, route).is_ok()
-        },
-        || spawn_verified_tunnel(state(), udid, true),
-    )
-    .map(|r| r.port)
-}
-
-/// Extract the next complete JPEG frame (`0xFF 0xD8` .. `0xFF 0xD9`) from an
-/// MJPEG `multipart/x-mixed-replace` byte buffer, draining consumed bytes.
-pub fn extract_mjpeg_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let soi = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
-    if soi > 0 {
-        buf.drain(..soi);
-    }
-    let eoi_rel = buf[2..].windows(2).position(|w| w == [0xFF, 0xD9])?;
-    let end = 2 + eoi_rel + 2;
-    let frame = buf[..end].to_vec();
-    buf.drain(..end);
-    Some(frame)
-}
-
-// MARK: Minimal local HTTP/1.1 client for WebDriverAgent (loopback only)
-
-fn http_request_for(
-    state_mutex: &Mutex<WdaState>,
-    udid: &str,
-    route: ResolvedPort,
-    method: &str,
-    path: &str,
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<Value, String> {
-    ensure_route_valid_in(state_mutex, udid, route)?;
-    let port = route.port;
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    let body_bytes = body.unwrap_or(&[]);
-    let header = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        body_bytes.len()
-    );
-    let mut wire = Vec::with_capacity(header.len() + body_bytes.len());
-    wire.extend_from_slice(header.as_bytes());
-    wire.extend_from_slice(body_bytes);
-    // Re-check right before writing any request bytes so a shared route that
-    // expired during TCP connect never sends an action to another phone.
-    ensure_route_valid_in(state_mutex, udid, route)?;
-    stream
-        .write_all(&wire)
-        .map_err(|e| format!("WDA write error: {e}"))?;
-    let _ = stream.flush();
-
-    let mut raw = Vec::new();
-    let start = Instant::now();
-    let mut buf = [0u8; 8192];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if start.elapsed() > timeout {
-                    return Err("WDA response read timed out".into());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("WDA read error: {e}")),
-        }
-    }
-    ensure_route_valid_in(state_mutex, udid, route)?;
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "invalid HTTP response from WDA".to_string())?;
-    let header_str = String::from_utf8_lossy(&raw[..split]);
-    let status_code = header_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body_raw = &raw[split + 4..];
-    let decoded_body = if header_str
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        decode_chunked(body_raw)
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
     } else {
-        body_raw.to_vec()
-    };
-    let json: Value = serde_json::from_slice(&decoded_body)
-        .map_err(|e| format!("WDA HTTP {status_code} non-JSON response: {e}"))?;
-    if status_code >= 400 {
-        let msg = json
-            .pointer("/value/message")
-            .and_then(Value::as_str)
-            .unwrap_or("WDA error");
-        return Err(format!("WDA HTTP {status_code}: {msg}"));
+        format!("{host}:{port}")
     }
-    Ok(json)
 }
 
-fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
-        let size_str = std::str::from_utf8(&data[..pos]).unwrap_or("").trim();
-        let size_hex = size_str.split(';').next().unwrap_or("");
-        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        data = &data[pos + 2..];
-        if size == 0 || data.len() < size {
-            break;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
+/// Resolve the MJPEG route, target port, and HTTP `Host` header for `serial`.
+fn resolve_mjpeg_route(serial: &str) -> (WdaRoute, u16, String) {
+    if let Some(target) = parse_remote_ios_serial(serial) {
+        return (
+            WdaRoute::RemoteTcp {
+                http_port: target.http_port,
+                mjpeg_port: target.mjpeg_port,
+            },
+            target.mjpeg_port,
+            format_host_port(&target.host, target.mjpeg_port),
+        );
+    }
+    let usbmux_default = WdaRoute::Usbmux {
+        device_port: DEFAULT_MJPEG_PORT,
+    };
+    if let Ok(url) = std::env::var("AGENTSCREEN_WDA_MJPEG_URL")
+        && !url.trim().is_empty()
+    {
+        if let Some(port) = parse_local_port(&url) {
+            let st = state().lock().unwrap_or_else(|e| e.into_inner());
+            if st.allows_shared_port_for(serial) {
+                return (
+                    WdaRoute::SharedTcp {
+                        port,
+                        epoch: st.topology_epoch,
+                    },
+                    port,
+                    format!("127.0.0.1:{port}"),
+                );
+            }
+            drop(st);
+            if should_warn_fallback(serial, usbmux_default, FallbackWarnKind::EnvOverride) {
+                log::warn!(
+                    "ios_usb {serial}: ignoring AGENTSCREEN_WDA_MJPEG_URL={url} because multiple USB iPhones are connected; using per-device usbmuxd"
+                );
+            }
+        } else if should_warn_fallback(serial, usbmux_default, FallbackWarnKind::EnvOverride) {
+            log::warn!(
+                "ios_usb {serial}: ignoring malformed AGENTSCREEN_WDA_MJPEG_URL={url:?}; falling back to usbmuxd port {DEFAULT_MJPEG_PORT}"
+            );
         }
     }
-    out
+    (
+        usbmux_default,
+        DEFAULT_MJPEG_PORT,
+        format!("127.0.0.1:{DEFAULT_MJPEG_PORT}"),
+    )
+}
+
+/// Open an async raw MJPEG socket to WDA's MJPEG server (device port 9100 over
+/// usbmuxd, remote Tailscale/EraMesh TCP, or `AGENTSCREEN_WDA_MJPEG_URL`) so
+/// `stream.rs` can read directly on `ios_usb::rt()` without per-chunk `block_on`.
+pub(crate) async fn open_mjpeg_socket(
+    serial: &str,
+    timeout: Duration,
+) -> Result<(Box<dyn ReadWrite>, WdaRoute, String), String> {
+    let (route, target_port, host) = resolve_mjpeg_route(serial);
+    ensure_route_valid(serial, route)?;
+    let (provider, _) = resolve_provider(serial, route, timeout).await?;
+    let idev = tokio::time::timeout(timeout, provider.connect(target_port))
+        .await
+        .map_err(|_| "WDA MJPEG connect timed out".to_string())?
+        .map_err(|e| format!("WDA MJPEG connect failed: {e}"))?;
+    let socket = idev
+        .get_socket()
+        .ok_or_else(|| "WDA MJPEG socket unavailable".to_string())?;
+    ensure_route_valid(serial, route)?;
+    Ok((socket, route, host))
+}
+
+/// Number of local USB-connected iPhones currently tracked by discovery.
+pub(crate) fn connected_usb_count() -> u32 {
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .connected_udids
+        .len() as u32
+}
+
+/// Whether `route` is still a valid MJPEG endpoint for `serial`.
+pub fn mjpeg_route_is_valid(serial: &str, route: WdaRoute) -> bool {
+    if matches!(route, WdaRoute::Usbmux { .. } | WdaRoute::RemoteTcp { .. }) {
+        return true;
+    }
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .route_is_valid(serial, route)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn dummy_tunnel(port: u16) -> Tunnel {
-        let child = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        Tunnel { port, child }
-    }
+    use agent_screen_model::phone::ScrollDirection;
+    use idevice::services::wda::WdaClient;
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream as StdTcpStream};
 
     fn udids(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    fn kill_tunnels(st: &mut WdaState) {
-        for t in st.tunnels.values_mut().chain(st.mjpeg_tunnels.values_mut()) {
-            let _ = t.child.kill();
-            let _ = t.child.wait();
+    fn remote_test_phone(port: u16) -> (PhoneInfo, WdaRoute) {
+        let serial = format!("remote://127.0.0.1:{port}");
+        let route = WdaRoute::RemoteTcp {
+            http_port: port,
+            mjpeg_port: DEFAULT_MJPEG_PORT,
+        };
+        let info = PhoneInfo {
+            id: ios_usb_id(&serial),
+            platform: PhonePlatform::IosUsb,
+            name: "Test iPhone".into(),
+            serial,
+            os_version: Some("iOS 18.4".into()),
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        (info, route)
+    }
+
+    fn empty_req(kind: ActionKind) -> ActionRequest {
+        ActionRequest {
+            kind,
+            coordinate: None,
+            start_coordinate: None,
+            duration_ms: None,
+            scroll_direction: None,
+            scroll_amount: None,
+            text: None,
+            key: None,
+            app: None,
+            url: None,
+            screenshot: false,
         }
     }
 
-    #[test]
-    fn second_usb_device_clears_shared_caches_keeps_dedicated_and_blocks_inflight_writes() {
-        let mut st = WdaState::new_with_leftovers(Vec::new());
-        st.publish_connected_udids(1, udids(&["A"]));
-        let shared_route = ResolvedPort {
-            port: DEFAULT_WDA_PORT,
-            epoch: st.topology_epoch,
-            shared: true,
+    fn read_http_request_with_headers(conn: &mut StdTcpStream) -> (String, String, Vec<u8>) {
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = conn.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&raw[..pos]);
+                content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+            }
+            if let Some(he) = header_end
+                && raw.len() >= he + content_len
+            {
+                break;
+            }
+        }
+        let he = header_end.unwrap_or(raw.len());
+        let headers = String::from_utf8_lossy(&raw[..he]).to_string();
+        let first_line = headers.lines().next().unwrap_or("").to_string();
+        let body = if he + content_len <= raw.len() {
+            raw[he..he + content_len].to_vec()
+        } else {
+            raw[he..].to_vec()
         };
-        st.record_session("A", shared_route, "shared-sid".into());
-        st.record_metric("A", shared_route, (390.0, 844.0, 3.0));
-        st.record_probe("A", shared_route.epoch, Some((1, 2)));
-        st.tunnels.insert("A".into(), dummy_tunnel(8101));
-        st.mjpeg_tunnels.insert("A".into(), dummy_tunnel(9101));
-        let dedicated_route = ResolvedPort {
-            port: 8101,
-            epoch: st.topology_epoch,
-            shared: false,
-        };
-        st.record_session("A", dedicated_route, "ded-sid".into());
-        assert!(st.mjpeg_port_is_valid("A", DEFAULT_MJPEG_PORT));
-        assert!(st.mjpeg_port_is_valid("A", 9101));
+        (first_line, headers, body)
+    }
 
-        // 1 -> 2: clears shared caches & probes, keeps dedicated tunnel cache,
-        // and invalidates shared MJPEG route while keeping dedicated MJPEG.
-        assert!(st.publish_connected_udids(2, udids(&["A", "B"])));
-        assert!(!st.allows_shared_port_for("A"));
-        assert!(!st.allows_shared_port_for("B"));
-        assert!(!st.sessions.contains_key(&("A".into(), DEFAULT_WDA_PORT)));
-        assert_eq!(
-            st.sessions.get(&("A".into(), 8101)).map(String::as_str),
-            Some("ded-sid")
+    fn read_http_request(conn: &mut StdTcpStream) -> (String, Vec<u8>) {
+        let (first_line, _, body) = read_http_request_with_headers(conn);
+        (first_line, body)
+    }
+
+    fn write_json_reply(conn: &mut StdTcpStream, status: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
         );
-        assert!(st.metrics.is_empty());
-        assert!(st.probes.is_empty());
-        assert!(!st.mjpeg_port_is_valid("A", DEFAULT_MJPEG_PORT));
-        assert!(st.mjpeg_port_is_valid("A", 9101));
-
-        // An in-flight shared request from the old epoch cannot repopulate caches.
-        st.record_session("A", shared_route, "stale-sid".into());
-        st.record_metric("A", shared_route, (100.0, 200.0, 2.0));
-        st.record_probe("A", shared_route.epoch, Some((9, 9)));
-        assert!(!st.sessions.contains_key(&("A".into(), DEFAULT_WDA_PORT)));
-        assert!(st.metrics.is_empty());
-        assert!(st.probes.is_empty());
-
-        // Stale overlapping discovery (seq 1 < 2) cannot overwrite [A, B] back to [A].
-        assert!(!st.publish_connected_udids(1, udids(&["A"])));
-        assert!(!st.allows_shared_port_for("A"));
-
-        // Repeated 2 -> 2 tick keeps caches warm.
-        let epoch_before = st.topology_epoch;
-        let b_route = ResolvedPort {
-            port: 8102,
-            epoch: epoch_before,
-            shared: false,
-        };
-        st.record_session("B", b_route, "b-sid".into());
-        assert!(!st.publish_connected_udids(3, udids(&["A", "B"])));
-        assert_eq!(st.topology_epoch, epoch_before);
-        assert_eq!(
-            st.sessions.get(&("B".into(), 8102)).map(String::as_str),
-            Some("b-sid")
-        );
-        kill_tunnels(&mut st);
+        let _ = conn.write_all(resp.as_bytes());
+        let _ = conn.flush();
     }
 
     #[test]
-    fn resolver_blocks_departing_phone_keeps_survivor_tunnel_and_rejects_mid_probe_topology_change()
-    {
-        let st_mutex = Mutex::new(WdaState::new_with_leftovers(Vec::new()));
-        {
-            let mut st = st_mutex.lock().unwrap();
-            st.publish_connected_udids(1, udids(&["A", "B"]));
-            st.tunnels.insert("A".into(), dummy_tunnel(8101));
-            st.mjpeg_tunnels.insert("A".into(), dummy_tunnel(9101));
-        }
-
-        // 2 -> 1: B departs, A survives.
-        {
-            let mut st = st_mutex.lock().unwrap();
-            st.publish_connected_udids(2, udids(&["A"]));
-            // Departing B cannot use shared WDA or MJPEG ports even with overrides.
-            assert!(!st.allows_shared_port_for("B"));
-            assert!(!st.mjpeg_port_is_valid("B", DEFAULT_MJPEG_PORT));
-        }
-        assert_eq!(
-            resolve_existing_port(&st_mutex, "B", false, Some(8100), |_| true),
-            None
-        );
-        assert_eq!(
-            resolve_existing_port(&st_mutex, "B", true, Some(9100), |_| true),
-            None
-        );
-
-        // Surviving A keeps its dedicated tunnel (8101 / 9101) instead of
-        // flipping back to shared 8100/9100 or env overrides.
-        let a_wda = resolve_existing_port(&st_mutex, "A", false, Some(8888), |_| true).unwrap();
-        assert_eq!(a_wda.port, 8101);
-        assert!(!a_wda.shared);
-        let a_mjpeg = resolve_existing_port(&st_mutex, "A", true, Some(9888), |_| true).unwrap();
-        assert_eq!(a_mjpeg.port, 9101);
-        assert!(!a_mjpeg.shared);
-
-        // Clean up A's tunnels so A exercises shared-port resolution, then
-        // simulate 1 -> 2 hot-plug DURING the default-port probe.
-        {
-            let mut st = st_mutex.lock().unwrap();
-            kill_tunnels(&mut st);
-            st.tunnels.clear();
-            st.mjpeg_tunnels.clear();
-        }
-        let sole = resolve_existing_port(&st_mutex, "A", false, Some(8155), |_| false).unwrap();
-        assert_eq!(sole.port, 8155);
-        assert!(sole.shared);
-
-        let mid_probe_changed = resolve_existing_port(&st_mutex, "A", false, None, |_| {
-            st_mutex
-                .lock()
-                .unwrap()
-                .publish_connected_udids(3, udids(&["A", "B"]));
-            true
-        });
-        assert_eq!(
-            mid_probe_changed, None,
-            "shared port must be rejected when a second phone connects during probe"
-        );
-
-        // Expired shared route is rejected before any follow-up HTTP request
-        // opens a connection to the loopback port.
-        let dummy_server = TcpListener::bind(("127.0.0.1", 0)).expect("bind dummy");
-        let dummy_port = dummy_server.local_addr().unwrap().port();
-        dummy_server.set_nonblocking(true).unwrap();
-        let expired_shared = ResolvedPort {
-            port: dummy_port,
-            epoch: sole.epoch,
-            shared: true,
-        };
-        assert!(
-            http_request_for(
-                &st_mutex,
-                "A",
-                expired_shared,
-                "POST",
-                "/session/x/wda/tap",
-                Some(b"{}"),
-                Duration::from_secs(1),
-            )
-            .is_err()
-        );
-        assert!(
-            dummy_server.accept().is_err(),
-            "expired shared route must never open a TCP connection"
-        );
-        drop(dummy_server);
-
-        // Release (`stop_tunnels`) during a failed shared-port probe must
-        // prevent `resolve_or_spawn_tunnel` from spawning or installing a tunnel.
-        {
-            let mut st = st_mutex.lock().unwrap();
-            st.publish_connected_udids(4, udids(&["A"]));
-        }
-        let mut spawned_after_release = false;
-        let released_mid_probe = resolve_or_spawn_tunnel(
-            &st_mutex,
-            "A",
-            false,
-            None,
-            false,
-            |_tentative| {
-                st_mutex.lock().unwrap().bump_stop_gen("A");
-                false
-            },
-            || {
-                spawned_after_release = true;
-                Some(dummy_tunnel(8151))
-            },
-        );
-        assert_eq!(released_mid_probe, None);
-        assert!(
-            !spawned_after_release,
-            "release during shared-port probe must suppress tunnel spawn"
-        );
-        assert!(!st_mutex.lock().unwrap().tunnels.contains_key("A"));
-
-        // 1 -> 0: verify genuine 1 -> 0 transition disables shared ports.
-        {
-            let mut st = st_mutex.lock().unwrap();
-            assert!(st.allows_shared_port_for("A"));
-            assert!(st.publish_connected_udids(5, udids(&[])));
-            assert!(!st.allows_shared_port_for("A"));
-            assert!(!st.mjpeg_port_is_valid("A", DEFAULT_MJPEG_PORT));
-        }
-        assert_eq!(
-            resolve_existing_port(&st_mutex, "A", false, Some(8100), |_| true),
-            None
-        );
-    }
-
-    #[test]
-    fn tunnel_allocator_skips_occupied_ports_verifies_pid_ownership_and_guards_release() {
-        let st_mutex = Mutex::new(WdaState::new_with_leftovers(Vec::new()));
-        // Hold 8101 externally to simulate another phone/override already using it.
-        let occupied = TcpListener::bind(("127.0.0.1", 8101)).ok();
-        let env_ports = vec![8102];
-        let picked = st_mutex
-            .lock()
-            .unwrap()
-            .reserve_free_port(false, &env_ports)
-            .expect("free port");
-        if occupied.is_some() {
-            assert_ne!(picked, 8101, "must skip externally bound port");
-        }
-        assert_ne!(picked, 8102, "must skip env override port");
-        assert!(st_mutex.lock().unwrap().pending_ports.contains(&picked));
-        st_mutex.lock().unwrap().pending_ports.remove(&picked);
-
-        // Ownership check: our own listener matches our PID, never another live child.
-        let probe_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
-        let probe_port = probe_listener.local_addr().unwrap().port();
-        assert!(pid_listens_on_port(std::process::id(), probe_port));
-        let mut live_impostor = dummy_tunnel(probe_port);
-        assert!(
-            !wait_for_tunnel_bind(
-                &mut live_impostor.child,
-                probe_port,
-                Duration::from_millis(60)
-            ),
-            "a live child that does not own the listener must be rejected"
-        );
-        let _ = live_impostor.child.kill();
-        let _ = live_impostor.child.wait();
-        drop(probe_listener);
-
-        // Live-child bind race: another process binds the reserved port while
-        // the child stays alive; verification must reject it and release pending_ports.
-        let race_holders: Mutex<Vec<TcpListener>> = Mutex::new(Vec::new());
-        let collided = spawn_verified_tunnel_with(
-            &st_mutex,
-            false,
-            &env_ports,
-            Duration::from_millis(60),
-            |port| {
-                if let Ok(l) = TcpListener::bind(("127.0.0.1", port)) {
-                    race_holders.lock().unwrap().push(l);
-                }
-                Command::new("sleep")
-                    .arg("30")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .ok()
-            },
-        );
-        assert!(
-            collided.is_none(),
-            "must reject port owned by another process"
-        );
-        assert!(st_mutex.lock().unwrap().pending_ports.is_empty());
-        drop(race_holders);
-
-        // Pending spawn race with stop_tunnels: bumping stop_gen while a spawn
-        // is in flight prevents installing the tunnel and cleans up pending_ports.
-        let spawn_token = st_mutex.lock().unwrap().stop_token("A");
-        let pending = dummy_tunnel(8150);
-        st_mutex.lock().unwrap().pending_ports.insert(8150);
-        st_mutex.lock().unwrap().bump_stop_gen("A");
-        let installed = install_tunnel(&st_mutex, "A", false, spawn_token, pending, false);
-        assert!(installed.is_none());
-        let st = st_mutex.lock().unwrap();
-        assert!(!st.tunnels.contains_key("A"));
-        assert!(!st.pending_ports.contains(&8150));
-        drop(occupied);
-    }
-
-    #[test]
-    fn wda_session_post_recovers_from_stale_session_and_reads_screen_scale() {
-        // Mock loopback WDA server:
-        // 1. First tap with stale session "old-sid" returns 404 invalid session id.
-        // 2. Client invalidates session, checks /status (empty sid), POSTs /session -> "fresh-sid".
-        // 3. Client retries tap on "fresh-sid" -> 200 OK.
-        // 4. Client queries /session/fresh-sid/wda/screen -> scale 2.0 (iPad).
+    fn keep_alive_wda_response_completes_immediately_without_waiting_for_eof() {
+        // Reproduces real Appium WDA 16.x behavior: responds with HTTP/1.1 +
+        // Content-Length and holds the socket open despite `Connection: close`.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let udid = format!("test-udid-{port}");
-        let route = {
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = conn.read(&mut req);
+            let body = br#"{"value":{"ready":true},"sessionId":"abc"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            conn.write_all(resp.as_bytes()).unwrap();
+            conn.write_all(body).unwrap();
+            conn.flush().unwrap();
+            let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let ports = WdaPorts {
+            http: port,
+            mjpeg: DEFAULT_MJPEG_PORT,
+        };
+        let provider = TcpWdaProvider {
+            host: "127.0.0.1".into(),
+            connect_timeout: Duration::from_secs(2),
+            label: "test-wda".into(),
+        };
+        let started = Instant::now();
+        let val = rt()
+            .block_on(
+                WdaClient::new(&provider)
+                    .with_ports(ports)
+                    .with_timeout(Duration::from_secs(2))
+                    .status(),
+            )
+            .expect("idevice WdaClient must not time out on keep-alive WDA response");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "should complete immediately on Content-Length, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(val["sessionId"], "abc");
+        let _ = hold_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn second_usb_device_invalidates_shared_tcp_override_but_keeps_usbmux_and_remote_routes() {
+        let mut st = WdaState::default();
+        st.publish_connected_udids(1, udids(&["A"]));
+        let shared = WdaRoute::SharedTcp {
+            port: 8100,
+            epoch: st.topology_epoch,
+        };
+        let usbmux = WdaRoute::Usbmux {
+            device_port: DEFAULT_WDA_PORT,
+        };
+        let remote = WdaRoute::RemoteTcp {
+            http_port: 8100,
+            mjpeg_port: 9100,
+        };
+        assert!(st.route_is_valid("A", shared));
+        assert!(st.route_is_valid("A", usbmux));
+        assert!(st.route_is_valid("remote://10.223.179.181:8100", remote));
+
+        st.record_session("A", shared, "shared-sess".into());
+        st.record_session("A", usbmux, "usb-sess".into());
+        assert_eq!(
+            st.sessions
+                .get(&WdaState::session_key("A", shared))
+                .map(String::as_str),
+            Some("shared-sess")
+        );
+        assert_eq!(
+            st.sessions
+                .get(&WdaState::session_key("A", usbmux))
+                .map(String::as_str),
+            Some("usb-sess")
+        );
+
+        st.publish_connected_udids(2, udids(&["A", "B"]));
+        assert!(!st.route_is_valid("A", shared));
+        assert!(st.route_is_valid("A", usbmux));
+        assert!(st.route_is_valid("B", usbmux));
+        assert!(st.route_is_valid("remote://10.223.179.181:8100", remote));
+        assert!(
+            !st.sessions
+                .contains_key(&WdaState::session_key("A", shared))
+        );
+        assert_eq!(
+            st.sessions
+                .get(&WdaState::session_key("A", usbmux))
+                .map(String::as_str),
+            Some("usb-sess")
+        );
+    }
+
+    #[test]
+    fn power_lock_key_toggles_unlock_when_locked_and_lock_when_unlocked() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            // Serve 4 requests: locked? -> true, unlock; then locked? -> false, lock.
+            for reply in [
+                r#"{"value":true,"sessionId":"s1"}"#,
+                r#"{"value":null,"sessionId":"s1"}"#,
+                r#"{"value":false,"sessionId":"s1"}"#,
+                r#"{"value":null,"sessionId":"s1"}"#,
+            ] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let (first_line, _) = read_http_request(&mut conn);
+                seen_srv.lock().unwrap().push(first_line);
+                write_json_reply(&mut conn, "200 OK", reply);
+            }
+        });
+
+        let provider = TcpWdaProvider {
+            host: "127.0.0.1".into(),
+            connect_timeout: Duration::from_secs(2),
+            label: "test-toggle".into(),
+        };
+        rt().block_on(async {
+            toggle_lock_or_wake(&provider, None, port, Duration::from_secs(2))
+                .await
+                .unwrap();
+            toggle_lock_or_wake(&provider, None, port, Duration::from_secs(2))
+                .await
+                .unwrap();
+        });
+        server.join().unwrap();
+
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 4);
+        assert!(paths[0].starts_with("GET /wda/locked "), "{paths:?}");
+        assert!(paths[1].starts_with("POST /wda/unlock "), "{paths:?}");
+        assert!(paths[2].starts_with("GET /wda/locked "), "{paths:?}");
+        assert!(paths[3].starts_with("POST /wda/lock "), "{paths:?}");
+    }
+
+    #[test]
+    fn launch_app_posts_wda_apps_launch_and_preserves_session_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut conn);
+            seen_srv.lock().unwrap().push(req);
+            write_json_reply(
+                &mut conn,
+                "200 OK",
+                r#"{"value":null,"sessionId":"s-launch"}"#,
+            );
+        });
+
+        let (info, route) = remote_test_phone(port);
+        {
             let mut st = state().lock().unwrap();
-            let route = ResolvedPort {
-                port,
-                epoch: st.topology_epoch,
-                shared: false,
-            };
-            st.record_session(&udid, route, "old-sid".to_string());
-            route
+            st.record_session(&info.serial, route, "s-launch".into());
+            st.mark_session_configured(&info.serial, route, "s-launch");
+        }
+
+        let mut req = empty_req(ActionKind::LaunchApp);
+        req.app = Some("com.apple.Preferences".into());
+        let out = perform(&info, &req).expect("launch_app should succeed");
+        server.join().unwrap();
+
+        assert_eq!(out.note.as_deref(), Some("launched com.apple.Preferences"));
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0]
+                .0
+                .starts_with("POST /session/s-launch/wda/apps/launch "),
+            "{:?}",
+            requests[0].0
+        );
+        let parsed: Value = serde_json::from_slice(&requests[0].1).unwrap();
+        assert_eq!(parsed, json!({ "bundleId": "com.apple.Preferences" }));
+        assert_eq!(
+            state()
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&WdaState::session_key(&info.serial, route))
+                .map(String::as_str),
+            Some("s-launch")
+        );
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn probe_now_async_works_inside_rt_block_on_without_panic() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut conn);
+            write_json_reply(
+                &mut conn,
+                "200 OK",
+                r#"{"value":{"ready":true},"sessionId":"s-probe"}"#,
+            );
+        });
+
+        let serial = format!("remote://127.0.0.1:{port}");
+        let ok = rt().block_on(async { probe_now_async(&serial).await });
+        server.join().unwrap();
+        assert!(ok);
+        stop_tunnels(&serial);
+    }
+
+    #[test]
+    fn swipe_and_scroll_use_w3c_actions_with_zero_pre_drag_hold() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut conn);
+                seen_srv.lock().unwrap().push(req);
+                write_json_reply(
+                    &mut conn,
+                    "200 OK",
+                    r#"{"value":null,"sessionId":"s-swipe"}"#,
+                );
+            }
+        });
+
+        let (info, route) = remote_test_phone(port);
+        {
+            let mut st = state().lock().unwrap();
+            st.record_session(&info.serial, route, "s-swipe".into());
+            st.mark_session_configured(&info.serial, route, "s-swipe");
+            st.record_metric(&info.serial, route, (393.0, 852.0, 3.0));
+        }
+
+        let mut swipe_req = empty_req(ActionKind::Swipe);
+        swipe_req.start_coordinate = Some((300.0, 1800.0));
+        swipe_req.coordinate = Some((300.0, 600.0));
+        swipe_req.duration_ms = Some(420);
+        perform(&info, &swipe_req).expect("swipe should succeed");
+
+        let mut scroll_req = empty_req(ActionKind::Scroll);
+        scroll_req.scroll_direction = Some(ScrollDirection::Down);
+        scroll_req.scroll_amount = Some(3);
+        perform(&info, &scroll_req).expect("scroll should succeed");
+        server.join().unwrap();
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for (idx, (line, body)) in requests.iter().enumerate() {
+            assert!(
+                line.starts_with("POST /session/s-swipe/actions "),
+                "req {idx} must hit W3C /actions, got {line}"
+            );
+            let payload: Value = serde_json::from_slice(body).unwrap();
+            let steps = payload["actions"][0]["actions"].as_array().unwrap();
+            assert_eq!(steps.len(), 4, "no pre-drag pause allowed: {steps:?}");
+            assert_eq!(steps[0]["type"], "pointerMove");
+            assert_eq!(steps[0]["duration"], 0);
+            assert_eq!(steps[1]["type"], "pointerDown");
+            assert_eq!(steps[2]["type"], "pointerMove");
+            assert_eq!(steps[3]["type"], "pointerUp");
+            if idx == 0 {
+                assert_eq!(steps[0]["x"], 100);
+                assert_eq!(steps[0]["y"], 600);
+                assert_eq!(steps[2]["x"], 100);
+                assert_eq!(steps[2]["y"], 200);
+                assert_eq!(steps[2]["duration"], 420);
+            } else {
+                assert!(steps[2]["duration"].as_u64().unwrap_or(0) > 0);
+            }
+        }
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn tap_is_single_shot_and_retries_stale_session_but_not_code_41() {
+        // 1) Direct 1-shot tap + 2) stale local.pid.0 retry + 3) Code=41 no retry.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            let replies = [
+                ("200 OK", r#"{"value":null,"sessionId":"s1"}"#),
+                (
+                    "500 Internal Server Error",
+                    r#"{"value":{"error":"unknown error","message":"The application local.pid.0 is not running"}}"#,
+                ),
+                ("200 OK", r#"{"sessionId":"s2","value":{"sessionId":"s2"}}"#),
+                ("200 OK", r#"{"value":{}}"#),
+                ("200 OK", r#"{"value":null,"sessionId":"s2"}"#),
+                (
+                    "500 Internal Server Error",
+                    r#"{"value":{"error":"unknown error","message":"XCTDaemonErrorDomain Code=41 Not authorized for performing UI testing actions"}}"#,
+                ),
+            ];
+            for (status, body) in replies {
+                let (mut conn, _) = listener.accept().unwrap();
+                let (line, _) = read_http_request(&mut conn);
+                seen_srv.lock().unwrap().push(line);
+                write_json_reply(&mut conn, status, body);
+            }
+        });
+
+        let (info, route) = remote_test_phone(port);
+        {
+            let mut st = state().lock().unwrap();
+            st.record_session(&info.serial, route, "s1".into());
+            st.mark_session_configured(&info.serial, route, "s1");
+            st.record_metric(&info.serial, route, (393.0, 852.0, 3.0));
+        }
+
+        let mut tap = empty_req(ActionKind::Tap);
+        tap.coordinate = Some((300.0, 600.0));
+
+        // 1-shot tap
+        perform(&info, &tap).expect("direct tap should succeed in 1 request");
+        // Stale session local.pid.0 -> POST /session -> POST /appium/settings -> retry on s2
+        perform(&info, &tap).expect("stale session tap should retry once on fresh session");
+        // Code=41 -> fails immediately with locked hint, preserves s2
+        let locked_err = perform(&info, &tap).expect_err("Code=41 must fail");
+        server.join().unwrap();
+
+        assert!(locked_err.contains("locked"), "{locked_err}");
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 6, "{paths:?}");
+        assert!(paths[0].starts_with("POST /session/s1/actions "));
+        assert!(paths[1].starts_with("POST /session/s1/actions "));
+        assert!(paths[2].starts_with("POST /session "));
+        assert!(paths[3].starts_with("POST /session/s2/appium/settings "));
+        assert!(paths[4].starts_with("POST /session/s2/actions "));
+        assert!(paths[5].starts_with("POST /session/s2/actions "));
+        assert_eq!(
+            state()
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&WdaState::session_key(&info.serial, route))
+                .map(String::as_str),
+            Some("s2")
+        );
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn ui_tree_does_not_reset_session_or_retry_on_code_41() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            // 1) Raise snapshot limits to FullTree before /source.
+            let (l1, b1) = read_http_request(&mut conn);
+            seen_srv
+                .lock()
+                .unwrap()
+                .push((l1, serde_json::from_slice(&b1).unwrap_or(Value::Null)));
+            write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
+
+            // 2) GET /source returns Code=41 (locked).
+            let (l2, b2) = read_http_request(&mut conn);
+            seen_srv
+                .lock()
+                .unwrap()
+                .push((l2, serde_json::from_slice(&b2).unwrap_or(Value::Null)));
+            write_json_reply(
+                &mut conn,
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"XCTDaemonErrorDomain Code=41 Not authorized for performing UI testing actions"}}"#,
+            );
+
+            // 3) Interactive snapshot limits (1/1) MUST still be restored even after /source fails.
+            let (l3, b3) = read_http_request(&mut conn);
+            seen_srv
+                .lock()
+                .unwrap()
+                .push((l3, serde_json::from_slice(&b3).unwrap_or(Value::Null)));
+            write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
+        });
+
+        let (info, route) = remote_test_phone(port);
+        {
+            let mut st = state().lock().unwrap();
+            st.record_session(&info.serial, route, "s-tree".into());
+            st.mark_session_configured(&info.serial, route, "s-tree");
+            st.record_metric(&info.serial, route, (393.0, 852.0, 3.0));
+        }
+
+        let err = ui_tree(&info.serial).expect_err("locked ui_tree must fail");
+        server.join().unwrap();
+        assert!(err.contains("locked"), "{err}");
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(
+            reqs[0]
+                .0
+                .starts_with("POST /session/s-tree/appium/settings ")
+        );
+        assert_eq!(reqs[0].1["settings"]["snapshotMaxDepth"], 50);
+        assert_eq!(reqs[0].1["settings"]["snapshotMaxChildren"], i32::MAX);
+        assert!(reqs[1].0.starts_with("GET /session/s-tree/source "));
+        assert!(
+            reqs[2]
+                .0
+                .starts_with("POST /session/s-tree/appium/settings ")
+        );
+        assert_eq!(reqs[2].1["settings"]["snapshotMaxDepth"], 1);
+        assert_eq!(reqs[2].1["settings"]["snapshotMaxChildren"], 1);
+        let st = state().lock().unwrap();
+        let key = WdaState::session_key(&info.serial, route);
+        assert_eq!(st.sessions.get(&key).map(String::as_str), Some("s-tree"));
+        assert_eq!(
+            st.snapshot_modes.get(&key).copied(),
+            Some(SnapshotMode::Interactive)
+        );
+        drop(st);
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn raw_wda_json_handles_chunked_trailing_bytes_and_error_bodies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            // 1) Chunked response on keep-alive socket (held open until hold_rx).
+            let (mut c1, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut c1);
+            let part1 = br#"{"value":{"#;
+            let part2 = br#""ok":true}}"#;
+            let chunked_raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                part1.len(),
+                std::str::from_utf8(part1).unwrap(),
+                part2.len(),
+                std::str::from_utf8(part2).unwrap(),
+            );
+            c1.write_all(chunked_raw.as_bytes()).unwrap();
+            c1.flush().unwrap();
+
+            // 2) Content-Length with trailing garbage bytes past Content-Length.
+            let (mut c2, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut c2);
+            let body = br#"{"value":42}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            c2.write_all(resp.as_bytes()).unwrap();
+            c2.write_all(body).unwrap();
+            c2.write_all(b"TRAILING-GARBAGE").unwrap();
+            c2.flush().unwrap();
+
+            // 3) HTTP 500 with W3C error body.
+            let (mut c3, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut c3);
+            write_json_reply(
+                &mut c3,
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"w3c boom detail"}}"#,
+            );
+
+            // 4) HTTP 200 with non-zero JSONWP status.
+            let (mut c4, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut c4);
+            write_json_reply(
+                &mut c4,
+                "200 OK",
+                r#"{"status":13,"value":{"message":"jsonwp failure"}}"#,
+            );
+
+            // 5) Oversized Content-Length (> 16 MiB cap).
+            let (mut c5, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut c5);
+            let _ = c5.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\n\r\n");
+            let _ = c5.flush();
+
+            let _ = hold_rx.recv_timeout(Duration::from_secs(5));
+            drop(c1);
+        });
+
+        let provider = TcpWdaProvider {
+            host: "127.0.0.1".into(),
+            connect_timeout: Duration::from_secs(2),
+            label: "test-http".into(),
         };
 
+        rt().block_on(async {
+            let started = Instant::now();
+            let chunked = raw_wda_json(
+                &provider,
+                port,
+                "GET",
+                "/status",
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("chunked response must decode cleanly");
+            assert_eq!(chunked["value"]["ok"], true);
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "chunked keep-alive response should complete immediately"
+            );
+
+            let exact = raw_wda_json(
+                &provider,
+                port,
+                "GET",
+                "/exact",
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("trailing bytes past Content-Length must be ignored");
+            assert_eq!(exact["value"], 42);
+
+            let err500 = raw_wda_json(&provider, port, "GET", "/err", None, Duration::from_secs(2))
+                .await
+                .expect_err("HTTP 500 must fail");
+            assert_eq!(err500.status, Some(500));
+            assert!(err500.message.contains("w3c boom detail"), "{err500:?}");
+
+            let err_jsonwp = raw_wda_json(
+                &provider,
+                port,
+                "GET",
+                "/jsonwp",
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("non-zero JSONWP status must fail");
+            assert!(
+                err_jsonwp.message.contains("jsonwp failure"),
+                "{err_jsonwp:?}"
+            );
+
+            let err_big = raw_wda_json(
+                &provider,
+                port,
+                "GET",
+                "/huge",
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("oversized Content-Length must be rejected");
+            assert!(err_big.message.contains("exceeds"), "{err_big:?}");
+        });
+        let _ = hold_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn probe_for_discovery_uses_standalone_screens_and_caches_steady_state_polls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
         let server = std::thread::spawn(move || {
-            let mut handled = 0usize;
-            for stream in listener.incoming() {
-                let Ok(mut s) = stream else { break };
-                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut req_buf = Vec::new();
-                let mut tmp = [0u8; 1024];
-                let mut expected_total: Option<usize> = None;
-                loop {
-                    match s.read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            req_buf.extend_from_slice(&tmp[..n]);
-                            if expected_total.is_none()
-                                && let Some(hdr_end) =
-                                    req_buf.windows(4).position(|w| w == b"\r\n\r\n")
-                            {
-                                let hdr = String::from_utf8_lossy(&req_buf[..hdr_end]);
-                                let cl = hdr
-                                    .lines()
-                                    .find_map(|l| {
-                                        let (k, v) = l.split_once(':')?;
-                                        k.eq_ignore_ascii_case("content-length")
-                                            .then(|| v.trim().parse::<usize>().ok())
-                                            .flatten()
-                                    })
-                                    .unwrap_or(0);
-                                expected_total = Some(hdr_end + 4 + cl);
-                            }
-                            if let Some(total) = expected_total
-                                && req_buf.len() >= total
-                            {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let req = String::from_utf8_lossy(&req_buf);
-                let first_line = req.lines().next().unwrap_or("");
-                let (status, body) = if first_line.starts_with("POST /session/old-sid/wda/tap ") {
-                    (
-                        "404 Not Found",
-                        r#"{"value":{"error":"invalid session id","message":"Session does not exist"}}"#,
-                    )
-                } else if first_line.starts_with("GET /status ") {
-                    (
+            // Keep-alive socket handles:
+            // 1st probe: GET /status + GET /wda/screens
+            // 2nd probe (after invalidate_probe): GET /status ONLY (metrics cached!)
+            let (mut conn, _) = listener.accept().unwrap();
+            for _ in 0..3 {
+                let (line, _) = read_http_request(&mut conn);
+                seen_srv.lock().unwrap().push(line.clone());
+                if line.starts_with("GET /status ") {
+                    write_json_reply(
+                        &mut conn,
                         "200 OK",
-                        r#"{"value":{"state":"success"},"sessionId":null}"#,
-                    )
-                } else if first_line.starts_with("POST /session ") {
-                    (
+                        r#"{"value":{"ready":true},"sessionId":null}"#,
+                    );
+                } else if line.starts_with("GET /wda/screens ") {
+                    write_json_reply(
+                        &mut conn,
                         "200 OK",
-                        r#"{"value":{"sessionId":"fresh-sid"},"sessionId":"fresh-sid"}"#,
-                    )
-                } else if first_line.starts_with("POST /session/fresh-sid/wda/tap ") {
-                    ("200 OK", r#"{"value":null,"sessionId":"fresh-sid"}"#)
-                } else if first_line.starts_with("GET /session/fresh-sid/wda/screen ") {
-                    (
-                        "200 OK",
-                        r#"{"value":{"scale":2,"screenSize":{"width":820,"height":1180}}}"#,
-                    )
+                        r#"{"value":[
+                            {"displayId":2,"isMain":false,"scale":2,"bounds":{"x":0,"y":0,"width":1920,"height":1080}},
+                            {"displayId":1,"isMain":true,"scale":3,"bounds":{"x":0,"y":0,"width":1179,"height":2556}}
+                        ]}"#,
+                    );
                 } else {
-                    (
-                        "404 Not Found",
-                        r#"{"value":{"message":"unexpected path"}}"#,
-                    )
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = s.write_all(resp.as_bytes());
-                let _ = s.flush();
-                let _ = s.shutdown(std::net::Shutdown::Both);
-                handled += 1;
-                if handled >= 5 {
-                    break;
+                    write_json_reply(
+                        &mut conn,
+                        "500 Internal Server Error",
+                        r#"{"value":{"message":"unexpected main-thread WDA call"}}"#,
+                    );
                 }
             }
         });
 
-        let tap_res = wda_session_post(
-            route,
-            &udid,
-            "/wda/tap",
-            &json!({ "x": 100.0, "y": 200.0 }),
-            Duration::from_secs(2),
-        );
-        assert!(
-            tap_res.is_ok(),
-            "stale session should auto-recover: {tap_res:?}"
-        );
+        let serial = format!("remote://127.0.0.1:{port}");
+        let dims1 = probe_for_discovery(&serial);
+        invalidate_probe(&serial);
+        let dims2 = probe_for_discovery(&serial);
+        server.join().unwrap();
 
-        let scale = scale_for(route, &udid, Some((2360, 1640)));
-        assert_eq!(scale, 2.0);
-
-        let _ = server.join();
-        invalidate_session(&udid, port);
-        state().lock().unwrap().metrics.remove(&(udid, port));
+        assert_eq!(dims1, Some((1179, 2556)));
+        assert_eq!(dims2, Some((1179, 2556)));
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(paths[0].starts_with("GET /status "));
+        assert!(paths[1].starts_with("GET /wda/screens "));
+        assert!(paths[2].starts_with("GET /status "));
+        assert!(!paths.iter().any(|p| p.starts_with("POST /session")));
+        assert!(!paths.iter().any(|p| p.starts_with("GET /wda/screen ")));
+        stop_tunnels(&serial);
     }
 
     #[test]
-    fn extracts_jpeg_frames_from_wda_mjpeg_stream() {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=--boundarydonotcross\r\n\r\n");
-        buf.extend_from_slice(b"--boundarydonotcross\r\nContent-Type: image/jpeg\r\n\r\n");
-        buf.extend_from_slice(&[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
-        buf.extend_from_slice(b"\r\n--boundarydonotcross\r\nContent-Type: image/jpeg\r\n\r\n");
-        buf.extend_from_slice(&[0xFF, 0xD8, 0x03, 0x04]);
+    fn unlock_wda_stops_after_one_request_on_http_500_passcode_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicU64::new(0));
+        let count_srv = Arc::clone(&count);
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut conn);
+            count_srv.fetch_add(1, Ordering::SeqCst);
+            write_json_reply(
+                &mut conn,
+                "500 Internal Server Error",
+                r#"{"value":{"error":"unknown error","message":"Device was not unlocked"}}"#,
+            );
+        });
 
-        let f1 = extract_mjpeg_frame(&mut buf).unwrap();
-        assert_eq!(f1, vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9]);
-        assert!(extract_mjpeg_frame(&mut buf).is_none());
+        let provider = TcpWdaProvider {
+            host: "127.0.0.1".into(),
+            connect_timeout: Duration::from_secs(2),
+            label: "test-unlock-500".into(),
+        };
+        let err = rt()
+            .block_on(unlock_wda(&provider, None, port, Duration::from_secs(2)))
+            .expect_err("HTTP 500 unlock must fail");
+        server.join().unwrap();
 
-        buf.extend_from_slice(&[0x05, 0xFF, 0xD9]);
-        let f2 = extract_mjpeg_frame(&mut buf).unwrap();
-        assert_eq!(f2, vec![0xFF, 0xD8, 0x03, 0x04, 0x05, 0xFF, 0xD9]);
-        assert!(buf.is_empty());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(err.message.contains("passcode"), "{err:?}");
+    }
+
+    #[test]
+    fn empty_type_is_noop_without_wda_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _ = listener.set_nonblocking(true);
+        let (info, _) = remote_test_phone(port);
+        let mut req = empty_req(ActionKind::Type);
+        req.text = Some(String::new());
+        let out = perform(&info, &req).expect("empty Type must be a no-op");
+        assert!(out.note.is_none());
+        assert!(
+            listener.accept().is_err(),
+            "empty Type must not connect to WDA"
+        );
+    }
+
+    #[test]
+    fn wda_scale_uses_standalone_screens_and_propagates_errors_without_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            // 1) Error on /wda/screens -> propagated immediately, zero /wda/screen fallback.
+            let (mut c1, _) = listener.accept().unwrap();
+            let (line1, _) = read_http_request(&mut c1);
+            seen_srv.lock().unwrap().push(line1);
+            write_json_reply(
+                &mut c1,
+                "500 Internal Server Error",
+                r#"{"value":{"message":"screens unavailable"}}"#,
+            );
+
+            // 2) Success on /wda/screens -> cached in WdaState::metrics.
+            let (mut c2, _) = listener.accept().unwrap();
+            let (line2, _) = read_http_request(&mut c2);
+            seen_srv.lock().unwrap().push(line2);
+            write_json_reply(
+                &mut c2,
+                "200 OK",
+                r#"{"value":[{"displayId":1,"isMain":true,"scale":2,"bounds":{"x":0,"y":0,"width":750,"height":1334}}]}"#,
+            );
+        });
+
+        let (info, route) = remote_test_phone(port);
+        let provider = TcpWdaProvider {
+            host: "127.0.0.1".into(),
+            connect_timeout: Duration::from_secs(2),
+            label: "test-scale".into(),
+        };
+        let err = rt()
+            .block_on(wda_scale(&info.serial, route, &provider, None, port))
+            .expect_err("wda_scale must propagate /wda/screens errors without silent (3.0, 3.0)");
+        assert!(err.message.contains("screens unavailable"), "{err:?}");
+        assert!(
+            !state()
+                .lock()
+                .unwrap()
+                .metrics
+                .contains_key(&WdaState::session_key(&info.serial, route)),
+            "failed scale must never be cached in WdaState::metrics"
+        );
+
+        let scale = rt()
+            .block_on(wda_scale(&info.serial, route, &provider, None, port))
+            .expect("wda_scale should succeed once /wda/screens answers");
+        let cached = rt()
+            .block_on(wda_scale(&info.serial, route, &provider, None, port))
+            .expect("cached wda_scale must not hit WDA again");
+        server.join().unwrap();
+
+        assert_eq!(scale, (2.0, 2.0));
+        assert_eq!(cached, (2.0, 2.0));
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths[0].starts_with("GET /wda/screens "));
+        assert!(paths[1].starts_with("GET /wda/screens "));
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn select_usb_device_and_dedup_pick_max_device_id_and_map_lockdown_errors() {
+        let devices = vec![
+            UsbmuxdDevice {
+                connection_type: Connection::Usb,
+                udid: "0000813000125586187A8D3A".into(),
+                device_id: 4,
+            },
+            UsbmuxdDevice {
+                connection_type: Connection::Usb,
+                udid: "00008130-00125586187A8D3A".into(),
+                device_id: 19,
+            },
+            UsbmuxdDevice {
+                connection_type: Connection::Network(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))),
+                udid: "00008130-00125586187A8D3A".into(),
+                device_id: 99,
+            },
+        ];
+        let picked = select_usb_device_for_udid(devices.clone(), "00008130-00125586187A8D3A")
+            .expect("should find USB device");
+        assert_eq!(picked.device_id, 19);
+
+        let deduped = dedup_usb_devices_max_id(devices);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].device_id, 19);
+
+        assert!(
+            lockdown_pairing_note(&IdeviceError::InvalidHostID)
+                .unwrap()
+                .contains("Trust This Computer")
+        );
+        assert!(
+            lockdown_pairing_note(&IdeviceError::DeviceLocked)
+                .unwrap()
+                .contains("Unlock")
+        );
+        assert!(
+            lockdown_pairing_note(&IdeviceError::UnknownErrorType("PasswordProtected".into()))
+                .unwrap()
+                .contains("Unlock")
+        );
+    }
+
+    #[test]
+    fn format_host_port_brackets_bare_ipv6() {
+        assert_eq!(format_host_port("10.223.1.5", 9100), "10.223.1.5:9100");
+        assert_eq!(format_host_port("mac.mesh", 9100), "mac.mesh:9100");
+        assert_eq!(
+            format_host_port("fd65:7261:6d65::1", 9100),
+            "[fd65:7261:6d65::1]:9100"
+        );
+        assert_eq!(format_host_port("[::1]", 9100), "[::1]:9100");
+    }
+
+    #[test]
+    fn fallback_warn_rate_limiting_throttles_and_resets_on_clear() {
+        let mut st = WdaState::default();
+        let route = WdaRoute::Usbmux {
+            device_port: DEFAULT_WDA_PORT,
+        };
+        let serial = "00008130-00125586187A8D3A";
+        let t0 = Instant::now();
+        assert!(st.should_warn_fallback(serial, route, FallbackWarnKind::LockdownError, t0));
+        assert!(!st.should_warn_fallback(
+            serial,
+            route,
+            FallbackWarnKind::LockdownError,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(st.should_warn_fallback(
+            serial,
+            route,
+            FallbackWarnKind::LockdownPairing,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(st.should_warn_fallback(
+            serial,
+            route,
+            FallbackWarnKind::LockdownError,
+            t0 + FALLBACK_WARN_INTERVAL,
+        ));
+        st.clear_fallback_warn(serial, route, FallbackWarnKind::LockdownError);
+        assert!(st.should_warn_fallback(
+            serial,
+            route,
+            FallbackWarnKind::LockdownError,
+            t0 + FALLBACK_WARN_INTERVAL + Duration::from_secs(1),
+        ));
+    }
+
+    #[test]
+    fn probe_wda_dimensions_propagates_error_when_wda_screens_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (l1, _) = read_http_request(&mut conn);
+            seen_srv.lock().unwrap().push(l1);
+            write_json_reply(
+                &mut conn,
+                "200 OK",
+                r#"{"value":{"ready":true},"sessionId":null}"#,
+            );
+
+            let (l2, _) = read_http_request(&mut conn);
+            seen_srv.lock().unwrap().push(l2);
+            write_json_reply(
+                &mut conn,
+                "500 Internal Server Error",
+                r#"{"value":{"message":"screens unavailable"}}"#,
+            );
+        });
+
+        let serial = format!("remote://127.0.0.1:{port}");
+        let err = rt()
+            .block_on(probe_for_discovery_detailed_async(&serial))
+            .expect_err("failed /wda/screens must propagate error without hardcoded (1179, 2556)");
+        server.join().unwrap();
+        assert!(err.contains("screens unavailable"), "{err}");
+        let paths = seen.lock().unwrap();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(paths[0].starts_with("GET /status "));
+        assert!(paths[1].starts_with("GET /wda/screens "));
+        stop_tunnels(&serial);
+    }
+
+    #[test]
+    fn perform_succeeds_with_none_shot_when_post_action_screenshot_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (line1, _) = read_http_request(&mut conn);
+            assert!(
+                line1.starts_with("POST /session/s-shot/actions "),
+                "{line1}"
+            );
+            write_json_reply(&mut conn, "200 OK", r#"{"value":null}"#);
+
+            let (line2, _) = read_http_request(&mut conn);
+            assert!(
+                line2.starts_with("GET /session/s-shot/screenshot "),
+                "{line2}"
+            );
+            write_json_reply(
+                &mut conn,
+                "500 Internal Server Error",
+                r#"{"value":{"message":"XCTDaemonErrorDomain Code=41 Not authorized for performing UI testing actions"}}"#,
+            );
+        });
+
+        let (info, route) = remote_test_phone(port);
+        {
+            let mut st = state().lock().unwrap();
+            st.record_session(&info.serial, route, "s-shot".into());
+            st.mark_session_configured(&info.serial, route, "s-shot");
+            st.record_metric(&info.serial, route, (393.0, 852.0, 3.0));
+        }
+
+        let mut req = empty_req(ActionKind::Tap);
+        req.coordinate = Some((300.0, 600.0));
+        req.screenshot = true;
+        let out = perform(&info, &req).expect("tap must succeed even if post-action capture fails");
+        server.join().unwrap();
+        assert!(out.shot.is_none());
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn parse_wda_screens_value_selects_main_screen_and_rejects_invalid_payloads() {
+        let payload = json!({
+            "value": [
+                {
+                    "displayId": 2,
+                    "isMain": false,
+                    "scale": 2,
+                    "bounds": { "x": 0, "y": 0, "width": 1920, "height": 1080 }
+                },
+                {
+                    "displayId": 1,
+                    "isMain": true,
+                    "scale": 3,
+                    "bounds": { "x": 0, "y": 0, "width": 1179, "height": 2556 }
+                }
+            ]
+        });
+        assert_eq!(parse_wda_screens_value(&payload), Ok((393.0, 852.0, 3.0)));
+        assert!(parse_wda_screens_value(&json!({"value": []})).is_err());
+        assert!(
+            parse_wda_screens_value(&json!({
+                "value": [{"isMain": true, "scale": 0, "bounds": {"width": 1179, "height": 2556}}]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn wda_tap_double_tap_and_long_press_use_w3c_actions_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            for _ in 0..3 {
+                let (line, body) = read_http_request(&mut conn);
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push((line, serde_json::from_slice(&body).unwrap_or(Value::Null)));
+                write_json_reply(&mut conn, "200 OK", r#"{"value":null}"#);
+            }
+        });
+
+        let (info, route) = remote_test_phone(port);
+        {
+            let mut st = state().lock().unwrap();
+            st.record_session(&info.serial, route, "s-act".into());
+            st.mark_session_configured(&info.serial, route, "s-act");
+            st.record_metric(&info.serial, route, (393.0, 852.0, 3.0));
+        }
+
+        let mut tap = empty_req(ActionKind::Tap);
+        tap.coordinate = Some((300.0, 600.0));
+        perform(&info, &tap).expect("tap via /actions");
+
+        let mut dbl = empty_req(ActionKind::DoubleTap);
+        dbl.coordinate = Some((300.0, 600.0));
+        perform(&info, &dbl).expect("double tap via /actions");
+
+        let mut hold = empty_req(ActionKind::LongPress);
+        hold.coordinate = Some((300.0, 600.0));
+        hold.duration_ms = Some(450);
+        perform(&info, &hold).expect("long press via /actions");
+        server.join().unwrap();
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        for (line, _) in reqs.iter() {
+            assert!(line.starts_with("POST /session/s-act/actions "), "{line}");
+        }
+        assert_eq!(
+            reqs[0].1["actions"][0]["actions"].as_array().unwrap().len(),
+            3
+        );
+        assert_eq!(
+            reqs[1].1["actions"][0]["actions"].as_array().unwrap().len(),
+            6
+        );
+        assert_eq!(reqs[2].1["actions"][0]["actions"][2]["duration"], 450);
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn ui_tree_raises_snapshot_limits_for_source_and_restores_interactive_limits() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (l1, b1) = read_http_request(&mut conn);
+            seen_srv
+                .lock()
+                .unwrap()
+                .push((l1, serde_json::from_slice(&b1).unwrap_or(Value::Null)));
+            write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
+
+            let (l2, b2) = read_http_request(&mut conn);
+            seen_srv
+                .lock()
+                .unwrap()
+                .push((l2, serde_json::from_slice(&b2).unwrap_or(Value::Null)));
+            write_json_reply(
+                &mut conn,
+                "200 OK",
+                r#"{"value":"<XCUIElementTypeApplication name=\"SpringBoard\" x=\"0\" y=\"0\" width=\"393\" height=\"852\" visible=\"true\" enabled=\"true\"/>"}"#,
+            );
+
+            let (l3, b3) = read_http_request(&mut conn);
+            seen_srv
+                .lock()
+                .unwrap()
+                .push((l3, serde_json::from_slice(&b3).unwrap_or(Value::Null)));
+            write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
+        });
+
+        let (info, route) = remote_test_phone(port);
+        {
+            let mut st = state().lock().unwrap();
+            st.record_session(&info.serial, route, "s-ok".into());
+            st.mark_session_configured(&info.serial, route, "s-ok");
+            st.record_metric(&info.serial, route, (393.0, 852.0, 3.0));
+        }
+
+        let tree = ui_tree(&info.serial).expect("ui_tree should succeed");
+        server.join().unwrap();
+        assert!(!tree.roots.is_empty());
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        assert!(reqs[0].0.starts_with("POST /session/s-ok/appium/settings "));
+        assert_eq!(reqs[0].1["settings"]["snapshotMaxDepth"], 50);
+        assert_eq!(reqs[0].1["settings"]["snapshotMaxChildren"], i32::MAX);
+        assert!(reqs[1].0.starts_with("GET /session/s-ok/source "));
+        assert!(reqs[2].0.starts_with("POST /session/s-ok/appium/settings "));
+        assert_eq!(reqs[2].1["settings"]["snapshotMaxDepth"], 1);
+        assert_eq!(reqs[2].1["settings"]["snapshotMaxChildren"], 1);
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn raw_wda_json_rejects_malformed_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut conn);
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n{}");
+            let _ = conn.flush();
+        });
+
+        let provider = TcpWdaProvider {
+            host: "127.0.0.1".into(),
+            connect_timeout: Duration::from_secs(2),
+            label: "test-bad-cl".into(),
+        };
+        let err = rt()
+            .block_on(raw_wda_json(
+                &provider,
+                port,
+                "GET",
+                "/status",
+                None,
+                Duration::from_secs(2),
+            ))
+            .expect_err("malformed Content-Length must fail");
+        server.join().unwrap();
+        assert!(err.message.contains("Content-Length"), "{err:?}");
+    }
+
+    #[test]
+    fn http_keep_alive_pool_reuses_socket_and_reconnects_once_on_stale_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+
+        let server = std::thread::spawn(move || {
+            // Connection #1 serves two keep-alive requests, then closes (simulating idle timeout).
+            let (mut conn1, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (req1, headers1, _) = read_http_request_with_headers(&mut conn1);
+            assert!(req1.contains("GET /status HTTP/1.1"));
+            assert!(
+                headers1
+                    .to_ascii_lowercase()
+                    .contains("connection: keep-alive"),
+                "expected Connection: keep-alive header, got: {headers1}"
+            );
+            write_json_reply(
+                &mut conn1,
+                "200 OK",
+                r#"{"value":{"ready":true},"sessionId":"s1"}"#,
+            );
+
+            let (req2, _) = read_http_request(&mut conn1);
+            assert!(req2.contains("GET /wda/screen HTTP/1.1"));
+            write_json_reply(
+                &mut conn1,
+                "200 OK",
+                r#"{"value":{"statusBarSize":{"width":390,"height":844},"scale":3}}"#,
+            );
+            drop(conn1);
+
+            // Connection #2 handles the 3rd request after transparent 1-shot reconnect on EOF.
+            let (mut conn2, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (req3, _) = read_http_request(&mut conn2);
+            assert!(req3.contains("GET /status HTTP/1.1"));
+            write_json_reply(
+                &mut conn2,
+                "200 OK",
+                r#"{"value":{"ready":true},"sessionId":"s1"}"#,
+            );
+        });
+
+        let (info, route) = remote_test_phone(port);
+        let provider = TcpWdaProvider {
+            host: "127.0.0.1".into(),
+            connect_timeout: Duration::from_secs(2),
+            label: "test-keepalive".into(),
+        };
+        let pool = http_conn_slot(&info.serial, route, port);
+
+        rt().block_on(async {
+            let r1 = raw_wda_json_pooled(
+                &provider,
+                pool.as_ref(),
+                port,
+                "GET",
+                "/status",
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("first keep-alive request");
+            assert_eq!(r1.get("sessionId").and_then(Value::as_str), Some("s1"));
+            assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            let r2 = raw_wda_json_pooled(
+                &provider,
+                pool.as_ref(),
+                port,
+                "GET",
+                "/wda/screen",
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("second keep-alive request reuses socket");
+            assert_eq!(r2["value"]["scale"].as_u64(), Some(3));
+            assert_eq!(
+                accepts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "second request must reuse the first TCP connection"
+            );
+
+            // Wait briefly for server drop(conn1) FIN to arrive so the 3rd request hits EOF on pooled socket.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let r3 = raw_wda_json_pooled(
+                &provider,
+                pool.as_ref(),
+                port,
+                "GET",
+                "/status",
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("third request must reconnect transparently once after stale EOF");
+            assert_eq!(r3.get("sessionId").and_then(Value::as_str), Some("s1"));
+            assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
+
+        server.join().unwrap();
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn wda_session_settings_applied_once_per_sid_and_reapplied_on_sid_change() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let settings_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = settings_hits.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            for expected_path in [
+                "/session/sid-a/appium/settings",
+                "/session/sid-b/appium/settings",
+            ] {
+                let (head, body) = read_http_request(&mut conn);
+                assert!(head.contains(&format!("POST {expected_path} HTTP/1.1")));
+                let json: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(json["settings"]["waitForIdleTimeout"], 0);
+                assert_eq!(json["settings"]["animationCoolOffTimeout"], 0);
+                assert_eq!(json["settings"]["maxTypingFrequency"], 1000);
+                assert_eq!(json["settings"]["snapshotMaxDepth"], 1);
+                assert_eq!(json["settings"]["snapshotMaxChildren"], 1);
+                assert_eq!(json["settings"]["mjpegServerFramerate"], 60);
+                assert_eq!(json["settings"]["mjpegScalingFactor"], 100);
+                assert_eq!(json["settings"]["mjpegFixOrientation"], false);
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                write_json_reply(&mut conn, "200 OK", r#"{"value":{}}"#);
+            }
+        });
+
+        let (info, route) = remote_test_phone(port);
+        let provider = TcpWdaProvider {
+            host: "127.0.0.1".into(),
+            connect_timeout: Duration::from_secs(2),
+            label: "test-settings".into(),
+        };
+        let pool = http_conn_slot(&info.serial, route, port);
+
+        rt().block_on(async {
+            apply_session_settings_if_needed(
+                &info.serial,
+                route,
+                &provider,
+                pool.as_ref(),
+                port,
+                "sid-a",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            // Second call for the same sid must be a cached no-op.
+            apply_session_settings_if_needed(
+                &info.serial,
+                route,
+                &provider,
+                pool.as_ref(),
+                port,
+                "sid-a",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(settings_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // New sessionId re-applies settings once.
+            apply_session_settings_if_needed(
+                &info.serial,
+                route,
+                &provider,
+                pool.as_ref(),
+                port,
+                "sid-b",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(settings_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
+
+        server.join().unwrap();
+        stop_tunnels(&info.serial);
+    }
+
+    #[test]
+    fn mjpeg_route_is_valid_fast_paths_usbmux_and_remote_tcp() {
+        assert!(mjpeg_route_is_valid(
+            "any-udid",
+            WdaRoute::Usbmux { device_port: 9100 }
+        ));
+        assert!(mjpeg_route_is_valid(
+            "remote://100.64.0.1:8100",
+            WdaRoute::RemoteTcp {
+                http_port: 8100,
+                mjpeg_port: 9100,
+            }
+        ));
+    }
+
+    /// Discovers connected USB iPhones over `idevice` and captures a screenshot
+    /// through WebDriverAgent with zero `libimobiledevice`:
+    /// `AGENTSCREEN_IOS_USB_UDIDS=00008130-… cargo test -p agent-screen
+    /// ios_usb::tests::live -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a connected iPhone running WebDriverAgent"]
+    fn live() {
+        let Ok(wanted) = std::env::var("AGENTSCREEN_IOS_USB_UDIDS") else {
+            eprintln!("SKIP AGENTSCREEN_IOS_USB_UDIDS is not set");
+            return;
+        };
+        let started = Instant::now();
+        let found = discover();
+        eprintln!("discover took {:?}", started.elapsed());
+        for udid in wanted.split(',').filter(|s| !s.is_empty()) {
+            let phone = found
+                .iter()
+                .find(|p| p.serial == udid)
+                .unwrap_or_else(|| panic!("{udid} is not connected"));
+            assert!(
+                phone.available,
+                "{udid}: discovery says {:?}",
+                phone.status_note
+            );
+            let shot = capture(udid).expect("screenshot");
+            assert!(shot.width > 0 && shot.height > 0 && !shot.png.is_empty());
+            eprintln!("ok {udid}: {}x{} screenshot", shot.width, shot.height);
+        }
     }
 }

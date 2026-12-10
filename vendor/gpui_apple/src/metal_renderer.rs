@@ -644,6 +644,9 @@ impl MetalRenderer {
         command_buffer.commit();
 
         self.frames += 1;
+        if self.frames.is_multiple_of(60) {
+            self.core_video_texture_cache.flush(0);
+        }
         let number = self.frames;
         let Some(presenter) = self.presenter.clone() else {
             return;

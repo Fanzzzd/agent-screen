@@ -211,7 +211,7 @@ pub(super) async fn use_phone(
     // ago is there.
     let discovered = off(cx, phone::discover_all).await;
     core.update(cx, |c, cx| {
-        c.sync_phones(discovered, cx);
+        c.sync_phones_with_grace(discovered, 3, cx);
     });
     let phones = phones_json(core, cx);
 

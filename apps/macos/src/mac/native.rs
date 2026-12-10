@@ -309,12 +309,26 @@ const ICON_WORKING: &str = include_str!("../../assets/status/working.svg");
 const ICON_ASKING: &str = include_str!("../../assets/status/asking.svg");
 const ICON_SETUP: &str = include_str!("../../assets/status/setup.svg");
 
-/// A template image from SVG source, at the size the SVG gives: 20 by 18
-/// pt, wider than tall, as the glyph is.
-fn template_svg(svg: &str) -> Option<Retained<NSImage>> {
-    let data = objc2_foundation::NSData::with_bytes(svg.as_bytes());
+/// Build a status bar `NSImage` from SVG source (20 by 18 pt). When
+/// `tint_hex` is `None`, mark it as a template image so macOS adapts it to
+/// light and dark menu bars. When `tint_hex` is `Some`, bake the color into
+/// the SVG and disable template mode: on macOS 15/26 vibrancy menu bars,
+/// `NSStatusBarButton.setContentTintColor` can be ignored for SVG-backed
+/// template images, rendering YOLO red as flat black.
+fn apply_svg_tint<'a>(svg: &'a str, tint_hex: Option<&str>) -> std::borrow::Cow<'a, str> {
+    match tint_hex {
+        Some(hex) => {
+            std::borrow::Cow::Owned(svg.replacen("<svg ", &format!("<svg fill=\"{hex}\" "), 1))
+        }
+        None => std::borrow::Cow::Borrowed(svg),
+    }
+}
+
+fn status_svg_image(svg: &str, tint_hex: Option<&str>) -> Option<Retained<NSImage>> {
+    let rendered = apply_svg_tint(svg, tint_hex);
+    let data = objc2_foundation::NSData::with_bytes(rendered.as_bytes());
     let image = NSImage::initWithData(<NSImage as objc2::AnyThread>::alloc(), &data)?;
-    image.setTemplate(true);
+    image.setTemplate(tint_hex.is_none());
     Some(image)
 }
 
@@ -534,7 +548,17 @@ impl StatusIcon {
         // -1.0 is NSVariableStatusItemLength; -2.0 is NSSquareStatusItemLength.
         self.item
             .setLength(if badge_count > 0 { -1.0 } else { -2.0 });
-        if let Some(image) = template_svg(svg) {
+        // A development build shows purple, to tell it from the installed app.
+        let (tint, tint_hex) = if self.yolo.get() {
+            (Some(NSColor::systemRedColor()), Some("#FF3B30"))
+        } else if self.needs_setup.get() || asking_count > 0 {
+            (Some(NSColor::systemOrangeColor()), Some("#FF9500"))
+        } else if agent_screen_mcp::endpoint::is_dev_build() {
+            (Some(NSColor::systemPurpleColor()), Some("#AF52DE"))
+        } else {
+            (None, None)
+        };
+        if let Some(image) = status_svg_image(svg, tint_hex) {
             image.setAccessibilityDescription(Some(&NSString::from_str(&description)));
             button.setImage(Some(&image));
         }
@@ -552,14 +576,6 @@ impl StatusIcon {
             }
         }
         button.setToolTip(Some(&NSString::from_str(&description)));
-        // A development build shows purple, to tell it from the installed app.
-        let tint = if self.yolo.get() {
-            Some(NSColor::systemRedColor())
-        } else if self.needs_setup.get() || asking_count > 0 {
-            Some(NSColor::systemOrangeColor())
-        } else {
-            agent_screen_mcp::endpoint::is_dev_build().then(NSColor::systemPurpleColor)
-        };
         button.setContentTintColor(tint.as_deref());
     }
 
@@ -1730,19 +1746,68 @@ pub fn set_keyable(window: &NSWindow, keyable: bool) {
     }
 }
 
-/// Whether the Help Card may take the keyboard: only while its reply field
-/// is open.
-static CARD_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Per-window keyable state for `set_keyable_while_typing` cards, paired with
+/// a legacy global flag for `HelpCard` (`card_keys(bool)`) so hiding or
+/// dismissing `DeviceCard` never clobbers `HelpCard`'s active text input.
+#[derive(Default)]
+struct CardKeyRegistry {
+    global: bool,
+    windows: std::collections::HashSet<usize>,
+}
 
-/// Make `window` keyable only while `card_keys(true)`, as `set_keyable`
-/// does for good: the Help Card takes the keyboard for its reply field and
-/// at no other time, so a click on its buttons leaves the user's app the
-/// keyboard. Never main.
+impl CardKeyRegistry {
+    fn set_global(&mut self, on: bool) {
+        self.global = on;
+    }
+
+    fn set_window(&mut self, addr: usize, on: bool) {
+        if on {
+            self.windows.insert(addr);
+        } else {
+            self.windows.remove(&addr);
+        }
+    }
+
+    fn clear_window(&mut self, addr: usize) {
+        self.windows.remove(&addr);
+    }
+
+    fn can_become_key(&self, addr: usize) -> bool {
+        self.global || self.windows.contains(&addr)
+    }
+
+    fn any_on(&self) -> bool {
+        self.global || !self.windows.is_empty()
+    }
+}
+
+fn card_key_registry() -> &'static std::sync::Mutex<CardKeyRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<CardKeyRegistry>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(CardKeyRegistry::default()))
+}
+
+fn window_addr(window: &NSWindow) -> usize {
+    (window as *const NSWindow) as usize
+}
+
+/// Make `window` keyable only while `card_keys(true)` or
+/// `card_keys_for(window, true)`, as `set_keyable` does for good: cards take
+/// the keyboard for their text field and at no other time, so a click on
+/// their buttons leaves the user's app the keyboard. Never main.
 pub fn set_keyable_while_typing(window: &NSWindow) {
     use objc2::ffi::object_setClass;
     use objc2::runtime::{AnyClass, Bool, ClassBuilder, Sel};
-    extern "C-unwind" fn typing(_: &AnyObject, _: Sel) -> Bool {
-        Bool::new(CARD_KEYS.load(std::sync::atomic::Ordering::Relaxed))
+    extern "C-unwind" fn typing(this: &AnyObject, _: Sel) -> Bool {
+        if GIVING_BACK.load(std::sync::atomic::Ordering::Relaxed) {
+            return Bool::NO;
+        }
+        let addr = (this as *const AnyObject) as usize;
+        let allowed = card_key_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .can_become_key(addr);
+        Bool::new(allowed)
     }
     extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
         Bool::NO
@@ -1776,16 +1841,32 @@ pub fn set_keyable_while_typing(window: &NSWindow) {
 
 /// The Help Card's reply field opened (true) or closed.
 pub fn card_keys(on: bool) {
-    CARD_KEYS.store(on, std::sync::atomic::Ordering::Relaxed);
+    card_key_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_global(on);
 }
 
-/// Whether the Help Card may take the keyboard now.
+/// Mark a specific typing card window (e.g. `DeviceCard`) as keyable (`true`)
+/// or unkeyable (`false`) without disturbing other cards such as `HelpCard`.
+pub fn card_keys_for(window: &NSWindow, on: bool) {
+    card_key_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_window(window_addr(window), on);
+}
+
+/// Whether any typing card (global Help Card or a registered card window) may
+/// take the keyboard now.
 pub fn card_keys_on() -> bool {
-    CARD_KEYS.load(std::sync::atomic::Ordering::Relaxed)
+    card_key_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .any_on()
 }
 
-/// Set while the Help Card gives the keyboard back, until the next turn of
-/// the run loop: no Agent Screen window may become key meanwhile.
+/// Set while a card gives the keyboard back, until the next turn of the run
+/// loop: no Agent Screen window may become key meanwhile.
 static GIVING_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Give the keyboard back to the user's app if `window` has it. The card is
@@ -1795,6 +1876,10 @@ static GIVING_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// taking the keyboard again, and while it is away no other Agent Screen
 /// window, such as the Viewer, may take it.
 pub fn give_up_keys(window: &NSWindow) {
+    card_key_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_window(window_addr(window));
     if !window.isKeyWindow() {
         return;
     }
@@ -1810,6 +1895,10 @@ pub fn give_up_keys(window: &NSWindow) {
 /// another Agent Screen window, such as the Viewer: the user's app keeps
 /// it.
 pub fn hide_giving_back(window: &NSWindow) {
+    card_key_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_window(window_addr(window));
     use std::sync::atomic::Ordering;
     GIVING_BACK.store(true, Ordering::Relaxed);
     window.orderOut(None);
@@ -2591,5 +2680,62 @@ mod menu_bar_cache_tests {
         assert_eq!(cached_menu_bar(display, || Some(37.0)), 37.0);
         assert_eq!(cached_menu_bar(display, measure), 37.0);
         assert_eq!(asked.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod card_key_registry_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_device_card_window_never_clobbers_help_card_global_typing() {
+        let mut reg = CardKeyRegistry::default();
+        let help_win = 0x1000usize;
+        let device_win = 0x2000usize;
+
+        assert!(!reg.any_on());
+        assert!(!reg.can_become_key(help_win));
+        assert!(!reg.can_become_key(device_win));
+
+        // HelpCard opens reply field via global card_keys(true).
+        reg.set_global(true);
+        assert!(reg.any_on());
+        assert!(reg.can_become_key(help_win));
+
+        // DeviceCard hides/clears its window: HelpCard stays keyable.
+        reg.clear_window(device_win);
+        assert!(reg.any_on());
+        assert!(reg.can_become_key(help_win));
+
+        // Closing HelpCard clears global.
+        reg.set_global(false);
+        assert!(!reg.any_on());
+        assert!(!reg.can_become_key(help_win));
+
+        // DeviceCard focuses its remote field per-window; HelpCard stays unkeyable.
+        reg.set_window(device_win, true);
+        assert!(reg.any_on());
+        assert!(reg.can_become_key(device_win));
+        assert!(!reg.can_become_key(help_win));
+
+        // HelpCard closing global flag does not clear DeviceCard's window entry.
+        reg.set_global(false);
+        assert!(reg.any_on());
+        assert!(reg.can_become_key(device_win));
+
+        // DeviceCard releases keys.
+        reg.clear_window(device_win);
+        assert!(!reg.any_on());
+        assert!(!reg.can_become_key(device_win));
+    }
+
+    #[test]
+    fn apply_svg_tint_injects_fill_only_when_tinted() {
+        let untinted = apply_svg_tint(ICON_WORKING, None);
+        assert_eq!(untinted.as_ref(), ICON_WORKING);
+        assert!(!untinted.contains("fill=\"#FF3B30\""));
+
+        let yolo = apply_svg_tint(ICON_WORKING, Some("#FF3B30"));
+        assert!(yolo.starts_with("<svg fill=\"#FF3B30\" xmlns="));
     }
 }

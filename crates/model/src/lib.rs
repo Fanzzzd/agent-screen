@@ -51,6 +51,7 @@ pub mod real_click;
 pub mod real_drag;
 pub mod recording_playback;
 pub mod regather;
+pub mod remote_phone;
 pub mod remote_view;
 pub mod report;
 pub mod request;
@@ -79,6 +80,7 @@ pub mod viewer_keys;
 pub mod viewer_press;
 pub mod wallpaper;
 pub mod watch;
+pub mod wda;
 pub mod window_turn;
 
 pub mod diagnostics;

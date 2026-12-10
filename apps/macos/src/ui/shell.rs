@@ -402,6 +402,7 @@ pub struct Shell {
     viewer_display: Option<DisplayId>,
     viewer_phone: Option<PhoneId>,
     phone_discovering: bool,
+    phone_refresh_pending: bool,
     phone_ticks: u64,
     /// The display new windows go to after the user typed in a launcher
     /// while working in the Viewer, and until when.
@@ -820,8 +821,8 @@ fn open_panels(
     let device_card = {
         let weak = weak.clone();
         let core = core.clone();
-        cx.open_window(panel_options(), move |_, cx| {
-            cx.new(|cx| DeviceCard::new(weak, core, cx))
+        cx.open_window(panel_options(), move |window, cx| {
+            cx.new(|cx| DeviceCard::new(weak, core, window, cx))
         })?
     };
     let device_card_ns = device_card
@@ -829,7 +830,7 @@ fn open_panels(
         .expect("Add Device card window");
     native::style_panel(&device_card_ns, native::LEVEL_POP_UP_MENU);
     native::own_shadow(&device_card_ns, super::theme::PANEL_MARGIN);
-    native::set_keyable(&device_card_ns, false);
+    native::set_keyable_while_typing(&device_card_ns);
     let crash = {
         let weak = weak.clone();
         cx.open_window(panel_options(), move |_, cx| {
@@ -1155,6 +1156,7 @@ impl Shell {
             viewer_display: None,
             viewer_phone: None,
             phone_discovering: false,
+            phone_refresh_pending: false,
             phone_ticks: 0,
             launch_here: None,
             viewer_settled_at: Instant::now(),
@@ -1856,10 +1858,11 @@ impl Shell {
     }
 
     /// Open the Add Device card under the menu bar icon and scan for connected
-    /// phones/simulators immediately.
+    /// phones/simulators and EraMesh/Tailscale peers immediately.
     pub fn open_device_card(&mut self, cx: &mut Context<Self>) {
         self.hide_peek(cx);
         self.device_card_wanted = true;
+        self.refresh_mesh(cx);
         self.refresh_phones(cx);
         self.sync_card(cx);
     }
@@ -1870,11 +1873,22 @@ impl Shell {
             return;
         }
         self.device_card_wanted = false;
+        if let Some((_, window)) = &self.device_card {
+            native::card_keys_for(window, false);
+        }
         self.sync_card(cx);
     }
 
+    /// Recompute Add Device card frame height (for example after inline error
+    /// or mesh peer list changes).
+    pub fn sync_device_card_size(&mut self, cx: &mut Context<Self>) {
+        if self.device_card_shown {
+            self.sync_device_card(cx);
+        }
+    }
+
     fn sync_device_card(&mut self, cx: &mut Context<Self>) {
-        let Some((_, window)) = self.device_card.clone() else {
+        let Some((card, window)) = self.device_card.clone() else {
             return;
         };
         let want = self.device_card_wanted
@@ -1887,12 +1901,19 @@ impl Shell {
         if !want {
             if self.device_card_shown {
                 self.device_card_shown = false;
-                native::order_out(&window);
+                native::hide_giving_back(&window);
+            } else {
+                native::card_keys_for(&window, false);
             }
             return;
         }
-        let Some((screen, _)) = self.host_screen() else {
-            self.device_card_shown = false;
+        let Some((screen, visible)) = self.host_screen() else {
+            if self.device_card_shown {
+                self.device_card_shown = false;
+                native::hide_giving_back(&window);
+            } else {
+                native::card_keys_for(&window, false);
+            }
             return;
         };
         let (removed, active, has_offline) = {
@@ -1903,9 +1924,19 @@ impl Shell {
                 core.phones.dismissed_offline_count() > 0,
             )
         };
+        let remote_suggestions = device_card::mesh_suggestion_count();
+        let has_remote_error = card.read(cx).ok().is_some_and(|c| c.has_remote_error());
+        let raw_h = device_card::height(
+            removed,
+            active,
+            remote_suggestions,
+            has_offline,
+            has_remote_error,
+        );
+        let max_h = (visible.size.height - 16.0).max(f64::from(device_card::MIN_HEIGHT)) as f32;
         let (w, h) = (
             f64::from(device_card::WIDTH),
-            f64::from(device_card::height(removed, active, has_offline)),
+            f64::from(device_card::clamped_height(raw_h, max_h)),
         );
         let anchor = self.anchor();
         let (mid, top) = (
@@ -1915,9 +1946,14 @@ impl Shell {
         let x = (mid - w / 2.0)
             .min(screen.origin.x + screen.size.width - w - 8.0)
             .max(screen.origin.x + 8.0);
-        let frame = rect(x.round(), (top - h).round(), w, h);
+        let y = (top - h).max(visible.origin.y + 8.0);
+        let frame = rect(x.round(), y.round(), w, h);
         if self.device_card_shown {
-            if (native::frame(&window).size.height - h).abs() > 0.5 {
+            let cur = native::frame(&window);
+            if (cur.origin.x - frame.origin.x).abs() > 0.5
+                || (cur.origin.y - frame.origin.y).abs() > 0.5
+                || (cur.size.height - frame.size.height).abs() > 0.5
+            {
                 native::set_frame_later(&window, frame);
             }
             return;
@@ -4827,12 +4863,20 @@ impl Shell {
                 .ok()
                 .and_then(|v| v.phone_notice().map(str::to_string))
         });
+        let stream_notice = self.viewer.as_ref().and_then(|(viewer, _)| {
+            viewer
+                .read(cx)
+                .ok()
+                .and_then(|v| v.active_phone_stream_notice(cx))
+                .map(|n| viewer::phone_stream_notice_text(&n))
+        });
         serde_json::json!({
             "viewerPhone": viewer_phone,
             "viewerFrame": frame,
             "viewerShadow": shadow,
             "viewerControls": controls,
             "viewerNotice": notice,
+            "viewerStreamNotice": stream_notice,
             "peekShown": self.peek_shown,
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
@@ -4854,6 +4898,14 @@ impl Shell {
                 .iter()
                 .map(|p| (p.info.id.clone(), serde_json::json!(crate::phone::takes_direct(&p.info))))
                 .collect::<serde_json::Map<_, _>>(),
+            "adbSource": crate::phone::android::adb_resolved().map(|(s, _)| match s {
+                agent_screen_model::phone::AdbSource::Env => "env",
+                agent_screen_model::phone::AdbSource::System => "system",
+                agent_screen_model::phone::AdbSource::Bundled => "bundled",
+                agent_screen_model::phone::AdbSource::DevTarget => "dev_target",
+            }),
+            "wda": crate::phone::wda::debug_state(),
+            "mesh": crate::phone::remote::debug_state(),
         })
     }
 
@@ -4935,6 +4987,7 @@ impl Shell {
             viewer.menu_bar = None;
             if viewer.phone.as_ref() != Some(&id) {
                 viewer.clear_phone_notice();
+                viewer.clear_phone_stream_notice_state();
             }
             viewer.phone = Some(id.clone());
             viewer.switches += 1;
@@ -5001,13 +5054,24 @@ impl Shell {
 
     pub fn refresh_phones(&mut self, cx: &mut Context<Self>) {
         if self.phone_discovering {
+            self.phone_refresh_pending = true;
             return;
         }
         self.phone_discovering = true;
         cx.spawn(async move |this, cx| {
             let discovered = cx
                 .background_executor()
-                .spawn(async { phone::discover_all() })
+                .spawn(async {
+                    let found = phone::discover_all();
+                    if found.iter().any(|p| {
+                        p.platform == agent_screen_model::phone::PhonePlatform::IosUsb
+                            && !p.available
+                            && !agent_screen_model::remote_phone::is_remote_ios_serial(&p.serial)
+                    }) {
+                        let _ = phone::wda::probe_environment(false);
+                    }
+                    found
+                })
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.phone_discovering = false;
@@ -5024,9 +5088,9 @@ impl Shell {
                         .collect()
                 };
                 let before = tiles(shell, cx);
-                let gone = shell
-                    .core
-                    .update(cx, |core, cx| core.sync_phones(discovered, cx));
+                let gone = shell.core.update(cx, |core, cx| {
+                    core.sync_phones_with_grace(discovered, 3, cx)
+                });
                 let infos: Vec<agent_screen_model::phone::PhoneInfo> = shell
                     .core
                     .read(cx)
@@ -5035,14 +5099,14 @@ impl Shell {
                     .values()
                     .map(|p| p.info.clone())
                     .collect();
-                shell.phone_streams.update(cx, |s, _| {
+                shell.phone_streams.update(cx, |s, cx| {
                     for id in &gone {
                         s.drop_phone(id);
                     }
                     // A phone set up while Peek or the Viewer shows it
                     // starts its picture.
                     for info in &infos {
-                        s.update_info(info);
+                        s.update_info(info, cx);
                     }
                 });
                 if shell.peek_shown && tiles(shell, cx) != before {
@@ -5050,6 +5114,194 @@ impl Shell {
                 }
                 if shell.device_card_shown {
                     shell.sync_device_card(cx);
+                }
+                if std::mem::take(&mut shell.phone_refresh_pending) {
+                    shell.refresh_phones(cx);
+                } else if let Some((viewer, _)) = &shell.viewer {
+                    let _ = viewer.update(cx, |v, _, cx| {
+                        if v.phone_retrying {
+                            v.phone_retrying = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open macOS System Settings -> Privacy & Security -> Camera so the user
+    /// can grant Camera access for 60 FPS CoreMediaIO USB iPhone capture.
+    pub fn open_camera_settings(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = std::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
+            .spawn()
+        {
+            log::warn!("phone: failed to open System Settings Camera pane: {err}");
+            if let Some(id) = self.viewer_phone.clone() {
+                self.phone_refused(&id, "open Camera settings", err.to_string(), cx);
+            }
+        }
+    }
+
+    /// Launch macOS iPhone Mirroring when the user clicks Open iPhone Mirroring
+    /// in the Viewer setup view or Add Device card, then re-scan phones.
+    pub fn open_iphone_mirroring(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async { phone::ios_mirroring::open_app() })
+                .await;
+            if let Err(err) = res {
+                log::warn!("phone: open iPhone Mirroring failed: {err}");
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(id) = shell.viewer_phone.clone() {
+                        shell.phone_refused(&id, "open iPhone Mirroring", err, cx);
+                    }
+                });
+                return;
+            }
+            for delay_ms in [1200u64, 2500] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+                let _ = this.update(cx, |shell, cx| shell.refresh_phones(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Start (and build/sign on first run) WebDriverAgentRunner on USB iPhone
+    /// `udid` using Agent Screen's built-in WDA manager.
+    pub fn start_ios_wda(&mut self, udid: String, cx: &mut Context<Self>) {
+        use futures::StreamExt;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        cx.spawn(async move |this, cx| {
+            while rx.next().await.is_some() {
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some((viewer, _)) = &shell.viewer {
+                        let _ = viewer.update(cx, |_, _, cx| cx.notify());
+                    }
+                    shell.refresh_phones(cx);
+                });
+            }
+        })
+        .detach();
+        phone::wda::start_async(udid, move || {
+            let _ = tx.unbounded_send(());
+        });
+    }
+
+    /// Refresh EraMesh and Tailscale peer/forward status off the main thread
+    /// and resize/redraw the Add Device card when new peers appear.
+    pub fn refresh_mesh(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async { phone::remote::refresh_mesh(true) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Some((card, _)) = &shell.device_card {
+                    let _ = card.update(cx, |_, _, cx| cx.notify());
+                }
+                if shell.device_card_shown {
+                    shell.sync_device_card(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Persist a remote Android/iOS endpoint (EraMesh / Tailscale / direct TCP)
+    /// and scan phones immediately so it connects right away.
+    pub fn add_remote_phone(
+        &mut self,
+        endpoint: agent_screen_model::remote_phone::RemoteEndpoint,
+        cx: &mut Context<Self>,
+    ) {
+        let added = phone::remote::add_endpoint(endpoint);
+        let pid = added.phone_id();
+        self.core.update(cx, |core, cx| {
+            core.restore_phone(&pid, cx);
+        });
+        if let Some((card, _)) = &self.device_card {
+            let _ = card.update(cx, |_, _, cx| cx.notify());
+        }
+        if self.device_card_shown {
+            self.sync_device_card(cx);
+        }
+        self.refresh_phones(cx);
+    }
+
+    /// Clear cached probe/backoff state for `id`, restart its stream while
+    /// preserving subscribers (`viewer`/`peek`/`card`), and trigger a fresh
+    /// device scan immediately (Reconnect button).
+    pub fn reconnect_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        if let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) {
+            match info.platform {
+                agent_screen_model::phone::PhonePlatform::IosUsb => {
+                    phone::ios_usb::invalidate_probe(&info.serial);
+                }
+                agent_screen_model::phone::PhonePlatform::Android => {
+                    phone::remote::retry_endpoint(&id);
+                }
+                _ => {}
+            }
+        }
+        phone::remote::retry_endpoint(&id);
+        self.phone_streams.update(cx, |s, cx| {
+            s.retry(&id, cx);
+        });
+        if self.viewer_open
+            && self.viewer_phone.as_ref() == Some(&id)
+            && !self.phone_streams.read(cx).wanted(&id)
+        {
+            let info = self.core.read(cx).phones.get(&id).map(|p| p.info.clone());
+            if let Some(info) = info {
+                self.phone_streams
+                    .update(cx, |s, cx| s.want(info, "viewer", 90, cx));
+            }
+        }
+        if let Some((viewer, _)) = &self.viewer {
+            let _ = viewer.update(cx, |v, _, cx| {
+                v.phone_retrying = true;
+                cx.notify();
+            });
+        }
+        self.refresh_phones(cx);
+    }
+
+    /// Clear retry backoff for a configured remote phone, restart any active
+    /// stream without dropping subscribers, and scan immediately.
+    pub fn retry_remote_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        phone::remote::retry_endpoint(&id);
+        self.phone_streams.update(cx, |s, cx| {
+            s.retry(&id, cx);
+        });
+        if let Some((viewer, _)) = &self.viewer {
+            let _ = viewer.update(cx, |v, _, cx| {
+                v.phone_retrying = true;
+                cx.notify();
+            });
+        }
+        self.refresh_phones(cx);
+    }
+
+    /// Restart the local ADB server (`adb kill-server && adb start-server`)
+    /// from the Viewer's Android setup card and refresh phones immediately.
+    pub fn restart_adb(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async { phone::android::restart_server() })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Err(err) = res {
+                    if let Some(id) = shell.viewer_phone.clone() {
+                        shell.phone_refused(&id, "restart adb", err, cx);
+                    }
+                } else {
+                    shell.refresh_phones(cx);
                 }
             });
         })
@@ -5142,6 +5394,58 @@ impl Shell {
     /// back from Add Device. Closes its Viewer if open, detaches any live
     /// agent, stops streaming, and persists the removal.
     pub fn remove_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
+        if let Some(ep) = phone::remote::remove_endpoint_returning(&id) {
+            if self.viewer_open && self.viewer_phone.as_ref() == Some(&id) {
+                self.close_viewer(By::User, cx);
+            }
+            self.phone_streams.update(cx, |s, _| {
+                s.drop_phone(&id);
+            });
+            // Detach any live agent session, cancel pending access waiters,
+            // wake control waiters, and evict from `core.phones` immediately
+            // without persisting to `dismissed-phones`.
+            self.core.update(cx, |core, cx| {
+                let pending_reqs: Vec<u64> = core
+                    .phones
+                    .requests
+                    .iter()
+                    .filter(|r| r.phone_id == id)
+                    .map(|r| r.id)
+                    .collect();
+                for req_id in pending_reqs {
+                    core.cancel_phone_access(req_id, cx);
+                }
+                core.disconnect_phone(&id, true, cx);
+                core.wake_phone_control(&id, serde_json::json!({ "event": "disconnectedByUser" }));
+                core.phones.devices.remove(&id);
+                core.phones.kept.remove(&id);
+                core.phone_trees.remove(&id);
+                phone::disconnected(&id);
+                cx.notify();
+            });
+            if let Some((card, _)) = &self.device_card {
+                let _ = card.update(cx, |_, _, cx| cx.notify());
+            }
+            if self.peek_shown {
+                self.show_peek(cx);
+            }
+            self.sync_card(cx);
+            // Tear down the remote transport (`adb disconnect` / WDA tunnels)
+            // off the main thread BEFORE scanning phones so `adb devices -l`
+            // cannot resurrect a just-removed wireless Android.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        phone::remote::disconnect_remote(&ep);
+                    })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.refresh_phones(cx);
+                });
+            })
+            .detach();
+            return;
+        }
         let affected = self.core.update(cx, |core, cx| core.dismiss_phone(&id, cx));
         if self.viewer_open
             && self
@@ -5219,7 +5523,12 @@ impl Shell {
                 // Best-effort lift when the phone just went unavailable, without
                 // starting a new Takeover or flashing an error notice.
                 phone::enqueue_viewer_job(&id, move || {
-                    let _ = phone::dispatch_direct(&info, input);
+                    if let Err(err) = phone::dispatch_direct(&info, input) {
+                        log::debug!(
+                            "phone {}: best-effort lift after unavailable failed: {err}",
+                            info.id
+                        );
+                    }
                 });
                 return;
             }
@@ -5229,11 +5538,24 @@ impl Shell {
             }
             return;
         }
-        if info.platform == agent_screen_model::phone::PhonePlatform::IosSimulator
-            && matches!(input, phone::DirectInput::Scroll { .. })
-        {
+        if matches!(input, phone::DirectInput::Scroll { .. }) {
             let (tx, rx) = futures::channel::oneshot::channel();
             phone::enqueue_viewer_scroll(info, input, move |res| {
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(why)) = rx.await {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.phone_refused(&id, "pointer input", why, cx)
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+        if let phone::DirectInput::PointerDrag { x, y } = input {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            phone::enqueue_viewer_drag(info, x, y, move |res| {
                 let _ = tx.send(res);
             });
             cx.spawn(async move |this, cx| {
@@ -5441,11 +5763,14 @@ impl Shell {
             self.phone_unavailable(&info, cx);
             return;
         }
-        // Only capture an inline screenshot if no real-time push stream
-        // (`SCStream` / WDA MJPEG) is running AND the backend is non-Android
-        // (Android's fast raw framebuffer loop already refreshes continuously).
+        // Never attach an inline synchronous PNG screenshot while the Viewer
+        // is showing this phone (`stream.rs` already drives CoreMediaIO /
+        // MJPEG / scrcpy / SCStream, and inline WDA `/screenshot` serializes
+        // `testmanagerd` and stalls `FBMjpegServer` into 2–10s backoff).
+        let viewer_showing = self.viewer_open && self.viewer_phone.as_deref() == Some(id.as_str());
         let has_live = self.phone_streams.read(cx).has_live_stream(&id);
-        let needs_shot = !has_live
+        let needs_shot = !viewer_showing
+            && !has_live
             && !matches!(
                 info.platform,
                 agent_screen_model::phone::PhonePlatform::IphoneMirroring
@@ -5460,6 +5785,22 @@ impl Shell {
             _ => "gesture",
         };
         if !needs_shot {
+            if req.kind == ActionKind::Type
+                && let Some(text) = req.text.take()
+            {
+                let (tx, rx) = futures::channel::oneshot::channel();
+                phone::enqueue_viewer_type(info, text, false, move |res| {
+                    let _ = tx.send(res.map(|_| ()));
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Err(why)) = rx.await {
+                        let _ =
+                            this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx));
+                    }
+                })
+                .detach();
+                return;
+            }
             self.phone_viewer_job(id, what, cx, move || {
                 phone::perform(&info, &req).map(|_| ())
             });
@@ -5696,6 +6037,13 @@ impl Shell {
                     _ => 0,
                 };
                 permissions::PRETEND_OFF.store(bits, Ordering::Relaxed);
+                if surface == "pretend-clear"
+                    && let Some((viewer, _)) = self.viewer.clone()
+                {
+                    let _ = viewer.update(cx, |v, _, cx| {
+                        v.set_phone_stream_notice_preview(None, cx);
+                    });
+                }
                 let now = permissions::status();
                 self.check_permissions(now, None, cx);
             }
@@ -6147,7 +6495,7 @@ impl Shell {
                 self.apply_peek_effect(effect, cx);
                 self.refresh_phones(cx);
             }
-            "phone-viewer" => {
+            "phone-viewer" | "phone-viewer-camera-denied" | "phone-viewer-cmio-fallback" => {
                 let phone_id = match self.debug_phone.take() {
                     Some(id) if self.core.read(cx).phones.get(&id).is_some() => id,
                     Some(id) => return Err(format!("no connected phone {id}")),
@@ -6161,6 +6509,20 @@ impl Shell {
                         .ok_or("no connected phone")?,
                 };
                 self.open_phone_viewer(phone_id, None, cx);
+                let preview = match surface {
+                    "phone-viewer-camera-denied" => {
+                        Some(phone::stream::PhoneStreamNotice::CameraPermissionDenied)
+                    }
+                    "phone-viewer-cmio-fallback" => {
+                        Some(phone::stream::PhoneStreamNotice::CmioInUseByOtherApp)
+                    }
+                    _ => None,
+                };
+                if let Some((viewer, _)) = self.viewer.clone() {
+                    let _ = viewer.update(cx, |v, _, cx| {
+                        v.set_phone_stream_notice_preview(preview, cx);
+                    });
+                }
             }
             "phone-request" | "phone-card" => {
                 self.hide_peek(cx);

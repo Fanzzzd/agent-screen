@@ -11,10 +11,47 @@ use agent_screen_model::phone::{PhoneInfo, PhoneKey, PhonePlatform, iphone_mirro
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const APP_PATH: &str = "/System/Applications/iPhone Mirroring.app";
 const BUNDLE_ID: &str = "com.apple.ScreenContinuity";
+
+/// Backing pixel scale last observed from ScreenCaptureKit for a Mirroring
+/// window, so periodic `discover()` scans report `screen_size` in the same
+/// pixel space as `capture()` instead of resetting it back to 1x points.
+fn last_capture_scale() -> &'static Mutex<Option<(u32, f64)>> {
+    static SCALE: OnceLock<Mutex<Option<(u32, f64)>>> = OnceLock::new();
+    SCALE.get_or_init(|| Mutex::new(None))
+}
+
+fn cached_scale_for(window_id: u32) -> f64 {
+    last_capture_scale()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|(wid, _)| *wid == window_id)
+        .map_or(1.0, |(_, scale)| scale)
+}
+
+fn remember_scale_for(window_id: u32, scale: f64) {
+    if scale.is_finite() {
+        *last_capture_scale()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((window_id, scale.clamp(1.0, 4.0)));
+    }
+}
+
+fn scaled_screen_size(content: Rect, scale: f64) -> (u32, u32) {
+    let s = if scale.is_finite() {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    (
+        (content.width.max(1.0) * s).round().max(1.0) as u32,
+        (content.height.max(1.0) * s).round().max(1.0) as u32,
+    )
+}
 
 // macOS iPhone Mirroring pads its window with a 38 pt hover-titlebar strip at
 // the top and an 8 pt outer bezel margin on left/right/bottom (plus 1 pt AA
@@ -56,14 +93,43 @@ fn app_installed() -> bool {
     Path::new(APP_PATH).exists()
 }
 
+/// Whether macOS iPhone Mirroring is installed on this Mac (macOS 15+).
+pub fn is_installed() -> bool {
+    app_installed()
+}
+
+/// Launch `/System/Applications/iPhone Mirroring.app` when the user clicks
+/// Open iPhone Mirroring in Agent Screen's setup UI.
+pub fn open_app() -> Result<(), String> {
+    if !app_installed() {
+        return Err("iPhone Mirroring is not installed on this Mac.".into());
+    }
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-a", APP_PATH])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("could not open iPhone Mirroring: {e}"))?;
+    if !status.success() {
+        return Err(format!("open iPhone Mirroring failed ({status})"));
+    }
+    Ok(())
+}
+
+fn is_mirroring_window_bounds(bounds: Rect) -> bool {
+    let min_side = bounds.width.min(bounds.height);
+    let max_side = bounds.width.max(bounds.height);
+    min_side >= 180.0 && max_side >= 300.0
+}
+
 fn find_mirroring_window() -> Option<windows::Window> {
     let pids = crate::mac::app::running_pids(Path::new(APP_PATH));
     windows::all()
         .into_iter()
         .filter(|w| {
             w.layer == 0
-                && w.bounds.width >= 180.0
-                && w.bounds.height >= 300.0
+                && is_mirroring_window_bounds(w.bounds)
                 && (pids.contains(&w.target.pid)
                     || w.app == "iPhone Mirroring"
                     || w.app == "iPhone 镜像")
@@ -95,16 +161,14 @@ pub fn discover() -> Vec<PhoneInfo> {
             } else {
                 format!("iPhone Mirroring ({title})")
             };
+            let scale = cached_scale_for(win.target.window_id);
             vec![PhoneInfo {
                 id: iphone_mirroring_id("default"),
                 platform: PhonePlatform::IphoneMirroring,
                 name,
                 serial: BUNDLE_ID.to_string(),
                 os_version: None,
-                screen_size: (
-                    content.width.round().max(1.0) as u32,
-                    content.height.round().max(1.0) as u32,
-                ),
+                screen_size: scaled_screen_size(content, scale),
                 available: true,
                 status_note: None,
                 is_physical: true,
@@ -152,12 +216,14 @@ pub fn stream_window() -> Option<(u32, (f64, f64, f64, f64))> {
     ))
 }
 
-/// Capture the live iPhone Mirroring display region via ScreenCaptureKit.
+/// Capture the live iPhone Mirroring display region via ScreenCaptureKit as PNG.
 pub fn capture() -> Result<PhoneShot, String> {
     let win = require_window()?;
     let local = local_content_rect(win.bounds);
     let size = (local.width.max(1.0), local.height.max(1.0));
-    let shot = screenshot::window_region(win.target, local, size)?;
+    let shot = screenshot::window_region_png(win.target, local, size)?;
+    let observed_scale = shot.width as f64 / local.width.max(1.0);
+    remember_scale_for(win.target.window_id, observed_scale);
     Ok(PhoneShot {
         png: shot.data,
         width: shot.width as u32,
@@ -341,5 +407,37 @@ mod tests {
         assert_eq!(global.y, 1186.0);
         assert_eq!(global.width, 428.0);
         assert_eq!(global.height, 930.0);
+    }
+
+    #[test]
+    fn mirroring_window_bounds_accepts_portrait_and_landscape_and_rejects_chrome() {
+        assert!(is_mirroring_window_bounds(Rect::new(
+            0.0, 0.0, 446.0, 978.0
+        )));
+        assert!(is_mirroring_window_bounds(Rect::new(
+            0.0, 0.0, 600.0, 280.0
+        )));
+        assert!(!is_mirroring_window_bounds(Rect::new(
+            0.0, 0.0, 200.0, 150.0
+        )));
+        assert!(!is_mirroring_window_bounds(Rect::new(
+            0.0, 0.0, 400.0, 50.0
+        )));
+    }
+
+    #[test]
+    fn retina_scaled_capture_dimensions_map_identically_in_phone_to_window_point() {
+        let win = Rect::new(3010.0, 1147.0, 446.0, 978.0);
+        let local = local_content_rect(win);
+        let content = global_content_rect(win);
+        let s1x = scaled_screen_size(local, 1.0);
+        let s2x = scaled_screen_size(local, 2.0);
+        assert_eq!(s1x, (428, 930));
+        assert_eq!(s2x, (856, 1860));
+
+        let pt1x = window_input::phone_to_window_point((107.0, 232.5), s1x, content);
+        let pt2x = window_input::phone_to_window_point((214.0, 465.0), s2x, content);
+        assert!((pt1x.0 - pt2x.0).abs() < 1e-6);
+        assert!((pt1x.1 - pt2x.1).abs() < 1e-6);
     }
 }

@@ -128,6 +128,26 @@ impl PhoneInfo {
         let (w, h) = self.screen_size;
         (w.max(1) as f64, h.max(1) as f64)
     }
+
+    pub fn platform_label_en(&self) -> &'static str {
+        if self.platform == PhonePlatform::IosUsb
+            && crate::remote_phone::is_remote_ios_serial(&self.serial)
+        {
+            "iPhone (Remote)"
+        } else {
+            self.platform.display_name_en()
+        }
+    }
+
+    pub fn platform_label_zh(&self) -> &'static str {
+        if self.platform == PhonePlatform::IosUsb
+            && crate::remote_phone::is_remote_ios_serial(&self.serial)
+        {
+            "iPhone（远程）"
+        } else {
+            self.platform.display_name_zh()
+        }
+    }
 }
 
 /// Where the Agent Session last tapped or dragged on a phone, in screenshot pixels.
@@ -350,6 +370,7 @@ pub fn mirrored_usb<'a>(
         .copied()
         .filter(|p| {
             p.info.platform == PhonePlatform::IosUsb
+                && !crate::remote_phone::is_remote_ios_serial(&p.info.serial)
                 && !p
                     .info
                     .os_version
@@ -546,17 +567,31 @@ pub struct Phones {
     /// this app run, preserved across detach/unplug so an ended-display reply
     /// knows whether the calling session owned it in the current run.
     last_owner: BTreeMap<PhoneId, (String, u64)>,
+    /// Consecutive discovery scans where a previously connected phone was
+    /// absent, used by `sync_with_grace` so a momentary USB/ADB hiccup does
+    /// not slam the Viewer shut or drop a live session.
+    miss_counts: BTreeMap<PhoneId, u8>,
 }
 
 impl Phones {
     /// Merge a fresh discovery snapshot into the registry without losing live
     /// ownership, Takeover, or pointer state for phones that remain connected.
-    /// Phones that disappeared are removed (unless pinned for testing? No, callers
-    /// merge synthetic test phones into `discovered` before calling `sync`).
+    /// Phones missing from `discovered` are removed immediately.
     pub fn sync(&mut self, discovered: Vec<PhoneInfo>) -> Vec<PhoneId> {
+        self.sync_with_grace(discovered, 1)
+    }
+
+    /// Merge a fresh discovery snapshot while giving non-dismissed devices up
+    /// to `max_misses - 1` transient scan misses (marked `available = false`
+    /// while preserving ownership, Takeover, and Viewer state) before evicting
+    /// them on miss `max_misses`. `max_misses <= 1` behaves identically to
+    /// `sync()`.
+    pub fn sync_with_grace(&mut self, discovered: Vec<PhoneInfo>, max_misses: u8) -> Vec<PhoneId> {
+        let max_misses = max_misses.max(1);
         let mut seen = BTreeSet::new();
         for info in discovered {
             seen.insert(info.id.clone());
+            self.miss_counts.remove(&info.id);
             if let Some(existing) = self.devices.get_mut(&info.id) {
                 let preserved_size = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
                     info.screen_size
@@ -572,16 +607,37 @@ impl Phones {
                     .insert(info.id.clone(), PhoneSession::new(info));
             }
         }
-        let gone: Vec<PhoneId> = self
+        let missing: Vec<PhoneId> = self
             .devices
             .keys()
             .filter(|id| !seen.contains(*id))
             .cloned()
             .collect();
+        let mut gone = Vec::new();
+        for id in missing {
+            // Dismissed devices leave immediately so offline-restore and
+            // twin-propagation state stay exact.
+            if self.dismissed.contains(&id) || max_misses == 1 {
+                gone.push(id);
+                continue;
+            }
+            let misses = self.miss_counts.entry(id.clone()).or_insert(0);
+            *misses = misses.saturating_add(1);
+            if *misses >= max_misses {
+                gone.push(id);
+            } else if let Some(session) = self.devices.get_mut(&id) {
+                session.info.available = false;
+                session.info.status_note =
+                    Some("Device temporarily unreachable; reconnecting…".into());
+            }
+        }
         for id in &gone {
             self.devices.remove(id);
+            self.miss_counts.remove(id);
             self.requests.retain(|r| &r.phone_id != id);
         }
+        self.miss_counts
+            .retain(|id, _| self.devices.contains_key(id));
         // Backfill device-name metadata ONLY for IDs loaded from a legacy array
         // JSON file (never for an explicit dismissal of an unnamed Mirroring
         // window, which must not later bind to whichever iPhone Mirroring opens).
@@ -975,6 +1031,7 @@ impl Phones {
                 self.restored_mirroring_seq.remove(&name);
             }
             self.note_dismissed_name(pid);
+            self.miss_counts.remove(pid);
             self.detach(pid, true);
             self.requests.retain(|r| r.phone_id != *pid);
         }
@@ -1869,8 +1926,15 @@ pub fn classify_gesture(
     }
 }
 
-/// Translate a high-level scroll intent (`direction`, `amount` 1..10) into a
-/// touch swipe `((x1, y1), (x2, y2), duration_ms)` in screenshot pixels.
+/// Clamp a Viewer drag swipe duration for physical/remote iOS WDA so releasing
+/// a mouse drag executes snappily after pointer release.
+pub fn viewer_wda_swipe_duration_ms(held_ms: u32) -> u32 {
+    held_ms.clamp(60, 150)
+}
+
+/// Translate a high-level scroll intent (`direction`, `amount` 1..=10) into a
+/// crisp touch flick `((x1, y1), (x2, y2), duration_ms)` in screenshot pixels
+/// (`80..=160 ms` so native iOS/Android scroll physics handles deceleration).
 ///
 /// Scrolling *down* reveals lower content, so the finger moves *up* (`y2 < y1`).
 pub fn scroll_to_swipe(
@@ -1882,7 +1946,8 @@ pub fn scroll_to_swipe(
     let w = screen_size.0.max(1) as f64;
     let h = screen_size.1.max(1) as f64;
     let (cx, cy) = origin.unwrap_or((w * 0.5, h * 0.5));
-    let factor = (amount.clamp(1, 10) as f64) / 5.0; // 0.2 .. 2.0
+    let clamped = amount.clamp(1, 10);
+    let factor = (clamped as f64) / 5.0; // 0.2 .. 2.0
     let span_y = (h * 0.25 * factor).clamp(h * 0.10, h * 0.72);
     let span_x = (w * 0.28 * factor).clamp(w * 0.12, w * 0.76);
     let mx = (w * 0.05).max(8.0);
@@ -1908,7 +1973,7 @@ pub fn scroll_to_swipe(
             (clamp_x(cx + span_x * 0.5), clamp_y(cy)),
         ),
     };
-    let duration = (220 + (amount.clamp(1, 10) as u64) * 25).clamp(220, 500);
+    let duration = (80 + ((clamped - 1) as u64) * 9).clamp(80, 160);
     ((x1.round(), y1.round()), (x2.round(), y2.round()), duration)
 }
 
@@ -2404,6 +2469,148 @@ fn is_android_class(s: &str) -> bool {
         })
 }
 
+/// Where an `adb` binary came from. System/user `adb` takes precedence over
+/// the app's bundled copy so Agent Screen shares the user's running port-5037
+/// daemon (Android Studio / Homebrew) without killing it on a version mismatch,
+/// while users without `adb` installed use the bundled copy seamlessly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdbSource {
+    Env,
+    System,
+    Bundled,
+    DevTarget,
+}
+
+impl AdbSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::System => "system",
+            Self::Bundled => "bundled",
+            Self::DevTarget => "dev_target",
+        }
+    }
+}
+
+/// Whether `exe_path` points to a binary inside a macOS `.app` bundle
+/// (`.../Contents/MacOS/<exe>`), where a bundled sibling `adb` / resource
+/// helper is expected to exist.
+pub fn is_app_bundle_exe_path(exe_path: &str) -> bool {
+    let lower = exe_path.to_ascii_lowercase();
+    lower.contains(".app/contents/macos/")
+}
+
+/// Build an actionable warning when an explicit `ADB` override or a macOS
+/// `.app` bundle's bundled `adb` is missing or unusable, naming the fallback
+/// candidate that was selected (if any). Returns `None` when resolution is
+/// healthy (including bare `cargo run` / `cargo test` outside an `.app`).
+pub fn adb_resolution_warning(
+    env_error: Option<(&str, &str)>,
+    bundled_error: Option<(&str, &str)>,
+    selected: Option<(AdbSource, &str)>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some((path, reason)) = env_error {
+        parts.push(format!("ADB override {path:?} is unusable ({reason})"));
+    }
+    if let Some((path, reason)) = bundled_error {
+        parts.push(format!("bundled adb at {path:?} is unusable ({reason})"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let fallback = match selected {
+        Some((src, path)) => format!("falling back to {} adb at {path:?}", src.as_str()),
+        None => "no working adb binary found".to_string(),
+    };
+    Some(format!("adb: {}; {fallback}", parts.join("; ")))
+}
+
+/// Extract an ADB port-5037 server version conflict line from `adb` stdout/stderr
+/// (for example `adb server version (40) doesn't match this client (41); killing...`).
+pub fn adb_server_version_mismatch_line(stdout: &str, stderr: &str) -> Option<String> {
+    for stream in [stderr, stdout] {
+        for line in stream.lines() {
+            let trimmed = line.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("adb server version") && lower.contains("doesn't match") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Whether an `adb` error indicates a transport, daemon, or device-availability
+/// failure where retrying an alternate on-device command (such as raw
+/// `screencap` or temp-file `uiautomator dump`) would only double latency and
+/// mask the root cause.
+pub fn is_adb_transport_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("adb not found")
+        || lower.contains("failed to start adb")
+        || lower.contains("device offline")
+        || lower.contains("device unauthorized")
+        || lower.contains("device still authorizing")
+        || lower.contains("not found") && lower.contains("device")
+        || lower.contains("no devices/emulators found")
+        || lower.contains("insufficient permissions")
+        || lower.contains("cannot connect to daemon")
+        || lower.contains("failed to check server version")
+        || lower.contains("closed") && lower.contains("protocol fault")
+}
+
+/// Whether an `adb disconnect` error merely means the wireless target was
+/// already disconnected.
+pub fn is_adb_not_connected_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no such device")
+}
+
+/// Pick the best existing `adb` candidate in priority order: explicit `ADB`
+/// env override, existing system/SDK install, bundled binary inside
+/// `Agent Screen.app`, then dev `target/` fallback.
+pub fn select_adb_candidate<T>(candidates: &[(AdbSource, Option<T>)]) -> Option<(AdbSource, &T)> {
+    for priority in [
+        AdbSource::Env,
+        AdbSource::System,
+        AdbSource::Bundled,
+        AdbSource::DevTarget,
+    ] {
+        if let Some((_, Some(val))) = candidates
+            .iter()
+            .find(|(src, opt)| *src == priority && opt.is_some())
+        {
+            return Some((priority, val));
+        }
+    }
+    None
+}
+
+/// Structured Android setup blocker parsed from a device's `status_note` so
+/// the Viewer can show state-specific guidance and one-click recovery actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AndroidSetupKind {
+    Unauthorized,
+    Offline,
+    Other,
+}
+
+pub fn classify_android_setup(status_note: Option<&str>) -> AndroidSetupKind {
+    let Some(note) = status_note else {
+        return AndroidSetupKind::Other;
+    };
+    let lower = note.to_ascii_lowercase();
+    if lower.contains("usb debugging") || lower.contains("unauthorized") {
+        AndroidSetupKind::Unauthorized
+    } else if lower.contains("offline") {
+        AndroidSetupKind::Offline
+    } else {
+        AndroidSetupKind::Other
+    }
+}
+
 /// Validate an Android `launch_app` target: a package name (`com.example.app`)
 /// or a component (`com.example.app/.MainActivity`). Anything else is refused
 /// before it reaches the phone's shell.
@@ -2504,8 +2711,9 @@ pub fn wda_type_timeout(char_count: usize) -> std::time::Duration {
 
 /// Longest side of an iPhone USB MJPEG frame for Peek and the cards.
 pub const MJPEG_PEEK_DIM: u32 = 420;
-/// Longest side of an iPhone USB MJPEG frame for the Viewer.
-pub const MJPEG_VIEWER_DIM: u32 = 1080;
+/// Longest side of an iPhone USB MJPEG frame for the Viewer (covers 50% scaled
+/// iPhone 16 Pro Max `660x1434` at 1:1 with zero extra rescale).
+pub const MJPEG_VIEWER_DIM: u32 = 1440;
 
 pub fn mjpeg_max_dim(is_viewer: bool) -> u32 {
     if is_viewer {
@@ -2516,23 +2724,24 @@ pub fn mjpeg_max_dim(is_viewer: bool) -> u32 {
 }
 
 /// What the stream supervisor does with an iPhone USB MJPEG transport.
+///
+/// Peek <-> Viewer size changes update `max_dim` atomically in place without
+/// tearing down or reconnecting the MJPEG socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MjpegAction {
     /// Leave the transport (or the polling fallback) as it is.
     Keep,
     /// No transport: start one at `max_dim`.
     Start { max_dim: u32 },
-    /// Healthy transport at the wrong size (Peek <-> Viewer): replace it at
-    /// once, with no failure back-off.
-    Restart { max_dim: u32 },
-    /// The MJPEG thread exited: drop the transport and back off before the
+    /// The MJPEG worker exited: drop the transport and back off before the
     /// next start, so a dead port 9100 isn't hammered.
     CleanupAndBackoff,
 }
 
-/// Decide the MJPEG transport's next step. `running_dim` is the size of the
-/// installed transport, `thread_ended` whether its thread has exited, and
-/// `backoff_elapsed` whether the last failure is old enough to retry.
+/// Decide the MJPEG transport's next step. `running_dim` is the current decode
+/// cap of the installed transport (if any), `thread_ended` whether its worker
+/// has exited, and `backoff_elapsed` whether the last failure is old enough to
+/// retry.
 pub fn mjpeg_action(
     running_dim: Option<u32>,
     thread_ended: bool,
@@ -2541,9 +2750,6 @@ pub fn mjpeg_action(
 ) -> MjpegAction {
     match running_dim {
         Some(_) if thread_ended => MjpegAction::CleanupAndBackoff,
-        Some(dim) if dim != desired_dim => MjpegAction::Restart {
-            max_dim: desired_dim,
-        },
         Some(_) => MjpegAction::Keep,
         None if backoff_elapsed => MjpegAction::Start {
             max_dim: desired_dim,
@@ -2684,28 +2890,28 @@ mod tests {
     #[test]
     fn mjpeg_cold_start_uses_the_surface_size() {
         assert_eq!(mjpeg_max_dim(false), 420);
-        assert_eq!(mjpeg_max_dim(true), 1080);
+        assert_eq!(mjpeg_max_dim(true), 1440);
         assert_eq!(
             mjpeg_action(None, false, 420, true),
             MjpegAction::Start { max_dim: 420 }
         );
         assert_eq!(
-            mjpeg_action(None, false, 1080, true),
-            MjpegAction::Start { max_dim: 1080 }
+            mjpeg_action(None, false, 1440, true),
+            MjpegAction::Start { max_dim: 1440 }
         );
         assert_eq!(mjpeg_action(None, false, 420, false), MjpegAction::Keep);
     }
 
     #[test]
-    fn mjpeg_resizes_at_once_between_peek_and_viewer() {
-        // Even inside a failure back-off window, a size change is not a failure.
+    fn mjpeg_keeps_connection_across_peek_and_viewer_size_changes() {
+        // Peek <-> Viewer switches update AtomicU32 max_dim in place without reconnecting.
         assert_eq!(
-            mjpeg_action(Some(420), false, 1080, false),
-            MjpegAction::Restart { max_dim: 1080 }
+            mjpeg_action(Some(420), false, 1440, false),
+            MjpegAction::Keep
         );
         assert_eq!(
-            mjpeg_action(Some(1080), false, 420, false),
-            MjpegAction::Restart { max_dim: 420 }
+            mjpeg_action(Some(1440), false, 420, true),
+            MjpegAction::Keep
         );
     }
 
@@ -2716,7 +2922,7 @@ mod tests {
             MjpegAction::CleanupAndBackoff
         );
         assert_eq!(
-            mjpeg_action(Some(420), true, 1080, true),
+            mjpeg_action(Some(420), true, 1440, true),
             MjpegAction::CleanupAndBackoff
         );
         assert_eq!(mjpeg_action(None, false, 420, false), MjpegAction::Keep);
@@ -2730,9 +2936,43 @@ mod tests {
     fn mjpeg_healthy_transport_is_kept() {
         assert_eq!(mjpeg_action(Some(420), false, 420, true), MjpegAction::Keep);
         assert_eq!(
-            mjpeg_action(Some(1080), false, 1080, false),
+            mjpeg_action(Some(1440), false, 1440, false),
             MjpegAction::Keep
         );
+    }
+
+    #[test]
+    fn viewer_wda_swipe_duration_clamps_to_responsive_bounds() {
+        assert_eq!(viewer_wda_swipe_duration_ms(0), 60);
+        assert_eq!(viewer_wda_swipe_duration_ms(45), 60);
+        assert_eq!(viewer_wda_swipe_duration_ms(60), 60);
+        assert_eq!(viewer_wda_swipe_duration_ms(110), 110);
+        assert_eq!(viewer_wda_swipe_duration_ms(150), 150);
+        assert_eq!(viewer_wda_swipe_duration_ms(1450), 150);
+
+        let ((dx1, dy1), (dx2, dy2), d_min) =
+            scroll_to_swipe(None, ScrollDirection::Down, 1, (1179, 2556));
+        assert_eq!(dx1, dx2);
+        assert!(dy2 < dy1, "scroll down moves finger up");
+        assert_eq!(d_min, 80);
+
+        let ((ux1, uy1), (ux2, uy2), d_max) =
+            scroll_to_swipe(None, ScrollDirection::Up, 99, (1179, 2556));
+        assert_eq!(ux1, ux2);
+        assert!(uy2 > uy1, "scroll up moves finger down");
+        assert_eq!(d_max, 160);
+
+        let ((rx1, ry1), (rx2, ry2), d_right) =
+            scroll_to_swipe(None, ScrollDirection::Right, 3, (1179, 2556));
+        assert_eq!(ry1, ry2);
+        assert!(rx2 < rx1, "scroll right moves finger left");
+        assert!((80..=160).contains(&d_right), "got {d_right}ms");
+
+        let ((lx1, ly1), (lx2, ly2), d_left) =
+            scroll_to_swipe(None, ScrollDirection::Left, 3, (1179, 2556));
+        assert_eq!(ly1, ly2);
+        assert!(lx2 > lx1, "scroll left moves finger right");
+        assert!((80..=160).contains(&d_left), "got {d_left}ms");
     }
 
     #[test]
@@ -2950,6 +3190,19 @@ mod tests {
         let mut ipad = session("ios-usb:i", "iPad", PhonePlatform::IosUsb, false);
         ipad.info.os_version = Some("iPadOS 18.1".into());
         assert_eq!(shown_ids(&registry(&[&ipad, &mirror])).len(), 2);
+        // Remote WDA iPhones never pair with local iPhone Mirroring or break USB pairing.
+        let mut remote = session(
+            "ios-usb:remote://10.223.179.181:8100",
+            "iphone (EraMesh)",
+            PhonePlatform::IosUsb,
+            true,
+        );
+        remote.info.serial = "remote://10.223.179.181:8100".into();
+        assert_eq!(remote.info.platform_label_en(), "iPhone (Remote)");
+        assert_eq!(
+            shown_ids(&registry(&[&b, &remote, &mirror])),
+            ["ios-mirror:default", "ios-usb:remote://10.223.179.181:8100"]
+        );
         // Android and simulators never pair.
         let sim = session("ios-sim:s", "iPhone 16", PhonePlatform::IosSimulator, true);
         assert_eq!(shown_ids(&registry(&[&sim, &mirror])).len(), 2);
@@ -3228,6 +3481,59 @@ mod tests {
         let ((x1, y1), (x2, y2), _) = scroll_to_swipe(None, ScrollDirection::Up, 5, (1080, 2400));
         assert_eq!(x1, x2);
         assert!(y2 > y1, "scroll up moves finger down");
+    }
+
+    #[test]
+    fn adb_candidate_prefers_env_then_system_then_bundled() {
+        let all = [
+            (
+                AdbSource::Bundled,
+                Some("/Applications/Agent Screen.app/Contents/MacOS/adb"),
+            ),
+            (AdbSource::System, Some("/opt/homebrew/bin/adb")),
+            (AdbSource::Env, Some("/custom/adb")),
+        ];
+        assert_eq!(
+            select_adb_candidate(&all),
+            Some((AdbSource::Env, &"/custom/adb"))
+        );
+
+        let sys_and_bundled = [
+            (AdbSource::Env, None),
+            (AdbSource::Bundled, Some("/app/adb")),
+            (AdbSource::System, Some("/opt/homebrew/bin/adb")),
+        ];
+        assert_eq!(
+            select_adb_candidate(&sys_and_bundled),
+            Some((AdbSource::System, &"/opt/homebrew/bin/adb"))
+        );
+
+        let bundled_only = [
+            (AdbSource::Env, None),
+            (AdbSource::System, None),
+            (AdbSource::Bundled, Some("/app/adb")),
+        ];
+        assert_eq!(
+            select_adb_candidate(&bundled_only),
+            Some((AdbSource::Bundled, &"/app/adb"))
+        );
+    }
+
+    #[test]
+    fn android_setup_kind_distinguishes_unauthorized_and_offline() {
+        assert_eq!(
+            classify_android_setup(Some(
+                "Unlock the Android device and accept the USB debugging prompt."
+            )),
+            AndroidSetupKind::Unauthorized
+        );
+        assert_eq!(
+            classify_android_setup(Some(
+                "Android device is offline; reconnect USB or restart adb."
+            )),
+            AndroidSetupKind::Offline
+        );
+        assert_eq!(classify_android_setup(None), AndroidSetupKind::Other);
     }
 
     #[test]
@@ -4395,5 +4701,205 @@ mod tests {
         let p = phones.get(&info.id).unwrap();
         assert_eq!(p.purpose, None);
         assert_eq!(p.expect_secs, None);
+    }
+
+    #[test]
+    fn adb_selection_prefers_env_then_system_then_bundled_then_dev() {
+        let all = [
+            (AdbSource::Bundled, Some("/app/Contents/MacOS/adb")),
+            (AdbSource::System, Some("/opt/homebrew/bin/adb")),
+            (AdbSource::DevTarget, Some("/repo/target/adb")),
+            (AdbSource::Env, Some("/custom/adb")),
+        ];
+        assert_eq!(
+            select_adb_candidate(&all),
+            Some((AdbSource::Env, &"/custom/adb"))
+        );
+
+        let system_and_bundled = [
+            (AdbSource::Env, None),
+            (AdbSource::Bundled, Some("/app/Contents/MacOS/adb")),
+            (AdbSource::System, Some("/opt/homebrew/bin/adb")),
+        ];
+        assert_eq!(
+            select_adb_candidate(&system_and_bundled),
+            Some((AdbSource::System, &"/opt/homebrew/bin/adb"))
+        );
+
+        let bundled_only = [
+            (AdbSource::Env, None),
+            (AdbSource::System, None),
+            (AdbSource::Bundled, Some("/app/Contents/MacOS/adb")),
+            (AdbSource::DevTarget, Some("/repo/target/adb")),
+        ];
+        assert_eq!(
+            select_adb_candidate(&bundled_only),
+            Some((AdbSource::Bundled, &"/app/Contents/MacOS/adb"))
+        );
+    }
+
+    #[test]
+    fn android_setup_classifies_unauthorized_offline_and_other() {
+        assert_eq!(
+            classify_android_setup(Some(
+                "Unlock the Android device and accept the USB debugging prompt."
+            )),
+            AndroidSetupKind::Unauthorized
+        );
+        assert_eq!(
+            classify_android_setup(Some(
+                "Android device is offline; reconnect USB or restart adb."
+            )),
+            AndroidSetupKind::Offline
+        );
+        assert_eq!(classify_android_setup(None), AndroidSetupKind::Other);
+    }
+
+    #[test]
+    fn sync_with_grace_holds_transient_misses_and_evicts_on_limit() {
+        let mut phones = Phones::default();
+        let info = PhoneInfo {
+            id: android_id("SER1"),
+            platform: PhonePlatform::Android,
+            name: "Pixel".into(),
+            serial: "SER1".into(),
+            os_version: Some("15".into()),
+            screen_size: (1080, 2400),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
+        assert!(
+            phones
+                .attach(&info.id, owner("sess-1", "Claude", 1), None)
+                .is_ok()
+        );
+        assert!(phones.begin_takeover(&info.id));
+
+        // Miss #1 and #2: preserved with available=false, owner & takeover intact.
+        assert!(phones.sync_with_grace(vec![], 3).is_empty());
+        let s1 = phones.get(&info.id).expect("kept on miss 1");
+        assert!(!s1.info.available);
+        assert!(s1.is_live());
+        assert!(s1.takeover);
+
+        assert!(phones.sync_with_grace(vec![], 3).is_empty());
+        let s2 = phones.get(&info.id).expect("kept on miss 2");
+        assert!(!s2.info.available);
+        assert!(s2.is_live());
+
+        // Recovery before miss #3 restores availability and resets miss counter.
+        assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
+        let recovered = phones.get(&info.id).expect("recovered");
+        assert!(recovered.info.available);
+        assert!(recovered.info.status_note.is_none());
+        assert!(recovered.is_live());
+        assert!(recovered.takeover);
+
+        // Fresh 3 consecutive misses now evict on the 3rd miss.
+        assert!(phones.sync_with_grace(vec![], 3).is_empty());
+        assert!(phones.sync_with_grace(vec![], 3).is_empty());
+        assert_eq!(phones.sync_with_grace(vec![], 3), vec![info.id.clone()]);
+        assert!(phones.get(&info.id).is_none());
+    }
+
+    #[test]
+    fn sync_with_grace_evicts_dismissed_phone_immediately_when_absent() {
+        let mut phones = Phones::default();
+        let info = PhoneInfo {
+            id: ios_usb_id("UDID-1"),
+            platform: PhonePlatform::IosUsb,
+            name: "iPhone".into(),
+            serial: "UDID-1".into(),
+            os_version: Some("18.2".into()),
+            screen_size: (1179, 2556),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        phones.sync_with_grace(vec![info.clone()], 3);
+        phones.dismiss(&info.id);
+        assert_eq!(phones.sync_with_grace(vec![], 3), vec![info.id.clone()]);
+        assert!(phones.get(&info.id).is_none());
+    }
+
+    #[test]
+    fn adb_resolution_warning_flags_broken_bundle_and_env_override() {
+        assert!(is_app_bundle_exe_path(
+            "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
+        ));
+        assert!(!is_app_bundle_exe_path(
+            "/Users/dev/repo/target/debug/AgentScreen"
+        ));
+
+        assert_eq!(
+            adb_resolution_warning(None, None, Some((AdbSource::Bundled, "/app/adb"))),
+            None
+        );
+
+        let bundle_fallback = adb_resolution_warning(
+            None,
+            Some((
+                "/Applications/Agent Screen.app/Contents/MacOS/adb",
+                "not found",
+            )),
+            Some((AdbSource::System, "/opt/homebrew/bin/adb")),
+        )
+        .expect("missing bundled adb must warn");
+        assert!(bundle_fallback.contains("bundled adb"));
+        assert!(bundle_fallback.contains("not found"));
+        assert!(bundle_fallback.contains("falling back to system adb"));
+        assert!(bundle_fallback.contains("/opt/homebrew/bin/adb"));
+
+        let env_and_none = adb_resolution_warning(Some(("/bad/adb", "not executable")), None, None)
+            .expect("invalid ADB override must warn");
+        assert!(env_and_none.contains("ADB override"));
+        assert!(env_and_none.contains("no working adb binary found"));
+    }
+
+    #[test]
+    fn adb_error_classifiers_detect_version_mismatch_transport_and_disconnect() {
+        assert_eq!(
+            adb_server_version_mismatch_line(
+                "",
+                "adb server version (40) doesn't match this client (41); killing...\n* daemon started successfully\n"
+            )
+            .as_deref(),
+            Some("adb server version (40) doesn't match this client (41); killing...")
+        );
+        assert_eq!(
+            adb_server_version_mismatch_line("List of devices attached\n", ""),
+            None
+        );
+
+        for err in [
+            "adb timed out after 8s",
+            "error: device 'SER1' not found",
+            "error: device offline",
+            "error: device unauthorized.",
+            "failed to start adb: Permission denied",
+            "cannot connect to daemon at tcp:5037: Connection refused",
+        ] {
+            assert!(
+                is_adb_transport_error(err),
+                "expected transport error: {err}"
+            );
+        }
+        for non_transport in [
+            "android screencap did not return a valid PNG",
+            "ERROR: could not get idle state.",
+            "uiautomator: not found",
+        ] {
+            assert!(
+                !is_adb_transport_error(non_transport),
+                "unexpected transport classification: {non_transport}"
+            );
+        }
+
+        assert!(is_adb_not_connected_error(
+            "error: no such device '10.0.0.2:5555'"
+        ));
+        assert!(!is_adb_not_connected_error("adb timed out after 5s"));
     }
 }

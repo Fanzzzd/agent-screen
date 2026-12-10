@@ -6,8 +6,8 @@
 //! and input lands in a few milliseconds instead of an `adb shell input`
 //! process per event.
 
-use super::{ActionKind, ActionRequest, DirectInput, android};
-use agent_screen_model::phone::{PhoneInfo, PhoneKey, scroll_to_swipe};
+use super::{ActionKind, ActionRequest, DirectInput, WarnThrottle, android};
+use agent_screen_model::phone::{PhoneInfo, PhoneKey, is_app_bundle_exe_path, scroll_to_swipe};
 use agent_screen_model::scrcpy::{
     self as proto, CODEC_H264, DEVICE_NAME_LEN, HEADER_LEN, Header, KeyAction, Position,
     TouchAction,
@@ -19,12 +19,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,31 +32,67 @@ use std::time::{Duration, Instant};
 pub const DEVICE_JAR: &str = "/data/local/tmp/agent-screen-scrcpy-server.jar";
 /// The stream's longest side, as the polling path's frames had it.
 const MAX_SIZE: u32 = 1080;
-const BIT_RATE: u32 = 4_000_000;
-/// How long `app_process` may take to boot and listen.
-const CONNECT_DEADLINE: Duration = Duration::from_secs(6);
+const BIT_RATE: u32 = 8_000_000;
+/// How long `app_process` may take to boot and listen (including high-latency links).
+const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 /// A packet larger than this is a broken stream, not a frame.
 const MAX_PACKET: u32 = 16 * 1024 * 1024;
 /// Touch moves of a swipe, one per 60 Hz frame.
 const SWIPE_STEP_MS: u64 = 16;
 /// Bound every control socket write so a wedged peer never hangs input or teardown.
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Wait ceiling for `ACK_CLIPBOARD` after sending `SET_CLIPBOARD(paste = true)`.
+const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Inter-chunk settle delay after `ACK_CLIPBOARD` so Android's async
+/// `KEYCODE_PASTE` finishes before the next chunk overwrites the clipboard.
+const CLIPBOARD_CHUNK_SETTLE: Duration = Duration::from_millis(80);
+/// Distinct finger pointer IDs so concurrent direct Viewer touches and sleeping
+/// agent gestures never collide in `scrcpy-server`'s `PointersState`.
+const POINTER_ID_AGENT_FINGER: u64 = proto::POINTER_ID_GENERIC_FINGER;
+const POINTER_ID_DIRECT_FINGER: u64 = proto::POINTER_ID_VIRTUAL_FINGER;
 /// Consecutive H.264 setup/decode failures before ending the session so the
 /// supervisor falls back to screenshot polling and retries cleanly.
 const MAX_DECODE_ERRORS: u32 = 15;
 
+fn warn_throttle() -> &'static WarnThrottle {
+    static THROTTLE: OnceLock<WarnThrottle> = OnceLock::new();
+    THROTTLE.get_or_init(|| WarnThrottle::new(Duration::from_secs(30)))
+}
+
 /// The server file, from `AGENTSCREEN_SCRCPY_SERVER`, the app bundle's
 /// resources, or the workspace's `target/` for bare `cargo run`.
 pub fn server_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("AGENTSCREEN_SCRCPY_SERVER").map(PathBuf::from)
-        && p.is_file()
-    {
-        return Some(p);
+    if let Some(raw) = std::env::var_os("AGENTSCREEN_SCRCPY_SERVER").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if p.is_file() {
+            warn_throttle().clear("scrcpy-env-path");
+            return Some(p);
+        }
+        warn_throttle().warn(
+            "scrcpy-env-path",
+            &format!(
+                "scrcpy: AGENTSCREEN_SCRCPY_SERVER={} does not exist; falling back to bundled server",
+                p.display()
+            ),
+        );
     }
+    let in_bundle = objc2_foundation::NSBundle::mainBundle()
+        .executablePath()
+        .is_some_and(|e| is_app_bundle_exe_path(&e.to_string()));
     if let Some(dir) = objc2_foundation::NSBundle::mainBundle().resourcePath() {
         let p = PathBuf::from(dir.to_string()).join("scrcpy-server");
         if p.is_file() {
+            warn_throttle().clear("scrcpy-bundled-path");
             return Some(p);
+        }
+        if in_bundle {
+            warn_throttle().warn(
+                "scrcpy-bundled-path",
+                &format!(
+                    "scrcpy: bundled scrcpy-server missing at {}; falling back to dev target",
+                    p.display()
+                ),
+            );
         }
     }
     let dev = PathBuf::from(concat!(
@@ -123,7 +159,7 @@ impl Decoder {
             ASVideoDecoderDecodeAvcc(self.0.as_ptr(), avcc.as_ptr(), avcc.len(), &mut status)
         };
         let frame = (!raw.is_null()).then(|| unsafe { CVPixelBuffer::wrap_under_create_rule(raw) });
-        if status != 0 && frame.is_none() {
+        if status != 0 {
             return Err(status);
         }
         Ok(frame)
@@ -138,21 +174,105 @@ impl Drop for Decoder {
 
 // MARK: Control
 
+#[derive(Default)]
+struct AckState {
+    acked: Option<u64>,
+    closed: bool,
+}
+
+/// Synchronizes `SET_CLIPBOARD` paste chunks against server `ACK_CLIPBOARD`
+/// device messages (mirroring scrcpy's `sc_acksync`).
+struct AckSync {
+    state: Mutex<AckState>,
+    cv: Condvar,
+}
+
+impl AckSync {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AckState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn ack(&self, seq: u64) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.acked = Some(g.acked.map_or(seq, |prev| prev.max(seq)));
+        self.cv.notify_all();
+    }
+
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, seq: u64, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if g.acked.is_some_and(|a| a >= seq) {
+                return Ok(());
+            }
+            if g.closed {
+                return Err("scrcpy control socket closed while waiting for clipboard ack".into());
+            }
+            let Some(rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(format!("timed out waiting for scrcpy clipboard ack {seq}"));
+            };
+            let (next_g, wait_res) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+            if wait_res.timed_out() && !g.acked.is_some_and(|a| a >= seq) {
+                if g.closed {
+                    return Err(
+                        "scrcpy control socket closed while waiting for clipboard ack".into(),
+                    );
+                }
+                return Err(format!("timed out waiting for scrcpy clipboard ack {seq}"));
+            }
+        }
+    }
+}
+
 /// The input half of a live session: messages go straight to the server.
 pub struct Control {
     serial: String,
     socket: Mutex<TcpStream>,
     video_size: Mutex<(u32, u32)>,
     alive: AtomicBool,
+    clipboard_seq: AtomicU64,
+    ack_sync: AckSync,
 }
 
 impl Control {
+    fn new(serial: String, socket: TcpStream, video_size: (u32, u32)) -> Self {
+        Self {
+            serial,
+            socket: Mutex::new(socket),
+            video_size: Mutex::new(video_size),
+            alive: AtomicBool::new(true),
+            clipboard_seq: AtomicU64::new(0),
+            ack_sync: AckSync::new(),
+        }
+    }
+
     fn set_video_size(&self, size: (u32, u32)) {
         *self.video_size.lock().unwrap_or_else(|e| e.into_inner()) = size;
     }
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    fn mark_dead(&self) {
+        self.alive.store(false, Ordering::Release);
+        self.ack_sync.close();
     }
 
     /// Ask for a fresh config packet and key frame.
@@ -171,8 +291,15 @@ impl Control {
             return Err("the scrcpy session ended".into());
         }
         write(&mut socket, msg).map_err(|e| {
-            self.alive.store(false, Ordering::Release);
-            let _ = socket.shutdown(Shutdown::Both);
+            self.mark_dead();
+            if let Err(shut_err) = socket.shutdown(Shutdown::Both)
+                && shut_err.kind() != std::io::ErrorKind::NotConnected
+            {
+                log::debug!(
+                    "scrcpy: control socket shutdown after write failure on {}: {shut_err}",
+                    self.serial
+                );
+            }
             format!("scrcpy control socket of {}: {e}", self.serial)
         })
     }
@@ -191,6 +318,18 @@ impl Wire for Control {
     fn video_size(&self) -> (u32, u32) {
         *self.video_size.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn next_clipboard_seq(&self) -> u64 {
+        self.clipboard_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn wait_clipboard_ack(&self, seq: u64) -> Result<(), String> {
+        self.ack_sync.wait(seq, CLIPBOARD_ACK_TIMEOUT)
+    }
+
+    fn clipboard_settle(&self) -> Duration {
+        CLIPBOARD_CHUNK_SETTLE
+    }
 }
 
 /// Where control messages go: a live session's socket, or one action's
@@ -203,18 +342,49 @@ trait Wire {
     /// The frame size the server streams now; touches must name it.
     fn video_size(&self) -> (u32, u32);
 
+    /// Next monotonic sequence number for `SET_CLIPBOARD`, or `0` on wires that
+    /// do not synchronize against server `ACK_CLIPBOARD` messages.
+    fn next_clipboard_seq(&self) -> u64 {
+        proto::CLIPBOARD_SEQUENCE_INVALID
+    }
+
+    /// Wait for `ACK_CLIPBOARD(seq)` from `scrcpy-server`.
+    fn wait_clipboard_ack(&self, _seq: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Inter-chunk settle delay between consecutive `SET_CLIPBOARD` pastes.
+    fn clipboard_settle(&self) -> Duration {
+        Duration::ZERO
+    }
+
     fn position(&self, point: (f64, f64), source: (u32, u32)) -> Position {
         proto::to_video_position(point, source, self.video_size())
     }
 
-    /// One finger event at `point`, in `source` pixels (the phone's screen).
+    /// One finger event with an explicit pointer ID at `point` in `source` pixels.
+    fn touch_with_pointer(
+        &self,
+        pointer_id: u64,
+        action: TouchAction,
+        point: (f64, f64),
+        source: (u32, u32),
+    ) -> Result<(), String> {
+        self.send(&touch_message(
+            pointer_id,
+            action,
+            self.position(point, source),
+        ))
+    }
+
+    /// One agent finger event at `point`, in `source` pixels (the phone's screen).
     fn touch(
         &self,
         action: TouchAction,
         point: (f64, f64),
         source: (u32, u32),
     ) -> Result<(), String> {
-        self.send(&touch_message(action, self.position(point, source)))
+        self.touch_with_pointer(POINTER_ID_AGENT_FINGER, action, point, source)
     }
 
     fn tap(&self, point: (f64, f64), source: (u32, u32)) -> Result<(), String> {
@@ -270,18 +440,33 @@ trait Wire {
         }
         Ok(())
     }
+
+    /// Type Unicode/Chinese/multiline `text` via `SET_CLIPBOARD(paste = true)`:
+    /// `scrcpy-server` writes the Android clipboard through Binder and sends
+    /// `KEYCODE_PASTE` on Android 7.0+ without switching the user's IME.
+    fn paste_text(&self, text: &str) -> Result<(), String> {
+        let chunks = proto::clipboard_text_chunks(text)?;
+        let last = chunks.len().saturating_sub(1);
+        for (i, chunk) in chunks.iter().enumerate() {
+            let seq = self.next_clipboard_seq();
+            self.send(&proto::set_clipboard(seq, true, chunk))?;
+            if seq != proto::CLIPBOARD_SEQUENCE_INVALID {
+                self.wait_clipboard_ack(seq)?;
+            }
+            if i < last {
+                let settle = self.clipboard_settle();
+                if !settle.is_zero() {
+                    std::thread::sleep(settle);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-fn touch_message(action: TouchAction, position: Position) -> Vec<u8> {
+fn touch_message(pointer_id: u64, action: TouchAction, position: Position) -> Vec<u8> {
     let pressure = if action == TouchAction::Up { 0.0 } else { 1.0 };
-    proto::inject_touch(
-        action,
-        proto::POINTER_ID_GENERIC_FINGER,
-        position,
-        pressure,
-        0,
-        0,
-    )
+    proto::inject_touch(action, pointer_id, position, pressure, 0, 0)
 }
 
 #[derive(Clone, Copy)]
@@ -309,13 +494,29 @@ impl<W: Wire> Wire for Tracked<'_, W> {
         self.wire.video_size()
     }
 
+    fn next_clipboard_seq(&self) -> u64 {
+        self.wire.next_clipboard_seq()
+    }
+
+    fn wait_clipboard_ack(&self, seq: u64) -> Result<(), String> {
+        self.wire.wait_clipboard_ack(seq)
+    }
+
+    fn clipboard_settle(&self) -> Duration {
+        self.wire.clipboard_settle()
+    }
+
     fn touch(
         &self,
         action: TouchAction,
         point: (f64, f64),
         source: (u32, u32),
     ) -> Result<(), String> {
-        self.send(&touch_message(action, self.position(point, source)))?;
+        self.send(&touch_message(
+            POINTER_ID_AGENT_FINGER,
+            action,
+            self.position(point, source),
+        ))?;
         self.finger
             .set((action != TouchAction::Up).then_some(DownFinger { point, source }));
         Ok(())
@@ -356,14 +557,45 @@ fn unregister(control: &Arc<Control>) {
 
 // MARK: Input routing
 
+/// Orient `source` (usually portrait `wm size`) to match the live `video`
+/// frame's aspect orientation so orientation-dependent gestures such as
+/// `scroll_to_swipe` stay centered on landscape screens instead of clamping
+/// onto the bottom gesture bar. Falls back to `video` if `source` has a zero
+/// dimension (e.g. `probe_size` failed during discovery).
+fn orient_source(source: (u32, u32), video: (u32, u32)) -> (u32, u32) {
+    let (vw, vh) = video;
+    let (mut sw, mut sh) = source;
+    if (sw == 0 || sh == 0) && vw > 0 && vh > 0 {
+        return (vw, vh);
+    }
+    if sw > 0 && sh > 0 && vw > 0 && vh > 0 && (sw > sh) != (vw > vh) && sw != sh && vw != vh {
+        std::mem::swap(&mut sw, &mut sh);
+    }
+    (sw, sh)
+}
+
 /// A Viewer pointer or scroll event through the live session of `info`.
 pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
     let control = control(&info.serial).ok_or("no live scrcpy session for this phone")?;
-    let source = info.screen_size;
+    dispatch_direct_on(control.as_ref(), info.screen_size, input)
+}
+
+fn dispatch_direct_on(
+    wire: &impl Wire,
+    source: (u32, u32),
+    input: DirectInput,
+) -> Result<(), String> {
+    let source = orient_source(source, wire.video_size());
     match input {
-        DirectInput::PointerDown { x, y, .. } => control.touch(TouchAction::Down, (x, y), source),
-        DirectInput::PointerDrag { x, y } => control.touch(TouchAction::Move, (x, y), source),
-        DirectInput::PointerUp { x, y, .. } => control.touch(TouchAction::Up, (x, y), source),
+        DirectInput::PointerDown { x, y, .. } => {
+            wire.touch_with_pointer(POINTER_ID_DIRECT_FINGER, TouchAction::Down, (x, y), source)
+        }
+        DirectInput::PointerDrag { x, y } => {
+            wire.touch_with_pointer(POINTER_ID_DIRECT_FINGER, TouchAction::Move, (x, y), source)
+        }
+        DirectInput::PointerUp { x, y, .. } => {
+            wire.touch_with_pointer(POINTER_ID_DIRECT_FINGER, TouchAction::Up, (x, y), source)
+        }
         DirectInput::Scroll { x, y, dx, dy, .. } => {
             // A Mac wheel delta in points; Android's wheel goes by notches,
             // about a line each. Content follows the fingers either way.
@@ -371,7 +603,7 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
             if h == 0.0 && v == 0.0 {
                 return Ok(());
             }
-            control.scroll((x, y), source, h, v)
+            wire.scroll((x, y), source, h, v)
         }
     }
 }
@@ -410,6 +642,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> PerformOutcome {
 }
 
 fn perform_on(wire: &impl Wire, source: (u32, u32), req: &ActionRequest) -> PerformOutcome {
+    let source = orient_source(source, wire.video_size());
     let gesture = match Gesture::of(req, source) {
         Ok(Some(gesture)) => gesture,
         Ok(None) => return PerformOutcome::Unavailable,
@@ -428,8 +661,10 @@ fn perform_on(wire: &impl Wire, source: (u32, u32), req: &ActionRequest) -> Perf
     }
     // Lift a finger the action left down. A session that ended takes no more
     // messages, so this reaches the phone only when the failure left it alive.
-    if let Some(finger) = tracked.finger.get() {
-        let _ = wire.touch(TouchAction::Up, finger.point, finger.source);
+    if let Some(finger) = tracked.finger.get()
+        && let Err(lift_err) = wire.touch(TouchAction::Up, finger.point, finger.source)
+    {
+        log::debug!("scrcpy: cleanup finger-up after partial failure did not send: {lift_err}");
     }
     PerformOutcome::PartialFailure(e)
 }
@@ -448,6 +683,7 @@ enum Gesture<'a> {
     },
     Key(u32),
     Text(&'a str),
+    ClipboardPaste(&'a str),
 }
 
 impl<'a> Gesture<'a> {
@@ -497,10 +733,14 @@ impl<'a> Gesture<'a> {
             }
             ActionKind::Type => {
                 let text = req.text.as_deref().ok_or("text is required for type")?;
-                if !proto::injectable_text(text) {
-                    return Ok(None);
+                if text.is_empty() || proto::injectable_text(text) {
+                    Self::Text(text)
+                } else {
+                    // Validate control chars before returning a gesture so
+                    // invalid text fails cleanly instead of falling back to adb.
+                    proto::validate_clipboard_text(text)?;
+                    Self::ClipboardPaste(text)
                 }
-                Self::Text(text)
             }
             ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => return Ok(None),
         }))
@@ -522,6 +762,7 @@ impl<'a> Gesture<'a> {
             } => wire.swipe(from, to, duration_ms, source),
             Self::Key(code) => wire.key(code),
             Self::Text(text) => wire.text(text),
+            Self::ClipboardPaste(text) => wire.paste_text(text),
         }
     }
 }
@@ -559,19 +800,16 @@ impl Session {
         push_server(serial, &jar)?;
 
         let scid = random_scid();
-        let port = free_port()?;
         let socket = proto::socket_name(scid);
-        android::adb(
+        let forward_out = android::adb(
             serial,
-            &[
-                "forward",
-                &format!("tcp:{port}"),
-                &format!("localabstract:{socket}"),
-            ],
+            &["forward", "tcp:0", &format!("localabstract:{socket}")],
             Duration::from_secs(5),
         )?;
+        let port = parse_tcp0_forward_port(&forward_out)?;
         let mut half = Starting {
             serial: serial.to_string(),
+            scid,
             port,
             forwarded: true,
             child: None,
@@ -582,12 +820,20 @@ impl Session {
         let mut video = connect_video(addr, &mut half)?;
         let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .map_err(|e| format!("scrcpy control socket: {e}"))?;
-        let _ = control_socket.set_nodelay(true);
-        let _ = control_socket.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT));
+        if let Err(e) = control_socket.set_nodelay(true) {
+            log::warn!("scrcpy: failed to enable TCP_NODELAY on control socket for {serial}: {e}");
+        }
+        control_socket
+            .set_write_timeout(Some(CONTROL_WRITE_TIMEOUT))
+            .map_err(|e| format!("scrcpy control socket write timeout: {e}"))?;
         let control_shutdown = control_socket
             .try_clone()
             .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
+        let control_incoming = control_socket
+            .try_clone()
+            .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
         // Connected: the tunnel has done its job, as the official client does.
+        // If removal fails, `half.forwarded` remains `true` so `Session::drop` retries it.
         half.remove_forward();
 
         video
@@ -619,24 +865,18 @@ impl Session {
                 "scrcpy sent an invalid video size {width}x{height}"
             ));
         }
-        let _ = video.set_read_timeout(None);
+        video
+            .set_read_timeout(None)
+            .map_err(|e| format!("scrcpy video socket clear read timeout: {e}"))?;
 
-        // The control socket also carries device messages (clipboard, acks);
-        // drain them so the server never blocks writing.
-        if let Ok(mut incoming) = control_socket.try_clone() {
-            let _ = std::thread::Builder::new()
-                .name("scrcpy-control-drain".into())
-                .spawn(move || {
-                    let mut sink = [0u8; 1024];
-                    while matches!(incoming.read(&mut sink), Ok(n) if n > 0) {}
-                });
-        }
-        let control = Arc::new(Control {
-            serial: serial.to_string(),
-            socket: Mutex::new(control_socket),
-            video_size: Mutex::new((width, height)),
-            alive: AtomicBool::new(true),
-        });
+        let control = Arc::new(Control::new(
+            serial.to_string(),
+            control_socket,
+            (width, height),
+        ));
+        // The control socket carries device messages (clipboard, ACK_CLIPBOARD);
+        // parse them so clipboard pastes synchronize per chunk and EOF ends the session.
+        spawn_control_drain(control_incoming, control.clone())?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
@@ -653,7 +893,7 @@ impl Session {
                     if !stop.load(Ordering::Relaxed) {
                         log::warn!("scrcpy stream of {name} ({}) ended: {why}", control.serial);
                     }
-                    control.alive.store(false, Ordering::Release);
+                    control.mark_dead();
                     ended.store(true, Ordering::Release);
                 })
                 .map_err(|e| e.to_string())?
@@ -664,17 +904,19 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .insert(serial.to_string(), Arc::downgrade(&control));
         log::info!("scrcpy stream of {serial} started at {width}x{height}");
+        let forwarded = std::mem::take(&mut half.forwarded);
+        let child = half.child.take();
         Ok(Session {
             serial: half.serial.clone(),
             port,
-            forwarded: false,
+            forwarded,
             control,
             control_shutdown,
             video,
             stop,
             ended,
             frames,
-            child: half.child.take(),
+            child,
             reader: Some(reader),
         })
     }
@@ -701,21 +943,38 @@ impl Drop for Session {
     /// Blocking for up to about a second: drop off the main thread.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.control.alive.store(false, Ordering::Release);
+        self.control.mark_dead();
         unregister(&self.control);
         // Closing both sockets ends the server (it stops when the control
         // socket closes) and unblocks the reader and any in-flight write without
         // waiting on `control.socket`'s mutex.
-        let _ = self.video.shutdown(Shutdown::Both);
-        let _ = self.control_shutdown.shutdown(Shutdown::Both);
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        if let Err(err) = self.video.shutdown(Shutdown::Both)
+            && err.kind() != std::io::ErrorKind::NotConnected
+        {
+            log::debug!("scrcpy: video socket shutdown on {}: {err}", self.serial);
+        }
+        if let Err(err) = self.control_shutdown.shutdown(Shutdown::Both)
+            && err.kind() != std::io::ErrorKind::NotConnected
+        {
+            log::debug!("scrcpy: control socket shutdown on {}: {err}", self.serial);
+        }
+        if let Some(reader) = self.reader.take()
+            && reader.join().is_err()
+        {
+            log::warn!(
+                "scrcpy: video reader thread of {} panicked during teardown",
+                self.serial
+            );
         }
         if let Some(child) = self.child.take() {
             reap(child, Duration::from_millis(1500));
         }
-        if self.forwarded {
-            remove_forward(&self.serial, self.port);
+        if self.forwarded && !remove_forward(&self.serial, self.port) {
+            log::warn!(
+                "scrcpy: leftover adb forward tcp:{} on {} could not be removed",
+                self.port,
+                self.serial
+            );
         }
         log::info!(
             "scrcpy stream of {} stopped after {} frames",
@@ -723,6 +982,56 @@ impl Drop for Session {
             self.frames.load(Ordering::Relaxed)
         );
     }
+}
+
+fn spawn_control_drain(incoming: TcpStream, control: Arc<Control>) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name(format!("scrcpy-control-drain-{}", control.serial))
+        .spawn(move || drain_control(incoming, control))
+        .map(|_| ())
+        .map_err(|e| format!("could not spawn scrcpy control drain thread: {e}"))
+}
+
+fn drain_control(mut incoming: TcpStream, control: Arc<Control>) {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    'read: loop {
+        match incoming.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                loop {
+                    match proto::deserialize_device_msg(&buf) {
+                        proto::DeviceMsgParse::Message { msg, consumed } => {
+                            if let proto::DeviceMsg::AckClipboard(seq) = msg {
+                                control.ack_sync.ack(seq);
+                            }
+                            buf.drain(..consumed);
+                        }
+                        proto::DeviceMsgParse::Incomplete => break,
+                        proto::DeviceMsgParse::Invalid(why) => {
+                            log::warn!(
+                                "scrcpy control device message framing error on {}: {why}; ending session",
+                                control.serial
+                            );
+                            break 'read;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if control.is_alive() {
+                    log::warn!(
+                        "scrcpy control socket read error on {}: {e}",
+                        control.serial
+                    );
+                }
+                break;
+            }
+        }
+    }
+    control.mark_dead();
 }
 
 fn session_ended(video_ended: &AtomicBool, control: &Control) -> bool {
@@ -733,6 +1042,7 @@ fn session_ended(video_ended: &AtomicBool, control: &Control) -> bool {
 /// stops the server and removes the tunnel.
 struct Starting {
     serial: String,
+    scid: u32,
     port: u16,
     forwarded: bool,
     child: Option<Child>,
@@ -740,8 +1050,8 @@ struct Starting {
 
 impl Starting {
     fn remove_forward(&mut self) {
-        if std::mem::take(&mut self.forwarded) {
-            remove_forward(&self.serial, self.port);
+        if self.forwarded && remove_forward(&self.serial, self.port) {
+            self.forwarded = false;
         }
     }
 }
@@ -750,19 +1060,64 @@ impl Drop for Starting {
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
             reap(child, Duration::ZERO);
+            // Killing local `adb shell` without a PTY does not deliver SIGHUP
+            // to `app_process` blocked in `accept()` on the phone; clean up
+            // any orphaned server for this exact `scid` on best effort.
+            kill_remote_server(&self.serial, self.scid);
         }
         self.remove_forward();
     }
 }
 
-fn remove_forward(serial: &str, port: u16) {
-    if let Err(e) = android::adb(
+fn kill_remote_server(serial: &str, scid: u32) {
+    let pattern = format!("scid={scid:08x}");
+    if let Err(err) = android::adb(
+        serial,
+        &["shell", "pkill", "-f", &pattern],
+        Duration::from_secs(2),
+    ) {
+        // `pkill` exits with status 1 when the remote server already stopped.
+        if err.contains("exit status: 1") {
+            log::debug!("scrcpy: remote cleanup pkill {pattern} on {serial}: {err}");
+        } else {
+            log::warn!("scrcpy: remote cleanup pkill {pattern} on {serial} failed: {err}");
+        }
+    }
+}
+
+fn remove_forward(serial: &str, port: u16) -> bool {
+    match android::adb(
         serial,
         &["forward", "--remove", &format!("tcp:{port}")],
         Duration::from_secs(3),
     ) {
-        log::debug!("adb forward --remove tcp:{port} on {serial}: {e}");
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("scrcpy: adb forward --remove tcp:{port} on {serial} failed: {e}");
+            false
+        }
     }
+}
+
+/// Parse the kernel-assigned host port printed by `adb forward tcp:0 ...`.
+fn parse_tcp0_forward_port(stdout: &[u8]) -> Result<u16, String> {
+    let text = String::from_utf8_lossy(stdout);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('*') {
+            continue;
+        }
+        if let Ok(port) = trimmed.parse::<u16>()
+            && port > 0
+        {
+            return Ok(port);
+        }
+        return Err(format!(
+            "unexpected adb forward tcp:0 output: {:?}",
+            text.trim()
+        ));
+    }
+    Err("adb forward tcp:0 returned no port".into())
 }
 
 /// Wait up to `grace` for the server's `adb shell` to exit, then kill it.
@@ -772,11 +1127,21 @@ fn reap(mut child: Child, grace: Duration) {
         match child.try_wait() {
             Ok(Some(_)) => return,
             Ok(None) if started.elapsed() < grace => std::thread::sleep(Duration::from_millis(20)),
-            _ => break,
+            Ok(None) => break,
+            Err(err) => {
+                log::warn!("scrcpy: failed to poll adb shell child during reap: {err}");
+                break;
+            }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Err(err) = child.kill()
+        && err.kind() != std::io::ErrorKind::InvalidInput
+    {
+        log::warn!("scrcpy: failed to kill adb shell child: {err}");
+    }
+    if let Err(err) = child.wait() {
+        log::warn!("scrcpy: failed to wait on adb shell child: {err}");
+    }
 }
 
 /// Push the server for this session. It unlinks its own file once it starts
@@ -816,16 +1181,28 @@ fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
     .flatten()
     {
         let serial = serial.to_string();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("scrcpy-server-log".into())
             .spawn(move || {
-                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                    let line = line.trim();
-                    if !line.is_empty() {
-                        log::warn!("scrcpy-server {serial}: {line}");
+                for line in BufReader::new(pipe).lines() {
+                    match line {
+                        Ok(line) => {
+                            let line = line.trim();
+                            if !line.is_empty() {
+                                log::warn!("scrcpy-server {serial}: {line}");
+                            }
+                        }
+                        Err(err) => {
+                            log::debug!("scrcpy-server {serial} log pipe read error: {err}");
+                            break;
+                        }
                     }
                 }
-            });
+            })
+        {
+            reap(child, Duration::ZERO);
+            return Err(format!("could not spawn scrcpy-server log reader: {err}"));
+        }
     }
     Ok(child)
 }
@@ -833,20 +1210,91 @@ fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
 /// Connect the video socket. The tunnel accepts before the server listens,
 /// so a connection counts once the server's dummy byte arrives.
 fn connect_video(addr: SocketAddr, half: &mut Starting) -> Result<TcpStream, String> {
-    let deadline = Instant::now() + CONNECT_DEADLINE;
-    loop {
-        if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-            let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
-            let mut byte = [0u8; 1];
-            if matches!(s.read(&mut byte), Ok(1)) {
-                return Ok(s);
+    connect_video_with(addr, Instant::now() + CONNECT_DEADLINE, || {
+        if let Some(child) = half.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(format!("scrcpy-server exited before listening ({status})"));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    return Err(format!("failed to poll scrcpy-server process: {err}"));
+                }
             }
         }
-        if let Some(child) = half.child.as_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            return Err(format!("scrcpy-server exited before listening ({status})"));
+        Ok(())
+    })
+}
+
+fn connect_video_with(
+    addr: SocketAddr,
+    deadline: Instant,
+    mut check_child: impl FnMut() -> Result<(), String>,
+) -> Result<TcpStream, String> {
+    loop {
+        check_child()?;
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err("scrcpy-server did not start listening in time".into());
+        };
+        match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(500))) {
+            Ok(mut s) => {
+                // Once accepted, keep THIS socket across read timeouts so we
+                // never open a second connection that `scrcpy-server` would
+                // mistake for the control socket. Retry with a new connection
+                // only when ADB closes or resets the tunnel before the server listens.
+                loop {
+                    check_child()?;
+                    let Some(rem) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err("scrcpy-server did not send dummy byte in time".into());
+                    };
+                    s.set_read_timeout(Some(rem.min(Duration::from_millis(200))))
+                        .map_err(|e| format!("scrcpy video socket read timeout: {e}"))?;
+                    let mut byte = [0u8; 1];
+                    match s.read(&mut byte) {
+                        Ok(1) => return Ok(s),
+                        Ok(0) => break,
+                        Ok(_) => unreachable!(),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::BrokenPipe
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(e) => return Err(format!("scrcpy video socket read: {e}")),
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                ) => {}
+            Err(e) => return Err(format!("scrcpy video socket connect: {e}")),
         }
+        check_child()?;
         if Instant::now() >= deadline {
             return Err("scrcpy-server did not start listening in time".into());
         }
@@ -856,18 +1304,22 @@ fn connect_video(addr: SocketAddr, half: &mut Starting) -> Result<TcpStream, Str
 
 /// Read packets until the stream ends; returns why it ended.
 fn read_video(
-    mut video: TcpStream,
+    video: TcpStream,
     control: &Control,
     stop: &AtomicBool,
     frames: &AtomicU64,
     on_frame: &dyn Fn(CVPixelBuffer),
 ) -> String {
+    let mut video = BufReader::with_capacity(64 * 1024, video);
     let mut decoder = match Decoder::new() {
         Ok(d) => d,
         Err(e) => return e,
     };
     let mut header = [0u8; HEADER_LEN];
     let mut packet = Vec::with_capacity(256 * 1024);
+    let mut avcc = Vec::with_capacity(256 * 1024);
+    let mut param_sets = proto::ParameterSets::new();
+    let mut resync = proto::KeyframeResync::default();
     let mut configured = false;
     let mut errors = 0u32;
     while !stop.load(Ordering::Relaxed) {
@@ -878,9 +1330,22 @@ fn read_video(
             Header::Session { width, height, .. } => {
                 if width > 0 && height > 0 {
                     control.set_video_size((width, height));
+                } else {
+                    log::warn!(
+                        "scrcpy: ignoring invalid session frame size {width}x{height} on {}",
+                        control.serial
+                    );
                 }
+                param_sets.reset();
+                configured = false;
+                resync.arm();
             }
-            Header::Packet { config, len, .. } => {
+            Header::Packet {
+                config,
+                key_frame,
+                len,
+                ..
+            } => {
                 if len == 0 || len > MAX_PACKET {
                     return format!("invalid packet length {len}");
                 }
@@ -888,11 +1353,14 @@ fn read_video(
                 if let Err(e) = video.read_exact(&mut packet) {
                     return format!("read: {e}");
                 }
-                if let Some((sps, pps)) = proto::parameter_sets(&packet) {
+                let (param_changed, has_idr) =
+                    proto::parse_annex_b_frame_into(&mut param_sets, &packet, &mut avcc);
+                if param_changed && let Some((sps, pps)) = param_sets.pair() {
                     match decoder.configure(sps, pps) {
                         Ok(()) => configured = true,
                         Err(status) => {
                             configured = false;
+                            param_sets.reset();
                             errors += 1;
                             log::warn!("H.264 decoder setup failed ({status}), {errors} in a row");
                             if errors >= MAX_DECODE_ERRORS {
@@ -900,21 +1368,52 @@ fn read_video(
                                     "H.264 decoder setup failed {errors} times in a row ({status})"
                                 );
                             }
-                            let _ = control.reset_video();
+                            resync.arm();
+                            if let Err(reset_err) = control.reset_video() {
+                                log::warn!(
+                                    "scrcpy: reset_video after decoder setup error failed on {}: {reset_err}",
+                                    control.serial
+                                );
+                                return format!(
+                                    "H.264 decoder setup failed ({status}) and reset_video failed: {reset_err}"
+                                );
+                            }
                         }
                     }
                 }
                 if config {
                     continue;
                 }
+                let is_key_frame = key_frame || has_idr;
                 if !configured {
+                    if resync.is_awaiting() && !is_key_frame {
+                        match resync.on_packet(false) {
+                            proto::ResyncAction::Skip => continue,
+                            proto::ResyncAction::Exhausted => {
+                                return format!(
+                                    "H.264 decoder stayed unconfigured without a key frame for {} packets",
+                                    resync.skipped()
+                                );
+                            }
+                            proto::ResyncAction::Decode => {}
+                        }
+                    }
                     errors += 1;
                     if errors >= MAX_DECODE_ERRORS {
                         return format!("H.264 decoder stayed unconfigured for {errors} packets");
                     }
                     continue;
                 }
-                let avcc = proto::annex_b_to_avcc(&packet);
+                match resync.on_packet(is_key_frame) {
+                    proto::ResyncAction::Skip => continue,
+                    proto::ResyncAction::Exhausted => {
+                        return format!(
+                            "H.264 decoder received {} non-key frames without a key frame",
+                            resync.skipped()
+                        );
+                    }
+                    proto::ResyncAction::Decode => {}
+                }
                 if avcc.is_empty() {
                     continue;
                 }
@@ -938,7 +1437,16 @@ fn read_video(
                             );
                         }
                         if status == VT_INVALID_SESSION || errors == 3 {
-                            let _ = control.reset_video();
+                            resync.arm();
+                            if let Err(reset_err) = control.reset_video() {
+                                log::warn!(
+                                    "scrcpy: reset_video after decode error ({status}) failed on {}: {reset_err}",
+                                    control.serial
+                                );
+                                return format!(
+                                    "H.264 decode failed ({status}) and reset_video failed: {reset_err}"
+                                );
+                            }
                         }
                     }
                 }
@@ -958,13 +1466,6 @@ fn random_scid() -> u32 {
     );
     h.write_u32(std::process::id());
     (h.finish() as u32) & 0x7fff_ffff
-}
-
-fn free_port() -> Result<u16, String> {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .map_err(|e| format!("no free local port for scrcpy: {e}"))
 }
 
 #[cfg(test)]
@@ -995,6 +1496,7 @@ mod tests {
     struct TestWire {
         fail_at: usize,
         ends: bool,
+        video: (u32, u32),
         attempts: Cell<usize>,
         sent: std::cell::RefCell<Vec<Vec<u8>>>,
     }
@@ -1004,8 +1506,16 @@ mod tests {
             Self {
                 fail_at,
                 ends: true,
+                video: SCREEN,
                 attempts: Cell::new(0),
                 sent: Default::default(),
+            }
+        }
+
+        fn with_video(video: (u32, u32)) -> Self {
+            Self {
+                video,
+                ..Self::failing_at(0)
             }
         }
 
@@ -1026,7 +1536,7 @@ mod tests {
         }
 
         fn video_size(&self) -> (u32, u32) {
-            SCREEN
+            self.video
         }
     }
 
@@ -1241,10 +1751,6 @@ mod tests {
             request(ActionKind::OpenUrl),
             request(ActionKind::ListApps),
             ActionRequest {
-                text: Some("你好".into()),
-                ..request(ActionKind::Type)
-            },
-            ActionRequest {
                 key: Some("no_such_key".into()),
                 ..request(ActionKind::Key)
             },
@@ -1259,6 +1765,33 @@ mod tests {
             );
             assert_eq!(wire.attempts.get(), 0, "{:?}", req.kind);
         }
+    }
+
+    #[test]
+    fn unicode_text_uses_scrcpy_clipboard_paste() {
+        let wire = TestWire::failing_at(0);
+        let req = ActionRequest {
+            text: Some("你好，世界".into()),
+            ..request(ActionKind::Type)
+        };
+        assert_eq!(perform_on(&wire, SCREEN, &req), PerformOutcome::Done);
+        assert_eq!(
+            *wire.sent.borrow(),
+            vec![proto::set_clipboard(
+                proto::CLIPBOARD_SEQUENCE_INVALID,
+                true,
+                "你好，世界"
+            )]
+        );
+
+        let bad = ActionRequest {
+            text: Some("bad\u{0000}nul".into()),
+            ..request(ActionKind::Type)
+        };
+        assert!(matches!(
+            perform_on(&TestWire::failing_at(0), SCREEN, &bad),
+            PerformOutcome::Invalid(_)
+        ));
     }
 
     #[test]
@@ -1312,12 +1845,7 @@ mod tests {
         let (mut peer, _) = listener.accept().expect("accept loopback");
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
-        let control = Control {
-            serial: "test-serial".into(),
-            socket: Mutex::new(client),
-            video_size: Mutex::new((1080, 2400)),
-            alive: AtomicBool::new(true),
-        };
+        let control = Control::new("test-serial".into(), client, (1080, 2400));
         let video_ended = AtomicBool::new(false);
         assert!(!session_ended(&video_ended, &control));
 
@@ -1388,6 +1916,284 @@ mod tests {
             received, b"PARTIAL",
             "follow-up writer bytes must not land after a partial control write"
         );
+    }
+
+    #[test]
+    fn landscape_scroll_centers_on_video_frame() {
+        use agent_screen_model::phone::ScrollDirection;
+
+        // Portrait `wm size` (1080x2400) while phone is rotated landscape (1080x488).
+        let wire = TestWire::with_video((1080, 488));
+        let req = ActionRequest {
+            scroll_direction: Some(ScrollDirection::Down),
+            scroll_amount: Some(5),
+            ..request(ActionKind::Scroll)
+        };
+        assert_eq!(perform_on(&wire, (1080, 2400), &req), PerformOutcome::Done);
+        let msgs = wire.sent.borrow();
+        assert!(msgs.len() >= 2);
+        let decode_pos = |m: &[u8]| {
+            let x = i32::from_be_bytes([m[10], m[11], m[12], m[13]]);
+            let y = i32::from_be_bytes([m[14], m[15], m[16], m[17]]);
+            let w = u16::from_be_bytes([m[18], m[19]]);
+            let h = u16::from_be_bytes([m[20], m[21]]);
+            (x, y, w, h)
+        };
+        let (dx, dy, dw, dh) = decode_pos(msgs.first().unwrap());
+        let (ux, uy, uw, uh) = decode_pos(msgs.last().unwrap());
+        assert_eq!((dw, dh), (1080, 488));
+        assert_eq!((uw, uh), (1080, 488));
+        // Centered horizontally at 540 (not 243) and safely above the bottom gesture bar (not 487).
+        assert_eq!(dx, 540);
+        assert_eq!(ux, 540);
+        assert!(
+            (260..=360).contains(&dy),
+            "expected centered start y in landscape, got {dy}"
+        );
+        assert!(
+            (120..=240).contains(&uy),
+            "expected centered end y in landscape, got {uy}"
+        );
+        assert!(uy < dy);
+        // Zero source dimensions fall back to live video size.
+        assert_eq!(orient_source((0, 0), (1080, 488)), (1080, 488));
+    }
+
+    #[test]
+    fn direct_and_agent_touches_use_distinct_pointer_ids() {
+        let wire = TestWire::failing_at(0);
+        dispatch_direct_on(
+            &wire,
+            SCREEN,
+            DirectInput::PointerDown {
+                x: 200.0,
+                y: 400.0,
+                click_count: 1,
+            },
+        )
+        .unwrap();
+        dispatch_direct_on(
+            &wire,
+            SCREEN,
+            DirectInput::PointerDrag { x: 220.0, y: 420.0 },
+        )
+        .unwrap();
+        dispatch_direct_on(
+            &wire,
+            SCREEN,
+            DirectInput::PointerUp {
+                x: 220.0,
+                y: 420.0,
+                click_count: 1,
+            },
+        )
+        .unwrap();
+        let tap = ActionRequest {
+            coordinate: Some((540.0, 1200.0)),
+            ..request(ActionKind::Tap)
+        };
+        assert_eq!(perform_on(&wire, SCREEN, &tap), PerformOutcome::Done);
+
+        let msgs = wire.sent.borrow();
+        assert_eq!(msgs.len(), 5);
+        let ptr_id = |m: &[u8]| u64::from_be_bytes(m[2..10].try_into().unwrap());
+        let direct_ids: Vec<u64> = msgs[..3].iter().map(|m| ptr_id(m)).collect();
+        let agent_ids: Vec<u64> = msgs[3..].iter().map(|m| ptr_id(m)).collect();
+        assert_eq!(direct_ids, vec![POINTER_ID_DIRECT_FINGER; 3]);
+        assert_eq!(agent_ids, vec![POINTER_ID_AGENT_FINGER; 2]);
+        assert_ne!(POINTER_ID_DIRECT_FINGER, POINTER_ID_AGENT_FINGER);
+        assert_ne!(POINTER_ID_DIRECT_FINGER, proto::POINTER_ID_MOUSE);
+        assert_ne!(POINTER_ID_AGENT_FINGER, proto::POINTER_ID_MOUSE);
+    }
+
+    #[test]
+    fn parse_tcp0_forward_port() {
+        assert_eq!(super::parse_tcp0_forward_port(b"54321\n"), Ok(54321));
+        assert_eq!(super::parse_tcp0_forward_port(b"  49152 \r\n"), Ok(49152));
+        assert_eq!(
+            super::parse_tcp0_forward_port(b"* daemon started successfully\n61234\n"),
+            Ok(61234)
+        );
+        assert!(super::parse_tcp0_forward_port(b"0\n").is_err());
+        assert!(super::parse_tcp0_forward_port(b"").is_err());
+        assert!(super::parse_tcp0_forward_port(b"error: cannot bind listener\n").is_err());
+        assert!(super::parse_tcp0_forward_port(b"70000\n").is_err());
+    }
+
+    #[test]
+    fn connect_video_retries_eof_not_timeout() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Immediate EOF (ADB accepted before server listened) retries and succeeds.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = std::thread::spawn(move || {
+            let (first, _) = listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            second.write_all(&[0u8]).unwrap();
+        });
+        let stream =
+            connect_video_with(addr, Instant::now() + Duration::from_secs(3), || Ok(())).unwrap();
+        drop(stream);
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        // 2. Slow dummy byte (> 200ms inner read timeout) stays on the SAME socket.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = accepts.clone();
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(320));
+            first.write_all(&[0u8]).unwrap();
+        });
+        let stream =
+            connect_video_with(addr, Instant::now() + Duration::from_secs(3), || Ok(())).unwrap();
+        drop(stream);
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // 3. Stalled dummy byte hits deadline WITHOUT opening a second connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let (accepts_bg, done_bg) = (accepts.clone(), done.clone());
+        let server = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !done_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        accepts_bg.fetch_add(1, Ordering::SeqCst);
+                        held.push(s);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let res = connect_video_with(addr, Instant::now() + Duration::from_millis(450), || Ok(()));
+        done.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert!(res.is_err());
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn paste_text_waits_for_ack_per_chunk() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+        let incoming = client.try_clone().unwrap();
+        let control = Arc::new(Control::new("test-serial".into(), client, SCREEN));
+        spawn_control_drain(incoming, control.clone()).unwrap();
+
+        // 36,000 UTF-8 bytes splits into two <= 32 KiB chunks.
+        let text = "你".repeat(12_000);
+        let expected = text.clone();
+        let control_bg = control.clone();
+        let sender = std::thread::spawn(move || control_bg.paste_text(&text));
+
+        let read_set_clipboard = |sock: &mut TcpStream| -> (u64, bool, Vec<u8>) {
+            let mut hdr = [0u8; 14];
+            sock.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], 9, "expected MSG_SET_CLIPBOARD");
+            let seq = u64::from_be_bytes(hdr[1..9].try_into().unwrap());
+            let paste = hdr[9] != 0;
+            let len = u32::from_be_bytes(hdr[10..14].try_into().unwrap()) as usize;
+            assert!(len <= proto::SET_CLIPBOARD_CHUNK_LEN);
+            let mut body = vec![0u8; len];
+            sock.read_exact(&mut body).unwrap();
+            (seq, paste, body)
+        };
+
+        let (seq1, paste1, body1) = read_set_clipboard(&mut peer);
+        assert_eq!(seq1, 1);
+        assert!(paste1);
+
+        // Chunk 2 must NOT arrive before ACK_CLIPBOARD(1).
+        peer.set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        let mut probe = [0u8; 1];
+        assert!(
+            matches!(
+                peer.read(&mut probe),
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+            ),
+            "second clipboard chunk must wait for ACK_CLIPBOARD(1)"
+        );
+
+        // Send an unrelated clipboard device message (type 0) followed by ACK_CLIPBOARD(1).
+        let mut reply1 = vec![proto::DEVICE_MSG_TYPE_CLIPBOARD];
+        reply1.extend_from_slice(&4u32.to_be_bytes());
+        reply1.extend_from_slice(b"prev");
+        reply1.push(proto::DEVICE_MSG_TYPE_ACK_CLIPBOARD);
+        reply1.extend_from_slice(&seq1.to_be_bytes());
+        peer.write_all(&reply1).unwrap();
+
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (seq2, paste2, body2) = read_set_clipboard(&mut peer);
+        assert_eq!(seq2, 2);
+        assert!(paste2);
+
+        let mut reply2 = vec![proto::DEVICE_MSG_TYPE_ACK_CLIPBOARD];
+        reply2.extend_from_slice(&seq2.to_be_bytes());
+        peer.write_all(&reply2).unwrap();
+
+        sender.join().unwrap().expect("paste_text should succeed");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8(body1).unwrap(),
+            String::from_utf8(body2).unwrap()
+        );
+        assert_eq!(combined, expected);
+        drop(peer);
+    }
+
+    #[test]
+    fn control_eof_marks_session_ended() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+
+        let incoming = client.try_clone().unwrap();
+        let control = Arc::new(Control::new("test-serial".into(), client, SCREEN));
+        spawn_control_drain(incoming, control.clone()).unwrap();
+
+        let video_ended = AtomicBool::new(false);
+        assert!(control.is_alive());
+        assert!(!session_ended(&video_ended, &control));
+
+        // Closing the server end triggers EOF on `scrcpy-control-drain`.
+        drop(peer);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while control.is_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!control.is_alive());
+        assert!(session_ended(&video_ended, &control));
+        // Waiting on AckSync after control EOF must fail immediately rather than timing out.
+        let started = Instant::now();
+        assert!(control.ack_sync.wait(1, Duration::from_secs(2)).is_err());
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     /// Streams each phone in `AGENTSCREEN_SCRCPY_SERIALS` (comma-separated),

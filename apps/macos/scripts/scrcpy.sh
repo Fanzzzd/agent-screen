@@ -12,15 +12,37 @@ sha256=764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536
 cd "$(dirname "$0")/.."
 dir="$(cd ../.. && pwd)/target/scrcpy-v$version"
 file="$dir/scrcpy-server"
-if [[ ! -f "$file" ]] || [[ "$(shasum -a 256 "$file" | cut -d' ' -f1)" != "$sha256" ]]; then
-  download="$(mktemp -d)/scrcpy-server-v$version"
-  curl -fsSL -o "$download" "https://github.com/Genymobile/scrcpy/releases/download/v$version/scrcpy-server-v$version"
+
+need_download=1
+if [[ -f "$file" ]]; then
+  existing_sha="$(shasum -a 256 "$file" | cut -d' ' -f1)"
+  if [[ "$existing_sha" == "$sha256" ]]; then
+    need_download=0
+  else
+    echo "warning: cached $file sha256 is $existing_sha, expected $sha256; re-downloading" >&2
+  fi
+fi
+
+if [[ "$need_download" == 1 ]]; then
+  tmp="$(mktemp -d)"
+  stage=""
+  trap 'rm -rf "$tmp" ${stage:+"$stage"}' EXIT
+  download="$tmp/scrcpy-server-v$version"
+  curl --retry 2 -fsSL -o "$download" "https://github.com/Genymobile/scrcpy/releases/download/v$version/scrcpy-server-v$version"
   got="$(shasum -a 256 "$download" | cut -d' ' -f1)"
   if [[ "$got" != "$sha256" ]]; then
     echo "error: scrcpy-server-v$version is $got, expected $sha256" >&2
     exit 1
   fi
   mkdir -p "$dir"
-  mv "$download" "$file"
+  stage="$(mktemp "$dir/.scrcpy-server.XXXXXX")"
+  cp "$download" "$stage"
+  mv -f "$stage" "$file"
+  stage=""
+fi
+
+if [[ ! -f "$file" || ! -s "$file" ]]; then
+  echo "error: scrcpy-server at $file is missing or empty" >&2
+  exit 1
 fi
 echo "$file"

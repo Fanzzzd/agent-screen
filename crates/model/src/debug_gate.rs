@@ -116,6 +116,8 @@ const PREVIEW_SURFACES: &[&str] = &[
     "phone-peek",
     "phone-request",
     "phone-viewer",
+    "phone-viewer-camera-denied",
+    "phone-viewer-cmio-fallback",
     "pretend-ax-off",
     "pretend-clear",
     "pretend-screen-off",
@@ -524,6 +526,8 @@ mod tests {
             "setup-pane-displays",
             "setup-jump:client-codex",
             "transitTile",
+            "phone-viewer-camera-denied",
+            "phone-viewer-cmio-fallback",
         ] {
             assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Test));
         }
