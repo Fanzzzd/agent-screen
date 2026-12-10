@@ -1,0 +1,135 @@
+use super::{SSEventSetIntegerField, SSEventSetWindowLocation, SSPostEventToPid};
+use crate::mac::{cg, click_diagnostics as diagnostics};
+use crate::model::{Rect, WindowTarget};
+use agent_screen_model::app_turn::What;
+use agent_screen_model::scroll::wheel_steps;
+use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventType, CGScrollEventUnit,
+};
+use std::time::Duration;
+
+/// Fields WindowServer and Chromium use to route an event to a window that
+/// is neither key nor under the real cursor.
+pub(super) fn stamp_routing(
+    event: &CGEvent,
+    at: (f64, f64),
+    target: WindowTarget,
+) -> (Option<Rect>, (f64, f64)) {
+    stamp_routing_using(
+        at,
+        target,
+        |_| cg::routing_window_bounds(target),
+        |field, value| unsafe {
+            SSEventSetIntegerField(event, field, value);
+        },
+        |local| unsafe {
+            SSEventSetWindowLocation(event, CGPoint::new(local.0, local.1));
+        },
+    )
+}
+
+pub(super) fn stamp_routing_using(
+    at: (f64, f64),
+    target: WindowTarget,
+    lookup: impl FnOnce(u32) -> Option<Rect>,
+    mut field: impl FnMut(u32, i64),
+    location: impl FnOnce((f64, f64)),
+) -> (Option<Rect>, (f64, f64)) {
+    let bounds = lookup(target.window_id);
+    let local = diagnostics::local_point(at, bounds);
+    let window = target.window_id as i64;
+    field(40, target.pid as i64); // target pid
+    field(51, window); // window number
+    field(91, window); // window under pointer
+    field(92, window); // window under pointer that can handle it
+    location(local);
+    (bounds, local)
+}
+
+/// Post an event to `pid` in this display's turn at it (ADR 0030): an
+/// event refused the turn is dropped.
+pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) {
+    let kind = CGEvent::r#type(Some(event));
+    let what = match kind {
+        CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged => What::Keys,
+        // A hover or a wheel tick moves no key focus: it only waits out
+        // a loan, which moves the user's own pointer.
+        CGEventType::MouseMoved | CGEventType::ScrollWheel => {
+            if !crate::mac::app_turn::pass(pid) {
+                return;
+            }
+            return post_now(event, pid, authenticate);
+        }
+        _ => What::Pointer,
+    };
+    if !crate::mac::app_turn::take(pid, what) {
+        log::debug!("input: event for pid {pid} dropped: another display has its turn");
+        return;
+    }
+    post_now(event, pid, authenticate);
+}
+
+/// `deliver` with the process's turn already taken.
+pub(super) fn post_now(event: &CGEvent, pid: i32, authenticate: bool) {
+    crate::mac::ime::note_posted();
+    stamp_time(event);
+    if !unsafe { SSPostEventToPid(pid, event, authenticate) } {
+        CGEvent::post_to_pid(pid, Some(event));
+    }
+}
+
+/// Give an event the time it is sent, as hardware input has. A new event's
+/// time is 0, and Chromium checks that input is newer than the page: a click
+/// that changes the URL then kills the page's renderer. AppKit reads an
+/// event with a time at the window location `stamp_routing` sets.
+pub(super) fn stamp_time(event: &CGEvent) {
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+    }
+    // Nanoseconds of uptime, which AppKit reads as the event's time.
+    let now = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
+    CGEvent::set_timestamp(Some(event), now);
+}
+
+/// Construct scroll metadata without posting it or reading any app state.
+pub(super) fn scroll_event(
+    source: Option<&CGEventSource>,
+    at: (f64, f64),
+    delta: (f64, f64),
+    continuous: bool,
+    phase: i64,
+    momentum: i64,
+    flags: CGEventFlags,
+) -> Option<CFRetained<CGEvent>> {
+    let units = if continuous {
+        CGScrollEventUnit::Pixel
+    } else {
+        CGScrollEventUnit::Line
+    };
+    let event = CGEvent::new_scroll_wheel_event2(
+        source,
+        units,
+        2,
+        wheel_steps(delta.1),
+        wheel_steps(delta.0),
+        0,
+    )?;
+    let e = Some(&*event);
+    CGEvent::set_location(e, CGPoint::new(at.0, at.1));
+    CGEvent::set_flags(e, flags);
+    CGEvent::set_integer_value_field(
+        e,
+        CGEventField::ScrollWheelEventIsContinuous,
+        continuous as i64,
+    );
+    CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventScrollPhase, phase);
+    CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventMomentumPhase, momentum);
+    if continuous {
+        CGEvent::set_double_value_field(e, CGEventField::ScrollWheelEventPointDeltaAxis1, delta.1);
+        CGEvent::set_double_value_field(e, CGEventField::ScrollWheelEventPointDeltaAxis2, delta.0);
+    }
+    Some(event)
+}
+
+pub(super) const WHEEL_GAP: Duration = Duration::from_millis(12);

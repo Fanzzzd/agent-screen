@@ -1,0 +1,376 @@
+use super::focus::display_of;
+use super::routing::{Hit, hits, is_list, menu_pids_for, topmost_hit_in};
+use super::stamping::{deliver, post_now, scroll_event, stamp_routing};
+use super::worker::{Gesture, Worker};
+use super::{Button, SSEventSetWindowLocation, activations, is_front};
+use crate::mac::click_diagnostics::Event as ClickEvent;
+use crate::mac::windows::Grab;
+use crate::mac::{cg, click_diagnostics as diagnostics};
+use crate::model::WindowTarget;
+use agent_screen_model::app_turn::What;
+use agent_screen_model::open_menu::press_reaches;
+use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
+use std::thread;
+use std::time::Duration;
+
+pub(super) fn record_hit(hit: Option<Hit>) {
+    diagnostics::emit(|| ClickEvent::Hit {
+        target: hit.map(|h| h.target),
+        host: hit.map(|h| h.host),
+        layer: hit.map(|h| h.layer),
+        bounds: hit.map(|h| h.bounds),
+    });
+}
+
+impl Worker {
+    pub(super) fn mouse_down(
+        &mut self,
+        at: (f64, f64),
+        button: Button,
+        clicks: i64,
+        flags: CGEventFlags,
+    ) -> Option<WindowTarget> {
+        // A button an agent left held is released before anyone presses
+        // again, such as the user taking over.
+        self.release_agent_button();
+        let hit = self.hit(at, true).or_else(|| self.edge_hit(at));
+        record_hit(hit);
+        // A click for an element's press goes only to the element's own
+        // window, checked here, as the press goes out: another window that
+        // covers it since, or none, gets nothing.
+        if let Some(own) = &self.expect
+            && !bound_click_reaches(hit.map(|h| h.host.window_id), own)
+        {
+            log::info!(
+                "input: press at {at:?} found {:?} there, not the element's window {own:?}; nothing sent",
+                hit.map(|h| h.host.window_id)
+            );
+            self.moved = true;
+            return None;
+        }
+        // A press aimed at a pop-up goes only onto it, checked here, as the
+        // press goes out: once it closed, the window under it gets nothing.
+        if let Some(aim) = self.aim
+            && !press_reaches(aim, hit.map(|h| (h.target.window_id, h.host.window_id)))
+        {
+            log::info!(
+                "input: press at {at:?} found {:?} there, not the pop-up {aim} it was aimed at; nothing sent",
+                hit.map(|h| h.target.window_id)
+            );
+            self.closed = true;
+            return None;
+        }
+        let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+        let Some(hit) = hit else {
+            // Clicking empty space on a display where an NSMenu (`layer == 101`)
+            // is stuck open should still cancel that menu (#207).
+            if matches!(button, Button::Left)
+                && let Some(within) = cg::active_displays()
+                    .into_iter()
+                    .map(cg::display_bounds)
+                    .find(|b| b.contains(at))
+            {
+                let windows = self.cache.as_ref().map_or_else(hits, |(l, _)| l.clone());
+                let mut cancelled = None;
+                for m in &windows {
+                    if m.layer == popup_menu
+                        && m.bounds.intersects(&within)
+                        && !m.bounds.contains(at)
+                    {
+                        let pids = menu_pids_for(m, &windows);
+                        if crate::mac::ax::cancel_menu_at(&pids, m.bounds.mid()) {
+                            cancelled = Some(m.host);
+                        }
+                    }
+                }
+                if let Some(host) = cancelled {
+                    return Some(host);
+                }
+            }
+            log::info!("input: no window at {at:?}");
+            return None;
+        };
+        let target = hit.target;
+        log::debug!("input: press at {at:?} goes to {target:?}");
+        // The windows the press was hit-tested in, taken a moment ago.
+        let windows = self.cache.as_ref().map_or_else(hits, |(l, _)| l.clone());
+        let within_display = cg::active_displays()
+            .into_iter()
+            .map(cg::display_bounds)
+            .find(|b| b.contains(at))
+            .or_else(|| display_of(target.window_id));
+        if hit.layer == popup_menu
+            && matches!(button, Button::Left)
+            && crate::mac::ax::press_menu_item_at(&menu_pids_for(&hit, &windows), at)
+        {
+            // No gesture: the release that follows has nothing to send.
+            log::debug!("input: pressed the menu item at {at:?}");
+            return Some(target);
+        }
+        // An open pop-up menu runs a modal tracking loop in AppKit / `.appex`
+        // that ignores posted clicks outside its window (#207). Cancel it
+        // first when a click on the same display lands outside the menu.
+        if hit.layer != popup_menu
+            && matches!(button, Button::Left)
+            && let Some(within) = within_display
+        {
+            for m in &windows {
+                if m.layer == popup_menu && m.bounds.intersects(&within) && !m.bounds.contains(at) {
+                    let _ =
+                        crate::mac::ax::cancel_menu_at(&menu_pids_for(m, &windows), m.bounds.mid());
+                }
+            }
+        }
+        if hit.target != hit.host {
+            self.pressed_panels.push(target.window_id);
+        }
+        // The press and its release are this display's turn at the app.
+        if !crate::mac::app_turn::take(target.pid, What::Pointer) {
+            return None;
+        }
+        // A list of the front app takes the user's press as it is: making it key
+        // would take key from the window it belongs to, and a list that
+        // closes then closes before the press lands. An app in the
+        // background drops a press on a window that isn't key, and a file
+        // panel is another process's, so there the focus goes as before.
+        // Only for the user's press: an agent's click focuses as before, so
+        // the user's key window is remembered and handed back.
+        if self.user_press
+            && hit.target == hit.host
+            && is_front(target.pid)
+            && is_list(&windows, at)
+        {
+            log::debug!("input: press on a list of the front app at {at:?}, focus kept");
+        } else {
+            // The turn can wait for another display's input to the app:
+            // check an element's click again before the focus goes out.
+            if !self.still_goes(at, hit) {
+                return None;
+            }
+            self.focus(target);
+        }
+        // The focus can wait 50 ms to settle, or click to wake the window:
+        // an element's click checks once more with the turn held, so
+        // nothing comes between the check and the press.
+        if !self.still_goes(at, hit) {
+            return None;
+        }
+        // Keys go to the window clicked, not to one that opened earlier.
+        if let Some(within) = within_display {
+            self.known = windows
+                .iter()
+                .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()))
+                .map(|h| h.host.window_id)
+                .collect();
+        }
+        let group = self.next_group();
+        self.gesture = Some(Gesture {
+            target,
+            group,
+            agent: false,
+            at,
+            moved: false,
+        });
+        for (kind, state) in [(CGEventType::MouseMoved, 0), (button.down(), clicks)] {
+            if let Some(event) = self.mouse_event(kind, at, target, button, state, group, flags) {
+                post_now(&event, target.pid, false);
+            }
+        }
+        // Dropped or not, the press made the window key.
+        self.woken = Some((target.window_id, activations()));
+        Some(target)
+    }
+
+    /// Whether an element's click (`Forwarder::click_in`) may still press
+    /// `hit` at `at`, after a wait: hit-tested again, the point shows the
+    /// same window, one of the element's own (`press_still_bound`), and
+    /// posted input reaches no window of the user's (`posts_to`). On a miss
+    /// it records why, and nothing is sent. Any other click goes on.
+    fn still_goes(&mut self, at: (f64, f64), hit: Hit) -> bool {
+        // A press aimed at a pop-up: the pop-up may have closed during the
+        // wait, as when the grant that held its app in front ended.
+        if let Some(aim) = self.aim {
+            let now = topmost_hit_in(&hits(), at).map(|h| (h.target.window_id, h.host.window_id));
+            if !press_reaches(aim, now) {
+                log::info!(
+                    "input: press at {at:?} now finds {now:?} there, not the pop-up {aim} it was aimed at; nothing sent"
+                );
+                self.closed = true;
+                return false;
+            }
+        }
+        if let Some(own) = &self.expect {
+            let ids = |h: &Hit| (h.target.window_id, h.host.window_id);
+            let now = topmost_hit_in(&hits(), at).map(|h| ids(&h));
+            if !press_still_bound(ids(&hit), now, own) {
+                log::info!(
+                    "input: press at {at:?} now finds {now:?} there, not {:?} of the element's windows {own:?}; nothing sent",
+                    ids(&hit)
+                );
+                self.moved = true;
+                return false;
+            }
+        }
+        if self.check_front && !crate::mac::shared_app::posts_to(hit.host) {
+            log::info!(
+                "input: press at {at:?}: the user's window of its app has focus now; nothing sent"
+            );
+            self.front_took = Some(hit.host);
+            return false;
+        }
+        true
+    }
+
+    /// Hold the window whose title bar the user pressed in the Viewer, to
+    /// move it as they drag. The window gets key focus as a click would
+    /// give it; nothing is posted until the release.
+    pub(super) fn grab(&mut self, at: (f64, f64), button: Button) -> bool {
+        self.grab = None;
+        self.grab_moved = false;
+        self.grab_watch = false;
+        if button != Button::Left {
+            return false;
+        }
+        self.release_agent_button();
+        let hit = self.hit(at, true);
+        record_hit(hit);
+        let Some(hit) = hit else {
+            return false;
+        };
+        let Some(display) = cg::active_displays()
+            .into_iter()
+            .find(|&id| cg::display_bounds(id).contains(at))
+        else {
+            return false;
+        };
+        if hit.layer != 0 || hit.target != hit.host {
+            return false;
+        }
+        let Some(grab) = Grab::title_bar(hit.target, hit.bounds, at, display) else {
+            return false;
+        };
+        if !crate::mac::app_turn::take(hit.target.pid, What::Pointer) {
+            return false;
+        }
+        self.focus_waking(hit.target, false);
+        log::debug!(
+            "input: holding window {} by its title bar",
+            hit.target.window_id
+        );
+        self.grab = Some(grab);
+        true
+    }
+
+    /// Let go of a button an agent left held, where its pointer was, not
+    /// where the user now presses: an agent's drag drops where it was.
+    pub(super) fn release_agent_button(&mut self) {
+        if let Some(g) = self.gesture.take_if(|g| g.agent) {
+            self.post(
+                Button::Left.up(),
+                g.at,
+                g.target,
+                Button::Left,
+                1,
+                g.group,
+                CGEventFlags::empty(),
+            );
+        }
+    }
+
+    pub(super) fn mouse_dragged(&mut self, to: (f64, f64), button: Button, flags: CGEventFlags) {
+        let Some(g) = &mut self.gesture else { return };
+        let (from, first) = (g.at, !std::mem::replace(&mut g.moved, true));
+        g.at = to;
+        let (target, group) = (g.target, g.group);
+        // AppKit starts a resize, or a drag in an app, once the pointer
+        // has gone 3 to 5 points from the press, and loses a move that jumps
+        // past that at once. A hand's first moves are a point or so each: so
+        // are these, up to 8 points, before the agent's move.
+        if first {
+            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+            let length = dx.hypot(dy);
+            for k in 1..(length.ceil() as i32).min(9) {
+                let t = k as f64 / length;
+                let step = (from.0 + dx * t, from.1 + dy * t);
+                self.post(button.dragged(), step, target, button, 1, group, flags);
+                thread::sleep(Duration::from_millis(16));
+            }
+            // The resize takes a moment to start: a move sent sooner is lost.
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.post(button.dragged(), to, target, button, 1, group, flags);
+    }
+
+    pub(super) fn mouse_up(
+        &mut self,
+        at: (f64, f64),
+        button: Button,
+        clicks: i64,
+        flags: CGEventFlags,
+    ) {
+        let Some(g) = self.gesture.take() else { return };
+        self.post(button.up(), at, g.target, button, clicks, g.group, flags);
+    }
+
+    pub(super) fn mouse_moved(&mut self, to: (f64, f64), flags: CGEventFlags) {
+        if self.gesture.is_some() {
+            return;
+        }
+        let Some(hit) = self.hit(to, false) else {
+            return;
+        };
+        self.post(
+            CGEventType::MouseMoved,
+            to,
+            hit.target,
+            Button::Left,
+            0,
+            0,
+            flags,
+        );
+    }
+
+    pub(super) fn scroll(
+        &mut self,
+        at: (f64, f64),
+        delta: (f64, f64),
+        continuous: bool,
+        phase: i64,
+        momentum: i64,
+        flags: CGEventFlags,
+    ) {
+        let Some(hit) = self.hit(at, false) else {
+            return;
+        };
+        // On a Mac the window under the pointer takes the scroll, focused
+        // or not. Apps here see events posted to them, and some hand those
+        // to their focused view, so focus the window under the pointer when
+        // a gesture starts, as a click would. Wheel ticks have no phase.
+        let starts = matches!(phase, 1 | 128) || (phase == 0 && momentum == 0);
+        if starts && self.focused != Some(hit.target) {
+            if !crate::mac::app_turn::take(hit.target.pid, What::Pointer) {
+                return;
+            }
+            self.focus(hit.target);
+        }
+        let Some(event) = scroll_event(
+            self.source.as_deref(),
+            at,
+            delta,
+            continuous,
+            phase,
+            momentum,
+            flags,
+        ) else {
+            return;
+        };
+        let (routed, _) = stamp_routing(&event, at, hit.target);
+        // AppKit routes a scroll by its location in the window, and drops it
+        // when that point misses: give it relative to the window that draws it.
+        let local = hit.scroll_location(at, routed);
+        unsafe { SSEventSetWindowLocation(&event, CGPoint::new(local.0, local.1)) };
+        deliver(&event, hit.target.pid, false);
+    }
+}
