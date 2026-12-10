@@ -32,7 +32,7 @@ Control methods (ADR 0005): `appNotesGet` (`{bundleId?}`: one note, or every not
 
 The MCP tool `app_notes` takes `action` `get`, `list`, `set`, `append`, `delete` or `reset`, `bundle_id` and `note`. It checks the bundle id and note before it calls the app, so a credential never leaves the MCP process. Only `list` works without a bundle id, so no agent call wipes every note.
 
-A note reaches the agent without a call. `launchApp`, `placeWindow` and `windowState` replies carry the window's `bundleId` and, when the app has a note, `appNote`. The MCP server shows it once per Agent Session and bundle id: as `appNote` in the result of `launch_app` and `place_window`, and as a first text block before the tree in `get_window_state`. It tracks a hash of each note it showed, by session key, so a note shows again only after it changed, and one the session read or wrote through `app_notes` doesn't show again. A headless caller that opens WeCom gets the background chat-switch steps in the same answer, on its first turn.
+A note reaches the agent without a call. `launchApp`, `placeWindow` and `windowState` replies carry the window's `bundleId` and, when the app has a note, `appNote`. The MCP server shows it once per Agent Session and bundle id: as `appNote` in the result of `launch_app` and `place_window`, and as a first text block before the tree in `get_window_state`. It tracks a hash of each note it showed, by session key, so a note shows again only after it changed, and one the session read or wrote through `app_notes` doesn't show again. A headless caller that opens WeCom gets the verified UI caveats and message-send steps in the same answer, on its first turn.
 
 ## Considered options
 

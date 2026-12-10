@@ -214,8 +214,8 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         "com.tencent.WeWorkMac",
         "WeCom (AppKit):
 - Accessibility exposes a rich tree: get_window_state with max_depth 4 lists the chat rows and the search textfield; max_depth 2 shows the chat textarea at the bottom without truncation.
-- In the background, computer left_click and act_on_element click (AXPress) on chat-list rows do not switch chats.
-- Switch chats without real_input: act_on_element focus on the search textfield, then set_value with the contact's name, computer wait 0.8 s, then computer key Return. Don't computer type into the search box without that wait.
+- In the background, computer left_click and act_on_element click on chat-list NSTableView rows do not switch chats while WeCom is unfocused.
+- Switch chats: if the target row is visible in the left chat list and autonomy permits, computer left_click with real_input: true switches reliably. Background search via act_on_element focus + set_value on the search textfield only opens the results dropdown when focus freshly enters an unfocused field with a changed value (it does not open if the field is already focused with stale text); verify the dropdown opened in a screenshot before pressing Return.
 - Send a message: find the chat textarea with get_window_state (max_depth 2, image false), act_on_element insert_text, read_text to check it, focus, then computer key Return.",
     ),
 ];
