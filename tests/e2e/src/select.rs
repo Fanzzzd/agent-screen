@@ -147,6 +147,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/alerts.rs", &[Windows]),
     ("crates/model/src/app_turn.rs", &[AgentInput, Windows]),
     ("crates/model/src/arrangement.rs", &[Displays]),
+    ("crates/model/src/assist.rs", &[Settings]),
     (
         "crates/model/src/autonomy.rs",
         &[Autonomy, WindowAccess, InputQueue],

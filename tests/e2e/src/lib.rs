@@ -2030,8 +2030,13 @@ pub fn start_ungranted_app() -> Result<PathBuf> {
     stop_app(Path::new(INSTALLED_APP));
     stop_app(&debug_app());
     // Opened by launchd, it answers for itself instead of borrowing ours.
-    sh("/usr/bin/open", &[copy_str])?;
-    wait_listening_at(&socket_of(None));
+    // Run on the `e2e` instance so `debugShow` (`Reach::E2e`) answers without
+    // touching the user's default instance socket.
+    sh(
+        "/usr/bin/open",
+        &["-n", "--env", "AGENTSCREEN_INSTANCE=e2e", copy_str],
+    )?;
+    wait_listening_at(&socket_of(Some("e2e")));
     Ok(copy)
 }
 

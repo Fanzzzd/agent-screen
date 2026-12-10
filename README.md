@@ -75,7 +75,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 1. **Install.** You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle. If you choose **Nightly** in Settings, the app tracks `main`.
 
-2. **Grant permissions.** Open Agent Screen and allow **Screen & System Audio Recording** and **Accessibility**.
+2. **Grant permissions.** Open Agent Screen and allow **Accessibility** and **Screen & System Audio Recording**.
 
 3. **Connect clients.** In Settings > Agent you can press **Connect All Detected**, or you can run the command below:
 
