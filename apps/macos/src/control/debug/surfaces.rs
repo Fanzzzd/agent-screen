@@ -166,7 +166,7 @@ pub(super) async fn debug_show(
                 .input_queue
                 .owner(id, connection)
                 .map_err(ControlError::invalid)?;
-            let item = crate::input_queue::MenuItem {
+            let item = agent_screen_model::input_queue::MenuItem {
                 target: WindowTarget {
                     pid: 0,
                     window_id: 0,
@@ -181,7 +181,7 @@ pub(super) async fn debug_show(
                     owner,
                     format!("preview-menu:{id}"),
                     "Preview a menu item that needs a real click".into(),
-                    Some(crate::input_queue::Plan::MenuItem(item)),
+                    Some(agent_screen_model::input_queue::Plan::MenuItem(item)),
                 )
                 .map_err(ControlError::invalid)?;
             c.input_queue.detach(request);
@@ -218,7 +218,7 @@ pub(super) async fn debug_show(
                 )
             };
             let drags = paths.into_iter().take(count).map(|(from, to)| {
-                crate::input_queue::Plan::Drag(crate::input_queue::Drag {
+                agent_screen_model::input_queue::Plan::Drag(agent_screen_model::input_queue::Drag {
                     target: WindowTarget {
                         pid: 0,
                         window_id: 0,
@@ -239,7 +239,7 @@ pub(super) async fn debug_show(
                 })
             });
             let click = p.int("presses").map(|presses| {
-                crate::input_queue::Plan::Click(preview_click(
+                agent_screen_model::input_queue::Plan::Click(preview_click(
                     area,
                     presses,
                     p,
@@ -282,7 +282,7 @@ pub(super) async fn debug_show(
                     owner,
                     format!("preview-click:{id}"),
                     "Preview a click that needs the real pointer".into(),
-                    Some(crate::input_queue::Plan::Click(plan)),
+                    Some(agent_screen_model::input_queue::Plan::Click(plan)),
                 )
                 .map_err(ControlError::invalid)?;
             c.input_queue.detach(request);
@@ -621,13 +621,13 @@ fn preview_click(
     presses: i64,
     p: &Args<'_>,
     now: u64,
-) -> crate::input_queue::Click {
+) -> agent_screen_model::input_queue::Click {
     let click = agent_screen_model::real_click::Click::new(
         agent_screen_model::real_click::Button::Left,
         presses.clamp(1, 3),
     )
     .expect("one to three presses");
-    crate::input_queue::Click {
+    agent_screen_model::input_queue::Click {
         target: WindowTarget {
             pid: 0,
             window_id: 0,

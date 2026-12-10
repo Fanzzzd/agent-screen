@@ -1,5 +1,5 @@
-use super::routing::hit_list;
-use super::stamping::stamp_routing_using;
+use super::super::routing::hit_list;
+use super::super::stamping::stamp_routing_using;
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 

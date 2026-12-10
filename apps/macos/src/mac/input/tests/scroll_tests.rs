@@ -1,4 +1,4 @@
-use super::stamping::scroll_event;
+use super::super::stamping::scroll_event;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags};
 
 #[test]

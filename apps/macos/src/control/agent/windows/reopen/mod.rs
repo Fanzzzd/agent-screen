@@ -590,5 +590,4 @@ pub(in crate::control::agent) async fn release_user_took_claim(
 }
 
 #[cfg(test)]
-#[path = "../tests/reopen_state_tests.rs"]
 mod reopen_state_tests;

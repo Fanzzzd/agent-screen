@@ -9,6 +9,7 @@ This file is for agents working on Agent Screen's code. `docs/agents/AGENTS.md` 
 | Task                                                      | Read                                                |
 | --------------------------------------------------------- | --------------------------------------------------- |
 | Anything that names a domain concept (display, Takeover…) | `CONTEXT.md`                                        |
+| Finding which folder/module owns a feature                | `ARCHITECTURE.md`                                   |
 | Input, display lifecycle, window ownership, AeroSpace     | the matching ADR in `docs/adr/`                     |
 | Building, tests, debug control methods, releases          | `docs/DEVELOPMENT.md`                               |
 | User-visible behavior                                     | `README.md`, which describes it and changes with it |

@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod content_cache_tests;
 mod encode;
 

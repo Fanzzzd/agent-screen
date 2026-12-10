@@ -423,7 +423,7 @@ impl Shell {
         // front: the loan looks for it, and the grant is then held for the
         // agent's next action (ADR 0028).
         let clicks = match &plan {
-            crate::input_queue::Plan::Click(click) => Some(click.target.pid),
+            agent_screen_model::input_queue::Plan::Click(click) => Some(click.target.pid),
             _ => None,
         };
         // The user allowed this very request on its card (ADR 0032).

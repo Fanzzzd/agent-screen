@@ -365,12 +365,12 @@ pub(super) async fn queued_direct_input(
     operation: String,
     reason: String,
     target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
-    action: crate::input_queue::DirectAction,
+    action: agent_screen_model::input_queue::DirectAction,
     cx: &mut AsyncApp,
 ) -> Reply {
     let id = binding.id;
     let element_token = match &action {
-        crate::input_queue::DirectAction::Element { token, .. } => Some(*token),
+        agent_screen_model::input_queue::DirectAction::Element { token, .. } => Some(*token),
         _ => None,
     };
     let release_on_err = |token: Option<u64>| {
@@ -406,7 +406,7 @@ pub(super) async fn queued_direct_input(
     // A Protected App target (a drag's destination included) or a macOS
     // prompt on screen: only the user's Allow on the card runs it.
     let drag_to = match &action {
-        crate::input_queue::DirectAction::Drag { to, .. } => Some(*to),
+        agent_screen_model::input_queue::DirectAction::Drag { to, .. } => Some(*to),
         _ => None,
     };
     let (to_pids, needs_allow) = off(cx, move || {
@@ -428,14 +428,15 @@ pub(super) async fn queued_direct_input(
         (to_pids, needs_allow)
     })
     .await;
-    let plan = crate::input_queue::Plan::Direct(crate::input_queue::Direct {
-        area,
-        display_name,
-        target_pids,
-        to_pids,
-        action,
-        needs_allow,
-    });
+    let plan =
+        agent_screen_model::input_queue::Plan::Direct(agent_screen_model::input_queue::Direct {
+            area,
+            display_name,
+            target_pids,
+            to_pids,
+            action,
+            needs_allow,
+        });
     let (owner, request) = match core.update(cx, |c, cx| {
         live_user_display_guard_in(c, binding)?;
         let owner = c
@@ -576,7 +577,7 @@ pub(super) async fn user_element_action(
         Some(agent_screen_model::direct_input::EndpointPids::host_only(
             window.pid,
         )),
-        crate::input_queue::DirectAction::Element {
+        agent_screen_model::input_queue::DirectAction::Element {
             token,
             window,
             element: element_num,

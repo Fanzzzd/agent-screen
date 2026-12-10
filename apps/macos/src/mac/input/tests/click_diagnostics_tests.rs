@@ -1,5 +1,5 @@
-use super::mouse::record_hit;
-use super::routing::Hit;
+use super::super::mouse::record_hit;
+use super::super::routing::Hit;
 use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::{Click, Phase};
 use crate::model::{Rect, WindowTarget};

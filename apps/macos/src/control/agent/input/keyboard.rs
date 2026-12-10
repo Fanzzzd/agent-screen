@@ -51,7 +51,7 @@ pub(in crate::control::agent) async fn type_action(
                 op,
                 reason,
                 target_pid,
-                crate::input_queue::DirectAction::Type { text },
+                agent_screen_model::input_queue::DirectAction::Type { text },
                 cx,
             )
             .await,
@@ -166,7 +166,7 @@ pub(in crate::control::agent) async fn key_action(
                 format!("direct-key:{id}:{keys}:{repeat}"),
                 format!("Press {keys} on the user's screen"),
                 target_pid,
-                crate::input_queue::DirectAction::Key {
+                agent_screen_model::input_queue::DirectAction::Key {
                     chords: expanded,
                     label: keys,
                 },
@@ -497,7 +497,7 @@ pub(in crate::control::agent) async fn hold_key(
                 format!("direct-hold-key:{id}:{keys}:{duration_ms}"),
                 format!("Hold {keys} for {duration_ms} ms on the user's screen"),
                 target_pid,
-                crate::input_queue::DirectAction::HoldKey {
+                agent_screen_model::input_queue::DirectAction::HoldKey {
                     chord,
                     duration_ms,
                     label: keys,

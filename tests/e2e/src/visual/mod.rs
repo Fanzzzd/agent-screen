@@ -619,5 +619,4 @@ pub fn pr_section(rows: &[Row], base: &str, head: &str) -> PrSection {
 }
 
 #[cfg(test)]
-#[path = "visual_tests.rs"]
 mod tests;

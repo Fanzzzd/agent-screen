@@ -1,8 +1,8 @@
 use super::containment_ok;
-use crate::input_queue::{Click, Drag, MenuItem};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::input_queue::{Click, Drag, MenuItem};
 use agent_screen_model::open_menu::AIM_GONE;
 use agent_screen_model::{real_click, real_drag};
 use std::sync::atomic::AtomicBool;

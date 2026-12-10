@@ -79,7 +79,7 @@ pub struct Core {
     /// Agent calls waiting in `waitForControl` on a phone handle.
     phone_control_waiters:
         HashMap<PhoneId, Vec<futures::channel::oneshot::Sender<serde_json::Value>>>,
-    pub input_queue: crate::input_queue::InputQueue,
+    pub input_queue: agent_screen_model::input_queue::InputQueue,
     /// The user's Autonomy Mode and the Kept Windows (ADR 0025).
     pub autonomy: crate::autonomy::Autonomy,
     /// Window Requests waiting in Auto for a window In Use, by display.
@@ -227,7 +227,7 @@ impl Core {
             phone_trees: HashMap::new(),
             phone_access_waiters: HashMap::new(),
             phone_control_waiters: HashMap::new(),
-            input_queue: crate::input_queue::InputQueue::new(crate::autonomy::gate()),
+            input_queue: agent_screen_model::input_queue::InputQueue::new(crate::autonomy::gate()),
             autonomy: crate::autonomy::Autonomy::load(),
             window_waits: HashMap::new(),
             window_wait_serial: 0,

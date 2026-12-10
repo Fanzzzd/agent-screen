@@ -420,7 +420,7 @@ pub(super) async fn move_pointer(
                 format!("direct-move:{id}:{x}:{y}:{}", modifier_bits(modifiers)),
                 format!("Move pointer to ({x}, {y}) on the user's screen"),
                 target_pid,
-                crate::input_queue::DirectAction::Move {
+                agent_screen_model::input_queue::DirectAction::Move {
                     at: point,
                     flags: crate::mac::input::flags(modifiers).0,
                 },
@@ -553,7 +553,7 @@ pub(super) async fn scroll(
                 ),
                 format!("Scroll at ({x}, {y}) on the user's screen"),
                 target_pid,
-                crate::input_queue::DirectAction::Scroll {
+                agent_screen_model::input_queue::DirectAction::Scroll {
                     at: point,
                     delta,
                     flags: crate::mac::input::flags(modifiers).0,

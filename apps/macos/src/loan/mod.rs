@@ -7,13 +7,13 @@
 mod actions;
 mod direct;
 
-use crate::input_queue::Plan;
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{app_turn, armed_hold, ax, cg, input};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use actions::{execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
+use agent_screen_model::input_queue::Plan;
 use direct::execute_direct;
 use std::collections::BTreeMap;
 use std::sync::Mutex;

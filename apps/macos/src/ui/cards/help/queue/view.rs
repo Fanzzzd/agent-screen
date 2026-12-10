@@ -2,8 +2,8 @@
 
 use crate::core::Core;
 use crate::i18n::t;
-use crate::input_queue::Plan;
 use crate::model::DisplayId;
+use agent_screen_model::input_queue::Plan;
 use std::cell::{Cell, RefCell};
 
 const IDLE_SECONDS: u64 = agent_screen_model::input_queue::IDLE_MS / 1000;
@@ -31,7 +31,7 @@ pub fn preview_steps(steps: Vec<(DisplayId, Plan)>) {
 /// The preview's steps as items, or none, forgetting them once the queue
 /// is empty.
 fn previewed(
-    input: &crate::input_queue::InputQueue,
+    input: &agent_screen_model::input_queue::InputQueue,
     agent_of: impl Fn(DisplayId) -> String,
 ) -> Vec<Item> {
     if input.queue.waiting().next().is_none() && input.queue.grant().is_none() {
@@ -56,7 +56,7 @@ fn previewed(
 /// in the user's language, or the agent's reason for a request that only
 /// asks.
 pub fn request_text(
-    input: &crate::input_queue::InputQueue,
+    input: &agent_screen_model::input_queue::InputQueue,
     request: &agent_screen_model::input_queue::Request,
 ) -> String {
     let base = match input.plan(request.id) {
@@ -97,8 +97,8 @@ fn plan_text(plan: &Plan) -> String {
     }
 }
 
-fn direct_text(direct: &crate::input_queue::Direct) -> String {
-    use crate::input_queue::DirectAction;
+fn direct_text(direct: &agent_screen_model::input_queue::Direct) -> String {
+    use agent_screen_model::input_queue::DirectAction;
     use agent_screen_model::real_click::{self, Verb};
     let screen = &direct.display_name;
     match &direct.action {
@@ -165,7 +165,7 @@ const TITLE_CHARS: usize = 20;
 
 /// A click the user is asked to allow: what it does, where, and in which
 /// app and window.
-fn click_text(click: &crate::input_queue::Click) -> String {
+fn click_text(click: &agent_screen_model::input_queue::Click) -> String {
     use agent_screen_model::real_click::{self, Verb};
     let (x, y) = real_click::display_point(click.at, click.area);
     let app = &click.app;
@@ -250,8 +250,8 @@ fn kind(plan: Option<&Plan>) -> Kind {
         Some(Plan::Click(_)) => Kind::Clicks,
         Some(Plan::MenuItem(_)) => Kind::Menus,
         Some(Plan::Direct(d)) => match d.action {
-            crate::input_queue::DirectAction::Click { .. } => Kind::Clicks,
-            crate::input_queue::DirectAction::Drag { .. } => Kind::Drags,
+            agent_screen_model::input_queue::DirectAction::Click { .. } => Kind::Clicks,
+            agent_screen_model::input_queue::DirectAction::Drag { .. } => Kind::Drags,
             _ => Kind::Mixed,
         },
         _ => Kind::Drags,

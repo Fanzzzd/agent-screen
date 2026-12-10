@@ -11,7 +11,6 @@ use objc2_core_foundation::{CFBoolean, CFString, CFURL};
 
 mod edits;
 #[cfg(test)]
-#[path = "tests.rs"]
 mod poll_tests;
 
 pub use edits::{cancel, confirm, delete_backward, insert, select_all, tab};

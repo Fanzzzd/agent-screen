@@ -56,7 +56,7 @@ pub(in crate::control::agent) async fn queued_drag(
     };
     // A press held across calls would keep the user's button down while the
     // agent thinks, so only a whole drag runs; a press only asks.
-    let plan = to.map(|to| crate::input_queue::Drag {
+    let plan = to.map(|to| agent_screen_model::input_queue::Drag {
         target,
         frame,
         drop,
@@ -85,7 +85,7 @@ pub(in crate::control::agent) async fn queued_drag(
                 owner.clone(),
                 operation,
                 reason,
-                plan.map(crate::input_queue::Plan::Drag),
+                plan.map(agent_screen_model::input_queue::Plan::Drag),
             )?;
             let (eff_purpose, eff_expect) =
                 resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
@@ -240,7 +240,7 @@ pub(in crate::control::agent) async fn queued_click(
         real_click::Verb::MiddleClick => "Middle-click",
     };
     let reason = format!("{verb} at ({x}, {y}) in {app} with the user's pointer");
-    let plan = crate::input_queue::Click {
+    let plan = agent_screen_model::input_queue::Click {
         target,
         frame,
         menu: hit.menu,
@@ -269,7 +269,7 @@ pub(in crate::control::agent) async fn queued_click(
             .input_queue
             .owner(id, connection)
             .map_err(ControlError::invalid)?;
-        let plan = crate::input_queue::Click {
+        let plan = agent_screen_model::input_queue::Click {
             asked_ms: c.input_queue.now(),
             ..plan
         };
@@ -279,7 +279,7 @@ pub(in crate::control::agent) async fn queued_click(
                 owner.clone(),
                 operation,
                 reason,
-                Some(crate::input_queue::Plan::Click(plan)),
+                Some(agent_screen_model::input_queue::Plan::Click(plan)),
             )
             .map_err(ControlError::invalid)?;
         let (eff_purpose, eff_expect) =
@@ -325,7 +325,7 @@ pub(in crate::control::agent) async fn queued_click(
     let changed = r["failure"].as_str() == Some(real_click::CONTENT_CHANGED);
     let (waited, refusals, popup) = core.update(cx, |c, cx| {
         let asked = match c.input_queue.plan(request) {
-            Some(crate::input_queue::Plan::Click(click)) => click.asked_ms,
+            Some(agent_screen_model::input_queue::Plan::Click(click)) => click.asked_ms,
             _ => c.input_queue.now(),
         };
         let waited = real_click::waited_seconds(asked, c.input_queue.now());
@@ -444,7 +444,7 @@ pub(in crate::control::agent) async fn queued_menu_press(
     let app = off(cx, move || app::name(target.pid))
         .await
         .unwrap_or_else(|| "the app".into());
-    let item = crate::input_queue::MenuItem {
+    let item = agent_screen_model::input_queue::MenuItem {
         target,
         area,
         app: app.clone(),
@@ -462,7 +462,7 @@ pub(in crate::control::agent) async fn queued_menu_press(
                 owner.clone(),
                 operation,
                 reason,
-                Some(crate::input_queue::Plan::MenuItem(item)),
+                Some(agent_screen_model::input_queue::Plan::MenuItem(item)),
             )?;
             let (eff_purpose, eff_expect) =
                 resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);

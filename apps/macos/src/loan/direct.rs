@@ -1,13 +1,13 @@
 mod element;
 
 use super::{containment_ok, resolve_user_display_target, take_direct_element};
-use crate::input_queue::{Direct, DirectAction};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::direct_input::{
     EndpointPids, Lift, LiveObservation, TargetExpectation, verify_execution,
 };
+use agent_screen_model::input_queue::{Direct, DirectAction};
 use element::execute_direct_element;
 use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -84,7 +84,7 @@ pub(in crate::control::agent) async fn click_action(
                 ),
                 format!("{verb} at ({x}, {y}) on the user's screen"),
                 target_pid,
-                crate::input_queue::DirectAction::Click {
+                agent_screen_model::input_queue::DirectAction::Click {
                     at: point,
                     click,
                     flags: crate::mac::input::flags(modifiers).0,
@@ -364,7 +364,7 @@ pub(in crate::control::agent) async fn drag_action(
                 ),
                 format!("Drag from ({fx}, {fy}) to ({tx}, {ty}) on the user's screen"),
                 target_pid,
-                crate::input_queue::DirectAction::Drag {
+                agent_screen_model::input_queue::DirectAction::Drag {
                     from,
                     to,
                     button: real_click_button(button),

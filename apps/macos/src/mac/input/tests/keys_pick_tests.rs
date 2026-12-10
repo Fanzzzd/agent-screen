@@ -1,5 +1,5 @@
-use super::keyboard::choose_for_keys;
-use super::routing::Hit;
+use super::super::keyboard::choose_for_keys;
+use super::super::routing::Hit;
 use crate::model::{Rect, WindowTarget};
 
 const DISPLAY: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);

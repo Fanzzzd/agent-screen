@@ -11,7 +11,6 @@ mod control;
 mod core;
 mod crash;
 mod dismissal;
-mod input_queue;
 mod lifecycle;
 mod loan;
 mod logger;

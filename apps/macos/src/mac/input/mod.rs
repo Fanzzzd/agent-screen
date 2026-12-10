@@ -30,36 +30,7 @@ pub use routing::{
 };
 
 #[cfg(test)]
-#[path = "tests/probe_tests.rs"]
-mod probe_tests;
-
-#[cfg(test)]
-#[path = "tests/click_diagnostics_tests.rs"]
-mod click_diagnostics_tests;
-
-#[cfg(test)]
-#[path = "tests/remote_panel_tests.rs"]
-mod remote_panel_tests;
-
-#[cfg(test)]
-#[path = "tests/popover_routing_tests.rs"]
-mod popover_routing_tests;
-
-#[cfg(test)]
-#[path = "tests/routing_bounds_tests.rs"]
-mod routing_bounds_tests;
-
-#[cfg(test)]
-#[path = "tests/scroll_tests.rs"]
-mod scroll_tests;
-
-#[cfg(test)]
-#[path = "tests/popup_tests.rs"]
-mod popup_tests;
-
-#[cfg(test)]
-#[path = "tests/keys_pick_tests.rs"]
-mod keys_pick_tests;
+mod tests;
 
 use self::stamping::stamp_time;
 use crate::keychord::{KeyChord, Modifiers};

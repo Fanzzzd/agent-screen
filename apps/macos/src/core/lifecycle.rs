@@ -191,7 +191,7 @@ impl Core {
     /// register their new `InputQueue` owners (`H1`, `M1`, `L3`).
     pub(crate) fn rebind_session_in<H>(
         displays: &mut Displays<H>,
-        input_queue: &mut crate::input_queue::InputQueue,
+        input_queue: &mut agent_screen_model::input_queue::InputQueue,
         closed: &HashSet<u64>,
         key: &str,
         connection: u64,
@@ -230,7 +230,7 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_session_call_in<H>(
         displays: &mut Displays<H>,
-        input_queue: &mut crate::input_queue::InputQueue,
+        input_queue: &mut agent_screen_model::input_queue::InputQueue,
         closed: &HashSet<u64>,
         sessions: &mut HashMap<u64, String>,
         connection: u64,
@@ -278,7 +278,7 @@ impl Core {
 
     pub(crate) fn reuse_session_display_in<H>(
         displays: &mut Displays<H>,
-        input_queue: &mut crate::input_queue::InputQueue,
+        input_queue: &mut agent_screen_model::input_queue::InputQueue,
         closed: &HashSet<u64>,
         connection: u64,
         key: &str,
@@ -430,7 +430,7 @@ impl Core {
 
     pub(crate) fn disconnect_connection_in<H>(
         displays: &mut Displays<H>,
-        input_queue: &mut crate::input_queue::InputQueue,
+        input_queue: &mut agent_screen_model::input_queue::InputQueue,
         closed: &mut HashSet<u64>,
         closed_order: &mut std::collections::VecDeque<u64>,
         sessions: &mut HashMap<u64, String>,

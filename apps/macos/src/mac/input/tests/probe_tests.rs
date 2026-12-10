@@ -1,4 +1,4 @@
-use super::probe::{Answered, Probe, Seen, look_again_in};
+use super::super::probe::{Answered, Probe, Seen, look_again_in};
 use crate::model::Rect;
 use agent_screen_model::viewer_keys::{Focus, Secrecy};
 use std::time::Duration;

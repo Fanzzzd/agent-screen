@@ -3,13 +3,13 @@
 use super::view::{Item, QueueView, Step};
 use crate::core::Core;
 use crate::i18n::t;
-use crate::input_queue::Plan;
 use crate::model::DisplayId;
 use crate::ui::cards::help::picture;
 use crate::ui::kit::{Tone, card_button, tabular};
 use crate::ui::peek;
 use crate::ui::shell::{self, Shell};
 use crate::ui::theme::{self, Theme};
+use agent_screen_model::input_queue::Plan;
 use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
     Bounds, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels,

@@ -3,14 +3,12 @@ use gpui::AsyncApp;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-#[path = "focus_restore.rs"]
 mod focus_restore;
 #[cfg(test)]
 use focus_restore::check_and_restore_with;
 use focus_restore::check_and_restore_with_history;
 
 #[cfg(test)]
-#[path = "tests/mod.rs"]
 mod tests;
 
 /// What happened to the front app's keyboard focus after an accessibility action.

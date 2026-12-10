@@ -1,7 +1,7 @@
-use super::click_target::resolve_real_click;
-use super::keyboard::focused_hit;
-use super::routing::{Hit, click_check_in, hit_list, topmost_hit_in};
-use super::stamping::stamp_routing_using;
+use super::super::click_target::resolve_real_click;
+use super::super::keyboard::focused_hit;
+use super::super::routing::{Hit, click_check_in, hit_list, topmost_hit_in};
+use super::super::stamping::stamp_routing_using;
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 
