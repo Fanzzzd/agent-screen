@@ -31,18 +31,10 @@ const FRESH_TUNNEL_DELAY: Duration = Duration::from_millis(300);
 const SCROLL_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const DEFAULT_DIMS: (u32, u32) = (1179, 2556);
 
-/// Private shared Tokio runtime for CoreDevice sessions (Phase 3a unifies onto `phone::runtime::rt()`).
-pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("agent-screen-ios-cd")
-            .enable_all()
-            .build()
-            .expect("ios_cd tokio runtime")
-    })
-}
+/// The phone backends' shared Tokio runtime. Handle calls and debug ops run on it;
+/// each session actor keeps its own single-threaded `LocalSet` thread because
+/// `idevice` service futures are not `Send`.
+pub(crate) use crate::phone::runtime::rt;
 
 fn process_origin() -> Instant {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -176,6 +168,7 @@ struct SharedTelemetry {
 struct TelemetryInner {
     state: SessionState,
     lease: LeaseState,
+    first_download: bool,
     ddi_build: Option<String>,
     ddi_version: Option<String>,
     video_stats: Option<Arc<VideoStats>>,
@@ -191,6 +184,7 @@ impl SharedTelemetry {
             inner: Arc::new(Mutex::new(TelemetryInner {
                 state: SessionState::Idle,
                 lease: LeaseState::Off,
+                first_download: false,
                 ddi_build: None,
                 ddi_version: None,
                 video_stats: None,
@@ -211,6 +205,13 @@ impl SharedTelemetry {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.state == next {
                 return;
+            }
+            match &next {
+                SessionState::Preparing(CdStage::Downloading { .. }) => g.first_download = true,
+                SessionState::Idle | SessionState::Ready | SessionState::Failed(_) => {
+                    g.first_download = false;
+                }
+                _ => {}
             }
             g.state = next;
             g.changed.clone()
@@ -277,6 +278,24 @@ impl SharedTelemetry {
             .clone()
     }
 
+    fn lease(&self) -> LeaseState {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).lease
+    }
+
+    fn is_first_download(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .first_download
+    }
+
+    fn frames_decoded(&self) -> u64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.video_stats.as_ref().map_or(0, |vs| {
+            vs.frames_decoded.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
     fn debug_json(&self) -> Value {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (fps, frames_decoded, decode_errors, dims) = match &g.video_stats {
@@ -325,6 +344,8 @@ enum HidAction {
     Up((f64, f64), (u32, u32)),
     Wheel(WheelEvent, Duration),
     Tap((f64, f64), (u32, u32)),
+    DoubleTap((f64, f64), (u32, u32)),
+    LongPress((f64, f64), (u32, u32), u64),
     Drag((f64, f64), (f64, f64), (u32, u32), u64),
     Key(PhoneKey, (u32, u32)),
 }
@@ -355,6 +376,17 @@ enum SessionCmd {
     Tap {
         pt: (f64, f64),
         size: (u32, u32),
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    DoubleTap {
+        pt: (f64, f64),
+        size: (u32, u32),
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    LongPress {
+        pt: (f64, f64),
+        size: (u32, u32),
+        duration_ms: u64,
         reply: oneshot::Sender<Result<(), String>>,
     },
     Drag {
@@ -421,6 +453,9 @@ impl CdSessionHandle {
         let thread_name = format!("ios-cd-{}", &udid[..udid.len().min(8)]);
         let spawned = std::thread::Builder::new()
             .name(thread_name)
+            // macOS spawned threads default to a tiny stack (512 KB–2 MB) while
+            // unoptimized debug builds hold large `idevice` async state machines.
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -448,17 +483,10 @@ impl CdSessionHandle {
         }
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
-    pub(crate) fn udid(&self) -> &str {
-        &self.udid
-    }
-
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) fn state(&self) -> SessionState {
         self.telemetry.state()
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) fn set_changed_callback(&self, cb: Option<ChangedCallback>) {
         self.telemetry.set_changed(cb);
     }
@@ -470,14 +498,12 @@ impl CdSessionHandle {
 
     /// Non-blocking coalesced pointer-move enqueue: overwrites any older unconsumed move
     /// so high-frequency Viewer mouse moves never back up the actor queue.
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) fn enqueue_pointer_move(&self, pt: (f64, f64), size: (u32, u32)) {
         *self.pending_move.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(PendingMove { pt, size });
         self.move_notify.notify_one();
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) async fn prepare(&self) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -488,7 +514,6 @@ impl CdSessionHandle {
             .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver & stream tier.
     pub(crate) async fn set_viewer_held(
         &self,
         held: bool,
@@ -507,44 +532,6 @@ impl CdSessionHandle {
             .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
-    pub(crate) async fn pointer_down(
-        &self,
-        pt: (f64, f64),
-        size: (u32, u32),
-    ) -> Result<(), String> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(SessionCmd::PointerDown { pt, size, reply })
-            .await
-            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
-        rx.await
-            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
-    }
-
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
-    pub(crate) async fn pointer_up(&self, pt: (f64, f64), size: (u32, u32)) -> Result<(), String> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(SessionCmd::PointerUp { pt, size, reply })
-            .await
-            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
-        rx.await
-            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
-    }
-
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
-    pub(crate) async fn wheel(&self, event: WheelEvent) -> Result<(), String> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(SessionCmd::Wheel { event, reply })
-            .await
-            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
-        rx.await
-            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
-    }
-
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) async fn tap(&self, pt: (f64, f64), size: (u32, u32)) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -555,7 +542,89 @@ impl CdSessionHandle {
             .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
+    pub(crate) async fn double_tap(&self, pt: (f64, f64), size: (u32, u32)) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::DoubleTap { pt, size, reply })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    pub(crate) async fn long_press(
+        &self,
+        pt: (f64, f64),
+        size: (u32, u32),
+        duration_ms: u64,
+    ) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SessionCmd::LongPress {
+                pt,
+                size,
+                duration_ms,
+                reply,
+            })
+            .await
+            .map_err(|_| format!("CoreDevice session {} stopped", self.udid))?;
+        rx.await
+            .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
+    }
+
+    /// Clear a `Failed` state back to `Idle` so the next `prepare()` starts over.
+    pub(crate) fn clear_failure(&self) {
+        if matches!(self.telemetry.state(), SessionState::Failed(_)) {
+            self.telemetry.set_state(SessionState::Idle);
+        }
+    }
+
+    /// Current picture size: decoded stream dimensions when a lease is on,
+    /// otherwise the last known or default iPhone portrait size.
+    pub(crate) fn current_dims(&self) -> (u32, u32) {
+        self.telemetry.current_dims()
+    }
+
+    /// Whether the session's stream is running (a lease is on).
+    #[allow(dead_code)]
+    pub(crate) fn lease_on(&self) -> bool {
+        self.telemetry.lease() == LeaseState::On
+    }
+
+    /// True while a first-time DDI download is part of the current preparation run.
+    pub(crate) fn is_first_download(&self) -> bool {
+        self.telemetry.is_first_download()
+    }
+
+    /// Total HEVC frames decoded during the current media lease.
+    pub(crate) fn frames_decoded(&self) -> u64 {
+        self.telemetry.frames_decoded()
+    }
+
+    /// Non-blocking live pointer down for `PointerMode::Live` (Viewer UI thread).
+    pub(crate) fn send_live_down(&self, pt: (f64, f64), size: (u32, u32)) -> Result<(), String> {
+        let (reply, _rx) = oneshot::channel();
+        self.tx
+            .try_send(SessionCmd::PointerDown { pt, size, reply })
+            .map_err(|e| format!("CoreDevice session {} live down failed: {e}", self.udid))
+    }
+
+    /// Non-blocking live pointer up for `PointerMode::Live` (Viewer UI thread).
+    pub(crate) fn send_live_up(&self, pt: (f64, f64), size: (u32, u32)) -> Result<(), String> {
+        let (reply, _rx) = oneshot::channel();
+        self.tx
+            .try_send(SessionCmd::PointerUp { pt, size, reply })
+            .map_err(|e| format!("CoreDevice session {} live up failed: {e}", self.udid))
+    }
+
+    /// Non-blocking live scroll wheel event for `WheelMode::Live` (Viewer UI thread).
+    pub(crate) fn send_live_wheel(&self, event: WheelEvent) -> Result<(), String> {
+        let (reply, _rx) = oneshot::channel();
+        self.tx
+            .try_send(SessionCmd::Wheel { event, reply })
+            .map_err(|e| format!("CoreDevice session {} live wheel failed: {e}", self.udid))
+    }
+
     pub(crate) async fn drag(
         &self,
         from: (f64, f64),
@@ -578,7 +647,6 @@ impl CdSessionHandle {
             .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) async fn press_key(&self, key: PhoneKey, size: (u32, u32)) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -589,7 +657,6 @@ impl CdSessionHandle {
             .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) async fn type_text(&self, text: String) -> Result<(), String> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -611,7 +678,6 @@ impl CdSessionHandle {
             .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) async fn release(&self) {
         let (reply, rx) = oneshot::channel();
         if self.tx.send(SessionCmd::Release { reply }).await.is_ok() && rx.await.is_err() {
@@ -675,7 +741,7 @@ impl CdSessionActor {
     async fn handle_cmd(&mut self, cmd: SessionCmd) -> bool {
         match cmd {
             SessionCmd::Prepare { reply } => {
-                let res = self.ensure_prepared().await;
+                let res = Box::pin(self.ensure_prepared()).await;
                 send_reply(reply, res);
             }
             SessionCmd::SetViewerHeld {
@@ -689,7 +755,7 @@ impl CdSessionActor {
                     video.set_frame_callback(frame_cb);
                 }
                 let res = if held {
-                    self.ensure_lease().await
+                    Box::pin(self.ensure_lease()).await
                 } else {
                     if let Some(ref mut input) = self.input {
                         let dims = self.telemetry.current_dims();
@@ -729,6 +795,21 @@ impl CdSessionActor {
             }
             SessionCmd::Tap { pt, size, reply } => {
                 let res = self.run_hid_action(HidAction::Tap(pt, size)).await;
+                send_reply(reply, res);
+            }
+            SessionCmd::DoubleTap { pt, size, reply } => {
+                let res = self.run_hid_action(HidAction::DoubleTap(pt, size)).await;
+                send_reply(reply, res);
+            }
+            SessionCmd::LongPress {
+                pt,
+                size,
+                duration_ms,
+                reply,
+            } => {
+                let res = self
+                    .run_hid_action(HidAction::LongPress(pt, size, duration_ms))
+                    .await;
                 send_reply(reply, res);
             }
             SessionCmd::Drag {
@@ -818,7 +899,7 @@ impl CdSessionActor {
     }
 
     async fn run_hid_action(&mut self, action: HidAction) -> Result<(), String> {
-        self.ensure_lease().await?;
+        Box::pin(self.ensure_lease()).await?;
         self.last_agent_action = Some(Instant::now());
         let Some(input) = self.input.as_mut() else {
             return Err("CoreDevice HID client is not connected".into());
@@ -829,6 +910,10 @@ impl CdSessionActor {
             HidAction::Up(pt, size) => input.touch_up(pt, size).await,
             HidAction::Wheel(event, now) => input.on_wheel(event, now).await,
             HidAction::Tap(pt, size) => input.tap(pt, size).await,
+            HidAction::DoubleTap(pt, size) => input.double_tap(pt, size).await,
+            HidAction::LongPress(pt, size, duration_ms) => {
+                input.long_press(pt, size, duration_ms).await
+            }
             HidAction::Drag(from, to, size, duration_ms) => {
                 input.drag(from, to, size, duration_ms).await
             }
@@ -843,7 +928,7 @@ impl CdSessionActor {
     }
 
     async fn handle_type_text(&mut self, text: &str) -> Result<(), String> {
-        self.ensure_lease().await?;
+        Box::pin(self.ensure_lease()).await?;
         self.last_agent_action = Some(Instant::now());
         let (Some(input), Some(tunnel)) = (self.input.as_mut(), self.tunnel.as_mut()) else {
             return Err("CoreDevice session is not ready for text input".into());
@@ -861,7 +946,7 @@ impl CdSessionActor {
 
     async fn handle_capture_png(&mut self) -> Result<Vec<u8>, String> {
         // Standalone screenshot does NOT take the displaystream/HID lease (Fable §1a).
-        self.ensure_prepared().await?;
+        Box::pin(self.ensure_prepared()).await?;
         let Some(tunnel) = self.tunnel.as_mut() else {
             return Err("CoreDevice tunnel is not connected".into());
         };
@@ -981,6 +1066,7 @@ impl CdSessionActor {
             return Err(msg);
         }
 
+        self.telemetry.set_state(SessionState::Ready);
         Ok(())
     }
 
@@ -988,7 +1074,7 @@ impl CdSessionActor {
         if self.video.is_some() && self.input.is_some() {
             return Ok(());
         }
-        self.ensure_prepared().await?;
+        Box::pin(self.ensure_prepared()).await?;
 
         self.telemetry.set_lease(LeaseState::Starting);
         self.telemetry
@@ -1101,7 +1187,6 @@ fn sessions() -> &'static Mutex<HashMap<String, CdSessionHandle>> {
 }
 
 /// Get the existing session actor for `udid`, or spawn one lazily.
-#[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
 pub(crate) fn get_or_create(udid: &str) -> CdSessionHandle {
     let mut guard = sessions().lock().unwrap_or_else(|e| e.into_inner());
     guard

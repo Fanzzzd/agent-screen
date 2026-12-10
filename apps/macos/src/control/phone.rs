@@ -256,7 +256,10 @@ pub(super) async fn use_phone(
         })
         .map_err(|message| with_phones(ControlError::not_found(message), &phones))?;
 
-    if !target.available {
+    // On iOS 27+ CoreDevice, a paired Developer Mode phone prepares lazily inside
+    // `capture()` (45 s bound) so `use_display` succeeds with zero prior clicks
+    // and returns `PhoneError::NeedsSetup` with the stage text if preparation fails.
+    if !target.available && target.route != agent_screen_model::phone::PhoneRoute::IosCoreDevice {
         return Err(ControlError::failed(
             target
                 .status_note
@@ -494,6 +497,12 @@ pub(super) async fn use_phone(
             core.update(cx, |c, cx| {
                 c.phones
                     .update_screen_size(&target.id, (shot.width, shot.height));
+                if target.route == agent_screen_model::phone::PhoneRoute::IosCoreDevice
+                    && let Some(p) = c.phones.devices.get_mut(&target.id)
+                {
+                    p.info.available = true;
+                    p.info.status_note = None;
+                }
                 cx.notify();
             });
             out["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&shot.png));
@@ -502,7 +511,19 @@ pub(super) async fn use_phone(
                 push_decoded_frame_to_ui(target.id.clone(), pb, cx);
             }
         }
-        Err(err) => out["screenshotError"] = json!(err),
+        Err(err) => {
+            if !target.available
+                && target.route == agent_screen_model::phone::PhoneRoute::IosCoreDevice
+            {
+                if !already_mine {
+                    core.update(cx, |c, cx| {
+                        let _ = c.disconnect_phone(&target.id, false, cx);
+                    });
+                }
+                return Err(ControlError::failed(err));
+            }
+            out["screenshotError"] = json!(err);
+        }
     }
     Ok(out)
 }

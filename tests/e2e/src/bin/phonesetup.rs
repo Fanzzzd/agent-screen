@@ -9,6 +9,9 @@
 //!   Mirroring while WebDriverAgent doesn't answer, USB once it does.
 //!   Agents still reach both, and each names the other as the same phone.
 //! - A phone's Peek tile is narrower than a display's.
+//! - Each of the 13 iOS 27 setup screens (`phone-setup-<code>`) shows in the
+//!   Viewer with its code and the buttons it owns: a screen that starting
+//!   WebDriverAgent can't fix never offers that button.
 //!
 //! The Viewer and Peek show on your screen for a moment. No virtual
 //! display, nothing moves your pointer.
@@ -163,6 +166,135 @@ fn test() -> Result<()> {
         phone_tile > 0.0 && phone_tile < tile * 0.75,
         phones.to_string(),
     );
+    setup_screens(&control, &alive)?;
     check("the app is still running", alive(&control), String::new());
+    Ok(())
+}
+
+/// A setup screen's code, and the Viewer buttons it must (`has`) or must
+/// not (`lacks`) show.
+struct Screen {
+    code: &'static str,
+    has: &'static [&'static str],
+    lacks: &'static [&'static str],
+}
+
+const START_WDA: &str = "setup-start-wda";
+const RECONNECT: &str = "setup-reconnect";
+
+const SCREENS: &[Screen] = &[
+    Screen {
+        code: "ios-trust",
+        has: &["setup-ios-ask-trust"],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-locked",
+        has: &[],
+        lacks: &[RECONNECT, START_WDA],
+    },
+    Screen {
+        code: "ios-devmode",
+        has: &["setup-ios-reveal-devmode"],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-ddi",
+        has: &[],
+        lacks: &[RECONNECT, START_WDA],
+    },
+    Screen {
+        code: "ios-ddi-download",
+        has: &[RECONNECT],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-ddi-hash",
+        has: &[RECONNECT],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-ddi-tss-offline",
+        has: &[RECONNECT],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-ddi-tss-rejected",
+        has: &[RECONNECT],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-ddi-install",
+        has: &[RECONNECT],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-ddi-xcode-loop",
+        has: &[RECONNECT],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-no-services",
+        has: &[],
+        lacks: &[START_WDA],
+    },
+    Screen {
+        code: "ios-usb-lost",
+        has: &[RECONNECT],
+        lacks: &[],
+    },
+    Screen {
+        code: "ios-usb-needs-27",
+        has: &[],
+        lacks: &[START_WDA],
+    },
+];
+
+fn has_control(phones: &Value, name: &str) -> bool {
+    phones["viewerControls"]
+        .as_object()
+        .is_some_and(|controls| controls.contains_key(name))
+}
+
+/// Every iOS 27 setup screen, previewed on the Setup needed USB phone.
+fn setup_screens(control: &Control, alive: &dyn Fn(&Control) -> bool) -> Result<()> {
+    for screen in SCREENS {
+        let code = screen.code;
+        let surface = format!("phone-setup-{code}");
+        let opened = control.call("debugShow", json!({ "surface": surface, "phoneId": USB }));
+        sleep_ms(500);
+        let phones = control.call("debugPhones", json!({}))?;
+        check(
+            &format!("{code}: previewing it keeps the app running"),
+            opened.is_ok() && alive(control),
+            format!("{opened:?}"),
+        );
+        check(
+            &format!("{code}: the Viewer shows that setup code"),
+            phones["viewerSetupCode"] == code,
+            phones["viewerSetupCode"].to_string(),
+        );
+        for name in screen.has {
+            check(
+                &format!("{code}: offers {name}"),
+                has_control(&phones, name),
+                phones["viewerControls"].to_string(),
+            );
+        }
+        for name in screen.lacks {
+            check(
+                &format!("{code}: never offers {name}"),
+                !has_control(&phones, name),
+                phones["viewerControls"].to_string(),
+            );
+        }
+    }
+    // Back to the plain Viewer, then closed: no preview left over.
+    control.call(
+        "debugShow",
+        json!({ "surface": "phone-viewer", "phoneId": USB }),
+    )?;
+    sleep_ms(500);
+    control.call("debugShow", json!({ "surface": "collapse" }))?;
     Ok(())
 }

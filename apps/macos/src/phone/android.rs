@@ -203,6 +203,11 @@ fn find_system_adb_in(
 }
 
 fn find_system_adb() -> Option<PathBuf> {
+    if agent_screen_mcp::endpoint::instance().as_deref() == Some("e2e")
+        && std::env::var("AGENTSCREEN_NO_XCODE").ok().as_deref() == Some("1")
+    {
+        return None;
+    }
     let path_var = std::env::var_os("PATH");
     let android_home = std::env::var_os("ANDROID_HOME");
     let android_sdk_root = std::env::var_os("ANDROID_SDK_ROOT");

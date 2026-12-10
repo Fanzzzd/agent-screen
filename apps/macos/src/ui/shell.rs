@@ -4870,6 +4870,11 @@ impl Shell {
                 .and_then(|v| v.active_phone_stream_notice(cx))
                 .map(|n| viewer::phone_stream_notice_text(&n))
         });
+        let setup_code = viewer_phone.as_ref().and_then(|_| {
+            self.viewer
+                .as_ref()
+                .and_then(|(viewer, _)| viewer.read(cx).ok().and_then(|v| v.setup_code()))
+        });
         let shown_infos: Vec<agent_screen_model::phone::PhoneInfo> = self
             .core
             .read(cx)
@@ -4887,6 +4892,7 @@ impl Shell {
             "viewerControls": controls,
             "viewerNotice": notice,
             "viewerStreamNotice": stream_notice,
+            "viewerSetupCode": setup_code,
             "peekShown": self.peek_shown,
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
@@ -4923,6 +4929,55 @@ impl Shell {
             .map(|(_, rect)| rect)
             .ok_or_else(|| format!("the phone Viewer has no {id}"))?;
         native::post_click(window, (x + w / 2.0, y + h / 2.0))
+    }
+
+    /// Post one synthetic pointer event into the phone Viewer's window for
+    /// `debugPhoneViewerPointer`, on a real or synthetic phone alike. Points
+    /// are fractions (`0.0..=1.0`) of the measured `phone-screen` rect. Events
+    /// only enter AppKit's queue, so the user's pointer never moves. Returns
+    /// the `phone-screen` rect `[x, y, w, h]` in window points.
+    pub fn debug_phone_viewer_pointer(
+        &self,
+        event: &DebugPointerEvent,
+    ) -> Result<[f64; 4], String> {
+        use objc2_app_kit::NSEventType;
+        let (Some(_), Some((_, window))) = (&self.viewer_phone, &self.viewer) else {
+            return Err("the Viewer shows no phone".into());
+        };
+        let controls = viewer::phone_controls();
+        let rect = |id: &str| {
+            controls
+                .iter()
+                .find(|(control, _)| *control == id)
+                .map(|(_, rect)| *rect)
+                .ok_or_else(|| format!("the phone Viewer has no {id}"))
+        };
+        let screen = rect("phone-screen")?;
+        let [sx, sy, sw, sh] = screen;
+        let at = |x: f64, y: f64| (sx + x.clamp(0.0, 1.0) * sw, sy + y.clamp(0.0, 1.0) * sh);
+        match event {
+            DebugPointerEvent::Down(x, y) => {
+                native::post_mouse_event(window, NSEventType::LeftMouseDown, at(*x, *y), 1.0)?
+            }
+            DebugPointerEvent::Drag(x, y) => {
+                native::post_mouse_event(window, NSEventType::LeftMouseDragged, at(*x, *y), 1.0)?
+            }
+            DebugPointerEvent::Up(x, y) => {
+                native::post_mouse_event(window, NSEventType::LeftMouseUp, at(*x, *y), 0.0)?
+            }
+            DebugPointerEvent::Scroll {
+                x,
+                y,
+                dx,
+                dy,
+                phase,
+            } => native::post_scroll_wheel(window, at(*x, *y), (*dx, *dy), *phase)?,
+            DebugPointerEvent::Click(id) => {
+                let [x, y, w, h] = rect(id)?;
+                native::post_click(window, (x + w / 2.0, y + h / 2.0))?
+            }
+        }
+        Ok(screen)
     }
 
     /// Connected phone tile was clicked in Peek.
@@ -5039,6 +5094,10 @@ impl Shell {
         self.sync_card(cx);
         self.resting = Some(frame);
         self.viewer_settled_at = Instant::now() + Duration::from_millis(460);
+        if !info.available {
+            let changed = self.make_phone_changed_cb(cx);
+            phone::on_surface_opened(&info, changed);
+        }
         self.phone_streams
             .update(cx, |s, cx| s.want(info, "viewer", 90, cx));
         if let Some((peek, _)) = &self.peek {
@@ -5089,6 +5148,13 @@ impl Shell {
                     .values()
                     .map(|p| p.info.clone())
                     .collect();
+                if shell.viewer_open
+                    && let Some(vid) = shell.viewer_phone.clone()
+                    && let Some(info) = infos.iter().find(|i| i.id == vid && !i.available).cloned()
+                {
+                    let changed = shell.make_phone_changed_cb(cx);
+                    phone::on_surface_opened(&info, changed);
+                }
                 shell.phone_streams.update(cx, |s, cx| {
                     for id in &gone {
                         s.drop_phone(id);
@@ -5163,13 +5229,34 @@ impl Shell {
 
     /// Run a data-driven [`phone::setup::SetupAction`] triggered from the phone
     /// Viewer's setup screen (ADR 0037).
+    /// A callback for phone setup work that runs off the main thread: each
+    /// call repaints the Viewer and rescans phones, so progress (a CoreDevice
+    /// download, an unlocked iPhone) shows as it happens.
+    pub(crate) fn make_phone_changed_cb(&self, cx: &mut Context<Self>) -> phone::driver::Changed {
+        use futures::StreamExt;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        cx.spawn(async move |this, cx| {
+            while rx.next().await.is_some() {
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some((viewer, _)) = &shell.viewer {
+                        let _ = viewer.update(cx, |_, _, cx| cx.notify());
+                    }
+                    shell.refresh_phones(cx);
+                });
+            }
+        })
+        .detach();
+        std::sync::Arc::new(move || {
+            let _ = tx.unbounded_send(());
+        })
+    }
+
     pub(crate) fn run_phone_setup_action(
         &mut self,
         id: PhoneId,
         action: phone::setup::SetupAction,
         cx: &mut Context<Self>,
     ) {
-        use futures::StreamExt;
         use phone::setup::SetupAction;
 
         match action {
@@ -5183,21 +5270,7 @@ impl Shell {
                 let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) else {
                     return;
                 };
-                let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-                cx.spawn(async move |this, cx| {
-                    while rx.next().await.is_some() {
-                        let _ = this.update(cx, |shell, cx| {
-                            if let Some((viewer, _)) = &shell.viewer {
-                                let _ = viewer.update(cx, |_, _, cx| cx.notify());
-                            }
-                            shell.refresh_phones(cx);
-                        });
-                    }
-                })
-                .detach();
-                let changed = std::sync::Arc::new(move || {
-                    let _ = tx.unbounded_send(());
-                });
+                let changed = self.make_phone_changed_cb(cx);
                 if let Err(err) = phone::run_setup(&info, action, changed) {
                     self.phone_refused(&id, "setup", err.message, cx);
                 }
@@ -5251,7 +5324,11 @@ impl Shell {
     /// device scan immediately (Reconnect button).
     pub fn reconnect_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
         if let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) {
-            phone::prepare_retry(&info);
+            // Try Again streams the driver's progress into the Viewer.
+            let changed = self.make_phone_changed_cb(cx);
+            if let Err(err) = phone::run_setup(&info, phone::setup::SetupAction::Retry, changed) {
+                self.phone_refused(&id, "retry", err.message, cx);
+            }
         } else {
             phone::endpoints::retry_endpoint(&id);
         }
@@ -5855,6 +5932,7 @@ impl Shell {
                 .update(cx, |viewer, _, cx| {
                     let lift = viewer.take_phone_touch_lift();
                     viewer.phone = None;
+                    viewer.clear_phone_stream_notice_state();
                     cx.notify();
                     lift
                 })
@@ -6478,7 +6556,21 @@ impl Shell {
                 self.apply_peek_effect(effect, cx);
                 self.refresh_phones(cx);
             }
-            "phone-viewer" | "phone-viewer-camera-denied" | "phone-viewer-cmio-fallback" => {
+            surface
+                if matches!(
+                    surface,
+                    "phone-viewer" | "phone-viewer-camera-denied" | "phone-viewer-cmio-fallback"
+                ) || surface.starts_with("phone-setup-") =>
+            {
+                // `phone-setup-<code>` shows that Setup screen in place of
+                // the picture, even on a connected phone.
+                let setup_preview = match surface.strip_prefix("phone-setup-") {
+                    Some(code) => Some(
+                        phone::setup::preview_plan(code)
+                            .ok_or_else(|| format!("no phone setup screen {code}"))?,
+                    ),
+                    None => None,
+                };
                 let phone_id = match self.debug_phone.take() {
                     Some(id) if self.core.read(cx).phones.get(&id).is_some() => id,
                     Some(id) => return Err(format!("no connected phone {id}")),
@@ -6504,6 +6596,7 @@ impl Shell {
                 if let Some((viewer, _)) = self.viewer.clone() {
                     let _ = viewer.update(cx, |v, _, cx| {
                         v.set_phone_stream_notice_preview(preview, cx);
+                        v.set_phone_setup_preview(setup_preview, cx);
                     });
                 }
             }
@@ -11348,6 +11441,23 @@ open -a AeroSpace";
         })
         .detach();
     }
+}
+
+/// One queued pointer event for `debugPhoneViewerPointer`. Positions are
+/// fractions of the phone screen; `Click` names a control in `viewerControls`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DebugPointerEvent {
+    Down(f64, f64),
+    Drag(f64, f64),
+    Up(f64, f64),
+    Scroll {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        phase: u32,
+    },
+    Click(String),
 }
 
 /// Who moves the Viewer: the user, by a click or a debug script standing

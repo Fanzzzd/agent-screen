@@ -162,6 +162,12 @@ pub struct Viewer {
     phone_stream_notice_dismissed: Option<(PhoneId, PhoneStreamNotice)>,
     /// Preview override for `debugShow phone-viewer-camera-denied` / `cmio-fallback`.
     phone_stream_notice_preview: Option<PhoneStreamNotice>,
+    /// Preview override for `debugShow phone-setup-<code>`: the Viewer shows
+    /// this Setup plan even when the phone is available.
+    phone_setup_preview: Option<SetupPlan>,
+    /// Code of the Setup plan on screen, or `None` while live video or the
+    /// connecting view shows (`debugPhones` reports it as `viewerSetupCode`).
+    active_setup_code: Rc<Cell<Option<&'static str>>>,
     /// True while a manual Retry Connection / Reconnect phone scan is in flight,
     /// so setup buttons show immediate "Checking…" feedback.
     pub phone_retrying: bool,
@@ -249,6 +255,8 @@ impl Viewer {
             phone_notices: 0,
             phone_stream_notice_dismissed: None,
             phone_stream_notice_preview: None,
+            phone_setup_preview: None,
+            active_setup_code: Rc::new(Cell::new(None)),
             phone_retrying: false,
             phone_rect: Rc::new(Cell::new(None)),
             menu_bar: None,
@@ -276,6 +284,19 @@ impl Viewer {
     pub fn clear_phone_stream_notice_state(&mut self) {
         self.phone_stream_notice_dismissed = None;
         self.phone_stream_notice_preview = None;
+        self.phone_setup_preview = None;
+        self.active_setup_code.set(None);
+    }
+
+    /// Preview a Setup screen for `debugShow phone-setup-<code>`.
+    pub fn set_phone_setup_preview(&mut self, plan: Option<SetupPlan>, cx: &mut Context<Self>) {
+        self.phone_setup_preview = plan;
+        cx.notify();
+    }
+
+    /// Code of the Setup screen the phone Viewer shows now, if any.
+    pub fn setup_code(&self) -> Option<&'static str> {
+        self.active_setup_code.get()
     }
 
     /// Preview a degraded USB iPhone stream notice for `debugShow`.
@@ -831,18 +852,23 @@ fn setup_button(
 fn setup_view(
     phone: &agent_screen_model::phone::PhoneInfo,
     retrying: bool,
+    preview: Option<SetupPlan>,
+    active_code: &Cell<Option<&'static str>>,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
 ) -> gpui::Div {
-    let plan = crate::phone::setup(phone, retrying).unwrap_or_else(|| SetupPlan {
-        code: "connecting",
-        title: t("Connecting to phone…", "正在连接手机…").into(),
-        detail: None,
-        steps: Vec::new(),
-        actions: Vec::new(),
-        progress: None,
-        note: None,
-    });
+    let plan = preview
+        .or_else(|| crate::phone::setup(phone, retrying))
+        .unwrap_or_else(|| SetupPlan {
+            code: "connecting",
+            title: t("Connecting to phone…", "正在连接手机…").into(),
+            detail: None,
+            steps: Vec::new(),
+            actions: Vec::new(),
+            progress: None,
+            note: None,
+        });
+    active_code.set(Some(plan.code));
     let detail_box = plan.detail.map(|(text, tone)| {
         let color = match tone {
             SetupTone::Neutral => theme.label,
@@ -1833,8 +1859,20 @@ impl Viewer {
         );
 
         let ratio = theme::phone_screen_ratio(phone.info.platform);
-        let has_frame = phone.info.available && frame.is_some();
+        // `setup_view` sets the code again when a Setup screen renders.
+        self.active_setup_code.set(None);
+        let setup_preview = self.phone_setup_preview.clone();
+        let has_frame = phone.info.available && frame.is_some() && setup_preview.is_none();
         let picture = match frame {
+            _ if setup_preview.is_some() => setup_view(
+                &phone.info,
+                self.phone_retrying,
+                setup_preview,
+                &self.active_setup_code,
+                theme,
+                &self.shell,
+            )
+            .into_any_element(),
             Some(frame) if phone.info.available => surface(frame)
                 .object_fit(ObjectFit::Contain)
                 .size_full()
@@ -1891,9 +1929,15 @@ impl Viewer {
             // Whenever `!phone.info.available`, always show `setup_view` even if
             // a stale frame was cached before the disconnect, so Reconnect and
             // setup actions stay immediately reachable (#378).
-            _ => {
-                setup_view(&phone.info, self.phone_retrying, theme, &self.shell).into_any_element()
-            }
+            _ => setup_view(
+                &phone.info,
+                self.phone_retrying,
+                None,
+                &self.active_setup_code,
+                theme,
+                &self.shell,
+            )
+            .into_any_element(),
         };
 
         // Before a frame arrives, a faint well in the phone's own shape

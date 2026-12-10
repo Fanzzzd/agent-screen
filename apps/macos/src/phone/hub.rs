@@ -5,98 +5,29 @@
 //! backend submodules directly.
 
 use super::driver::{Changed, PhoneDriver, PhoneError};
-use super::setup::{SetupAction, SetupPlan, plan_for_coredevice_stub};
+use super::setup::{SetupAction, SetupPlan};
 use super::{
-    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, android, ios_mirroring,
-    ios_sim, ios_usb, remote, synthetic, viewer_input, wda,
+    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, android, ios_cd,
+    ios_mirroring, ios_sim, ios_usb, remote, synthetic, viewer_input, wda,
 };
-use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
-use agent_screen_model::phone_caps::{PhoneCaps, PointerMode, base_caps};
+use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
+use agent_screen_model::phone_caps::{PhoneCaps, PointerMode};
 use agent_screen_model::phone_tree::PhoneTree;
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
 use std::time::Duration;
 
 static ANDROID: android::AndroidDriver = android::AndroidDriver;
 static IOS_WDA: ios_usb::IosWdaDriver = ios_usb::IosWdaDriver;
-static IOS_COREDEVICE_STUB: IosCoreDeviceStubDriver = IosCoreDeviceStubDriver;
+static IOS_COREDEVICE: ios_cd::IosCoreDeviceDriver = ios_cd::IosCoreDeviceDriver;
 static IOS_MIRRORING: ios_mirroring::IosMirroringDriver = ios_mirroring::IosMirroringDriver;
 static IOS_SIM: ios_sim::IosSimDriver = ios_sim::IosSimDriver;
 static SYNTHETIC: synthetic::SyntheticDriver = synthetic::SyntheticDriver;
-
-/// Temporary Phase 2 placeholder for `IosCoreDevice` and `IosUsbPending`
-/// routes; Phase 3a swaps this arm onto the live CoreDevice driver in `ios_cd/`.
-struct IosCoreDeviceStubDriver;
-
-impl PhoneDriver for IosCoreDeviceStubDriver {
-    fn discover(&self) -> Vec<PhoneInfo> {
-        Vec::new()
-    }
-
-    fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
-        base_caps(info.route)
-    }
-
-    fn setup(&self, info: &PhoneInfo, retrying: bool) -> Option<SetupPlan> {
-        plan_for_coredevice_stub(info, retrying)
-    }
-
-    fn run_setup(
-        &self,
-        _info: &PhoneInfo,
-        action: SetupAction,
-        changed: Changed,
-    ) -> Result<(), PhoneError> {
-        match action {
-            SetupAction::Retry => {
-                changed();
-                Ok(())
-            }
-            SetupAction::OpenMirroring => ios_mirroring::run_open_app_setup(changed),
-            _ => Err(PhoneError::needs_setup(
-                "iOS CoreDevice USB control is not wired yet (Phase 3a).",
-            )),
-        }
-    }
-
-    fn capture(&self, _info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
-        Err(PhoneError::needs_setup(
-            "iOS CoreDevice USB control is not wired yet (Phase 3a).",
-        ))
-    }
-
-    fn ui_tree(&self, _info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
-        Err(PhoneError::unsupported(
-            "This iPhone connection has no element tree. Use computer with screenshot and coordinates.",
-        ))
-    }
-
-    fn perform(&self, _info: &PhoneInfo, _req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
-        Err(PhoneError::needs_setup(
-            "iOS CoreDevice USB control is not wired yet (Phase 3a).",
-        ))
-    }
-
-    fn live_input(&self, _info: &PhoneInfo, _input: DirectInput) -> Result<(), PhoneError> {
-        Err(PhoneError::needs_setup(
-            "iOS CoreDevice USB control is not wired yet (Phase 3a).",
-        ))
-    }
-
-    fn release(&self, _id: &PhoneId) {}
-
-    fn disconnect(&self, _id: &PhoneId) {}
-
-    fn debug(&self) -> Value {
-        json!({})
-    }
-}
 
 /// The single exhaustive `PhoneRoute` -> `PhoneDriver` dispatch table.
 fn driver(route: PhoneRoute) -> &'static dyn PhoneDriver {
     match route {
         PhoneRoute::Adb | PhoneRoute::AdbEndpoint => &ANDROID,
-        PhoneRoute::IosCoreDevice | PhoneRoute::IosUsbPending => &IOS_COREDEVICE_STUB,
+        PhoneRoute::IosCoreDevice | PhoneRoute::IosUsbPending => &IOS_COREDEVICE,
         PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint => &IOS_WDA,
         PhoneRoute::IphoneMirroring => &IOS_MIRRORING,
         PhoneRoute::IosSimulator => &IOS_SIM,
@@ -109,7 +40,7 @@ fn driver(route: PhoneRoute) -> &'static dyn PhoneDriver {
 pub fn discover_all() -> Vec<PhoneInfo> {
     let h_android = std::thread::spawn(|| ANDROID.discover());
     let h_usb = std::thread::spawn(|| IOS_WDA.discover());
-    let h_cd = std::thread::spawn(|| IOS_COREDEVICE_STUB.discover());
+    let h_cd = std::thread::spawn(|| IOS_COREDEVICE.discover());
     let h_mirror = std::thread::spawn(|| IOS_MIRRORING.discover());
     let h_sim = std::thread::spawn(|| IOS_SIM.discover());
     let h_remote_ios = std::thread::spawn(remote::discover_remote_ios);
@@ -179,11 +110,21 @@ pub(crate) fn run_setup(
     driver(info.route).run_setup(info, action, changed)
 }
 
-/// Clear cached probe/backoff state for `info` before a manual Reconnect scan.
-pub fn prepare_retry(info: &PhoneInfo) {
-    let noop: Changed = Arc::new(|| {});
-    if let Err(err) = driver(info.route).run_setup(info, SetupAction::Retry, noop) {
-        log::debug!("phone {}: prepare_retry ignored: {err}", info.id);
+/// Peek or the Viewer started showing `info`: start background pairing for
+/// `IosUsbPending` or CoreDevice preparation for `IosCoreDevice`. Idempotent;
+/// a no-op for every other route or when work is already running.
+pub(crate) fn on_surface_opened(info: &PhoneInfo, changed: Changed) {
+    match info.route {
+        PhoneRoute::IosUsbPending | PhoneRoute::IosCoreDevice => {
+            ios_cd::on_surface_opened(info, changed);
+        }
+        PhoneRoute::Adb
+        | PhoneRoute::AdbEndpoint
+        | PhoneRoute::IosWda
+        | PhoneRoute::IosWdaEndpoint
+        | PhoneRoute::IphoneMirroring
+        | PhoneRoute::IosSimulator
+        | PhoneRoute::Synthetic => {}
     }
 }
 
@@ -248,7 +189,7 @@ pub fn released(phone_id: &str) {
     let pid = phone_id.to_string();
     ANDROID.release(&pid);
     IOS_WDA.release(&pid);
-    IOS_COREDEVICE_STUB.release(&pid);
+    IOS_COREDEVICE.release(&pid);
     IOS_MIRRORING.release(&pid);
     IOS_SIM.release(&pid);
     SYNTHETIC.release(&pid);
@@ -261,7 +202,7 @@ pub fn disconnected(phone_id: &str) {
     let pid = phone_id.to_string();
     ANDROID.disconnect(&pid);
     IOS_WDA.disconnect(&pid);
-    IOS_COREDEVICE_STUB.disconnect(&pid);
+    IOS_COREDEVICE.disconnect(&pid);
     IOS_MIRRORING.disconnect(&pid);
     IOS_SIM.disconnect(&pid);
     SYNTHETIC.disconnect(&pid);
@@ -270,6 +211,7 @@ pub fn disconnected(phone_id: &str) {
 /// Stop all managed helpers, cached connections, and Viewer workers on quit.
 pub fn shutdown() {
     viewer_input::shutdown_all();
+    ios_cd::shutdown_all();
     wda::shutdown_all();
     ios_usb::shutdown_tunnels();
 }
@@ -300,7 +242,7 @@ pub fn debug_state(phones: &[PhoneInfo], streams: Value) -> Value {
         "adbSource": android_dbg.get("adbSource").cloned().unwrap_or(Value::Null),
         "wda": IOS_WDA.debug(),
         "mesh": remote::debug_state(),
-        "coredevice": IOS_COREDEVICE_STUB.debug(),
+        "coredevice": IOS_COREDEVICE.debug(),
     })
 }
 
@@ -416,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn coredevice_stub_returns_needs_setup_and_unsupported_tree() {
+    fn coredevice_driver_returns_unsupported_tree_and_setup_plan() {
         let info = PhoneInfo {
             id: "ios-usb:cd-test".into(),
             platform: PhonePlatform::IosUsb,
@@ -430,13 +372,10 @@ mod tests {
             is_physical: true,
         };
         assert_eq!(
-            capture(&info).unwrap_err().kind,
-            super::super::driver::PhoneErrorKind::NeedsSetup
-        );
-        assert_eq!(
             ui_tree(&info).unwrap_err().kind,
             super::super::driver::PhoneErrorKind::Unsupported
         );
-        assert!(setup(&info, false).is_some());
+        let plan = setup(&info, false).expect("unavailable CoreDevice returns a setup plan");
+        assert_eq!(plan.code, "ios-ddi");
     }
 }

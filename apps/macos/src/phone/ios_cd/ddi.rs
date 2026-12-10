@@ -75,7 +75,6 @@ fn remount_guard() -> &'static Mutex<RemountGuard> {
 }
 
 /// Clear the remount-loop history for `udid` (e.g. on explicit user retry or test reset).
-#[allow(dead_code)] // Wired by Phase 3a / tests.
 pub(crate) fn clear_remount_guard(udid: &str) {
     remount_guard()
         .lock()

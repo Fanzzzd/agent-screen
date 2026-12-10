@@ -15,7 +15,9 @@ use crate::phone::frame::{self, WarnThrottle};
 use crate::phone::ios_capture::{
     self, CameraAuth, CaptureErrorKind, CaptureStartError, IosUsbCapture,
 };
-use crate::phone::{android, enqueue_viewer_job, ios_mirroring, ios_sim, ios_usb, runtime, scrcpy};
+use crate::phone::{
+    android, enqueue_viewer_job, ios_cd, ios_mirroring, ios_sim, ios_usb, runtime, scrcpy,
+};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute, mjpeg_max_dim};
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
@@ -152,16 +154,85 @@ pub(crate) fn transport_label(tier_name: &'static str) -> &'static str {
     }
 }
 
-// MARK: Tier "cd-hevc" (CoreDevice HEVC stub; wired in Phase 3a)
+// MARK: Tier "cd-hevc" (CoreDevice displayservice RTP/HEVC -> VideoToolbox)
 
-fn open_cd_hevc(
-    _info: &PhoneInfo,
-    _ctx: StreamCtx,
-) -> Result<Box<dyn StreamTransport>, StreamFault> {
-    Err(StreamFault {
-        notice: None,
-        detail: "CoreDevice stream not connected yet (Phase 3a)".into(),
-    })
+const CD_HEVC_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct CdHevcTransport {
+    udid: String,
+    handle: ios_cd::session::CdSessionHandle,
+    sink: FrameSink,
+    ever_live: bool,
+}
+
+impl StreamTransport for CdHevcTransport {
+    fn health(&mut self) -> StreamHealth {
+        if let ios_cd::session::SessionState::Failed(failure) = self.handle.state() {
+            return StreamHealth::Ended(StreamFault {
+                notice: None,
+                detail: failure.summary_en(),
+            });
+        }
+        if self.sink.published_count() > 0 || self.handle.frames_decoded() > 0 {
+            self.ever_live = true;
+            return StreamHealth::Live;
+        }
+        if self.ever_live {
+            return StreamHealth::Live;
+        }
+        StreamHealth::Starting
+    }
+}
+
+impl Drop for CdHevcTransport {
+    fn drop(&mut self) {
+        let handle = self.handle.clone();
+        let udid = self.udid.clone();
+        runtime::rt().spawn(async move {
+            if let Err(err) = handle.set_viewer_held(false, None).await {
+                log::debug!("phone stream {udid}: release cd-hevc viewer hold failed: {err}");
+            }
+        });
+    }
+}
+
+fn open_cd_hevc(info: &PhoneInfo, ctx: StreamCtx) -> Result<Box<dyn StreamTransport>, StreamFault> {
+    let udid = info.serial.clone();
+    let handle = ios_cd::session::get_or_create(&udid);
+    let sink_cb = ctx.sink.clone();
+    let frame_cb: ios_cd::video::FrameCallback = Arc::new(move |pb| {
+        sink_cb.publish(pb);
+    });
+    let h = handle.clone();
+    let res = runtime::rt().block_on(async move {
+        tokio::time::timeout(
+            CD_HEVC_OPEN_TIMEOUT,
+            h.set_viewer_held(true, Some(frame_cb)),
+        )
+        .await
+    });
+    match res {
+        Ok(Ok(())) => Ok(Box::new(CdHevcTransport {
+            udid,
+            handle,
+            sink: ctx.sink,
+            ever_live: false,
+        })),
+        Ok(Err(detail)) => {
+            log::warn!("phone stream {udid}: cd-hevc open failed: {detail}");
+            Err(StreamFault {
+                notice: None,
+                detail,
+            })
+        }
+        Err(_) => {
+            log::warn!("phone stream {udid}: cd-hevc open timed out");
+            Err(StreamFault {
+                notice: None,
+                detail: "CoreDevice display stream timed out starting".into(),
+            })
+        }
+    }
 }
 
 // MARK: Tier "cmio" (CoreMediaIO / AVFoundation 60 FPS for local USB WDA iOS)
@@ -1889,7 +1960,7 @@ mod tests {
     }
 
     #[test]
-    fn cd_hevc_stub_returns_fault_without_camera_or_wda_notice() {
+    fn cd_hevc_open_fails_cleanly_without_camera_or_wda_notice_when_disconnected() {
         let info = sample_info_for_route(PhoneRoute::IosCoreDevice);
         let ctx = StreamCtx {
             sink: dummy_sink(),
@@ -1897,11 +1968,12 @@ mod tests {
         };
         let tier = &tiers(PhoneRoute::IosCoreDevice)[0];
         let err = match (tier.open)(&info, ctx) {
-            Ok(_) => panic!("Phase 2 cd-hevc stub must return Err until Phase 3a"),
+            Ok(_) => panic!("disconnected fake CoreDevice serial must fail to open"),
             Err(err) => err,
         };
         assert_eq!(err.notice, None);
-        assert!(err.detail.contains("Phase 3a"));
+        assert!(!err.detail.is_empty());
+        runtime::rt().block_on(ios_cd::session::stop(&info.serial));
     }
 
     #[test]

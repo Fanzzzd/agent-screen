@@ -1061,23 +1061,28 @@ fn download_wda_source() -> Result<PathBuf, WdaFailure> {
     let pid = std::process::id();
     let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
     let archive = root.join(format!("wda-v{WDA_VERSION}-{pid}-{seq}.tar.gz"));
-    let out = super::run_cmd_with_timeout(
-        Path::new("/usr/bin/curl"),
-        &[
-            "--http1.1",
-            "--retry",
-            "2",
-            "-fsSL",
-            "-o",
-            &archive.to_string_lossy(),
-            WDA_TARBALL_URL,
-        ],
-        DOWNLOAD_TIMEOUT,
-    )
-    .map_err(|e| {
-        log::warn!("wda: curl invocation failed: {e}");
-        WdaFailure::DownloadFailed(e)
-    })?;
+    let mut curl_args: Vec<String> = vec![
+        "--http1.1".into(),
+        "--retry".into(),
+        "2".into(),
+        "-fsSL".into(),
+    ];
+    if let Some(proxy) = super::ios_cd::ddi::detect_system_proxy() {
+        log::info!(
+            "wda: using macOS system proxy {} for WDA download",
+            proxy.curl_arg()
+        );
+        curl_args.push("-x".into());
+        curl_args.push(proxy.curl_arg());
+    }
+    curl_args.push("-o".into());
+    curl_args.push(archive.to_string_lossy().into_owned());
+    curl_args.push(WDA_TARBALL_URL.into());
+    let out = super::run_cmd_with_timeout(Path::new("/usr/bin/curl"), &curl_args, DOWNLOAD_TIMEOUT)
+        .map_err(|e| {
+            log::warn!("wda: curl invocation failed: {e}");
+            WdaFailure::DownloadFailed(e)
+        })?;
     if !out.status.success() {
         remove_file_if_exists(&archive, "partial WDA archive");
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();

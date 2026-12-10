@@ -167,9 +167,7 @@ pub(super) async fn handle(
             let res = off(cx, move || crate::phone::ios_cd::debug_handle(&op, &args)).await;
             res.map_err(ControlError::invalid)
         }
-        "debugPhoneViewerPointer" => Err(ControlError::invalid(
-            "debugPhoneViewerPointer is not wired yet (Phase 3b)",
-        )),
+        "debugPhoneViewerPointer" => debug_phone_viewer_pointer(p, cx).await,
         "debugPhoneActions" => {
             let id = p
                 .string("phoneId")
@@ -785,6 +783,102 @@ fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, Control
         "give": give,
         "takeBack": take_back,
     }))
+}
+
+/// `debugPhoneViewerPointer`: synthetic taps, drags, scrolls and control
+/// clicks on the phone Viewer, real or synthetic phone. Events are queued
+/// on AppKit's loop only and never move the user's pointer.
+async fn debug_phone_viewer_pointer(
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    use crate::ui::shell::DebugPointerEvent as Ev;
+    let op = p.string("op").unwrap_or_else(|| "tap".into());
+    let unit = |key: &str, default: f64| p.number(key).unwrap_or(default).clamp(0.0, 1.0);
+    let steps_of = |key: &str, default: i64, lo: i64, hi: i64| {
+        p.int(key).unwrap_or(default).clamp(lo, hi) as u64
+    };
+    let send = |cx: &mut AsyncApp, event: Ev| -> Result<[f64; 4], ControlError> {
+        cx.update(|cx| {
+            crate::ui::shell::current()
+                .and_then(|shell| shell.upgrade())
+                .ok_or_else(|| "no shell".to_string())
+                .and_then(|shell| shell.read(cx).debug_phone_viewer_pointer(&event))
+        })
+        .map_err(ControlError::failed)
+    };
+    match op.as_str() {
+        "tap" => {
+            let (x, y) = (unit("x", 0.5), unit("y", 0.5));
+            let screen = send(cx, Ev::Down(x, y))?;
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            send(cx, Ev::Up(x, y))?;
+            Ok(json!({ "op": "tap", "posted": 2, "screenRect": screen }))
+        }
+        "drag" => {
+            let (fx, fy) = (unit("fromX", 0.5), unit("fromY", 0.5));
+            let (tx, ty) = (unit("toX", 0.5), unit("toY", 0.5));
+            let steps = steps_of("steps", 60, 1, 240);
+            let interval = steps_of("intervalMs", 16, 1, 100);
+            let screen = send(cx, Ev::Down(fx, fy))?;
+            for step in 1..=steps {
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval))
+                    .await;
+                let t = step as f64 / steps as f64;
+                send(cx, Ev::Drag(fx + (tx - fx) * t, fy + (ty - fy) * t))?;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(interval))
+                .await;
+            send(cx, Ev::Up(tx, ty))?;
+            Ok(json!({ "op": "drag", "posted": steps + 2, "screenRect": screen }))
+        }
+        "scroll" => {
+            let (x, y) = (unit("x", 0.5), unit("y", 0.5));
+            let dx = p.number("deltaX").unwrap_or(0.0);
+            let dy = p.number("deltaY").unwrap_or(-40.0);
+            let count = steps_of("count", 20, 1, 120);
+            let interval = steps_of("intervalMs", 20, 4, 100);
+            let mut screen = [0.0; 4];
+            for i in 0..count {
+                if i > 0 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(interval))
+                        .await;
+                }
+                // NSEvent scroll phases: 1 began, 2 changed, 4 ended.
+                let phase = if i == 0 {
+                    1
+                } else if i + 1 == count {
+                    4
+                } else {
+                    2
+                };
+                screen = send(
+                    cx,
+                    Ev::Scroll {
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        phase,
+                    },
+                )?;
+            }
+            Ok(json!({ "op": "scroll", "posted": count, "screenRect": screen }))
+        }
+        "click" => {
+            let control = p.string("control").unwrap_or_default();
+            send(cx, Ev::Click(control.clone()))?;
+            Ok(json!({ "op": "click", "control": control }))
+        }
+        other => Err(ControlError::invalid(format!(
+            "op is tap, drag, scroll or click, not {other}"
+        ))),
+    }
 }
 
 async fn debug_viewer_input(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {

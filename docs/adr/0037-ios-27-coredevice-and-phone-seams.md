@@ -1,6 +1,6 @@
 # ADR 0037: iOS 27+ CoreDevice Control and Unified Phone Driver Seams
 
-Status: Accepted (Phase 1 hardware gate passed on iOS 27.2; Phase 2–4 in progress)
+Status: Accepted (Phases 1–3 implemented; Phase 4 clean-customer verification pending)
 
 ## Context
 

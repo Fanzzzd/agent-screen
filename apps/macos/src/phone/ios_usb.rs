@@ -229,6 +229,7 @@ struct WdaState {
     metrics: HashMap<(String, RouteKind, u16), (f64, f64, f64)>,
     fallback_warned: HashMap<(String, RouteKind, u16, FallbackWarnKind), Instant>,
     usb_providers: HashMap<String, (u64, Arc<UsbmuxdProvider>)>,
+    usb_routes: HashMap<String, PhoneRoute>,
     http_conns: HashMap<(String, RouteKind, u16), HttpConnSlot>,
     probes: HashMap<String, (Instant, Option<(u32, u32)>)>,
     probe_errors: HashMap<String, String>,
@@ -303,6 +304,7 @@ impl WdaState {
         });
         self.usb_providers
             .retain(|udid, (cached_epoch, _)| *cached_epoch == epoch && connected.contains(udid));
+        self.usb_routes.retain(|udid, _| connected.contains(udid));
         true
     }
 
@@ -729,12 +731,44 @@ pub(crate) fn start_installed_wda_managed(
     })
 }
 
+/// Clear a pinned per-plug-in USB route for `udid` (called on disconnect).
+pub(crate) fn clear_route(udid: &str) {
+    state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .usb_routes
+        .remove(&normalize_udid(udid));
+}
+
+/// Resolve or fix the per-plug-in route for a USB iPhone once from `ProductVersion`.
+/// Once pinned to `IosCoreDevice` or `IosWda`, the route stays fixed until the
+/// phone disconnects (Fable §2d).
+fn resolve_usb_route(dev: &DiscoveredIos) -> PhoneRoute {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&pinned) = st.usb_routes.get(&dev.udid) {
+        return pinned;
+    }
+    if !dev.has_pair_record {
+        return PhoneRoute::IosUsbPending;
+    }
+    let Some(ref raw_version) = dev.raw_version else {
+        return PhoneRoute::IosUsbPending;
+    };
+    let chosen = if agent_screen_model::ios_coredevice::is_ios_27_or_later(raw_version) {
+        PhoneRoute::IosCoreDevice
+    } else {
+        PhoneRoute::IosWda
+    };
+    st.usb_routes.insert(dev.udid.clone(), chosen);
+    chosen
+}
+
 /// Discover physical iPhones/iPads connected over USB via `idevice`'s
-/// `UsbmuxdConnection` + `LockdownClient` and probe WDA reachability
-/// concurrently across attached devices.
+/// `UsbmuxdConnection` + `LockdownClient`, fixing each plugged-in phone's route
+/// (`IosUsbPending`, `IosCoreDevice` for iOS 27+, or `IosWda` for iOS 17–26).
 ///
-/// Never shells out to `xcrun devicectl` and never initializes CoreMediaIO
-/// during discovery (ADR 0037).
+/// Discovery is strictly read-only: never pairs, mounts DDI, starts WDA,
+/// shells out to `xcrun devicectl`, or initializes CoreMediaIO (ADR 0037).
 pub fn discover() -> Vec<PhoneInfo> {
     static DISCOVER_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = DISCOVER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
@@ -766,31 +800,59 @@ pub fn discover() -> Vec<PhoneInfo> {
 
     rt().block_on(futures::future::join_all(raw_devices.into_iter().map(
         |dev| async move {
+            let route = resolve_usb_route(&dev);
             // Leave unknown dimensions as `(0, 0)` when unavailable so
             // `Phones::sync` preserves any previously known resolution.
-            let (available, status_note, screen_size) = if let Some(lock_note) = dev.pairing_note {
-                (false, Some(lock_note), (0, 0))
-            } else {
-                let target = WdaTarget::usb_wda(&dev.udid);
-                match probe_for_discovery_detailed_async(&target).await {
-                    Ok(size) => (true, None, size),
-                    Err(err) => {
-                        log::debug!("ios_usb {}: WDA discovery probe failed: {err}", dev.udid);
-                        (
-                            false,
-                            Some(
-                                "Connected over USB, but WebDriverAgent isn't running on this iPhone. Click Start USB Control in Agent Screen, or open iPhone Mirroring on this Mac."
-                                    .to_string(),
-                            ),
-                            (0, 0),
-                        )
+            let (available, status_note, screen_size) = match route {
+                PhoneRoute::IosUsbPending => {
+                    super::ios_cd::pair::note_discovered(&dev.udid, dev.locked);
+                    let note = dev.pairing_note.or_else(|| {
+                        Some(if dev.locked {
+                            "Unlock your iPhone to connect over USB.".to_string()
+                        } else {
+                            "Unlock your iPhone and tap Trust This Computer to connect.".to_string()
+                        })
+                    });
+                    (false, note, (0, 0))
+                }
+                PhoneRoute::IosCoreDevice => {
+                    // Strictly bypass WDA on iOS 27+: never construct WdaTarget or probe port 8100.
+                    let ready = super::ios_cd::is_ready(&dev.udid);
+                    let dims = super::ios_cd::current_dims(&dev.udid).unwrap_or((0, 0));
+                    let note = if ready {
+                        None
+                    } else {
+                        super::ios_cd::status_note(&dev.udid)
+                            .or_else(|| Some("Open this iPhone to prepare USB control.".into()))
+                    };
+                    (ready, note, dims)
+                }
+                _ => {
+                    if let Some(lock_note) = dev.pairing_note {
+                        (false, Some(lock_note), (0, 0))
+                    } else {
+                        let target = WdaTarget::usb_wda(&dev.udid);
+                        match probe_for_discovery_detailed_async(&target).await {
+                            Ok(size) => (true, None, size),
+                            Err(err) => {
+                                log::debug!("ios_usb {}: WDA discovery probe failed: {err}", dev.udid);
+                                (
+                                    false,
+                                    Some(
+                                        "Connected over USB, but WebDriverAgent isn't running on this iPhone. Click Start USB Control in Agent Screen, or open iPhone Mirroring on this Mac."
+                                            .to_string(),
+                                    ),
+                                    (0, 0),
+                                )
+                            }
+                        }
                     }
                 }
             };
             PhoneInfo {
                 id: ios_usb_id(&dev.udid),
                 platform: PhonePlatform::IosUsb,
-                route: PhoneRoute::IosWda,
+                route,
                 name: dev.name,
                 serial: dev.udid,
                 os_version: dev.os_version,
@@ -807,6 +869,9 @@ struct DiscoveredIos {
     udid: String,
     name: String,
     os_version: Option<String>,
+    raw_version: Option<String>,
+    has_pair_record: bool,
+    locked: bool,
     pairing_note: Option<String>,
     provider: Option<Arc<UsbmuxdProvider>>,
 }
@@ -815,6 +880,8 @@ struct LockdownMeta {
     class: Option<String>,
     name: Option<String>,
     version: Option<String>,
+    has_pair_record: bool,
+    locked: bool,
     pairing_note: Option<String>,
 }
 
@@ -919,23 +986,53 @@ fn discover_via_usbmux() -> Result<Vec<DiscoveredIos>, String> {
                     m
                 }
                 Err(err) => {
-                    if should_warn_fallback(
-                        &normalized_udid,
-                        route,
-                        FallbackWarnKind::LockdownError,
-                    ) {
-                        log::warn!(
-                            "ios_usb {normalized_udid}: skipping USB device because lockdown metadata failed: {err}"
-                        );
+                    let lower = err.to_ascii_lowercase();
+                    let is_locked = lower.contains("passwordprotected")
+                        || lower.contains("devicelocked")
+                        || lower.contains("device locked");
+                    let is_trust = lower.contains("invalidhostid")
+                        || lower.contains("userdeniedpairing")
+                        || lower.contains("pairing")
+                        || lower.contains("trust");
+                    if is_locked || is_trust {
+                        LockdownMeta {
+                            class: Some("iPhone".to_string()),
+                            name: None,
+                            version: None,
+                            has_pair_record: false,
+                            locked: is_locked,
+                            pairing_note: Some(if is_locked {
+                                "Unlock your iPhone to connect over USB.".to_string()
+                            } else {
+                                "Unlock your iPhone and tap Trust This Computer to connect."
+                                    .to_string()
+                            }),
+                        }
+                    } else {
+                        if should_warn_fallback(
+                            &normalized_udid,
+                            route,
+                            FallbackWarnKind::LockdownError,
+                        ) {
+                            log::warn!(
+                                "ios_usb {normalized_udid}: skipping USB device because lockdown metadata failed: {err}"
+                            );
+                        }
+                        continue;
                     }
-                    continue;
                 }
             };
-            if !matches!(meta.class.as_deref(), Some("iPhone" | "iPad")) {
+            if let Some(cls) = meta.class.as_deref()
+                && !matches!(cls, "iPhone" | "iPad")
+            {
+                continue;
+            }
+            if meta.class.is_none() && meta.has_pair_record && !meta.locked {
                 continue;
             }
             let short: String = normalized_udid.chars().take(8).collect();
             let display_name = meta.name.unwrap_or_else(|| format!("iPhone ({short})"));
+            let raw_version = meta.version.clone();
             let os_version = match (meta.class.as_deref(), meta.version) {
                 (Some("iPad"), Some(v)) => Some(format!("iPadOS {v}")),
                 (Some("iPad"), None) => Some("iPadOS".to_string()),
@@ -946,6 +1043,9 @@ fn discover_via_usbmux() -> Result<Vec<DiscoveredIos>, String> {
                 udid: normalized_udid,
                 name: display_name,
                 os_version,
+                raw_version,
+                has_pair_record: meta.has_pair_record,
+                locked: meta.locked,
                 pairing_note: meta.pairing_note,
                 provider: Some(provider),
             });
@@ -997,7 +1097,7 @@ async fn read_lockdown_metadata(
             None
         }
     };
-    let pairing_note = match provider.get_pairing_file().await {
+    let (has_pair_record, locked, pairing_note) = match provider.get_pairing_file().await {
         Ok(pair) => {
             clear_fallback_warn(udid, route, FallbackWarnKind::LockdownPairing);
             match lockdown.start_session(&pair).await {
@@ -1032,16 +1132,23 @@ async fn read_lockdown_metadata(
                     if let Err(err) = lockdown.stop_session().await {
                         log::warn!("ios_usb {udid}: lockdown stop_session failed: {err}");
                     }
-                    None
+                    (true, false, None)
                 }
                 Err(err) => {
                     let note = lockdown_pairing_note(&err);
+                    let is_locked = matches!(
+                        err,
+                        IdeviceError::DeviceLocked | IdeviceError::PasswordProtected
+                    ) || note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Unlock your iPhone to connect"));
+                    let is_invalid_host = matches!(err, IdeviceError::InvalidHostID);
                     if note.is_none()
                         && should_warn_fallback(udid, route, FallbackWarnKind::LockdownError)
                     {
                         log::warn!("ios_usb {udid}: lockdown start_session failed: {err}");
                     }
-                    note
+                    (!is_invalid_host, is_locked, note)
                 }
             }
         }
@@ -1051,13 +1158,19 @@ async fn read_lockdown_metadata(
                     "ios_usb {udid}: could not read pairing record ({err}); marking device as needing trust"
                 );
             }
-            Some("Unlock your iPhone and tap Trust This Computer to connect.".to_string())
+            (
+                false,
+                false,
+                Some("Unlock your iPhone and tap Trust This Computer to connect.".to_string()),
+            )
         }
     };
     Ok(LockdownMeta {
         class,
         name,
         version,
+        has_pair_record,
+        locked,
         pairing_note,
     })
 }

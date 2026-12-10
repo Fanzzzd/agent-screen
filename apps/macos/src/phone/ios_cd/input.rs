@@ -4,6 +4,7 @@
 
 use agent_screen_model::ios_coredevice::{ScreenOrientation, hid_point};
 use agent_screen_model::phone::PhoneKey;
+use agent_screen_model::phone_caps::{CdKey, coredevice_key, ios_edge_back_path};
 use agent_screen_model::touch_scroll::{TouchCmd, TouchScroll, WheelEvent};
 use idevice::ReadWrite;
 use idevice::services::core_device::hid::{
@@ -27,23 +28,12 @@ const PASTE_PRE_CMD_DELAY: Duration = Duration::from_millis(30);
 const PASTE_POST_CMD_DELAY: Duration = Duration::from_millis(100);
 const HID_LATENCY_WINDOW: usize = 256;
 
-// Phase 1 verified Consumer Usage Page (0x0C) hardware buttons.
+// Consumer page (0x0C) Home usage, pressed twice for the App Switcher.
 const CONSUMER_USAGE_PAGE: u64 = 0x0C;
 const USAGE_HOME: u64 = 0x40;
-const USAGE_POWER_LOCK: u64 = 0x30;
-const USAGE_VOLUME_UP: u64 = 0xE9;
-const USAGE_VOLUME_DOWN: u64 = 0xEA;
-const USAGE_MUTE: u64 = 0xE2;
+const DOUBLE_HOME_GAP: Duration = Duration::from_millis(120);
 
-// HID Keyboard/Keypad Page (0x07) usages.
-const KEY_ENTER: u8 = 0x28;
-const KEY_ESCAPE: u8 = 0x29;
-const KEY_BACKSPACE: u8 = 0x2A;
-const KEY_TAB: u8 = 0x2B;
-const KEY_RIGHT: u8 = 0x4F;
-const KEY_LEFT: u8 = 0x50;
-const KEY_DOWN: u8 = 0x51;
-const KEY_UP: u8 = 0x52;
+// HID Keyboard/Keypad Page (0x07) usages for the pasteboard Cmd+V chord.
 const KEY_V: u8 = 0x19;
 const KEY_LEFT_GUI: u8 = 0xE3;
 
@@ -232,7 +222,6 @@ impl CdInput {
         Ok(())
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) async fn double_tap(
         &mut self,
         pt: (f64, f64),
@@ -243,7 +232,6 @@ impl CdInput {
         self.tap(pt, size).await
     }
 
-    #[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
     pub(crate) async fn long_press(
         &mut self,
         pt: (f64, f64),
@@ -282,12 +270,10 @@ impl CdInput {
         Ok(())
     }
 
-    /// iOS left-edge swipe back gesture (`0.02 -> 0.55` across vertical midpoint).
+    /// iOS left-edge swipe back gesture along the model's shared edge-back path.
     pub(crate) async fn edge_back(&mut self, size: (u32, u32)) -> Result<(), String> {
-        let w = size.0.max(1) as f64;
-        let h = size.1.max(1) as f64;
-        self.drag((w * 0.02, h * 0.50), (w * 0.55, h * 0.50), size, 240)
-            .await
+        let (from, to) = ios_edge_back_path(size);
+        self.drag(from, to, size, 240).await
     }
 
     /// Feed a Viewer wheel event through the pure [`TouchScroll`] state machine.
@@ -496,39 +482,26 @@ impl CdInput {
         Ok(())
     }
 
-    /// Dispatch a logical [`PhoneKey`] using Phase 1 verified mappings.
+    /// Dispatch a logical [`PhoneKey`] through the model's single CoreDevice key table.
     pub(crate) async fn press_key(
         &mut self,
         key: PhoneKey,
         size: (u32, u32),
     ) -> Result<(), String> {
-        match key {
-            PhoneKey::Home => self.press_button(CONSUMER_USAGE_PAGE, USAGE_HOME).await,
-            PhoneKey::Power | PhoneKey::Lock => {
-                self.press_button(CONSUMER_USAGE_PAGE, USAGE_POWER_LOCK)
-                    .await
+        match coredevice_key(key) {
+            Some(CdKey::Button { page, usage }) => {
+                self.press_button(u64::from(page), u64::from(usage)).await
             }
-            PhoneKey::VolumeUp => {
-                self.press_button(CONSUMER_USAGE_PAGE, USAGE_VOLUME_UP)
-                    .await
+            Some(CdKey::Keyboard(usage)) => self.press_keyboard_usage(usage).await,
+            Some(CdKey::EdgeBack) => self.edge_back(size).await,
+            Some(CdKey::DoubleHome) => {
+                self.press_button(CONSUMER_USAGE_PAGE, USAGE_HOME).await?;
+                tokio::time::sleep(DOUBLE_HOME_GAP).await;
+                self.press_button(CONSUMER_USAGE_PAGE, USAGE_HOME).await
             }
-            PhoneKey::VolumeDown => {
-                self.press_button(CONSUMER_USAGE_PAGE, USAGE_VOLUME_DOWN)
-                    .await
-            }
-            PhoneKey::Mute => self.press_button(CONSUMER_USAGE_PAGE, USAGE_MUTE).await,
-            PhoneKey::Enter => self.press_keyboard_usage(KEY_ENTER).await,
-            PhoneKey::Backspace => self.press_keyboard_usage(KEY_BACKSPACE).await,
-            PhoneKey::Tab => self.press_keyboard_usage(KEY_TAB).await,
-            PhoneKey::Escape => self.press_keyboard_usage(KEY_ESCAPE).await,
-            PhoneKey::Right => self.press_keyboard_usage(KEY_RIGHT).await,
-            PhoneKey::Left => self.press_keyboard_usage(KEY_LEFT).await,
-            PhoneKey::Down => self.press_keyboard_usage(KEY_DOWN).await,
-            PhoneKey::Up => self.press_keyboard_usage(KEY_UP).await,
-            PhoneKey::Back => self.edge_back(size).await,
-            other => Err(format!(
-                "key '{}' is not supported on CoreDevice USB (supported: home, back, power, lock, volume_up, volume_down, mute, enter, backspace, tab, escape, up, down, left, right)",
-                other.as_str()
+            None => Err(format!(
+                "key '{}' is not supported on this iPhone connection (supported: home, back, power, lock, volume_up, volume_down, mute, enter, backspace, tab, escape, up, down, left, right)",
+                key.as_str()
             )),
         }
     }

@@ -4,11 +4,14 @@
 //! Never calls `AmfiClient::enable_developer_mode`: that triggers an unattended
 //! device restart and fails on passcode-protected phones (Fable §1a).
 
+use agent_screen_model::ios_coredevice::CdStage;
 use idevice::provider::UsbmuxdProvider;
 use idevice::services::amfi::AmfiClient;
 use idevice::services::lockdown::LockdownClient;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use idevice::{IdeviceError, IdeviceService};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(90);
@@ -88,8 +91,99 @@ pub(crate) async fn provider_for_udid(udid: &str) -> Result<UsbmuxdProvider, Ide
     })
 }
 
+// MARK: - Per-UDID pending pairing state
+
+#[derive(Clone, Debug, Default)]
+struct PairState {
+    /// Discovery saw the phone passcode-locked (vs. waiting for Trust).
+    locked: bool,
+    /// The user tapped "Don't Trust"; cleared by `SetupAction::AskTrust`.
+    denied: bool,
+    /// A background pairing loop is running for this UDID.
+    pairing: bool,
+    /// A background Developer Mode poll is running for this UDID.
+    devmode_poll: bool,
+}
+
+fn pair_states() -> &'static Mutex<HashMap<String, PairState>> {
+    static MAP: OnceLock<Mutex<HashMap<String, PairState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn with_state<R>(udid: &str, f: impl FnOnce(&mut PairState) -> R) -> R {
+    let mut guard = pair_states().lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.entry(udid.to_string()).or_default())
+}
+
+/// Record what read-only discovery saw for a USB iPhone with no usable pair record.
+pub(crate) fn note_discovered(udid: &str, locked: bool) {
+    with_state(udid, |s| s.locked = locked);
+}
+
+/// The setup stage an `IosUsbPending` phone shows: `ios-locked` or `ios-trust`.
+pub(crate) fn pending_stage(udid: &str) -> CdStage {
+    with_state(udid, |s| {
+        if s.locked {
+            CdStage::Locked
+        } else {
+            CdStage::TrustNeeded { denied: s.denied }
+        }
+    })
+}
+
+/// Apply a pairing outcome to the per-UDID state; returns `true` when the
+/// visible stage changed.
+pub(crate) fn apply_outcome(udid: &str, outcome: &PairOutcome) -> bool {
+    with_state(udid, |s| {
+        let before = (s.locked, s.denied);
+        match outcome {
+            PairOutcome::Locked => s.locked = true,
+            PairOutcome::Denied => {
+                s.locked = false;
+                s.denied = true;
+            }
+            PairOutcome::Pending | PairOutcome::Paired => {
+                s.locked = false;
+                s.denied = false;
+            }
+            PairOutcome::NotConnected(_) | PairOutcome::Failed(_) => {}
+        }
+        before != (s.locked, s.denied)
+    })
+}
+
+/// Clear a prior "Don't Trust" so the next pairing request shows the dialog again.
+pub(crate) fn clear_denied(udid: &str) {
+    with_state(udid, |s| s.denied = false);
+}
+
+/// Claim the single pairing loop slot for `udid`; `false` if one already runs.
+pub(crate) fn try_begin_pairing(udid: &str) -> bool {
+    with_state(udid, |s| !std::mem::replace(&mut s.pairing, true))
+}
+
+pub(crate) fn end_pairing(udid: &str) {
+    with_state(udid, |s| s.pairing = false);
+}
+
+/// Claim the single Developer Mode poll slot for `udid`; `false` if one already runs.
+pub(crate) fn try_begin_devmode_poll(udid: &str) -> bool {
+    with_state(udid, |s| !std::mem::replace(&mut s.devmode_poll, true))
+}
+
+pub(crate) fn end_devmode_poll(udid: &str) {
+    with_state(udid, |s| s.devmode_poll = false);
+}
+
+/// Forget every pairing note for `udid` (the phone was unplugged).
+pub(crate) fn clear(udid: &str) {
+    pair_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(udid);
+}
+
 /// Read-only check for whether usbmuxd already stores a valid pair record for `udid`.
-#[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
 pub(crate) async fn has_pair_record(udid: &str) -> Result<bool, String> {
     let mut mux = connect_usbmuxd()
         .await
@@ -104,10 +198,15 @@ pub(crate) async fn has_pair_record(udid: &str) -> Result<bool, String> {
     }
 }
 
-/// Initiate USB Trust pairing via `LockdownClient::pair` and persist the resulting
-/// pair record into usbmuxd via `UsbmuxdConnection::save_pair_record`.
-#[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
-pub(crate) async fn request_pairing(udid: &str) -> PairOutcome {
+/// A fresh upper-case HostID for one pairing attempt; reuse it across the
+/// re-sent `Pair` requests of that attempt so iOS shows one Trust dialog.
+pub(crate) fn new_host_id() -> String {
+    uuid::Uuid::new_v4().to_string().to_uppercase()
+}
+
+/// Initiate USB Trust pairing via `LockdownClient::pair` with `host_id` and persist
+/// the resulting pair record into usbmuxd via `UsbmuxdConnection::save_pair_record`.
+pub(crate) async fn request_pairing(udid: &str, host_id: &str) -> PairOutcome {
     let provider = match provider_for_udid(udid).await {
         Ok(p) => p,
         Err(IdeviceError::DeviceNotFound) => {
@@ -147,11 +246,10 @@ pub(crate) async fn request_pairing(udid: &str) -> PairOutcome {
         }
     };
 
-    let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
     log::info!("ios_cd {udid}: requesting Trust pairing via LockdownClient::pair");
     let pair_res = tokio::time::timeout(
         PAIRING_TIMEOUT,
-        lockdown.pair(host_id, system_buid, Some(HOST_NAME)),
+        lockdown.pair(host_id.to_string(), system_buid, Some(HOST_NAME)),
     )
     .await;
 
@@ -254,7 +352,6 @@ pub(crate) async fn check_developer_mode_with_provider(
 /// via `AmfiClient::reveal_developer_mode_option_in_ui`.
 ///
 /// Strictly NEVER calls `enable_developer_mode`.
-#[allow(dead_code)] // Wired by Phase 3a IosCoreDeviceDriver.
 pub(crate) async fn reveal_developer_mode(udid: &str) -> Result<(), PairOutcome> {
     let provider = provider_for_udid(udid).await.map_err(|e| match e {
         IdeviceError::DeviceNotFound => {

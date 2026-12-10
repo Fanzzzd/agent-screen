@@ -26,9 +26,9 @@ pub(crate) mod xcode;
 pub use exec::run_cmd_with_timeout;
 pub use hub::{
     caps, debug_state, disconnected, discover_all, mirroring_installed, open_iphone_mirroring,
-    prepare_retry, reap_leftovers, released, restart_adb, shutdown,
+    reap_leftovers, released, restart_adb, shutdown,
 };
-pub(crate) use hub::{run_setup, setup};
+pub(crate) use hub::{on_surface_opened, run_setup, setup};
 pub use remote as endpoints;
 pub(crate) use synthetic::is_test_phone;
 pub use synthetic::{register_test_phone, remove_test_phone, test_phone_record};

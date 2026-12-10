@@ -14,17 +14,559 @@ pub(crate) mod pair;
 pub(crate) mod session;
 pub(crate) mod video;
 
-use agent_screen_model::ios_coredevice::{InstalledDdi, missing_required_services};
+use crate::phone::driver::{Changed, PhoneDriver, PhoneError};
+use crate::phone::setup::{SetupAction, SetupPlan, plan_for_coredevice_stage};
+use crate::phone::window_input::ScrollPhase;
+use crate::phone::{
+    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, ios_mirroring,
+};
+use agent_screen_model::ios_coredevice::{CdStage, InstalledDdi, missing_required_services};
+use agent_screen_model::phone::{
+    PhoneId, PhoneInfo, PhoneKey, PhoneRoute, ScrollDirection, scroll_to_swipe,
+};
+use agent_screen_model::phone_caps::{PhoneCaps, base_caps};
+use agent_screen_model::phone_tree::PhoneTree;
+use agent_screen_model::touch_scroll::{WheelEvent, WheelPhase};
 use idevice::services::core_device::hid::{TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE};
 use idevice::services::rsd::RsdHandshake;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const GATE_DEFAULT_SECONDS: u64 = 30;
 const GATE_MIN_SECONDS: u64 = 5;
 const GATE_MAX_SECONDS: u64 = 180;
+const CAPTURE_BOUND: Duration = Duration::from_secs(45);
+const PAIR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PAIR_POLL_MAX_STEPS: u32 = 90;
+const DEVMODE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const DEVMODE_POLL_MAX_STEPS: u32 = 200;
+
+/// Live iOS 27+ CoreDevice driver (`PhoneRoute::IosCoreDevice` and `PhoneRoute::IosUsbPending`).
+pub(crate) struct IosCoreDeviceDriver;
+
+fn preparing_udids() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn try_begin_prepare(udid: &str) -> bool {
+    preparing_udids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(udid.to_string())
+}
+
+fn end_prepare(udid: &str) {
+    let _removed = preparing_udids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(udid);
+}
+
+/// Whether `udid`'s CoreDevice session has mounted DDI + verified RSD services.
+/// Includes `Preparing(CdStage::Starting)` so opening the `"cd-hevc"` stream
+/// lease never flickers `available` back to `false` mid-start.
+pub(crate) fn is_ready(udid: &str) -> bool {
+    session::get(udid).is_some_and(|h| {
+        matches!(
+            h.state(),
+            session::SessionState::Ready | session::SessionState::Preparing(CdStage::Starting)
+        )
+    })
+}
+
+/// Last known picture dimensions for a ready CoreDevice session (`None` before ready).
+pub(crate) fn current_dims(udid: &str) -> Option<(u32, u32)> {
+    let h = session::get(udid)?;
+    matches!(
+        h.state(),
+        session::SessionState::Ready | session::SessionState::Preparing(CdStage::Starting)
+    )
+    .then(|| h.current_dims())
+}
+
+/// English diagnostic status note for `PhoneInfo.status_note` while not yet ready.
+pub(crate) fn status_note(udid: &str) -> Option<String> {
+    let h = session::get(udid)?;
+    match h.state() {
+        session::SessionState::Ready => None,
+        session::SessionState::Idle => Some("Preparing iOS 27 USB CoreDevice control…".into()),
+        session::SessionState::Preparing(stage) => Some(match stage {
+            CdStage::TrustNeeded { .. } => {
+                "Unlock your iPhone and tap Trust This Computer to connect.".into()
+            }
+            CdStage::Locked => "Unlock your iPhone to connect over USB.".into(),
+            CdStage::DeveloperModeOff => {
+                "Turn on Developer Mode in iPhone Settings > Privacy & Security.".into()
+            }
+            CdStage::Checking => "Checking iPhone…".into(),
+            CdStage::Downloading { pct } => {
+                format!("Downloading Apple developer support files… {pct}%")
+            }
+            CdStage::ReplacingOldDdi { old_build } => {
+                format!("Replacing older support files ({old_build})…")
+            }
+            CdStage::Signing => "Requesting Apple's signature…".into(),
+            CdStage::Installing => "Installing support files on iPhone…".into(),
+            CdStage::Starting => "Starting screen and input…".into(),
+            CdStage::Ready => return None,
+            CdStage::Failed(f) => f.summary_en(),
+        }),
+        session::SessionState::Failed(f) => Some(f.summary_en()),
+    }
+}
+
+/// Stop all active CoreDevice session actors cleanly on app quit.
+pub(crate) fn shutdown_all() {
+    let stopped = session::rt().block_on(session::stop_all());
+    if !stopped.is_empty() {
+        log::info!(
+            "ios_cd: stopped {} CoreDevice session(s) on quit",
+            stopped.len()
+        );
+    }
+}
+
+/// Start lazy pairing (`IosUsbPending`) or CoreDevice preparation (`IosCoreDevice`)
+/// when the Viewer or Peek opens on `info`. Idempotent.
+pub(crate) fn on_surface_opened(info: &PhoneInfo, changed: Changed) {
+    let udid = info.serial.clone();
+    match info.route {
+        PhoneRoute::IosUsbPending => {
+            spawn_pairing_loop(udid, changed);
+        }
+        PhoneRoute::IosCoreDevice => {
+            let handle = session::get_or_create(&udid);
+            handle.set_changed_callback(Some(changed.clone()));
+            match handle.state() {
+                session::SessionState::Idle
+                | session::SessionState::Preparing(CdStage::Locked | CdStage::DeveloperModeOff) => {
+                    spawn_prepare_task(udid, handle, changed);
+                }
+                session::SessionState::Ready
+                | session::SessionState::Preparing(_)
+                | session::SessionState::Failed(_) => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn spawn_pairing_loop(udid: String, changed: Changed) {
+    if !pair::try_begin_pairing(&udid) {
+        return;
+    }
+    let _task = session::rt().spawn(async move {
+        let host_id = pair::new_host_id();
+        let outcome = pair::request_pairing(&udid, &host_id).await;
+        if pair::apply_outcome(&udid, &outcome) {
+            changed();
+        }
+        match outcome {
+            pair::PairOutcome::Paired => {
+                changed();
+            }
+            pair::PairOutcome::Pending | pair::PairOutcome::Locked => {
+                for _ in 0..PAIR_POLL_MAX_STEPS {
+                    tokio::time::sleep(PAIR_POLL_INTERVAL).await;
+                    match pair::has_pair_record(&udid).await {
+                        Ok(true) => {
+                            let _ = pair::apply_outcome(&udid, &pair::PairOutcome::Paired);
+                            changed();
+                            break;
+                        }
+                        Ok(false) => {
+                            // Re-check if the phone is still attached; stop early if unplugged.
+                            if pair::find_usb_device(&udid).await.is_err() {
+                                break;
+                            }
+                            let retry = pair::request_pairing(&udid, &host_id).await;
+                            let state_changed = pair::apply_outcome(&udid, &retry);
+                            if state_changed {
+                                changed();
+                            }
+                            match retry {
+                                pair::PairOutcome::Paired => {
+                                    changed();
+                                    break;
+                                }
+                                pair::PairOutcome::Denied | pair::PairOutcome::NotConnected(_) => {
+                                    break;
+                                }
+                                pair::PairOutcome::Pending
+                                | pair::PairOutcome::Locked
+                                | pair::PairOutcome::Failed(_) => {}
+                            }
+                        }
+                        Err(err) => {
+                            log::debug!("ios_cd {udid}: has_pair_record poll error: {err}");
+                            break;
+                        }
+                    }
+                }
+            }
+            pair::PairOutcome::Denied
+            | pair::PairOutcome::NotConnected(_)
+            | pair::PairOutcome::Failed(_) => {}
+        }
+        pair::end_pairing(&udid);
+    });
+}
+
+fn spawn_prepare_task(udid: String, handle: session::CdSessionHandle, changed: Changed) {
+    if !try_begin_prepare(&udid) {
+        return;
+    }
+    let _task = session::rt().spawn(async move {
+        let res = handle.prepare().await;
+        if let Err(err) = res {
+            log::info!("ios_cd {udid}: background prepare did not finish ready: {err}");
+        }
+        end_prepare(&udid);
+        changed();
+    });
+}
+
+fn spawn_devmode_reveal_and_poll(udid: String, changed: Changed) {
+    let reveal_udid = udid.clone();
+    let reveal_changed = changed.clone();
+    let _reveal_task = session::rt().spawn(async move {
+        match pair::reveal_developer_mode(&reveal_udid).await {
+            Ok(()) => reveal_changed(),
+            Err(outcome) => {
+                if pair::apply_outcome(&reveal_udid, &outcome) {
+                    reveal_changed();
+                }
+            }
+        }
+    });
+
+    if !pair::try_begin_devmode_poll(&udid) {
+        return;
+    }
+    let _poll_task = session::rt().spawn(async move {
+        for _ in 0..DEVMODE_POLL_MAX_STEPS {
+            tokio::time::sleep(DEVMODE_POLL_INTERVAL).await;
+            match pair::check_developer_mode(&udid).await {
+                pair::DevModeStatus::Enabled => {
+                    log::info!(
+                        "ios_cd {udid}: Developer Mode enabled; starting preparation automatically"
+                    );
+                    let handle = session::get_or_create(&udid);
+                    handle.set_changed_callback(Some(changed.clone()));
+                    spawn_prepare_task(udid.clone(), handle, changed.clone());
+                    changed();
+                    break;
+                }
+                pair::DevModeStatus::Disabled
+                | pair::DevModeStatus::Locked
+                | pair::DevModeStatus::NotConnected(_)
+                | pair::DevModeStatus::Failed(_) => {
+                    // Phone restarts during Developer Mode toggle so NotConnected is transient.
+                }
+            }
+        }
+        pair::end_devmode_poll(&udid);
+    });
+}
+
+fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn map_session_err(udid: &str, err: String) -> PhoneError {
+    if let Some(h) = session::get(udid) {
+        match h.state() {
+            session::SessionState::Preparing(_) | session::SessionState::Failed(_) => {
+                return PhoneError::needs_setup(err);
+            }
+            _ => {}
+        }
+    }
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("locked") || lower.contains("developer mode") || lower.contains("trust") {
+        PhoneError::needs_setup(err)
+    } else {
+        PhoneError::failed(err)
+    }
+}
+
+fn effective_size(info: &PhoneInfo, handle: &session::CdSessionHandle) -> (u32, u32) {
+    if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
+        info.screen_size
+    } else {
+        handle.current_dims()
+    }
+}
+
+impl PhoneDriver for IosCoreDeviceDriver {
+    fn discover(&self) -> Vec<PhoneInfo> {
+        // USB discovery runs once in `ios_usb::discover()` and assigns `IosUsbPending`,
+        // `IosCoreDevice`, or `IosWda` without double-polling usbmuxd.
+        Vec::new()
+    }
+
+    fn caps(&self, info: &PhoneInfo) -> PhoneCaps {
+        base_caps(info.route)
+    }
+
+    fn setup(&self, info: &PhoneInfo, retrying: bool) -> Option<SetupPlan> {
+        if info.available {
+            return None;
+        }
+        match info.route {
+            PhoneRoute::IosUsbPending => {
+                let stage = pair::pending_stage(&info.serial);
+                plan_for_coredevice_stage(&stage, false, retrying)
+            }
+            PhoneRoute::IosCoreDevice => {
+                let (stage, first_download) = match session::get(&info.serial) {
+                    Some(h) => {
+                        let st = match h.state() {
+                            session::SessionState::Idle => CdStage::Checking,
+                            session::SessionState::Preparing(s) => s,
+                            session::SessionState::Ready => CdStage::Ready,
+                            session::SessionState::Failed(f) => CdStage::Failed(f),
+                        };
+                        (st, h.is_first_download())
+                    }
+                    None => (CdStage::Checking, false),
+                };
+                plan_for_coredevice_stage(&stage, first_download, retrying)
+            }
+            _ => None,
+        }
+    }
+
+    fn run_setup(
+        &self,
+        info: &PhoneInfo,
+        action: SetupAction,
+        changed: Changed,
+    ) -> Result<(), PhoneError> {
+        let udid = info.serial.clone();
+        match action {
+            SetupAction::AskTrust => {
+                pair::clear_denied(&udid);
+                spawn_pairing_loop(udid, changed);
+                Ok(())
+            }
+            SetupAction::RevealDeveloperMode => {
+                spawn_devmode_reveal_and_poll(udid, changed);
+                Ok(())
+            }
+            SetupAction::Retry => {
+                // Only clear RemountGuard on explicit user retry (preserves Lane B3 loop guard).
+                ddi::clear_remount_guard(&udid);
+                match info.route {
+                    PhoneRoute::IosUsbPending => {
+                        pair::clear_denied(&udid);
+                        spawn_pairing_loop(udid, changed);
+                    }
+                    PhoneRoute::IosCoreDevice => {
+                        let handle = session::get_or_create(&udid);
+                        handle.set_changed_callback(Some(changed.clone()));
+                        handle.clear_failure();
+                        spawn_prepare_task(udid, handle, changed);
+                    }
+                    _ => changed(),
+                }
+                Ok(())
+            }
+            SetupAction::OpenMirroring => ios_mirroring::run_open_app_setup(changed),
+            _ => Err(PhoneError::unsupported(
+                "This setup action does not apply to USB CoreDevice control.",
+            )),
+        }
+    }
+
+    fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
+        if info.route == PhoneRoute::IosUsbPending {
+            return Err(PhoneError::needs_setup(
+                "Unlock your iPhone and tap Trust This Computer to connect.",
+            ));
+        }
+        let udid = info.serial.clone();
+        let handle = session::get_or_create(&udid);
+        let h = handle.clone();
+        let png = match session::rt()
+            .block_on(async move { tokio::time::timeout(CAPTURE_BOUND, h.capture_png()).await })
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => return Err(map_session_err(&udid, err)),
+            Err(_) => {
+                let stage = status_note(&udid).unwrap_or_else(|| "Preparing USB control…".into());
+                return Err(PhoneError::needs_setup(format!(
+                    "iPhone USB control was not ready within {} s ({stage})",
+                    CAPTURE_BOUND.as_secs()
+                )));
+            }
+        };
+        let (width, height) = png_dimensions(&png).unwrap_or_else(|| effective_size(info, &handle));
+        Ok(PhoneShot { png, width, height })
+    }
+
+    fn ui_tree(&self, _info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
+        Err(PhoneError::unsupported(
+            "This iPhone connection has no element tree. Use computer with screenshot and coordinates.",
+        ))
+    }
+
+    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+        if info.route == PhoneRoute::IosUsbPending {
+            return Err(PhoneError::needs_setup(
+                "Unlock your iPhone and tap Trust This Computer to connect.",
+            ));
+        }
+        let udid = info.serial.clone();
+        let handle = session::get_or_create(&udid);
+        let size = effective_size(info, &handle);
+
+        let res: Result<(), String> = match req.kind {
+            ActionKind::Tap => {
+                let pt = req
+                    .coordinate
+                    .ok_or_else(|| PhoneError::failed("tap requires a coordinate"))?;
+                session::rt().block_on(handle.tap(pt, size))
+            }
+            ActionKind::DoubleTap => {
+                let pt = req
+                    .coordinate
+                    .ok_or_else(|| PhoneError::failed("double_tap requires a coordinate"))?;
+                session::rt().block_on(handle.double_tap(pt, size))
+            }
+            ActionKind::LongPress => {
+                let pt = req
+                    .coordinate
+                    .ok_or_else(|| PhoneError::failed("long_press requires a coordinate"))?;
+                let ms = req.duration_ms.unwrap_or(650);
+                session::rt().block_on(handle.long_press(pt, size, ms))
+            }
+            ActionKind::Swipe => {
+                let from = req
+                    .start_coordinate
+                    .ok_or_else(|| PhoneError::failed("swipe requires start_coordinate"))?;
+                let to = req
+                    .coordinate
+                    .ok_or_else(|| PhoneError::failed("swipe requires coordinate"))?;
+                let ms = req.duration_ms.unwrap_or(280);
+                session::rt().block_on(handle.drag(from, to, size, ms))
+            }
+            ActionKind::Scroll => {
+                let dir = req.scroll_direction.unwrap_or(ScrollDirection::Down);
+                let amount = req.scroll_amount.unwrap_or(3);
+                let (from, to, ms) = scroll_to_swipe(req.coordinate, dir, amount, size);
+                session::rt().block_on(handle.drag(from, to, size, ms))
+            }
+            ActionKind::Type => {
+                let text = req.text.clone().unwrap_or_default();
+                session::rt().block_on(handle.type_text(text))
+            }
+            ActionKind::Key => {
+                let raw = req
+                    .key
+                    .as_deref()
+                    .ok_or_else(|| PhoneError::failed("key action requires a key name"))?;
+                let key = PhoneKey::parse(raw)
+                    .ok_or_else(|| PhoneError::unsupported(format!("unknown phone key '{raw}'")))?;
+                session::rt().block_on(handle.press_key(key, size))
+            }
+            ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => {
+                return Err(PhoneError::unsupported(
+                    "App listing and bundle launch are not wired on CoreDevice USB yet; tap the app icon on screen.",
+                ));
+            }
+        };
+
+        res.map_err(|err| map_session_err(&udid, err))?;
+        Ok(ActionOutput {
+            note: None,
+            apps: None,
+            shot: None,
+        })
+    }
+
+    fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
+        if info.route == PhoneRoute::IosUsbPending {
+            return Err(PhoneError::needs_setup(
+                "Unlock your iPhone and tap Trust This Computer to connect.",
+            ));
+        }
+        let udid = &info.serial;
+        let handle = session::get(udid).ok_or_else(|| {
+            PhoneError::needs_setup("CoreDevice USB session is not prepared yet.")
+        })?;
+        let size = effective_size(info, &handle);
+        let res = match input {
+            DirectInput::PointerDown { x, y, .. } => handle.send_live_down((x, y), size),
+            DirectInput::PointerDrag { x, y } => {
+                handle.enqueue_pointer_move((x, y), size);
+                Ok(())
+            }
+            DirectInput::PointerUp { x, y, .. } => handle.send_live_up((x, y), size),
+            DirectInput::Scroll {
+                x,
+                y,
+                dx,
+                dy,
+                phase,
+            } => {
+                let wheel_phase = match phase {
+                    ScrollPhase::None => WheelPhase::None,
+                    ScrollPhase::Began => WheelPhase::Began,
+                    ScrollPhase::Changed => WheelPhase::Changed,
+                    ScrollPhase::Ended => WheelPhase::Ended,
+                };
+                handle.send_live_wheel(WheelEvent {
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    phase: wheel_phase,
+                    is_momentum: false,
+                    screen_size: size,
+                })
+            }
+        };
+        res.map_err(|err| map_session_err(udid, err))
+    }
+
+    fn release(&self, id: &PhoneId) {
+        let Some(udid) = id.strip_prefix("ios-usb:") else {
+            return;
+        };
+        if let Some(handle) = session::get(udid) {
+            let _task = session::rt().spawn(async move {
+                handle.release().await;
+            });
+        }
+    }
+
+    fn disconnect(&self, id: &PhoneId) {
+        let Some(udid) = id.strip_prefix("ios-usb:") else {
+            return;
+        };
+        pair::clear(udid);
+        end_prepare(udid);
+        crate::phone::ios_usb::clear_route(udid);
+        let udid_owned = udid.to_string();
+        let _task = session::rt().spawn(async move {
+            let _stopped = session::stop(&udid_owned).await;
+        });
+    }
+
+    fn debug(&self) -> Value {
+        session::debug_all()
+    }
+}
 
 /// `e2e`-only debug hook for exercising the CoreDevice engine in isolation
 /// during Phase 2 Track E and Phase 4 clean-customer gates.
