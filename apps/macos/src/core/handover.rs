@@ -1,0 +1,540 @@
+use super::Core;
+use crate::model::{DisplayId, WindowId};
+use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
+use gpui::Context;
+use std::collections::HashMap;
+
+impl Core {
+    /// The user's windows go home as the agent stops using display `id`
+    /// (#161), one at a time, as window_access return sends them, each
+    /// given back right before its move. With the Transit Display's setting
+    /// on, they wait there instead (ADR 0031). Only a window still on the
+    /// display moves: one that already left, as one its app put back on the
+    /// user's screen, stays where the user has it. A window that can't
+    /// leave stays a Handover there, for the dismissal to return. The
+    /// display closes once none is left.
+    pub(crate) fn defer_end_handover(&mut self, id: DisplayId, window: WindowId) {
+        if let Some(d) = self.displays.get(id)
+            && d.ended
+                .is_some_and(agent_screen_model::model::EndReason::returns_handovers)
+            && !self
+                .attempted_end_handovers
+                .contains(&(id, d.lifetime, window))
+        {
+            self.deferred_end_handovers.insert((id, d.lifetime, window));
+        }
+    }
+
+    /// One-shot return for a specific Handover on ended display `id` ONLY if
+    /// its end-of-display return was deferred by Window Turn and never yet
+    /// attempted (#414).
+    pub(crate) fn return_deferred_end_handover(
+        &mut self,
+        id: DisplayId,
+        window: WindowId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lt) = self
+            .displays
+            .get(id)
+            .filter(|d| d.is_ended())
+            .map(|d| d.lifetime)
+        else {
+            return;
+        };
+        if !self.deferred_end_handovers.remove(&(id, lt, window)) {
+            return;
+        }
+        if self.attempted_end_handovers.contains(&(id, lt, window))
+            || self.is_returning_handover(id, lt, window)
+        {
+            return;
+        }
+        let Some(target) = self
+            .displays
+            .handovers_at_end(id)
+            .into_iter()
+            .find(|t| t.window_id == window)
+        else {
+            return;
+        };
+        self.return_handover_targets(id, lt, vec![target], cx);
+    }
+
+    /// One-shot return for Handovers whose end-of-display return was deferred
+    /// only because a Window Turn was still due or in flight (#414). Checks
+    /// `turn_leaving` before `handovers_at_end` so an in-flight transfer whose
+    /// source record was temporarily removed is never pruned before rollback.
+    pub(crate) fn return_deferred_end_handovers(&mut self, cx: &mut Context<Self>) {
+        if self.deferred_end_handovers.is_empty() {
+            return;
+        }
+        let pending: Vec<(DisplayId, u64, WindowId)> =
+            self.deferred_end_handovers.iter().copied().collect();
+        let mut ready: HashMap<(DisplayId, u64), Vec<crate::model::WindowTarget>> = HashMap::new();
+        for (id, lt, w) in pending {
+            let still_ended = self
+                .displays
+                .get(id)
+                .is_some_and(|d| d.lifetime == lt && d.is_ended());
+            if !still_ended {
+                self.deferred_end_handovers.remove(&(id, lt, w));
+                continue;
+            }
+            if self.displays.turn_leaving(id).contains(&w) {
+                continue;
+            }
+            self.deferred_end_handovers.remove(&(id, lt, w));
+            if self.attempted_end_handovers.contains(&(id, lt, w))
+                || self.is_returning_handover(id, lt, w)
+            {
+                continue;
+            }
+            if let Some(target) = self
+                .displays
+                .handovers_at_end(id)
+                .into_iter()
+                .find(|t| t.window_id == w)
+            {
+                ready.entry((id, lt)).or_default().push(target);
+            }
+        }
+        for ((id, lt), targets) in ready {
+            self.return_handover_targets(id, lt, targets, cx);
+        }
+    }
+
+    pub(crate) fn return_handovers(
+        &mut self,
+        id: DisplayId,
+        moving: &[u32],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = self.displays.get(id) else {
+            return;
+        };
+        let from_lifetime = d.lifetime;
+        let returns = d
+            .ended
+            .is_some_and(agent_screen_model::model::EndReason::returns_handovers);
+        if returns {
+            // Defer every Window Turn window leaving or arriving on `id` now,
+            // including one whose record was temporarily moved off `id` while
+            // its transfer is in flight (`Displays::transfer`), so a rollback
+            // onto ended `id` still knows its return was never attempted (#414).
+            for &w in moving {
+                if !self
+                    .attempted_end_handovers
+                    .contains(&(id, from_lifetime, w))
+                {
+                    self.deferred_end_handovers.insert((id, from_lifetime, w));
+                }
+            }
+        }
+        let all = self.displays.handovers_at_end(id);
+        let mut targets = Vec::new();
+        for target in all {
+            if moving.contains(&target.window_id) {
+                if !self
+                    .attempted_end_handovers
+                    .contains(&(id, from_lifetime, target.window_id))
+                {
+                    self.deferred_end_handovers
+                        .insert((id, from_lifetime, target.window_id));
+                }
+            } else if !self
+                .attempted_end_handovers
+                .contains(&(id, from_lifetime, target.window_id))
+                && !self.is_returning_handover(id, from_lifetime, target.window_id)
+            {
+                self.deferred_end_handovers
+                    .remove(&(id, from_lifetime, target.window_id));
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        self.return_handover_targets(id, from_lifetime, targets, cx);
+    }
+
+    fn return_handover_targets(
+        &mut self,
+        id: DisplayId,
+        from_lifetime: u64,
+        targets: Vec<crate::model::WindowTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        use agent_screen_model::transit::{Dest, ReturnCause, dest};
+        let Some(shell) = crate::ui::shell::current() else {
+            return;
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let wants_transit = self.displays.transit.enabled
+            && targets.iter().any(|t| {
+                let home = self
+                    .displays
+                    .get(id)
+                    .and_then(|d| d.records.get(&t.window_id))
+                    .and_then(|r| r.home.as_ref());
+                dest(true, ReturnCause::SessionStopped, home, true) == Dest::Transit
+            });
+        let from_label = self.displays.get(id).map(|d| d.label()).unwrap_or_default();
+        // After this update: sending a window home updates Core too.
+        cx.spawn(async move |this, cx| {
+            let Some(core) = this.upgrade() else {
+                return;
+            };
+            let transit = if wants_transit {
+                crate::transit::open(&core, cx).await
+            } else {
+                None
+            };
+            for target in targets {
+                let window = target.window_id;
+                // Only one still a Handover: the user may have taken it
+                // back while an earlier window moved, and a second give-back
+                // would race their move.
+                let Ok(given) = this.update(cx, |core, _| {
+                    let same_display = core
+                        .displays
+                        .get(id)
+                        .is_some_and(|d| d.lifetime == from_lifetime);
+                    if same_display && core.displays.turn_leaving(id).contains(&window) {
+                        // A Window Turn transfer (or late waiter) claimed this
+                        // window while an earlier window returned; defer it even
+                        // if `Displays::transfer` temporarily moved its record
+                        // off `id` so rollback still returns it once (#414).
+                        core.defer_end_handover(id, window);
+                        return None;
+                    }
+                    let eligible = core.displays.get(id).is_some_and(|d| {
+                        d.lifetime == from_lifetime && d.handovers().contains(&target)
+                    });
+                    let given = eligible
+                        .then(|| core.displays.give_back(id, target))
+                        .flatten();
+                    if given.is_some() {
+                        core.attempted_end_handovers
+                            .insert((id, from_lifetime, window));
+                        core.begin_returning_handover(id, from_lifetime, window);
+                    }
+                    given
+                }) else {
+                    return;
+                };
+                let Some(given) = given else {
+                    continue;
+                };
+                let home = given.home();
+                // Read again for each window: the user may turn the setting
+                // off while an earlier one moves (rule 10).
+                let enabled = core.read_with(cx, |c, _| c.displays.transit.enabled);
+                if let Some(to) = transit
+                    && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true)
+                        == Dest::Transit
+                {
+                    match crate::transit::send(&core, to, target, home, &from_label, cx).await {
+                        crate::transit::Sent::Waits => {
+                            let _ = this.update(cx, |core, _| {
+                                core.end_returning_handover(id, from_lifetime, window);
+                            });
+                            log::info!("display {id}: window {window} waits on the Transit Display as the display ended");
+                            continue;
+                        }
+                        crate::transit::Sent::Home(back) => {
+                            let Ok(task) = shell
+                                .update(cx, |shell, cx| shell.send_home(target, to, Some(*back), cx))
+                            else {
+                                let _ = this.update(cx, |core, _| {
+                                    core.end_returning_handover(id, from_lifetime, window);
+                                });
+                                return;
+                            };
+                            let home = task.await;
+                            let _ = this.update(cx, |core, _| {
+                                core.end_returning_handover(id, from_lifetime, window);
+                            });
+                            log::info!("display {id}: window {window} went home from the Transit Display as its setting went off: {home}");
+                            continue;
+                        }
+                        crate::transit::Sent::Failed => {}
+                    }
+                }
+                let Ok(task) = shell.update(cx, |shell, cx| {
+                    shell.send_home_if_there(target, id, Some(given), cx)
+                }) else {
+                    let _ = this.update(cx, |core, _| {
+                        core.end_returning_handover(id, from_lifetime, window);
+                    });
+                    return;
+                };
+                let left = task.await;
+                let _ = this.update(cx, |core, _| {
+                    core.end_returning_handover(id, from_lifetime, window);
+                });
+                if left {
+                    log::info!("display {id}: window {window} went back to the user as the display ended");
+                } else {
+                    log::warn!("display {id}: window {window} didn't leave the ended display; it stays a Handover there");
+                }
+            }
+            if transit.is_some() {
+                crate::transit::arrived(&core, cx);
+            }
+            let _ = this.update(cx, |core, cx| core.sweep_ended(cx));
+        })
+        .detach();
+    }
+
+    pub fn begin_returning_handover(
+        &mut self,
+        display: DisplayId,
+        lifetime: u64,
+        window: WindowId,
+    ) {
+        *self
+            .returning_handovers
+            .entry((display, lifetime, window))
+            .or_insert(0) += 1;
+    }
+
+    pub fn end_returning_handover(&mut self, display: DisplayId, lifetime: u64, window: WindowId) {
+        if let Some(count) = self
+            .returning_handovers
+            .get_mut(&(display, lifetime, window))
+        {
+            if *count <= 1 {
+                self.returning_handovers
+                    .remove(&(display, lifetime, window));
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub fn is_returning_handover(
+        &self,
+        display: DisplayId,
+        lifetime: u64,
+        window: WindowId,
+    ) -> bool {
+        self.returning_handovers
+            .contains_key(&(display, lifetime, window))
+    }
+
+    /// Claim the active Window Request / Auto-wait / Window Turn slot on `id`,
+    /// atomically replacing any earlier card or Auto wait on that display so
+    /// two actionable requests never coexist (#414).
+    pub fn begin_window_request(&mut self, id: DisplayId) -> u64 {
+        self.next_window_request_seq += 1;
+        let seq = self.next_window_request_seq;
+        self.window_request_seq.insert(id, seq);
+        self.window_request_atomics
+            .entry(id)
+            .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .store(seq, std::sync::atomic::Ordering::Release);
+        self.window_waits.remove(&id);
+        self.displays.cancel_window_request(id);
+        self.window_notes.remove(&id);
+        seq
+    }
+
+    /// Atomic mirror of `window_request_seq[id]` for off-thread move-lane
+    /// validation so a superseded request cannot perform native placement (#414).
+    pub fn window_request_atomic(
+        &mut self,
+        id: DisplayId,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        let cur = self.window_request_seq.get(&id).copied().unwrap_or(0);
+        self.window_request_atomics
+            .entry(id)
+            .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(cur)))
+            .clone()
+    }
+
+    /// Whether `seq` is still the latest Window Request / Auto-wait owner on `id`.
+    pub fn is_current_window_request(&self, id: DisplayId, seq: u64) -> bool {
+        self.window_request_seq.get(&id) == Some(&seq)
+    }
+
+    /// Wait in Auto for window `window` to be no longer In Use, as a line
+    /// on display `id`. When `expected_seq` is `Some`, fails with `None` if a
+    /// newer Window Request or wait superseded `expected_seq`; otherwise claims
+    /// a new sequence token (#414).
+    pub fn wait_for_window(
+        &mut self,
+        id: DisplayId,
+        window: agent_screen_model::request::NamedWindow,
+        expected_seq: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Option<(
+        u64,
+        u64,
+        futures::channel::oneshot::Receiver<crate::autonomy::WaitAnswer>,
+    )> {
+        let seq = match expected_seq {
+            Some(seq) if !self.is_current_window_request(id, seq) => return None,
+            Some(seq) => seq,
+            None => self.begin_window_request(id),
+        };
+        self.window_wait_serial += 1;
+        let serial = self.window_wait_serial;
+        let (wait, rx) = crate::autonomy::WindowWait::new(serial, window);
+        self.window_waits.insert(id, wait);
+        cx.notify();
+        Some((seq, serial, rx))
+    }
+
+    /// The wait `serial` on display `id` ended.
+    pub fn end_window_wait(&mut self, id: DisplayId, serial: u64, cx: &mut Context<Self>) {
+        if self
+            .window_waits
+            .get(&id)
+            .is_some_and(|w| w.serial == serial)
+        {
+            self.window_waits.remove(&id);
+            cx.notify();
+        }
+    }
+
+    /// Atomically remove wait `serial` on display `id` when Auto commits to
+    /// moving the window (#414). Returns `true` only if that exact wait was
+    /// still present and unanswered, so a `Keep`/`HandOver` answer or wait
+    /// replacement that landed earlier is still observed by the caller.
+    pub fn take_unanswered_window_wait(
+        &mut self,
+        id: DisplayId,
+        serial: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .window_waits
+            .get(&id)
+            .is_some_and(|w| w.serial == serial)
+        {
+            return false;
+        }
+        let removed = self.window_waits.remove(&id);
+        cx.notify();
+        removed.is_some_and(|w| !w.answered())
+    }
+
+    /// The user answered display `id`'s waiting line. When `expected_serial` is
+    /// `Some`, refuses a stale button click from a replaced wait (#414).
+    /// Marks `Keep` synchronously so Auto cannot take the window during an
+    /// in-flight activity read.
+    pub fn answer_window_wait(
+        &mut self,
+        id: DisplayId,
+        expected_serial: Option<u64>,
+        answer: crate::autonomy::WaitAnswer,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut kept_window = None;
+        let answered = self.window_waits.get_mut(&id).is_some_and(|w| {
+            if expected_serial.is_some_and(|s| w.serial != s) {
+                return false;
+            }
+            let wid = w.window.target.window_id;
+            let ok = w.answer(answer);
+            if ok && answer == crate::autonomy::WaitAnswer::Keep {
+                kept_window = Some(wid);
+            }
+            ok
+        });
+        if let Some(wid) = kept_window {
+            self.autonomy.keep(wid);
+        }
+        cx.notify();
+        answered
+    }
+
+    /// The user answers display `id`'s request of `kind`, from the card, a
+    /// notification or the conversation. The model decides what ends; this
+    /// applies what it needs from the platform.
+    pub fn answer(
+        &mut self,
+        id: DisplayId,
+        kind: Kind,
+        request: Option<RequestId>,
+        answer: Answer,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Unanswered> {
+        let what = match &answer {
+            Answer::Continue => "continue",
+            Answer::Reply(_) => "reply",
+            Answer::Give => "give",
+            Answer::Keep => "keep",
+        };
+        let kept_window = if kind == Kind::Window && matches!(answer, Answer::Keep) {
+            self.displays
+                .get(id)
+                .and_then(|d| d.requests.get(Kind::Window))
+                .filter(|r| request.is_none_or(|rid| r.id == rid))
+                .and_then(|r| match &r.ask {
+                    agent_screen_model::request::Ask::Window { window, held }
+                        if held.is_none()
+                            || held.as_ref().is_some_and(|h| {
+                                h.place == agent_screen_model::held::Place::Review
+                            }) =>
+                    {
+                        Some(window.target.window_id)
+                    }
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let effects = self.displays.answer(id, kind, request, answer)?;
+        if let Some(wid) = kept_window {
+            // Mark Keep synchronously with acceptance so a concurrent Auto/YOLO
+            // check or replacement cannot act before `ask_window` resumes (#414).
+            self.autonomy.keep(wid);
+        }
+        log::info!(
+            "display {id}: the user answered its {} request: {what}",
+            kind.as_str()
+        );
+        self.apply(effects, cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// What a request or Takeover transition needs from the platform, once.
+    pub(super) fn apply(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                Effect::Takeover { display, on } => {
+                    self.input_queue.takeover(display, on);
+                    self.stop_agent_input(display, on);
+                    // A window that left the display meanwhile for no
+                    // display at all goes back (#319). The Shell moves
+                    // windows; it may be the caller, so after this update.
+                    if !on && let Some(shell) = crate::ui::shell::current() {
+                        cx.defer(move |cx| {
+                            let _ =
+                                shell.update(cx, |shell, cx| shell.put_back_stranded(display, cx));
+                        });
+                    }
+                }
+                // The Shell moves windows; it may be the caller, so after
+                // this update. Carry the display's request sequence so a
+                // replacement request cancels a stale deferred Hand Over (#414).
+                Effect::HandOver { display, target } => {
+                    let req_seq = self.window_request_seq.get(&display).copied();
+                    if let Some(shell) = crate::ui::shell::current() {
+                        cx.defer(move |cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.hand_over_with_seq(target, None, display, false, req_seq, cx)
+                            });
+                        });
+                    }
+                }
+            }
+            cx.notify();
+        }
+    }
+}
