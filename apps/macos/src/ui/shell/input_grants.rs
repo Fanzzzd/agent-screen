@@ -137,7 +137,7 @@ impl Shell {
                 shell.mode_retry.clear();
                 shell.real_saved = Some(saved);
                 shell.mode_opened = true;
-                shell.auto_lead.reset();
+                shell.glow.reset_lead();
                 shell.drive_queue(cx);
                 shell.sync_card(cx);
             });
@@ -305,7 +305,7 @@ impl Shell {
             has_held_keys,
         );
         self.mode_opened = false;
-        self.auto_lead.reset();
+        self.glow.reset_lead();
         self.sync_bar(false, cx);
         self.restoring = true;
         self.sync_glow(cx);
@@ -350,7 +350,7 @@ impl Shell {
                     "autonomy: the grant the mode opened ended{}",
                     if touched { " at the user's touch" } else { "" }
                 );
-                shell.glow_restore = Some(started.elapsed());
+                shell.glow.restored(Some(started.elapsed()));
                 shell.restoring = false;
                 shell.sync_glow(cx);
                 real_input::arm(false);

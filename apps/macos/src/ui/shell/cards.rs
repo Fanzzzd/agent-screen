@@ -72,7 +72,7 @@ impl Shell {
                 .get(id)
                 .is_some_and(|d| d.is_live() && !d.takeover)
         });
-        let want = !self.notices.is_empty() && self.card_shown.is_none() && !self.peek_shown;
+        let want = !self.notices.is_empty() && self.card_shown.is_none() && !self.peek.shown();
         let now = std::time::Instant::now();
         if !want {
             self.notices.hide();
@@ -172,7 +172,7 @@ impl Shell {
             && self.report_shown.is_none()
             && !self.crash_card_shown
             && !self.update_card_shown
-            && !self.peek_shown;
+            && !self.peek.shown();
         if !want {
             if self.device_card_shown {
                 self.device_card_shown = false;
@@ -234,7 +234,7 @@ impl Shell {
             &core.displays,
             viewing,
             core.input_queue.card_display(&core.displays),
-            self.peek_shown,
+            self.peek.shown(),
         );
         // The selected kind alone decides what the card renders.
         let input = matches!(selected, Some(card::Card::Input(_)));
@@ -251,7 +251,7 @@ impl Shell {
             .viewer_open
             .then(|| self.viewer_phone.clone())
             .flatten();
-        let want_phone = if want.is_none() && !self.peek_shown {
+        let want_phone = if want.is_none() && !self.peek.shown() {
             core.phones.card(viewing_phone.as_deref())
         } else {
             None

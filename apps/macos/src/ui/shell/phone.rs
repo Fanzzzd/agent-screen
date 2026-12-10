@@ -15,8 +15,8 @@ impl Shell {
     pub fn debug_phones(&self, cx: &App) -> serde_json::Value {
         let tile = self
             .peek
-            .as_ref()
-            .and_then(|(peek, _)| peek.read(cx).ok())
+            .handle()
+            .and_then(|peek| peek.read(cx).ok())
             .map_or(peek::TILE_WIDTH, |peek| peek.tile);
         let phone_tiles: serde_json::Map<String, serde_json::Value> = self
             .core
@@ -66,7 +66,7 @@ impl Shell {
             "viewerShadow": shadow,
             "viewerControls": controls,
             "viewerNotice": notice,
-            "peekShown": self.peek_shown,
+            "peekShown": self.peek.shown(),
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
             "deviceCardShown": self.device_card_shown,
@@ -221,7 +221,7 @@ impl Shell {
         self.viewer_settled_at = Instant::now() + Duration::from_millis(460);
         self.phone_streams
             .update(cx, |s, cx| s.want(info, "viewer", 90, cx));
-        if let Some((peek, _)) = &self.peek {
+        if let Some(peek) = self.peek.handle() {
             let _ = peek.update(cx, |peek, _, cx| {
                 peek.active = None;
                 peek.active_phone = Some(id);
@@ -276,7 +276,7 @@ impl Shell {
                         s.update_info(info);
                     }
                 });
-                if shell.peek_shown && tiles(shell, cx) != before {
+                if shell.peek.shown() && tiles(shell, cx) != before {
                     shell.show_peek(cx);
                 }
                 if shell.device_card_shown {
@@ -387,7 +387,7 @@ impl Shell {
                 s.drop_phone(pid);
             }
         });
-        if self.peek_shown {
+        if self.peek.shown() {
             self.show_peek(cx);
         }
         self.sync_card(cx);
@@ -397,7 +397,7 @@ impl Shell {
     pub fn restore_phone(&mut self, id: PhoneId, cx: &mut Context<Self>) {
         let restored = self.core.update(cx, |core, cx| core.restore_phone(&id, cx));
         if restored {
-            if self.peek_shown {
+            if self.peek.shown() {
                 self.show_peek(cx);
             }
             self.sync_card(cx);
@@ -412,7 +412,7 @@ impl Shell {
             .core
             .update(cx, |core, cx| core.restore_offline_phones(cx));
         if count > 0 {
-            if self.peek_shown {
+            if self.peek.shown() {
                 self.show_peek(cx);
             }
             self.sync_card(cx);

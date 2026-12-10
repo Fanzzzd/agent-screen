@@ -1,5 +1,4 @@
 use super::bootstrap::{TIDIED, leave_dock};
-use super::peek::{peek_activation, peek_outside_press};
 use super::{By, Shell, contains, thumbnail_pixels};
 use crate::mac::native::{self, Native};
 use crate::mac::notify::Note;
@@ -17,9 +16,9 @@ use std::collections::HashSet;
 impl Shell {
     pub(super) fn native(&mut self, event: Native, cx: &mut Context<Self>) {
         if TIDIED.with(Cell::get) {
-            self.peek_intent.stop();
+            self.peek.stop();
         }
-        if self.peek_intent.stopped()
+        if self.peek.stopped()
             && matches!(
                 &event,
                 Native::IconHover(_) | Native::IconPressed { .. } | Native::IconClicked { .. }
@@ -29,20 +28,19 @@ impl Shell {
         }
         match event {
             event @ Native::IconPressed { .. } => {
-                let (pointer, now) = (self.peek_pointer(), self.peek_now());
-                peek_activation(&mut self.peek_intent, &event, pointer, now);
+                let pointer = self.peek_pointer();
+                self.peek.activate(&event, pointer);
                 self.schedule_peek_timer(cx);
             }
             Native::IconHover(over) => {
                 // Before the menu opens; AeroSpace may have changed since.
-                if over && !self.over_icon {
+                if self.peek.hover_icon(over) {
                     self.check_aerospace(cx);
                 }
-                self.over_icon = over;
                 self.hover_changed(cx);
             }
             Native::IconClicked { right: true, .. } => {
-                self.peek_intent.release(false);
+                self.peek.release();
                 self.hide_peek(cx);
                 self.status_menu(cx);
             }
@@ -51,13 +49,13 @@ impl Shell {
                 self.open_setup(cx);
             }
             event @ Native::IconClicked { right: false, .. } => {
-                let (pointer, now) = (self.peek_pointer(), self.peek_now());
-                let effect = peek_activation(&mut self.peek_intent, &event, pointer, now);
+                let pointer = self.peek_pointer();
+                let effect = self.peek.activate(&event, pointer);
                 self.apply_peek_effect(effect, cx);
                 // A deliberate open/pin can take keys; hover never does.
                 if effect == peek_intent::Effect::Show
-                    && self.peek_shown
-                    && let Some((peek, window)) = self.peek.clone()
+                    && self.peek.shown()
+                    && let Some((peek, window)) = self.peek.window()
                 {
                     native::make_key(&window);
                     let _ = peek.update(cx, |peek, window, cx| {
@@ -74,18 +72,16 @@ impl Shell {
                 let on_icon = self.icon.frame().is_some_and(|f| contains(f, (x, y)));
                 let on_card = self
                     .peek
-                    .as_ref()
-                    .filter(|_| self.peek_shown)
-                    .is_some_and(|(_, w)| contains(native::frame(w), (x, y)));
-                let (pointer, now) = (self.peek_pointer(), self.peek_now());
-                let effect = peek_outside_press(
-                    &mut self.peek_intent,
+                    .panel()
+                    .filter(|_| self.peek.shown())
+                    .is_some_and(|w| contains(native::frame(w), (x, y)));
+                let pointer = self.peek_pointer();
+                let effect = self.peek.press_outside(
                     pointer,
                     peek_intent::Pointer {
                         icon: on_icon,
                         peek: on_card,
                     },
-                    now,
                 );
                 self.apply_peek_effect(effect, cx);
                 if self.device_card_shown {
@@ -102,7 +98,7 @@ impl Shell {
             Native::LeftDragged { x, y } => self.drag_moved((x, y), cx),
             Native::LeftUp { x, y } => {
                 if !self.icon.frame().is_some_and(|f| contains(f, (x, y))) {
-                    self.peek_intent.release(false);
+                    self.peek.release();
                     self.hover_changed(cx);
                 }
                 self.drag_ended((x, y), cx);
@@ -194,7 +190,7 @@ impl Shell {
     /// The displays changed: refresh what shows them.
     /// Redraw both panels, as after a system color change.
     pub(super) fn repaint(&self, cx: &mut Context<Self>) {
-        if let Some((peek, _)) = &self.peek {
+        if let Some(peek) = self.peek.handle() {
             let _ = peek.update(cx, |_, _, cx| cx.notify());
         }
         if let Some((viewer, _)) = &self.viewer {
@@ -270,8 +266,7 @@ impl Shell {
             });
         // Red while YOLO is on (ADR 0025); Settings follows the mode.
         let yolo = core.autonomy.mode() == agent_screen_model::autonomy::Mode::Yolo;
-        if yolo != self.icon_yolo {
-            self.icon_yolo = yolo;
+        if self.glow.icon_yolo_changed(yolo) {
             self.icon.set_yolo(yolo);
         }
         let seen = (
@@ -443,7 +438,7 @@ impl Shell {
             self.schedule_guard(cx);
             // Screens just changed under the pointer; let them settle.
             self.settle_hover(cx);
-            if self.peek_shown {
+            if self.peek.shown() {
                 self.show_peek(cx);
             }
             // The once-a-second recount covers windows moving; agent
@@ -538,16 +533,8 @@ impl Shell {
 
     /// The setup window closed with its close button.
     pub(super) fn window_closed(&mut self, id: gpui::WindowId, cx: &mut Context<Self>) {
-        if self.peek.as_ref().is_some_and(|(h, _)| h.window_id() == id) {
-            self.peek_intent.dismiss();
-            self.peek_timer = None;
-            self.peek_native_generation
-                .set(self.peek_native_generation.get().wrapping_add(1));
-            self.peek_generation += 1;
-            self.watch_generation += 1;
-            self.peek_shown = false;
-            self.over_card = false;
-            self.peek = None;
+        if self.peek.handle().is_some_and(|h| h.window_id() == id) {
+            self.peek.detach();
             for id in self.known.iter().copied() {
                 self.streams
                     .update(cx, |s, cx| s.want(id, "peek", 0, (0, 0), cx));

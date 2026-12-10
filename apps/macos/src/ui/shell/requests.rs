@@ -212,7 +212,7 @@ impl Shell {
 
     /// Window counts for the status lines.
     pub(super) fn refresh_counts(&mut self, cx: &mut Context<Self>) {
-        if !self.peek_shown && !self.viewer_open {
+        if !self.peek.shown() && !self.viewer_open {
             return;
         }
         let ids: Vec<DisplayId> = self.known.iter().copied().collect();
@@ -241,7 +241,7 @@ impl Shell {
             .viewer_display
             .and_then(|id| counts.get(&id).copied())
             .unwrap_or(0);
-        if let Some((peek, _)) = &self.peek {
+        if let Some(peek) = self.peek.handle() {
             let counts = counts.clone();
             let _ = peek.update(cx, |peek, _, cx| {
                 if peek.counts != counts {

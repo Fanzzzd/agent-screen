@@ -62,7 +62,7 @@ impl Shell {
             && !self.resumed_card_shown
             && self.report_shown.is_none()
             && !self.update_card_shown
-            && !self.peek_shown;
+            && !self.peek.shown();
         if want == self.crash_card_shown {
             return;
         }
@@ -244,7 +244,7 @@ impl Shell {
         let Some((card, window)) = self.report_card.clone() else {
             return;
         };
-        let free = self.card_shown.is_none() && !self.resumed_card_shown && !self.peek_shown;
+        let free = self.card_shown.is_none() && !self.resumed_card_shown && !self.peek.shown();
         // Another report starts with its details folded.
         let front = self.reports.pending().map(|p| p.id);
         if front != self.report_shown.as_ref().map(|s| s.id) {
@@ -328,7 +328,7 @@ impl Shell {
             "automatic": self.reports.automatic,
             "consent": self.reports.consent,
             "reported": self.reports.reported().count(),
-            "free": self.card_shown.is_none() && !self.peek_shown,
+            "free": self.card_shown.is_none() && !self.peek.shown(),
         })
     }
 
@@ -395,7 +395,7 @@ impl Shell {
             && !self.resumed_card_shown
             && self.report_shown.is_none()
             && !self.crash_card_shown
-            && !self.peek_shown;
+            && !self.peek.shown();
         let shown = self
             .update_notice
             .showing()

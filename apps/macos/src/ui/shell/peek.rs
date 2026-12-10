@@ -9,7 +9,7 @@ use agent_screen_model::phone::PhoneId;
 use gpui::{App, Context};
 use objc2_foundation::NSRect;
 use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Shell policy seams accept observed geometry/events and return render effects.
 // Tests drive these same functions without constructing a panel or app.
@@ -63,58 +63,38 @@ pub(super) fn peek_timer_effect(
 }
 
 impl Shell {
-    pub(super) fn peek_now(&self) -> u64 {
-        self.peek_clock.elapsed().as_millis() as u64
-    }
-
     pub(super) fn hover_changed(&mut self, cx: &mut Context<Self>) {
         if TIDIED.with(Cell::get) {
-            self.peek_intent.stop();
+            self.peek.stop();
         }
-        if (!self.permissions.complete() && !self.peek_shown)
-            || self.settle_until.is_some_and(|t| t > Instant::now())
-        {
-            self.peek_intent.cancel_timer();
+        if (!self.permissions.complete() && !self.peek.shown()) || self.peek.settling() {
+            self.peek.cancel_timer();
         } else {
-            self.peek_intent.pointer(
-                self.peek_pointer(),
-                self.peek_now(),
-                peek_intent::Timing::default(),
-            );
+            let pointer = self.peek_pointer();
+            self.peek.track(pointer);
         }
         self.schedule_peek_timer(cx);
     }
 
     pub(super) fn schedule_peek_timer(&mut self, cx: &mut Context<Self>) {
-        let pending = self.peek_intent.pending();
-        if pending == self.peek_timer {
-            return;
-        }
-        self.peek_timer = pending;
-        let Some(timer) = pending else {
+        let Some(timer) = self.peek.next_timer() else {
             return;
         };
-        self.after(
-            Duration::from_millis(timer.due_ms.saturating_sub(self.peek_now())),
-            cx,
-            move |shell, cx| {
-                if shell.peek_timer == Some(timer) {
-                    shell.peek_timer = None;
-                }
-                if TIDIED.with(Cell::get) {
-                    shell.peek_intent.stop();
-                    return;
-                }
-                let allowed = (shell.permissions.complete() || shell.peek_shown)
-                    && !shell.settle_until.is_some_and(|t| t > Instant::now())
-                    && (shell.peek_shown || shell.icon_rect().is_some() || shell.stage.is_some());
-                let (pointer, now) = (shell.peek_pointer(), shell.peek_now());
-                let effect =
-                    peek_timer_effect(&mut shell.peek_intent, timer, pointer, now, allowed);
-                shell.apply_peek_effect(effect, cx);
-                shell.schedule_peek_timer(cx);
-            },
-        );
+        self.after(self.peek.due_in(timer), cx, move |shell, cx| {
+            shell.peek.expire(timer);
+            if TIDIED.with(Cell::get) {
+                shell.peek.stop();
+                return;
+            }
+            let shown = shell.peek.shown();
+            let allowed = (shell.permissions.complete() || shown)
+                && !shell.peek.settling()
+                && (shown || shell.icon_rect().is_some() || shell.stage.is_some());
+            let pointer = shell.peek_pointer();
+            let effect = shell.peek.fire(timer, pointer, allowed);
+            shell.apply_peek_effect(effect, cx);
+            shell.schedule_peek_timer(cx);
+        });
     }
 
     pub(super) fn apply_peek_effect(
@@ -125,8 +105,7 @@ impl Shell {
         match effect {
             peek_intent::Effect::Show => {
                 if !self.show_peek(cx) {
-                    self.peek_intent.dismiss();
-                    self.peek_timer = None;
+                    self.peek.cancel_intent();
                 }
             }
             peek_intent::Effect::Hide => self.hide_peek(cx),
@@ -138,18 +117,15 @@ impl Shell {
     /// Tests on a stage report hover by hand, away from the real pointer.
     pub(super) fn peek_pointer(&self) -> peek_intent::Pointer {
         if self.stage.is_some() {
-            return peek_intent::Pointer {
-                icon: self.over_icon,
-                peek: self.over_card,
-            };
+            return self.peek.reported_pointer();
         }
         let at = native::mouse_location();
         let on_icon = self.icon.frame().is_some_and(|f| contains(f, at));
         let on_card = self
             .peek
-            .as_ref()
-            .filter(|_| self.peek_shown)
-            .is_some_and(|(_, w)| {
+            .panel()
+            .filter(|_| self.peek.shown())
+            .is_some_and(|w| {
                 // Up to the menu bar: Peek hangs 6 pt below the icon.
                 let mut f = native::frame(w);
                 f.size.height += 8.0;
@@ -164,15 +140,14 @@ impl Shell {
     /// Position sampling repairs missed AppKit/GPUI exit reports. The model
     /// owns the close deadline and keeps icon/Peek/their gap as one region.
     fn watch_pointer(&mut self, cx: &mut Context<Self>) {
-        self.watch_generation += 1;
-        let generation = self.watch_generation;
+        let generation = self.peek.begin_watch();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
                 let go_on = this.update(cx, |shell, cx| {
-                    if shell.watch_generation != generation || !shell.peek_shown {
+                    if !shell.peek.is_watching(generation) {
                         return false;
                     }
                     shell.hover_changed(cx);
@@ -189,14 +164,14 @@ impl Shell {
     /// Displays appearing or going move screens under the pointer. Ignore
     /// hover for a moment, then follow the pointer again.
     pub(super) fn settle_hover(&mut self, cx: &mut Context<Self>) {
-        self.settle_until = Some(Instant::now() + Duration::from_millis(1200));
+        self.peek.settle();
         self.after(Duration::from_millis(1250), cx, |shell, cx| {
             shell.hover_changed(cx)
         });
     }
 
     pub fn card_hover(&mut self, over: bool, cx: &mut Context<Self>) {
-        self.over_card = over;
+        self.peek.hover_card(over);
         self.hover_changed(cx);
     }
 
@@ -282,13 +257,13 @@ impl Shell {
     }
 
     pub(super) fn show_peek(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.peek_intent.mode() == peek_intent::Mode::Closed {
+        if self.peek.closed() {
             return false;
         }
-        let Some((peek, window)) = self.peek.clone() else {
+        let Some((peek, window)) = self.peek.window() else {
             return false;
         };
-        if !self.peek_shown {
+        if !self.peek.shown() {
             // Ended displays whose windows are all gone close before Peek
             // would show them.
             self.core.update(cx, |core, cx| core.sweep_ended(cx));
@@ -358,16 +333,15 @@ impl Shell {
             self.phone_streams
                 .update(cx, |s, cx| s.want(info, "peek", 1200, cx));
         }
-        self.peek_generation += 1;
-        if self.peek_shown {
+        self.peek.bump();
+        if self.peek.shown() {
             let now = native::frame(&window);
             if now.size.width != frame.size.width && now.size.height == frame.size.height {
                 self.slide_peek(now, frame, cx);
             } else {
                 // A new height jumps: the card fills the window again.
                 if now.size.width != frame.size.width {
-                    self.peek_slides += 1;
-                    self.slide_card = None;
+                    self.peek.cancel_slide();
                     let _ = peek.update(cx, |peek, _, _| peek.slide = None);
                 }
                 native::set_frame_later(&window, frame);
@@ -375,11 +349,9 @@ impl Shell {
         } else {
             self.watch_pointer(cx);
             // It slides 10 pt down out of the menu bar and fades in.
-            let guard = self.peek_native_generation.clone();
-            guard.set(guard.get().wrapping_add(1));
-            let generation = guard.get();
+            let wanted = self.peek.arm_native_show();
             native::later(move || {
-                if guard.get() != generation || TIDIED.with(Cell::get) {
+                if !wanted() || TIDIED.with(Cell::get) {
                     return;
                 }
                 native::set_alpha(&window, 0.0);
@@ -388,7 +360,7 @@ impl Shell {
                 native::animate(&window, frame, 1.0, 0.24);
             });
         }
-        self.peek_shown = true;
+        self.peek.mark_shown();
         self.device_card_wanted = false;
         self.refresh_counts(cx);
         self.sync_card(cx);
@@ -399,17 +371,14 @@ impl Shell {
     /// to `to`: the window spans both while the card slides inside it,
     /// then takes `to`, where the card then stands.
     fn slide_peek(&mut self, from: NSRect, to: NSRect, cx: &mut Context<Self>) {
-        let Some((peek, window)) = self.peek.clone() else {
+        let Some((peek, window)) = self.peek.window() else {
             return;
         };
         // A slide still going: it starts where the card stands now.
-        let from = self.slide_card.unwrap_or(from);
+        let (from, generation) = self.peek.begin_slide(from, to);
         let left = from.origin.x.min(to.origin.x);
         let right = (from.origin.x + from.size.width).max(to.origin.x + to.size.width);
         let span = rect(left, to.origin.y, right - left, to.size.height);
-        self.peek_slides += 1;
-        let generation = self.peek_slides;
-        self.slide_card = Some(to);
         let slide = peek::Slide {
             from: ((from.origin.x - left) as f32, from.size.width as f32),
             to: ((to.origin.x - left) as f32, to.size.width as f32),
@@ -424,28 +393,24 @@ impl Shell {
             peek::RESIZE + Duration::from_millis(30),
             cx,
             move |shell, _| {
-                if shell.peek_slides != generation || !shell.peek_shown {
+                if !shell.peek.end_slide(generation) {
                     return;
                 }
-                shell.slide_card = None;
                 // Peek draws the card where the slide left it until the
                 // window has this frame, then fills the window.
-                if let Some((_, window)) = shell.peek.clone() {
-                    native::set_frame_later(&window, to);
+                if let Some(window) = shell.peek.panel() {
+                    native::set_frame_later(window, to);
                 }
             },
         );
     }
 
     pub fn hide_peek(&mut self, cx: &mut Context<Self>) {
-        self.peek_intent.dismiss();
-        self.peek_timer = None;
-        self.peek_native_generation
-            .set(self.peek_native_generation.get().wrapping_add(1));
+        self.peek.cancel_intent();
+        self.peek.cancel_native_show();
         // A slide going stops where it is; the next show sizes afresh.
-        self.peek_slides += 1;
-        self.slide_card = None;
-        if let Some((peek, _)) = &self.peek {
+        self.peek.cancel_slide();
+        if let Some(peek) = self.peek.handle() {
             let _ = peek.update(cx, |peek, _, _| {
                 peek.keys = false;
                 peek.focused = None;
@@ -454,15 +419,13 @@ impl Shell {
             });
         }
         // Gone from under the pointer, which GPUI won't report.
-        self.over_card = false;
-        if !self.peek_shown {
+        self.peek.hover_card(false);
+        if !self.peek.mark_hidden() {
             return;
         }
-        self.peek_shown = false;
         self.sync_card(cx);
-        self.peek_generation += 1;
-        let generation = self.peek_generation;
-        let Some((_, window)) = self.peek.clone() else {
+        let generation = self.peek.bump();
+        let Some(window) = self.peek.panel().cloned() else {
             return;
         };
         // Leaving: a slow start, unlike the arrival's soft landing.
@@ -474,7 +437,7 @@ impl Shell {
         );
         native::animate_alpha(&window, 0.0, 0.14, native::Curve::EaseIn);
         self.after(Duration::from_millis(160), cx, move |shell, cx| {
-            if shell.peek_generation != generation {
+            if !shell.peek.is_latest(generation) {
                 return;
             }
             native::order_out(&window);
@@ -485,7 +448,7 @@ impl Shell {
                     .update(cx, |s, cx| s.want(id, "peek", 0, (0, 0), cx));
             }
             shell.stop_phone_subscriber("peek", cx);
-            if let Some((peek, _)) = &shell.peek {
+            if let Some(peek) = shell.peek.handle() {
                 let _ = peek.update(cx, |peek, _, _| peek.shown = false);
             }
         });
@@ -500,12 +463,12 @@ impl Shell {
 
     /// The thumbnail of a display in Peek, in Cocoa coordinates.
     fn tile_rect(&self, id: DisplayId, cx: &App) -> Option<NSRect> {
-        let (_, window) = self.peek.as_ref().filter(|_| self.peek_shown)?;
+        let window = self.peek.panel().filter(|_| self.peek.shown())?;
         let index = peek::ordered(self.core.read(cx))
             .iter()
             .position(|&d| d == id)?;
         let card = native::frame(window);
-        let tile = self.peek.as_ref()?.0.read(cx).ok()?.tile;
+        let tile = self.peek.handle()?.read(cx).ok()?.tile;
         let thumb = peek::thumb_height(tile) as f64;
         let step = (tile + peek::SPACING) as f64;
         let top = card.origin.y + card.size.height - peek::PADDING as f64;
@@ -520,7 +483,7 @@ impl Shell {
     pub fn create_display(&mut self, cx: &mut Context<Self>) {
         // A tile says so at once, whatever macOS takes.
         self.creating += 1;
-        if self.peek_shown {
+        if self.peek.shown() {
             self.show_peek(cx);
         }
         // A spare of the size, or a new display: macOS takes about half a
@@ -602,7 +565,7 @@ impl Shell {
                     } else {
                         beep();
                     }
-                    if shell.peek_shown {
+                    if shell.peek.shown() {
                         shell.show_peek(cx);
                     }
                     return;
@@ -611,13 +574,13 @@ impl Shell {
                     core.adopt(handle, name, DEFAULT_SIZE, None, cx)
                 }) else {
                     beep();
-                    if shell.peek_shown {
+                    if shell.peek.shown() {
                         shell.show_peek(cx);
                     }
                     return;
                 };
                 // Its tile takes the waiting one's place.
-                if let Some((peek, _)) = &shell.peek {
+                if let Some(peek) = shell.peek.handle() {
                     let creating = shell.creating;
                     let _ = peek.update(cx, |peek, _, _| {
                         peek.arrived.insert(id);

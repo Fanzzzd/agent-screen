@@ -10,11 +10,13 @@ mod cards_status;
 mod debug;
 mod dismissal;
 mod events;
+mod glow;
 mod handover;
 mod input_grants;
 mod input_queue;
 mod menus;
 mod peek;
+mod peek_state;
 mod phone;
 mod regather;
 mod requests;
@@ -36,7 +38,7 @@ use super::cards::update::UpdateCard;
 use super::device_card::DeviceCard;
 use super::displays::Displays;
 use super::input_bar::InputBar;
-use super::peek::{self as peek_ui, Peek};
+use super::peek as peek_ui;
 use super::recordings::Recordings;
 use super::setup::{self as setup_ui, Setup};
 use super::stream::Streams;
@@ -50,8 +52,6 @@ use crate::mac::permissions::{self, Permission};
 use crate::mac::{app, assist, cg, notify};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use crate::phone::stream::PhoneStreams;
-use agent_screen_model::glow::{self, Glow};
-use agent_screen_model::peek as peek_intent;
 use agent_screen_model::phone::{PhoneCard, PhoneId};
 use agent_screen_model::report::Reports;
 use agent_screen_model::request::RequestId;
@@ -63,10 +63,11 @@ use objc2_app_kit::NSWindow;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub use bootstrap::{DEBUG_TICK_OFF, start};
+use glow::GlowState;
+use peek_state::PeekState;
 
 /// Run `f` on the shell once the current update is done. Views call this
 /// from their listeners, since the shell in turn updates the views.
@@ -158,9 +159,6 @@ pub struct Shell {
     /// faster sampling while a request waits for the mode (ADR 0025).
     mode_opening: bool,
     mode_opened: bool,
-    /// Tracks Auto's `LEAD_MS` warning from the moment the Armed Red Glow is
-    /// confirmed visible on every user screen.
-    auto_lead: glow::ArmedLead,
     mode_waiting: Option<crate::mac::activity::Waiting>,
     /// A next look for the mode is scheduled (`relook_mode`): one at a
     /// time, however often the queue is driven meanwhile.
@@ -174,27 +172,13 @@ pub struct Shell {
     /// A look at the hands for a front hold the mode may start.
     front_opening: bool,
     /// The one inline confirmation Settings shows (YOLO, Allow agents on
-    /// your screens, No restrictions, Restart to Update); the glow preview
-    /// Settings asked for, with its caption; the icon's red as last drawn.
+    /// your screens, No restrictions, Restart to Update).
     confirm: Option<agent_screen_model::settings::Confirm>,
-    glow_caption: bool,
-    icon_yolo: bool,
     autonomy_seen: Option<AutonomySeen>,
-    /// The Red Glow's state as last shown, and a preview `debugShow` asked
-    /// for with its number, which its timer ends unless a newer one came.
-    glow: Glow,
-    glow_preview: Option<(Glow, u64)>,
-    glow_previews: u64,
-    /// When `debugShow input-bar-stop` pressed Stop, and how long the glow
-    /// then took to go, for `debugGlow`.
-    glow_stop_at: Option<Instant>,
-    glow_stop_to_off: Option<Duration>,
-    /// How long the last cleanup took to put the pointer and front back.
-    glow_restore: Option<Duration>,
+    glow: GlowState,
     streams: Entity<Streams>,
     phone_streams: Entity<PhoneStreams>,
     icon: StatusIcon,
-    peek: Option<(WindowHandle<Peek>, Retained<NSWindow>)>,
     viewer: Option<(WindowHandle<Viewer>, Retained<NSWindow>)>,
     card: Option<(WindowHandle<HelpCard>, Retained<NSWindow>)>,
     /// The Give menu, a panel with a search field.
@@ -262,30 +246,11 @@ pub struct Shell {
     /// A downloaded update waits for no Agent Display to be open.
     watching_updates: bool,
 
-    peek_shown: bool,
+    peek: PeekState,
     /// Some display is in use: the icon's front screen is filled.
     working: bool,
     /// Displays being made for "+", each a waiting tile in Peek.
     creating: usize,
-    /// Peek's card while it slides: where it ends, and which slide.
-    slide_card: Option<NSRect>,
-    peek_slides: u64,
-    peek_intent: peek_intent::Intent,
-    peek_clock: Instant,
-    peek_timer: Option<peek_intent::Timer>,
-    /// Cancels a queued native show without cancelling a visible resize.
-    peek_native_generation: Rc<Cell<u64>>,
-    /// Hover as AppKit and GPUI report it. An exit can go unreported (Peek
-    /// ordered out under the pointer, a menu tracking), so Peek decides to
-    /// stay by where the pointer is; see `pointer_over`.
-    over_icon: bool,
-    over_card: bool,
-    peek_generation: u64,
-    /// Counts Peek's reminders of where an app's windows are.
-    remind_seq: u64,
-    watch_generation: u64,
-    /// No hover Peek until then: the pointer is still on its way.
-    settle_until: Option<Instant>,
 
     viewer_display: Option<DisplayId>,
     viewer_phone: Option<PhoneId>,

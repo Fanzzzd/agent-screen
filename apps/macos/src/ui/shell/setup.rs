@@ -310,7 +310,7 @@ impl Shell {
         let confirm = self.confirm;
         self.settings_displays = self.settings_displays(cx);
         let displays = self.settings_displays.clone();
-        let glow_caption = self.glow_caption && self.glow_preview.is_some();
+        let glow_caption = self.glow.caption_shown();
         if handle
             .update(cx, |setup, _, cx| {
                 (setup.autonomy, setup.user_displays, setup.unrestricted) = autonomy;

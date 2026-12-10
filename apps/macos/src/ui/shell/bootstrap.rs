@@ -1,7 +1,7 @@
 mod watchers;
 
 use self::watchers::{spawn_housekeeping_loop, spawn_permission_watcher};
-use super::{CURRENT, PermissionWait, Shell, cursor_guard, main_screen_name};
+use super::{CURRENT, GlowState, PeekState, PermissionWait, Shell, cursor_guard, main_screen_name};
 use crate::core::Core;
 use crate::dismissal::{self, Item};
 use crate::mac::native::{self, Native, StatusIcon};
@@ -21,8 +21,6 @@ use crate::ui::setup;
 use crate::ui::stream::Streams;
 use crate::ui::viewer::Viewer;
 use crate::ui::window_picker::WindowPicker;
-use agent_screen_model::glow::{self, Glow};
-use agent_screen_model::peek as peek_intent;
 use agent_screen_model::takeover_end::Notices;
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -33,7 +31,6 @@ use gpui::{
 use objc2::MainThreadMarker;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -327,7 +324,7 @@ fn open_panels(
     native::set_keyable(&viewer_ns, true);
     viewer_input::attach(&viewer_ns);
     shell.update(cx, |shell, cx| {
-        shell.peek = Some((peek, peek_ns));
+        shell.peek.attach(peek, peek_ns);
         shell.viewer = Some((viewer, viewer_ns));
         shell.card = Some((card, card_ns));
         shell.report_card = Some((report, report_ns));
@@ -458,7 +455,7 @@ impl Shell {
             streams,
             phone_streams,
             icon,
-            peek: None,
+            peek: PeekState::new(),
             viewer: None,
             card: None,
             card_shown: None,
@@ -470,21 +467,8 @@ impl Shell {
             bar_shown: false,
             reminded: HashMap::new(),
             watching_updates: false,
-            peek_shown: false,
             working: false,
             creating: 0,
-            slide_card: None,
-            peek_slides: 0,
-            peek_intent: peek_intent::Intent::default(),
-            peek_clock: Instant::now(),
-            peek_timer: None,
-            peek_native_generation: Rc::new(Cell::new(0)),
-            over_icon: false,
-            over_card: false,
-            peek_generation: 0,
-            remind_seq: 0,
-            watch_generation: 0,
-            settle_until: None,
             viewer_display: None,
             viewer_phone: None,
             phone_discovering: false,
@@ -519,23 +503,15 @@ impl Shell {
             quiet_check: false,
             mode_opening: false,
             mode_opened: false,
-            auto_lead: glow::ArmedLead::default(),
             mode_waiting: None,
             mode_relook: false,
             mode_retry: Default::default(),
             tick_driving: false,
             front_opening: false,
             confirm: None,
-            glow_caption: false,
-            icon_yolo,
             autonomy_seen: None,
             restoring: false,
-            glow: Glow::Off,
-            glow_preview: None,
-            glow_previews: 0,
-            glow_stop_at: None,
-            glow_stop_to_off: None,
-            glow_restore: None,
+            glow: GlowState::new(icon_yolo),
             colorsync: None,
             colorsync_busy: false,
             colorsync_error: None,
@@ -605,7 +581,7 @@ impl Shell {
     /// Quit. The tidy-up runs in the quit hook, so logout gets it too.
     pub(super) fn quit(&mut self, cx: &mut Context<Self>) {
         self.hide_peek(cx);
-        self.peek_intent.stop();
+        self.peek.stop();
         cx.quit();
     }
 }

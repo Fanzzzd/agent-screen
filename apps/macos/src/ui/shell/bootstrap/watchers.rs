@@ -79,7 +79,7 @@ pub(super) fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) 
                 .update(cx, |shell, cx| {
                     let core = shell.core.read(cx);
                     !core.displays.list.is_empty()
-                        || shell.peek_shown
+                        || shell.peek.shown()
                         || shell.viewer_open
                         || shell.loan_running
                         || shell.restoring
@@ -120,7 +120,7 @@ pub(super) fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) 
                     }
                     // The front app on the display can change any time.
                     shell.refresh_menu_bar(cx);
-                    if shell.peek_shown || shell.viewer_open {
+                    if shell.peek.shown() || shell.viewer_open {
                         shell.streams.update(cx, |s, cx| s.refresh_filters(cx));
                     }
                     shell.phone_ticks = shell.phone_ticks.wrapping_add(1);

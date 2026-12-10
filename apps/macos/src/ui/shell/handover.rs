@@ -147,41 +147,38 @@ impl Shell {
         windows: Vec<(WindowTarget, Rect)>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.permissions.complete() || self.peek_intent.stopped() {
+        if !self.permissions.complete() || self.peek.stopped() {
             return false;
         }
-        let Some((peek, _)) = self.peek.clone() else {
+        let Some(peek) = self.peek.handle().copied() else {
             return false;
         };
-        self.remind_seq += 1;
         let remind = peek::Remind {
             display: id,
             app,
             windows,
-            seq: self.remind_seq,
+            seq: self.peek.next_reminder(),
         };
         let _ = peek.update(cx, |peek, _, cx| {
             peek.remind = Some(remind);
             cx.notify();
         });
-        let effect = self
-            .peek_intent
-            .remind(self.peek_now(), peek_intent::REMIND_MS);
+        let effect = self.peek.remind();
         self.apply_peek_effect(effect, cx);
         self.schedule_peek_timer(cx);
-        if !self.peek_shown {
+        if !self.peek.shown() {
             let _ = peek.update(cx, |peek, _, _| peek.remind = None);
         }
-        self.peek_shown
+        self.peek.shown()
     }
 
     /// What Peek shows of a reminder now, for scripts: the display, the
     /// app and how many of its windows are outlined.
     pub fn reminder(&self, cx: &App) -> Option<serde_json::Value> {
-        if !self.peek_shown {
+        if !self.peek.shown() {
             return None;
         }
-        let (peek, _) = self.peek.as_ref()?;
+        let peek = self.peek.handle()?;
         let peek = peek.read(cx).ok()?;
         let remind = peek.remind.as_ref()?;
         Some(serde_json::json!({

@@ -82,8 +82,8 @@ impl Shell {
         self.viewer_display = Some(id);
         let count = self
             .peek
-            .as_ref()
-            .and_then(|(peek, _)| peek.read_with(cx, |p, _| p.counts.get(&id).copied()).ok())
+            .handle()
+            .and_then(|peek| peek.read_with(cx, |p, _| p.counts.get(&id).copied()).ok())
             .flatten()
             .unwrap_or(0);
         let _ = viewer.update(cx, |viewer, _, cx| {
@@ -175,7 +175,7 @@ impl Shell {
         self.streams
             .update(cx, |s, cx| s.want(id, "viewer", 60, pixels(size), cx));
         self.refresh_menu_bar(cx);
-        if let Some((peek, _)) = &self.peek {
+        if let Some(peek) = self.peek.handle() {
             let _ = peek.update(cx, |peek, _, cx| {
                 peek.active = Some(id);
                 peek.active_phone = None;
@@ -219,7 +219,7 @@ impl Shell {
             serde_json::json!([f.origin.x, top, f.size.width, f.size.height])
         };
         let panels: [(&str, Option<&Retained<NSWindow>>); 10] = [
-            ("peek", self.peek.as_ref().map(|(_, w)| w)),
+            ("peek", self.peek.panel()),
             ("viewer", self.viewer.as_ref().map(|(_, w)| w)),
             ("help", self.card.as_ref().map(|(_, w)| w)),
             ("report", self.report_card.as_ref().map(|(_, w)| w)),
@@ -259,7 +259,7 @@ impl Shell {
             viewer.sheet = None;
             cx.notify();
         });
-        if let Some((peek, _)) = &self.peek {
+        if let Some(peek) = self.peek.handle() {
             let _ = peek.update(cx, |peek, _, cx| {
                 peek.active = None;
                 peek.active_phone = None;

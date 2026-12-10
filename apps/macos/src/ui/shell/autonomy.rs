@@ -12,7 +12,7 @@ use gpui::{
     App, AppContext, Context, Task, TitlebarOptions, WindowBounds, WindowKind, WindowOptions,
     point, px, size,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 impl Shell {
     /// Show the Red Glow as the Input Queue, a Keyboard Borrow, a front
@@ -37,25 +37,9 @@ impl Shell {
             // From the workers: one can still type after its display ended.
             keyboard_borrow: crate::mac::ime::borrowing(),
             front_hold: input.hold().is_some(),
-            preview: self.glow_preview.map(|(glow, _)| glow),
+            preview: self.glow.previewing(),
         };
-        let state = glow::state(&facts);
-        if state != self.glow {
-            log::info!(
-                "red glow: {} -> {} ({facts:?})",
-                self.glow.name(),
-                state.name()
-            );
-            if state == Glow::Off
-                && let Some(at) = self.glow_stop_at.take()
-            {
-                self.glow_stop_to_off = Some(at.elapsed());
-            }
-            self.glow = state;
-        }
-        let shown = native::show_glow(state);
-        self.auto_lead
-            .sync(state, shown.covered, shown.fresh, Instant::now());
+        let shown = self.glow.show(&facts);
         if self.loan_running && self.core.read(cx).input_queue.queue.grant().is_some() {
             let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();
             let is_auto =
@@ -93,9 +77,7 @@ impl Shell {
 
     /// As `preview_glow`, for `ms`.
     fn preview_glow_for(&mut self, glow: Glow, ms: u64, cx: &mut Context<Self>) {
-        self.glow_previews += 1;
-        let number = self.glow_previews;
-        self.glow_preview = (glow != Glow::Off).then_some((glow, number));
+        let number = self.glow.start_preview(glow);
         self.sync_glow(cx);
         if glow == Glow::Off {
             return;
@@ -105,9 +87,7 @@ impl Shell {
                 .timer(Duration::from_millis(ms))
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                if shell.glow_preview.is_some_and(|(_, n)| n == number) {
-                    shell.glow_preview = None;
-                    shell.glow_caption = false;
+                if shell.glow.end_preview(number) {
                     shell.sync_glow(cx);
                     shell.push_setup(cx);
                 }
@@ -362,7 +342,7 @@ impl Shell {
 
     /// Settings' "Show the Red Glow": Live for 3 s, with its caption.
     pub fn show_red_glow(&mut self, cx: &mut Context<Self>) {
-        self.glow_caption = true;
+        self.glow.caption_preview();
         self.preview_glow_for(Glow::Live, 3_000, cx);
         self.push_setup(cx);
     }
@@ -371,12 +351,7 @@ impl Shell {
     /// long the last Stop took to turn the glow off, and how long the last
     /// cleanup restored the pointer and front.
     pub fn glow_debug(&self) -> (Glow, Option<Glow>, Option<Duration>, Option<Duration>) {
-        (
-            self.glow,
-            self.glow_preview.map(|(glow, _)| glow),
-            self.glow_stop_to_off,
-            self.glow_restore,
-        )
+        self.glow.report()
     }
 
     /// Stop, in Auto or YOLO, from the chord, the Input Bar or the menu: the

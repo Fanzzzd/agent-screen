@@ -258,7 +258,7 @@ impl Shell {
                 shell.drive_queue(cx);
             };
             let Some(saved) = saved else {
-                self.glow_restore = None;
+                self.glow.restored(None);
                 cleaned(self, cx);
                 self.sync_bar(false, cx);
                 return;
@@ -274,7 +274,7 @@ impl Shell {
                     .spawn(async move { real_input::restore(saved) })
                     .await;
                 let _ = this.update(cx, |shell, cx| {
-                    shell.glow_restore = Some(started.elapsed());
+                    shell.glow.restored(Some(started.elapsed()));
                     cleaned(shell, cx);
                 });
             })
@@ -356,7 +356,7 @@ impl Shell {
                 == Some(agent_screen_model::autonomy::Mode::Auto)
         {
             let lead = Duration::from_millis(agent_screen_model::user_activity::LEAD_MS);
-            if let Some(left) = self.auto_lead.remaining(Instant::now(), lead) {
+            if let Some(left) = self.glow.lead_remaining(lead) {
                 if !self.quiet_check {
                     self.quiet_check = true;
                     let wait = left + Duration::from_millis(10);
@@ -386,7 +386,7 @@ impl Shell {
         let is_auto = self.mode_opened
             && self.core.read(cx).input_queue.queue.mode_grant()
                 == Some(agent_screen_model::autonomy::Mode::Auto);
-        self.auto_lead.loan_started();
+        self.glow.loan_started();
         self.loan_running = true;
         let shown = self.sync_glow_result(cx);
         if !shown.covered || (is_auto && shown.fresh) {

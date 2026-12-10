@@ -15,7 +15,6 @@ use agent_screen_model::glow::Glow;
 use agent_screen_model::request::{Answer, REPLY_CHARS};
 use agent_screen_model::wallpaper::Choice;
 use gpui::Context;
-use std::time::Instant;
 
 impl Shell {
     /// Drive the UI from the control socket in debug builds, the way a
@@ -85,7 +84,7 @@ impl Shell {
             }
             // Held open, as a click holds it, so scripts can look at it.
             "peek" => {
-                let effect = self.peek_intent.pin();
+                let effect = self.peek.pin();
                 self.apply_peek_effect(effect, cx);
             }
             "input-queue" | "input-queue-menu" | "input-queue-drags" | "input-queue-click" => {
@@ -111,9 +110,7 @@ impl Shell {
             }
             // The Input Bar's Stop, as a click presses it.
             "input-bar-stop" => {
-                self.glow_stop_at = Some(Instant::now());
-                self.glow_stop_to_off = None;
-                self.glow_restore = None;
+                self.glow.stop_pressed();
                 if self.core.read(cx).input_queue.queue.grant().is_some() {
                     self.revoke_input(cx);
                 } else {
@@ -519,7 +516,7 @@ impl Shell {
             "focus" => self.take_keyboard(),
             "viewer" => self.open_viewer(id, By::User, cx),
             "phone-peek" => {
-                let effect = self.peek_intent.pin();
+                let effect = self.peek.pin();
                 self.apply_peek_effect(effect, cx);
                 self.refresh_phones(cx);
             }
