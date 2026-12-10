@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>macOS Virtual Displays for AI Agents | Agent Screen</title>
-<meta name="description" content="Free, open-source macOS 15+ menu bar app that gives Claude Code, Codex, and MCP agents virtual displays, so they drive apps while your mouse stays yours.">
+<title>Agent Screen: Give every AI agent its own screen</title>
+<meta name="description" content="Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.">
 <link rel="canonical" href="https://agentscreen.app/">
 <link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
 <link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
@@ -14,15 +14,15 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Agent Screen">
 <meta property="og:url" content="https://agentscreen.app/">
-<meta property="og:title" content="Agent Screen: give each AI agent its own Mac screen">
-<meta property="og:description" content="Claude Code, Codex, or any MCP agent opens apps, clicks and types on a virtual display, while your cursor, keyboard and windows stay yours.">
+<meta property="og:title" content="Agent Screen: Give every AI agent its own screen">
+<meta property="og:description" content="Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.">
 <meta property="og:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Agent Screen: give each AI agent its own Mac screen">
-<meta name="twitter:description" content="Claude Code, Codex, or any MCP agent opens apps, clicks and types on a virtual display, while your cursor, keyboard and windows stay yours.">
+<meta name="twitter:title" content="Agent Screen: Give every AI agent its own screen">
+<meta name="twitter:description" content="Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.">
 <meta name="twitter:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta name="twitter:site" content="@fanzzzd_x">
 <meta name="twitter:creator" content="@fanzzzd_x">
@@ -33,7 +33,7 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" as="image" href="/media/hero.webp?v=fcb02548e0" type="image/webp" media="(min-width: 601px)" fetchpriority="high">
 <link rel="preload" as="image" href="/media/hero-m.webp?v=8085a60bce" type="image/webp" media="(max-width: 600px)" fetchpriority="high">
-<link rel="stylesheet" href="/styles.css?v=57a46ac153">
+<link rel="stylesheet" href="/styles.css?v=35ad55d576">
 <script defer src="/analytics.js?v=5352d39d38"></script>
 <script type="application/ld+json">
 {
@@ -70,7 +70,7 @@
         "priceCurrency": "USD"
       },
       "screenshot": "https://agentscreen.app/og.png?v=84fb39608e",
-      "description": "Free, MIT-licensed macOS 15+ menu bar app that gives each AI agent session its own virtual display so Claude Code, Codex, and other MCP clients can drive real Mac apps in the background without taking the user's mouse, keyboard, or focus.",
+      "description": "Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Open-source (MIT), ships on macOS 15+ today with Linux and Windows on the roadmap.",
       "featureList": [
         "One virtual display per AI agent session, up to four per session",
         "Background clicks and keyboard input through SkyLight without moving the user's cursor",
@@ -107,10 +107,18 @@
         },
         {
           "@type": "Question",
-          "name": "How is it different from a virtual machine or built-in computer use?",
+          "name": "How is it different from foreground computer use, background host drivers, or a virtual machine?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Built-in computer use drives your real pointer, so you stop working. A VM isolates the agent but needs your apps and logins set up again. Agent Screen uses your real apps on a separate display. It is not a security sandbox."
+            "text": "Foreground computer use drives your real pointer and screen while the agent works. Background host drivers such as cua-driver or Codex App keep your pointer free while operating windows on your desktop (and Codex App is Codex-only). A VM isolates the agent at the cost of setting up or teleporting apps and logins again. Agent Screen puts each MCP session on its own off-screen virtual display using your real apps, with Peek, Help Cards, and one-click Takeover. It is not a security sandbox."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does Agent Screen work on Linux or Windows?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Agent Screen ships on macOS 15 or later today. Linux support (a private headless compositor per agent across GNOME, KDE, Sway, and Hyprland) is next on the roadmap, and Windows virtual display and background input feasibility is being explored."
           }
         },
         {
@@ -186,8 +194,8 @@
 <main>
   <section class="hero">
     <div class="hero-copy">
-      <h1>Give each AI agent its own Mac&nbsp;screen.</h1>
-      <p class="lede">Claude Code, Codex and 12 more MCP clients open apps, click and type on a virtual display or a connected phone, while your cursor, keyboard and windows stay yours.</p>
+      <h1>Give every AI agent its own&nbsp;screen.</h1>
+      <p class="lede">Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.</p>
       <div class="code hero-code">
         <div class="code-bar"><span>Install with Homebrew</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen &amp;&amp; brew trust fanzzzd/agent-screen &amp;&amp; brew install --cask agent-screen">Copy</button></div>
         <pre class="cmds"><code><span class="ln">brew tap <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew trust <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew install <span class="arg">--cask</span> <span class="arg">agent-screen</span></span></code></pre>
@@ -197,8 +205,8 @@
         <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen">View on GitHub</a>
       </div>
       <p class="dl-next" id="dl-next" hidden role="status" aria-live="polite"><strong>Downloading AgentScreen-0.1.50.dmg.</strong> Drag it to Applications and open it. Look at your <strong>menu bar</strong> (no Dock icon), turn on <strong>Screen &amp; System Audio Recording</strong> and <strong>Accessibility</strong>, then press <strong>Connect All Detected</strong>.</p>
-      <p class="on-mac">Runs on a Mac. <a href="#install">Install</a> or star it on GitHub.</p>
-      <p class="fine">macOS 15 or later. MIT licensed. Try <button class="try" type="button">Peek</button> in the top bar.</p>
+      <p class="on-mac">Ships on macOS 15+ today (<a href="#roadmap">Linux &amp; Windows roadmap</a>). <a href="#install">Install</a> or star it on GitHub.</p>
+      <p class="fine">Ships on macOS 15+ today · <a href="#roadmap">Linux &amp; Windows roadmap</a> · MIT · Try <button class="try" type="button">Peek</button></p>
       <p class="new-strip"><span class="new-pill">New</span><a href="#phones">iPhone and Android screens</a><span class="sep" aria-hidden="true">·</span><a href="#autonomy">Ask, Auto and YOLO</a><span class="sep" aria-hidden="true">·</span><a href="/mcp-clients/">14 MCP clients</a><span class="sep" aria-hidden="true">·</span><a href="https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.50">v0.1.50 notes &rarr;</a></p>
     </div>
     <figure class="film">
@@ -212,40 +220,54 @@
   </section>
 
   <section class="compare" aria-labelledby="compare-h">
-    <h2 id="compare-h">Built-in computer use takes your Mac. A&nbsp;VM&nbsp;takes your apps.</h2>
+    <h2 id="compare-h">Keep your desktop, your real apps, and your&nbsp;control.</h2>
     <div class="cards">
-      <div class="card">
-        <h3>Built-in computer use</h3>
-        <dl>
-          <div><dt>You keep your mouse and keyboard</dt><dd class="no">No</dd></div>
-          <div><dt>Works with your real apps and logins</dt><dd>Yes</dd></div>
-          <div><dt>Several agents at once</dt><dd class="no">No</dd></div>
-          <div><dt>Watch and step in</dt><dd>Watch your own screen</dd></div>
-          <div><dt>Isolated from your Mac</dt><dd class="no">No</dd></div>
-        </dl>
-      </div>
-      <div class="card">
-        <h3>A virtual machine</h3>
-        <dl>
-          <div><dt>You keep your mouse and keyboard</dt><dd>Yes</dd></div>
-          <div><dt>Works with your real apps and logins</dt><dd class="no">No, set them up again</dd></div>
-          <div><dt>Several agents at once</dt><dd>One VM each</dd></div>
-          <div><dt>Watch and step in</dt><dd>VM window</dd></div>
-          <div><dt>Isolated from your Mac</dt><dd>Yes</dd></div>
-        </dl>
-      </div>
       <div class="card ours">
         <h3><img src="/logo-dark.svg" alt="" width="20" height="19">Agent Screen</h3>
         <dl>
-          <div><dt>You keep your mouse and keyboard</dt><dd class="yes">Yes</dd></div>
-          <div><dt>Works with your real apps and logins</dt><dd class="yes">Yes</dd></div>
-          <div><dt>Several agents at once</dt><dd class="yes">Yes, one display each</dd></div>
-          <div><dt>Watch and step in</dt><dd class="yes">Menu bar, one click</dd></div>
-          <div><dt>Isolated from your Mac</dt><dd class="no">No, and it relies on private macOS APIs</dd></div>
+          <div><dt>Keep your mouse and keyboard</dt><dd class="yes">Yes (background first; asks if an app needs the pointer)</dd></div>
+          <div><dt>Real apps, logins, VPN &amp; local builds</dt><dd class="yes">Yes</dd></div>
+          <div><dt>Off-screen display per session</dt><dd class="yes">Yes (up to 4/session; shared apps take turns)</dd></div>
+          <div><dt>Works with any MCP agent</dt><dd class="yes">Yes</dd></div>
+          <div><dt>Watch and take over</dt><dd class="yes">Peek, Help Cards, 1-click Takeover</dd></div>
+          <div><dt>OS-level security sandbox</dt><dd class="no">No (runs as your user; private macOS APIs)</dd></div>
+        </dl>
+      </div>
+      <div class="card">
+        <h3>Foreground computer use (e.g. Claude)</h3>
+        <dl>
+          <div><dt>Keep your mouse and keyboard</dt><dd class="no">No</dd></div>
+          <div><dt>Real apps, logins, VPN &amp; local builds</dt><dd>Yes</dd></div>
+          <div><dt>Off-screen display per session</dt><dd class="no">No</dd></div>
+          <div><dt>Works with any MCP agent</dt><dd class="no">Claude only</dd></div>
+          <div><dt>Watch and take over</dt><dd>Watch your own screen</dd></div>
+          <div><dt>OS-level security sandbox</dt><dd class="no">No</dd></div>
+        </dl>
+      </div>
+      <div class="card">
+        <h3>Background host drivers (cua-driver, Codex App)</h3>
+        <dl>
+          <div><dt>Keep your mouse and keyboard</dt><dd>Yes (supported apps)</dd></div>
+          <div><dt>Real apps, logins, VPN &amp; local builds</dt><dd>Yes</dd></div>
+          <div><dt>Off-screen display per session</dt><dd class="no">No (host desktop windows)</dd></div>
+          <div><dt>Works with any MCP agent</dt><dd><code>cua-driver</code>: yes; Codex App: Codex only</dd></div>
+          <div><dt>Watch and take over</dt><dd>Overlays or CLI</dd></div>
+          <div><dt>OS-level security sandbox</dt><dd class="no">No</dd></div>
+        </dl>
+      </div>
+      <div class="card">
+        <h3>Virtual machines (Cua Spaces, UTM, Tart)</h3>
+        <dl>
+          <div><dt>Keep your mouse and keyboard</dt><dd>Yes</dd></div>
+          <div><dt>Real apps, logins, VPN &amp; local builds</dt><dd class="no">Set up or teleport</dd></div>
+          <div><dt>Off-screen display per session</dt><dd>One VM each</dd></div>
+          <div><dt>Works with any MCP agent</dt><dd>Depends on runtime</dd></div>
+          <div><dt>Watch and take over</dt><dd>VM window</dd></div>
+          <div><dt>OS-level security sandbox</dt><dd class="yes">Yes</dd></div>
         </dl>
       </div>
     </div>
-    <p class="how"><strong>How it works.</strong> Each session gets a virtual display, and clicks and keys go straight to the app's process through SkyLight, a private macOS framework, so your cursor never moves. <a href="/virtual-display/">Architecture &rarr;</a></p>
+    <p class="how"><strong>How it works on macOS today.</strong> Each session gets a virtual display through CGVirtualDisplay, and clicks and keys go straight to the app's process through SkyLight and Accessibility (asking before borrowing your pointer when an app refuses background input). <a href="/virtual-display/">Architecture &rarr;</a></p>
   </section>
 
   <section class="features" id="features">
@@ -355,6 +377,30 @@
     </div>
   </section>
 
+  <section class="roadmap" id="roadmap" aria-labelledby="roadmap-h">
+    <div class="roadmap-head">
+      <h2 id="roadmap-h">Platforms and roadmap</h2>
+      <p>Agent Screen ships on macOS today, with Linux and Windows planned next so the same off-screen workflow works across desktop operating systems.</p>
+    </div>
+    <div class="roadmap-grid">
+      <div class="roadmap-card live">
+        <span class="roadmap-status">Available now</span>
+        <h3>macOS 15+</h3>
+        <p>Ships today via Homebrew or notarized DMG using <code>CGVirtualDisplay</code>, SkyLight, and Accessibility. <a href="#install">Install &rarr;</a></p>
+      </div>
+      <div class="roadmap-card next">
+        <span class="roadmap-status">Next</span>
+        <h3>Linux</h3>
+        <p>Runs each agent in a private headless compositor of its own so input does not share your seat on GNOME, KDE, Sway, or Hyprland. <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/linux.md">Feasibility &amp; spike &rarr;</a></p>
+      </div>
+      <div class="roadmap-card exploring">
+        <span class="roadmap-status">Exploring</span>
+        <h3>Windows</h3>
+        <p>Virtual displays through IddCx and UI Automation; current background input boundaries are documented in the feasibility notes. <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/windows.md">Read notes &rarr;</a></p>
+      </div>
+    </div>
+  </section>
+
   <section class="guides" id="guides" aria-labelledby="guides-h">
     <div class="guides-head">
       <h2 id="guides-h">Guides and architecture</h2>
@@ -398,7 +444,7 @@
       <a class="guide-card" href="/virtual-display/">
         <div>
           <span class="guide-kicker">Architecture</span>
-          <h3>AI agent virtual display: SkyLight vs VMs and built-in computer use</h3>
+          <h3>AI agent virtual display: SkyLight vs host drivers, VMs and foreground control</h3>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -423,9 +469,15 @@
         </div>
       </details>
       <details class="faq-item">
-        <summary>How is it different from a virtual machine or built-in computer use?</summary>
+        <summary>How is it different from foreground computer use, background host drivers, or a virtual machine?</summary>
         <div class="faq-body">
-          <p>Built-in computer use drives your real pointer, so you stop working. A VM isolates the agent but needs your apps and logins set up again. Agent Screen uses your real apps on a separate display. It is not a security sandbox.</p>
+          <p>Foreground computer use drives your real pointer and screen while the agent works. Background host drivers such as <code>cua-driver</code> or Codex App keep your pointer free while operating windows on your desktop (and Codex App is Codex-only). A VM isolates the agent at the cost of setting up or teleporting apps and logins again. Agent Screen puts each MCP session on its own off-screen virtual display using your real apps, with Peek, Help Cards, and one-click Takeover. It is not a security sandbox.</p>
+        </div>
+      </details>
+      <details class="faq-item">
+        <summary>Does Agent Screen work on Linux or Windows?</summary>
+        <div class="faq-body">
+          <p>Agent Screen ships on macOS 15 or later today. Linux support (a private headless compositor per agent across GNOME, KDE, Sway, and Hyprland) is next on the roadmap, and Windows virtual display and background input feasibility is being explored. <a href="#roadmap">Platforms &amp; roadmap &rarr;</a></p>
         </div>
       </details>
       <details class="faq-item">
@@ -451,12 +503,12 @@
 
   <section class="end">
     <img src="/logo-dark.svg" alt="" width="56" height="54">
-    <h2>Give your agents their own screens.</h2>
+    <h2>Give every AI agent its own screen.</h2>
     <div class="actions">
       <a class="button primary dmg" href="/download">Download the DMG</a>
       <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen">View on GitHub</a>
     </div>
-    <p class="on-mac">Agent Screen runs on a Mac. Star it on GitHub to find it later.</p>
+    <p class="on-mac">Ships on macOS 15+ today (Linux &amp; Windows on the roadmap). Star on GitHub to follow along.</p>
   </section>
 </main>
 

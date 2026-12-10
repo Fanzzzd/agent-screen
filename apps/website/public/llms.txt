@@ -1,6 +1,6 @@
 # Agent Screen
 
-> Agent Screen is a free, MIT-licensed macOS 15+ menu bar app that gives each AI agent session its own virtual display, so agents can open apps, click, and type in the background while your mouse, keyboard, and windows stay yours. Current release: 0.1.50 (2026-12-08).
+> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Ships on macOS 15+ today with Linux and Windows on the roadmap. Current release: 0.1.50 (2026-12-08).
 
 - Website: https://agentscreen.app/
 - Full reference for agents and AI search: https://agentscreen.app/llms-full.txt
@@ -10,11 +10,11 @@
 - Repository: https://github.com/Fanzzzd/agent-screen
 - Latest release: https://github.com/Fanzzzd/agent-screen/releases/latest
 - License: MIT
-- Platform: macOS 15 (Sequoia) or later
+- Platform: macOS 15+ today; Linux (private headless compositor) next; Windows (IddCx + UI Automation) exploring
 
 ## Pages
 
-- [Home](https://agentscreen.app/): Overview, comparison with built-in computer use and virtual machines, live Peek preview, install steps, privacy, limits, and FAQ.
+- [Home](https://agentscreen.app/): Overview, comparison with foreground computer use, background host drivers (cua-driver, Codex App), and VMs (Cua Spaces, UTM, Tart), platforms and roadmap, live Peek preview, install steps, privacy, limits, and FAQ.
 - [Claude Code on macOS in the background](https://agentscreen.app/claude-code/): Let Claude Code drive Mac apps without taking your mouse or keyboard: Connect All Detected or mcp install, the skill or plugin, Peek, Help Cards, parallel sessions, Autonomy Modes, and phones.
 - [Codex on macOS in the background](https://agentscreen.app/codex/): Connect the Codex CLI, IDE extension, and app; ~/.codex/config.toml with tool_timeout_sec = 700 and startup_timeout_sec = 30; one display per Codex conversation through x-codex-turn-metadata; Window Turn between parallel threads.
 - [MCP clients setup](https://agentscreen.app/mcp-clients/): Config files and entries for 14 MCP clients, mcp status / install / uninstall, session isolation, protocol versions, and all 19 MCP tools.

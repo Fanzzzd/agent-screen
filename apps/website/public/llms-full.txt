@@ -1,10 +1,10 @@
 # Agent Screen: full reference
 
-> Agent Screen is a free, MIT-licensed macOS 15+ menu bar app that gives each AI agent session its own virtual display. Agents open apps, click, and type there in the background through SkyLight and Accessibility, while the user's cursor, keyboard, and windows stay theirs. This file describes release 0.1.50 (2026-12-08). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
+> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Ships on macOS 15+ today with Linux (private headless compositor per agent, docs/feasibility/linux.md) next and Windows (IddCx + UI Automation, docs/feasibility/windows.md) exploring. This file describes release 0.1.50 (2026-12-08). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
 
 ## Facts
 
-- Platform: macOS 15 (Sequoia) or later. Developer ID signed and notarized by Apple.
+- Platform: macOS 15 (Sequoia) or later today (Developer ID signed and notarized by Apple). Linux (private headless compositor per agent: https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/linux.md) is next on the roadmap; Windows (IddCx + UI Automation: https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/windows.md) is being explored.
 - Cost: Free ($0, MIT open source, no paid tier).
 - License: MIT. Source: https://github.com/Fanzzzd/agent-screen
 - Agent Skill file: https://agentscreen.app/SKILL.md
