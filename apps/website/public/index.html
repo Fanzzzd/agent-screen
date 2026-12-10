@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>macOS Virtual Displays for AI Agents | Agent Screen</title>
-<meta name="description" content="Free, open-source macOS 15+ menu bar app that gives Claude Code, Codex, and MCP agents virtual displays, so they drive apps while your mouse stays yours.">
+<title>Agent Screen: Give every AI agent its own screen</title>
+<meta name="description" content="Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.">
 <link rel="canonical" href="https://agentscreen.app/">
 <link rel="alternate" type="text/plain" title="LLMs summary" href="https://agentscreen.app/llms.txt">
 <link rel="alternate" type="text/plain" title="LLMs full reference" href="https://agentscreen.app/llms-full.txt">
@@ -14,26 +14,26 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Agent Screen">
 <meta property="og:url" content="https://agentscreen.app/">
-<meta property="og:title" content="Agent Screen: give each AI agent its own Mac screen">
-<meta property="og:description" content="Claude Code, Codex, or any MCP agent opens apps, clicks and types on a virtual display, while your cursor, keyboard and windows stay yours.">
+<meta property="og:title" content="Agent Screen: Give every AI agent its own screen">
+<meta property="og:description" content="Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.">
 <meta property="og:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
+<meta property="og:image:alt" content="Agent Screen: agents working on virtual displays of their own around your screen.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Agent Screen: give each AI agent its own Mac screen">
-<meta name="twitter:description" content="Claude Code, Codex, or any MCP agent opens apps, clicks and types on a virtual display, while your cursor, keyboard and windows stay yours.">
+<meta name="twitter:title" content="Agent Screen: Give every AI agent its own screen">
+<meta name="twitter:description" content="Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.">
 <meta name="twitter:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta name="twitter:site" content="@fanzzzd_x">
 <meta name="twitter:creator" content="@fanzzzd_x">
-<meta name="twitter:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
+<meta name="twitter:image:alt" content="Agent Screen: agents working on virtual displays of their own around your screen.">
 
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" as="image" href="/media/hero.webp?v=fcb02548e0" type="image/webp" media="(min-width: 601px)" fetchpriority="high">
 <link rel="preload" as="image" href="/media/hero-m.webp?v=8085a60bce" type="image/webp" media="(max-width: 600px)" fetchpriority="high">
-<link rel="stylesheet" href="/styles.css?v=57a46ac153">
+<link rel="stylesheet" href="/styles.css?v=d08dd339b5">
 <script defer src="/analytics.js?v=5352d39d38"></script>
 <script type="application/ld+json">
 {
@@ -45,7 +45,10 @@
       "url": "https://agentscreen.app/"
     },
     {
-      "@type": ["SoftwareApplication", "SoftwareSourceCode"],
+      "@type": [
+        "SoftwareApplication",
+        "SoftwareSourceCode"
+      ],
       "name": "Agent Screen",
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "macOS 15 or later",
@@ -56,8 +59,17 @@
       "license": "https://github.com/Fanzzzd/agent-screen/blob/main/LICENSE",
       "softwareVersion": "0.1.50",
       "dateModified": "2026-12-10",
-      "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
-      "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" },
+      "author": {
+        "@type": "Person",
+        "name": "Fanzzzd",
+        "url": "https://github.com/Fanzzzd"
+      },
+      "publisher": {
+        "@type": "Organization",
+        "name": "Agent Screen",
+        "url": "https://agentscreen.app/",
+        "logo": "https://agentscreen.app/apple-touch-icon.png"
+      },
       "sameAs": [
         "https://github.com/Fanzzzd/agent-screen",
         "https://x.com/fanzzzd_x",
@@ -70,16 +82,16 @@
         "priceCurrency": "USD"
       },
       "screenshot": "https://agentscreen.app/og.png?v=84fb39608e",
-      "description": "Free, MIT-licensed macOS 15+ menu bar app that gives each AI agent session its own virtual display so Claude Code, Codex, and other MCP clients can drive real Mac apps in the background without taking the user's mouse, keyboard, or focus.",
+      "description": "Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Open-source (MIT), ships on macOS 15+ today with Linux and Windows on the roadmap.",
       "featureList": [
         "One virtual display per AI agent session, up to four per session",
         "Background clicks and keyboard input through SkyLight without moving the user's cursor",
-        "Peek live menu bar thumbnails of Agent Displays and phones, and a read-only local Web Preview",
-        "One-click Takeover, Help Request cards, Window Handover, and Input Queue",
+        "Live menu bar thumbnails of every agent screen and connected phone, plus a read-only local browser preview",
+        "Click-in takeover, help requests when an agent gets stuck, window handover, and an input queue for apps that need the real pointer",
         "Local stdio MCP server that Connect All Detected or AgentScreen mcp install registers with 14 clients: Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose",
         "Connected phone screens through use_display: Android devices and emulators (ADB), iPhones over USB (WebDriverAgent), iPhone Mirroring, and booted Xcode iOS Simulators",
         "Autonomy Modes Ask, Auto, and YOLO, stored in a setting sealed with a key in the login keychain",
-        "Window Turn and App Turn so several agent sessions take turns at one Mac app",
+        "Shared apps: several agent sessions take turns at one Mac app, per window and per app input",
         "Recovery of most closed, minimized, hidden, and other-Space windows onto the agent's display",
         "Separate Google Chrome instance on its own agent profile",
         "Accessibility tree element actions and wait_for_change without polling",
@@ -107,10 +119,18 @@
         },
         {
           "@type": "Question",
-          "name": "How is it different from a virtual machine or built-in computer use?",
+          "name": "How is it different from desktop computer use or a virtual machine?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Built-in computer use drives your real pointer, so you stop working. A VM isolates the agent but needs your apps and logins set up again. Agent Screen uses your real apps on a separate display. It is not a security sandbox."
+            "text": "Desktop computer use, such as Claude desktop, drives your real pointer and screen while the agent works. Background drivers such as cua-driver and the Codex app keep your pointer free but operate windows on your own desktop, and the Codex app works only with Codex. A VM isolates the agent, but apps, logins and network need setting up again. Agent Screen puts each MCP session on its own virtual display with your real apps, so you can watch live, click straight in to take over, or answer when an agent gets stuck. It is not a security sandbox."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does Agent Screen work on Linux or Windows?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Agent Screen ships on macOS 15 or later today. Linux support (a private headless compositor per agent across GNOME, KDE, Sway, and Hyprland) is next on the roadmap, and Windows virtual display and background input feasibility is being explored."
           }
         },
         {
@@ -144,15 +164,13 @@
 </script>
 </head>
 <body>
-
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
+    <a class="brand" href="#" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
     <nav aria-label="Main">
-      <a class="nav-home" href="/" aria-current="page">Home</a>
+      <a class="nav-home" href="#" aria-current="page">Home</a>
       <a class="nav-anchor" href="#features">Features</a>
       <a class="nav-anchor" href="#install">Install</a>
-      <a class="nav-mcp" href="/mcp-clients/">MCP</a>
       <details class="nav-guides">
         <summary class="nav-guides-btn">Guides<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
         <div class="nav-menu">
@@ -164,18 +182,6 @@
           <a href="/virtual-display/">Virtual Display</a>
         </div>
       </details>
-      <div class="peek-wrap">
-        <button class="peek-btn" type="button" aria-label="Peek" aria-expanded="false" aria-controls="peek"><svg viewBox="0 0 20 18" aria-hidden="true"><path d="M7.277 4.969L15.471 4.969Q18.218 4.969 18.218 7.717L18.218 11.766L16.520 10.144L16.520 7.717Q16.520 6.668 15.471 6.668L12.879 6.668L12.414 6.223Q11.220 5.083 10.080 6.277Q9.906 6.459 9.799 6.668L7.277 6.668Q6.228 6.668 6.228 7.717L6.228 11.914Q6.228 12.963 7.277 12.963L9.623 12.963L9.623 14.661L7.277 14.661Q4.529 14.661 4.529 11.914L4.529 7.717Q4.529 4.969 7.277 4.969ZM11.022 7.417Q11.022 7.316 11.092 7.243Q11.266 7.061 11.448 7.235L17.953 13.446Q18.031 13.520 18.031 13.628Q18.031 13.880 17.779 13.880L15.311 13.880L16.582 16.758Q16.583 16.759 16.583 16.760Q16.683 16.992 16.451 17.091L14.982 17.720Q14.754 17.818 14.653 17.591L13.326 14.597L11.445 16.331Q11.372 16.398 11.274 16.398Q11.022 16.398 11.022 16.146ZM4.230 2.221L11.024 2.221Q13.236 2.221 13.449 4.220L11.672 4.220Q11.498 3.920 11.024 3.920L4.230 3.920Q3.480 3.920 3.480 4.669L3.480 8.966Q3.480 9.440 3.780 9.614L3.780 11.376Q3.051 11.249 2.499 10.697Q1.782 9.980 1.782 8.966L1.782 4.669Q1.782 3.655 2.499 2.938Q3.216 2.221 4.230 2.221Z"/></svg><span class="peek-label">Peek</span><span class="ping" aria-hidden="true"></span></button>
-        <div class="peek" id="peek" tabindex="-1">
-          <div class="tiles">
-            <figure><video width="416" height="260" muted loop playsinline preload="none" poster="/media/tile-checkout.webp?v=051b6561fb" data-src="/media/tile-checkout.mp4?v=1288f1959f"></video><figcaption><b>Agent 1 · Checkout</b><span>Controlled by Agent 1</span></figcaption></figure>
-            <figure><video width="416" height="260" muted loop playsinline preload="none" poster="/media/tile-kanban.webp?v=6111b17acc" data-src="/media/tile-kanban.mp4?v=ed4120870f"></video><figcaption><b>Agent 2 · Launch board</b><span>Controlled by Agent 2</span></figcaption></figure>
-            <figure><video width="416" height="260" muted loop playsinline preload="none" poster="/media/tile-booking.webp?v=10e7b188c4" data-src="/media/tile-booking.mp4?v=47b281a3c7"></video><figcaption><b>Agent 3 · Book a demo</b><span>Controlled by Agent 3</span></figcaption></figure>
-            <figure class="asks"><img src="/media/tile-help.webp?v=c6e2822d7c" alt="" loading="lazy" width="416" height="252"><figcaption><b>Agent 4 · Release PR</b><span>Needs help: Sign in to GitHub</span></figcaption></figure>
-          </div>
-          <p class="peek-note">The tiles replay scripted test sessions. In the app, Peek drops from the menu bar icon.</p>
-        </div>
-      </div>
       <a class="gh" aria-label="GitHub" href="https://github.com/Fanzzzd/agent-screen"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
       <button class="motion" type="button" aria-label="Pause films" title="Pause films"><svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="2.5" width="3" height="11" rx="1"/><rect x="9.5" y="2.5" width="3" height="11" rx="1"/></svg><svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.9v10.2a.8.8 0 0 0 1.2.7l8-5.1a.8.8 0 0 0 0-1.4l-8-5.1a.8.8 0 0 0-1.2.7z"/></svg></button>
     </nav>
@@ -186,8 +192,8 @@
 <main>
   <section class="hero">
     <div class="hero-copy">
-      <h1>Give each AI agent its own Mac&nbsp;screen.</h1>
-      <p class="lede">Claude Code, Codex and 12 more MCP clients open apps, click and type on a virtual display or a connected phone, while your cursor, keyboard and windows stay yours.</p>
+      <h1>Give every AI agent its own&nbsp;screen.</h1>
+      <p class="lede">Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over.</p>
       <div class="code hero-code">
         <div class="code-bar"><span>Install with Homebrew</span><button class="copy" type="button" data-copy="brew tap fanzzzd/agent-screen &amp;&amp; brew trust fanzzzd/agent-screen &amp;&amp; brew install --cask agent-screen">Copy</button></div>
         <pre class="cmds"><code><span class="ln">brew tap <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew trust <span class="arg">fanzzzd/agent-screen</span></span><span class="ln">brew install <span class="arg">--cask</span> <span class="arg">agent-screen</span></span></code></pre>
@@ -197,9 +203,7 @@
         <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen">View on GitHub</a>
       </div>
       <p class="dl-next" id="dl-next" hidden role="status" aria-live="polite"><strong>Downloading AgentScreen-0.1.50.dmg.</strong> Drag it to Applications and open it. Look at your <strong>menu bar</strong> (no Dock icon), turn on <strong>Screen &amp; System Audio Recording</strong> and <strong>Accessibility</strong>, then press <strong>Connect All Detected</strong>.</p>
-      <p class="on-mac">Runs on a Mac. <a href="#install">Install</a> or star it on GitHub.</p>
-      <p class="fine">macOS 15 or later. MIT licensed. Try <button class="try" type="button">Peek</button> in the top bar.</p>
-      <p class="new-strip"><span class="new-pill">New</span><a href="#phones">iPhone and Android screens</a><span class="sep" aria-hidden="true">·</span><a href="#autonomy">Ask, Auto and YOLO</a><span class="sep" aria-hidden="true">·</span><a href="/mcp-clients/">14 MCP clients</a><span class="sep" aria-hidden="true">·</span><a href="https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.50">v0.1.50 notes &rarr;</a></p>
+      <p class="fine">macOS 15+ today<span class="dot" aria-hidden="true">·</span><a href="#roadmap">Linux and Windows on the roadmap</a><span class="dot" aria-hidden="true">·</span>MIT<span class="dot" aria-hidden="true">·</span><button class="try" type="button" aria-haspopup="dialog"><i aria-hidden="true"></i>Watch 4 agents live</button></p>
     </div>
     <figure class="film">
       <div class="backscreen" aria-hidden="true"></div>
@@ -211,98 +215,135 @@
     </figure>
   </section>
 
-  <section class="compare" aria-labelledby="compare-h">
-    <h2 id="compare-h">Built-in computer use takes your Mac. A&nbsp;VM&nbsp;takes your apps.</h2>
-    <div class="cards">
-      <div class="card">
-        <h3>Built-in computer use</h3>
-        <dl>
-          <div><dt>You keep your mouse and keyboard</dt><dd class="no">No</dd></div>
-          <div><dt>Works with your real apps and logins</dt><dd>Yes</dd></div>
-          <div><dt>Several agents at once</dt><dd class="no">No</dd></div>
-          <div><dt>Watch and step in</dt><dd>Watch your own screen</dd></div>
-          <div><dt>Isolated from your Mac</dt><dd class="no">No</dd></div>
-        </dl>
-      </div>
-      <div class="card">
-        <h3>A virtual machine</h3>
-        <dl>
-          <div><dt>You keep your mouse and keyboard</dt><dd>Yes</dd></div>
-          <div><dt>Works with your real apps and logins</dt><dd class="no">No, set them up again</dd></div>
-          <div><dt>Several agents at once</dt><dd>One VM each</dd></div>
-          <div><dt>Watch and step in</dt><dd>VM window</dd></div>
-          <div><dt>Isolated from your Mac</dt><dd>Yes</dd></div>
-        </dl>
-      </div>
-      <div class="card ours">
-        <h3><img src="/logo-dark.svg" alt="" width="20" height="19">Agent Screen</h3>
-        <dl>
-          <div><dt>You keep your mouse and keyboard</dt><dd class="yes">Yes</dd></div>
-          <div><dt>Works with your real apps and logins</dt><dd class="yes">Yes</dd></div>
-          <div><dt>Several agents at once</dt><dd class="yes">Yes, one display each</dd></div>
-          <div><dt>Watch and step in</dt><dd class="yes">Menu bar, one click</dd></div>
-          <div><dt>Isolated from your Mac</dt><dd class="no">No, and it relies on private macOS APIs</dd></div>
-        </dl>
-      </div>
+  <section class="compare" id="compare" aria-labelledby="compare-h">
+    <div class="where-head">
+      <h2 id="compare-h">Where the agent&nbsp;runs.</h2>
+      <p class="legend"><span class="you"><i></i>You</span><span class="agent"><i></i>Agent</span></p>
     </div>
-    <p class="how"><strong>How it works.</strong> Each session gets a virtual display, and clicks and keys go straight to the app's process through SkyLight, a private macOS framework, so your cursor never moves. <a href="/virtual-display/">Architecture &rarr;</a></p>
+    <div class="where">
+      <figure>
+        <video class="where-video" width="1080" height="720" muted loop playsinline preload="none"
+          data-poster="/media/compare-desktop.webp?v=cde1997705" data-src="/media/compare-desktop.mp4?v=c356916bcb" data-av1="/media/compare-desktop.av1.mp4?v=4ba9f4c487"
+          aria-label="Six agent windows pile onto your screen over your editor while the agent's pointer pushes yours aside, then close one by one."></video>
+        <figcaption><h3>On your desktop</h3><p>Agent windows share your screen, and sometimes your pointer.</p><p class="who">Claude desktop computer use, Codex app, cua-driver</p></figcaption>
+      </figure>
+      <figure>
+        <video class="where-video" width="1080" height="720" muted loop playsinline preload="none"
+          data-poster="/media/compare-vm.webp?v=df3e869724" data-src="/media/compare-vm.mp4?v=2010a37ab8" data-av1="/media/compare-vm.av1.mp4?v=b8ca680e31"
+          aria-label="A virtual machine window on your screen holds a separate desktop whose apps, logins and VPN must be set up again."></video>
+        <figcaption><h3>In a VM</h3><p>Isolated, but apps, logins and network need setting up again.</p><p class="who">Cua Spaces, UTM, Tart</p></figcaption>
+      </figure>
+      <figure class="ours">
+        <video class="where-video" width="1080" height="720" muted loop playsinline preload="none"
+          data-poster="/media/compare-display.webp?v=5325355252" data-src="/media/compare-display.mp4?v=fb8e932f2d" data-av1="/media/compare-display.av1.mp4?v=62070969e8"
+          aria-label="Your screen keeps your windows and pointer. Beside it, four agents each work your real apps on a separate display with their own pointer."></video>
+        <figcaption><h3>On its own display</h3><p>Each agent gets a separate screen with your real apps. Your pointer stays yours.</p><p class="who">Agent Screen</p></figcaption>
+      </figure>
+    </div>
+
+    <div class="cmp-wrap" role="region" aria-labelledby="cmp-cap" tabindex="0">
+      <table class="cmp">
+        <caption id="cmp-cap" class="sr-only">Agent Screen compared with Claude desktop, the Codex app, cua-driver and virtual machines</caption>
+        <thead>
+          <tr>
+            <td></td>
+            <th scope="col" class="ours"><span class="ours-head"><img src="/logo-dark.svg" alt="" width="18" height="17">Agent Screen</span></th>
+            <th scope="col">Claude desktop</th>
+            <th scope="col">Codex app</th>
+            <th scope="col">cua-driver</th>
+            <th scope="col">VM <span>(Cua Spaces, UTM)</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Keep your mouse &amp; keyboard</th>
+            <td class="ours y">Yes<span class="note">Asks if an app needs it</span></td>
+            <td class="n">No</td>
+            <td class="y">Yes</td>
+            <td class="y">Yes</td>
+            <td class="y">Yes</td>
+          </tr>
+          <tr>
+            <th scope="row">Real apps, logins, VPN &amp; local builds</th>
+            <td class="ours y">Yes</td>
+            <td class="y">Yes</td>
+            <td class="y">Yes</td>
+            <td class="y">Yes</td>
+            <td class="v">Set up or sync</td>
+          </tr>
+          <tr>
+            <th scope="row">Separate display per session</th>
+            <td class="ours y">Yes<span class="note">Up to 4 per session</span></td>
+            <td class="n">No</td>
+            <td class="n">No</td>
+            <td class="n">No</td>
+            <td class="v">One VM each</td>
+          </tr>
+          <tr>
+            <th scope="row">Works with any MCP client</th>
+            <td class="ours y">Yes</td>
+            <td class="v">Claude only</td>
+            <td class="v">Codex only</td>
+            <td class="y">Yes</td>
+            <td class="v">Varies</td>
+          </tr>
+          <tr>
+            <th scope="row">Watch live &amp; step in</th>
+            <td class="ours v">Live thumbnails, 1-click takeover</td>
+            <td class="v">Your screen</td>
+            <td class="v">Overlay</td>
+            <td class="v">CLI / API</td>
+            <td class="v">VM window</td>
+          </tr>
+          <tr>
+            <th scope="row">OS-level security sandbox</th>
+            <td class="ours n">No<span class="note">Runs as your user</span></td>
+            <td class="n">No</td>
+            <td class="n">No</td>
+            <td class="n">No</td>
+            <td class="y">Yes</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="boundary"><strong>Agent Screen is not a security sandbox.</strong> Agents run as your user in your real apps, so use a VM when you need OS isolation. <a href="/virtual-display/">Full architecture &amp; limits &rarr;</a></p>
   </section>
 
-  <section class="features" id="features">
-    <div class="feature" id="phones">
-      <div class="f-text">
-        <p class="tag new">New · Phones</p>
-        <h2>Drive the phone on your desk, too.</h2>
-        <p>Agents attach to an Android phone or emulator, a USB iPhone, iPhone Mirroring or a booted iOS Simulator, then tap, swipe and type with the tools they already use. Phones show live in Peek, Android at up to 60 fps. Click into one to take over. <a href="/phone-screens/">Phone guide &rarr;</a></p>
+  <section class="features" id="features" aria-labelledby="features-h">
+    <div class="features-head">
+      <h2 id="features-h">How it&nbsp;works.</h2>
+    </div>
+    <div class="showcase">
+      <div class="sc-list">
+        <div class="sc-tabs" role="tablist" aria-label="Features" aria-orientation="vertical">
+          <button class="sc-tab" type="button" role="tab" id="tab-own-display" aria-controls="panel-own-display" aria-selected="true" data-key="own-display"><span class="sc-tag">Own display</span><span class="sc-title">Each agent session gets its own display.</span></button>
+          <button class="sc-tab" type="button" role="tab" id="tab-watch" aria-controls="panel-watch" aria-selected="false" tabindex="-1" data-key="watch"><span class="sc-tag">Watch live</span><span class="sc-title">See every agent's screen live.</span></button>
+          <button class="sc-tab" type="button" role="tab" id="tab-step-in" aria-controls="panel-step-in" aria-selected="false" tabindex="-1" data-key="step-in"><span class="sc-tag help">Step in</span><span class="sc-title">It asks when it's stuck. You answer, or take over.</span></button>
+          <button class="sc-tab" type="button" role="tab" id="tab-share" aria-controls="panel-share" aria-selected="false" tabindex="-1" data-key="share"><span class="sc-tag you">Share a window</span><span class="sc-title">Hand a window over. Take it back.</span></button>
+          <button class="sc-tab" type="button" role="tab" id="tab-phones" aria-controls="panel-phones" aria-selected="false" tabindex="-1" data-key="phones"><span class="sc-tag">Connected phones</span><span class="sc-title">Drive a connected phone, too.</span></button>
+          <button class="sc-tab" type="button" role="tab" id="tab-autonomy" aria-controls="panel-autonomy" aria-selected="false" tabindex="-1" data-key="autonomy"><span class="sc-tag">Autonomy modes</span><span class="sc-title">You choose how often it asks.</span></button>
+        </div>
+        <div class="sc-panel" role="tabpanel" id="panel-own-display" aria-labelledby="tab-own-display"><p>Test a local build, work in a signed-in internal tool behind your VPN, or drive any desktop app on your machine. Run several agents in parallel, up to four displays per session.</p></div>
+        <div class="sc-panel" role="tabpanel" id="panel-watch" aria-labelledby="tab-watch" hidden><p>Hover the menu bar icon for live thumbnails of every screen and connected phone, open any screen in a window, or copy a read-only link for a local browser tab.</p></div>
+        <div class="sc-panel" role="tabpanel" id="panel-step-in" aria-labelledby="tab-step-in" hidden><p>At a sign-in, prompt, or decision it cannot make alone, it pauses and notifies you from the menu bar. Press Continue, reply, or click straight in and hand it back.</p></div>
+        <div class="sc-panel" role="tabpanel" id="panel-share" aria-labelledby="tab-share" hidden><p>Drag a window onto the agent's screen, or tell the agent to take it. Press Take Back and it returns right where you left it.</p></div>
+        <div class="sc-panel" role="tabpanel" id="panel-phones" aria-labelledby="tab-phones" hidden><p>Attach to an Android phone or emulator (up to 60&nbsp;fps), USB iPhone, iPhone Mirroring, or iOS Simulator with the same agent tools.</p><p class="sc-more"><a href="/phone-screens/">Phone guide &rarr;</a></p></div>
+        <div class="sc-panel" role="tabpanel" id="panel-autonomy" aria-labelledby="tab-autonomy" hidden><p>Ask is the default. Auto and YOLO let an agent act when you step away, with a red border glow whenever your pointer or keyboard is in use.</p><p class="sc-more"><a href="/autonomy/">Autonomy guide &rarr;</a></p></div>
       </div>
-      <video class="f-video" muted loop playsinline preload="none" data-poster="/media/phones.webp?v=ea47a183ab" data-src="/media/phones.mp4?v=2d148476ba" data-av1="/media/phones.av1.mp4?v=fa824d3866" aria-label="Peek shows live Mac Agent Displays beside connected Android and iPhone tiles and a split add button. Opening Add Device lists connected phones, then Pixel 9 opens in the Viewer where Claude Code applies a promo code and scrolls checkout while your pointer stays on your terminal; clicking in starts Takeover until you press Let Claude Code Continue."></video>
-    </div>
-
-    <div class="feature flip" id="autonomy">
-      <div class="f-text">
-        <p class="tag new">New · Autonomy Modes</p>
-        <h2>Ask, Auto or YOLO. You pick how much it asks.</h2>
-        <p>Ask, the default, asks for each window, your mouse or your keyboard. Auto takes what you've left alone and stops at your touch. YOLO takes them at once and stays on until you switch modes or press Stop. A red glow shows whenever an agent has your mouse or keyboard. <a href="/autonomy/">Autonomy guide &rarr;</a></p>
+      <div class="sc-media">
+        <div class="sc-stage">
+          <video class="sc-video is-on" data-key="own-display" width="1600" height="900" muted loop playsinline preload="none" data-poster="/media/fleet.webp?v=60c826dcb6" data-poster-m="/media/fleet-m.webp?v=18b4d88403" data-src="/media/fleet.mp4?v=7727104e63" data-av1="/media/fleet.av1.mp4?v=95bf7a51dd" data-src-m="/media/fleet-m.mp4?v=c00192a8f2" data-av1-m="/media/fleet-m.av1.mp4?v=b84ae13d8c" aria-label="Twelve virtual displays, each driven by a scripted test session, work at once around the user's own screen: code, spreadsheets, chat, a pull request and sign-in forms."></video>
+          <video class="sc-video" data-key="watch" width="1440" height="810" muted loop playsinline preload="none" aria-hidden="true" data-poster="/media/peek.webp?v=a4c42eac43" data-src="/media/peek.mp4?v=1aa9a912a4" data-av1="/media/peek.av1.mp4?v=3c11ef5934" aria-label="Hovering the menu bar icon shows live thumbnails of each agent's screen, a connected Pixel 9 phone, a split add button for a new display or device, and the Auto pill. A read-only link opens Launch board in a local browser tab, then Checkout opens in its own window where an agent fills in the form."></video>
+          <video class="sc-video" data-key="step-in" width="1440" height="810" muted loop playsinline preload="none" aria-hidden="true" data-poster="/media/help.webp?v=1a312604ef" data-src="/media/help.mp4?v=fcf731923e" data-av1="/media/help.av1.mp4?v=70303bb45f" aria-label="A scripted test session, labelled Agent 1, asks for help signing in to GitHub. The user presses Take Over, types the username and password on the agent's screen, then presses Let Agent 1 Continue and the session clicks Sign in."></video>
+          <video class="sc-video" data-key="share" width="1440" height="810" muted loop playsinline preload="none" aria-hidden="true" data-poster="/media/handover.webp?v=83f7521329" data-poster-m="/media/handover-m.webp?v=f801c27ad8" data-src="/media/handover.mp4?v=6e87ae2a04" data-av1="/media/handover.av1.mp4?v=8ee7506c23" data-src-m="/media/handover-m.mp4?v=b91d87a0c3" data-av1-m="/media/handover-m.av1.mp4?v=ec1ee918f1" aria-label="The user drags a Chrome checkout window onto the agent's screen. A scripted test session fills in the form there. The user picks the window under Take Back and it flies home, filled in."></video>
+          <video class="sc-video" data-key="phones" width="1440" height="810" muted loop playsinline preload="none" aria-hidden="true" data-poster="/media/phones.webp?v=ea47a183ab" data-src="/media/phones.mp4?v=2d148476ba" data-av1="/media/phones.av1.mp4?v=fa824d3866" aria-label="The menu bar shows live agent screens beside connected Android and iPhone tiles. Add Device lists connected phones, then a Pixel 9 opens in its own window where Claude Code applies a promo code and scrolls checkout while your pointer stays on your terminal. Clicking in takes over until you press Let Claude Code Continue."></video>
+          <video class="sc-video" data-key="autonomy" width="1440" height="810" muted loop playsinline preload="none" aria-hidden="true" data-poster="/media/autonomy.webp?v=365cacb8a2" data-src="/media/autonomy.mp4?v=25a809bde7" data-av1="/media/autonomy.av1.mp4?v=cd4254a06d" aria-label="Autonomy settings switch from Ask to Auto and YOLO with a confirmation box. When an agent drags a card with your pointer, a red glow outlines the screen and an input bar appears with Stop. Pressing Control-Option-Command-Period clears the glow and switches back to Ask."></video>
+        </div>
+        <p class="sc-note">Films built from Agent Screen's interface and recordings of test sessions.</p>
       </div>
-      <video class="f-video" muted loop playsinline preload="none" data-poster="/media/autonomy.webp?v=365cacb8a2" data-src="/media/autonomy.mp4?v=25a809bde7" data-av1="/media/autonomy.av1.mp4?v=cd4254a06d" aria-label="Autonomy settings switch from Ask to Auto and YOLO with a confirmation box. When an agent drags a card with your pointer, a red glow outlines the screen and the Input Bar appears with Stop; pressing Control-Option-Command-Period clears the glow and switches back to Ask."></video>
     </div>
-
-    <div class="feature">
-      <div class="f-text">
-        <p class="tag">Peek</p>
-        <h2>Every Agent Display, one hover away.</h2>
-        <p>Hover the menu bar icon to see every Agent Display and phone live. Open one in the Viewer, add a display or a device with <code>+</code>, or copy a read-only web link for any live Agent Display to watch from a browser tab on this Mac.</p>
-      </div>
-      <video class="f-video" muted loop playsinline preload="none" data-poster="/media/peek.webp?v=a4c42eac43" data-src="/media/peek.mp4?v=1aa9a912a4" data-av1="/media/peek.av1.mp4?v=3c11ef5934" aria-label="Peek shows live Agent Displays, a connected Pixel 9 phone tile, a split add button for a new display or device, and the Auto pill. Copy Web Link opens a read-only preview of Launch board in a local browser tab, then Checkout opens into the Viewer where an agent fills the form."></video>
-    </div>
-
-    <div class="feature flip">
-      <div class="f-text">
-        <p class="tag help">Help</p>
-        <h2>It asks when it's stuck. You answer your way.</h2>
-        <p>When an agent runs into trouble, from a sign-in or unexpected prompt to a decision it can't make alone, it drops a card under the menu bar icon and waits. Press Continue, send a Reply, or Take Over to solve it yourself, then hand it back.</p>
-      </div>
-      <video class="f-video" muted loop playsinline preload="none" data-poster="/media/help.webp?v=1a312604ef" data-src="/media/help.mp4?v=fcf731923e" data-av1="/media/help.av1.mp4?v=70303bb45f" aria-label="A scripted test session, labelled Agent 1, asks for help signing in to GitHub. The user presses Take Over, types the username and password in the Viewer, then presses Let Agent 1 Continue and the session clicks Sign in."></video>
-    </div>
-
-    <div class="feature">
-      <div class="f-text">
-        <p class="tag you">Handover</p>
-        <h2>Hand a window over. Take it back.</h2>
-        <p>Drag a window onto the Viewer, or tell the agent to take it. Press Take Back, or ask for it, and the window returns to where it was.</p>
-      </div>
-      <video class="f-video cut" muted loop playsinline preload="none" data-poster="/media/handover.webp?v=83f7521329" data-poster-m="/media/handover-m.webp?v=f801c27ad8" data-src="/media/handover.mp4?v=6e87ae2a04" data-av1="/media/handover.av1.mp4?v=8ee7506c23" data-src-m="/media/handover-m.mp4?v=b91d87a0c3" data-av1-m="/media/handover-m.av1.mp4?v=ec1ee918f1" aria-label="The user drags a Chrome checkout window onto the Viewer. A scripted test session fills in the form on its display. The user picks the window under Take Back and it flies home, filled in."></video>
-    </div>
-  </section>
-
-  <section class="fleet">
-    <div class="fleet-head">
-      <h2>A display per agent session. Up to four when it needs them.</h2>
-      <p>Run three agents and each gets its own screen. Subagents share their session's, and a session can ask for up to four. Your windows stay put unless you give them away.</p>
-    </div>
-    <video class="world" muted loop playsinline preload="none" data-poster="/media/fleet.webp?v=60c826dcb6" data-poster-m="/media/fleet-m.webp?v=18b4d88403" data-src="/media/fleet.mp4?v=7727104e63" data-av1="/media/fleet.av1.mp4?v=95bf7a51dd" data-src-m="/media/fleet-m.mp4?v=c00192a8f2" data-av1-m="/media/fleet-m.av1.mp4?v=b84ae13d8c" aria-label="Twelve Agent Displays, each driven by a scripted test session, work at once around the user's own screen: code, spreadsheets, chat, a pull request and sign-in forms."></video>
     <ul class="also">
-      <li><h3>Window Turn</h3><p>Two agents can share Slack, WeCom or Chrome. They take turns at each window and at the app's input, so one agent's text never lands in the other's window.</p></li>
+      <li><h3>Shared apps</h3><p>Two agents can share Slack, WeCom or Chrome. They take turns at each window and at the app's input, so one agent's text never lands in the other's window.</p></li>
       <li><h3>Windows come to the agent</h3><p>Most closed, minimized or hidden windows, and windows on another Space, move to the agent's display by themselves. <a href="/virtual-display/#recovery">Exceptions &rarr;</a></p></li>
       <li><h3>Its own Chrome</h3><p>Chrome started by an agent runs on its own profile, apart from yours.</p></li>
       <li><h3>Recordings</h3><p>Agents record their display to MP4 with app sound and an action timeline, and you play it back on your Mac.</p></li>
@@ -340,7 +381,7 @@
   <section class="limits">
     <div>
       <h2>Privacy</h2>
-      <p>The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, each session sees only its own display, and Web Preview listens on <code>127.0.0.1</code>. Your Autonomy Mode is sealed with a key in your login keychain.</p>
+      <p>The app collects no telemetry and checks GitHub for updates. Agents reach it through a socket only your user account can open, each session sees only its own display, and the local browser preview listens on <code>127.0.0.1</code>. Your Autonomy Mode is sealed with a key in your login keychain.</p>
       <p>This website is separate. agentscreen.app counts visits and install clicks with cookie-free PostHog hosted in the EU and proxied through <code>agentscreen.app/ingest</code> (no cookies, no local storage, no recordings, and turned off under Do Not Track or Global Privacy Control). It also loads Cloudflare Web Analytics from <code>static.cloudflareinsights.com</code> for aggregate pageviews: no cookies or local storage, not EU-only, and it does not check DNT or GPC.</p>
     </div>
     <div>
@@ -352,6 +393,30 @@
         <li>Some canvas apps and games ignore forwarded input.</li>
       </ul>
       <p><a href="https://github.com/Fanzzzd/agent-screen#known-limits">Every known limit &rarr;</a></p>
+    </div>
+  </section>
+
+  <section class="roadmap" id="roadmap" aria-labelledby="roadmap-h">
+    <div class="roadmap-head">
+      <h2 id="roadmap-h">Platforms and roadmap</h2>
+      <p>Agent Screen ships on macOS today, with Linux and Windows planned next so the same off-screen workflow works across desktop operating systems.</p>
+    </div>
+    <div class="roadmap-grid">
+      <div class="roadmap-card live">
+        <span class="roadmap-status">Available now</span>
+        <h3>macOS 15+</h3>
+        <p>Ships today via Homebrew or notarized DMG using <code>CGVirtualDisplay</code>, SkyLight, and Accessibility. <a href="#install">Install &rarr;</a></p>
+      </div>
+      <div class="roadmap-card next">
+        <span class="roadmap-status">Next</span>
+        <h3>Linux</h3>
+        <p>Runs each agent in a private headless compositor of its own so input does not share your seat on GNOME, KDE, Sway, or Hyprland. <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/linux.md">Feasibility &amp; spike &rarr;</a></p>
+      </div>
+      <div class="roadmap-card exploring">
+        <span class="roadmap-status">Exploring</span>
+        <h3>Windows</h3>
+        <p>Virtual displays through IddCx and UI Automation; current background input boundaries are documented in the feasibility notes. <a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/windows.md">Read notes &rarr;</a></p>
+      </div>
     </div>
   </section>
 
@@ -398,7 +463,7 @@
       <a class="guide-card" href="/virtual-display/">
         <div>
           <span class="guide-kicker">Architecture</span>
-          <h3>AI agent virtual display: SkyLight vs VMs and built-in computer use</h3>
+          <h3>How a virtual display compares with desktop computer use and VMs</h3>
         </div>
         <span class="guide-more">Read guide &rarr;</span>
       </a>
@@ -423,9 +488,15 @@
         </div>
       </details>
       <details class="faq-item">
-        <summary>How is it different from a virtual machine or built-in computer use?</summary>
+        <summary>How is it different from desktop computer use or a virtual machine?</summary>
         <div class="faq-body">
-          <p>Built-in computer use drives your real pointer, so you stop working. A VM isolates the agent but needs your apps and logins set up again. Agent Screen uses your real apps on a separate display. It is not a security sandbox.</p>
+          <p>Desktop computer use, such as Claude desktop, drives your real pointer and screen while the agent works. Background drivers such as <code>cua-driver</code> and the Codex app keep your pointer free but operate windows on your own desktop, and the Codex app works only with Codex. A VM isolates the agent, but apps, logins and network need setting up again. Agent Screen puts each MCP session on its own virtual display with your real apps, so you can watch live, click straight in to take over, or answer when an agent gets stuck. It is not a security sandbox. <a href="/virtual-display/">Architecture &rarr;</a></p>
+        </div>
+      </details>
+      <details class="faq-item">
+        <summary>Does Agent Screen work on Linux or Windows?</summary>
+        <div class="faq-body">
+          <p>Agent Screen ships on macOS 15 or later today. Linux support (a private headless compositor per agent across GNOME, KDE, Sway, and Hyprland) is next on the roadmap, and Windows virtual display and background input feasibility is being explored. <a href="#roadmap">Platforms &amp; roadmap &rarr;</a></p>
         </div>
       </details>
       <details class="faq-item">
@@ -451,12 +522,12 @@
 
   <section class="end">
     <img src="/logo-dark.svg" alt="" width="56" height="54">
-    <h2>Give your agents their own screens.</h2>
+    <h2>Give every AI agent its own screen.</h2>
     <div class="actions">
       <a class="button primary dmg" href="/download">Download the DMG</a>
       <a class="button gh-button" href="https://github.com/Fanzzzd/agent-screen">View on GitHub</a>
     </div>
-    <p class="on-mac">Agent Screen runs on a Mac. Star it on GitHub to find it later.</p>
+    <p class="on-mac">Ships on macOS 15+ today (Linux &amp; Windows on the roadmap). Star on GitHub to follow along.</p>
   </section>
 </main>
 
@@ -482,48 +553,62 @@
 
 <p class="sr-only" id="copy-status" aria-live="polite"></p>
 
+<dialog class="live" id="live" aria-labelledby="live-h">
+  <div class="live-head"><h2 id="live-h"><i aria-hidden="true"></i>4 agents, live</h2><button class="live-close" type="button" aria-label="Close">×</button></div>
+  <div class="tiles">
+            <figure><video width="416" height="260" muted loop playsinline preload="none" poster="/media/tile-checkout.webp?v=051b6561fb" data-src="/media/tile-checkout.mp4?v=1288f1959f"></video><figcaption><b>Agent 1 · Checkout</b><span>Controlled by Agent 1</span></figcaption></figure>
+            <figure><video width="416" height="260" muted loop playsinline preload="none" poster="/media/tile-kanban.webp?v=6111b17acc" data-src="/media/tile-kanban.mp4?v=ed4120870f"></video><figcaption><b>Agent 2 · Launch board</b><span>Controlled by Agent 2</span></figcaption></figure>
+            <figure><video width="416" height="260" muted loop playsinline preload="none" poster="/media/tile-booking.webp?v=10e7b188c4" data-src="/media/tile-booking.mp4?v=47b281a3c7"></video><figcaption><b>Agent 3 · Book a demo</b><span>Controlled by Agent 3</span></figcaption></figure>
+            <figure class="asks"><img src="/media/tile-help.webp?v=c6e2822d7c" alt="" loading="lazy" width="416" height="252"><figcaption><b>Agent 4 · Release PR</b><span>Needs help: Sign in to GitHub</span></figcaption></figure>
+          </div>
+  <p class="live-note">The tiles replay scripted test sessions. In the app, these thumbnails drop from the menu bar icon.</p>
+</dialog>
+
+
 <script>
+{
   // Guides menu in the header: a click outside, Escape, or focus leaving it closes it.
+  const guidesEl = document.querySelector('.nav-guides');
   {
-    const guides = document.querySelector('.nav-guides');
-    const close = () => { guides.open = false; };
-    document.addEventListener('click', (e) => { if (guides.open && !guides.contains(e.target)) close(); });
+    const close = () => { guidesEl.open = false; };
+    document.addEventListener('click', (e) => { if (guidesEl.open && !guidesEl.contains(e.target)) close(); });
     document.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape' || !guides.open) return;
-      const inside = guides.contains(document.activeElement);
+      if (e.key !== 'Escape' || !guidesEl.open) return;
+      const inside = guidesEl.contains(document.activeElement);
       close();
-      if (inside) guides.querySelector('summary').focus();
+      if (inside) guidesEl.querySelector('summary').focus();
     });
-    guides.addEventListener('focusout', (e) => { if (e.relatedTarget && !guides.contains(e.relatedTarget)) close(); });
+    guidesEl.addEventListener('focusout', (e) => { if (e.relatedTarget && !guidesEl.contains(e.relatedTarget)) close(); });
   }
   // Films load as they come near the viewport; phones get their own cut where there is one.
   const small = matchMedia('(max-width: 600px)').matches;
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  // Each film comes in AV1 and H.264. The AV1 file is smaller, but only a browser that decodes it smoothly gets it,
-  // so Safari on a Mac without an AV1 decoder keeps H.264.
   let av1 = false;
   const pick = (v) => {
     const d = v.dataset;
     const m = small && d.srcM;
     return (av1 && (m ? d.av1M : d.av1)) || (m ? d.srcM : d.src);
   };
+  const posterOf = (v) => (small && v.dataset.posterM ? v.dataset.posterM : v.dataset.poster);
   const av1Type = 'video/mp4; codecs="av01.0.08M.08"';
   async function canAv1() {
     const said = document.createElement('video').canPlayType(av1Type);
     if (!navigator.mediaCapabilities) return said === 'probably';
     if (!said) return false;
-    // The largest film each layout plays: help has no phone cut, so a phone plays its 1440x810 file.
     const size = small ? { width: 1440, height: 810 } : { width: 1920, height: 1080 };
     const info = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { contentType: av1Type, ...size, bitrate: 1000000, framerate: 30 } });
     return info.smooth;
   }
-  // One button pauses and plays every looping film, the Peek tiles included.
-  // A refused play() (iOS Low Power Mode, for one) shows as paused, so the button tells the truth.
   let paused = false;
+  let ready = false;
   const inView = new Set();
+  // Popovers that hold looping tiles register here, so the film button pauses them too.
+  const popTiles = [];
+  const openTiles = () => popTiles.filter((p) => p.open()).flatMap((p) => [...p.tiles]);
   const start = (v) => v.play().catch((err) => { if (err.name === 'NotAllowedError') setPaused(true); });
+  const loadTiles = (list, on) => list.forEach((v) => { if (on) { if (!v.src) v.src = pick(v); if (!still && !paused) start(v); } else v.pause(); });
   const near = new IntersectionObserver((entries) => {
-    for (const e of entries) if (e.isIntersecting && !e.target.poster) e.target.poster = small && e.target.dataset.posterM ? e.target.dataset.posterM : e.target.dataset.poster;
+    for (const e of entries) if (e.isIntersecting && !e.target.poster) e.target.poster = posterOf(e.target);
   }, { rootMargin: '900px' });
   const play = new IntersectionObserver((entries) => {
     for (const e of entries) {
@@ -535,60 +620,93 @@
       } else { inView.delete(v); v.pause(); }
     }
   }, { rootMargin: '200px' });
-  // A browser that never answers gets H.264 after 300 ms, so the films don't wait on it.
+
+  // Feature showcase: one stage, six films. Only the selected film loads and plays.
+  const stage = document.querySelector('.sc-stage');
+  const stageVids = [...stage.querySelectorAll('video')];
+  const tabs = [...document.querySelectorAll('.sc-tab')];
+  let stageShown = false;
+  let current = stageVids.find((v) => v.classList.contains('is-on'));
+  const wake = (v) => {
+    if (!ready) return;
+    if (!v.poster) v.poster = posterOf(v);
+    if (still) { v.controls = true; if (!v.src) v.src = pick(v); return; }
+    if (!stageShown) return;
+    if (!v.src) v.src = pick(v);
+    inView.add(v);
+    if (!paused) start(v);
+  };
+  function select(tab, focus) {
+    const key = tab.dataset.key;
+    for (const t of tabs) {
+      const on = t === tab;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute('aria-controls')).hidden = !on;
+    }
+    if (focus) tab.focus();
+    const next = stageVids.find((v) => v.dataset.key === key);
+    if (next === current) return;
+    current.pause();
+    current.controls = false;
+    inView.delete(current);
+    current.classList.remove('is-on');
+    current.setAttribute('aria-hidden', 'true');
+    next.classList.add('is-on');
+    next.removeAttribute('aria-hidden');
+    current = next;
+    if (next.src) next.currentTime = 0;
+    wake(next);
+  }
+  for (const t of tabs) t.addEventListener('click', () => select(t, false));
+  document.querySelector('.sc-tabs').addEventListener('keydown', (e) => {
+    const i = tabs.indexOf(document.activeElement);
+    if (i < 0) return;
+    const to = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: i - 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    select(tabs[(to + tabs.length) % tabs.length], true);
+  });
+  // Deep links such as #phones or #autonomy open their tab.
+  const fromHash = () => {
+    const tab = tabs.find((t) => t.dataset.key === location.hash.slice(1));
+    if (!tab) return;
+    select(tab, false);
+    document.getElementById('features').scrollIntoView({ block: 'start' });
+  };
+  addEventListener('hashchange', fromHash);
+  fromHash();
+  // Posters for every film come in early, so a switch never shows an empty stage.
+  new IntersectionObserver((entries) => {
+    if (!entries.some((e) => e.isIntersecting) || !ready) return;
+    for (const v of stageVids) if (!v.poster) v.poster = posterOf(v);
+  }, { rootMargin: '900px' }).observe(stage);
+  const stageObs = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      stageShown = e.isIntersecting;
+      if (stageShown) wake(current);
+      else { current.pause(); inView.delete(current); }
+    }
+  }, { rootMargin: '200px' });
+
   Promise.race([canAv1().catch(() => false), new Promise((r) => setTimeout(r, 300, false))]).then((ok) => {
     av1 = ok;
+    ready = true;
     document.querySelectorAll('main video[data-src]').forEach((v) => {
-      // An AV1 file that fails to play after all sends this film, and any that load later, to H.264.
       v.addEventListener('error', () => {
         if (!v.src.includes('.av1.')) return;
         av1 = false;
         v.src = pick(v);
         if ((still || inView.has(v)) && !paused) start(v);
       });
+      if (v.classList.contains('sc-video')) return;
       near.observe(v);
-      // With reduced motion nothing plays by itself; each film gets controls and loads on demand.
       if (still) { v.controls = true; v.preload = 'none'; v.src = pick(v); } else play.observe(v);
     });
+    if (still) wake(current);
+    stageObs.observe(stage);
   });
 
-  // Peek in the header: hover, focus or click the icon.
-  const wrap = document.querySelector('.peek-wrap');
-  const btn = wrap.querySelector('.peek-btn');
-  const tiles = wrap.querySelectorAll('video');
-  // Peek and the Guides menu never show together: opening one closes the other.
-  const guides = document.querySelector('.nav-guides');
-  const show = (on) => {
-    if (on) guides.open = false;
-    wrap.classList.toggle('open', on);
-    btn.setAttribute('aria-expanded', on);
-    tiles.forEach((v) => { if (on) { if (!v.src) v.src = pick(v); if (!still && !paused) start(v); } else v.pause(); });
-  };
-  let pinned = false;
-  let hover = 0;
-  const set = (on) => { clearTimeout(hover); pinned = on; show(on); };
-  // Like the app: a mouse shows Peek after 300 ms on the icon and hides it 500 ms after leaving.
-  // Touch taps send pointer events too; only a mouse hovers.
-  wrap.addEventListener('pointerenter', (e) => {
-    if (e.pointerType !== 'mouse') return;
-    clearTimeout(hover);
-    if (!wrap.classList.contains('open')) hover = setTimeout(() => show(true), 300);
-  });
-  wrap.addEventListener('pointerleave', (e) => {
-    if (e.pointerType !== 'mouse') return;
-    clearTimeout(hover);
-    if (!pinned) hover = setTimeout(() => show(false), 500);
-  });
-  // A click hides Peek whenever it shows, however it opened, and keeps it up otherwise.
-  btn.addEventListener('click', () => set(!wrap.classList.contains('open')));
-  document.querySelector('.try').addEventListener('click', (e) => { e.stopPropagation(); set(true); btn.focus(); });
-  // Keyboard focus leaving closes it; a click inside (focus going nowhere) does not.
-  wrap.addEventListener('focusout', (e) => { if (e.relatedTarget && !wrap.contains(e.relatedTarget)) set(false); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') set(false); });
-  document.addEventListener('click', (e) => { if (!wrap.contains(e.target)) set(false); });
-  guides.addEventListener('toggle', () => { if (guides.open) set(false); });
-
-  // With reduced motion the films have their own controls and nothing loops by itself.
   const motion = document.querySelector('.motion');
   function setPaused(on) {
     paused = on;
@@ -596,19 +714,13 @@
     motion.setAttribute('aria-label', label);
     motion.title = label;
     motion.classList.toggle('paused', on);
-    // Stops the Peek dot's pulse too.
     document.documentElement.classList.toggle('films-paused', on);
-    const looping = [...inView, ...(wrap.classList.contains('open') ? tiles : [])];
-    for (const v of looping) if (on) v.pause(); else start(v);
+    for (const v of [...inView, ...openTiles()]) if (on) v.pause(); else start(v);
   }
-  if (still) {
-    motion.hidden = true;
-  } else {
-    motion.addEventListener('click', () => setPaused(!paused));
-  }
+  if (still) motion.hidden = true;
+  else motion.addEventListener('click', () => setPaused(!paused));
 
   // When the clipboard refuses, the command is selected and the button says how to copy it.
-  // Screen readers hear the result from a separate live region.
   const mac = /mac/i.test(navigator.userAgentData?.platform || navigator.platform) && navigator.maxTouchPoints < 2;
   const status = document.getElementById('copy-status');
   const announce = (text) => { status.textContent = ''; setTimeout(() => (status.textContent = text), 50); };
@@ -618,7 +730,6 @@
       clearTimeout(reset);
       try {
         await navigator.clipboard.writeText(b.dataset.copy);
-        b.dispatchEvent(new CustomEvent('as:copied', { bubbles: true }));
         b.textContent = 'Copied';
         announce('Copied to the clipboard.');
       } catch {
@@ -630,15 +741,30 @@
     });
   }
 
-  // Reveal the inline menu-bar setup note when a visitor starts a direct DMG download.
+  // Reveal the setup note when a visitor starts a direct DMG download.
   const dlNext = document.getElementById('dl-next');
-  if (dlNext) {
-    for (const a of document.querySelectorAll('a[href="/download"]')) {
-      a.addEventListener('click', () => {
-        dlNext.hidden = false;
-      });
-    }
+  if (dlNext) for (const a of document.querySelectorAll('a[href="/download"]')) a.addEventListener('click', () => { dlNext.hidden = false; });
+
+  // Watch 4 agents live: a modal with the four tiles.
+  {
+    const dlg = document.getElementById('live');
+    const tileVids = dlg.querySelectorAll('video');
+    popTiles.push({ open: () => dlg.open, tiles: tileVids });
+    document.querySelector('.try').addEventListener('click', (e) => {
+      e.stopPropagation();
+      guidesEl.open = false;
+      dlg.showModal();
+      loadTiles(tileVids, true);
+    });
+    dlg.addEventListener('close', () => loadTiles(tileVids, false));
+    dlg.querySelector('.live-close').addEventListener('click', () => dlg.close());
+    // A click on the backdrop closes it.
+    dlg.addEventListener('click', (e) => {
+      const r = dlg.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dlg.close();
+    });
   }
+}
 </script>
 </body>
 </html>

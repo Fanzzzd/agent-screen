@@ -15,14 +15,14 @@
 <meta property="og:site_name" content="Agent Screen">
 <meta property="og:url" content="https://agentscreen.app/virtual-display/">
 <meta property="og:title" content="AI agent virtual display for Mac: how Agent Screen works">
-<meta property="og:description" content="CGVirtualDisplay, SkyLight background input, window ownership rules, and ColorSync performance compared against macOS VMs and built-in computer use.">
+<meta property="og:description" content="CGVirtualDisplay, SkyLight background input, window ownership rules, and ColorSync performance compared against foreground computer use, host drivers, and VMs.">
 <meta property="og:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Agent Screen: Agent Displays working around your own screen.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="AI agent virtual display for Mac: how Agent Screen works">
-<meta name="twitter:description" content="CGVirtualDisplay, SkyLight background input, window ownership rules, and ColorSync performance compared against macOS VMs and built-in computer use.">
+<meta name="twitter:description" content="CGVirtualDisplay, SkyLight background input, window ownership rules, and ColorSync performance compared against foreground computer use, host drivers, and VMs.">
 <meta name="twitter:image" content="https://agentscreen.app/og.png?v=84fb39608e">
 <meta name="twitter:site" content="@fanzzzd_x">
 <meta name="twitter:creator" content="@fanzzzd_x">
@@ -31,7 +31,7 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=57a46ac153">
+<link rel="stylesheet" href="/styles.css?v=d08dd339b5">
 <script defer src="/analytics.js?v=5352d39d38"></script>
 <script type="application/ld+json">
 {
@@ -64,7 +64,7 @@
           "name": "How is Agent Screen different from a macOS VM (UTM or Tart) or cua-driver?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. cua-driver (trycua/cua) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports trycua/cua's MIT SkyLight click recipe onto per-session virtual displays with live menu-bar Peek, one-click Takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox."
+            "text": "macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. cua-driver (trycua/cua) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports trycua/cua's MIT SkyLight click recipe onto per-session virtual displays with live view, click-in takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox."
           }
         },
         {
@@ -150,7 +150,7 @@
       <nav class="doc-toc" aria-label="On this page">
         <p class="doc-toc-title">On this page</p>
         <ul>
-          <li><a href="#compare">Virtual display vs built-in computer use vs VM</a></li>
+          <li><a href="#compare">Virtual display vs foreground control, host drivers, and VMs</a></li>
           <li><a href="#skylight">Background input through SkyLight and Accessibility</a></li>
           <li><a href="#windows">Deciding which windows belong to the agent</a></li>
           <li><a href="#recovery">Window recovery, Window Turn and App Turn</a></li>
@@ -162,59 +162,66 @@
       </nav>
 
       <section id="compare">
-        <h2>Virtual display vs built-in computer use vs VM</h2>
-        <p>Each way to let an agent drive Mac GUI apps trades convenience, concurrency and isolation differently.</p>
+        <h2>Virtual display vs foreground control, host drivers, and VMs</h2>
+        <p>Each way to let an agent drive GUI apps trades desktop isolation, host-app access, concurrency, and sandboxing differently.</p>
         <div class="table-wrap">
           <table class="doc-table">
             <thead>
               <tr>
                 <th>Criterion</th>
                 <th>Agent Screen</th>
-                <th>Built-in computer use</th>
-                <th>macOS VM / cloud desktop</th>
+                <th>Foreground computer use (e.g. Claude)</th>
+                <th>Background host drivers (<code>cua-driver</code>, Codex App)</th>
+                <th>VMs (<code>Cua Spaces</code>, UTM, Tart)</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td>You keep your mouse and keyboard</td>
-                <td>Yes, agent works on a virtual display</td>
+                <td>Keep your mouse and keyboard</td>
+                <td>Yes (background first; asks if an app needs the pointer)</td>
                 <td>No, drives your real pointer</td>
+                <td>Yes (supported apps)</td>
                 <td>Yes, inside the VM window</td>
               </tr>
               <tr>
-                <td>Uses your real Mac apps and logins</td>
+                <td>Real apps, logins, VPN &amp; local builds</td>
                 <td>Yes, nothing to reinstall</td>
                 <td>Yes</td>
-                <td>No, set up apps and accounts per VM</td>
+                <td>Yes</td>
+                <td>Set up or teleport per VM</td>
               </tr>
               <tr>
-                <td>Several agents working at once</td>
-                <td>Yes, one display per session (up to 4 each)</td>
+                <td>Dedicated off-screen display per session</td>
+                <td>Yes (up to 4/session; shared apps take turns)</td>
                 <td>No, one shared cursor</td>
+                <td>No (operates host desktop windows)</td>
                 <td>One VM per agent</td>
               </tr>
               <tr>
-                <td>Human takeover when an agent runs into trouble</td>
-                <td>Menu bar Peek and one-click Takeover</td>
+                <td>Works with any MCP agent</td>
+                <td>Yes</td>
+                <td>Claude only</td>
+                <td><code>cua-driver</code>: yes; Codex App: Codex only</td>
+                <td>Depends on runtime</td>
+              </tr>
+              <tr>
+                <td>Watch and take over</td>
+                <td>Live view, click-in takeover, prompts when stuck</td>
                 <td>Watch your own screen</td>
+                <td>Overlays or CLI</td>
                 <td>Open the VM window</td>
               </tr>
               <tr>
-                <td>Security isolation from your Mac</td>
-                <td>No (drives your real apps)</td>
+                <td>OS-level security sandbox</td>
+                <td>No (drives your real apps; private macOS APIs)</td>
+                <td>No</td>
                 <td>No</td>
                 <td>Yes, full OS boundary</td>
-              </tr>
-              <tr>
-                <td>API stability / distribution</td>
-                <td>Private macOS APIs, notarized DMG / Homebrew</td>
-                <td>Vendor-supported, no install</td>
-                <td>Public virtualization frameworks</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p><strong>Choose a macOS VM (such as UTM or Tart)</strong> for untrusted code, OS-level sandboxing, or Linux and Windows apps. Background-click tools such as <code>cua-driver</code> (<a href="https://github.com/trycua/cua">trycua/cua</a>, whose MIT click recipe Agent Screen ports) avoid cursor theft while leaving agent windows stacked on your main desktop. <strong>Choose Agent Screen</strong> when Claude Code, Codex or another MCP agent should use the apps, local dev servers and accounts already on your Mac on isolated virtual displays without interrupting you.</p>
+        <p><strong>Choose a VM (such as Cua Spaces, UTM, or Tart)</strong> for untrusted code or OS-level sandboxing. Background host drivers such as <code>cua-driver</code> (<a href="https://github.com/trycua/cua">trycua/cua</a>, whose MIT click recipe Agent Screen ports) and OpenAI's Codex App avoid cursor theft while operating windows on your host desktop. <strong>Choose Agent Screen</strong> when any MCP agent should use the apps, local builds, VPN, and accounts already on your machine on separate off-screen displays, while letting you watch live or click straight in to take over when needed.</p>
       </section>
 
       <section id="skylight">
@@ -291,7 +298,7 @@
           <details class="faq-item">
             <summary>How is Agent Screen different from a macOS VM (UTM or Tart) or cua-driver?</summary>
             <div class="faq-body">
-              <p>macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. <code>cua-driver</code> (<code>trycua/cua</code>) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports <code>trycua/cua</code>'s MIT SkyLight click recipe onto per-session virtual displays with live menu-bar Peek, one-click Takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox.</p>
+              <p>macOS VMs like UTM and Tart provide real OS sandboxing, but require reinstalling apps and signing in again. <code>cua-driver</code> (<code>trycua/cua</code>) avoids cursor theft yet clicks windows stacked on your main desktop. Agent Screen ports <code>trycua/cua</code>'s MIT SkyLight click recipe onto per-session virtual displays with live view, click-in takeover, CJK IME protection, and connected Android/iOS screens. It is not a security sandbox.</p>
             </div>
           </details>
           <details class="faq-item">
