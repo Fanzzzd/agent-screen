@@ -95,6 +95,57 @@ pub fn give_back_to(
     previous.filter(|&p| p != pid && p != own && p > 0)
 }
 
+/// Faceless system processes that present a panel for a text field and
+/// make themselves the active app as they do. An agent's click or focus
+/// into a field of a background app makes it present one too, and it then
+/// takes the user's keys for about a second.
+///
+/// - `com.apple.AutoFillPanelService`: autofill's suggestions for a field
+///   that became first responder (the 10-agent benchmark, 2026-12-11).
+pub const SYSTEM_PANELS: &[&str] = &["com.apple.AutoFillPanelService"];
+
+/// How long after an agent's action ends a system panel's activation is
+/// still the action's: autofill presents within a second or so of the
+/// field's focus, later on a busy Mac. As long as a display counts as just
+/// driven (`new_window::ACTION_WINDOW`).
+pub const PANEL_AFTER_ACTION: Duration = Duration::from_secs(3);
+
+/// Whether the app with bundle id `bundle` is a system panel
+/// (`SYSTEM_PANELS`), or one of `extra`, as the e2e instance's stand-in.
+pub fn is_system_panel(bundle: Option<&str>, extra: &[&str]) -> bool {
+    bundle.is_some_and(|b| SYSTEM_PANELS.contains(&b) || extra.contains(&b))
+}
+
+/// When a system panel `pid` (`is_system_panel`) came to the front at `now`
+/// after `previous`, Agent Screen being `own`, whether it was an agent's:
+/// an agent acted on a display at `agent_at`, `PANEL_AFTER_ACTION` or less
+/// before, and the user pressed nothing that moves the focus in that span
+/// (`user_at`, their last click, Tab or Command shortcut outside Agent
+/// Screen). Such a press may have focused a field of their own app, and
+/// their autofill stays, whichever came first: `agent_at` is any agent's
+/// last action on any display, so with several agents at work it is
+/// nearly always recent, and an action just after the user's click says
+/// nothing about whose field the panel is for. Their typing doesn't count:
+/// in the benchmark the person typed into their editor all along, and
+/// autofill presents on a field's focus.
+/// Returns the app to give the front back to, as `give_back_to` does.
+pub fn panel_give_back_to<T>(
+    previous: Option<i32>,
+    pid: i32,
+    own: i32,
+    agent_at: T,
+    user_at: Option<T>,
+    ours: bool,
+    now: T,
+) -> Option<i32>
+where
+    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+{
+    let agents = agent_at + PANEL_AFTER_ACTION >= now;
+    let user_pressed = user_at.is_some_and(|u| u + PANEL_AFTER_ACTION >= now);
+    give_back_to(previous, pid, own, agents, ours, user_pressed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +226,98 @@ mod tests {
         // Ended guards are dropped as the next begins.
         guards.begin(CURSOR, s(40));
         assert_eq!(guards.held.len(), 1);
+    }
+
+    const PANEL: i32 = 500;
+
+    #[test]
+    fn autofill_is_a_system_panel_and_other_apps_are_not() {
+        assert!(is_system_panel(Some("com.apple.AutoFillPanelService"), &[]));
+        assert!(!is_system_panel(Some("com.apple.finder"), &[]));
+        assert!(!is_system_panel(None, &[]));
+        assert!(is_system_panel(Some("e2e.panel"), &["e2e.panel"]));
+    }
+
+    #[test]
+    fn a_panel_right_after_an_agents_action_gives_the_front_back() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            panel_give_back_to(Some(CURSOR), PANEL, OWN, ms(1_000), None, false, ms(2_900)),
+            Some(CURSOR)
+        );
+        // A press of the user's longer ago than that is no reason to keep it.
+        assert_eq!(
+            panel_give_back_to(
+                Some(CURSOR),
+                PANEL,
+                OWN,
+                ms(1_000),
+                Some(ms(0)),
+                false,
+                ms(3_100)
+            ),
+            Some(CURSOR)
+        );
+    }
+
+    #[test]
+    fn a_panel_after_the_users_click_stays_though_an_agent_acted_since() {
+        // The user clicks a field of their app at t0, another agent acts on
+        // its own display 300 ms later, autofill presents at t0 + 800 ms:
+        // the panel is the user's.
+        let ms = Duration::from_millis;
+        let t0 = ms(10_000);
+        assert_eq!(
+            panel_give_back_to(
+                Some(CURSOR),
+                PANEL,
+                OWN,
+                t0 + ms(300),
+                Some(t0),
+                false,
+                t0 + ms(800)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_panel_after_the_users_own_press_stays() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            panel_give_back_to(
+                Some(CURSOR),
+                PANEL,
+                OWN,
+                ms(1_000),
+                Some(ms(1_200)),
+                false,
+                ms(1_300)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_panel_long_after_the_agents_action_stays() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            panel_give_back_to(Some(CURSOR), PANEL, OWN, ms(1_000), None, false, ms(4_001)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_panel_agent_screen_brought_forward_stays() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            panel_give_back_to(Some(CURSOR), PANEL, OWN, ms(1_000), None, true, ms(1_100)),
+            None
+        );
+        // Never to Agent Screen, as after a click in the Viewer.
+        assert_eq!(
+            panel_give_back_to(Some(OWN), PANEL, OWN, ms(1_000), None, false, ms(1_100)),
+            None
+        );
     }
 }

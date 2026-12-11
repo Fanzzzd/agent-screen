@@ -7,7 +7,10 @@
 //! to the app before it, with that app's focused window key, as the front
 //! hold's give-back does: `NSRunningApplication.activate` from a
 //! background app is only a request on macOS 14 and later, and macOS may
-//! ignore it. The rules are in `agent_screen_model::launch_front`.
+//! ignore it. A system panel such as autofill's, which an agent's click
+//! or focus into a background app's text field brings up, gets the same
+//! give-back right after the action. The rules are in
+//! `agent_screen_model::launch_front`.
 
 use agent_screen_model::launch_front::{self, ACTIVATE_AFTER, GIVE_BACK, Guards};
 use std::sync::Mutex;
@@ -42,13 +45,26 @@ impl Drop for Guard {
     }
 }
 
-/// `pid` came to the front after `previous`, as macOS reported it. While
-/// a launch of `pid` is guarded, give the front back on a thread of its
-/// own. Called on the main thread: it reads only the guards here.
-pub(crate) fn activated(pid: i32, previous: Option<i32>) {
-    let Some(since) = lock(&GUARDS).since(pid, Instant::now()) else {
-        return;
+/// `pid`, with bundle id `bundle`, came to the front after `previous`, as
+/// macOS reported it. While a launch of `pid` is guarded, or when `pid` is
+/// a system panel such as autofill's that came up right after an agent's
+/// action (`launch_front::panel_give_back_to`), give the front back on a
+/// thread of its own. Called on the main thread: it reads only the guards
+/// and the last action's time.
+pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
+    let now = Instant::now();
+    let launch = lock(&GUARDS).since(pid, now);
+    let since = match launch {
+        Some(since) => since,
+        None if launch_front::is_system_panel(bundle, &test_panel()) => {
+            match super::catch::last_driven() {
+                Some(at) if at + launch_front::PANEL_AFTER_ACTION >= now => at,
+                _ => return,
+            }
+        }
+        None => return,
     };
+    let panel = launch.is_none();
     if previous.is_none_or(|p| p == pid) {
         return;
     }
@@ -60,14 +76,55 @@ pub(crate) fn activated(pid: i32, previous: Option<i32>) {
         giving.push(pid);
     }
     std::thread::spawn(move || {
-        if let Some(to) = decide(pid, previous, since) {
-            log::info!(
-                "launch: pid {pid} made itself the front app during its launch; giving the front back to pid {to}"
-            );
+        let to = if panel {
+            decide_panel(pid, previous, since, now)
+        } else {
+            decide(pid, previous, since)
+        };
+        if let Some(to) = to {
+            if panel {
+                log::info!(
+                    "launch: system panel pid {pid} came to the front after an agent's action; giving the front back to pid {to}"
+                );
+            } else {
+                log::info!(
+                    "launch: pid {pid} made itself the front app during its launch; giving the front back to pid {to}"
+                );
+            }
             give_back(pid, to, since);
         }
         lock(&GIVING).retain(|&p| p != pid);
     });
+}
+
+/// The e2e instance's stand-in for a system panel, a fixture app's bundle
+/// id from `AGENTSCREEN_TEST_PANEL`: no script can make autofill present.
+fn test_panel() -> Vec<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        (cfg!(debug_assertions) && std::env::var("AGENTSCREEN_INSTANCE").as_deref() == Ok("e2e"))
+            .then(|| std::env::var("AGENTSCREEN_TEST_PANEL").ok())
+            .flatten()
+    })
+    .as_deref()
+    .into_iter()
+    .collect()
+}
+
+/// Who gets the front back from the system panel `pid`, which came to the
+/// front at `now` after an agent acted at `agent_at`
+/// (`launch_front::panel_give_back_to`).
+fn decide_panel(pid: i32, previous: Option<i32>, agent_at: Instant, now: Instant) -> Option<i32> {
+    let own = i32::try_from(std::process::id()).unwrap_or(-1);
+    let ours = super::armed_hold::holding() || super::real_input::holding(pid);
+    let user_at = super::catch::last_focus_press();
+    let to = launch_front::panel_give_back_to(previous, pid, own, agent_at, user_at, ours, now);
+    if to.is_none() {
+        log::info!(
+            "launch: system panel pid {pid} came to the front within 3 s of the user's click, Tab or Command shortcut; it stays"
+        );
+    }
+    to
 }
 
 /// Who gets the front back from `pid` (`launch_front::give_back_to`).

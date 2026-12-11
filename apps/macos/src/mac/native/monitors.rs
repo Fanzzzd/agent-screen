@@ -50,10 +50,11 @@ pub fn watch_mouse() {
     // windows from an agent's. Events posted to a pid never reach these.
     let user = RcBlock::new(|event: NonNull<NSEvent>| {
         use crate::mac::catch::Towards;
-        if crate::mac::real_input::is_ours(unsafe { event.as_ref() }) {
+        let event = unsafe { event.as_ref() };
+        if crate::mac::real_input::is_ours(event) {
             return;
         }
-        let kind = unsafe { event.as_ref() }.r#type();
+        let kind = event.r#type();
         let mtm = MainThreadMarker::new().expect("monitors run on the main thread");
         // A scroll is use of the window under the pointer, for the
         // activity monitor only: it tells the catches nothing.
@@ -72,6 +73,15 @@ pub fn watch_mouse() {
             return;
         }
         let towards = if kind == NSEventType::KeyDown {
+            // Tab and Command shortcuts such as Command-L or Command-F move
+            // the focus, to a text field maybe (`launch_front`).
+            if event.keyCode() == 48
+                || event
+                    .modifierFlags()
+                    .contains(objc2_app_kit::NSEventModifierFlags::Command)
+            {
+                crate::mac::catch::user_pressed_focus_key();
+            }
             crate::mac::catch::user_pressed_key();
             return;
         } else {
@@ -283,15 +293,19 @@ pub fn watch_activations() {
         let app = unsafe { note.as_ref() }.userInfo().and_then(|info| {
             info.objectForKey(unsafe { objc2_app_kit::NSWorkspaceApplicationKey })
         });
+        let app = app.and_then(|app| app.downcast::<NSRunningApplication>().ok());
+        let bundle = app
+            .as_ref()
+            .and_then(|app| app.bundleIdentifier())
+            .map(|id| id.to_string());
         let pid = app
-            .and_then(|app| app.downcast::<NSRunningApplication>().ok())
             .map(|app| app.processIdentifier())
             .or_else(crate::mac::app::frontmost_pid);
         let previous = crate::mac::input::front();
         crate::mac::input::note_activation(pid);
         if let Some(pid) = pid {
             crate::control::agent::note_reopen_pid_activated(pid);
-            crate::mac::launch_front::activated(pid, previous);
+            crate::mac::launch_front::activated(pid, bundle.as_deref(), previous);
             send(Native::Activated { pid, previous });
         }
     });

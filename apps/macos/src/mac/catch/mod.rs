@@ -112,8 +112,35 @@ pub fn end_cold_start(display: DisplayId, pid: i32) {
         .retain(|(d, p, _)| !(*d == display && *p == Some(pid)));
 }
 
+/// When an agent last drove a display, or the user one through its viewer.
+static LAST_DRIVEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// When a display was last driven (`agent_acted`), if ever.
+pub(crate) fn last_driven() -> Option<std::time::Instant> {
+    *lock(&LAST_DRIVEN)
+}
+
+/// When the user last pressed something outside Agent Screen that can
+/// move the keyboard focus to a text field: a click, Tab, or a Command
+/// shortcut such as Command-L.
+static LAST_FOCUS_PRESS: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// The user pressed Tab, Shift-Tab or a Command shortcut outside Agent
+/// Screen.
+pub(crate) fn user_pressed_focus_key() {
+    *lock(&LAST_FOCUS_PRESS) = Some(std::time::Instant::now());
+}
+
+/// When the user last clicked, or pressed Tab or a Command shortcut,
+/// outside Agent Screen: the presses that focus a field. Typing into a field already focused does
+/// not.
+pub(crate) fn last_focus_press() -> Option<std::time::Instant> {
+    *lock(&LAST_FOCUS_PRESS)
+}
+
 fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
     let now = std::time::Instant::now();
+    *lock(&LAST_DRIVEN) = Some(now);
     let mut acted = ACTED.lock().unwrap_or_else(|e| e.into_inner());
     acted.retain(|(_, _, until)| *until > now);
     let until = now + span;
@@ -130,6 +157,9 @@ fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
 pub fn user_acted(towards: Towards) {
     crate::control::agent::note_reopen_user_input(towards);
     let now = std::time::Instant::now();
+    if matches!(towards, Towards::Window(..) | Towards::Unknown) {
+        *lock(&LAST_FOCUS_PRESS) = Some(now);
+    }
     let mut input = USER_INPUT.lock().unwrap_or_else(|e| e.into_inner());
     // Kept as long as the launch's watch may ask what came after a
     // window showed.
