@@ -27,7 +27,7 @@ pub use focus::{
     enclosing_window_id, focused_secure_field, focused_window_id, is_secure_field,
     is_window_or_sheet_focused,
 };
-pub(crate) use focus::{host_window_id, strict_focused_window_or_sheet_id};
+pub(crate) use focus::{host_window_id, read_focused_window_id, strict_focused_window_or_sheet_id};
 pub use menus::{
     NewWindow, cancel_menu_at, dock_app_at, menu_bar_elements, menu_bar_path, menu_items,
     press_menu_item_at, press_new_window_with, press_reopen_item, submenu,

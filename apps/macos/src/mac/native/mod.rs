@@ -100,10 +100,12 @@ pub enum Native {
     },
     /// Sparkle downloaded an update, which waits to be installed.
     UpdateReady,
-    /// App `pid` became the front app, after `previous`.
+    /// App `pid` became the front app, after `previous`, `at` when macOS
+    /// said so: the main thread may hear it seconds later.
     Activated {
         pid: i32,
         previous: Option<i32>,
+        at: std::time::Instant,
     },
     /// The user clicked, scrolled or typed on the Viewer's display image.
     ScreenTouched {

@@ -306,7 +306,11 @@ pub fn watch_activations() {
         if let Some(pid) = pid {
             crate::control::agent::note_reopen_pid_activated(pid);
             crate::mac::launch_front::activated(pid, bundle.as_deref(), previous);
-            send(Native::Activated { pid, previous });
+            send(Native::Activated {
+                pid,
+                previous,
+                at: std::time::Instant::now(),
+            });
         }
     });
     let observer = unsafe {

@@ -8,7 +8,13 @@ use std::time::Duration;
 const STAGE_SESSION: &str = "stage";
 
 impl Shell {
-    pub(super) fn activated(&mut self, pid: i32, previous: Option<i32>, cx: &mut Context<Self>) {
+    pub(super) fn activated(
+        &mut self,
+        pid: i32,
+        previous: Option<i32>,
+        at: std::time::Instant,
+        cx: &mut Context<Self>,
+    ) {
         // The Input Queue's drag brought the app forward, not the user.
         if crate::mac::real_input::holding(pid) {
             return;
@@ -48,16 +54,39 @@ impl Shell {
         else {
             return;
         };
-        let agents = instance
-            || self
-                .core
+        let started = |p: i32| {
+            self.core
                 .read(cx)
                 .displays
                 .virtual_displays()
-                .any(|d| d.started.contains(&pid));
+                .any(|d| d.started.contains(&p))
+        };
+        let agents = instance || started(pid);
         if !agents || crate::mac::ime::holding(pid) {
             return;
         }
+        // Never to another agent's app: the front would only move from one
+        // agent's app to the next (`launch_front::return_front_to`).
+        let Some(previous) = agent_screen_model::launch_front::return_front_to(
+            previous,
+            started(previous) || crate::mac::devtools::is_agents(previous),
+        ) else {
+            log::info!(
+                "pid {pid}, an app on an Agent Display, came to the front after pid {previous}, an agent's app too; no give-back"
+            );
+            return;
+        };
+        // A give-back that comes late, or after another app came to the
+        // front since, as the user's click does, is dropped: `previous` is
+        // stale by then (`launch_front::return_front_stale`).
+        let stale = move || {
+            agent_screen_model::launch_front::return_front_stale(
+                at,
+                std::time::Instant::now(),
+                pid,
+                crate::mac::input::server_front(),
+            ) || crate::mac::catch::user_brought_forward(pid, at)
+        };
         cx.background_executor()
             .spawn(async move {
                 // The agents' browser instance (ADR 0022): the user's launch
@@ -71,7 +100,7 @@ impl Shell {
                         "pid {pid}, the agents' browser instance, came to the front: {decided:?}"
                     );
                     if decided != AgentsActivated::Leave {
-                        crate::mac::ime::return_front(previous);
+                        crate::mac::ime::return_front_unless(previous, stale);
                     }
                     if decided == AgentsActivated::GiveBackAndStartUsers {
                         // It waits for the instance's pages to be decided.
@@ -83,10 +112,17 @@ impl Shell {
                 if used {
                     return;
                 }
+                if stale() {
+                    log::info!(
+                        "pid {pid} came to the front {} ms ago, or another app did since; the front stays",
+                        at.elapsed().as_millis()
+                    );
+                    return;
+                }
                 log::info!(
                     "pid {pid}, an app on an Agent Display, made itself the front app; giving the front back to pid {previous}"
                 );
-                crate::mac::ime::return_front(previous);
+                crate::mac::ime::return_front_unless(previous, stale);
             })
             .detach();
     }
