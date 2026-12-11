@@ -4,6 +4,7 @@
 //! workspace and lays their windows out around it.
 
 mod observer;
+mod workers;
 
 pub use observer::Catch;
 
