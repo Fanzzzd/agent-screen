@@ -173,6 +173,7 @@ fn map_tunnel_err(err: IdeviceError) -> DdiOpError {
 
 #[derive(Clone)]
 struct SharedTelemetry {
+    udid: Arc<str>,
     inner: Arc<Mutex<TelemetryInner>>,
 }
 
@@ -195,8 +196,9 @@ struct TelemetryInner {
 }
 
 impl SharedTelemetry {
-    fn new() -> Self {
+    fn new(udid: &str) -> Self {
         Self {
+            udid: udid.into(),
             inner: Arc::new(Mutex::new(TelemetryInner {
                 state: SessionState::Idle,
                 lease: LeaseState::Off,
@@ -328,12 +330,23 @@ impl SharedTelemetry {
         change
     }
 
+    /// The screen's size in pixels, the space of screenshots and agent
+    /// coordinates: from the last screenshot, else from lockdown, turned to
+    /// the stream's orientation. The stream's own size only when neither is
+    /// known, since it carries block padding.
     fn known_dims(&self) -> Option<(u32, u32)> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(d) = g.screen_dims {
-            return Some(d);
+        let (screen, video) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.screen_dims,
+                g.video_stats.as_ref().and_then(|vs| vs.dims()),
+            )
+        };
+        let screen = screen.or_else(|| super::pair::screen_size(&self.udid));
+        match (screen, video) {
+            (Some((sw, sh)), Some((vw, vh))) if (sw > sh) != (vw > vh) => Some((sh, sw)),
+            (screen, video) => screen.or(video),
         }
-        g.video_stats.as_ref().and_then(|vs| vs.dims())
     }
 
     fn current_dims(&self) -> (u32, u32) {
@@ -518,7 +531,7 @@ impl CdSessionHandle {
         let (tx, rx) = mpsc::channel(64);
         let pending_move = Arc::new(Mutex::new(None));
         let move_notify = Arc::new(Notify::new());
-        let telemetry = SharedTelemetry::new();
+        let telemetry = SharedTelemetry::new(&udid);
 
         let actor = CdSessionActor {
             udid: udid.clone(),

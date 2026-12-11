@@ -103,6 +103,9 @@ struct PairState {
     pairing: bool,
     /// A background Developer Mode poll is running for this UDID.
     devmode_poll: bool,
+    /// The screen's portrait size in pixels, from lockdown's
+    /// `com.apple.mobile.iTunes` `ScreenWidth` and `ScreenHeight`.
+    screen: Option<(u32, u32)>,
 }
 
 fn pair_states() -> &'static Mutex<HashMap<String, PairState>> {
@@ -113,6 +116,18 @@ fn pair_states() -> &'static Mutex<HashMap<String, PairState>> {
 fn with_state<R>(udid: &str, f: impl FnOnce(&mut PairState) -> R) -> R {
     let mut guard = pair_states().lock().unwrap_or_else(|e| e.into_inner());
     f(guard.entry(udid.to_string()).or_default())
+}
+
+/// Record the screen size lockdown reported for `udid`.
+pub(crate) fn note_screen_size(udid: &str, size: (u32, u32)) {
+    if size.0 > 0 && size.1 > 0 {
+        with_state(udid, |s| s.screen = Some(size));
+    }
+}
+
+/// The screen size lockdown reported for `udid`, once read.
+pub(crate) fn screen_size(udid: &str) -> Option<(u32, u32)> {
+    with_state(udid, |s| s.screen)
 }
 
 /// Record what read-only discovery saw for a USB iPhone with no usable pair record.

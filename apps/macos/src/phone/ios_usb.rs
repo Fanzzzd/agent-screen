@@ -823,7 +823,11 @@ pub fn discover() -> Vec<PhoneInfo> {
                 PhoneRoute::IosCoreDevice => {
                     // Strictly bypass WDA on iOS 27+: never construct WdaTarget or probe port 8100.
                     let ready = super::ios_cd::is_ready(&dev.udid);
-                    let dims = super::ios_cd::current_dims(&dev.udid).unwrap_or((0, 0));
+                    // Lockdown's size before the session is ready, so a
+                    // Viewer opened now takes the phone's shape.
+                    let dims = super::ios_cd::current_dims(&dev.udid)
+                        .or_else(|| super::ios_cd::pair::screen_size(&dev.udid))
+                        .unwrap_or((0, 0));
                     let note = if ready {
                         None
                     } else {
@@ -1075,6 +1079,23 @@ async fn read_lockdown_string(
     Ok(val.as_string().map(ToOwned::to_owned))
 }
 
+/// The screen's portrait size in pixels. The CoreDevice video stream pads
+/// it to whole coding blocks and says nothing of the padding, so this is
+/// where the Viewer learns which part of a frame is the screen.
+async fn read_lockdown_screen_size(
+    lockdown: &mut LockdownClient,
+) -> Result<Option<(u32, u32)>, IdeviceError> {
+    const DOMAIN: &str = "com.apple.mobile.iTunes";
+    let w = lockdown
+        .get_value(Some("ScreenWidth"), Some(DOMAIN))
+        .await?;
+    let h = lockdown
+        .get_value(Some("ScreenHeight"), Some(DOMAIN))
+        .await?;
+    let px = |v: &plist::Value| v.as_unsigned_integer().and_then(|n| u32::try_from(n).ok());
+    Ok(px(&w).zip(px(&h)).filter(|&(w, h)| w > 0 && h > 0))
+}
+
 async fn read_lockdown_metadata(
     provider: &UsbmuxdProvider,
     udid: &str,
@@ -1131,6 +1152,17 @@ async fn read_lockdown_metadata(
                                 version_err = None;
                             }
                             Err(err) => version_err = Some(err),
+                        }
+                    }
+                    if super::ios_cd::pair::screen_size(udid).is_none() {
+                        match read_lockdown_screen_size(&mut lockdown).await {
+                            Ok(Some(size)) => super::ios_cd::pair::note_screen_size(udid, size),
+                            Ok(None) => {}
+                            Err(err) => {
+                                log::warn!(
+                                    "ios_usb {udid}: lockdown screen size read failed: {err}"
+                                )
+                            }
                         }
                     }
                     if (name_err.is_some() || version_err.is_some())

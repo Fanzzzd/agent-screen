@@ -1,9 +1,10 @@
 //! Colors and the icon set. Light and dark follow the system appearance.
 
+use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
-    App, AssetSource, Bounds, BoxShadow, Div, Hsla, IntoElement, ParentElement, PathBuilder,
-    Pixels, Result, SharedString, Styled, Window, WindowAppearance, canvas, div, point, px, rgb,
-    rgba,
+    App, AssetSource, Bounds, BoxShadow, ContentMask, Div, Hsla, IntoElement, ParentElement,
+    PathBuilder, Pixels, Result, SharedString, Styled, Window, WindowAppearance, canvas, div,
+    point, px, rgb, rgba,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -254,6 +255,218 @@ pub fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
     .size_full()
 }
 
+/// The visible size of a phone's live `frame`: its screen, `screen`
+/// pixels big, without the block padding a stream may add at the right
+/// and bottom (`phone::visible_frame`).
+pub fn phone_frame_size(frame: &CVPixelBuffer, screen: (u32, u32)) -> Option<(u32, u32)> {
+    let (w, h) = (frame.get_width() as u32, frame.get_height() as u32);
+    (w > 0 && h > 0).then(|| agent_screen_model::phone::visible_frame((w, h), screen))
+}
+
+/// A phone's live `frame`, fitted into the element's bounds like
+/// `ObjectFit::Contain`, showing only the part that is its screen.
+pub fn phone_picture(frame: CVPixelBuffer, screen: (u32, u32)) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+            let Some(visible) = phone_frame_size(&frame, screen) else {
+                return;
+            };
+            let fit = fit_contain(bounds, visible);
+            paint_phone_frame(window, fit, &frame, visible);
+        },
+    )
+    .size_full()
+}
+
+/// `visible` (w, h) scaled to fit `bounds`, centered.
+pub fn fit_contain(bounds: Bounds<Pixels>, visible: (u32, u32)) -> Bounds<Pixels> {
+    let (w, h) = (
+        f32::from(bounds.size.width).max(0.),
+        f32::from(bounds.size.height).max(0.),
+    );
+    let scale = (w / visible.0.max(1) as f32).min(h / visible.1.max(1) as f32);
+    let fit = gpui::size(px(visible.0 as f32 * scale), px(visible.1 as f32 * scale));
+    Bounds::new(
+        point(
+            bounds.origin.x + (bounds.size.width - fit.width) / 2.,
+            bounds.origin.y + (bounds.size.height - fit.height) / 2.,
+        ),
+        fit,
+    )
+}
+
+/// Paints `frame` so its top-left `visible` part fills `fit` exactly; the
+/// padding beyond it is clipped away.
+pub fn paint_phone_frame(
+    window: &mut Window,
+    fit: Bounds<Pixels>,
+    frame: &CVPixelBuffer,
+    visible: (u32, u32),
+) {
+    let scale = f32::from(fit.size.width) / visible.0.max(1) as f32;
+    let whole = Bounds::new(
+        fit.origin,
+        gpui::size(
+            px(frame.get_width() as f32 * scale),
+            px(frame.get_height() as f32 * scale),
+        ),
+    );
+    // GPUI widens a content mask out to whole device pixels, which lets a
+    // column of the padding show at the right edge; narrow it in first.
+    let s = window.scale_factor();
+    let (l, t) = (f32::from(fit.left()), f32::from(fit.top()));
+    let (r, b) = (f32::from(fit.right()), f32::from(fit.bottom()));
+    let (l, t) = ((l * s).ceil() / s, (t * s).ceil() / s);
+    let (r, b) = (((r * s).floor() / s).max(l), ((b * s).floor() / s).max(t));
+    let mask = Bounds::from_corners(point(px(l), px(t)), point(px(r), px(b)));
+    window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+        window.paint_surface(whole, frame.clone());
+    });
+}
+
+/// The edge of one corner of an Apple continuous-curvature rounded
+/// rectangle (`UIBezierPath(roundedRect:cornerRadius:)`, the shape of an
+/// iPhone's screen), as `(along, across)` multiples of the radius from the
+/// corner: three cubics from one edge, 1.5287 r from the corner, round to
+/// the other. Its curvature grows from zero instead of jumping to 1/r as a
+/// quarter circle's does.
+const CONTINUOUS_CORNER: [[(f32, f32); 4]; 3] = [
+    [
+        (1.528_665, 0.0),
+        (1.088_493, 0.0),
+        (0.868_407, 0.0),
+        (0.669_934, 0.065_496),
+    ],
+    [
+        (0.631_494, 0.074_911),
+        (0.372_824, 0.169_059),
+        (0.169_060, 0.372_824),
+        (0.074_912, 0.631_494),
+    ],
+    [
+        (0.065_496, 0.669_934),
+        (0.0, 0.868_407),
+        (0.0, 1.088_493),
+        (0.0, 1.528_665),
+    ],
+];
+
+/// How far a continuous corner reaches along each edge, in radii.
+const CONTINUOUS_REACH: f32 = 1.528_665;
+
+/// The points of one continuous corner of radius `r` at `corner`, whose
+/// two edges run along `dx` and `dy` (each +1 or -1), from the point on
+/// the horizontal edge to the point on the vertical one.
+fn continuous_corner(corner: (f32, f32), (dx, dy): (f32, f32), r: f32) -> Vec<(f32, f32)> {
+    const STEPS: usize = 10;
+    let at = |(u, v): (f32, f32)| (corner.0 + dx * u * r, corner.1 + dy * v * r);
+    let mut out = vec![at(CONTINUOUS_CORNER[0][0])];
+    for [p0, c1, c2, p1] in CONTINUOUS_CORNER {
+        if out.last() != Some(&at(p0)) {
+            out.push(at(p0));
+        }
+        for step in 1..=STEPS {
+            let t = step as f32 / STEPS as f32;
+            let m = 1. - t;
+            let (a, b, c, d) = (m * m * m, 3. * m * m * t, 3. * m * t * t, t * t * t);
+            out.push(at((
+                a * p0.0 + b * c1.0 + c * c2.0 + d * p1.0,
+                a * p0.1 + b * c1.1 + c * c2.1 + d * p1.1,
+            )));
+        }
+    }
+    out
+}
+
+/// The radius a continuous corner gets in `bounds`: `r`, or less when the
+/// corners' reach would meet on the shorter side.
+fn continuous_radius(bounds: Bounds<Pixels>, r: f32) -> f32 {
+    let short = f32::from(bounds.size.width)
+        .min(f32::from(bounds.size.height))
+        .max(0.);
+    r.min(short / 2. / CONTINUOUS_REACH).max(0.)
+}
+
+/// Each corner of `bounds` as (corner point, direction into the shape).
+fn corners_of(bounds: Bounds<Pixels>) -> [((f32, f32), (f32, f32)); 4] {
+    let (l, t) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let (r, b) = (
+        l + f32::from(bounds.size.width),
+        t + f32::from(bounds.size.height),
+    );
+    [
+        ((l, t), (1., 1.)),
+        ((r, t), (-1., 1.)),
+        ((r, b), (-1., -1.)),
+        ((l, b), (1., -1.)),
+    ]
+}
+
+/// Paints `color` outside an Apple continuous corner of radius `r` at
+/// each corner of `bounds`, so a phone's rectangular picture under it
+/// takes the shape of its screen.
+pub fn paint_phone_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
+    let r = continuous_radius(bounds, r);
+    if r <= 0. {
+        return;
+    }
+    for (corner, dir) in corners_of(bounds) {
+        let mut path = PathBuilder::fill();
+        path.move_to(point(px(corner.0), px(corner.1)));
+        for (x, y) in continuous_corner(corner, dir, r) {
+            path.line_to(point(px(x), px(y)));
+        }
+        path.close();
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// Fills `bounds` in `color` in the shape of a phone's screen: Apple
+/// continuous corners of radius `r`.
+pub fn paint_phone_shape(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
+    let r = continuous_radius(bounds, r);
+    let mut path = PathBuilder::fill();
+    let mut first = true;
+    for (i, (corner, dir)) in corners_of(bounds).into_iter().enumerate() {
+        let mut pts = continuous_corner(corner, dir, r);
+        // Walk the outline one way round: corners 0 and 2 start on their
+        // horizontal edge, 1 and 3 on their vertical one.
+        if i % 2 == 0 {
+            pts.reverse();
+        }
+        for (x, y) in pts {
+            let p = point(px(x), px(y));
+            if first {
+                path.move_to(p);
+                first = false;
+            } else {
+                path.line_to(p);
+            }
+        }
+    }
+    path.close();
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// [`paint_phone_corners`] over the whole element, for a phone's picture.
+pub fn round_phone_corners(radius: f32, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+            paint_phone_corners(window, bounds, radius, color);
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 /// Paints `color` outside a quarter circle of radius `r` at each corner of
 /// `bounds`, so a rectangular surface under it reads as a rounded one.
 pub fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
@@ -308,5 +521,33 @@ mod tests {
         assert_eq!(phone_screen_radius(0.122, screen(8., 100.)), 3.6);
         assert_eq!(phone_screen_radius(0.122, screen(20., 100.)), 4.0);
         assert!((phone_screen_radius(0.122, screen(428., 930.)) - 52.216).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_continuous_corner_meets_both_edges_smoothly() {
+        let r = 50.;
+        let pts = continuous_corner((0., 0.), (1., 1.), r);
+        let (first, last) = (pts[0], *pts.last().unwrap());
+        assert!((first.0 - CONTINUOUS_REACH * r).abs() < 1e-3 && first.1 == 0.);
+        assert!(last.0 == 0. && (last.1 - CONTINUOUS_REACH * r).abs() < 1e-3);
+        // Mirror-symmetric about the diagonal, and close to a circle's
+        // 45° point there (0.2929 r from each edge).
+        let mid = pts[pts.len() / 2];
+        assert!((mid.0 - mid.1).abs() < 0.01, "{mid:?}");
+        assert!((mid.0 / r - 0.2915).abs() < 0.002, "{mid:?}");
+        // Each step moves away from the first edge.
+        assert!(pts.windows(2).all(|w| w[1].1 >= w[0].1));
+        // A radius too big for the box shrinks so corners never overlap.
+        let r = continuous_radius(screen(100., 300.), 60.);
+        assert!(r * CONTINUOUS_REACH * 2. <= 100.001);
+    }
+
+    #[test]
+    fn the_padding_of_a_frame_falls_outside_the_picture() {
+        // 1290 x 2796 of a 1296 x 2816 frame, fitted into a 430 x 1000 box.
+        let fit = fit_contain(screen(430., 1000.), (1290, 2796));
+        let scale = f32::from(fit.size.width) / 1290.;
+        assert!((f32::from(fit.size.height) - 2796. * scale).abs() < 0.01);
+        assert!(f32::from(fit.size.height) <= 1000.);
     }
 }

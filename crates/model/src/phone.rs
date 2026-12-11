@@ -210,9 +210,14 @@ pub struct PhoneInfo {
 }
 
 impl PhoneInfo {
+    /// The screen's size for layout. Before the phone reports one, a
+    /// portrait phone's shape, so a Viewer opened that early is not a
+    /// square window as wide as it is tall.
     pub fn logical_size(&self) -> (f64, f64) {
-        let (w, h) = self.screen_size;
-        (w.max(1) as f64, h.max(1) as f64)
+        match self.screen_size {
+            (w, h) if w > 0 && h > 0 => (w as f64, h as f64),
+            _ => UNKNOWN_SCREEN,
+        }
     }
 
     pub fn platform_label_en(&self) -> &'static str {
@@ -2050,6 +2055,37 @@ pub fn wda_point_scale(
     3.0
 }
 
+/// [`PhoneInfo::logical_size`] of a phone that has not reported its size
+/// yet: an iPhone 15 Pro's portrait screen.
+pub const UNKNOWN_SCREEN: (f64, f64) = (1179., 2556.);
+
+/// The part of a decoded `frame` that shows the phone's screen, anchored
+/// at the frame's top-left corner.
+///
+/// An iPhone's CoreDevice stream codes whole blocks and says nothing of
+/// the padding: a 1290 x 2796 screen arrives as 1296 x 2816 with black
+/// columns at the right and rows at the bottom. When the frame is at most
+/// [`MAX_FRAME_PADDING`] larger than `screen` (in the frame's orientation)
+/// on each side, the screen's size is the visible part. Any other frame,
+/// such as a stream scaled down, shows as a whole.
+pub fn visible_frame(frame: (u32, u32), screen: (u32, u32)) -> (u32, u32) {
+    let (fw, fh) = frame;
+    let (mut sw, mut sh) = screen;
+    if (sw > sh) != (fw > fh) {
+        std::mem::swap(&mut sw, &mut sh);
+    }
+    let pad = |f: u32, s: u32| s > 0 && s <= f && f - s < MAX_FRAME_PADDING;
+    if pad(fw, sw) && pad(fh, sh) {
+        (sw, sh)
+    } else {
+        frame
+    }
+}
+
+/// The most padding [`visible_frame`] cuts from either side: an encoder
+/// rounds up to its 64-pixel coding block at most.
+pub const MAX_FRAME_PADDING: u32 = 64;
+
 /// Escape ASCII text for `adb shell input text`.
 ///
 /// Returns `None` for non-ASCII text, control/newline characters, or strings
@@ -2796,6 +2832,41 @@ pub fn mjpeg_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_of_unknown_size_lays_out_as_a_portrait_phone() {
+        let mut info = PhoneInfo {
+            id: ios_usb_id("u"),
+            platform: PhonePlatform::IosUsb,
+            route: PhoneRoute::IosCoreDevice,
+            name: "iPhone".into(),
+            serial: "u".into(),
+            os_version: None,
+            screen_size: (0, 0),
+            available: false,
+            status_note: None,
+            is_physical: true,
+        };
+        assert_eq!(info.logical_size(), UNKNOWN_SCREEN);
+        info.screen_size = (1290, 0);
+        assert_eq!(info.logical_size(), UNKNOWN_SCREEN);
+        info.screen_size = (1290, 2796);
+        assert_eq!(info.logical_size(), (1290., 2796.));
+    }
+
+    #[test]
+    fn visible_frame_cuts_an_iphones_block_padding() {
+        // Measured on an iPhone 15 Pro Max over CoreDevice.
+        assert_eq!(visible_frame((1296, 2816), (1290, 2796)), (1290, 2796));
+        // Rotated: the frame turns, the lockdown size does not.
+        assert_eq!(visible_frame((2816, 1296), (1290, 2796)), (2796, 1290));
+        // Exact streams and scaled-down streams show whole.
+        assert_eq!(visible_frame((1080, 2400), (1080, 2400)), (1080, 2400));
+        assert_eq!(visible_frame((720, 1600), (1080, 2400)), (720, 1600));
+        // Too far off to be padding, or no size known.
+        assert_eq!(visible_frame((1296, 2900), (1290, 2796)), (1296, 2900));
+        assert_eq!(visible_frame((1296, 2816), (0, 0)), (1296, 2816));
+    }
 
     #[test]
     fn shared_wda_port_only_for_sole_connected_udid() {

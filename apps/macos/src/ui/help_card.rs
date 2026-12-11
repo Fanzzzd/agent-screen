@@ -899,11 +899,9 @@ impl HelpCard {
         let agent = super::shell::shown_client(phone.agent_name());
         let label = phone.label();
         let fit = picture(phone.info.logical_size());
+        let screen = phone.info.screen_size;
         let picture = match self.phone_streams.read(cx).frame(&id) {
-            Some(frame) => surface(frame)
-                .object_fit(ObjectFit::Contain)
-                .size_full()
-                .into_any_element(),
+            Some(frame) => theme::phone_picture(frame, screen).into_any_element(),
             None => div().size_full().into_any_element(),
         };
         let (open, take_over, go_on, later) = (

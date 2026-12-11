@@ -891,8 +891,8 @@ fn phone_tile(
     let picture = match frame {
         Some(frame) if phone.info.available => div()
             .size_full()
-            .child(surface(frame).object_fit(ObjectFit::Contain).size_full())
-            .child(theme::round_corners(radius, theme.card))
+            .child(theme::phone_picture(frame, phone.info.screen_size))
+            .child(theme::round_phone_corners(radius, theme.card))
             .into_any_element(),
         _ => div()
             .size_full()

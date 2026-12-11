@@ -1628,10 +1628,11 @@ impl Viewer {
         // orientation: when the phone rotates to landscape while `wm size`
         // still reports portrait, `surface` fits the landscape frame, so
         // `content_rect` and `map_viewer_point` must follow it.
-        let frame_dims = frame.as_ref().and_then(|f| {
-            let (w, h) = (f.get_width() as u32, f.get_height() as u32);
-            (w > 0 && h > 0).then_some((w, h))
-        });
+        // The screen's part of the frame: an iPhone's CoreDevice stream
+        // pads it to whole coding blocks at the right and bottom.
+        let frame_dims = frame
+            .as_ref()
+            .and_then(|f| theme::phone_frame_size(f, phone.info.screen_size));
         let (size, screen_size) = oriented_phone_sizes(
             frame_dims,
             phone.info.logical_size(),
@@ -1873,10 +1874,20 @@ impl Viewer {
                 &self.shell,
             )
             .into_any_element(),
-            Some(frame) if phone.info.available => surface(frame)
-                .object_fit(ObjectFit::Contain)
+            Some(frame) if phone.info.available => {
+                let screen = phone.info.screen_size;
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window: &mut Window, _| {
+                        if let Some(visible) = theme::phone_frame_size(&frame, screen) {
+                            let c = content_rect(bounds, (visible.0 as f64, visible.1 as f64));
+                            theme::paint_phone_frame(window, c, &frame, visible);
+                        }
+                    },
+                )
                 .size_full()
-                .into_any_element(),
+                .into_any_element()
+            }
             None if phone.info.available => {
                 let reconnect_id = phone.info.id.clone();
                 let show_unlock_hint = caps.unlock_hint;
@@ -1947,8 +1958,12 @@ impl Viewer {
             |_, _, _| {},
             move |bounds, _, window: &mut Window, _| {
                 let c = content_rect(bounds, size);
-                let r = theme::phone_screen_radius(ratio, c);
-                window.paint_quad(gpui::fill(c, well_color).corner_radii(px(r)));
+                theme::paint_phone_shape(
+                    window,
+                    c,
+                    theme::phone_screen_radius(ratio, c),
+                    well_color,
+                );
             },
         )
         .absolute()
@@ -1972,7 +1987,12 @@ impl Viewer {
                     f32::from(c.size.height),
                 )));
                 if has_frame {
-                    theme::paint_corners(window, c, theme::phone_screen_radius(ratio, c), card);
+                    theme::paint_phone_corners(
+                        window,
+                        c,
+                        theme::phone_screen_radius(ratio, c),
+                        card,
+                    );
                 }
                 if let Some(pt) = pointer {
                     let x = f32::from(c.origin.x)
