@@ -232,6 +232,17 @@ pub fn log_detail(reason: EndReason, session_key: Option<&str>) -> String {
     )
 }
 
+/// Whether the sweep may remove an ended Agent Display (a Review Display),
+/// from the windows it shows, `None` when the display wasn't probed (it was
+/// missing from the active display list, or the list failed), and the
+/// windows it still holds that are open but show nowhere: minimized, of a
+/// hidden app, or on another Space (#453). Only a display probed empty and
+/// holding no such window goes; the rest wait for the user's review
+/// (ADR 0004), or for the next probe.
+pub fn sweepable(on_screen: Option<usize>, held_away: usize) -> bool {
+    on_screen == Some(0) && held_away == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +434,19 @@ mod tests {
         e.forget(7);
         assert!(e.get(7).is_none());
         assert_eq!(e.reason_for_lifetime(1), Some(EndReason::ClosedByUser));
+    }
+
+    #[test]
+    fn only_a_probed_empty_display_holding_nothing_away_is_swept() {
+        // Probed empty, no window away: it goes.
+        assert!(sweepable(Some(0), 0));
+        // A minimized or hidden window still holds it (#453).
+        assert!(!sweepable(Some(0), 1));
+        // Unprobed is unknown, not empty.
+        assert!(!sweepable(None, 0));
+        assert!(!sweepable(None, 2));
+        // A window on screen keeps it, with or without one away.
+        assert!(!sweepable(Some(1), 0));
+        assert!(!sweepable(Some(2), 1));
     }
 }
