@@ -1625,6 +1625,13 @@ async fn handle_one(
             if launched.shared {
                 reply["shared"] = json!(true);
             }
+            if !launched.windows_on.is_empty() {
+                reply["windowsOn"] = launched
+                    .windows_on
+                    .iter()
+                    .map(|(label, holder)| json!({ "display": label, "holder": holder.tag() }))
+                    .collect();
+            }
             if let Some(bundle) = &bundle {
                 reply["bundleId"] = json!(bundle);
             }
@@ -3235,11 +3242,14 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         // The user's windows that match, front to back, with their
         // apps' bundle ids, which Window Access goes by.
         // A window stuck on a spare is the user's, and so is one waiting on
-        // the Transit Display (ADR 0031).
-        let spares = core.read_with(cx, |c, _| {
+        // the Transit Display (ADR 0031) and one on an Agent Display no
+        // session holds, such as one the user made with Peek's + (ADR 0017).
+        let (spares, unheld) = core.read_with(cx, |c, _| {
             let mut ids = c.spare_ids();
             ids.extend(c.displays.transit.display);
-            ids
+            let unheld = c.displays.unheld_ids();
+            ids.extend(unheld.iter().copied());
+            (ids, unheld)
         });
         let mut candidates: Vec<(windows::Window, Option<String>)> = off(cx, {
             let matcher = matcher.clone();
@@ -3260,6 +3270,15 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             }
         })
         .await;
+        for (w, _) in &candidates {
+            if windows::on_any(&w.bounds, &unheld) {
+                log::info!(
+                    "display {id}: place_window found window {} ({}) on a display no session holds; it goes as the user's window, by the Autonomy Mode or the card",
+                    w.target.window_id,
+                    w.app
+                );
+            }
+        }
         let mut recovering = false;
         if candidates.is_empty() {
             // Another session's window, or one on a Review Display:
@@ -3354,6 +3373,7 @@ async fn place_window_action(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
                 (message, ax::lock_shield_error_message())
             })
             .await;
+            log::info!("display {id}: place_window offered nothing: {message}");
             if let Some(why) = lock_why {
                 return Err(ControlError::failed(format!("{message}: {why}")));
             }
@@ -4231,6 +4251,13 @@ pub(super) fn usable(
             return Err(ControlError::not_found(if d.is_user_display() {
                 format!(
                     "screen {id} is attached to another session; call use_display once it is free"
+                )
+            } else if d.is_unheld() {
+                // A display the user made: its windows are the user's, and
+                // place_window takes or asks for them (ADR 0017).
+                format!(
+                    "display {id} ({}) is a display no agent session uses, such as one the user made; you can't act on it. To use a window on it, call place_window on your own display with the app's name: Agent Screen moves the window to your display or asks the user for it on a card, as the user's Autonomy Mode allows",
+                    d.label()
                 )
             } else {
                 format!("display {id} belongs to another session; call create_display to get yours")
@@ -7072,15 +7099,21 @@ async fn where_now(
 ) -> Now {
     // A window on the Transit Display is the user's, as one stuck on a
     // spare is (ADR 0031), as `place_window_action` reads it.
+    // So is one on an Agent Display no session holds (ADR 0017).
     let (known, spares): (Vec<DisplayId>, Vec<DisplayId>) = core.read_with(cx, |c, _| {
         let transit = c.displays.transit.display;
+        let unheld = c.displays.unheld_ids();
         (
             c.displays
                 .virtual_displays()
                 .map(|d| d.id)
-                .filter(|&d| Some(d) != transit)
+                .filter(|&d| Some(d) != transit && !unheld.contains(&d))
                 .collect(),
-            c.spare_ids().into_iter().chain(transit).collect(),
+            c.spare_ids()
+                .into_iter()
+                .chain(transit)
+                .chain(unheld.iter().copied())
+                .collect(),
         )
     });
     let window = target.window_id;
@@ -11250,6 +11283,41 @@ fn user_key_window(pid: i32) -> Option<WindowTarget> {
     (!crate::mac::input::on_agent_display_at(window.bounds)).then_some(window.target)
 }
 
+/// Where app `pid`'s document windows are when none is on the user's
+/// screen: each Agent Display that has one, labelled, with who has it, as
+/// the session of display `id` sees them. Empty when one is on the user's
+/// screen or it has none on screen.
+async fn windows_away(
+    core: &Entity<Core>,
+    id: DisplayId,
+    pid: i32,
+    cx: &mut AsyncApp,
+) -> Vec<(String, Holder)> {
+    let holders = core.read_with(cx, |c, _| Holders::of(c, id));
+    off(cx, move || {
+        let windows: Vec<windows::Window> = windows::all()
+            .into_iter()
+            .filter(|w| w.target.pid == pid && w.layer == 0)
+            .collect();
+        if windows
+            .iter()
+            .any(|w| windows::display_role(w).accepts_window_request())
+        {
+            return Vec::new();
+        }
+        let mut away: Vec<(String, Holder)> = Vec::new();
+        for w in &windows {
+            let (holder, label) = holders.at_named(w.target.window_id, &w.bounds);
+            let label = label.unwrap_or_else(|| "another display".into());
+            if !away.iter().any(|(l, _)| *l == label) {
+                away.push((label, holder));
+            }
+        }
+        away
+    })
+    .await
+}
+
 /// The window of running app `pid` that another live Agent Session holds
 /// on its display, as display `id`'s session reads it in `turns`.
 async fn held_turn(
@@ -11318,6 +11386,11 @@ struct Launched {
     /// The running app's window another live Agent Session holds, when
     /// the launch opened none for that reason.
     turns: Option<window_turn::Entry>,
+    /// When the launch opened none and none of the running app's windows
+    /// is on the user's screen: the Agent Displays its windows are on, with
+    /// who has each, so the reply doesn't send the agent to the user's
+    /// screen.
+    windows_on: Vec<(String, Holder)>,
 }
 
 /// How long a cold start's windows count as the agent's, and the launch
@@ -12594,6 +12667,7 @@ async fn launch_now(
             pid: None,
             shared: false,
             turns: None,
+            windows_on: Vec::new(),
         });
     }
     // New windows go straight onto the display, before the user sees them
@@ -13006,6 +13080,7 @@ async fn launch_now(
                                             pid: None,
                                             shared: false,
                                             turns: None,
+                                            windows_on: Vec::new(),
                                         });
                                     }
                                 }
@@ -13173,6 +13248,7 @@ async fn launch_now(
                             pid: None,
                             shared: false,
                             turns: None,
+                            windows_on: Vec::new(),
                         });
                     }
                     if let Some(active_catch) = catch.take() {
@@ -13213,14 +13289,28 @@ async fn launch_now(
                             }
                             Err(ControlError::failed(text))
                         }
-                        RunningWindowStop::Missing(reason) => Ok(Launched {
-                            window: None,
-                            was_running,
-                            reason: Some(reopen_refusal.unwrap_or(reason)),
-                            pid: None,
-                            shared: false,
-                            turns,
-                        }),
+                        RunningWindowStop::Missing(reason) => {
+                            let windows_on = match (reason, &turns) {
+                                ("no_new_window" | "menus_unreadable" | "app_busy", None) => {
+                                    windows_away(core, id, pid, cx).await
+                                }
+                                _ => Vec::new(),
+                            };
+                            if !windows_on.is_empty() {
+                                log::info!(
+                                    "launch: {name} opened no window ({reason}); its windows are on {windows_on:?}, none on the user's screen"
+                                );
+                            }
+                            Ok(Launched {
+                                window: None,
+                                was_running,
+                                reason: Some(reopen_refusal.unwrap_or(reason)),
+                                pid: None,
+                                shared: false,
+                                turns,
+                                windows_on,
+                            })
+                        }
                     };
                 }
             }
@@ -13609,6 +13699,7 @@ async fn launch_now(
                 pid: (!was_running).then_some(pid),
                 shared: false,
                 turns: None,
+                windows_on: Vec::new(),
             });
         }
         // A background reopen goes on to its next step while no window came
@@ -13793,6 +13884,7 @@ async fn launch_now(
         pid: (!was_running).then_some(pid),
         shared: false,
         turns,
+        windows_on: Vec::new(),
         reason: Some(if !was_running {
             "still_starting"
         } else if reopen_cascade.is_some() {
@@ -13847,6 +13939,7 @@ async fn already_running(
             pid: None,
             shared: false,
             turns: None,
+            windows_on: Vec::new(),
         }),
         None => Err(ControlError::failed(format!(
             "{name} is already running (pid {}) and allows only one instance: the new instance quit at once and passed its arguments to the running one, which has no window on this display. Ask the user to quit {name}, then call launch_app again; or call launch_app without arguments and environment to ask the running app for a new window",
