@@ -21,7 +21,7 @@
 6 clippy::borrow_as_ptr apps/macos/src/mac/app/process.rs
 1 clippy::borrow_as_ptr apps/macos/src/mac/ax/actions.rs
 2 clippy::borrow_as_ptr apps/macos/src/mac/ax/ffi.rs
-5 clippy::borrow_as_ptr apps/macos/src/mac/catch/observer.rs
+4 clippy::borrow_as_ptr apps/macos/src/mac/catch/observer.rs
 6 clippy::borrow_as_ptr apps/macos/src/mac/cg/mod.rs
 1 clippy::borrow_as_ptr apps/macos/src/mac/cg/windows.rs
 1 clippy::borrow_as_ptr apps/macos/src/mac/colorsync.rs
@@ -573,7 +573,6 @@
 7 clippy::doc_markdown apps/macos/src/mac/ax/tree.rs
 4 clippy::doc_markdown apps/macos/src/mac/ax/window.rs
 3 clippy::doc_markdown apps/macos/src/mac/capture.rs
-1 clippy::doc_markdown apps/macos/src/mac/catch/observer.rs
 3 clippy::doc_markdown apps/macos/src/mac/cg/mod.rs
 2 clippy::doc_markdown apps/macos/src/mac/cg/windows.rs
 1 clippy::doc_markdown apps/macos/src/mac/colorsync.rs
@@ -978,7 +977,7 @@
 1 clippy::let_underscore_must_use apps/macos/src/mac/armed_hold/tap.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/capture.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/catch/mod.rs
-8 clippy::let_underscore_must_use apps/macos/src/mac/catch/observer.rs
+5 clippy::let_underscore_must_use apps/macos/src/mac/catch/observer.rs
 2 clippy::let_underscore_must_use apps/macos/src/mac/claims.rs
 2 clippy::let_underscore_must_use apps/macos/src/mac/colorsync.rs
 5 clippy::let_underscore_must_use apps/macos/src/mac/cursor_guard.rs
@@ -1636,7 +1635,7 @@
 4 clippy::redundant_closure_for_method_calls apps/macos/src/mac/ax/window.rs
 2 clippy::redundant_closure_for_method_calls apps/macos/src/mac/capture.rs
 11 clippy::redundant_closure_for_method_calls apps/macos/src/mac/catch/mod.rs
-4 clippy::redundant_closure_for_method_calls apps/macos/src/mac/catch/observer.rs
+1 clippy::redundant_closure_for_method_calls apps/macos/src/mac/catch/observer.rs
 1 clippy::redundant_closure_for_method_calls apps/macos/src/mac/cg/windows.rs
 6 clippy::redundant_closure_for_method_calls apps/macos/src/mac/claims.rs
 10 clippy::redundant_closure_for_method_calls apps/macos/src/mac/cursor_guard.rs
@@ -2126,7 +2125,7 @@
 6 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/tree.rs
 18 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/window.rs
 6 clippy::undocumented_unsafe_blocks apps/macos/src/mac/capture.rs
-20 clippy::undocumented_unsafe_blocks apps/macos/src/mac/catch/observer.rs
+18 clippy::undocumented_unsafe_blocks apps/macos/src/mac/catch/observer.rs
 9 clippy::undocumented_unsafe_blocks apps/macos/src/mac/cg/cf.rs
 35 clippy::undocumented_unsafe_blocks apps/macos/src/mac/cg/mod.rs
 17 clippy::undocumented_unsafe_blocks apps/macos/src/mac/cg/windows.rs

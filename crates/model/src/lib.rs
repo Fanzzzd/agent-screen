@@ -16,6 +16,7 @@ pub mod autonomy;
 pub mod bring_out;
 pub mod budget;
 pub mod card;
+pub mod catch_workers;
 pub mod claims;
 pub mod connect_policy;
 pub mod crash;
