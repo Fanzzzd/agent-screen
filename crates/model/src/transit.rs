@@ -22,6 +22,9 @@
 //! 9. The display closes once its last window has left.
 //! 10. Turning the setting off sends every window home first.
 //! 11. A Transit Display with windows is busy.
+//! 12. A move onto it that failed but left the window there waits like one
+//!     that arrived, or goes home from there when the setting went off or
+//!     the display stopped being the Transit Display (#454).
 
 use crate::model::{DisplayId, Home, WindowId, WindowTarget};
 use std::collections::BTreeMap;
@@ -142,6 +145,29 @@ pub fn front(
     {
         Some((press, ms_ago)) if press.is_gesture() => Front::UserGesture { ms_ago },
         _ => Front::Unknown,
+    }
+}
+
+/// Where a window goes after a move onto the Transit Display (rule 12).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AfterSend {
+    /// It waits there.
+    Wait,
+    /// It is on that display, which no longer takes it: it goes home from
+    /// there.
+    HomeFromTransit,
+    /// It never got there: it goes home from where it was.
+    HomeFromOrigin,
+}
+
+/// Rule 12: `on_display` is whether the window is on the display it was
+/// sent to, after the move succeeded or failed; `still_transit` whether
+/// that display is still the Transit Display.
+pub fn after_send(on_display: bool, enabled: bool, still_transit: bool) -> AfterSend {
+    match (on_display, enabled && still_transit) {
+        (false, _) => AfterSend::HomeFromOrigin,
+        (true, true) => AfterSend::Wait,
+        (true, false) => AfterSend::HomeFromTransit,
     }
 }
 
@@ -531,5 +557,31 @@ mod tests {
         assert!(transit.busy());
         transit.leave(7);
         assert!(!transit.busy());
+    }
+
+    #[test]
+    fn rule_12_a_failed_move_that_left_it_there_counts() {
+        for enabled in [false, true] {
+            for still in [false, true] {
+                assert_eq!(
+                    after_send(false, enabled, still),
+                    AfterSend::HomeFromOrigin,
+                    "not there, enabled {enabled}, still {still}"
+                );
+                let there = if enabled && still {
+                    AfterSend::Wait
+                } else {
+                    AfterSend::HomeFromTransit
+                };
+                assert_eq!(
+                    after_send(true, enabled, still),
+                    there,
+                    "there, enabled {enabled}, still {still}"
+                );
+            }
+        }
+        assert_eq!(after_send(true, true, true), AfterSend::Wait);
+        assert_eq!(after_send(true, false, true), AfterSend::HomeFromTransit);
+        assert_eq!(after_send(true, true, false), AfterSend::HomeFromTransit);
     }
 }

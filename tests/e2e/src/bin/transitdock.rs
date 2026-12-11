@@ -176,11 +176,17 @@ fn test(tag: &str) -> Result<()> {
     );
     client.call("end_display", json!({ "display_id": id }))?;
     let mut state = Value::Null;
+    // Listed, not only there: the window counts as waiting once its hold
+    // ends, and a click before that finds nothing to bring home.
     let waiting = within(8, || {
         state = transit(&stage);
-        state["displayId"]
-            .as_u64()
-            .is_some_and(|t| on(pid, window, t))
+        let listed = state["windows"]
+            .as_array()
+            .is_some_and(|ws| ws.iter().any(|w| w["windowId"] == window));
+        listed
+            && state["displayId"]
+                .as_u64()
+                .is_some_and(|t| on(pid, window, t))
     });
     check(
         "it waits on the Transit Display",
