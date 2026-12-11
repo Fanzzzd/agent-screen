@@ -224,6 +224,11 @@ jobs:
         run: .github/scripts/check-lint-ratchet.py
       - run: cargo nextest run --workspace --locked
       - run: cargo test --doc --workspace --locked
+      # Debug-only code (`cfg(debug_assertions)`) must stay out of release
+      # builds; #455 broke the release build and only the push run caught it.
+      - name: Does the app compile without debug assertions?
+        if: github.event_name == 'pull_request'
+        run: cargo check --release --locked -p agent-screen
       # The app says it needs macOS 15. It builds only with the macOS 26
       # SDK, so build the release binary here and start it on 15 below, as
       # release.sh builds it. Pushes only: a pull request's merge runs it.
