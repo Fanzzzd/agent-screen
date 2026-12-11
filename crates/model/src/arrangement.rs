@@ -1183,6 +1183,50 @@ pub fn parked_safely(id: u32, screens: &[Screen], side: Side) -> bool {
         .is_some_and(|s| out_of_the_way(&s.rect, screens, side))
 }
 
+/// Whether display `id` reaches a user display through displays that touch
+/// it, at an edge or a corner. macOS won't keep a floating display: one
+/// that isn't attached moves at the next display change, wherever it was
+/// verified.
+pub fn attached(id: u32, screens: &[Screen]) -> bool {
+    reachable_from_user(screens).contains(&id)
+}
+
+/// The displays to put back where `before` had them, after a new display
+/// (`new`) arrived and the screens are as in `now`. macOS adds a display
+/// beside the main one and moves displays already there out of its way:
+/// each display it moved goes back, so the user's monitors and parked
+/// Agent Displays keep their places.
+///
+/// A display of ours attached to no user display before is not put back.
+/// macOS attached it when the new display arrived, and its old spot would
+/// float again, which macOS refuses, so the parking check could never
+/// pass. The plan keeps it where macOS put it when that is out of the way,
+/// and moves it otherwise.
+pub fn put_back(now: &[Screen], before: &[(u32, (f64, f64))], new: u32) -> Vec<(u32, (f64, f64))> {
+    let origin = |id: u32| before.iter().find(|&&(d, _)| d == id).map(|&(_, at)| at);
+    // The displays as they were, the stand-in kept: just arrived ones,
+    // which weren't there, left out.
+    let was: Vec<Screen> = now
+        .iter()
+        .filter_map(|&s| match origin(s.id) {
+            Some((x, y)) => Some(Screen {
+                rect: Rect::new(x, y, s.rect.width, s.rect.height),
+                ..s
+            }),
+            None => (s.id == STAND_IN && s.role == Role::User).then_some(s),
+        })
+        .collect();
+    let reached = reachable_from_user(&was);
+    now.iter()
+        .filter(|s| s.id != new)
+        .filter(|s| !matches!(s.role, Role::Ours { .. }) || reached.contains(&s.id))
+        .filter_map(|s| {
+            let at = origin(s.id)?;
+            (at != (s.rect.x, s.rect.y)).then_some((s.id, at))
+        })
+        .collect()
+}
+
 /// The id `with_stand_in` gives its stand-in user display. CoreGraphics
 /// never uses 0 for a display.
 pub const STAND_IN: u32 = 0;
@@ -1653,6 +1697,60 @@ mod tests {
         ] {
             assert_eq!(with_stand_in(&alone, false, Some(bad)), alone, "{bad:?}");
         }
+    }
+
+    /// A 0.1.51 VM log: main display 1280x720 at 0,0. The first Agent
+    /// Display was made at 1512,-800, 232 pt clear of the main display's
+    /// corner, and verified there. The second came at 1280,-1600, and macOS
+    /// attached the first at the corner, 1280,-800. Putting it back at 1512
+    /// would leave it floating, so parking never verified and every new
+    /// display was released.
+    #[test]
+    fn a_display_floating_before_a_new_one_stays_where_macos_attached_it() {
+        let main = user(1, 0., 0., 1280., 720.);
+        let first = ours_at(144, 1, 1512., -800., 1280., 800.);
+        // Out of the way, but attached to nothing: macOS moves it at the
+        // next display change.
+        assert!(parked_safely(144, &[main, first], R));
+        assert!(!attached(144, &[main, first]));
+        let before = [(1, (0., 0.)), (144, (1512., -800.))];
+        let now = [
+            main,
+            ours_at(144, 1, 1280., -800., 1280., 800.),
+            ours_at(145, 2, 1280., -1600., 1280., 800.),
+        ];
+        assert_eq!(put_back(&now, &before, 145), vec![]);
+        // Nothing to move: both stay, out of the way and attached.
+        assert_eq!(
+            plan(&now, R),
+            vec![(144, (1280., -800.)), (145, (1280., -1600.))]
+        );
+        for id in [144, 145] {
+            assert!(parked_safely(id, &now, R) && attached(id, &now), "{id}");
+        }
+    }
+
+    #[test]
+    fn displays_macos_moved_for_a_new_one_go_back() {
+        let main = user(1, 0., 0., 1728., 1117.);
+        // The user's monitor and a parked display, both attached before.
+        let before = [
+            (1, (0., 0.)),
+            (2, (1728., 0.)),
+            (144, (4288., -800.)),
+            (146, (4288., -1600.)),
+        ];
+        let now = [
+            main,
+            user(2, 3008., 0., 2560., 1440.),
+            ours_at(144, 1, 5568., -800., 1280., 800.),
+            ours_at(146, 3, 4288., -1600., 1280., 800.),
+            ours_at(145, 2, 1728., 0., 1280., 800.),
+        ];
+        assert_eq!(
+            put_back(&now, &before, 145),
+            vec![(2, (1728., 0.)), (144, (4288., -800.))]
+        );
     }
 
     #[test]
