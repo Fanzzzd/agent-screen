@@ -78,12 +78,14 @@ impl Shell {
         };
         // A give-back that comes late, or after another app came to the
         // front since, as the user's click does, is dropped: `previous` is
-        // stale by then (`launch_front::return_front_stale`).
+        // stale by then. `previous` itself in front is the give-back taking
+        // hold, which goes on (`launch_front::return_front_stale`).
         let stale = move || {
             agent_screen_model::launch_front::return_front_stale(
                 at,
                 std::time::Instant::now(),
                 pid,
+                previous,
                 crate::mac::input::server_front(),
             ) || crate::mac::catch::user_brought_forward(pid, at)
         };

@@ -17,6 +17,15 @@ use std::time::{Duration, Instant};
 /// type the ANSI `]` key types `[` and `[` types `@`.
 const ANSI_KEYBOARD: i64 = 40;
 
+/// Test builds in the e2e instance with `AGENTSCREEN_TEST_FOCUS_READ=fail`
+/// take every key-window read before input for one that timed out, as on a
+/// busy app (`shared_app::focus_record_needed`).
+fn focus_read_fails_test() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("AGENTSCREEN_TEST_FOCUS_READ").as_deref() == Ok("fail")
+        && std::env::var("AGENTSCREEN_INSTANCE").as_deref() == Ok("e2e")
+}
+
 impl Worker {
     /// Make `target` the window keys go to, without raising it.
     ///
@@ -48,8 +57,8 @@ impl Worker {
             return;
         }
         let read = crate::mac::ax::read_focused_window_id(target.pid);
-        let answered = read.is_ok();
-        let before = read.ok().flatten();
+        let answered = read.is_ok() && !focus_read_fails_test();
+        let before = read.ok().flatten().filter(|_| answered);
         if stopped() {
             return;
         }
