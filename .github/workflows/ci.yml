@@ -48,8 +48,12 @@ jobs:
         run: .github/scripts/check-architecture.py
       - name: Do the architecture rules hold?
         run: .github/scripts/test-architecture.sh
+      - name: Do the ratchet comparison rules hold?
+        run: .github/scripts/test-ratchets-shrink.sh
       # Ratchets only shrink: a pull request may lower a budget, never add
-      # an entry or raise one, compared with the branch it merges into.
+      # an entry or raise one, compared with the branch it merges into. A
+      # ratchet the base doesn't have yet is skipped, so the pull request
+      # that adds it passes.
       - name: Do the ratchets only shrink?
         if: github.event_name == 'pull_request'
         env:
@@ -57,15 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$BASE_REF"
-          base="$(mktemp -d)"
-          git show "FETCH_HEAD:.github/scripts/file-lines-ratchet.txt" > "$base/file-lines.txt"
-          .github/scripts/check-file-lines.py --base-ratchet "$base/file-lines.txt"
-          if git show "FETCH_HEAD:.config/lint-ratchet.txt" > "$base/lint.txt" 2>/dev/null; then
-            .github/scripts/check-lint-ratchet.py --base-ratchet "$base/lint.txt" --base-only
-          fi
-          if git show "FETCH_HEAD:.config/architecture-ratchet.txt" > "$base/architecture.txt" 2>/dev/null; then
-            .github/scripts/check-architecture.py --base-ratchet "$base/architecture.txt"
-          fi
+          .github/scripts/check-ratchets-shrink.sh FETCH_HEAD
       - name: Do shell scripts pass ShellCheck?
         run: shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh
       # Workflows are code with secrets: actionlint checks their syntax,
