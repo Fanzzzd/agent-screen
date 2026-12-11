@@ -26,7 +26,7 @@ jobs:
       # Pushed with a deploy key, the release branch runs CI like any push,
       # and its checks show on the pull request; a push with GITHUB_TOKEN
       # starts no workflows.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0  # zizmor: ignore[artipacked] this job pushes with the persisted credentials
         with:
           fetch-depth: 0
           ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}

@@ -1,7 +1,7 @@
 //! Recording library and AVPlayer controls. Pointer replay is visual only.
 
 use super::theme::{self, Theme};
-use super::{pointer, setup};
+use super::{kit, pointer};
 use crate::i18n::t;
 use crate::mac::{playback, recording};
 use agent_screen_model::recording_playback::{
@@ -329,7 +329,7 @@ impl Recordings {
 
     fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let weak = cx.entity().downgrade();
-        let refresh = setup::button(
+        let refresh = kit::click_button(
             "refresh-recordings",
             if self.loading_library {
                 t("Refreshing…", "正在刷新…")
@@ -370,9 +370,9 @@ impl Recordings {
                     .cursor_pointer()
                     .tooltip({
                         let name = video.name.clone();
-                        move |_, cx| super::shell::hint(name.clone(), cx)
+                        move |_, cx| kit::hint(name.clone(), cx)
                     })
-                    .tooltip_show_delay(super::shell::HINT_DELAY)
+                    .tooltip_show_delay(kit::HINT_DELAY)
                     .flex()
                     .flex_col()
                     .gap(px(2.))
@@ -539,7 +539,7 @@ impl Recordings {
 
     fn render_controls(&self, shown: f64, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
         let weak = cx.entity().downgrade();
-        let play = setup::button(
+        let play = kit::click_button(
             "play-recording",
             if self.playing {
                 t("Pause", "暂停")
@@ -557,7 +557,7 @@ impl Recordings {
             },
         );
         let weak = cx.entity().downgrade();
-        let reveal = setup::button(
+        let reveal = kit::click_button(
             "reveal-recording",
             t("Show in Finder", "在访达中显示").into(),
             None,
@@ -582,7 +582,7 @@ impl Recordings {
         } else {
             t("Pointer Unavailable", "无法显示指针").to_string()
         };
-        let toggle = setup::button(
+        let toggle = kit::click_button(
             "recording-pointer",
             pointer_title.into(),
             (self.show_pointer && pointer_enabled).then_some(theme.accent),

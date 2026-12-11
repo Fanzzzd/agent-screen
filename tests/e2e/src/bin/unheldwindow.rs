@@ -1,21 +1,23 @@
-//! A window on an Agent Display no session holds is the user's: place_window
+//! A window on an Agent Display no session holds is the user's: `place_window`
 //! takes it or asks for it on the card, and never sends the agent to the
 //! user (ADR 0017, 2026-12-11). The owner made "Agent Screen 1" with the
-//! Peek plus button and kept WeChat there. Every later place_window answered "its windows
-//! on screen are on Agent Screen 1, which isn't yours. Ask the user to bring
-//! one to their screen", in YOLO too, and the agent reported the window
-//! closed.
+//! Peek plus button and kept `WeChat` there. Every later `place_window`
+//! answered "its windows on screen are on Agent Screen 1, which isn't
+//! yours. Ask the user to bring one to their screen", in YOLO too, and the
+//! agent reported the window closed.
 //!
 //! The script makes a display the way Peek's + does (`debugShow create`),
 //! opens Field on a user stand-in stage, gives it to the user and has Field
 //! move its window onto that display. From a new MCP session:
 //!
-//! - a call naming that display says place_window takes or asks for its
+//! - a call naming that display says `place_window` takes or asks for its
 //!   windows, not that another session has it;
-//! - in Ask, place_window opens the card (the icon counts it), and Hand Over
+//! - in Ask, `place_window` opens the card (the icon counts it), and Hand Over
 //!   moves the window as a Handover;
 //! - ending the display sends the window back to the display it came from;
-//! - in YOLO, place_window takes it at once as the mode's Handover.
+//! - in YOLO, `place_window` takes it at once as the mode's Handover.
+//!
+//! Run it:
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e unheldwindow
 //!
@@ -36,7 +38,11 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        check(
+            "runs on the e2e instance",
+            false,
+            "run with AGENTSCREEN_INSTANCE=e2e",
+        );
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -46,7 +52,9 @@ fn main() -> ExitCode {
         let mut pid = None;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&mut pid));
         if let Ok(control) = Control::connect() {
-            let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
+            control
+                .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                .ok();
         }
         if let Some(pid) = pid {
             sh_lenient("/bin/kill", &["-TERM", &pid.to_string()]);
@@ -89,15 +97,17 @@ fn on(pid: u64, window: u64, id: u64) -> Result<bool> {
     let [x, y, w, h] = bounds[..] else {
         anyhow::bail!("no bounds for display {id}");
     };
-    Ok(windows_of(pid as u32).iter().any(|f| {
-        let (mx, my) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
-        f.id == window && mx >= x && mx < x + w && my >= y && my < y + h
-    }))
+    Ok(windows_of(u32::try_from(pid).unwrap_or(u32::MAX))
+        .iter()
+        .any(|f| {
+            let (mx, my) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
+            f.id == window && mx >= x && mx < x + w && my >= y && my < y + h
+        }))
 }
 
 fn wait_on(pid: u64, window: u64, id: u64, ms: u64) -> Result<bool> {
     let start = Instant::now();
-    while start.elapsed().as_millis() < ms as u128 {
+    while start.elapsed().as_millis() < u128::from(ms) {
         if on(pid, window, id)? {
             return Ok(true);
         }
@@ -144,7 +154,7 @@ fn test(field_pid: &mut Option<u64>) -> Result<()> {
     check(
         "Field's window is on the display no session holds",
         wait_on(pid, window, unheld, 3000)?,
-        format!("{:?}", windows_of(pid as u32)),
+        format!("{:?}", windows_of(u32::try_from(pid).unwrap_or(u32::MAX))),
     );
 
     let client = McpClient::start(&[])?;
@@ -193,7 +203,7 @@ fn test(field_pid: &mut Option<u64>) -> Result<()> {
     check(
         "the window goes back to the display it came from",
         wait_on(pid, window, unheld, 5000)?,
-        format!("{:?}", windows_of(pid as u32)),
+        format!("{:?}", windows_of(u32::try_from(pid).unwrap_or(u32::MAX))),
     );
 
     sign_step("YOLO takes it at once / YOLO 立即取用");
@@ -225,7 +235,7 @@ fn test(field_pid: &mut Option<u64>) -> Result<()> {
     check(
         "it is on the agent's display",
         wait_on(pid, window, id, 3000)?,
-        format!("{:?}", windows_of(pid as u32)),
+        format!("{:?}", windows_of(u32::try_from(pid).unwrap_or(u32::MAX))),
     );
     stage.call("debugShow", json!({ "surface": "autonomy-ask" }))?;
     sh_lenient("/bin/kill", &["-TERM", &pid.to_string()]);

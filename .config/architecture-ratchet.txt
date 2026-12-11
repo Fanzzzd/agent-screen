@@ -1,0 +1,24 @@
+# Decreasing architecture ratchet, checked by .github/scripts/check-architecture.py.
+# Format: <count> <from>-><to> <repo_relative_path>
+#
+# Each entry counts `crate::<to>` references in a file of module <from>
+# that the layering forbids. Never add entries or raise a count; after
+# removing references, run the script with --tighten.
+2 control->ui apps/macos/src/control/agent/access/mod.rs
+3 control->ui apps/macos/src/control/agent/displays/changes.rs
+1 control->ui apps/macos/src/control/agent/input/keyboard_borrow.rs
+2 control->ui apps/macos/src/control/agent/mod.rs
+5 control->ui apps/macos/src/control/agent/takeover.rs
+20 control->ui apps/macos/src/control/debug/inspection.rs
+6 control->ui apps/macos/src/control/debug/mod.rs
+2 control->ui apps/macos/src/control/debug/phone.rs
+14 control->ui apps/macos/src/control/debug/surfaces.rs
+8 control->ui apps/macos/src/control/debug/windows_debug.rs
+2 control->ui apps/macos/src/control/debug_visual.rs
+1 control->ui apps/macos/src/control/shared_app/actions_pointer.rs
+9 core->control apps/macos/src/core/lifecycle.rs
+2 core->control apps/macos/src/core/repark.rs
+3 core->ui apps/macos/src/core/handover.rs
+1 mac->control apps/macos/src/mac/catch/mod.rs
+1 mac->control apps/macos/src/mac/native/monitors.rs
+1 mac->core apps/macos/src/mac/display/mod.rs

@@ -1,11 +1,11 @@
-//! launch_app of a running app with no window open leaves the user's
+//! `launch_app` of a running app with no window open leaves the user's
 //! front app in front, also when the app activates itself as it shows
 //! the new window, as Finder's New Finder Window does. Before the fix,
 //! Finder stayed the active app after the launch and the user's typing
-//! went to it. Field starts outside launch_app with its window closed;
+//! went to it. Field starts outside `launch_app` with its window closed;
 //! its File > New Window activates Field, then shows a window titled
 //! "Field new". `probe fronts` lists every app that comes to the front
-//! meanwhile, as NSWorkspace reports it. macOS reports an activation only
+//! meanwhile, as `NSWorkspace` reports it. macOS reports an activation only
 //! once it happened, so Field may hold the front for a few ms; the check
 //! allows 300.
 //!
@@ -29,7 +29,11 @@ const LONGEST_MS: u128 = 300;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        check(
+            "runs on the e2e instance",
+            false,
+            "run with AGENTSCREEN_INSTANCE=e2e",
+        );
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -93,17 +97,23 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
     // Field may also activate itself late: watch a while longer.
     sleep_ms(4000);
     let ended_at = now_ms();
-    let _ = std::process::Command::new("/bin/kill")
+    std::process::Command::new("/bin/kill")
         .arg(watch.id().to_string())
-        .status();
+        .status()
+        .ok();
     let output = String::from_utf8_lossy(&watch.wait_with_output()?.stdout).to_string();
     let seen = fronts(&output);
-    for (at, pid, name) in &seen {
-        println!(
-            "  front at {:+} ms after launch_app: {name} ({pid})",
-            *at as i128 - launched_at as i128
-        );
-    }
+    let fronts_seen: Vec<String> = seen
+        .iter()
+        .map(|(at, pid, name)| {
+            let after = if *at >= launched_at {
+                format!("+{}", at - launched_at)
+            } else {
+                format!("-{}", launched_at - at)
+            };
+            format!("{name} ({pid}) at {after} ms")
+        })
+        .collect();
     check(
         "launch_app answers with Field's new window",
         !launched.is_error && launched.text().contains("Field new"),
@@ -127,7 +137,11 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
     check(
         "Field activated itself as its window showed",
         seen.iter().any(|f| f.2 == "Field"),
-        format!("{} front changes", seen.len()),
+        format!(
+            "{} front changes after launch_app: {}",
+            seen.len(),
+            fronts_seen.join(", ")
+        ),
     );
     check(
         "the user's front app is in front again at once and stays",
@@ -139,14 +153,14 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
     Ok(())
 }
 
-/// Start Field outside launch_app with its window closed and a New Window
+/// Start Field outside `launch_app` with its window closed and a New Window
 /// item that activates it: its pid and the file its state ("minimized
 /// hidden visible") goes to.
 fn start_field() -> Result<(u64, PathBuf)> {
     let marker = format!("--launchfront-{}", std::process::id());
     let out_file = out().join("launchfront.txt");
     let state = out_file.with_extension("txt.away");
-    let _ = std::fs::remove_file(&state);
+    std::fs::remove_file(&state).ok();
     let mut args: Vec<String> = ["-n", "-g", "-j"].map(String::from).to_vec();
     for e in [
         "FIELD_AWAY=close".to_string(),

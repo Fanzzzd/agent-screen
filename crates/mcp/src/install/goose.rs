@@ -500,7 +500,7 @@ pub fn without_entry(text: &str, exe: &str) -> Result<String, String> {
     if extensions(&doc)?.is_none_or(|e| e.get(&key(name)).is_none()) {
         return Ok(text.to_string());
     }
-    let mut expected = doc.clone();
+    let mut expected = doc;
     if let Yaml::Hash(root) = &mut expected
         && let Some(Yaml::Hash(exts)) = root.get_mut(&key("extensions"))
     {

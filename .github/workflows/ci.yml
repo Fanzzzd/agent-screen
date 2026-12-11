@@ -26,15 +26,59 @@ jobs:
     name: Linux checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           # The changeset reminder compares a push with the commit before.
           fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
 
       # rust-toolchain.toml pins the version; rustup installs it on first use.
       - run: rustup show active-toolchain
       - run: cargo fmt --all --check
+      - name: Does every source file stay within the 800-line limit?
+        run: .github/scripts/check-file-lines.py
+      - name: Do the source file line-limit rules hold?
+        run: .github/scripts/test-file-lines.sh
+      - name: Do the lint ratchet rules hold?
+        run: .github/scripts/test-lint-ratchet.sh
+      - name: Do crates and app modules keep their layers?
+        run: .github/scripts/check-architecture.py
+      - name: Do the architecture rules hold?
+        run: .github/scripts/test-architecture.sh
+      - name: Do the ratchet comparison rules hold?
+        run: .github/scripts/test-ratchets-shrink.sh
+      # Ratchets only shrink: a pull request may lower a budget, never add
+      # an entry or raise one, compared with the branch it merges into. A
+      # ratchet the base doesn't have yet is skipped, so the pull request
+      # that adds it passes.
+      - name: Do the ratchets only shrink?
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          .github/scripts/check-ratchets-shrink.sh FETCH_HEAD
+      - name: Do shell scripts pass ShellCheck?
+        run: shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh
+      # Workflows are code with secrets: actionlint checks their syntax,
+      # expressions and run scripts; zizmor audits them for injection,
+      # credential and permission mistakes, as uv's CI does.
+      - name: Do the workflows pass actionlint?
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+      - name: Install zizmor
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: zizmor
+      - name: Do the workflows pass zizmor's security audit?
+        run: zizmor --offline .github/workflows
+      - name: Are source and documentation files free of typos?
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+        with:
+          config: .config/typos.toml
 
       # knope's single [package] is named default. Any other key leaves the
       # change out of the release without an error (0.1.18 and 0.1.19 lost
@@ -118,14 +162,20 @@ jobs:
           done
       # The model and store crates hold no macOS calls (CLAUDE.md); a
       # Linux build keeps it that way.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Rust CI tools
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny,cargo-shear,nextest
+      - name: Do dependency licenses, sources and bans hold?
+        run: cargo deny --config .cargo/deny.toml check licenses sources bans
+      - name: Are there any unused Cargo dependencies?
+        run: cargo shear --locked --deny-warnings
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3  # zizmor: ignore[cache-poisoning] only main saves; pull requests and the release branch only restore
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p agent-screen-model --all-targets --locked -- -D warnings
-      - run: cargo test -p agent-screen-model --locked
-      # The store and its seals have no macOS calls either.
-      - run: cargo clippy -p agent-screen-store --all-targets --locked -- -D warnings
-      - run: cargo test -p agent-screen-store --locked
+      - run: cargo clippy -p agent-screen-model -p agent-screen-store --all-targets --locked -- -D warnings
+      - run: cargo nextest run -p agent-screen-model -p agent-screen-store --locked
+      - run: cargo test --doc -p agent-screen-model -p agent-screen-store --locked
 
   # One macOS job per pull request: each extra one is another chance that
   # no runner takes it. The job id stays `rust` so the cache key does too.
@@ -136,8 +186,12 @@ jobs:
     runs-on: macos-26
     # A warm run takes 3 minutes, a cold one 18.
     timeout-minutes: 40
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       # Build for the macOS that Info.plist says the app needs, as
       # bundle.sh does. Unset, rustc writes minos 11.0 and the cc crate
       # builds the native shims for the runner's SDK (26.5).
@@ -155,12 +209,21 @@ jobs:
           done
       # Only main saves: the repository's 10 GB of cache held pull request
       # caches that pushed main's out. release.yml restores this one too.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3  # zizmor: ignore[cache-poisoning] only main saves; pull requests and the release branch only restore
         with:
           shared-key: rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install nextest
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: nextest
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      # The stricter lints the code is migrating to: per-file counts may
+      # only fall (.config/lint-ratchet.txt).
+      - name: Do ratcheted lints stay within their budgets?
+        run: .github/scripts/check-lint-ratchet.py
+      - run: cargo nextest run --workspace --locked
+      - run: cargo test --doc --workspace --locked
       # The app says it needs macOS 15. It builds only with the macOS 26
       # SDK, so build the release binary here and start it on 15 below, as
       # release.sh builds it. Pushes only: a pull request's merge runs it.

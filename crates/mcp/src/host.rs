@@ -162,26 +162,17 @@ impl ServerHandler for Host {
                 name: Some(info.name),
                 version: Some(info.version),
             });
-            let (github, sender) = (crate::report::GitHub::new(), crate::report::sender());
-            let mut diagnostics = crate::diagnostics::collect(
-                crate::diagnostics::Collector::Mcp,
-                env!("CARGO_PKG_VERSION"),
-            )
-            .await
-            .to_json();
-            diagnostics["pipe"] = self.pipe_report();
             let ct = context.ct.clone();
-            let run = crate::report::run(
+            let result = match tools::report_issue(
                 &args,
                 &session,
                 &self.control,
                 client.unwrap_or_default(),
-                diagnostics,
-                &github,
-                sender.as_ref(),
+                self.pipe_report(),
                 Box::pin(async move { ct.cancelled().await }),
-            );
-            let result = match control::SESSION_KEY.scope(session.key.clone(), run).await {
+            )
+            .await
+            {
                 Ok(object) => json!({
                     "content": [text(object.to_string())],
                     "structuredContent": object

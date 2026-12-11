@@ -312,7 +312,7 @@ impl ArmedLead {
         if elapsed >= lead {
             None
         } else {
-            Some(lead - elapsed)
+            Some(lead.saturating_sub(elapsed))
         }
     }
 }

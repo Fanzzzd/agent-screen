@@ -26,8 +26,9 @@ on:
         type: boolean
         default: true
 
+# Read-only by default; each job that publishes asks for write itself.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   decide:
@@ -44,6 +45,8 @@ jobs:
       next: ${{ steps.decide.outputs.next }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Does main need a new nightly?
         id: decide
         env:
@@ -104,6 +107,8 @@ jobs:
           echo "Nightly $version from $sha (build: $build)"
 
   build:
+    permissions:
+      contents: write
     needs: decide
     if: needs.decide.outputs.build == 'true'
     runs-on: macos-26
@@ -114,6 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           ref: ${{ needs.decide.outputs.sha }}
 
       - name: Check the release credentials
@@ -212,6 +218,8 @@ jobs:
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
 
   publish:
+    permissions:
+      contents: write
     needs: [decide, build]
     runs-on: ubuntu-latest
     environment: release
@@ -222,7 +230,7 @@ jobs:
       cancel-in-progress: false
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0  # zizmor: ignore[artipacked] this job pushes with the persisted credentials
         with:
           # History and tags, for the log since the last release.
           fetch-depth: 0

@@ -4,9 +4,10 @@
 use super::widgets::{self, Frame};
 use super::{Blocks, Setup, running_version};
 use crate::i18n::t;
+use crate::ui::cards::update;
+use crate::ui::kit::key_button;
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
-use crate::ui::update_card;
 use agent_screen_model::settings::Confirm;
 use agent_screen_model::update::Channel;
 use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, img, px};
@@ -52,7 +53,7 @@ impl Setup {
                     theme.label,
                 )
                 .action(
-                    widgets::key_button(
+                    key_button(
                         "setup-update-restart",
                         t("Restart to Update…", "重启以更新…"),
                         Some(theme.accent),
@@ -63,7 +64,7 @@ impl Setup {
                 );
         } else if self.update.available {
             row = row.action(
-                widgets::key_button(
+                key_button(
                     "setup-update-check",
                     t("Check for Updates…", "检查更新…"),
                     None,
@@ -85,7 +86,7 @@ impl Setup {
                 "setup-update-restart",
                 theme.orange,
                 t("Restart to Update?", "重启以更新？"),
-                update_card::warning(self.update.agents_using.max(1)),
+                update::warning(self.update.agents_using.max(1)),
                 t("Restart Anyway", "仍然重启"),
                 true,
                 theme,

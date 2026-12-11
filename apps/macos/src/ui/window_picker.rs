@@ -6,6 +6,7 @@
 //! the selection, Return picks, Escape closes. A click anywhere else
 //! closes it (`agent_screen_model::give_list`).
 
+use super::kit;
 use super::reply_field::{ReplyEvent, ReplyField};
 use super::shell::{Shell, tell};
 use super::theme::{self, Theme};
@@ -347,8 +348,8 @@ impl WindowPicker {
                 .on_click(cx.listener(move |picker, _, _, cx| picker.pick(at, cx)))
             })
             .when_some(why, |d, why| {
-                d.tooltip(move |_, cx| super::shell::hint(why, cx))
-                    .tooltip_show_delay(super::shell::HINT_DELAY)
+                d.tooltip(move |_, cx| kit::hint(why, cx))
+                    .tooltip_show_delay(kit::HINT_DELAY)
             })
             .into_any_element()
     }

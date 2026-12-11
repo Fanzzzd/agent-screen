@@ -1,0 +1,372 @@
+use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, touched};
+use crate::model::WindowTarget;
+use agent_screen_model::app_turn::What;
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::CGEvent;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
+
+/// The pointer, front app and its focused window at grant start, to put
+/// back when it ends normally.
+#[derive(Clone, Copy, Debug)]
+pub struct Saved {
+    pub pointer: (f64, f64),
+    pub front: Option<i32>,
+    /// The front app's focused window. A loan in the same app, as the
+    /// agent's Chrome window beside the user's, makes its own window main,
+    /// and the user's typing would go there.
+    pub window: Option<u32>,
+    /// Its main window, which differs when a panel has focus: a panel
+    /// can't become main, and the document window it serves must.
+    pub main: Option<u32>,
+}
+
+pub fn save() -> Saved {
+    let pointer = CGEvent::new(None)
+        .map(|e| CGEvent::location(Some(&e)))
+        .map_or((0.0, 0.0), |p| (p.x, p.y));
+    let front = crate::mac::app::frontmost_pid();
+    let theirs = front.filter(|&p| p != std::process::id() as i32);
+    let window = theirs.and_then(crate::mac::ax::focused_window_id);
+    let main = theirs.and_then(|pid| {
+        let app = crate::mac::ax::application(pid);
+        unsafe { app.set_messaging_timeout(0.1) };
+        crate::mac::ax::window_id(&*crate::mac::ax::element_attribute(&app, "AXMainWindow")?)
+    });
+    Saved {
+        pointer,
+        front,
+        window,
+        main,
+    }
+}
+
+/// After the front app changes back, before held keys go out to it.
+const REPLAY_SETTLE: Duration = Duration::from_millis(200);
+
+/// Put the pointer and front app back. Not after the user took control:
+/// that would undo what they just did.
+pub fn restore(saved: Saved) {
+    restore_with(saved, touched);
+}
+
+/// Put them back after a grant the Autonomy Mode opened, touched or not:
+/// the user's touch ended it, and their held input goes out once their
+/// pointer, front app and window are back (ADR 0025). Whether their
+/// focused window is key again: their app in front, and that window
+/// focused in it. Without both, the held key downs are dropped.
+pub fn restore_by_mode(saved: Saved) -> bool {
+    let before = crate::mac::app::frontmost_pid();
+    restore_with(saved, || false);
+    let Some(front) = saved.front else {
+        return true;
+    };
+    // Agent Screen's own window, as its Settings, was in front: the loan
+    // left its app there, so Agent Screen comes back itself.
+    if front == std::process::id() as i32 {
+        crate::mac::ime::return_front_unless(front, || false);
+    }
+    // macOS names the app front before its window is key again; a text
+    // field that becomes key then puts its caret back, and the first held
+    // keys would land out of order.
+    if before != Some(front) {
+        std::thread::sleep(REPLAY_SETTLE);
+    }
+    agent_screen_model::autonomy::replay_confirmed(
+        front,
+        saved.window,
+        crate::mac::app::frontmost_pid(),
+        saved.window.and(crate::mac::ax::focused_window_id(front)),
+    )
+}
+
+/// Whether `saved`'s front app and focused window are still in front, so
+/// what an armed hold kept may go out with nothing put back: the grant
+/// ended before any loan moved them (#342).
+pub fn still_front(saved: Saved) -> bool {
+    let Some(front) = saved.front else {
+        return false;
+    };
+    agent_screen_model::autonomy::replay_confirmed(
+        front,
+        saved.window,
+        crate::mac::app::frontmost_pid(),
+        saved.window.and(crate::mac::ax::focused_window_id(front)),
+    )
+}
+
+/// The current global cursor position in top-left display points.
+pub fn cursor_location() -> Option<(f64, f64)> {
+    CGEvent::new(None).map(|e| {
+        let p = CGEvent::location(Some(&e));
+        (p.x, p.y)
+    })
+}
+
+fn restore_with(saved: Saved, touched: fn() -> bool) {
+    let now = CGEvent::new(None).map(|e| CGEvent::location(Some(&e)));
+    log::info!(
+        "input queue: restoring the pointer and front app; pointer at {:?}",
+        now.map(|p| (p.x, p.y))
+    );
+    if touched() {
+        return;
+    }
+    unsafe {
+        CGWarpMouseCursorPosition(CGPoint::new(saved.pointer.0, saved.pointer.1));
+        CGAssociateMouseAndMouseCursorPosition(true);
+    }
+    if !touched()
+        && let Some(front) = saved.front.filter(|&p| p != std::process::id() as i32)
+    {
+        // Their windows first, so the app comes forward with them main
+        // and focused, and their keys go back there. The main window, then
+        // a focused panel apart from it, which can't become main but can
+        // take focus.
+        let target = |window_id| WindowTarget {
+            pid: front,
+            window_id,
+        };
+        if let Some(main) = saved.main
+            && !crate::mac::ax::make_main(target(main))
+        {
+            log::info!("input queue: window {main} could not be made main again");
+        }
+        if let Some(focused) = saved.window.filter(|&w| Some(w) != saved.main) {
+            let focused_again = crate::mac::ax::window_element(target(focused)).is_some_and(|w| {
+                crate::mac::ax::set_attribute(
+                    &w,
+                    "AXFocused",
+                    objc2_core_foundation::CFBoolean::new(true),
+                ) || crate::mac::ax::set_attribute(
+                    &w,
+                    "AXMain",
+                    objc2_core_foundation::CFBoolean::new(true),
+                )
+            });
+            if !focused_again {
+                log::info!("input queue: window {focused} could not be focused again");
+            }
+        }
+        // Some apps take AXFrontmost and stay behind, as Dia did behind
+        // the loan's app; the user's touch stops the wait.
+        crate::mac::ime::return_front_unless(front, touched);
+    }
+}
+
+/// While AeroSpace runs: how long after a loan's AX writes it keeps
+/// touching the claim file, and how long the window must then keep its
+/// frame before anything is pressed.
+const TOUCHING: Duration = Duration::from_millis(500);
+
+const SETTLED: Duration = Duration::from_millis(300);
+
+/// How long a loan waits for all that before it gives up.
+const SETTLE_LIMIT: Duration = Duration::from_millis(1500);
+
+/// Whether `target`'s app is in front with `target` (or the host window of a
+/// modal sheet `target`) its main window.
+fn already_forward(target: WindowTarget) -> bool {
+    if crate::mac::app::frontmost_pid() != Some(target.pid) {
+        return false;
+    }
+    let app = crate::mac::ax::application(target.pid);
+    unsafe { app.set_messaging_timeout(0.1) };
+    let Some(main_id) = crate::mac::ax::element_attribute(&app, "AXMainWindow")
+        .and_then(|w| crate::mac::ax::window_id(&w))
+    else {
+        return false;
+    };
+    main_id == target.window_id
+        || crate::mac::ax::host_window_element(target)
+            .and_then(|w| crate::mac::ax::window_id(&w))
+            .is_some_and(|host_id| host_id == main_id)
+}
+
+fn write_main(target: WindowTarget) {
+    let key = objc2_core_foundation::CFString::from_static_str("AXMain");
+    let yes = objc2_core_foundation::CFBoolean::new(true);
+    if let Some(window) = crate::mac::ax::host_window_element(target) {
+        unsafe { window.set_attribute_value(&key, yes) };
+    }
+}
+
+fn write_front(pid: i32) {
+    crate::mac::catch::note_ours(pid);
+    let key = objc2_core_foundation::CFString::from_static_str("AXFrontmost");
+    let yes = objc2_core_foundation::CFBoolean::new(true);
+    unsafe { crate::mac::ax::application(pid).set_attribute_value(&key, yes) };
+}
+
+/// Make the loan's window main and its app frontmost, and keep the window
+/// where it was. The caller holds the process's input gate, so the writes
+/// here skip it. `go` says the loan may go on.
+///
+/// The AX writes focus this window only: NSRunningApplication activation
+/// can make a window manager bring the app onto the user's workspace. Even
+/// so, AeroSpace refreshes when an app activates, and that refresh lays
+/// out the user's workspaces before it reads the claim file. An app it has
+/// never seen in front, such as an accessory app, gets its focused window
+/// filed in the user's focused workspace there, and laid out on their
+/// screen before AeroSpace lets go of it as claimed (issue #121). Touching
+/// the claim file starts a refresh that reads the claims first, and that
+/// one replaces the refresh for the activation. If the window moves all
+/// the same, it goes back to where it was before anything is pressed;
+/// claimed, AeroSpace leaves it alone from then on.
+///
+/// Some apps take the AXFrontmost write and stay behind, as Dia does
+/// (issue #255). After 200 ms the loan activates such an app through
+/// NSRunningApplication, with the loan's window already main, and touches
+/// the claim file again for that activation.
+///
+/// A window already main in the app in front, as after an earlier loan of
+/// the same grant, needs none of this: nothing activates, so no window
+/// manager lays anything out.
+pub fn come_forward(target: WindowTarget, go: impl Fn() -> bool) -> Result<(), &'static str> {
+    use agent_screen_model::real_click::{ForwardStep, forward_step};
+    if already_forward(target) {
+        return if go() {
+            Ok(())
+        } else {
+            Err("the approval ended before anything was pressed")
+        };
+    }
+    let home = crate::mac::cg::window_bounds(target.window_id);
+    let aerospace = crate::mac::app::is_running("bobko.aerospace");
+    let element = crate::mac::ax::window_element(target);
+    write_main(target);
+    write_front(target.pid);
+    let asked = std::time::Instant::now();
+    let mut still = asked;
+    // From the last request to come forward: the AX write, then an
+    // activation if the app took the write and stayed behind.
+    let mut since = asked;
+    let mut activated = false;
+    loop {
+        if !go() {
+            return Err("the approval ended before anything was pressed");
+        }
+        if aerospace && since.elapsed() < TOUCHING {
+            crate::mac::claims::touch();
+        }
+        if crate::mac::app::frontmost_pid() != Some(target.pid) {
+            match forward_step(asked.elapsed(), activated) {
+                ForwardStep::Wait => {}
+                ForwardStep::Activate => {
+                    // Dia takes AXFrontmost and stays behind (#255). AXMain
+                    // came first, so the activation brings the agent's
+                    // window, not one of the user's.
+                    activated = true;
+                    since = std::time::Instant::now();
+                    log::info!(
+                        "input queue: pid {} ignored AXFrontmost; activating it",
+                        target.pid
+                    );
+                    if !crate::mac::app::activate(target.pid) {
+                        return Err("macOS refused to bring the app to the front");
+                    }
+                }
+                ForwardStep::GiveUp => {
+                    return Err("the app didn't come to the front");
+                }
+            }
+        } else if !aerospace {
+            return Ok(());
+        } else if let Some(home) = home
+            && crate::mac::cg::window_bounds(target.window_id) != Some(home)
+        {
+            log::info!(
+                "input queue: window {} moved as its app came forward; putting it back",
+                target.window_id
+            );
+            if !element
+                .as_ref()
+                .is_some_and(|w| crate::mac::ax::set_frame_holding_gate(w, home))
+            {
+                return Err("the window moved off the Agent Display and couldn't be put back");
+            }
+            still = std::time::Instant::now();
+        } else if since.elapsed() >= TOUCHING && still.elapsed() >= SETTLED {
+            return Ok(());
+        }
+        if since.elapsed() > SETTLE_LIMIT {
+            return Err("a window manager kept moving the window off the Agent Display");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A loan's focus step alone, for `debugLoanFocus`: whether the window
+/// moved while its app came forward, whether it was back once the step
+/// returned and stayed for `watch`, and whether other windows moved. The
+/// app that was in front comes back afterwards. Refused, with nothing
+/// sent, when another display kept its App Turn.
+pub fn debug_forward(
+    target: WindowTarget,
+    watch: Duration,
+) -> Result<serde_json::Value, &'static str> {
+    let Ok(_turn) = crate::mac::app_turn::hold(target.pid, 0, What::Loan) else {
+        return Err("another Agent Display kept sending input to the app; nothing was sent");
+    };
+    let before = crate::mac::cg::window_bounds(target.window_id);
+    let others = |frames: Vec<(u32, i64, crate::model::Rect)>| {
+        frames
+            .into_iter()
+            .filter(|(id, layer, _)| *layer == 0 && *id != target.window_id)
+            .map(|(id, _, frame)| (id, frame))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let others_before = others(crate::mac::cg::on_screen_frames());
+    let front = crate::mac::app::frontmost_pid();
+    let start = std::time::Instant::now();
+    let moved = std::sync::Mutex::new((None::<u64>, 0_u32));
+    let watcher = std::sync::atomic::AtomicBool::new(true);
+    let (came, ready_at, moved_after) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut away = false;
+            while watcher.load(Ordering::Relaxed) {
+                let off = crate::mac::cg::window_bounds(target.window_id) != before;
+                if off && !away {
+                    let mut m = moved.lock().unwrap();
+                    m.0.get_or_insert(start.elapsed().as_millis() as u64);
+                    m.1 += 1;
+                }
+                away = off;
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let came = come_forward(target, || true);
+        let ready_at = start.elapsed().as_millis() as u64;
+        let mut moved_after = None;
+        while start.elapsed() < watch {
+            if moved_after.is_none() && crate::mac::cg::window_bounds(target.window_id) != before {
+                moved_after = Some(start.elapsed().as_millis() as u64);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        watcher.store(false, Ordering::Relaxed);
+        (came, ready_at, moved_after)
+    });
+    let after = crate::mac::cg::window_bounds(target.window_id);
+    let mut others_after = others(crate::mac::cg::on_screen_frames());
+    let changed: Vec<u32> = others_before
+        .iter()
+        .filter(|(id, frame)| others_after.remove(*id).is_some_and(|f| f != **frame))
+        .map(|(id, _)| *id)
+        .collect();
+    if let Some(front) = front.filter(|&p| p != target.pid) {
+        write_front(front);
+    }
+    let (moved_at, trips) = *moved.lock().unwrap();
+    Ok(serde_json::json!({
+        "before": before.map(|r| [r.x, r.y, r.width, r.height]),
+        "after": after.map(|r| [r.x, r.y, r.width, r.height]),
+        "came": came.err(),
+        "readyAtMs": ready_at,
+        "movedAtMs": moved_at,
+        "trips": trips,
+        "movedAfterReadyMs": moved_after,
+        "othersChanged": changed,
+    }))
+}

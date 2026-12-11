@@ -112,7 +112,7 @@ impl Pipe {
             let line = self
                 .lines
                 .recv_timeout(Duration::from_secs(10))
-                .unwrap_or_else(|_| panic!("no reply to {method}"));
+                .expect("expected reply before timeout");
             let reply: Value = serde_json::from_str(&line).unwrap();
             if reply["id"] == id {
                 return reply;
@@ -124,7 +124,7 @@ impl Pipe {
         let listed = self.request("tools/list", json!({}));
         let names = listed["result"]["tools"]
             .as_array()
-            .unwrap_or_else(|| panic!("no tools: {listed}"))
+            .expect("tools/list reply missing tools array")
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
@@ -165,6 +165,10 @@ fn start_app(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Mutex<
                 let mut reader = tokio::io::BufReader::new(reader);
                 let mut first = String::new();
                 reader.read_line(&mut first).await.unwrap();
+                #[expect(
+                    clippy::panic,
+                    reason = "integration test harness fails fast on invalid handshake"
+                )]
                 let FirstLine::Pipe(hello) = pipe::first_line(&first) else {
                     panic!("not a hello: {first}");
                 };

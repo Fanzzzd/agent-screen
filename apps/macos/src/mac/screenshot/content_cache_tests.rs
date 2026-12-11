@@ -1,0 +1,140 @@
+use super::*;
+use std::collections::HashSet;
+use std::sync::Barrier;
+
+fn set(ids: &[u32]) -> HashSet<u32> {
+    ids.iter().copied().collect()
+}
+
+#[test]
+fn content_cache_reuses_entry_when_ids_and_stamp_match() {
+    let cache = ContentCache::new();
+    let mut fetches = 0usize;
+    let a = cache
+        .get_or_fetch(
+            Some(set(&[1, 2])),
+            10,
+            || unreachable!(),
+            || -> Result<usize, ()> {
+                fetches += 1;
+                Ok(fetches)
+            },
+        )
+        .unwrap();
+    let b = cache
+        .get_or_fetch(
+            Some(set(&[1, 2])),
+            10,
+            || unreachable!(),
+            || -> Result<usize, ()> {
+                fetches += 1;
+                Ok(fetches)
+            },
+        )
+        .unwrap();
+    assert_eq!(*a, 1);
+    assert_eq!(*b, 1);
+    assert_eq!(fetches, 1);
+
+    // Changed window id set triggers refresh.
+    let c = cache
+        .get_or_fetch(
+            Some(set(&[1, 2, 3])),
+            10,
+            || unreachable!(),
+            || -> Result<usize, ()> {
+                fetches += 1;
+                Ok(fetches)
+            },
+        )
+        .unwrap();
+    assert_eq!(*c, 2);
+
+    // Changed display stamp triggers refresh even when ids match.
+    let d = cache
+        .get_or_fetch(
+            Some(set(&[1, 2, 3])),
+            11,
+            || unreachable!(),
+            || -> Result<usize, ()> {
+                fetches += 1;
+                Ok(fetches)
+            },
+        )
+        .unwrap();
+    assert_eq!(*d, 3);
+}
+
+#[test]
+fn content_cache_does_not_hold_lock_during_fetch_and_discards_stale_after_forget() {
+    let cache = Arc::new(ContentCache::new());
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+
+    let c1 = Arc::clone(&cache);
+    let e1 = Arc::clone(&entered);
+    let r1 = Arc::clone(&release);
+    let slow = std::thread::spawn(move || {
+        c1.get_or_fetch(
+            Some(set(&[1])),
+            1,
+            || unreachable!(),
+            || -> Result<&'static str, ()> {
+                e1.wait();
+                r1.wait();
+                Ok("stale")
+            },
+        )
+        .unwrap()
+    });
+
+    // Wait until `slow` is inside `fetch()`.
+    entered.wait();
+    // `forget()` and a newer fetch must complete immediately without blocking on `slow`.
+    let start = Instant::now();
+    cache.forget();
+    let fresh = cache
+        .get_or_fetch(
+            Some(set(&[1])),
+            1,
+            || unreachable!(),
+            || -> Result<&'static str, ()> { Ok("fresh") },
+        )
+        .unwrap();
+    assert_eq!(*fresh, "fresh");
+    assert!(start.elapsed() < Duration::from_millis(50));
+
+    // Let `slow` finish; its stale result must not overwrite `"fresh"`.
+    release.wait();
+    assert_eq!(*slow.join().unwrap(), "stale");
+    let after = cache
+        .get_or_fetch(
+            Some(set(&[1])),
+            1,
+            || unreachable!(),
+            || -> Result<&'static str, ()> { Ok("unexpected") },
+        )
+        .unwrap();
+    assert_eq!(*after, "fresh");
+}
+
+#[test]
+fn frames_with_desktop_matches_on_screen_ids_set() {
+    // Both query `OptionOnScreenOnly`, so their sets only differ if a
+    // window opened or closed between the two calls.
+    let from_frames: HashSet<u32> = super::super::cg::on_screen_frames_with_desktop()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    let from_ids = super::super::cg::on_screen_ids();
+    assert!(!from_frames.is_empty());
+    assert!(!from_ids.is_empty());
+    // Overlap should be nearly 100% (allowing at most transient window churn).
+    let overlap = from_frames.intersection(&from_ids).count();
+    assert!(
+        overlap * 10 >= from_ids.len() * 8,
+        "expected high overlap between on_screen_frames_with_desktop ({}) and on_screen_ids ({}), got {overlap}",
+        from_frames.len(),
+        from_ids.len()
+    );
+}

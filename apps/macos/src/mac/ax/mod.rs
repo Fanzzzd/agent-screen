@@ -1,0 +1,79 @@
+//! The Accessibility API: other apps' windows and their element trees.
+
+mod actions;
+mod ffi;
+mod focus;
+mod guarded;
+mod menus;
+mod placement;
+#[cfg(test)]
+mod tests;
+mod text;
+mod tree;
+mod window;
+
+pub use actions::{
+    Action, action_result_if, actions, drag_slider, element_at, on_screen_at,
+    open_in_address_field, perform, perform_if, target_at, try_action, try_action_if,
+};
+pub use ffi::{
+    MIN_READ_TIMEOUT, StringRead, app_flag, application, attribute, element_attribute,
+    elements_attribute, ensure_web_tree, focused_app_pid, is_trusted, pid_of, same, set_attribute,
+    set_attribute_if, set_attribute_result_if, set_enhanced_ui, set_global_timeout, settable,
+    string_attribute, try_element_attribute, try_elements_attribute, try_string_attribute_until,
+    window_id,
+};
+pub use focus::{
+    enclosing_window_id, focused_secure_field, focused_window_id, is_secure_field,
+    is_window_or_sheet_focused,
+};
+pub(crate) use focus::{host_window_id, strict_focused_window_or_sheet_id};
+pub use menus::{
+    NewWindow, cancel_menu_at, dock_app_at, menu_bar_elements, menu_bar_path, menu_items,
+    press_menu_item_at, press_new_window_with, press_reopen_item, submenu,
+};
+pub use placement::{
+    MoveError, ReparkMoveError, lock_shield_error_message, move_all_into, move_element_into,
+    move_element_into_if, move_into, move_into_if, restore_frame, set_frame, set_frame_asked_if,
+    set_frame_holding_gate, set_frame_repark_if, set_window_position,
+};
+pub use text::{
+    MAIN_THREAD_LOOKUPS, editing, focused_text, is_focused_element, select_all, selected_range,
+    set_selected_range_if, text_focus,
+};
+pub use tree::{
+    Page, Snapshot, SnapshotError, in_web_area, page, page_digest, snapshot, web_actions, web_area,
+    web_area_at, web_url,
+};
+pub use window::{
+    QuickWindow, belongs, close, document_path, frame, has_sheet, host_window_element,
+    host_window_target, in_window, is_main, is_minimized, is_minimized_or_fullscreen,
+    is_standard_window, make_main, make_main_if, minimize, on_title_bar, set_minimized,
+    set_minimized_if, set_position, set_size, show_app, show_app_if, window_element,
+    window_is_standard, window_of, window_or_sheet, windows_minimized, windows_minimized_for,
+    windows_quick,
+};
+
+use objc2_application_services::AXUIElement;
+use objc2_core_foundation::CFRetained;
+
+pub type Element = CFRetained<AXUIElement>;
+
+/// An element that can move to another thread: the AX API may be called
+/// from any thread, and its calls block on the target app, so they belong
+/// off the main thread.
+pub struct Sendable(pub Element);
+unsafe impl Send for Sendable {}
+
+impl Sendable {
+    /// The element. A method, so a closure captures the whole Sendable.
+    pub fn get(&self) -> &Element {
+        &self.0
+    }
+
+    pub fn perform(&self, action: &str) -> bool {
+        perform(&self.0, action)
+    }
+}
+
+pub use agent_screen_model::launch::{MenuEntry, file_url_path, pick_new_window};

@@ -546,7 +546,9 @@ fn real_pointer(stage: &Control, client: &McpClient, id: u64, popups: &Fixture) 
         "setup: the stand-in isn't in front"
     );
     let pointer = where_now();
-    let result = real_steps(stage, client, id, popups, &front, &holder, pointer);
+    let result = real_steps(stage, client, id, popups, &front, &holder, pointer)
+        // B4. A search box whose results show only while the app is in front.
+        .and_then(|()| search_steps(stage, client, id, popups, &front, &holder, pointer));
     // Whatever happened, your pointer and front app go back.
     let _ = stage.call("debugShow", json!({ "surface": "autonomy-ask" }));
     let _ = client.tool("input_queue", json!({ "display_id": id, "action": "done" }));
@@ -691,8 +693,34 @@ fn real_steps(
         ),
     );
 
-    // B4. A search box whose results show only while the app is in front:
-    // the agent types before it chooses, and the keys keep the hold.
+    Ok(())
+}
+
+/// B4: the agent types before it chooses, and the keys keep the hold.
+fn search_steps(
+    stage: &Control,
+    client: &McpClient,
+    id: u64,
+    popups: &Fixture,
+    front: &dyn Fn() -> String,
+    holder: &Holder,
+    pointer: (f64, f64),
+) -> Result<()> {
+    let fixture = popups.pid.to_string();
+    let stand_in = holder.pid().to_string();
+    let grant = || {
+        stage
+            .call("debugAutonomy", json!({}))
+            .map(|s| s["grant"].clone())
+            .unwrap_or_default()
+    };
+    let back = || {
+        let at = where_now();
+        front() == stand_in
+            && grant().is_null()
+            && (at.0 - pointer.0).abs() < 1.5
+            && (at.1 - pointer.1).abs() < 1.5
+    };
     stage.call("debugActivity", json!({ "idleMs": 9000 }))?;
     sleep_ms(1200);
     let search = popups.point(client, id, "search", (100.0, 15.0))?;

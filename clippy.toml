@@ -1,0 +1,50 @@
+# Workspace Clippy configuration (aligned with astral-sh/uv and zed-industries/zed).
+# Source-file length (<= 800 lines) is enforced separately by
+# .github/scripts/check-file-lines.py.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+too-many-lines-threshold = 120
+too-many-arguments-threshold = 7
+cognitive-complexity-threshold = 25
+type-complexity-threshold = 250
+
+disallowed-methods = [
+    { path = "serde_json::from_reader", reason = "Parsing from a Reader is much slower than reading into a buffer first; use `serde_json::from_slice` or `serde_json::from_str` instead." },
+]
+
+doc-valid-idents = [
+    "AeroSpace",
+    "AppKit",
+    "ColorSync",
+    "CoreFoundation",
+    "CoreGraphics",
+    "CoreMedia",
+    "CoreVideo",
+    "DevTools",
+    "GPUI",
+    "GitHub",
+    "Homebrew",
+    "ImageIO",
+    "LaunchServices",
+    "NDJSON",
+    "SQLite",
+    "ScreenCaptureKit",
+    "Sidecar",
+    "SkyLight",
+    "UniversalControl",
+    "VideoToolbox",
+    "WeChat",
+    "WeCom",
+    "WeType",
+    "WebDriverAgent",
+    "WindowServer",
+    "YouTube",
+    "iOS",
+    "iPad",
+    "iPhone",
+    "macOS",
+    "..",
+]

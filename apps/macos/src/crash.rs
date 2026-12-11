@@ -298,7 +298,7 @@ pub fn at_launch() {
             pid: own,
             version: agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
             started_ms: now_ms(),
-            boot: boot.clone(),
+            boot,
             start_us: agent_screen_mcp::process::identity(i64::from(own)).map_or(0, |i| i.start_us),
         }
         .to_json(),

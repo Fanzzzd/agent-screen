@@ -115,7 +115,7 @@ impl ClientOrder {
             .filter(|(_, (id, _))| !self.0.iter().any(|o| o == id))
             .map(|(i, (id, pill))| (pill.rank(), i, *id))
             .collect();
-        new.sort();
+        new.sort_unstable();
         self.0
             .extend(new.into_iter().map(|(_, _, id)| id.to_string()));
     }

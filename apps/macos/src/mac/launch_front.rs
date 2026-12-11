@@ -20,17 +20,17 @@ static GUARDS: Mutex<Guards<Instant>> = Mutex::new(Guards::new());
 static GIVING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A launch of the running app `pid`, guarded until it drops and
 /// `launch_front::TAIL` after.
-pub struct Guard {
+pub(crate) struct Guard {
     id: u64,
 }
 
 /// Guard a launch of the running app `pid` from now.
-pub fn guard(pid: i32) -> Guard {
+pub(crate) fn guard(pid: i32) -> Guard {
     Guard {
         id: lock(&GUARDS).begin(pid, Instant::now()),
     }
@@ -45,7 +45,7 @@ impl Drop for Guard {
 /// `pid` came to the front after `previous`, as macOS reported it. While
 /// a launch of `pid` is guarded, give the front back on a thread of its
 /// own. Called on the main thread: it reads only the guards here.
-pub fn activated(pid: i32, previous: Option<i32>) {
+pub(crate) fn activated(pid: i32, previous: Option<i32>) {
     let Some(since) = lock(&GUARDS).since(pid, Instant::now()) else {
         return;
     };
@@ -73,7 +73,7 @@ pub fn activated(pid: i32, previous: Option<i32>) {
 /// Who gets the front back from `pid` (`launch_front::give_back_to`).
 /// Blocking.
 fn decide(pid: i32, previous: Option<i32>, since: Instant) -> Option<i32> {
-    let own = std::process::id() as i32;
+    let own = i32::try_from(std::process::id()).unwrap_or(-1);
     let ours =
         super::ime::holding(pid) || super::armed_hold::holding() || super::real_input::holding(pid);
     let user_chose = super::catch::user_brought_forward(pid, since);
@@ -87,9 +87,9 @@ fn decide(pid: i32, previous: Option<i32>, since: Instant) -> Option<i32> {
 /// unless the user brings `pid` forward or another app comes to the front
 /// meanwhile, and say whether `to` is in front. WindowServer's front
 /// process first (`input::give_front`), as the front hold's give-back
-/// does; after `ACTIVATE_AFTER` without it, NSRunningApplication too.
+/// does; after `ACTIVATE_AFTER` without it, `NSRunningApplication` too.
 /// Blocking, up to `GIVE_BACK`.
-pub fn give_back(pid: i32, to: i32, since: Instant) -> bool {
+pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
     let asked = Instant::now();
     let stop = || super::catch::user_brought_forward(pid, since);
     let window = super::ax::focused_window_id(to);

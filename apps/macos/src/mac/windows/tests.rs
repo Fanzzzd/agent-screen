@@ -1,0 +1,299 @@
+use super::lanes::{return_home, times_returned, write_frame_unless_returned};
+use super::presence::{filter_on_display, window_belongs_on_display};
+use super::{Lanes, Window, away_by_app, physically_occupied_displays};
+use crate::model::{Rect, WindowTarget};
+use agent_screen_model::placement::PutAway;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn window(pid: i32, window_id: u32) -> Window {
+    Window {
+        target: WindowTarget { pid, window_id },
+        app: String::new(),
+        title: String::new(),
+        bounds: Rect::default(),
+        layer: 0,
+        off_display: false,
+    }
+}
+
+#[test]
+fn an_app_is_read_once_for_all_its_windows() {
+    let mut reads = Vec::new();
+    let away = away_by_app(
+        vec![
+            window(1, 10),
+            window(1, 11),
+            window(1, 12),
+            window(2, 20),
+            window(2, 21),
+        ],
+        |pid, wanted| {
+            let mut ids: Vec<u32> = wanted.iter().copied().collect();
+            ids.sort_unstable();
+            reads.push((pid, ids));
+            let mut map = HashMap::new();
+            if pid == 1 {
+                map.insert(10, true);
+                map.insert(11, false);
+            } else {
+                map.insert(20, false);
+            }
+            (map, pid == 2)
+        },
+        |w| {
+            if w.target.window_id == 12 {
+                (1, 0)
+            } else {
+                (1, 1)
+            }
+        },
+    );
+    assert_eq!(reads, vec![(1, vec![10, 11, 12]), (2, vec![20, 21])]);
+    let whys: Vec<_> = away.into_iter().map(|(_, why)| why).collect();
+    assert_eq!(whys[0], PutAway::Minimized);
+    assert_eq!(whys[1], PutAway::OtherSpace);
+    assert_eq!(whys[2], PutAway::Closed);
+    assert_eq!(whys[3], PutAway::Hidden);
+    assert_eq!(whys[4], PutAway::OtherSpace);
+}
+
+/// Runs `f` on a thread; whether it finished within 300 ms.
+fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_millis(300)).is_ok()
+}
+
+#[test]
+fn a_stuck_move_home_blocks_neither_reads_nor_other_windows() {
+    let lanes = std::sync::Arc::new(Lanes::default());
+    let (release, held) = mpsc::channel::<()>();
+    let (entered, inside) = mpsc::channel::<()>();
+    let stuck = std::thread::spawn({
+        let lanes = lanes.clone();
+        move || {
+            lanes.home(1, move || {
+                let _ = entered.send(());
+                // An app that doesn't answer Accessibility.
+                let _ = held.recv_timeout(Duration::from_secs(5));
+                true
+            })
+        }
+    });
+    inside.recv_timeout(Duration::from_secs(1)).unwrap();
+    let read = finishes({
+        let lanes = lanes.clone();
+        move || {
+            lanes.times_returned(1);
+        }
+    });
+    let other_home = finishes({
+        let lanes = lanes.clone();
+        move || {
+            lanes.home(2, || true);
+        }
+    });
+    let other_move = finishes({
+        let lanes = lanes.clone();
+        move || {
+            let _ = lanes.agent_move(3, || Ok(()));
+            let _ = lanes.unless_returned_since(4, 0, true, || Ok(()));
+        }
+    });
+    // The same window waits its turn.
+    let same = finishes({
+        let lanes = lanes.clone();
+        move || {
+            let _ = lanes.agent_move(1, || Ok(()));
+        }
+    });
+    let _ = release.send(());
+    stuck.join().unwrap();
+    assert!(read, "the main thread's read waited for an OS call");
+    assert!(
+        other_home && other_move,
+        "another window waited for this one's OS call"
+    );
+    assert!(!same, "the same window's move ran beside its move home");
+    // Once home, the agent's move is refused.
+    assert!(lanes.agent_move(1, || Ok(())).is_err());
+}
+
+#[test]
+fn a_move_decided_before_a_take_back_stays_home() {
+    let lanes = Lanes::default();
+    let seen = lanes.times_returned(5);
+    lanes.home(5, || true);
+    let mut moved = false;
+    assert!(
+        lanes
+            .unless_returned_since(5, seen, true, || {
+                moved = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!moved);
+    // Handed over again after it: the agent's to move once more.
+    let now = lanes.times_returned(5);
+    assert!(lanes.unless_returned_since(5, now, true, || Ok(())).is_ok());
+    assert!(lanes.agent_move(5, || Ok(())).is_ok());
+}
+
+#[test]
+fn a_failed_handover_keeps_the_window_returned() {
+    let lanes = Lanes::default();
+    lanes.home(6, || true);
+    let seen = lanes.times_returned(6);
+    assert!(
+        lanes
+            .unless_returned_since(6, seen, true, || {
+                Err::<(), _>("the app refused the move".into())
+            })
+            .is_err()
+    );
+    assert!(lanes.agent_move(6, || Ok(())).is_err());
+}
+
+#[test]
+fn a_window_that_couldnt_go_home_is_the_agents_to_move_again() {
+    let lanes = Lanes::default();
+    assert!(!lanes.home(7, || false));
+    assert!(lanes.agent_move(7, || Ok(())).is_ok());
+    // Still, a move decided before the try doesn't follow it.
+    assert!(lanes.unless_returned_since(7, 0, false, || Ok(())).is_err());
+    // One the user had taken back before stays theirs.
+    assert!(lanes.home(8, || true));
+    assert!(!lanes.home(8, || false));
+    assert!(lanes.agent_move(8, || Ok(())).is_err());
+}
+
+#[test]
+fn taken_back_holds_from_home_until_handed_over() {
+    let lanes = Lanes::default();
+    assert!(!lanes.taken_back(9));
+    // Marked before the move home finishes, so a frame write waiting
+    // in the lane sees it (#413).
+    lanes.home(9, || {
+        assert!(lanes.taken_back(9));
+        true
+    });
+    assert!(lanes.taken_back(9));
+    let seen = lanes.times_returned(9);
+    assert!(
+        lanes
+            .unless_returned_since(9, seen, true, || Ok(()))
+            .is_ok()
+    );
+    assert!(!lanes.taken_back(9));
+    assert!(!lanes.home(10, || false));
+    assert!(!lanes.taken_back(10));
+}
+
+#[test]
+fn a_frame_write_after_the_window_went_home_doesnt_run() {
+    let seen = times_returned(900_003);
+    return_home(900_003, || true);
+    let mut wrote = false;
+    let result = write_frame_unless_returned(900_003, seen, || {
+        wrote = true;
+        Ok(())
+    });
+    assert!(!wrote && result.is_err(), "the writer ran after Take Back");
+    // Decided after the return, it writes.
+    let now = times_returned(900_003);
+    assert!(write_frame_unless_returned(900_003, now, || Ok(())).is_ok());
+}
+
+#[test]
+fn filter_on_display_uses_recorded_owners_on_virtual_displays_and_geometry_on_user_screens() {
+    let online = [
+        (1, Rect::new(0.0, 0.0, 2560.0, 1440.0), false),
+        (7, Rect::new(2560.0, -800.0, 1280.0, 800.0), true),
+        (8, Rect::new(3840.0, -800.0, 1280.0, 800.0), true),
+    ];
+    let win = |window_id, x, y| Window {
+        target: WindowTarget { pid: 42, window_id },
+        app: "Test".into(),
+        title: format!("w{window_id}"),
+        bounds: Rect::new(x, y, 400.0, 300.0),
+        layer: 0,
+        off_display: false,
+    };
+    let windows = vec![
+        // Recorded on 7, transiently sitting on 8 before AX shift finishes.
+        win(10, 3940.0, -700.0),
+        // Unrecorded sheet sitting on 8.
+        win(11, 4000.0, -650.0),
+        // Recorded on 7, returned to user screen 1.
+        win(12, 200.0, 200.0),
+        // Recorded on 7, actually sitting on 7.
+        win(13, 2660.0, -700.0),
+    ];
+    let mut owners = BTreeMap::new();
+    owners.insert(10, 7);
+    owners.insert(12, 7);
+    owners.insert(13, 7);
+
+    let on_7 = filter_on_display(7, &windows, &online, &owners);
+    assert_eq!(on_7.len(), 2);
+    assert_eq!(on_7[0].target.window_id, 10);
+    assert!(on_7[0].off_display);
+    assert_eq!(on_7[0].bounds, Rect::new(1380.0, 100.0, 400.0, 300.0));
+    let off_json = on_7[0].display_json(1.0);
+    assert_eq!(off_json["offDisplay"], json!(true));
+    assert!(off_json.get("x").is_none() && off_json.get("y").is_none());
+
+    assert_eq!(on_7[1].target.window_id, 13);
+    assert!(!on_7[1].off_display);
+    let on_json = on_7[1].display_json(1.0);
+    assert!(on_json.get("offDisplay").is_none());
+    assert_eq!(on_json["x"], json!(100));
+    assert_eq!(on_json["y"], json!(100));
+
+    // Display 8 sees only its own unrecorded window 11 in `filter_on_display`,
+    // yet `physically_occupied_displays` STILL flags 8 as occupied if 8 were
+    // a spare covered by 7's unshifted window 10 (L4).
+    let on_8 = filter_on_display(8, &windows, &online, &owners);
+    assert_eq!(on_8.len(), 1);
+    assert_eq!(on_8[0].target.window_id, 11);
+    let occupied = physically_occupied_displays(&[8], &[windows[0].clone()], &online);
+    assert!(occupied.contains(&8));
+    // A narrow overhang from a window centered on display 7 does NOT mark 8 occupied (M1).
+    let overhang = win(14, 920.0, 100.0);
+    assert!(physically_occupied_displays(&[8], &[overhang], &online).is_empty());
+
+    let on_user = filter_on_display(1, &windows, &online, &owners);
+    assert_eq!(on_user.len(), 1);
+    assert_eq!(on_user[0].target.window_id, 12);
+
+    // `window_belongs_on_display` must match `filter_on_display` for every
+    // display/window pair (user display and recorded-owner agent displays).
+    for display_id in [1, 7, 8] {
+        let expected: HashSet<u32> = filter_on_display(display_id, &windows, &online, &owners)
+            .into_iter()
+            .map(|w| w.target.window_id)
+            .collect();
+        for w in &windows {
+            assert_eq!(
+                window_belongs_on_display(
+                    display_id,
+                    w.target.window_id,
+                    &w.bounds,
+                    &online,
+                    &owners
+                ),
+                expected.contains(&w.target.window_id),
+                "mismatch for display {display_id} window {}",
+                w.target.window_id
+            );
+        }
+    }
+}

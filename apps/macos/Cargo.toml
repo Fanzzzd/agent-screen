@@ -38,7 +38,6 @@ objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-application-services = "0.3"
-objc2-image-io = "0.3"
 libc = "0.2"
 rustc-demangle = "0.1"
 dispatch2 = "0.3"
@@ -47,3 +46,11 @@ objc2-quartz-core = "0.3"
 
 [build-dependencies]
 cc = "1"
+
+[lints]
+workspace = true
+
+[package.metadata.cargo-shear]
+# `gpui_macos` is not imported directly, but its entry activates the
+# `runtime_shaders` and `font-kit` features on GPUI's macOS backend.
+ignored = ["gpui_macos"]

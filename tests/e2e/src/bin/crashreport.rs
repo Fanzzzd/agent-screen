@@ -126,7 +126,7 @@ fn test() -> Result<()> {
             && record["message"] == "debugPanic"
             && record["location"]
                 .as_str()
-                .is_some_and(|l| l.starts_with("apps/macos/src/control/debug.rs:"))
+                .is_some_and(|l| l.starts_with("apps/macos/src/control/debug/mod.rs:"))
             && record["frames"].as_array().is_some_and(|f| {
                 f.first()
                     .and_then(Value::as_str)
@@ -172,7 +172,7 @@ fn test() -> Result<()> {
                 .as_str()
                 .is_some_and(|t| t.starts_with("Agent Screen quit unexpectedly"))
             && body.contains("debugPanic")
-            && body.contains("apps/macos/src/control/debug.rs:")
+            && body.contains("apps/macos/src/control/debug/mod.rs:")
             && body.contains("control::debug::handle"),
         cut(&c["report"].to_string(), 600),
     );

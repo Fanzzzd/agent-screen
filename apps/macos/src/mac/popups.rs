@@ -519,7 +519,7 @@ static HOLD: Mutex<Option<HoldBase>> = Mutex::new(None);
 
 /// Real click `request` in app `pid` on `display` opened a pop-up that
 /// holds the grant; `before` is the window list from before the click.
-pub fn hold_began(request: u64, display: DisplayId, pid: i32, before: Vec<Listed>) {
+pub(crate) fn hold_began(request: u64, display: DisplayId, pid: i32, before: Vec<Listed>) {
     if let Ok(mut hold) = HOLD.lock() {
         *hold = Some(HoldBase {
             request,
@@ -534,7 +534,7 @@ pub fn hold_began(request: u64, display: DisplayId, pid: i32, before: Vec<Listed
 /// click `request`: `window`, the one the hold is for, while it is open,
 /// otherwise another the app opened since the click. None when there is
 /// none, or the hold is not this one's. Blocks on a window list.
-pub fn held_open(request: u64, window: u32) -> Option<u32> {
+pub(crate) fn held_open(request: u64, window: u32) -> Option<u32> {
     let (display, pid, before) = HOLD
         .lock()
         .ok()?

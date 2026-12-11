@@ -76,7 +76,13 @@ pub fn set(lang: Lang) -> bool {
 pub fn set_for_test(lang: Lang) {
     use std::sync::{Mutex, MutexGuard};
     static PINNED: Mutex<()> = Mutex::new(());
-    struct Pin(#[allow(dead_code)] MutexGuard<'static, ()>);
+    struct Pin(
+        #[expect(
+            dead_code,
+            reason = "field holds the MutexGuard solely for its Drop unlock"
+        )]
+        MutexGuard<'static, ()>,
+    );
     impl Drop for Pin {
         fn drop(&mut self) {
             LANG.store(0, Ordering::Relaxed);

@@ -464,7 +464,7 @@ mod tests {
             (
                 Sample {
                     locked: true,
-                    ..rested.clone()
+                    ..rested
                 },
                 Busy::Locked,
             ),

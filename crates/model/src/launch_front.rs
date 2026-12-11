@@ -37,7 +37,7 @@ impl<T> Default for Guards<T> {
 
 impl<T> Guards<T> {
     pub const fn new() -> Self {
-        Guards {
+        Self {
             held: Vec::new(),
             next: 0,
         }

@@ -6,6 +6,7 @@ use super::widgets::{self, Frame};
 use super::{AgentRow, Blocks, Pill, Prompt, Setup, TEST_PROMPT};
 use crate::i18n::t;
 use crate::mac::native::{self, MenuAction, Native};
+use crate::ui::kit::key_button;
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use agent_screen_model::settings::{self as rules, client_row};
@@ -86,7 +87,7 @@ impl Setup {
         }
         let shell = self.shell.clone();
         Some(
-            widgets::key_button(
+            key_button(
                 "setup-connect",
                 tf!(
                     "Connect All Detected ({pending})",
@@ -374,7 +375,7 @@ impl Setup {
                     "粘贴到新的 agent 会话中",
                 )
                 .to_string(),
-                widgets::key_button(
+                key_button(
                     "setup-copy-prompt",
                     if copied {
                         t("Copied", "已复制")

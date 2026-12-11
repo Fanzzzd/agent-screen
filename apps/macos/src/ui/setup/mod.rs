@@ -13,17 +13,21 @@ mod autonomy;
 mod displays;
 mod overview;
 mod permissions;
+mod sidebar;
+mod state;
 mod updates;
 mod widgets;
 mod wizard;
 
 pub use autonomy::mode_name;
 pub use displays::{park_detail, park_segments};
-pub(crate) use widgets::button;
+pub use state::{
+    AgentRow, Agents, LiveDisplay, MoveStep, Prompt, ResetStep, StatusTone, TEST_PROMPT,
+    UpdateState, aerospace_unset, pill_of, preview_rows, row_error,
+};
 
 use super::shell::{Shell, tell};
-use super::theme::{self, Theme};
-use crate::i18n::t;
+use super::theme;
 use crate::mac::aerospace::Ignoring;
 use crate::mac::notify;
 use crate::mac::permissions::{Permission, Status};
@@ -35,9 +39,9 @@ use agent_screen_model::settings::{self as rules, ClientOrder, Confirm, Facts, P
 use agent_screen_model::update::Channel;
 use agent_screen_model::wallpaper::Choice;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, Role, StatefulInteractiveElement, Styled, WeakEntity,
-    Window, div, prelude::FluentBuilder, px, svg,
+    AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, StatefulInteractiveElement, Styled, WeakEntity, Window, div,
+    prelude::FluentBuilder, px,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -139,176 +143,6 @@ pub struct Setup {
     thumbs: Vec<(&'static str, Arc<gpui::Image>)>,
     /// The pane's scroll, for `debugShow setup-scroll-end`.
     pub scroll: gpui::ScrollHandle,
-}
-
-/// Reset Permissions: asked inline in the Permissions pane first.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum ResetStep {
-    #[default]
-    Idle,
-    Confirm,
-    Failed(String),
-}
-
-/// The update Sparkle downloaded, and whether it runs at all.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct UpdateState {
-    pub available: bool,
-    pub pending: Option<String>,
-    /// Agent Displays agents use, which a restart ends.
-    pub agents_using: usize,
-}
-
-/// The agent clients as the shell last read them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Agents {
-    /// None until the first probe ends.
-    pub rows: Option<Vec<AgentRow>>,
-    /// The client a Connect or Disconnect runs for, or "all".
-    pub busy: Option<&'static str>,
-    /// The snippet Other MCP Clients last copied.
-    pub copied: Option<agent_screen_mcp::install::Snippet>,
-    pub prompt: Prompt,
-    /// The test prompt was copied, for the wizard's step 3.
-    pub prompt_copied: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AgentRow {
-    pub id: &'static str,
-    pub name: &'static str,
-    /// It loads servers only when it starts.
-    pub restart: bool,
-    pub pill: Pill,
-    /// Its last Connect or Disconnect failed.
-    pub error: Option<String>,
-}
-
-/// A client's pill from its config's state, and whether one of its
-/// sessions loaded the tools from this copy.
-pub fn pill_of(state: &agent_screen_mcp::install::State, live: bool) -> Pill {
-    use agent_screen_mcp::install::State;
-    match state {
-        State::Connected if live => Pill::Live,
-        State::Connected => Pill::Configured,
-        State::StalePath(_) => Pill::Stale,
-        State::NotConnected => Pill::NotConnected,
-        State::InvalidConfig(_) => Pill::Invalid,
-    }
-}
-
-/// The line under a client: why its last Connect failed, else why its
-/// config can't be read.
-pub fn row_error(
-    state: &agent_screen_mcp::install::State,
-    action: Option<String>,
-) -> Option<String> {
-    use agent_screen_mcp::install::State;
-    action.or_else(|| match state {
-        State::InvalidConfig(e) => Some(e.clone()),
-        _ => None,
-    })
-}
-
-/// AeroSpace leaves Agent Displays to it: not set up, whether its build
-/// has the option or not (Set Up… explains either).
-pub fn aerospace_unset(ignoring: Option<Ignoring>) -> bool {
-    matches!(ignoring, Some(Ignoring::Available | Ignoring::Unsupported))
-}
-
-/// The test prompt, before or after an agent loads the tools.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Prompt {
-    #[default]
-    Hidden,
-    Waiting {
-        copied: bool,
-    },
-    /// The agent that loaded the tools.
-    Done(String),
-}
-
-/// An Agent Display as Overview lists it: its label and its state in
-/// Peek's words.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LiveDisplay {
-    pub label: String,
-    pub status: String,
-    pub tone: Tone,
-}
-
-/// A state's color, picked by the window's theme.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
-    Green,
-    Orange,
-    Accent,
-    Secondary,
-}
-
-impl Tone {
-    fn color(self, theme: &Theme) -> Hsla {
-        match self {
-            Tone::Green => theme.green,
-            Tone::Orange => theme.orange,
-            Tone::Accent => theme.accent,
-            Tone::Secondary => theme.secondary,
-        }
-    }
-}
-
-/// What to ask an agent first.
-#[allow(non_snake_case)]
-pub fn TEST_PROMPT() -> &'static str {
-    t(
-        "Use Agent Screen to open Calculator and compute 12 × 34",
-        "用 Agent Screen 打开计算器算 12 × 34",
-    )
-}
-
-/// `debugShow setup-agents-…`: made-up rows, one of each state for
-/// `setup-agents-mixed`, configured ones for the test prompt.
-pub fn preview_rows(surface: &str) -> Vec<AgentRow> {
-    let row = |id: &'static str, pill: Pill, error: Option<&str>| {
-        let client = agent_screen_mcp::install::client(id).expect("a client in the registry");
-        AgentRow {
-            id,
-            name: client.name,
-            restart: client.restart,
-            pill,
-            error: error.map(str::to_string),
-        }
-    };
-    if surface != "setup-agents-mixed" {
-        return vec![
-            row("claude-code", Pill::Configured, None),
-            row("codex", Pill::Configured, None),
-        ];
-    }
-    vec![
-        row("claude-code", Pill::Live, None),
-        row("codex", Pill::Configured, None),
-        row("claude-desktop", Pill::Configured, None),
-        row("cursor", Pill::Stale, None),
-        row(
-            "zed",
-            Pill::Invalid,
-            Some("settings.json was left as it is: expected a value at line 4"),
-        ),
-        row("gemini-cli", Pill::NotConnected, None),
-        row("opencode", Pill::NotConnected, None),
-    ]
-}
-
-/// Move to Applications, while the bundle runs from a temporary place.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum MoveStep {
-    #[default]
-    Idle,
-    /// Applications has an Agent Screen: replace it?
-    AskReplace,
-    Copying,
-    Failed(String),
 }
 
 /// The app icon, flat, from AppIcon.icns. Asking macOS for the Icon
@@ -590,20 +424,6 @@ impl Setup {
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         cx.notify();
     }
-
-    /// The jump action for a row of Needs You.
-    fn jump_to(&self, pane: Pane, row: String) -> impl Fn(&mut App) + 'static {
-        let this = self.this.clone();
-        move |cx| {
-            let row = row.clone();
-            local(&this, cx, move |setup, cx| setup.jump(pane, row, cx))
-        }
-    }
-
-    fn go_to(&self, pane: Pane) -> impl Fn(&mut App) + 'static {
-        let this = self.this.clone();
-        move |cx| local(&this, cx, move |setup, cx| setup.go(pane, cx))
-    }
 }
 
 impl Render for Setup {
@@ -714,238 +534,6 @@ impl Render for Setup {
     }
 }
 
-impl Setup {
-    /// The seven panes, each with its mark, and the version at the foot.
-    fn sidebar(&self, theme: &Theme) -> AnyElement {
-        let facts = self.facts();
-        let pairs = self.pairs();
-        let this = self.this.clone();
-        let items = Pane::ALL.map(|pane| {
-            let (icon, label) = match pane {
-                Pane::Overview => ("icons/overview.svg", t("Overview", "概览")),
-                Pane::Permissions => ("icons/lock.svg", t("Permissions", "权限")),
-                Pane::Autonomy => ("icons/autonomy.svg", t("Autonomy", "自主模式")),
-                Pane::Agents => ("icons/clients.svg", "Agent"),
-                Pane::Displays => ("icons/display.svg", t("Agent Displays", "Agent 显示器")),
-                Pane::AppNotes => ("icons/note.svg", t("App Notes", "应用笔记")),
-                Pane::Updates => ("icons/update.svg", t("Updates", "更新")),
-            };
-            let on = self.pane == pane;
-            let mark = match rules::mark(pane, &facts, &pairs) {
-                rules::Mark::None => None,
-                rules::Mark::Orange => Some(widgets::dot(7., theme.orange).into_any_element()),
-                rules::Mark::Red => Some(widgets::dot(7., theme.red).into_any_element()),
-                rules::Mark::Count(n) => Some(
-                    div()
-                        .flex_none()
-                        .min_w(px(17.))
-                        .h(px(17.))
-                        .px(px(5.))
-                        .rounded_full()
-                        .bg(theme.orange.opacity(0.9))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(gpui::white())
-                        .child(n.to_string())
-                        .into_any_element(),
-                ),
-            };
-            let trailing = (pane == Pane::Autonomy).then(|| {
-                let yolo = self.autonomy == Mode::Yolo;
-                div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .text_color(if yolo { theme.red } else { theme.secondary })
-                    .when(yolo, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(mode_name(self.autonomy))
-            });
-            let go = self.go_to(pane);
-            div()
-                .id(gpui::ElementId::Name(
-                    format!("setup-nav-{}", pane.as_str()).into(),
-                ))
-                .role(Role::Tab)
-                .aria_label(label)
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .when(on, |d| d.bg(theme.sidebar_selected))
-                .when(!on, |d| d.hover(|s| s.bg(theme.control)))
-                .active(|s| s.opacity(0.7))
-                .on_click(move |_, _, cx| go(cx))
-                .child(
-                    svg()
-                        .path(icon)
-                        .flex_none()
-                        .size(px(16.))
-                        .text_color(if on { theme.accent } else { theme.secondary }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label),
-                )
-                .children(mark)
-                .children(trailing)
-        });
-        let ring = theme.accent;
-        let version = env!("CARGO_PKG_VERSION");
-        div()
-            .w(px(SIDEBAR))
-            .flex_none()
-            .h_full()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.card_border)
-            .flex()
-            .flex_col()
-            .pt(px(48.))
-            .px(px(10.))
-            .pb(px(14.))
-            .text_color(theme.label)
-            .child(
-                // One stop for Tab; ↑ and ↓ move between panes.
-                div()
-                    .id("setup-nav")
-                    .role(Role::TabList)
-                    .tab_index(0)
-                    .rounded(px(9.))
-                    .focus_visible(move |s| s.shadow(vec![widgets::ring_shadow(ring)]))
-                    .on_key_down(move |e: &KeyDownEvent, _, cx| {
-                        let down = match e.keystroke.key.as_str() {
-                            "down" => true,
-                            "up" => false,
-                            _ => return,
-                        };
-                        local(&this, cx, move |setup, cx| {
-                            let next = setup.pane.step(down);
-                            setup.go(next, cx);
-                        });
-                        cx.stop_propagation();
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(items),
-            )
-            .child(
-                div()
-                    .mt_auto()
-                    .px(px(8.))
-                    .text_size(px(11.))
-                    .text_color(theme.secondary)
-                    .truncate()
-                    .child(tf!("Version {version}", "版本 {version}")),
-            )
-            .into_any_element()
-    }
-
-    /// The bundle runs from a temporary place: what breaks, and Move to
-    /// Applications, which copies it there and opens the copy. It stays
-    /// above every pane.
-    fn location_banner(&self, why: Temporary, theme: &Theme) -> impl IntoElement {
-        let shell = self.shell.clone();
-        let detail = match why {
-            Temporary::DiskImage => t(
-                "Running from the disk image: permissions and agents set up here break once it moves",
-                "当前从磁盘映像运行，移动后此处设置的权限和 agent 会失效",
-            ),
-            Temporary::Downloads => t(
-                "Running from Downloads: permissions and agents set up here break once it moves",
-                "当前从“下载”运行，移动后此处设置的权限和 agent 会失效",
-            ),
-            Temporary::Translocated => t(
-                "macOS runs a temporary copy: permissions and agents set up here won't last",
-                "macOS 正在运行临时副本，此处设置的权限和 agent 不会保留",
-            ),
-        };
-        let note = match &self.moving {
-            MoveStep::AskReplace => Some((
-                t(
-                    "Replace the Agent Screen in Applications?",
-                    "替换“应用程序”中的 Agent Screen？",
-                )
-                .to_string(),
-                theme.label,
-            )),
-            MoveStep::Failed(error) => Some((
-                tf!(
-                    "Didn't work: {error}. Drag it to Applications in Finder instead.",
-                    "未成功：{error}。请在访达中将它拖到“应用程序”。"
-                ),
-                theme.orange,
-            )),
-            _ => None,
-        };
-        let action = match &self.moving {
-            MoveStep::Copying => widgets::busy(t("Copying…", "正在拷贝…"), theme),
-            MoveStep::AskReplace => {
-                let cancel = shell.clone();
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(px(8.))
-                    .child(widgets::key_button(
-                        "setup-move-cancel",
-                        t("Cancel", "取消"),
-                        None,
-                        theme,
-                        move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_move(cx)),
-                    ))
-                    .child(widgets::key_button(
-                        "setup-move-replace",
-                        t("Replace", "替换"),
-                        Some(theme.orange),
-                        theme,
-                        move |cx| {
-                            tell(&shell, cx, |shell, cx| shell.move_to_applications(true, cx))
-                        },
-                    ))
-                    .into_any_element()
-            }
-            step => widgets::key_button(
-                "setup-move",
-                if matches!(step, MoveStep::Failed(_)) {
-                    t("Try Again", "重试")
-                } else {
-                    t("Move to Applications…", "移至应用程序…")
-                },
-                Some(theme.orange),
-                theme,
-                move |cx| {
-                    tell(&shell, cx, |shell, cx| {
-                        shell.move_to_applications(false, cx)
-                    })
-                },
-            )
-            .into_any_element(),
-        };
-        div()
-            .rounded(px(12.))
-            .bg(theme.orange.opacity(0.12))
-            .border_1()
-            .border_color(theme.orange.opacity(0.35))
-            .child(
-                widgets::row()
-                    .title(t("Move to Applications First", "请先移至“应用程序”"))
-                    .detail(detail)
-                    .note_opt(note)
-                    .action(action)
-                    .render(theme, false),
-            )
-    }
-}
-
 /// The running version as Settings names it: a nightly's with its
 /// commit, `0.1.50-nightly.20261204.1 (abc1234)`.
 fn running_version() -> String {
@@ -959,88 +547,4 @@ fn running_version() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use agent_screen_mcp::install::State;
-    use agent_screen_model::arrangement::ParkMode;
-
-    #[test]
-    fn an_unreadable_config_says_why_unless_a_connect_failed() {
-        let bad = State::InvalidConfig("expected a value at line 4".into());
-        assert_eq!(
-            row_error(&bad, None).as_deref(),
-            Some("expected a value at line 4")
-        );
-        assert_eq!(
-            row_error(&bad, Some("denied".into())).as_deref(),
-            Some("denied")
-        );
-        assert_eq!(row_error(&State::NotConnected, None), None);
-    }
-
-    #[test]
-    fn stock_aerospace_counts_as_not_set_up() {
-        assert!(aerospace_unset(Some(Ignoring::Available)));
-        assert!(aerospace_unset(Some(Ignoring::Unsupported)));
-        assert!(!aerospace_unset(Some(Ignoring::Yes)));
-        assert!(!aerospace_unset(None));
-    }
-
-    #[test]
-    fn the_side_line_names_the_side_and_warns_only_for_a_manual_conflict() {
-        crate::i18n::set_for_test(crate::i18n::Lang::En);
-        let auto_left = ParkSetting {
-            mode: ParkMode::Auto,
-            side: Side::Left,
-        };
-        assert_eq!(
-            park_detail(auto_left, Some(Side::Left)),
-            (
-                "Auto: left, away from the Mac linked on the right".to_string(),
-                false
-            )
-        );
-        assert!(!park_detail(ParkSetting::default(), None).1);
-        let manual_right = ParkSetting {
-            mode: ParkMode::Manual,
-            side: Side::Right,
-        };
-        let (text, warn) = park_detail(manual_right, Some(Side::Left));
-        assert!(warn && text.contains("linked on the right"), "{text}");
-        assert!(!park_detail(manual_right, Some(Side::Right)).1);
-        assert!(!park_detail(manual_right, None).1);
-    }
-
-    #[test]
-    fn each_state_has_its_pill() {
-        assert_eq!(pill_of(&State::Connected, true), Pill::Live);
-        assert_eq!(pill_of(&State::Connected, false), Pill::Configured);
-        // A session counts only while the config runs this copy.
-        let stale = State::StalePath("/Volumes/x".into());
-        assert_eq!(pill_of(&stale, true), Pill::Stale);
-        assert_eq!(pill_of(&State::NotConnected, true), Pill::NotConnected);
-        assert_eq!(
-            pill_of(&State::InvalidConfig("x".into()), false),
-            Pill::Invalid
-        );
-    }
-
-    #[test]
-    fn the_mixed_preview_shows_every_state() {
-        let rows = preview_rows("setup-agents-mixed");
-        for pill in [
-            Pill::Live,
-            Pill::Configured,
-            Pill::Stale,
-            Pill::NotConnected,
-            Pill::Invalid,
-        ] {
-            assert!(rows.iter().any(|r| r.pill == pill), "{pill:?}");
-        }
-        assert!(rows.len() > 5);
-        assert!(
-            rows.iter()
-                .all(|r| agent_screen_mcp::install::client(r.id).is_some())
-        );
-    }
-}
+mod tests;

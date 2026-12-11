@@ -252,14 +252,12 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
             .with_context(|| format!("copy {file} into {}", args.out.join(kind).display()))?;
     }
     std::fs::write(args.out.join("pr-section.md"), &section.markdown)?;
-    std::fs::write(
-        args.out.join("attachments.txt"),
-        section
-            .attachments
-            .iter()
-            .map(|p| format!("./{p}\n"))
-            .collect::<String>(),
-    )?;
+    let mut attachments = String::new();
+    for path in &section.attachments {
+        use std::fmt::Write as _;
+        let _ = writeln!(attachments, "./{path}");
+    }
+    std::fs::write(args.out.join("attachments.txt"), attachments)?;
     Ok(rows)
 }
 
@@ -285,7 +283,7 @@ mod tests {
             (base.clone(), head.clone(), base.join("sub")),
             (root.clone(), head.clone(), out.clone()),
             // The same folder through a `..` detour.
-            (root.join("out/before/../after"), head.clone(), out.clone()),
+            (root.join("out/before/../after"), head, out),
         ] {
             let e = check_no_overlap(&b, &h, &o).unwrap_err().to_string();
             assert!(e.contains("overlaps"), "{e}");
