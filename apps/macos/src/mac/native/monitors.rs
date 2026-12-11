@@ -73,9 +73,14 @@ pub fn watch_mouse() {
             return;
         }
         let towards = if kind == NSEventType::KeyDown {
-            // Tab moves the focus, to a text field maybe (`launch_front`).
-            if event.keyCode() == 48 {
-                crate::mac::catch::user_pressed_tab();
+            // Tab and Command shortcuts such as Command-L or Command-F move
+            // the focus, to a text field maybe (`launch_front`).
+            if event.keyCode() == 48
+                || event
+                    .modifierFlags()
+                    .contains(objc2_app_kit::NSEventModifierFlags::Command)
+            {
+                crate::mac::catch::user_pressed_focus_key();
             }
             crate::mac::catch::user_pressed_key();
             return;

@@ -120,16 +120,18 @@ pub(crate) fn last_driven() -> Option<std::time::Instant> {
 }
 
 /// When the user last pressed something outside Agent Screen that can
-/// move the keyboard focus to a text field: a click, or Tab.
+/// move the keyboard focus to a text field: a click, Tab, or a Command
+/// shortcut such as Command-L.
 static LAST_FOCUS_PRESS: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// The user pressed Tab or Shift-Tab outside Agent Screen.
-pub(crate) fn user_pressed_tab() {
+/// The user pressed Tab, Shift-Tab or a Command shortcut outside Agent
+/// Screen.
+pub(crate) fn user_pressed_focus_key() {
     *lock(&LAST_FOCUS_PRESS) = Some(std::time::Instant::now());
 }
 
-/// When the user last clicked, or pressed Tab, outside Agent Screen: the
-/// presses that focus a field. Typing into a field already focused does
+/// When the user last clicked, or pressed Tab or a Command shortcut,
+/// outside Agent Screen: the presses that focus a field. Typing into a field already focused does
 /// not.
 pub(crate) fn last_focus_press() -> Option<std::time::Instant> {
     *lock(&LAST_FOCUS_PRESS)

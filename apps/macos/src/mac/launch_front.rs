@@ -121,7 +121,7 @@ fn decide_panel(pid: i32, previous: Option<i32>, agent_at: Instant, now: Instant
     let to = launch_front::panel_give_back_to(previous, pid, own, agent_at, user_at, ours, now);
     if to.is_none() {
         log::info!(
-            "launch: system panel pid {pid} came to the front after the user's click or Tab; it stays"
+            "launch: system panel pid {pid} came to the front within 3 s of the user's click, Tab or Command shortcut; it stays"
         );
     }
     to

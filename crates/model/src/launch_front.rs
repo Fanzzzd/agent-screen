@@ -119,11 +119,15 @@ pub fn is_system_panel(bundle: Option<&str>, extra: &[&str]) -> bool {
 /// When a system panel `pid` (`is_system_panel`) came to the front at `now`
 /// after `previous`, Agent Screen being `own`, whether it was an agent's:
 /// an agent acted on a display at `agent_at`, `PANEL_AFTER_ACTION` or less
-/// before, and the user moved no focus since (`user_at`, their last click
-/// or Tab outside Agent Screen). Such a press after the agent's action may
-/// have focused a field of their own app, and their autofill stays. Their
-/// typing doesn't count: in the benchmark the person typed into their
-/// editor all along, and autofill presents on a field's focus.
+/// before, and the user pressed nothing that moves the focus in that span
+/// (`user_at`, their last click, Tab or Command shortcut outside Agent
+/// Screen). Such a press may have focused a field of their own app, and
+/// their autofill stays, whichever came first: `agent_at` is any agent's
+/// last action on any display, so with several agents at work it is
+/// nearly always recent, and an action just after the user's click says
+/// nothing about whose field the panel is for. Their typing doesn't count:
+/// in the benchmark the person typed into their editor all along, and
+/// autofill presents on a field's focus.
 /// Returns the app to give the front back to, as `give_back_to` does.
 pub fn panel_give_back_to<T>(
     previous: Option<i32>,
@@ -138,8 +142,8 @@ where
     T: Copy + Ord + std::ops::Add<Duration, Output = T>,
 {
     let agents = agent_at + PANEL_AFTER_ACTION >= now;
-    let user_since = user_at.is_some_and(|u| u >= agent_at);
-    give_back_to(previous, pid, own, agents, ours, user_since)
+    let user_pressed = user_at.is_some_and(|u| u + PANEL_AFTER_ACTION >= now);
+    give_back_to(previous, pid, own, agents, ours, user_pressed)
 }
 
 #[cfg(test)]
@@ -241,18 +245,39 @@ mod tests {
             panel_give_back_to(Some(CURSOR), PANEL, OWN, ms(1_000), None, false, ms(2_900)),
             Some(CURSOR)
         );
-        // A press of the user's before the agent's action is no reason to keep it.
+        // A press of the user's longer ago than that is no reason to keep it.
         assert_eq!(
             panel_give_back_to(
                 Some(CURSOR),
                 PANEL,
                 OWN,
                 ms(1_000),
-                Some(ms(900)),
+                Some(ms(0)),
                 false,
-                ms(2_900)
+                ms(3_100)
             ),
             Some(CURSOR)
+        );
+    }
+
+    #[test]
+    fn a_panel_after_the_users_click_stays_though_an_agent_acted_since() {
+        // The user clicks a field of their app at t0, another agent acts on
+        // its own display 300 ms later, autofill presents at t0 + 800 ms:
+        // the panel is the user's.
+        let ms = Duration::from_millis;
+        let t0 = ms(10_000);
+        assert_eq!(
+            panel_give_back_to(
+                Some(CURSOR),
+                PANEL,
+                OWN,
+                t0 + ms(300),
+                Some(t0),
+                false,
+                t0 + ms(800)
+            ),
+            None
         );
     }
 
