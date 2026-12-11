@@ -3,7 +3,8 @@ use super::{Core, DisplayHandle, Spare, SpareSnapshot, label_soon};
 use crate::mac::colorsync;
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::input::Forwarder;
-use crate::model::{DisplayId, Displays, EndReason, Owner, WindowId};
+use crate::mac::windows;
+use crate::model::{DisplayId, Displays, EndReason, Owner, WindowId, WindowTarget};
 use gpui::Context;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -577,12 +578,21 @@ impl Core {
     /// does the Transit Display once its last window has left (ADR 0031).
     /// Window and display probes run off the UI thread (L3).
     pub fn sweep_ended(&mut self, cx: &mut Context<Self>) {
-        let ended: Vec<DisplayId> = self
+        // Each ended display's recorded windows, less those the user took
+        // back or gave away, as end_display lists them: one minimized, of a
+        // hidden app or on another Space shows nowhere and still holds it
+        // (#453).
+        let held: Vec<(DisplayId, Vec<WindowTarget>, HashSet<u32>)> = self
             .displays
             .virtual_displays()
             .filter(|d| d.is_ended())
-            .map(|d| d.id)
+            .map(|d| {
+                let recorded = d.records.values().map(|r| r.target).collect();
+                let not_its = d.returned.iter().chain(d.given.iter()).copied().collect();
+                (d.id, recorded, not_its)
+            })
             .collect();
+        let ended: Vec<DisplayId> = held.iter().map(|(id, _, _)| *id).collect();
         let transit = self.displays.transit.display;
         let waiting: Vec<WindowId> = self
             .displays
@@ -601,7 +611,7 @@ impl Core {
         }
         let scope = self.park_scope();
         cx.spawn(async move |this, cx| {
-            let (snap, closed) = cx
+            let (snap, closed, away) = cx
                 .background_executor()
                 .spawn(async move {
                     // A window its app closed has left the Transit Display.
@@ -609,13 +619,32 @@ impl Core {
                         .into_iter()
                         .filter(|&w| crate::mac::cg::window_bounds(w).is_none())
                         .collect();
-                    (Self::probe_spares(&probe_ids, &scope), closed)
+                    let snap = Self::probe_spares(&probe_ids, &scope);
+                    // Asked only of a display that shows nothing: one
+                    // SkyLight call per recorded window off screen.
+                    let shown = HashSet::new();
+                    let away: HashMap<DisplayId, usize> = held
+                        .into_iter()
+                        .filter(|(id, _, _)| snap.counts.get(id) == Some(&0))
+                        .map(|(id, recorded, not_its)| {
+                            let n = windows::held_off_screen(id, &recorded, &shown, &not_its);
+                            (id, n.len())
+                        })
+                        .collect();
+                    (snap, closed, away)
                 })
                 .await;
             let _ = this.update(cx, |core, cx| {
                 for id in ended {
+                    let held_away = away.get(&id).copied().unwrap_or(0);
+                    // Asked on every tick while it waits: debug only.
+                    if held_away > 0 {
+                        log::debug!(
+                            "display {id}: ended, still holding {held_away} window(s) off screen; it stays for review"
+                        );
+                    }
                     // Still ended: the user may have taken it back meanwhile.
-                    if snap.counts.get(&id).copied().unwrap_or(0) == 0
+                    if agent_screen_model::ended::sweepable(snap.counts.get(&id).copied(), held_away)
                         && core.displays.get(id).is_some_and(|d| d.is_ended())
                         && !core.displays.turn_waits_on(id)
                     {
@@ -634,7 +663,7 @@ impl Core {
                 }
                 // A window still on it, as one on its way home after its
                 // record left, keeps it: the sweep after its move closes it.
-                if core.displays.transit.closes() && snap.counts.get(&t).copied().unwrap_or(0) == 0
+                if core.displays.transit.closes() && snap.counts.get(&t) == Some(&0)
                 {
                     log::info!("transit: display {t} is empty and closes");
                     core.remove_with(t, &snap, cx);

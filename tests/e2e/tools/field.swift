@@ -205,6 +205,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
       hup.setEventHandler { [unowned self] in self.window.close() }
       hup.resume()
     }
+    // Outside "close", SIGHUP minimizes the window to the Dock, as the
+    // user's click on its minimize button would, wherever it is: a Field
+    // that launch_app started takes no environment (#453).
+    if away != "close" {
+      signal(SIGHUP, SIG_IGN)
+      hup.setEventHandler { [unowned self] in
+        self.window.styleMask.insert(.miniaturizable)
+        self.window.miniaturize(nil)
+      }
+      hup.resume()
+    }
     if away == "minimize" || away == "hide" || away == "close", let out = env["FIELD_OUT"] {
       DispatchQueue.main.asyncAfter(deadline: .now() + awayDelay + 1.5) { [unowned self] in
         Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [unowned self] _ in
