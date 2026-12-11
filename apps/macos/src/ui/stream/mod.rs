@@ -368,7 +368,7 @@ impl Streams {
     /// how often it was started again.
     pub fn debug(&self) -> Vec<serde_json::Value> {
         let mut ids: Vec<_> = self.streams.keys().copied().collect();
-        ids.sort();
+        ids.sort_unstable();
         ids.iter()
             .map(|id| {
                 let s = &self.streams[id];

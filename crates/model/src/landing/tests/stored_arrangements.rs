@@ -115,7 +115,7 @@ impl Replay {
             return false;
         }
         let serial: u32 = field(line, "serial=").parse().unwrap();
-        let new = (uuid_of_serial(serial).to_string(), size_of(line));
+        let new = (uuid_of_serial(serial), size_of(line));
         let mut set = fixed_displays();
         set.extend(self.ours.iter().map(|(_, u, s)| (u.clone(), *s)));
         set.push(new.clone());

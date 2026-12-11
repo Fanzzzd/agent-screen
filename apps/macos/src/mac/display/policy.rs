@@ -164,6 +164,10 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
 /// How many `Extending` of this process are live. The record holds the
 /// process once, from the first to the last: a display released while
 /// another is made holds it too.
+#[expect(
+    clippy::mutex_atomic,
+    reason = "mutex serializes extend/restore policy I/O across threads, not just the refcount"
+)]
 static HOLDS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
 /// Have WindowServer extend the desktop onto a new set of displays, not

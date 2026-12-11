@@ -291,7 +291,10 @@ pub fn alert(title: &str, text: &str) {
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(text));
     // A menu bar app is never active on its own.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "menu bar app must force activation to show a modal NSAlert above other apps"
+    )]
     objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     let _alert = super::hang::Modal::open();
     alert.runModal();
@@ -307,7 +310,10 @@ pub fn confirm(title: &str, text: &str, go: &str) -> bool {
     alert.setInformativeText(&NSString::from_str(text));
     alert.addButtonWithTitle(&NSString::from_str(go));
     alert.addButtonWithTitle(&NSString::from_str(t("Cancel", "取消")));
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "menu bar app must force activation to show a confirmation NSAlert above other apps"
+    )]
     objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     let _alert = super::hang::Modal::open();
     alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn

@@ -91,7 +91,7 @@ impl Setup {
                 let rid = item.row(&pairs);
                 let base = widgets::row().top().nav(
                     SharedString::from(format!("setup-attention-{rid}")),
-                    self.jump_to(pane, rid.clone()),
+                    self.jump_to(pane, rid),
                 );
                 let (color, row) = match item {
                     Attention::Client(i) => {

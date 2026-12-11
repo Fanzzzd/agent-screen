@@ -121,7 +121,7 @@ fn a_takeover_or_an_ended_display_stops_the_running_loan() {
     );
     input.takeover(1, false);
     let id = input
-        .submit(a.clone(), "b".into(), "Drag".into(), Some(plan(2.0)))
+        .submit(a, "b".into(), "Drag".into(), Some(plan(2.0)))
         .unwrap();
     input.start_loan().unwrap();
     input.end_display(1);
@@ -190,12 +190,7 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
 
     // Alone, the menu loan ends the grant as soon as its call is done.
     let id = input
-        .submit(
-            a.clone(),
-            "menu".into(),
-            "Choose".into(),
-            Some(item.clone()),
-        )
+        .submit(a.clone(), "menu".into(), "Choose".into(), Some(item))
         .unwrap();
     assert_eq!(input.start_loan().map(|l| l.0), Some(id));
     input.finish_loan(id, None, true);
@@ -270,7 +265,7 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
     assert_ne!(id, declined);
     assert_eq!(input.start_loan(), None, "nothing runs before approval");
     assert!(input.approve(input.queue.approval()));
-    assert_eq!(input.start_loan(), Some((id, click.clone())));
+    assert_eq!(input.start_loan(), Some((id, click)));
     input.finish_loan(id, None, true);
     assert_eq!(state(&input, &a, id), "completed");
     input.loan_done(&a, id);

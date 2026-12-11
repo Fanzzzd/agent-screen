@@ -89,13 +89,12 @@ impl Setup {
         let stuck = stuck_reason.is_some();
         let blue = accent.then_some(theme.accent);
         let action = if stuck {
-            let reset = shell.clone();
             key_button(
                 "setup-reset-still-off",
                 t("Reset & Reopen…", "重置并重启…"),
                 blue,
                 theme,
-                move |cx| tell(&reset, cx, |shell, cx| shell.ask_reset(cx)),
+                move |cx| tell(&shell, cx, |shell, cx| shell.ask_reset(cx)),
             )
             .into_any_element()
         } else if restart_here {

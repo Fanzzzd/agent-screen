@@ -55,7 +55,7 @@ impl UiWakeGate {
                     let generation = state.trailing_gen;
                     state.trailing_due = Some(due);
                     return WakeAction::ScheduleTrailing {
-                        delay: min - elapsed,
+                        delay: min.saturating_sub(elapsed),
                         generation,
                     };
                 }

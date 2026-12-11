@@ -27,7 +27,10 @@ fn insert_sim(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test harness mirrors value-insertion verification parameters explicitly"
+)]
 fn insert_sim_write(
     before: Option<&str>,
     value: &str,

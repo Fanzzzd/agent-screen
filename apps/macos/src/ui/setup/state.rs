@@ -123,7 +123,10 @@ impl StatusTone {
 }
 
 /// What to ask an agent first.
-#[allow(non_snake_case)]
+#[expect(
+    non_snake_case,
+    reason = "localized constant-like helper retains historical TEST_PROMPT name across callers"
+)]
 pub fn TEST_PROMPT() -> &'static str {
     t(
         "Use Agent Screen to open Calculator and compute 12 × 34",

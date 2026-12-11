@@ -343,7 +343,7 @@ mod tests {
     fn every_method_is_listed_once() {
         let mut names: Vec<&str> = METHODS.iter().map(|(n, _)| *n).collect();
         let len = names.len();
-        names.sort();
+        names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), len);
         assert!(names.iter().all(|n| n.starts_with("debug")));

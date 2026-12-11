@@ -130,7 +130,10 @@ pub(super) fn finish_matching_with_clock(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "armed-hold finish helper accepts injected replay and wake hooks for unit tests"
+)]
 pub(super) fn finish_matching_with_hooks(
     only_id: Option<u64>,
     pointer: Option<(f64, f64)>,

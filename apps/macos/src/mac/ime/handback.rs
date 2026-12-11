@@ -143,7 +143,10 @@ pub(super) fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) ->
 /// Core hand-back and armed-hold release choreography, separated from OS
 /// calls so same-PID window restoration, global focus-owner verification,
 /// and failed-confirmation key dropping are unit-tested directly.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handback helper accepts injected focus, confirmation, and key-drop hooks for unit tests"
+)]
 pub(super) fn complete_handback_with(
     saved: SavedFront,
     target: WindowTarget,
@@ -236,7 +239,10 @@ pub(super) fn wait_for_handback_with(
 /// Never runs once Takeover has cancelled the borrow. Rechecks same-PID
 /// focused window INSIDE `give_front_if`'s guard so a user switching windows
 /// in that PID during lock acquisition is never overridden.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emergency handback helper accepts injected activation and wait hooks for unit tests"
+)]
 pub(super) fn emergency_handback_with(
     front: i32,
     saved: SavedFront,

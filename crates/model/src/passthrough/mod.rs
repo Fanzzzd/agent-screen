@@ -212,7 +212,7 @@ pub fn warp_back(drawn: Point, picture: Rect) -> Point {
 fn clamp_into(p: Point, r: Rect, inset: f64) -> Point {
     let clamp = |v: f64, lo: f64, hi: f64| {
         if hi < lo {
-            (lo + hi) / 2.0
+            f64::midpoint(lo, hi)
         } else {
             v.clamp(lo, hi)
         }

@@ -13,7 +13,7 @@ fn the_catalog_has_sixteen_or_more_unique_shots() {
     let all = catalog();
     assert!(all.len() >= 16, "{}", all.len());
     let mut ids: Vec<&str> = all.iter().map(|s| s.id).collect();
-    ids.sort();
+    ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), all.len(), "an id is listed twice");
     for s in &all {
@@ -197,7 +197,7 @@ fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
     );
     let _ = std::fs::remove_dir_all(&dir3);
     // A name that could reach outside the folder.
-    let mut m3 = m2.clone();
+    let mut m3 = m2;
     m3.files
         .insert("../x.en.light.png".into(), Entry::default());
     assert!(

@@ -242,7 +242,6 @@ impl Shell {
             .and_then(|id| counts.get(&id).copied())
             .unwrap_or(0);
         if let Some(peek) = self.peek.handle() {
-            let counts = counts.clone();
             let _ = peek.update(cx, |peek, _, cx| {
                 if peek.counts != counts {
                     peek.counts = counts;

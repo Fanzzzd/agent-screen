@@ -26,6 +26,8 @@ jobs:
     name: Linux checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -39,6 +41,12 @@ jobs:
         run: .github/scripts/check-file-lines.py
       - name: Do the source file line-limit rules hold?
         run: .github/scripts/test-file-lines.sh
+      - name: Do shell scripts pass ShellCheck?
+        run: shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh
+      - name: Are source and documentation files free of typos?
+        uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
+        with:
+          config: .config/typos.toml
 
       # knope's single [package] is named default. Any other key leaves the
       # change out of the release without an error (0.1.18 and 0.1.19 lost
@@ -122,14 +130,20 @@ jobs:
           done
       # The model and store crates hold no macOS calls (CLAUDE.md); a
       # Linux build keeps it that way.
+      - name: Install Rust CI tools
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-deny,cargo-shear,nextest
+      - name: Do dependency licenses, sources and bans hold?
+        run: cargo deny --config .cargo/deny.toml check licenses sources bans
+      - name: Are there any unused Cargo dependencies?
+        run: cargo shear --locked --deny-warnings
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p agent-screen-model --all-targets --locked -- -D warnings
-      - run: cargo test -p agent-screen-model --locked
-      # The store and its seals have no macOS calls either.
-      - run: cargo clippy -p agent-screen-store --all-targets --locked -- -D warnings
-      - run: cargo test -p agent-screen-store --locked
+      - run: cargo clippy -p agent-screen-model -p agent-screen-store --all-targets --locked -- -D warnings
+      - run: cargo nextest run -p agent-screen-model -p agent-screen-store --locked
+      - run: cargo test --doc -p agent-screen-model -p agent-screen-store --locked
 
   # One macOS job per pull request: each extra one is another chance that
   # no runner takes it. The job id stays `rust` so the cache key does too.
@@ -140,6 +154,8 @@ jobs:
     runs-on: macos-26
     # A warm run takes 3 minutes, a cold one 18.
     timeout-minutes: 40
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Build for the macOS that Info.plist says the app needs, as
@@ -163,8 +179,13 @@ jobs:
         with:
           shared-key: rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install nextest
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: nextest
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo nextest run --workspace --locked
+      - run: cargo test --doc --workspace --locked
       # The app says it needs macOS 15. It builds only with the macOS 26
       # SDK, so build the release binary here and start it on 15 below, as
       # release.sh builds it. Pushes only: a pull request's merge runs it.

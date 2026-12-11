@@ -443,7 +443,7 @@ fn every_id_and_alias_names_one_client() {
         .flat_map(|c| std::iter::once(c.id).chain(c.aliases.iter().copied()))
         .collect();
     let count = names.len();
-    names.sort();
+    names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), count);
     assert_eq!(client("vscode-insiders").unwrap().id, "vscode");

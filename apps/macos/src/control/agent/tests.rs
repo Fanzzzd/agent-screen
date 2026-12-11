@@ -119,7 +119,9 @@ mod launch_tests {
     use super::*;
 
     fn ago(ms: u64) -> Instant {
-        Instant::now() - Duration::from_millis(ms)
+        Instant::now()
+            .checked_sub(Duration::from_millis(ms))
+            .expect("monotonic clock exceeds test offset")
     }
 
     #[test]

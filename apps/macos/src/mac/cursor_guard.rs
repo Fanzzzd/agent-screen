@@ -129,7 +129,7 @@ impl GuardState {
             }
             let elapsed = now.saturating_duration_since(since);
             if elapsed < RECONFIG_TIMEOUT {
-                return ReconfigAction::Wait(RECONFIG_TIMEOUT - elapsed);
+                return ReconfigAction::Wait(RECONFIG_TIMEOUT.saturating_sub(elapsed));
             }
             self.reconfiguring = None;
             self.dirty = true;

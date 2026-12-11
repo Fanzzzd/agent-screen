@@ -55,7 +55,7 @@ fn test_feed_handle(
 ) -> (Arc<FeedHandle>, watch::Sender<Option<EncodedFrame>>) {
     let (tx, rx) = watch::channel(Some(EncodedFrame {
         seq: 1,
-        data: Arc::new(vec![0xff, 0xd8, 0x01, 0xff, 0xd9]),
+        data: Arc::from(vec![0xff, 0xd8, 0x01, 0xff, 0xd9]),
     }));
     let feed = Arc::new(FeedHandle::new(generation, display, (1280, 800), true, rx));
     (feed, tx)

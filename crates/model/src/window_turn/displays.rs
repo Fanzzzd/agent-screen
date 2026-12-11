@@ -286,7 +286,10 @@ impl<H> Displays<H> {
     }
 
     /// Like [`Displays::turn_join`], recording structured asker [`Intent`] (#412).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards structured Window Turn asker intent through Displays"
+    )]
     pub fn turn_join_with_intent(
         &mut self,
         window: WindowId,
@@ -439,7 +442,10 @@ impl<H> Displays<H> {
     /// When `from_lifetime` is provided, verifies the previous holder still
     /// has that exact display lifetime before saving it as the visit return
     /// destination or emitting departure events to it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "atomic lifetime-checked Window Turn transfer"
+    )]
     pub fn turn_moved_if(
         &mut self,
         window: WindowId,

@@ -105,7 +105,8 @@ pub fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> {
             None => break,
         }
     }
-    frame(&outermost?.clone())
+    let outermost = outermost?;
+    frame(&outermost)
 }
 
 /// A browser window's page, by its first web area's AXLoaded, as Chromium

@@ -219,7 +219,7 @@ fn measure() -> Result<()> {
         "stepNoChange": spread(&quiet_steps),
         "screenshot": spread(&shots),
         "windowState": spread(&states),
-        "appMainBusy": { "count": main_busy.len(), "sum": main_busy.iter().sum::<f64>(), "max": main_busy.iter().cloned().fold(0.0, f64::max), "all": main_busy },
+        "appMainBusy": { "count": main_busy.len(), "sum": main_busy.iter().sum::<f64>(), "max": main_busy.iter().copied().fold(0.0, f64::max), "all": main_busy },
         "otherAppLag": { "max": lag["max"], "over50": lag["over50"], "over100": lag["over100"], "stalled": lag["stalled"] },
     });
     for (k, v) in result.as_object().unwrap() {
@@ -236,7 +236,7 @@ fn measure() -> Result<()> {
         result["label"].as_str().unwrap_or("run").trim(),
         now_ms() / 1000
     ));
-    let mut full = result.clone();
+    let mut full = result;
     full["otherAppLag"] = lag;
     std::fs::write(&file, serde_json::to_string_pretty(&full)?)?;
     println!("wrote {}", file.display());

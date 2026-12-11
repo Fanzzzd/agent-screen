@@ -467,7 +467,7 @@ impl LateScan {
     pub fn next_reading(&self, now: Instant) -> Option<Instant> {
         let left = self.deadline().checked_duration_since(now)?;
         if left > LAST_STRETCH {
-            return Some(now + READ_EVERY.min(left - LAST_STRETCH));
+            return Some(now + READ_EVERY.min(left.saturating_sub(LAST_STRETCH)));
         }
         (left >= LAST_READ_GAP).then(|| now + LAST_READ_EVERY.min(left / 2))
     }

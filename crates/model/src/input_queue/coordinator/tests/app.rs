@@ -119,7 +119,7 @@ fn an_agent_cannot_see_or_withdraw_another_sessions_request() {
     let a = input.owner(1, 1).unwrap();
     let b = input.owner(2, 2).unwrap();
     let id = input
-        .submit(a.clone(), "drag".into(), "Private reason".into(), None)
+        .submit(a, "drag".into(), "Private reason".into(), None)
         .unwrap();
     assert!(input.withdraw(&b, id).is_err());
     assert!(
@@ -469,7 +469,7 @@ fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
     let id = input
-        .submit(owner.clone(), "a".into(), "Drag".into(), Some(drag(10.0)))
+        .submit(owner, "a".into(), "Drag".into(), Some(drag(10.0)))
         .unwrap();
     let mut registered = input.counts_submitter(id);
     assert!(registered);
@@ -590,18 +590,13 @@ fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
     //    card (A is hidden from the card because `self.approved` still
     //    contains A).
     let unprot = input
-        .submit(
-            c.clone(),
-            "u".into(),
-            "Unprotected".into(),
-            Some(drag(30.0)),
-        )
+        .submit(c, "u".into(), "Unprotected".into(), Some(drag(30.0)))
         .unwrap();
     assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
     assert_eq!(input.start_loan().map(|(id, _)| id), Some(unprot));
     let id_b = input
         .submit(
-            b.clone(),
+            b,
             "b".into(),
             "Protected B".into(),
             Some(protected_direct(202, 20.0)),

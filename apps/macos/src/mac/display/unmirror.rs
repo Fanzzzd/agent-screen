@@ -148,7 +148,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
     let mut screens: Vec<arrangement::Screen> = before
         .iter()
         .filter(|s| online.contains(&s.id))
-        .cloned()
+        .copied()
         .collect();
     for &d in new {
         screens.retain(|s| s.id != d);

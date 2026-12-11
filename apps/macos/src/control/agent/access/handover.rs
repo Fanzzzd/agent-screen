@@ -19,7 +19,10 @@ use serde_json::{Map, Value, json};
 /// session's Window Access: claimed with the check in one step, checked
 /// again right before it moves, and given up if a revoke, a Takeover, a
 /// Take Back or the display ending came in between.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window handover threads display, session, window, and placement context"
+)]
 pub(in crate::control::agent) async fn hand_over(
     core: &Entity<Core>,
     id: DisplayId,

@@ -386,7 +386,7 @@ fn stranded_window_on_review_display_transfers_and_undoes_cleanly() {
         .transfer_stranded_on_review(7, 8, w)
         .expect("stranded review transfer");
     assert!(!d.get(7).unwrap().returned.contains(&w.window_id));
-    let transferred = d.get(8).unwrap().records.get(&w.window_id).unwrap();
+    let transferred = &d.get(8).unwrap().records[&w.window_id];
     assert_eq!(transferred.origin, Origin::HandedOver);
     assert_eq!(transferred.home.as_ref(), Some(&saved_home));
 
@@ -430,7 +430,7 @@ fn stranded_window_on_review_display_transfers_and_undoes_cleanly() {
         let moved_sw = d
             .transfer_stranded_on_review(7, 8, sw)
             .expect("stranded non-handover transfer");
-        let rec_sw = d.get(8).unwrap().records.get(&sw.window_id).unwrap();
+        let rec_sw = &d.get(8).unwrap().records[&sw.window_id];
         assert_eq!(rec_sw.origin, Origin::Placed);
         assert!(rec_sw.home.is_none());
         d.undo_transfer(moved_sw);

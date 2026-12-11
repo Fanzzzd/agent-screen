@@ -275,7 +275,7 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
     // 1. Armed hold past its deadline stops swallowing immediately.
     let armed_id = arm(Mode::Auto, Armed::new(), Vec::new());
     if let State::Armed { deadline, .. } = &mut *state() {
-        *deadline = Some(Instant::now() - Duration::from_millis(1));
+        *deadline = Instant::now().checked_sub(Duration::from_millis(1));
     }
     let late_armed = synthetic_event(CGEventType::KeyDown);
     assert!(!handle_seen_with(CGEventType::KeyDown, &late_armed, |_| {}));
@@ -424,7 +424,7 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
         vec![(Kind::KeyDown, Held(synthetic_event(CGEventType::KeyDown)))],
     );
     if let State::Armed { deadline, .. } = &mut *state() {
-        *deadline = Some(Instant::now() - Duration::from_millis(1));
+        *deadline = Instant::now().checked_sub(Duration::from_millis(1));
     }
     let fresh_key = synthetic_event(CGEventType::KeyDown);
     assert!(
@@ -533,7 +533,7 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
         )],
     );
     if let State::Armed { deadline, .. } = &mut *state() {
-        *deadline = Some(Instant::now() - Duration::from_millis(1));
+        *deadline = Instant::now().checked_sub(Duration::from_millis(1));
     }
     let live_click = synthetic_event(CGEventType::LeftMouseDown);
     CGEvent::set_location(Some(&live_click), CGPoint::new(420.0, 310.0));

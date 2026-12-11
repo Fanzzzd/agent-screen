@@ -302,7 +302,7 @@ impl Row {
         // The width grows with the tile: halve the gap to the widest fit.
         let (mut fits, mut too_wide) = (self.min_tile, self.max_tile);
         for _ in 0..24 {
-            let mid = (fits + too_wide) / 2.;
+            let mid = f32::midpoint(fits, too_wide);
             if self.width(mid, displays, phones) <= room {
                 fits = mid;
             } else {

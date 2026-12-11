@@ -198,7 +198,7 @@ fn a_reused_display_rejects_late_work_from_its_previous_lifetime() {
         .unwrap();
     assert_ne!(before, after);
     assert_eq!(
-        q.enqueue(before.clone(), "later".into(), "Drag".into(), 2),
+        q.enqueue(before, "later".into(), "Drag".into(), 2),
         Err(EnqueueError::Closed)
     );
     assert!(
@@ -520,7 +520,7 @@ fn shared_queue_entries_intent_and_defer_after_peer() {
     assert_eq!(running_entry.purpose.as_deref(), Some("front click"));
     assert_eq!(running_entry.expect_s, Some(5));
 
-    // Requeueing returns it to `waiting_for_app`; finishing removes it.
+    // Requeuing returns it to `waiting_for_app`; finishing removes it.
     q.requeue_front(front_id);
     let requeued = q.entries(12_000, peer);
     assert_eq!(

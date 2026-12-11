@@ -18,7 +18,6 @@ use std::time::Duration;
 /// puts it back there, a second or more later when the pass is slow. Nothing
 /// moves it again after that, so it would stay on the user's screen. Stops
 /// once the user takes the window back.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::control::agent) fn guard_placed_with(
     core: &Entity<Core>,
     target: WindowTarget,

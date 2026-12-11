@@ -500,7 +500,7 @@ fn a_revoked_autonomy_mode_is_not_brought_back_after_corruption() {
     assert_eq!(first.mode(), Mode::Auto);
     assert!(first.unrestricted && first.user_displays);
     // The user revokes all of it.
-    let mut revoked = first.clone();
+    let mut revoked = first;
     revoked.stop();
     revoked.set_unrestricted(false);
     revoked.set_user_displays(false);

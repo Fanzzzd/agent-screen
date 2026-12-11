@@ -22,7 +22,10 @@ use serde_json::{Map, Value, json};
 /// The holder's records let it go; a Handover the user gave the holder
 /// still returns to the user (ADR 0017). A window coming back from a visit
 /// gets the record its session had. Both sessions hear it once in `turns`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window transfer threads source, destination, session, and display metadata"
+)]
 pub(in crate::control) async fn transfer_window(
     core: &Entity<Core>,
     from: DisplayId,
@@ -41,7 +44,10 @@ pub(in crate::control) async fn transfer_window(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sequenced window transfer threads source, destination, session, and turn sequence"
+)]
 pub(in crate::control) async fn transfer_window_with_seq(
     core: &Entity<Core>,
     from: DisplayId,
@@ -72,7 +78,10 @@ pub(in crate::control) async fn transfer_window_with_seq(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inner window transfer threads source, destination, session, and optional sequence"
+)]
 pub(in crate::control::agent) async fn transfer_window_inner(
     core: &Entity<Core>,
     from: DisplayId,

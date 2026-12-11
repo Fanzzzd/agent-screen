@@ -147,7 +147,7 @@ fn stop_all_drains_cancels_blocks_and_repeats() {
         .into_iter()
         .map(|mut f| (f.id, f.take_recording()))
         .collect();
-    taken.sort();
+    taken.sort_unstable();
     assert_eq!(taken, vec![(1, "one"), (2, "two")]);
     assert!(all.reserve(4).is_err(), "no start after shutdown begins");
     assert!(all.with_active(1, |_| ()).is_none());
@@ -348,7 +348,9 @@ fn wait_for_terminal_extends_past_interactive_wait_during_shutdown() {
     // Already-queued completion is collected even at an expired deadline.
     let (sink2, _handle2, rx2) = CallbackHandle::new();
     sink2.complete(Ok(()));
-    let past = Instant::now() - Duration::from_millis(1);
+    let past = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .expect("monotonic clock exceeds 1ms");
     let outcome2 = wait_for_terminal_with(&rx2, Duration::ZERO, || Some(past));
     assert!(matches!(outcome2, Ok(Ok(()))));
 }

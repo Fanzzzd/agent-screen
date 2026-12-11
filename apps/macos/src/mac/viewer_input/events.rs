@@ -483,9 +483,9 @@ fn handle_in(
                     s.downs.remove(&code);
                     *after = Some(After::Through(Through {
                         event: objc2::Message::retain(event),
-                        window: window.clone(),
+                        window,
                         display,
-                        forwarder: forwarder.clone(),
+                        forwarder,
                     }));
                     return true;
                 }
@@ -534,7 +534,7 @@ fn handle_in(
                     && source == Source::InputMethod
                     && secrecy == Secrecy::Open
                 {
-                    *after = Some(After::Sees(window.clone(), objc2::Message::retain(event)));
+                    *after = Some(After::Sees(window, objc2::Message::retain(event)));
                 }
                 true
             }

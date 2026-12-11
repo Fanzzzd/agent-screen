@@ -356,7 +356,10 @@ pub(super) async fn use_display(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct input enqueue threads display, session, target PIDs, and action plan"
+)]
 pub(super) async fn queued_direct_input(
     core: &Entity<Core>,
     connection: u64,
@@ -512,7 +515,10 @@ pub(super) async fn queued_direct_input(
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "user-display element action threads display, session, target, and action inputs"
+)]
 pub(super) async fn user_element_action(
     core: &Entity<Core>,
     connection: u64,

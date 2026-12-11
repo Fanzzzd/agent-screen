@@ -36,7 +36,10 @@ fn drag_board() -> isize {
 /// stopped, or a window that left the display, ends it. It gets exactly
 /// `from` at the press and exactly `to` at the release. The button goes up
 /// before this returns, however it ends.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "real_input::drag takes target, drop, endpoints, and drag gesture callbacks explicitly"
+)]
 pub fn drag(
     target: WindowTarget,
     drop: WindowTarget,
@@ -151,7 +154,7 @@ pub fn drag(
             let waiting = std::time::Instant::now();
             loop {
                 if drag_board() != board {
-                    session = Some(began.elapsed() - pressed);
+                    session = Some(began.elapsed().saturating_sub(pressed));
                     break;
                 }
                 if waiting.elapsed() >= limit || touched() {
@@ -273,7 +276,10 @@ pub fn drag(
 /// to stop goes up where `find_safe_release` says, never over Agent
 /// Screen's own windows or a Protected App; with no such point, the
 /// release goes to the target's process alone when `can_post_to_target`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "real_input::click_at takes target, coordinates, flags, and fallback hooks explicitly"
+)]
 pub fn click_at(
     target: WindowTarget,
     at: (f64, f64),

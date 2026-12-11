@@ -114,7 +114,10 @@ impl Mark {
 
     fn control(&self) -> (f32, f32) {
         let to = self.to();
-        ((self.from.0 + to.0) / 2., self.from.1.min(to.1) - self.bow)
+        (
+            f32::midpoint(self.from.0, to.0),
+            self.from.1.min(to.1) - self.bow,
+        )
     }
 
     /// The point at `t` along the arc.

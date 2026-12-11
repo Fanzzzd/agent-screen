@@ -53,7 +53,10 @@ pub(in crate::control::agent) async fn settle_exact(
 /// of its closed windows: that record moves here with its Origin and Home,
 /// so a Handover stays one. None is touched unless the claim goes ahead,
 /// and one put back if the window can't be placed.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "follow-up window settle threads core, display, session, and placement context"
+)]
 pub(in crate::control::agent) async fn settle_following(
     core: &Entity<Core>,
     mut target: WindowTarget,

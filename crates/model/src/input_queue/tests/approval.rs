@@ -268,12 +268,7 @@ fn retrying_with_a_protected_or_each_request_upgrades_flags_and_clears_allowance
     // bump the approval token, and refresh the shown reason.
     let before_upgrade_card = q.approval();
     let retry = q
-        .enqueue_each(
-            a.clone(),
-            "drag".into(),
-            "Drag into Keychain".into(),
-            50_000,
-        )
+        .enqueue_each(a, "drag".into(), "Drag into Keychain".into(), 50_000)
         .unwrap();
     assert_eq!(retry, id);
     let r = q.request(id).unwrap();
@@ -292,9 +287,7 @@ fn a_protected_each_request_does_not_piggyback_on_an_open_user_grant() {
     let mut q = queue();
     let a = owner("a", 1);
     let b = owner("b", 2);
-    let plain = q
-        .enqueue(a.clone(), "drag-a".into(), "Drag A".into(), 0)
-        .unwrap();
+    let plain = q.enqueue(a, "drag-a".into(), "Drag A".into(), 0).unwrap();
     assert!(q.allow(q.approval(), 1));
     assert_eq!(q.start(1), Some(plain));
     assert!(q.finish(plain, 2));
@@ -302,7 +295,7 @@ fn a_protected_each_request_does_not_piggyback_on_an_open_user_grant() {
     // While the user's grant is still open, a protected `each` request
     // must not be admitted or started without its own Allow.
     let bank = q
-        .enqueue_each(b.clone(), "drag-b".into(), "Drag into Bank".into(), 3)
+        .enqueue_each(b, "drag-b".into(), "Drag into Bank".into(), 3)
         .unwrap();
     assert!(!q.grant_covers(q.request(bank).unwrap()));
     assert_eq!(q.start(3), None);
@@ -394,7 +387,7 @@ fn allow_hands_on_display_1_never_starts_older_display_2_or_lapsed_protected_req
     // scoped hands grant is open must NOT enter `participants` or get
     // `allowedAt`.
     let new_d2 = q
-        .enqueue(b.clone(), "drag-b".into(), "Drag B".into(), 4 + IDLE_MS)
+        .enqueue(b, "drag-b".into(), "Drag B".into(), 4 + IDLE_MS)
         .unwrap();
     assert_eq!(q.request(new_d2).unwrap().times.allowed, None);
     assert!(!q.grant_covers(q.request(new_d2).unwrap()));

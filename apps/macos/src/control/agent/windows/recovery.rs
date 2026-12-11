@@ -264,7 +264,10 @@ pub(in crate::control::agent) fn closed_app(
 /// for (#413): place_window never sends the agent to ask the user for a
 /// Dock click. For a `wanted` window id, only that window answers, and the
 /// app is never asked for a new window in its place.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window reopen recovery threads display, session, window target, and placement options"
+)]
 pub(in crate::control::agent) async fn reopen_for_place(
     core: &Entity<Core>,
     id: DisplayId,

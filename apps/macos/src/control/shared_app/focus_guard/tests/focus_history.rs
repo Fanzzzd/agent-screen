@@ -9,7 +9,9 @@ fn later_focus_checks_preserve_guard_history() {
     // existing `activity_since` baseline, `user_windows_before` snapshot,
     // `current_user_window`, and theft/ambiguity history across a trailing
     // caret write instead of recapturing.
-    let original_at = std::time::Instant::now() - std::time::Duration::from_secs(5);
+    let original_at = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(5))
+        .expect("monotonic clock exceeds 5s");
     let existing = super::super::FocusGuard {
         beside: super::super::Beside {
             target: super::super::WindowTarget {
@@ -371,7 +373,9 @@ fn later_focus_checks_preserve_guard_history() {
     // advance `last_read_started`, AND a subsequent known-agent check with
     // `acted_before: true` (even if `acted_since_prev: false`) must NOT
     // raise stale A over an in-flight user window switch B.
-    let t0 = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let t0 = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(2))
+        .expect("monotonic clock exceeds 2s");
     let t1 = std::time::Instant::now();
     let mut last = t0;
     super::super::advance_last_read_started(&mut last, t1, true, false);

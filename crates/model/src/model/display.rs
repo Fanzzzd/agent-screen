@@ -69,7 +69,6 @@ pub struct Display<H> {
     /// in `turns`.
     pub given: std::collections::BTreeSet<WindowId>,
     /// The platform display. Only held: dropping it removes the display.
-    #[allow(dead_code)]
     pub handle: H,
 }
 

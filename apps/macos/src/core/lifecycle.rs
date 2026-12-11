@@ -117,7 +117,10 @@ impl Core {
     /// Attach a physical User Display (`use_display`) for `owner`. Returns
     /// `Ok(true)` if the same session already holds it (reused), `Ok(false)`
     /// if newly attached, or `Err` if another session holds it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "user-display attachment registers display metadata, bounds, and session identity"
+    )]
     pub fn attach_user_display(
         &mut self,
         id: DisplayId,
@@ -227,7 +230,10 @@ impl Core {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "session call bookkeeping updates display state, session metadata, and activity log"
+    )]
     pub(crate) fn begin_session_call_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,

@@ -98,7 +98,6 @@ pub(in crate::control::agent) fn same_lifetime_in(
 /// The mode decides a Window Request for the user's windows: take the
 /// first, front to back, it may take; in Auto, wait for the first In Use
 /// to be free; or leave it to the user.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::control::agent) async fn by_mode(
     core: &Entity<Core>,
     id: DisplayId,
@@ -182,7 +181,6 @@ pub(in crate::control::agent) const HELD_ELSEWHERE: &str = "held_elsewhere";
 pub(in crate::control::agent) const NOW_ON_SCREEN: &str = "now_on_screen";
 
 /// The mode takes the window, as a Handover that returns to the user.
-#[allow(clippy::too_many_arguments)]
 pub(in crate::control::agent) async fn take_by_mode(
     core: &Entity<Core>,
     id: DisplayId,
@@ -226,7 +224,10 @@ pub(in crate::control::agent) async fn take_by_mode(
 /// holder (or user window) so Auto In Use Hand Over fallbacks never show a
 /// stale holder, and honor YOLO/mode directly when the current state is
 /// already covered without opening a card (#414).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window approval evaluation threads live state, window, and session inputs"
+)]
 pub(in crate::control::agent) async fn ask_from_now(
     now: Now,
     window: &windows::Window,
@@ -288,7 +289,7 @@ pub(in crate::control::agent) async fn ask_from_now(
             }
             let (_, subject, hands) = window_autonomy_state(core, target, false, cx).await;
             let why = (subject.protected && !hands.unrestricted)
-                .then(|| crate::autonomy::CardNote::Protected(app.to_string()));
+                .then(|| crate::autonomy::CardNote::Protected(app.clone()));
             Ok(ByMode::Ask {
                 index,
                 why,
@@ -325,7 +326,10 @@ pub(in crate::control::agent) async fn ask_from_now(
 /// for the answer. Granted, the window goes over as a Handover. `held`:
 /// another Agent Session or a Review Display holds it, the card names the
 /// holder, and Hand Over moves it from there as a Placement (ADR 0017).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window request entrypoint threads display, session, window, and request inputs"
+)]
 pub(in crate::control::agent) async fn request_window(
     core: &Entity<Core>,
     id: DisplayId,
@@ -354,7 +358,10 @@ pub(in crate::control::agent) async fn request_window(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window request helper threads display, session, window, and optional prompt inputs"
+)]
 pub(in crate::control::agent) async fn request_window_with(
     core: &Entity<Core>,
     id: DisplayId,

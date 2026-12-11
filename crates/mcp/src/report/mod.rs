@@ -332,7 +332,10 @@ fn account() -> Option<String> {
 /// Run `report_issue`: redact, check for duplicates and fixes once the user
 /// has agreed to reports, then send. `cancelled` resolves when the client
 /// cancels the call.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "report_issue entrypoint wires the MCP tool dependencies explicitly"
+)]
 pub async fn run(
     args: &Object,
     session: &Session,

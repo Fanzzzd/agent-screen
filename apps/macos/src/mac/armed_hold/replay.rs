@@ -19,7 +19,10 @@ use std::time::Instant;
 /// `KeyUp`, `Modifiers`) and post-expiry live events keep `pending_tail > 0`
 /// until posted so live events preserve FIFO order without disappearing or
 /// overtaking a queued release.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replay helper accepts injected event posting and timing hooks for unit tests"
+)]
 pub(super) fn send_with(
     drain_id: u64,
     held: &[Queued],

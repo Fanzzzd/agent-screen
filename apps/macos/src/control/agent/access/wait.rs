@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 /// moment it is no longer In Use. Hand Over and Keep on the line answer
 /// it; a change to Ask shows the card; the call's timeout ends it with
 /// `window_in_use`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window wait loop threads display, session, window, and timeout context"
+)]
 pub(in crate::control::agent) async fn wait_for_window(
     core: &Entity<Core>,
     id: DisplayId,
@@ -327,7 +330,10 @@ pub(in crate::control::agent) async fn wait_for_window(
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window request loop threads display, session, window, and retry inputs"
+)]
 pub(in crate::control::agent) async fn request_window_loop(
     core: &Entity<Core>,
     id: DisplayId,

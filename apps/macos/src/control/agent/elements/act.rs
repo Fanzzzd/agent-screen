@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 /// One action on an accessibility element. AX actions reach background apps
 /// without focusing them; clicks go through the input forwarder at the
 /// element's center.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "element action dispatch threads display, session, target, and action parameters"
+)]
 pub(in crate::control::agent) async fn act(
     core: &Entity<Core>,
     id: DisplayId,

@@ -381,7 +381,10 @@ impl Queue {
         self.insert(owner, operation, reason, now, true, false, false, false)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal queue insertion takes explicit request metadata and clock"
+    )]
     fn insert(
         &mut self,
         owner: Owner,

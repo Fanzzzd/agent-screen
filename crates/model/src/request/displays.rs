@@ -322,8 +322,7 @@ impl<H> Displays<H> {
                 // for its holder again and moves it from there, as a
                 // Placement (ADR 0017).
                 if held {
-                    d.requests
-                        .resolve(kind, Resolution::HandedOver(window.clone()));
+                    d.requests.resolve(kind, Resolution::HandedOver(window));
                     return Ok(Vec::new());
                 }
                 // The user's window, but another session holds it now:

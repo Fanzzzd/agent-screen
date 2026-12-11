@@ -120,7 +120,7 @@ impl ValueAccess for Fake {
         let target_spent = self.read_cost.min(remaining);
         let mut waited = Duration::ZERO;
         while waited < target_spent {
-            let chunk = READ_SLICE.min(target_spent - waited);
+            let chunk = READ_SLICE.min(target_spent.saturating_sub(waited));
             self.clock += chunk;
             waited += chunk;
             if self.stopped && waited < target_spent {

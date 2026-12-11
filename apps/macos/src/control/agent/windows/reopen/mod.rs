@@ -561,7 +561,10 @@ pub(in crate::control::agent) fn release_reopen_claim(
 /// The user took a reopened window but it was not kept with them (hidden,
 /// minimized or closed meanwhile): unless it sits on display `id`, the
 /// provisional claim goes and the stale records it took over come back.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "claim rollback threads display, session, target, and displaced claim records"
+)]
 pub(in crate::control::agent) async fn release_user_took_claim(
     core: &Entity<Core>,
     id: DisplayId,

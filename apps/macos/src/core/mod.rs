@@ -208,7 +208,7 @@ struct Reclaim {
 
 /// A new display waits this long for its record, and merges with others.
 const RECLAIM_DELAY: Duration = Duration::from_secs(3);
-const RECLAIM_EVERY: Duration = Duration::from_secs(30 * 60);
+const RECLAIM_EVERY: Duration = Duration::from_mins(30);
 
 impl Core {
     pub fn new() -> Self {

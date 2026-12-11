@@ -489,7 +489,10 @@ pub fn pane_status(text: impl Into<SharedString>, theme: &Theme) -> AnyElement {
 
 /// An inline confirmation under the row that asked: what turning it on
 /// allows and how it ends, Cancel, and the verb in `color`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GPUI confirm-box widget takes id, copy strings, accent color, theme, and callbacks"
+)]
 pub fn confirm_box(
     id: &'static str,
     color: Hsla,

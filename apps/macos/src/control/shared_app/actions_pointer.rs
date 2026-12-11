@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 /// A click in the agent's window beside the user's. Nothing is posted: a
 /// field under the point is picked for `type`, a control pressed.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared-app click threads core, display, session, target, and click parameters"
+)]
 pub async fn click(
     core: &Entity<Core>,
     id: DisplayId,
@@ -60,7 +63,10 @@ pub async fn click(
 /// accessibility didn't say which window has focus. Nothing is posted,
 /// as beside the user's window: a press or a picked field through
 /// accessibility, or a refusal.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "unverified shared-app click threads core, display, session, and target parameters"
+)]
 pub async fn click_unverified(
     core: &Entity<Core>,
     id: DisplayId,
@@ -88,7 +94,10 @@ pub async fn click_unverified(
 /// A click at `point` in `target`'s window through accessibility: a press,
 /// or a field picked for type. `why` says why nothing is posted, `check`
 /// is the user's window to keep focused.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "press_at threads core, display, target, coordinates, and focus-guard state"
+)]
 async fn press_at(
     core: &Entity<Core>,
     id: DisplayId,

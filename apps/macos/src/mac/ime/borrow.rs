@@ -204,7 +204,6 @@ pub(super) fn wait_for_focus_with(
 /// background windows, or windows returning from a prior hand-back) receive
 /// `wake()` once their app owns global focus, and exact target window focus
 /// is still verified before any key is posted.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn acquire_target_focus_with(
     mut app_focused: impl FnMut() -> bool,
     wake: impl FnOnce(),

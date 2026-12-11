@@ -120,7 +120,10 @@ impl ReopenCheck {
 pub(in crate::control::agent) const REOPEN_USER_TAKEN_MSG: &str =
     "the user activated or used the app since its window was reopened; it stays with them";
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window placement threads core, display, session, target, and layout parameters"
+)]
 pub(in crate::control::agent) async fn place_once_for_lifetime(
     core: &Entity<Core>,
     target: WindowTarget,
@@ -273,7 +276,10 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
 /// Move a window onto display `id` and keep it there, stopping immediately
 /// before any initial or retry move if display `id` no longer matches `initial`
 /// (ended, entered Review, or was replaced by a new display with the same ID).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "place-and-hold helper accepts injected OS hooks for deterministic unit tests"
+)]
 pub(in crate::control::agent) async fn place_and_hold_for_lifetime_with(
     core: &Entity<Core>,
     target: WindowTarget,

@@ -136,6 +136,10 @@ fn tail(path: &std::path::Path, max: u64) -> Option<String> {
     let start = len.saturating_sub(max);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
+    #[expect(
+        clippy::verbose_file_reads,
+        reason = "seeks to a tail offset before reading the remainder of the log"
+    )]
     file.read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Some(match (start > 0, text.split_once('\n')) {
@@ -496,7 +500,11 @@ mod tests {
         }
         assert!(writer.flush());
         let text = std::fs::read_to_string(&path).unwrap();
-        let want: String = (0..500).map(|i| format!("line {i}\n")).collect();
+        use std::fmt::Write as _;
+        let mut want = String::new();
+        for i in 0..500 {
+            let _ = writeln!(want, "line {i}");
+        }
         assert_eq!(text, want);
     }
 

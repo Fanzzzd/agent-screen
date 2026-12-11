@@ -318,12 +318,11 @@ impl Shell {
                 .min(screen.origin.x + screen.size.width - w - 8.0)
                 .max(screen.origin.x + 8.0);
             let frame = rect(x.round(), (top - h).round(), w, h);
-            let shown = window.clone();
             native::later(move || {
-                native::set_alpha(&shown, 0.0);
-                native::set_frame(&shown, offset(frame, 10.0));
-                native::order_front(&shown);
-                native::animate(&shown, frame, 1.0, 0.24);
+                native::set_alpha(&window, 0.0);
+                native::set_frame(&window, offset(frame, 10.0));
+                native::order_front(&window);
+                native::animate(&window, frame, 1.0, 0.24);
             });
             self.card_phone = Some(phone);
             self.card_input = false;
@@ -373,12 +372,11 @@ impl Shell {
             .min(screen.origin.x + screen.size.width - w - 8.0)
             .max(screen.origin.x + 8.0);
         let frame = rect(x.round(), (top - h).round(), w, h);
-        let shown = window.clone();
         native::later(move || {
-            native::set_alpha(&shown, 0.0);
-            native::set_frame(&shown, offset(frame, 10.0));
-            native::order_front(&shown);
-            native::animate(&shown, frame, 1.0, 0.24);
+            native::set_alpha(&window, 0.0);
+            native::set_frame(&window, offset(frame, 10.0));
+            native::order_front(&window);
+            native::animate(&window, frame, 1.0, 0.24);
         });
         self.card_shown = Some((id, request, answers));
         self.card_input = input;

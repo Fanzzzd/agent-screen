@@ -73,7 +73,10 @@ pub(in crate::control::agent) async fn held_window(
 /// card. A Review Display's window is the user's to give (ADR 0017): YOLO
 /// moves it, and else the card asks. The user's words relayed from the
 /// conversation move either at once when they name the window or its app.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "held-window lookup threads display, session, target, and placement context"
+)]
 pub(in crate::control::agent) async fn take_held(
     core: &Entity<Core>,
     id: DisplayId,

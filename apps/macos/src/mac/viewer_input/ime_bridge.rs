@@ -101,7 +101,7 @@ fn drop_marked() {
 pub(super) fn retag_held(generation: u64) {
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
-            for held in s.held.iter_mut() {
+            for held in &mut s.held {
                 held.generation = generation;
             }
         }

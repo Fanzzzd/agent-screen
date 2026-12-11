@@ -271,7 +271,7 @@ fn reset_helper(control: &Control, dir: &Path) -> Result<()> {
     check(
         "then opens the bundle at Settings",
         open_line == format!("{} --args --setup\n", bundle.display()),
-        open_line.clone(),
+        open_line,
     );
 
     // The CLI asks first; no answer, nothing.
@@ -300,7 +300,7 @@ fn reset_helper(control: &Control, dir: &Path) -> Result<()> {
             && said.contains("ends any open Agent Displays")
             && said.contains("Nothing was reset")
             && declined.status.code() == Some(1),
-        said.clone(),
+        said,
     );
     let bad = run_cli(&["permissions", "wipe"], "")?;
     check(
@@ -351,7 +351,7 @@ fn reset_helper(control: &Control, dir: &Path) -> Result<()> {
     check(
         "and its bundle opens at Settings",
         open_line == format!("{} --args --setup\n", debug_app().display()),
-        open_line.clone(),
+        open_line,
     );
     Ok(())
 }

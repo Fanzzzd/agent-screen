@@ -375,7 +375,7 @@ impl Ledger {
             })
             .map(|(&key, _)| key)
             .collect();
-        keys.sort();
+        keys.sort_unstable();
         let groups: Vec<(u64, Vec<i64>)> = keys
             .into_iter()
             .map(|key| {
@@ -411,7 +411,7 @@ impl Ledger {
     pub fn adopted(&self, session: &str) {
         let mut state = self.state.lock().unwrap();
         let run = state.run;
-        for (&(_, r), m) in state.made.iter_mut() {
+        for (&(_, r), m) in &mut state.made {
             if r < run && m.session == session {
                 m.adopted = true;
                 m.started.clear();

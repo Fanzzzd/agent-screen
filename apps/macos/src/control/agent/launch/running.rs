@@ -210,7 +210,10 @@ pub(in crate::control::agent) async fn held_url_window(
 /// Ask a running app for a new window: through the agents' instance pipe
 /// (ADR 0022), or through the app's New Window menu item with retries for an
 /// app that just started.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "running-app window request threads display, session, app metadata, and launch args"
+)]
 pub(super) async fn request_running_window(
     core: &Entity<Core>,
     id: DisplayId,

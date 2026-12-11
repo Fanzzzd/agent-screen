@@ -264,7 +264,7 @@ fn plan_forget_downs<F: Clone>(
 /// Schedule key-up for every key the shown target got the press of.
 fn plan_release_downs<F: Clone>(s: &mut State<F>, plan: &mut ReleasePlan<F>) {
     let shown = s.display.clone();
-    for (code, down) in s.downs.iter_mut() {
+    for (code, down) in &mut s.downs {
         if *down == Down::Raw {
             if let Some((display, forwarder)) = &shown {
                 plan.key_ups.push((*display, forwarder.clone(), *code, 0));

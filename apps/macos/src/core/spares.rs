@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 /// them for `SPARE_LIFE`, and new displays are limited to `MADE` per
 /// `MADE_WINDOW` for agents.
 pub(super) const SPARES: usize = 3;
-pub(super) const SPARE_LIFE: Duration = Duration::from_secs(10 * 60);
+pub(super) const SPARE_LIFE: Duration = Duration::from_mins(10);
 pub(super) const MADE: usize = 10;
 /// Each display added or removed stops every window on the Mac from
 /// drawing for 0.2 to 0.9 s, Core Animation's own animations too; keeping
@@ -32,9 +32,9 @@ const TIDY_EVERY: Duration = Duration::from_secs(15);
 /// `READY` are ready, so that many "+" in a row add no display, and no
 /// spare expires: up to `SPARES` stay, so idle tidy changes no display
 /// that Universal Control would recompute and send to a linked Mac.
-const WARM: Duration = Duration::from_secs(60 * 60);
+const WARM: Duration = Duration::from_hours(1);
 const READY: usize = 2;
-pub(super) const MADE_WINDOW: Duration = Duration::from_secs(10 * 60);
+pub(super) const MADE_WINDOW: Duration = Duration::from_mins(10);
 
 impl Core {
     /// Ids of unused spare displays kept for reuse.

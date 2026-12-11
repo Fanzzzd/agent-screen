@@ -614,7 +614,7 @@ fn frames(pid: i32) -> Vec<(u64, i64, i64, i64, i64)> {
             ))
         })
         .collect();
-    frames.sort();
+    frames.sort_unstable();
     frames
 }
 

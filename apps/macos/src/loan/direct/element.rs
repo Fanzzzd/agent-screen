@@ -6,7 +6,10 @@ use agent_screen_model::direct_input::{EndpointPids, TargetExpectation, verify_e
 use agent_screen_model::real_click;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct element execution threads display, target, token, action, and cancellation hooks"
+)]
 pub(super) fn execute_direct_element(
     display: DisplayId,
     area: Rect,

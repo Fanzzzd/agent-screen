@@ -347,14 +347,3 @@ pub fn front() -> Option<i32> {
 pub fn activations() -> u64 {
     ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
-
-/// Whether `at` is still directly over `expected` (`menu` when clicking an
-/// open pop-up menu, else `window`).
-#[allow(dead_code)]
-pub fn real_click_still_under(
-    at: (f64, f64),
-    window: WindowTarget,
-    menu: Option<WindowTarget>,
-) -> bool {
-    real_click_hit_pid(at, window, menu).is_some()
-}

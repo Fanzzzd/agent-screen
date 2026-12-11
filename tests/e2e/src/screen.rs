@@ -181,15 +181,17 @@ pub(crate) fn finish_sighting() -> bool {
         .collect();
     let (offenders, unjudged) = judge_sightings(&seen, &allowed);
     let lines = |list: &[&Sighting]| -> String {
-        list.iter()
-            .map(|s| {
-                let [x, y, w, h] = s.frame;
-                format!(
-                    "\n  {} (pid {}, layer {}) {:?} at {x},{y} {w}x{h}: {} ms, from {} to {} ms, load {:.1}",
-                    s.owner, s.pid, s.layer, s.title, s.ms, s.first, s.last, s.load
-                )
-            })
-            .collect()
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for s in list {
+            let [x, y, w, h] = s.frame;
+            let _ = write!(
+                out,
+                "\n  {} (pid {}, layer {}) {:?} at {x},{y} {w}x{h}: {} ms, from {} to {} ms, load {:.1}",
+                s.owner, s.pid, s.layer, s.title, s.ms, s.first, s.last, s.load
+            );
+        }
+        out
     };
     if !unjudged.is_empty() {
         println!(
@@ -236,11 +238,14 @@ pub fn capture_window(name: &str, id: u64) -> Result<PathBuf> {
 }
 
 pub fn digest(file: &Path) -> String {
+    use std::fmt::Write as _;
     let bytes = std::fs::read(file).unwrap_or_default();
-    Md5::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let digest = Md5::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// The color at a point of a capture taken at 2x, given in capture points.

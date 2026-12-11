@@ -86,7 +86,7 @@ impl Turns {
                 })
                 .map(|(&w, _)| w)
                 .collect();
-            for (w, slot) in self.slots.iter_mut() {
+            for (w, slot) in &mut self.slots {
                 if slot.holder == display && window.is_none_or(|x| x == *w) {
                     slot.released = false;
                     if slot.turn == Turn::Done {
@@ -160,7 +160,10 @@ impl Turns {
 
     /// Like [`Turns::set_turn`], recording an optional holder `purpose` and
     /// structured yield [`Promise`] (`in_seconds` / `at_step_end`) (#412).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors set_turn with structured purpose and yield promise"
+    )]
     pub fn set_turn_with(
         &mut self,
         display: DisplayId,
@@ -298,7 +301,10 @@ impl Turns {
 
     /// Like [`Turns::join`], storing the asking session's structured [`Intent`]
     /// (`purpose`, `expect_secs`) (#412).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors join with structured asker intent"
+    )]
     pub fn join_with_intent(
         &mut self,
         window: WindowId,
@@ -571,7 +577,10 @@ pub fn avail(
 
 /// Like [`avail`], honoring a holder's structured yield promise (`yield_at_ms`
 /// or `at_step_end`) (#412).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure turn-availability rule takes all slot and promise inputs explicitly"
+)]
 pub fn avail_with_promise(
     turn: Turn,
     u: &Usage,

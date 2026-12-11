@@ -16,7 +16,10 @@ use std::time::Instant;
 /// After an Autonomy Mode change (or turning on `unrestricted`) withdrew an
 /// open Window Request card: resolve the window from its current location
 /// without bypassing another live session's Window Turn (#414).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-grant handover threads display, session, window, and grant context"
+)]
 pub(in crate::control::agent) async fn after_mode_grant(
     core: &Entity<Core>,
     id: DisplayId,

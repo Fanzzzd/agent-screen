@@ -64,7 +64,7 @@ pub(super) fn check_expired_replay_and_tap_outages() {
     ));
     let crowd_id = arm(Mode::Auto, Armed::new(), stale_full);
     if let State::Armed { deadline, .. } = &mut *state() {
-        *deadline = Some(Instant::now() - Duration::from_millis(1));
+        *deadline = Instant::now().checked_sub(Duration::from_millis(1));
     }
     let fresh_click = synthetic_event(CGEventType::LeftMouseDown);
     CGEvent::set_location(Some(&fresh_click), CGPoint::new(500.0, 260.0));

@@ -18,13 +18,13 @@ This file is for agents working on Agent Screen's code. `docs/agents/AGENTS.md` 
 
 - Agent Screen exists so agents never take the user's pointer, keyboard or focus. Agent input goes to the target process through SkyLight (ADR 0001). The exceptions are the user-approved Input Queue and Keyboard Borrow (ADR 0013, ADR 0008) what the user's Autonomy Mode permits (ADR 0025), and User Displays the user switched on (ADR 0032). Outside those exceptions, nothing in the app warps the cursor, activates an app, or raises a window on the user's screen to get a job done.
 - Displays are addressed by the handle `create_display` or `use_display` returns (ADR 0002, ADR 0032, ADR 0033). The control socket's NDJSON protocol is the contract between `AgentScreen mcp` and the app (ADR 0005).
-- `crates/model` holds domain rules with no OS calls. Put a rule there when it can be tested without macOS.
+- `crates/model` holds domain rules with no OS calls (enforced by `#![forbid(unsafe_code)]`, `crates/model/clippy.toml`, and Linux CI). Put a rule there when it can be tested without macOS.
 - A display ends in review, and a Takeover ends only when the user hands control back (ADR 0004), or when the agent ends it after a checked Done Signal (ADR 0027). A new window belongs to the agent only under ADR 0007's rule.
 - Agent Screen ignores AeroSpace's closet display (vendor 0x4145, model 1) everywhere it lists displays (`mac::cg::is_closet`).
 - UI copy: `t("English", "中文")` or `tf!(…)` at the call site, both languages every time. Text sent to agents and log lines are English only.
 - Test-only control methods (`debugShow`, `debugTakeover`, …) sit behind `debug_methods()`. Give every new UI surface a `debugShow` entry so scripts can drive it without a real click. List each new method in `debug_gate::METHODS`, and each new surface in its preview or consent list, with its reach (ADR 0036); an unlisted one answers only on `e2e`.
 - App state is a `Record` in `crates/store` (ADR 0035); add no JSON state file. Settings that grant agents more are sealed (ADR 0036), and no CLI or debug method outside the `e2e` instance writes them.
-- Source files outside `vendor/` must stay at or below 800 lines, enforced by `.github/scripts/check-file-lines.py` (with `rustfmt.toml` and `clippy.toml` at the repo root). Split growing files along `CONTEXT.md` domain seams rather than slicing mechanically by line count, and extract large `#[cfg(test)]` suites into dedicated test modules. Never add entries to or raise budgets in `.github/scripts/file-lines-ratchet.txt`; after shrinking or finishing a ratcheted file, run `.github/scripts/check-file-lines.py --tighten`.
+- Source files outside `vendor/` must stay at or below 800 lines, enforced by `.github/scripts/check-file-lines.py` (with `rustfmt.toml`, `clippy.toml`, and `[workspace.lints]` at the repo root). Use `#[expect(..., reason = "...")]` instead of bare `#[allow(...)]` for justified lint suppressions. Split growing files along `CONTEXT.md` domain seams rather than slicing mechanically by line count, and extract large `#[cfg(test)]` suites into dedicated test modules. Never add entries to or raise budgets in `.github/scripts/file-lines-ratchet.txt`; after shrinking or finishing a ratcheted file, run `.github/scripts/check-file-lines.py --tighten`.
 
 ## Testing on this Mac
 
@@ -44,7 +44,8 @@ The developer's Agent Screen, AeroSpace and apps are running while you work.
 Before committing, run what CI runs:
 
 ```sh
-pnpm check   # <= 800-line check, cargo fmt --all --check, clippy -D warnings, cargo test --workspace
+pnpm check        # <= 800-line check, cargo fmt --all --check, clippy -D warnings, cargo test --workspace
+pnpm check:tools  # cargo deny (licenses/sources/bans), cargo shear, typos, shellcheck
 ```
 
 The test scripts are Rust too, in `tests/e2e` (see `docs/DEVELOPMENT.md`, Test). Clippy covers them; CI doesn't run them, since they need a Mac with the app's grants.

@@ -16,7 +16,10 @@ use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "queued drag threads display, session, target endpoints, and gesture parameters"
+)]
 pub(in crate::control::agent) async fn queued_drag(
     core: &Entity<Core>,
     connection: u64,
@@ -163,7 +166,10 @@ pub(in crate::control::agent) fn real_click_button(button: Button) -> real_click
 /// "Clicks"). The agent asks after a background click visibly had no
 /// effect; nothing goes out on the background route while the request is
 /// outstanding, so the click never runs twice.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "queued click threads display, session, window target, and click parameters"
+)]
 pub(in crate::control::agent) async fn queued_click(
     core: &Entity<Core>,
     connection: u64,

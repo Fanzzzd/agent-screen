@@ -78,7 +78,10 @@ pub(super) fn grow(
         )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GPUI display tile builder takes display state, preview frame, geometry, and handlers"
+)]
 pub(super) fn tile(
     id: DisplayId,
     label: String,

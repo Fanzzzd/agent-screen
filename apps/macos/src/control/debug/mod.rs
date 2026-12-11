@@ -443,7 +443,13 @@ pub(super) async fn handle(
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                panic!("debugPanic");
+                #[expect(
+                    clippy::panic,
+                    reason = "debugPanic intentionally panics to exercise crash reporting"
+                )]
+                {
+                    panic!("debugPanic");
+                }
             })
             .detach();
             Ok(json!({}))

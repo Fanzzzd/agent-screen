@@ -266,8 +266,10 @@ unsafe extern "C" {
 const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
 
 /// The pid version of the process that has `pid` now, one of this user's.
-// libc marks its mach calls deprecated in favour of the mach2 crate.
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "libc marks mach_task_self/task_for_pid deprecated in favour of mach2"
+)]
 pub fn pid_version(pid: i32) -> Option<u32> {
     let mut name: libc::mach_port_t = 0;
     // SAFETY: task_name_for_pid writes one port name; it is released below.

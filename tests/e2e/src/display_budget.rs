@@ -34,7 +34,11 @@ pub fn spend_display() -> Result<()> {
         );
     }
     times.push(now);
-    let text: String = times.iter().map(|t| format!("{t}\n")).collect();
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for t in &times {
+        let _ = writeln!(text, "{t}");
+    }
     std::fs::write(ledger, text)?;
     Ok(())
 }

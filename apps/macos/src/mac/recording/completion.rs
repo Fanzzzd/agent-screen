@@ -506,7 +506,10 @@ struct LateVideoState {
 /// `shutdown_deadline` if Quit starts), muxes audio if the late video succeeds,
 /// and writes the accurate `timeline_end(seconds, complete)` footer before
 /// releasing the wait guard.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deferred recording cleanup threads channels, file path, and completion callbacks"
+)]
 pub(super) fn defer_wait_after_terminal(
     finished: mpsc::Receiver<Result<(), String>>,
     cb_handle: CallbackHandle,

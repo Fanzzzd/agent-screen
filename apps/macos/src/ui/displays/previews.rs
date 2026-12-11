@@ -123,7 +123,7 @@ pub(super) fn made_up(surface: &str) -> Option<Snapshot> {
             agents(&mut displays, 2, 1728.);
             vec![Link {
                 edge: uc::EDGE_FIRST_LEFT,
-                first: end("PEER", peer.clone()),
+                first: end("PEER", peer),
                 second: end("HERE", "99999999-8888-7777-6666-555555555555".into()),
             }]
         }

@@ -16,7 +16,10 @@ fn main() {
         .map(|a| a.parse().expect("numbers"))
         .collect();
     let [width, height, scale, panel_width, panel_height, ..] = args[..] else {
-        panic!("WIDTH HEIGHT SCALE PANEL_WIDTH PANEL_HEIGHT [NOTCH_LEFT NOTCH_RIGHT NOTCH_DEPTH]");
+        eprintln!(
+            "usage: screen_edge WIDTH HEIGHT SCALE PANEL_WIDTH PANEL_HEIGHT [NOTCH_LEFT NOTCH_RIGHT NOTCH_DEPTH]"
+        );
+        std::process::exit(2);
     };
     let notch = match args[5..] {
         [left, right, depth] => Some(Notch::from_areas(width, left, right, depth)),

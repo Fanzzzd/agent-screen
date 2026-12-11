@@ -528,7 +528,7 @@ pub fn menu_bar_height(display: u32) -> f64 {
 }
 
 fn measure_menu_bar(mtm: MainThreadMarker, display: u32) -> Option<f64> {
-    for screen in objc2_app_kit::NSScreen::screens(mtm).iter() {
+    for screen in &objc2_app_kit::NSScreen::screens(mtm) {
         let number = screen
             .deviceDescription()
             .objectForKey(&NSString::from_str("NSScreenNumber"));

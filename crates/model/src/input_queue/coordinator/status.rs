@@ -9,7 +9,6 @@ const LAPSED_NEXT: &str = "The user allowed this request, but the approval ended
 impl InputQueue {
     /// Compact shared read-only queue summary across all sessions (`queue: [...]`, #412).
     /// Never exposes other sessions' raw `reason` or `operation` tokens.
-    #[allow(dead_code)]
     pub fn queue_summary<H>(&self, displays: &Displays<H>) -> Vec<Value> {
         self.queue
             .entries(self.now(), |owner| peer_label(displays, owner))
@@ -140,12 +139,10 @@ impl InputQueue {
     /// Only this owner's requests cross the agent protocol. Other agents'
     /// raw reasons and operation tokens stay in the user's UI; `status_with_queue`
     /// adds the compact shared `queue` summary (peer, opt-in purpose <=40 chars, s, state).
-    #[allow(dead_code)]
     pub fn status(&self, owner: &Owner, request_id: Option<RequestId>, paused: bool) -> Value {
         self.status_inner::<()>(None, owner, request_id, paused)
     }
 
-    #[allow(dead_code)]
     pub fn status_with_queue<H>(
         &self,
         displays: &Displays<H>,
@@ -245,7 +242,6 @@ pub(super) fn seconds(ms: u64) -> f64 {
     (ms / 100) as f64 / 10.0
 }
 
-#[allow(dead_code)]
 pub(super) fn peer_label<H>(displays: &Displays<H>, owner: &Owner) -> String {
     displays
         .get(owner.display)

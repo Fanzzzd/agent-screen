@@ -128,7 +128,10 @@ impl Worker {
         (self.seed % (i32::MAX as u64 - 1)) as i64 + 1
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "SkyLight pointer event poster takes target, coordinates, event type, and flags"
+    )]
     pub(super) fn post(
         &self,
         kind: CGEventType,
@@ -147,7 +150,10 @@ impl Worker {
     }
 
     /// The mouse event `post` sends, stamped for `target`, not sent.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "CGEvent builder takes target, coordinates, event type, button, click count, and flags"
+    )]
     pub(super) fn mouse_event(
         &self,
         kind: CGEventType,

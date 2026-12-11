@@ -141,6 +141,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/scripts/wallpapers.swift", &[Settings]),
     // The domain rules.
     ("crates/model/Cargo.toml", &[]),
+    ("crates/model/clippy.toml", &[]),
     ("crates/model/examples/**", &[InputQueue]),
     ("crates/model/src/lib.rs", &[]),
     ("crates/model/src/model/**", &[]),

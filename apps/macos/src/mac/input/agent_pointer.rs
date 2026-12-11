@@ -23,7 +23,10 @@ impl Forwarder {
     /// showed at `at`, each press goes out only if it hits that window
     /// (`open_menu::press_reaches`): one that closed since gets nothing,
     /// and neither does the window under it (#348).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "click_in forwards target, coordinates, button, click count, and modifier flags"
+    )]
     pub async fn click_in(
         &self,
         at: (f64, f64),

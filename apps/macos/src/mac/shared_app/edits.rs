@@ -96,7 +96,6 @@ pub(super) fn handle_write_result_with<T, E>(
 /// Calls `check_focus` immediately after `AXValue` accepts or returns an
 /// uncertain error (before any 1.5 s readback poll or error return) and again
 /// when polling finishes or times out.
-#[allow(clippy::too_many_arguments)]
 fn set_value<E>(
     field: &ax::Element,
     before: &str,

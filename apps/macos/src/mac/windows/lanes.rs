@@ -350,7 +350,10 @@ pub enum SpaceMove {
 /// against canonical live/non-takeover ownership, the Space-change epoch,
 /// `still_valid()`, and a fresh SkyLight Space snapshot immediately before
 /// submission (#413). Blocking.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "lane window move threads window, target space, cancellation predicate, and restore state"
+)]
 pub fn move_to_space_unless_returned_if(
     window: u32,
     expected_display: DisplayId,

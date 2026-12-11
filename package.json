@@ -5,9 +5,10 @@
   "scripts": {
     "check": "turbo run check:rust",
     "check:lines": ".github/scripts/check-file-lines.py",
+    "check:tools": "cargo deny --config .cargo/deny.toml check licenses sources bans && cargo shear --locked --deny-warnings && typos --config .config/typos.toml && shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh",
     "dev": "turbo run dev",
     "deploy": "turbo run deploy",
-    "check:rust": ".github/scripts/check-file-lines.py && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+    "check:rust": ".github/scripts/check-file-lines.py && cargo fmt --all --check && CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
   },
   "devDependencies": {
     "turbo": "^2.11.10"

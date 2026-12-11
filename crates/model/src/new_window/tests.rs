@@ -62,7 +62,10 @@ fn the_ids_are_read_from_the_action_and_closely_as_its_3_s_end() {
     assert_eq!(us[..3], [0, 100_000, 200_000]);
     // Never more than READ_EVERY apart, so a stall can lose only the
     // readings that fall inside it.
-    assert!(made.windows(2).all(|w| w[1] - w[0] <= READ_EVERY));
+    assert!(
+        made.windows(2)
+            .all(|w| w[1].saturating_sub(w[0]) <= READ_EVERY)
+    );
     // The last stretch starts on time and is read every 10 ms, then
     // halfway to the deadline each time, and never past it.
     let last: Vec<u128> = us.iter().copied().filter(|&t| t >= 2_900_000).collect();
@@ -105,7 +108,7 @@ fn a_reading_that_ends_late_still_leaves_one_before_the_deadline() {
     ] {
         let slow = late + takes;
         let bound = (2 * slow).max(LAST_READ_GAP) + takes;
-        let shows = ACTION_WINDOW - bound;
+        let shows = ACTION_WINDOW.saturating_sub(bound);
         let mut scan = LateScan::new(acted);
         let made = read_late(&mut scan, late, takes, on_screen(shows));
         assert!(
@@ -205,7 +208,7 @@ fn readings_count_for_their_own_action_only() {
     let acted = Instant::now();
     let mut scan = LateScan::new(acted);
     // Readings of the action before, still running as this one began.
-    let mut older = LateScan::new(acted - Duration::from_millis(800));
+    let mut older = LateScan::new(acted.checked_sub(Duration::from_millis(800)).unwrap());
     older.observe(acted + Duration::from_millis(100), [9]);
     scan.absorb(&older);
     assert!(!scan.may_adopt(9));
@@ -240,7 +243,7 @@ fn an_adopted_window_that_closes_is_not_replaced_by_another_of_its_app() {
 fn a_late_window_is_the_agents_only_with_no_press_since_its_action() {
     let acted = Instant::now();
     let at = |ms: u64| acted + Duration::from_millis(ms);
-    let before = |ms: u64| acted - Duration::from_millis(ms);
+    let before = |ms: u64| acted.checked_sub(Duration::from_millis(ms)).unwrap();
     // The child window 2 s after the agent's click, found by the look
     // at 3.25 s: nobody pressed anything.
     assert!(adopts(acted, at(3250), &[]));
@@ -277,7 +280,11 @@ fn a_slow_lookup_does_not_move_a_press_before_the_action() {
     // The verdict depends on the instants alone, not on when it's asked.
     std::thread::sleep(Duration::from_millis(5));
     assert!(!adopts(acted, look, &[at(200)]));
-    assert!(adopts(acted, look, &[acted - Duration::from_millis(3500)]));
+    assert!(adopts(
+        acted,
+        look,
+        &[acted.checked_sub(Duration::from_millis(3500)).unwrap()]
+    ));
 }
 
 fn seen(agent: bool, user: bool, only_here: bool) -> Seen {

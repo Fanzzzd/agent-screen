@@ -166,7 +166,7 @@ fn a_handover_from_another_space_keeps_that_space_in_its_home() {
         space: None,
     };
     let ticket = d
-        .hand_over(7, users(1), &Authority::Recover, Some(home.clone()))
+        .hand_over(7, users(1), &Authority::Recover, Some(home))
         .unwrap();
     d.confirm_hand_over(7, users(1), &ticket).unwrap();
     d.note_space(7, &ticket, 42);

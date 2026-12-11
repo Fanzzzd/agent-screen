@@ -193,7 +193,10 @@ fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "value-insertion verifier threads before/after snapshots, selection, and timing inputs"
+)]
 pub(super) fn inserted_read(
     before: &crate::mac::ax::StringRead,
     before_selection: Option<(usize, usize)>,
@@ -370,7 +373,10 @@ pub(super) fn inserted_read(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper mirrors inserted_read parameters without AX handles"
+)]
 pub(super) fn inserted(
     before: Option<&str>,
     value: &str,

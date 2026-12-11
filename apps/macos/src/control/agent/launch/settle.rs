@@ -500,7 +500,7 @@ pub(super) async fn settle_window(
             // `open -g` acts on the bundle path: once the reopened process
             // has exited it would cold-start a replacement instead.
             if matches!(step, Some(ReopenStep::OpenInBackground)) {
-                let bundle_path = path.to_path_buf();
+                let bundle_path = path.clone();
                 let exited = off(cx, move || !app::is_bundle_pid_running(pid, &bundle_path)).await;
                 if exited {
                     log::info!("launch: {name} exited before open -g; its reopen gives up");
@@ -514,8 +514,7 @@ pub(super) async fn settle_window(
                     );
                     // Its outcome doesn't matter: the next step follows on time.
                     let _ =
-                        open_in_background(path.to_path_buf(), None, false, &Start::default(), cx)
-                            .await;
+                        open_in_background(path.clone(), None, false, &Start::default(), cx).await;
                 }
                 Some(ReopenStep::WindowMenu) => {
                     let pressed =

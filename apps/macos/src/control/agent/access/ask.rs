@@ -50,7 +50,10 @@ pub(in crate::control::agent) enum Asked {
 /// let it go, as when its display ended and sent a Handover home: it is the
 /// user's again, and goes over as their Handover, keeping its return
 /// location. Another holder has it: ask again.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handover follow-up threads display, session, window, and card context"
+)]
 async fn after_hand_over(
     core: &Entity<Core>,
     id: DisplayId,
@@ -133,7 +136,10 @@ async fn after_hand_over(
 }
 
 /// One Window Request, and what came of the user's answer.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window approval prompt threads display, session, window, and card inputs"
+)]
 pub(in crate::control::agent) async fn ask_window(
     core: &Entity<Core>,
     id: DisplayId,

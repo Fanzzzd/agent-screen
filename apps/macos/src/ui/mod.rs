@@ -14,5 +14,11 @@ pub mod shell;
 pub mod status;
 pub mod stream;
 pub mod theme;
+#[expect(
+    clippy::redundant_clone,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    reason = "ui/viewer.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 pub mod viewer;
 pub mod window_picker;

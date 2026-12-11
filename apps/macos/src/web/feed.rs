@@ -16,7 +16,7 @@ use tokio::sync::{Notify, oneshot, watch};
 #[derive(Clone)]
 pub(super) struct EncodedFrame {
     pub(super) seq: u64,
-    pub(super) data: Arc<Vec<u8>>,
+    pub(super) data: Arc<[u8]>,
 }
 
 pub(super) struct FeedHandle {
@@ -157,7 +157,7 @@ impl Drop for ClientLease {
 pub(super) enum Resolved {
     Page { token: PreviewToken, label: String },
     Stream(ClientLease),
-    FrameInstant(Arc<Vec<u8>>),
+    FrameInstant(Arc<[u8]>),
     FrameWait(ClientLease),
 }
 
@@ -406,7 +406,7 @@ async fn run_feed(
     seq += 1;
     let _ = frames_tx.send(Some(EncodedFrame {
         seq,
-        data: Arc::new(bytes),
+        data: Arc::from(bytes),
     }));
     let mut last_encoded_at = Instant::now();
 
@@ -444,7 +444,7 @@ async fn run_feed(
 
         let elapsed = last_encoded_at.elapsed();
         if elapsed < MIN_FRAME_INTERVAL {
-            let remaining = MIN_FRAME_INTERVAL - elapsed;
+            let remaining = MIN_FRAME_INTERVAL.saturating_sub(elapsed);
             let sleep_fut = tokio::time::sleep(remaining);
             tokio::pin!(sleep_fut);
             loop {
@@ -484,7 +484,7 @@ async fn run_feed(
                 seq += 1;
                 let _ = frames_tx.send(Some(EncodedFrame {
                     seq,
-                    data: Arc::new(bytes),
+                    data: Arc::from(bytes),
                 }));
             }
             // The next delivery is retried, paced like any other frame.

@@ -187,7 +187,7 @@ impl Notch {
     pub fn from_areas(width: f64, left: f64, right: f64, depth: f64) -> Notch {
         let half = (right - left) / 2.0;
         let centre = width / 2.0;
-        if ((left + right) / 2.0 - centre).abs() <= 1.0 {
+        if (f64::midpoint(left, right) - centre).abs() <= 1.0 {
             Notch {
                 left: centre - half,
                 right: centre + half,

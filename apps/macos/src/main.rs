@@ -18,6 +18,11 @@ mod logger;
 mod mac;
 mod park_side;
 #[cfg(target_os = "macos")]
+#[expect(
+    clippy::explicit_iter_loop,
+    clippy::implicit_clone,
+    reason = "phone/stream.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 mod phone;
 mod reports;
 mod state;
@@ -432,7 +437,6 @@ fn main() {
         app_menu(cx);
         match server::start() {
             Ok(mut events) => {
-                let core = core.clone();
                 cx.spawn(async move |cx: &mut AsyncApp| {
                     while let Some(event) = events.next().await {
                         match event {

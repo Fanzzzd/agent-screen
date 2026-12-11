@@ -156,7 +156,10 @@ fn direct_containment_ok(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pointer step guard checks display, targets, bounds, and cancellation flags"
+)]
 fn pointer_step_ok(
     display: DisplayId,
     area: Rect,

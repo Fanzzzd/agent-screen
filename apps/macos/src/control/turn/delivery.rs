@@ -35,7 +35,10 @@ thread_local! {
 /// 10): a place in line, kept while the call waits. The window comes when
 /// the holder is done with it, marks it free or stops using it, and the
 /// mover takes it here; until then, `window_pending` at `timeout`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window-turn acquisition threads core, display, session, target, and timeout state"
+)]
 pub(in crate::control) async fn take_turn(
     core: &Entity<Core>,
     id: DisplayId,
@@ -428,7 +431,10 @@ pub(in crate::control) const HOLDER_ENDED: &str = "holder_ended";
 
 /// One move of `window` from display `from`, which has it, to `to`, as
 /// the mover picked it (`next`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "turn window move threads core, display, session, target, and layout metadata"
+)]
 async fn move_window(
     core: &Entity<Core>,
     window: u32,

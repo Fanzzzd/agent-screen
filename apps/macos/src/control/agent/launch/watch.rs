@@ -87,7 +87,10 @@ pub(in crate::control::agent) fn user_acted_in(pid: i32, asked_at: Instant) -> b
 /// app since, nor once it is gone or isn't surely the one: then it stays
 /// where it is (ADR 0007). Once it is placed, `user_window` gets its key
 /// focus back.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "background window adoption threads core, display, app metadata, and pre-launch snapshot"
+)]
 pub(in crate::control::agent) fn adopt_undescribed(
     core: Entity<Core>,
     id: DisplayId,
@@ -177,7 +180,10 @@ pub(in crate::control::agent) fn adopt_undescribed(
 /// catch yet, it tries for one again. A window the app can't describe yet
 /// waits, up to 60 s from the launch. `shown`: launch_app answered with a
 /// window of the app. `launched_at`: when the cold start began.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold-start watcher threads core, display, app metadata, and launch timing"
+)]
 pub(in crate::control::agent) fn watch_cold_start(
     core: &Entity<Core>,
     id: DisplayId,
@@ -374,7 +380,10 @@ pub(in crate::control::agent) fn watch_cold_start(
 /// `launching`, the launch's mark (`note_launching`), lasts as long as the
 /// watch, up to 30 s from the watch's start.
 /// Returns `(shown_already, watching_started)`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "late-document watcher threads core, display, app metadata, and baseline window set"
+)]
 pub(in crate::control::agent) async fn watch_late_document(
     core: &Entity<Core>,
     id: DisplayId,

@@ -78,7 +78,7 @@ impl ResumedCard {
             .rounded(px(RADIUS))
             .text_color(theme.label)
             .child(title_row("icons/alert.svg", theme.orange, title, None))
-            .child(reason_text(shown.reason.clone(), zh).h(px(REASON)))
+            .child(reason_text(shown.reason, zh).h(px(REASON)))
             .child(
                 div()
                     .h(px(NOTE))

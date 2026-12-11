@@ -53,7 +53,7 @@ fn puts_workspaces_back_where_they_were() {
         ],
         "1",
     );
-    let kept = merged(Some(remembered), taken.clone());
+    let kept = merged(Some(remembered), taken);
     assert_eq!(kept.monitor_of["11"], "Studio");
     assert_eq!(
         kept.shown["Studio"], "10",

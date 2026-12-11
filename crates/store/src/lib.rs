@@ -25,6 +25,8 @@
 //! database is made, and left on disk: a downgraded app still finds them,
 //! and the store never reads them again.
 
+#![forbid(unsafe_code)]
+
 mod dump;
 mod migration;
 mod part;

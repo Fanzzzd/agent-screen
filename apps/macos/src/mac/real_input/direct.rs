@@ -173,7 +173,10 @@ pub fn direct_move(at: (f64, f64), flags: CGEventFlags, go: impl Fn() -> bool) -
 /// moving/pressing at `from` (`DragPhase::Start`), before intermediate drag
 /// steps (`DragPhase::Step`), and at the destination both before the final
 /// drag step and right after its sleep before releasing (`DragPhase::Release`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct_drag takes endpoints, button, modifier flags, and per-phase cancellation hooks"
+)]
 pub fn direct_drag(
     from: (f64, f64),
     to: (f64, f64),

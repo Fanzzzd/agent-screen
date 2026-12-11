@@ -29,7 +29,7 @@ use state::{Finishing, Shared, Ticket};
 
 /// A recording stops by itself after this long, so a forgotten one doesn't
 /// fill the disk.
-pub const LONGEST: Duration = Duration::from_secs(30 * 60);
+pub const LONGEST: Duration = Duration::from_mins(30);
 
 /// Main-thread reservation for `start_reserved`, ensuring `end_display`
 /// running before the background worker starts always cancels this start.

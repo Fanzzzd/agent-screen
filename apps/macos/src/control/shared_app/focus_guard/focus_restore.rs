@@ -26,7 +26,10 @@ struct ResolvedFocus {
 /// their own windows so the caller updates its restoration target for any
 /// subsequent post-watch check.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test hook injects focus probes and restore callbacks explicitly"
+)]
 pub(super) fn check_and_restore_with(
     user_focused: u32,
     agent_target: u32,
@@ -55,7 +58,10 @@ pub(super) fn check_and_restore_with(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "focus-restore helper injects probes, history, and restore callbacks for tests"
+)]
 pub(super) fn check_and_restore_with_history(
     user_focused: u32,
     agent_target: u32,

@@ -157,7 +157,7 @@ pub fn identify(app: &str) -> Option<agent_screen_model::access::AppId> {
     use agent_screen_model::access::AppId;
     let wanted = app.trim();
     let running = NSWorkspace::sharedWorkspace().runningApplications();
-    for candidate in running.iter() {
+    for candidate in &running {
         let Some(id) = candidate.bundleIdentifier().map(|i| i.to_string()) else {
             continue;
         };
@@ -438,7 +438,10 @@ impl agent_screen_model::launch::AppLookup for Mac {
 
     fn by_name(&self, name: &str) -> Option<PathBuf> {
         // Deprecated, but the only LaunchServices lookup by an app's name.
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "LaunchServices has no non-deprecated lookup by app display name"
+        )]
         let path =
             NSWorkspace::sharedWorkspace().fullPathForApplication(&NSString::from_str(name))?;
         Some(PathBuf::from(path.to_string()))

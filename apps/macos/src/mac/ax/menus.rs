@@ -206,7 +206,10 @@ fn list_menu(
         {
             line += &format!(" key=\"{key}\"");
         }
-        if values[4].downcast_ref::<CFBoolean>().map(|b| b.as_bool()) == Some(false) {
+        if values[4]
+            .downcast_ref::<CFBoolean>()
+            .is_some_and(|b| !b.as_bool())
+        {
             line += " disabled";
         }
         if values[5]

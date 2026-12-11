@@ -89,8 +89,8 @@ impl Glide {
     fn control(&self) -> (f64, f64) {
         let (dx, dy) = (self.to.0 - self.from.0, self.to.1 - self.from.1);
         (
-            (self.from.0 + self.to.0) / 2.0 - dy * BOW * self.bow,
-            (self.from.1 + self.to.1) / 2.0 + dx * BOW * self.bow,
+            f64::midpoint(self.from.0, self.to.0) - dy * BOW * self.bow,
+            f64::midpoint(self.from.1, self.to.1) + dx * BOW * self.bow,
         )
     }
 
@@ -156,7 +156,7 @@ fn advance(display: DisplayId, pointer: Option<AgentPointer>) -> Option<Frame> {
                     seq: pointer.seq,
                     from: target,
                     to: target,
-                    start: now - Duration::from_secs(60),
+                    start: now.checked_sub(Duration::from_mins(1)).unwrap_or(now),
                     duration: Duration::from_secs_f64(GLIDE_MIN),
                     bow: 1.0,
                     click: false,

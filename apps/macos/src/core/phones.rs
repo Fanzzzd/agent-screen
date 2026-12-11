@@ -22,7 +22,10 @@ pub(super) fn save_dismissed_phones(phones: &Phones) {
 
 impl Core {
     /// Queue a user approval card for an agent asking to control a phone.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "phone access card enqueue stores phone metadata, session identity, and reason"
+    )]
     pub fn enqueue_phone_access(
         &mut self,
         phone_id: PhoneId,

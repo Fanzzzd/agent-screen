@@ -11,7 +11,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, surface, svg,
 };
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GPUI tile builder takes phone session, geometry, theme, and callback handles"
+)]
 pub(super) fn phone_tile(
     phone: &PhoneSession,
     frame: Option<core_video::pixel_buffer::CVPixelBuffer>,

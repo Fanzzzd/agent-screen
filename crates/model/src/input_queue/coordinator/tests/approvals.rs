@@ -67,9 +67,7 @@ fn an_approved_batch_is_not_asked_again_when_its_unexecuted_grant_idles_out() {
     assert_eq!(state["requests"][0]["state"], "approval_lapsed");
     assert_eq!(state["executorAvailable"], true);
     // A new request asks again, for its whole batch.
-    input
-        .submit(b.clone(), "b".into(), "Drag B".into(), None)
-        .unwrap();
+    input.submit(b, "b".into(), "Drag B".into(), None).unwrap();
     assert!(input.approval_count() > 0);
     assert_eq!(input.card_display(&d), Some(2));
     assert!(input.approve(input.queue.approval()));
@@ -77,7 +75,7 @@ fn an_approved_batch_is_not_asked_again_when_its_unexecuted_grant_idles_out() {
     assert!(input.approval_count() == 0);
     // A revocation takes the approval back.
     input
-        .submit(a.clone(), "a2".into(), "Drag A again".into(), None)
+        .submit(a, "a2".into(), "Drag A again".into(), None)
         .unwrap();
     assert!(input.approve(input.queue.approval()));
     input.revoke();
@@ -163,9 +161,7 @@ fn ended_or_withdrawn_approved_requests_leave_the_approved_set() {
     input.register(2, &owner(2));
     let a = input.owner(1, 1).unwrap();
     let b = input.owner(2, 2).unwrap();
-    let a_id = input
-        .submit(a.clone(), "a".into(), "Drag".into(), None)
-        .unwrap();
+    let a_id = input.submit(a, "a".into(), "Drag".into(), None).unwrap();
     let b_id = input
         .submit(b.clone(), "b".into(), "Drag".into(), None)
         .unwrap();
@@ -279,7 +275,7 @@ fn the_mode_hooks_keep_asks_decisions_and_a_mode_grant_restores() {
         .unwrap();
     assert_eq!(input.first_front(), Some((1, 42)));
     let id = input
-        .submit(a.clone(), "drag".into(), "Drag A".into(), Some(plan(1.0)))
+        .submit(a, "drag".into(), "Drag A".into(), Some(plan(1.0)))
         .unwrap();
     assert!(input.asks(id), "Ask shows the card");
     assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
@@ -400,12 +396,7 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
         needs_allow: true,
     });
     let id = input
-        .submit(
-            a.clone(),
-            "direct-prompt".into(),
-            "Click".into(),
-            Some(prompt),
-        )
+        .submit(a, "direct-prompt".into(), "Click".into(), Some(prompt))
         .unwrap();
     let r = input.queue.request(id).unwrap();
     assert!(r.each && r.ask_only && !r.approved);
@@ -470,7 +461,7 @@ fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
         .unwrap();
     let dup = input
         .submit(
-            a.clone(),
+            a,
             "press:99:3".into(),
             "Press button".into(),
             Some(element_plan(88)),

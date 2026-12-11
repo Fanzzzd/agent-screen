@@ -489,7 +489,6 @@ impl InputQueue {
 
     /// Attach or update structured negotiation intent (`purpose` <= 40 chars,
     /// `expect_secs`) on an existing request owned by `owner` (#412).
-    #[allow(dead_code)]
     pub fn set_intent(
         &mut self,
         owner: &Owner,
@@ -502,7 +501,6 @@ impl InputQueue {
 
     /// Move a queued request owned by `owner` behind all currently queued
     /// requests whose display's peer label equals `after` (#412).
-    #[allow(dead_code)]
     pub fn defer_after<H>(
         &mut self,
         displays: &Displays<H>,
