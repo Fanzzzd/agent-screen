@@ -774,7 +774,12 @@ pub fn discover() -> Vec<PhoneInfo> {
     let seq = DISCOVER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
 
     let raw_devices = match discover_via_usbmux() {
-        Ok(devices) => devices,
+        Ok((devices, attached)) => {
+            // Before reading readiness below: a session on a replugged or
+            // unplugged phone stops calling itself ready in this same pass.
+            super::ios_cd::session::observe_usb(&attached);
+            devices
+        }
         Err(err) => {
             log::warn!("ios_usb: usbmuxd discovery failed: {err}");
             return Vec::new();
@@ -939,7 +944,11 @@ fn lockdown_pairing_note(err: &IdeviceError) -> Option<String> {
     }
 }
 
-fn discover_via_usbmux() -> Result<Vec<DiscoveredIos>, String> {
+/// The USB iPhones discovery lists, and every USB attachment usbmuxd reports
+/// (normalized UDID to `DeviceID`), listed or not.
+type UsbmuxScan = (Vec<DiscoveredIos>, HashMap<String, u32>);
+
+fn discover_via_usbmux() -> Result<UsbmuxScan, String> {
     rt().block_on(async {
         let addr = usbmuxd_addr();
         let mut mux = tokio::time::timeout(CONNECT_TIMEOUT, addr.connect(0))
@@ -952,8 +961,12 @@ fn discover_via_usbmux() -> Result<Vec<DiscoveredIos>, String> {
             .map_err(|e| format!("usbmuxd get_devices failed: {e}"))?;
 
         let usb_devices = dedup_usb_devices_max_id(devices);
+        let attached: HashMap<String, u32> = usb_devices
+            .iter()
+            .map(|d| (normalize_udid(&d.udid), d.device_id))
+            .collect();
         if usb_devices.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), attached));
         }
 
         let lookups = usb_devices.into_iter().map(|dev| {
@@ -1050,7 +1063,7 @@ fn discover_via_usbmux() -> Result<Vec<DiscoveredIos>, String> {
                 provider: Some(provider),
             });
         }
-        Ok(out)
+        Ok((out, attached))
     })
 }
 

@@ -20,7 +20,9 @@ use crate::phone::window_input::ScrollPhase;
 use crate::phone::{
     ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, ios_mirroring,
 };
-use agent_screen_model::ios_coredevice::{CdStage, InstalledDdi, missing_required_services};
+use agent_screen_model::ios_coredevice::{
+    CdFailure, CdStage, InstalledDdi, missing_required_services,
+};
 use agent_screen_model::phone::{
     PhoneId, PhoneInfo, PhoneKey, PhoneRoute, ScrollDirection, scroll_to_swipe,
 };
@@ -78,14 +80,17 @@ pub(crate) fn is_ready(udid: &str) -> bool {
     })
 }
 
-/// Last known picture dimensions for a ready CoreDevice session (`None` before ready).
+/// Last known real screen or frame dimensions for a ready CoreDevice session (`None` until
+/// a screenshot or video frame reports them, so discovery never overwrites real dimensions
+/// with a hardcoded fallback).
 pub(crate) fn current_dims(udid: &str) -> Option<(u32, u32)> {
     let h = session::get(udid)?;
     matches!(
         h.state(),
         session::SessionState::Ready | session::SessionState::Preparing(CdStage::Starting)
     )
-    .then(|| h.current_dims())
+    .then(|| h.known_dims())
+    .flatten()
 }
 
 /// English diagnostic status note for `PhoneInfo.status_note` while not yet ready.
@@ -144,6 +149,12 @@ pub(crate) fn on_surface_opened(info: &PhoneInfo, changed: Changed) {
             match handle.state() {
                 session::SessionState::Idle
                 | session::SessionState::Preparing(CdStage::Locked | CdStage::DeveloperModeOff) => {
+                    spawn_prepare_task(udid, handle, changed);
+                }
+                // A lost USB connection is no setup step: opening the phone
+                // again tries again, as after a replug.
+                session::SessionState::Failed(CdFailure::UsbLost { .. }) => {
+                    handle.clear_failure();
                     spawn_prepare_task(udid, handle, changed);
                 }
                 session::SessionState::Ready

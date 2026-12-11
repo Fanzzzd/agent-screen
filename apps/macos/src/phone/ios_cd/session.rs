@@ -8,8 +8,8 @@ use super::input::CdInput;
 use super::pair::{self, DevModeStatus};
 use super::video::{CdVideoStream, FrameCallback, VideoStats};
 use agent_screen_model::ios_coredevice::{
-    CdFailure, CdStage, DDI_BUILD, LEASE_IDLE_TIMEOUT, is_ddi_version_acceptable,
-    missing_required_services,
+    CdFailure, CdStage, DDI_BUILD, LEASE_IDLE_TIMEOUT, UsbChange, is_ddi_version_acceptable,
+    missing_required_services, usb_change,
 };
 use agent_screen_model::phone::PhoneKey;
 use agent_screen_model::touch_scroll::WheelEvent;
@@ -30,6 +30,8 @@ pub(crate) const TUNNEL_MSS: usize = 1440;
 const FRESH_TUNNEL_DELAY: Duration = Duration::from_millis(300);
 const SCROLL_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const DEFAULT_DIMS: (u32, u32) = (1179, 2556);
+/// Least time between two reconnects discovery starts after a USB loss.
+const RECONNECT_GAP: Duration = Duration::from_secs(8);
 
 /// The phone backends' shared Tokio runtime. Handle calls and debug ops run on it;
 /// each session actor keeps its own single-threaded `LocalSet` thread because
@@ -150,6 +152,15 @@ pub(crate) async fn open_tunnel(udid: &str) -> Result<TunnelConn, DdiOpError> {
     })
 }
 
+fn png_ihdr_dims(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 fn map_tunnel_err(err: IdeviceError) -> DdiOpError {
     match err {
         IdeviceError::DeviceLocked | IdeviceError::PasswordProtected => DdiOpError::Locked,
@@ -174,7 +185,12 @@ struct TelemetryInner {
     video_stats: Option<Arc<VideoStats>>,
     hid_sent: u64,
     hid_p95_ms: f64,
-    dims: (u32, u32),
+    screen_dims: Option<(u32, u32)>,
+    /// usbmuxd `DeviceID` of the USB attachment the open tunnel runs on.
+    /// A replug gets a new one, so a different id means the tunnel is dead.
+    usb_device_id: Option<u32>,
+    /// When discovery last asked the actor to reconnect after a replug.
+    last_reconnect: Option<Instant>,
     changed: Option<ChangedCallback>,
 }
 
@@ -190,7 +206,9 @@ impl SharedTelemetry {
                 video_stats: None,
                 hid_sent: 0,
                 hid_p95_ms: 0.0,
-                dims: DEFAULT_DIMS,
+                screen_dims: None,
+                usb_device_id: None,
+                last_reconnect: None,
                 changed: None,
             })),
         }
@@ -260,14 +278,66 @@ impl SharedTelemetry {
         g.hid_p95_ms = m.p95_ms();
     }
 
-    fn current_dims(&self) -> (u32, u32) {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref vs) = g.video_stats
-            && let Some(d) = vs.dims()
-        {
-            return d;
+    fn set_screen_dims(&self, dims: (u32, u32)) {
+        if dims.0 > 0 && dims.1 > 0 {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .screen_dims = Some(dims);
         }
-        g.dims
+    }
+
+    fn set_usb_device_id(&self, id: Option<u32>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usb_device_id = id;
+    }
+
+    /// Apply [`usb_change`] for a discovery pass that saw the phone's usbmuxd
+    /// id `seen` (`None`: not attached). The state changes here at once, so
+    /// the same pass stops calling a dead session ready.
+    fn usb_change(&self, seen: Option<u32>) -> Option<UsbChange> {
+        let (change, cb) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let lost = matches!(g.state, SessionState::Failed(CdFailure::UsbLost { .. }));
+            let due = g
+                .last_reconnect
+                .is_none_or(|t| t.elapsed() >= RECONNECT_GAP);
+            let change = usb_change(g.usb_device_id, seen, lost, due);
+            match change {
+                Some(UsbChange::Unplugged) => {
+                    g.state = SessionState::Failed(CdFailure::UsbLost {
+                        detail: "iPhone USB cable unplugged".into(),
+                    });
+                    g.first_download = false;
+                    g.usb_device_id = None;
+                }
+                Some(UsbChange::Replugged) => {
+                    g.state = SessionState::Preparing(CdStage::Checking);
+                    g.usb_device_id = None;
+                    g.last_reconnect = Some(Instant::now());
+                }
+                None => {}
+            }
+            (change, change.and(g.changed.clone()))
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+        change
+    }
+
+    fn known_dims(&self) -> Option<(u32, u32)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = g.screen_dims {
+            return Some(d);
+        }
+        g.video_stats.as_ref().and_then(|vs| vs.dims())
+    }
+
+    fn current_dims(&self) -> (u32, u32) {
+        self.known_dims().unwrap_or(DEFAULT_DIMS)
     }
 
     fn state(&self) -> SessionState {
@@ -303,9 +373,9 @@ impl SharedTelemetry {
                 (vs.fps() * 10.0).round() / 10.0,
                 vs.frames_decoded.load(std::sync::atomic::Ordering::Relaxed),
                 vs.decode_errors.load(std::sync::atomic::Ordering::Relaxed),
-                vs.dims().unwrap_or(g.dims),
+                vs.dims().or(g.screen_dims).unwrap_or(DEFAULT_DIMS),
             ),
-            None => (0.0, 0, 0, g.dims),
+            None => (0.0, 0, 0, g.screen_dims.unwrap_or(DEFAULT_DIMS)),
         };
         let failure = match &g.state {
             SessionState::Failed(f) => Some(json!({
@@ -338,6 +408,7 @@ struct PendingMove {
     size: (u32, u32),
 }
 
+#[derive(Clone)]
 enum HidAction {
     Down((f64, f64), (u32, u32)),
     Move((f64, f64), (u32, u32)),
@@ -348,6 +419,17 @@ enum HidAction {
     LongPress((f64, f64), (u32, u32), u64),
     Drag((f64, f64), (f64, f64), (u32, u32), u64),
     Key(PhoneKey, (u32, u32)),
+}
+
+impl HidAction {
+    /// A whole gesture an agent sent, safe to send again on a fresh tunnel.
+    /// Live Viewer pointer events are not: the user's hand has moved on.
+    fn retryable(&self) -> bool {
+        !matches!(
+            self,
+            Self::Down(..) | Self::Move(..) | Self::Up(..) | Self::Wheel(..)
+        )
+    }
 }
 
 enum SessionCmd {
@@ -410,6 +492,11 @@ enum SessionCmd {
     },
     Release {
         reply: oneshot::Sender<()>,
+    },
+    /// Discovery saw the phone's USB attachment change: unplugged
+    /// (`present` false) or plugged back in under a new usbmuxd id.
+    UsbChanged {
+        present: bool,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -581,6 +668,10 @@ impl CdSessionHandle {
 
     /// Current picture size: decoded stream dimensions when a lease is on,
     /// otherwise the last known or default iPhone portrait size.
+    pub(crate) fn known_dims(&self) -> Option<(u32, u32)> {
+        self.telemetry.known_dims()
+    }
+
     pub(crate) fn current_dims(&self) -> (u32, u32) {
         self.telemetry.current_dims()
     }
@@ -678,6 +769,17 @@ impl CdSessionHandle {
             .map_err(|_| format!("CoreDevice session {} dropped reply", self.udid))?
     }
 
+    /// Tell the session what discovery saw of its phone on USB.
+    fn observe_usb(&self, seen: Option<u32>) {
+        let Some(change) = self.telemetry.usb_change(seen) else {
+            return;
+        };
+        let present = change == UsbChange::Replugged;
+        if let Err(err) = self.tx.try_send(SessionCmd::UsbChanged { present }) {
+            log::debug!("ios_cd {}: USB change not delivered: {err}", self.udid);
+        }
+    }
+
     pub(crate) async fn release(&self) {
         let (reply, rx) = oneshot::channel();
         if self.tx.send(SessionCmd::Release { reply }).await.is_ok() && rx.await.is_err() {
@@ -749,6 +851,16 @@ impl CdSessionActor {
                 frame_cb,
                 reply,
             } => {
+                // A closing stream's release that lands after a newer stream
+                // took the hold would stop the newer stream's frames.
+                if !held
+                    && let (Some(closing), Some(current)) = (&frame_cb, &self.frame_cb)
+                    && !Arc::ptr_eq(closing, current)
+                {
+                    send_reply(reply, Ok(()));
+                    return false;
+                }
+                let frame_cb = if held { frame_cb } else { None };
                 self.viewer_held = held;
                 self.frame_cb = frame_cb.clone();
                 if let Some(ref video) = self.video {
@@ -844,6 +956,9 @@ impl CdSessionActor {
                 self.release_lease().await;
                 send_reply(reply, ());
             }
+            SessionCmd::UsbChanged { present } => {
+                Box::pin(self.on_usb_changed(present)).await;
+            }
             SessionCmd::Shutdown { reply } => {
                 *self.pending_move.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.teardown_all().await;
@@ -899,6 +1014,15 @@ impl CdSessionActor {
     }
 
     async fn run_hid_action(&mut self, action: HidAction) -> Result<(), String> {
+        let retryable = action.retryable();
+        let first = self.try_hid_action(action.clone()).await;
+        if first.is_err() && retryable && self.lost_but_attached().await {
+            return self.try_hid_action(action).await;
+        }
+        first
+    }
+
+    async fn try_hid_action(&mut self, action: HidAction) -> Result<(), String> {
         Box::pin(self.ensure_lease()).await?;
         self.last_agent_action = Some(Instant::now());
         let Some(input) = self.input.as_mut() else {
@@ -928,6 +1052,14 @@ impl CdSessionActor {
     }
 
     async fn handle_type_text(&mut self, text: &str) -> Result<(), String> {
+        let first = self.try_type_text(text).await;
+        if first.is_err() && self.lost_but_attached().await {
+            return self.try_type_text(text).await;
+        }
+        first
+    }
+
+    async fn try_type_text(&mut self, text: &str) -> Result<(), String> {
         Box::pin(self.ensure_lease()).await?;
         self.last_agent_action = Some(Instant::now());
         let (Some(input), Some(tunnel)) = (self.input.as_mut(), self.tunnel.as_mut()) else {
@@ -945,15 +1077,30 @@ impl CdSessionActor {
     }
 
     async fn handle_capture_png(&mut self) -> Result<Vec<u8>, String> {
+        let first = self.try_capture_png().await;
+        if first.is_err() && self.lost_but_attached().await {
+            return self.try_capture_png().await;
+        }
+        first
+    }
+
+    async fn try_capture_png(&mut self) -> Result<Vec<u8>, String> {
         // Standalone screenshot does NOT take the displaystream/HID lease (Fable §1a).
         Box::pin(self.ensure_prepared()).await?;
         let Some(tunnel) = self.tunnel.as_mut() else {
             return Err("CoreDevice tunnel is not connected".into());
         };
         let res = super::input::take_screenshot(&mut tunnel.handle, &mut tunnel.handshake).await;
-        if let Err(ref err) = res {
-            log::warn!("ios_cd {}: take_screenshot failed: {err}", self.udid);
-            self.fail_transport(err.clone()).await;
+        match &res {
+            Ok(png) => {
+                if let Some(dims) = png_ihdr_dims(png) {
+                    self.telemetry.set_screen_dims(dims);
+                }
+            }
+            Err(err) => {
+                log::warn!("ios_cd {}: take_screenshot failed: {err}", self.udid);
+                self.fail_transport(err.clone()).await;
+            }
         }
         res
     }
@@ -1000,7 +1147,7 @@ impl CdSessionActor {
 
         if self.tunnel.is_none() {
             match open_tunnel(&self.udid).await {
-                Ok(t) => self.tunnel = Some(t),
+                Ok(t) => self.set_tunnel(t),
                 Err(err) => return Err(self.apply_ddi_err(err)),
             }
         }
@@ -1039,7 +1186,7 @@ impl CdSessionActor {
             self.close_tunnel().await;
             tokio::time::sleep(FRESH_TUNNEL_DELAY).await;
             match open_tunnel(&self.udid).await {
-                Ok(t) => self.tunnel = Some(t),
+                Ok(t) => self.set_tunnel(t),
                 Err(err) => return Err(self.apply_ddi_err(err)),
             }
         }
@@ -1133,9 +1280,53 @@ impl CdSessionActor {
         self.telemetry.set_lease(LeaseState::Off);
     }
 
+    fn set_tunnel(&mut self, tunnel: TunnelConn) {
+        self.telemetry
+            .set_usb_device_id(Some(tunnel.provider.device_id));
+        self.tunnel = Some(tunnel);
+    }
+
     async fn close_tunnel(&mut self) {
+        self.telemetry.set_usb_device_id(None);
         if let Some(tunnel) = self.tunnel.take() {
             tunnel.close().await;
+        }
+    }
+
+    /// After an operation failed: whether it failed because the tunnel died
+    /// while the phone is still (or again) attached over USB, as after a
+    /// replug between two discovery passes. The caller then runs it once
+    /// more, which opens a fresh tunnel.
+    async fn lost_but_attached(&self) -> bool {
+        matches!(
+            self.telemetry.state(),
+            SessionState::Failed(CdFailure::UsbLost { .. })
+        ) && pair::find_usb_device(&self.udid).await.is_ok()
+    }
+
+    /// Discovery saw the USB attachment change. The open tunnel belongs to
+    /// the old attachment, so it goes. Plugged back in, the session comes
+    /// back up by itself, with the Viewer's stream when the Viewer holds it.
+    async fn on_usb_changed(&mut self, present: bool) {
+        if self.tunnel.is_some() || self.video.is_some() || self.input.is_some() {
+            log::info!(
+                "ios_cd {}: USB attachment changed (present: {present}); dropping the old tunnel",
+                self.udid
+            );
+            self.fail_transport("iPhone USB cable unplugged".into())
+                .await;
+        }
+        if !present {
+            return;
+        }
+        log::info!("ios_cd {}: iPhone is back on USB; reconnecting", self.udid);
+        let res = if self.viewer_held {
+            Box::pin(self.ensure_lease()).await
+        } else {
+            Box::pin(self.ensure_prepared()).await
+        };
+        if let Err(err) = res {
+            log::info!("ios_cd {}: reconnect after replug failed: {err}", self.udid);
         }
     }
 
@@ -1202,6 +1393,21 @@ pub(crate) fn get(udid: &str) -> Option<CdSessionHandle> {
         .unwrap_or_else(|e| e.into_inner())
         .get(udid)
         .cloned()
+}
+
+/// Discovery's view of USB, every attached phone's usbmuxd `DeviceID` by
+/// UDID: a session whose tunnel runs on an attachment that is gone, or whose
+/// phone is back after a USB loss, drops or rebuilds its tunnel.
+pub(crate) fn observe_usb(attached: &HashMap<String, u32>) {
+    let handles: Vec<CdSessionHandle> = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for handle in handles {
+        handle.observe_usb(attached.get(&handle.udid).copied());
+    }
 }
 
 /// Stop and remove the session actor for `udid`, awaiting clean teardown.

@@ -17,7 +17,7 @@ use crate::phone::{self, ActionKind, ActionOutput, ActionRequest};
 use agent_screen_model::access;
 use agent_screen_model::display_policy::{ControlOp, admit};
 use agent_screen_model::phone::{
-    AccessDecision, PhoneId, PhoneInfo, PhoneKey, ScrollDirection, decide_access,
+    AccessDecision, PhoneId, PhoneInfo, PhoneKey, PhoneRoute, ScrollDirection, decide_access,
 };
 use base64::Engine;
 use futures::FutureExt;
@@ -123,15 +123,6 @@ fn owned_phone(
                 "The user took over {} in the Viewer. Call wait_for_control to wait until they hand it back, or request_control to ask for it.",
                 phone.info.name
             )));
-        }
-        if !phone.info.available {
-            return Err(ControlError::failed(
-                phone
-                    .info
-                    .status_note
-                    .clone()
-                    .unwrap_or_else(|| format!("{} is not ready", phone.info.name)),
-            ));
         }
         Ok((phone.info.clone(), phone.attachment_id))
     })
@@ -505,6 +496,7 @@ pub(super) async fn use_phone(
                 }
                 cx.notify();
             });
+            out["phones"] = phones_json(core, cx);
             out["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&shot.png));
             out["mimeType"] = json!("image/png");
             if let Some(pb) = decoded {
@@ -622,6 +614,23 @@ async fn screenshot(
     }))
 }
 
+/// Whether `op` talks to the phone itself, so it waits for a ready phone.
+/// Detaching and help or control requests work on an unreachable phone. A
+/// CoreDevice iPhone takes every operation while not ready: its driver
+/// reconnects on use, as after a replug, and says what the user must do
+/// when it can't.
+fn op_reaches_phone(op: ControlOp) -> bool {
+    !matches!(
+        op,
+        ControlOp::EndDisplay
+            | ControlOp::RequestHelp
+            | ControlOp::WithdrawHelp
+            | ControlOp::AnswerHelp
+            | ControlOp::RequestControl
+            | ControlOp::WaitForControl
+    )
+}
+
 /// A display method on a phone handle (ADR 0033). The display policy
 /// table decides which methods a phone takes; each maps onto the phone's
 /// touch, key, tree, app and Takeover operations.
@@ -649,6 +658,13 @@ pub(super) async fn on_display(
             | ControlOp::LaunchApp
     );
     let (info, attachment_id) = owned_phone(core, connection, p, handle, phone_id, input, cx)?;
+    if !info.available && op_reaches_phone(op) && info.route != PhoneRoute::IosCoreDevice {
+        return Err(ControlError::failed(
+            info.status_note
+                .clone()
+                .unwrap_or_else(|| format!("{} is not ready", info.name)),
+        ));
+    }
     match op {
         ControlOp::Screenshot => {
             if p.0.get("region").is_some_and(|r| !r.is_null()) {

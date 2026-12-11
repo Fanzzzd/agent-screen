@@ -726,6 +726,87 @@ pub fn hid_point(pt: (f64, f64), size: (u32, u32), orientation: ScreenOrientatio
     (to_u16(hx), to_u16(hy))
 }
 
+/// What one discovery pass means for a CoreDevice session, from the usbmuxd
+/// `DeviceID` its open tunnel runs on (`open`) and the one discovery saw for
+/// the phone now (`seen`, `None` when not attached). usbmuxd gives every new
+/// attachment a new id, so a replug between two passes shows as a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbChange {
+    /// The tunnel's attachment is gone: the session is no longer ready.
+    Unplugged,
+    /// The phone is attached on a new attachment, or again after the session
+    /// lost USB: the session reconnects by itself.
+    Replugged,
+}
+
+/// Decide [`UsbChange`]. `lost`: the session failed with a lost USB
+/// connection and holds no tunnel. `reconnect_due`: enough time passed since
+/// the last reconnect discovery started, so a phone that keeps failing is
+/// not hammered on every pass.
+pub fn usb_change(
+    open: Option<u32>,
+    seen: Option<u32>,
+    lost: bool,
+    reconnect_due: bool,
+) -> Option<UsbChange> {
+    match (open, seen) {
+        (Some(_), None) => Some(UsbChange::Unplugged),
+        (Some(open), Some(now)) if open != now => Some(UsbChange::Replugged),
+        (None, Some(_)) if lost && reconnect_due => Some(UsbChange::Replugged),
+        _ => None,
+    }
+}
+
+/// Map a printable US-ANSI ASCII character (or newline/tab) to `(needs_shift, hid_usage)`
+/// on USB HID Keyboard/Keypad Page `0x07`.
+///
+/// Returns `None` for non-ASCII / control characters so the caller routes them through the
+/// CoreDevice pasteboard + Cmd+V path instead of HID keystrokes.
+pub fn ascii_hid_usage(ch: char) -> Option<(bool, u8)> {
+    match ch {
+        'a'..='z' => Some((false, 0x04 + (ch as u8 - b'a'))),
+        'A'..='Z' => Some((true, 0x04 + (ch as u8 - b'A'))),
+        '1'..='9' => Some((false, 0x1E + (ch as u8 - b'1'))),
+        '0' => Some((false, 0x27)),
+        '\n' | '\r' => Some((false, 0x28)),
+        '\t' => Some((false, 0x2B)),
+        ' ' => Some((false, 0x2C)),
+        '-' => Some((false, 0x2D)),
+        '_' => Some((true, 0x2D)),
+        '=' => Some((false, 0x2E)),
+        '+' => Some((true, 0x2E)),
+        '[' => Some((false, 0x2F)),
+        '{' => Some((true, 0x2F)),
+        ']' => Some((false, 0x30)),
+        '}' => Some((true, 0x30)),
+        '\\' => Some((false, 0x31)),
+        '|' => Some((true, 0x31)),
+        ';' => Some((false, 0x33)),
+        ':' => Some((true, 0x33)),
+        '\'' => Some((false, 0x34)),
+        '"' => Some((true, 0x34)),
+        '`' => Some((false, 0x35)),
+        '~' => Some((true, 0x35)),
+        ',' => Some((false, 0x36)),
+        '<' => Some((true, 0x36)),
+        '.' => Some((false, 0x37)),
+        '>' => Some((true, 0x37)),
+        '/' => Some((false, 0x38)),
+        '?' => Some((true, 0x38)),
+        '!' => Some((true, 0x1E)),
+        '@' => Some((true, 0x1F)),
+        '#' => Some((true, 0x20)),
+        '$' => Some((true, 0x21)),
+        '%' => Some((true, 0x22)),
+        '^' => Some((true, 0x23)),
+        '&' => Some((true, 0x24)),
+        '*' => Some((true, 0x25)),
+        '(' => Some((true, 0x26)),
+        ')' => Some((true, 0x27)),
+        _ => None,
+    }
+}
+
 // MARK: - macOS `scutil --proxy` parsing (Fable §1e + §2c)
 
 /// Proxy scheme to pass to `/usr/bin/curl -x`.
@@ -1388,5 +1469,44 @@ mod tests {
             ))
         );
         assert_eq!(parse_tss_rejection("connection reset"), None);
+    }
+
+    #[test]
+    fn usb_change_follows_the_tunnels_attachment() {
+        // Same attachment: nothing to do.
+        assert_eq!(usb_change(Some(7), Some(7), false, true), None);
+        // Unplugged under an open tunnel.
+        assert_eq!(
+            usb_change(Some(7), None, false, true),
+            Some(UsbChange::Unplugged)
+        );
+        // Replugged between two passes: new id under the old tunnel.
+        assert_eq!(
+            usb_change(Some(7), Some(9), false, false),
+            Some(UsbChange::Replugged)
+        );
+        // Back after a lost connection, once per reconnect gap.
+        assert_eq!(
+            usb_change(None, Some(9), true, true),
+            Some(UsbChange::Replugged)
+        );
+        assert_eq!(usb_change(None, Some(9), true, false), None);
+        // Never prepared, or unplugged with no tunnel: discovery's grace
+        // and the Viewer decide, not this rule.
+        assert_eq!(usb_change(None, Some(9), false, true), None);
+        assert_eq!(usb_change(None, None, true, true), None);
+    }
+
+    #[test]
+    fn ascii_hid_usage_maps_letters_digits_and_rejects_non_ascii() {
+        assert_eq!(ascii_hid_usage('a'), Some((false, 0x04)));
+        assert_eq!(ascii_hid_usage('Z'), Some((true, 0x1D)));
+        assert_eq!(ascii_hid_usage('1'), Some((false, 0x1E)));
+        assert_eq!(ascii_hid_usage('0'), Some((false, 0x27)));
+        assert_eq!(ascii_hid_usage('@'), Some((true, 0x1F)));
+        assert_eq!(ascii_hid_usage('-'), Some((false, 0x2D)));
+        assert_eq!(ascii_hid_usage('\n'), Some((false, 0x28)));
+        assert_eq!(ascii_hid_usage('深'), None);
+        assert_eq!(ascii_hid_usage('\0'), None);
     }
 }

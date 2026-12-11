@@ -2,7 +2,7 @@
 //! hardware buttons, `mainKeyboard` keys, pasteboard text entry (never touching Mac
 //! clipboard), and standalone `ScreenCaptureServiceClient` PNG capture.
 
-use agent_screen_model::ios_coredevice::{ScreenOrientation, hid_point};
+use agent_screen_model::ios_coredevice::{ScreenOrientation, ascii_hid_usage, hid_point};
 use agent_screen_model::phone::PhoneKey;
 use agent_screen_model::phone_caps::{CdKey, coredevice_key, ios_edge_back_path};
 use agent_screen_model::touch_scroll::{TouchCmd, TouchScroll, WheelEvent};
@@ -33,9 +33,11 @@ const CONSUMER_USAGE_PAGE: u64 = 0x0C;
 const USAGE_HOME: u64 = 0x40;
 const DOUBLE_HOME_GAP: Duration = Duration::from_millis(120);
 
-// HID Keyboard/Keypad Page (0x07) usages for the pasteboard Cmd+V chord.
+// HID Keyboard/Keypad Page (0x07) usages for Shift and the pasteboard Cmd+V chord.
 const KEY_V: u8 = 0x19;
+const KEY_LEFT_SHIFT: u8 = 0xE1;
 const KEY_LEFT_GUI: u8 = 0xE3;
+const ASCII_KEY_GAP: Duration = Duration::from_millis(16);
 
 /// Rolling HID send count and latency summary for `debug_state()` (`hid.sent`, `hid.p95Ms`).
 #[derive(Clone, Debug, Default)]
@@ -506,9 +508,12 @@ impl CdInput {
         }
     }
 
-    /// Type arbitrary UTF-8/CJK text by writing the iPhone's pasteboard via
-    /// `PasteboardServiceClient`, sending Cmd+V over HID, and immediately restoring
-    /// the phone's prior pasteboard. Never touches the Mac's `NSPasteboard`.
+    /// Type text into the focused iPhone field.
+    ///
+    /// Pure printable ASCII goes straight through `mainKeyboard` HID keystrokes so it never
+    /// touches the pasteboard or triggers iOS's "Allow Paste" privacy prompt. Non-ASCII/CJK
+    /// text uses `PasteboardServiceClient` + Cmd+V without immediately clobbering the phone's
+    /// pasteboard (otherwise tapping "Allow Paste" a moment later would paste stale/empty text).
     pub(crate) async fn type_text(
         &mut self,
         handle: &mut AdapterHandle,
@@ -518,22 +523,29 @@ impl CdInput {
         if text.is_empty() {
             return Ok(());
         }
+        if let Some(keys) = text
+            .chars()
+            .map(ascii_hid_usage)
+            .collect::<Option<Vec<(bool, u8)>>>()
+        {
+            for (idx, (shift, usage)) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    tokio::time::sleep(ASCII_KEY_GAP).await;
+                }
+                if shift {
+                    self.press_keyboard_chord(KEY_LEFT_SHIFT, usage).await?;
+                } else {
+                    self.press_keyboard_usage(usage).await?;
+                }
+            }
+            return Ok(());
+        }
+
         let mut pb: PasteboardServiceClient<Box<dyn ReadWrite>> =
             handshake
                 .connect(handle)
                 .await
                 .map_err(|e| format!("connect PasteboardServiceClient failed: {e}"))?;
-
-        let previous = match pb.get(GENERAL_PASTEBOARD).await {
-            Ok(snap) => snap.text(),
-            Err(err) => {
-                log::debug!(
-                    "ios_cd {}: could not read prior phone pasteboard before typing: {err}",
-                    self.udid
-                );
-                None
-            }
-        };
 
         pb.set_text(text, GENERAL_PASTEBOARD)
             .await
@@ -542,14 +554,6 @@ impl CdInput {
         tokio::time::sleep(PASTE_PRE_CMD_DELAY).await;
         let paste_res = self.press_keyboard_chord(KEY_LEFT_GUI, KEY_V).await;
         tokio::time::sleep(PASTE_POST_CMD_DELAY).await;
-
-        let restore_text = previous.as_deref().unwrap_or("");
-        if let Err(err) = pb.set_text(restore_text, GENERAL_PASTEBOARD).await {
-            log::warn!(
-                "ios_cd {}: failed to restore phone pasteboard after typing: {err}",
-                self.udid
-            );
-        }
 
         paste_res
     }

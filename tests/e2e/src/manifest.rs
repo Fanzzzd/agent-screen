@@ -329,6 +329,9 @@ pub const SCRIPTS: &[Script] = &[
     script("ioscd", &[Phones, Viewer], Full, Hook, 0).hands_off(),
     script("iosclean", &[Phones, Viewer], Full, Hook, 0).hands_off(),
     script("iosusb", &[Phones, Viewer], Full, Hook, 0).hands_off(),
+    script("iosreplug", &[Phones, Viewer], Full, Agent, 0)
+        .user_acts("Unplug and replug the iPhone when asked / 按提示拔插 iPhone")
+        .manual("it needs you to unplug and replug a USB iPhone on iOS 27 or later"),
     script("keys", &[AgentInput, Browser], Full, Agent, 1),
     script("lastapp", &[Displays, Windows], Full, Agent, 1),
     script("latewindow", &[Windows], Full, Agent, 1).hands_off(),

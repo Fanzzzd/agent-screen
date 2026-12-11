@@ -161,6 +161,9 @@ const CD_HEVC_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 struct CdHevcTransport {
     udid: String,
     handle: ios_cd::session::CdSessionHandle,
+    /// This stream's frame callback: its release lets go of the hold only
+    /// while the session still feeds this stream.
+    frame_cb: ios_cd::video::FrameCallback,
     sink: FrameSink,
     ever_live: bool,
 }
@@ -188,8 +191,9 @@ impl Drop for CdHevcTransport {
     fn drop(&mut self) {
         let handle = self.handle.clone();
         let udid = self.udid.clone();
+        let frame_cb = self.frame_cb.clone();
         runtime::rt().spawn(async move {
-            if let Err(err) = handle.set_viewer_held(false, None).await {
+            if let Err(err) = handle.set_viewer_held(false, Some(frame_cb)).await {
                 log::debug!("phone stream {udid}: release cd-hevc viewer hold failed: {err}");
             }
         });
@@ -204,17 +208,15 @@ fn open_cd_hevc(info: &PhoneInfo, ctx: StreamCtx) -> Result<Box<dyn StreamTransp
         sink_cb.publish(pb);
     });
     let h = handle.clone();
+    let held_cb = frame_cb.clone();
     let res = runtime::rt().block_on(async move {
-        tokio::time::timeout(
-            CD_HEVC_OPEN_TIMEOUT,
-            h.set_viewer_held(true, Some(frame_cb)),
-        )
-        .await
+        tokio::time::timeout(CD_HEVC_OPEN_TIMEOUT, h.set_viewer_held(true, Some(held_cb))).await
     });
     match res {
         Ok(Ok(())) => Ok(Box::new(CdHevcTransport {
             udid,
             handle,
+            frame_cb,
             sink: ctx.sink,
             ever_live: false,
         })),
