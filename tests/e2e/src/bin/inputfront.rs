@@ -15,10 +15,18 @@
 //! front meanwhile; macOS reports an activation only once it happened, so
 //! Field may hold the front for a few ms, and the check allows 300.
 //!
+//! Then the user switches to Field three times, which keeps the front each
+//! time: with no agent input to it in the last 3 s; right after the
+//! agent's key, from Spotlight; and right after the agent's key, through a
+//! window of Field's on the main screen that was there before the key, as
+//! Command-Tab, an AeroSpace focus key or `open` bring an app forward with
+//! no event a monitor sees.
+//!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e inputfront
 //!
 //! Makes 1 display. Sets the e2e instance to Ask and puts its Autonomy Mode
-//! back after. Field shows in front of your app for a moment, twice.
+//! back after. Field shows in front of your app for a moment, twice, then
+//! for 2.5 s three times, with one window on the main screen.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -217,9 +225,123 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
             pressed.text()
         ),
     );
+    let user_pid = seen.first().map_or(0, |f| f.1);
+    switches(&client, id, field, user_pid)?;
     client.call("end_display", json!({ "display_id": id }))?;
     client.close();
     Ok(())
+}
+
+/// The user switches to Field themselves, and it keeps the front: an app
+/// the agent's input didn't just reach; one it did, which the user brings
+/// forward from a launcher; and one it did, which comes to the front
+/// through a window of Field's that was there before the agent's key, as
+/// Command-Tab brings it. `probe activate` stands in for the switch. After
+/// each, the user's app `user_pid` comes back to the front.
+fn switches(client: &McpClient, id: u64, field: u64, user_pid: i64) -> Result<()> {
+    let control = Control::connect()?;
+    let field_pid = field.to_string();
+    let type_x = || -> Result<()> {
+        let typed = client.tool(
+            "computer",
+            json!({ "display_id": id, "action": "type", "text": "x", "screenshot": false }),
+        )?;
+        anyhow::ensure!(!typed.is_error, "typing into Field: {}", typed.text());
+        Ok(())
+    };
+    // Past the last case's input.
+    sleep_ms(3500);
+    let (seen, began) = switch_to_field(&field_pid, user_pid, || Ok(()))?;
+    check(
+        "Field keeps the front when the agent's input didn't just reach it",
+        kept(&seen, began),
+        listed(&seen, began),
+    );
+
+    // The user types Field's name into Spotlight, which takes keys without
+    // coming to the front, as a Dock click opens an app. The Simulator's
+    // runtimes run a Spotlight of their own.
+    let spotlight: i64 = sh_lenient(
+        "/usr/bin/pgrep",
+        &["-f", "^/System/Library/CoreServices/Spotlight.app/"],
+    )
+    .lines()
+    .next()
+    .and_then(|l| l.trim().parse().ok())
+    .context("Spotlight isn't running")?;
+    let (seen, began) = switch_to_field(&field_pid, user_pid, || {
+        type_x()?;
+        control.call("debugUserKey", json!({ "pid": spotlight }))?;
+        Ok(())
+    })?;
+    check(
+        "Field keeps the front when the user brings it forward from Spotlight right after the agent's key",
+        kept(&seen, began),
+        listed(&seen, began),
+    );
+
+    // Field's own window comes back on the main screen as its key window,
+    // without activating Field, until Field quits below.
+    allow_on_your_screen("Field", 8000, "Field's own window, as one the user had");
+    sh("/bin/kill", &["-HUP", &field_pid])?;
+    sleep_ms(500);
+    let (seen, began) = switch_to_field(&field_pid, user_pid, || {
+        type_x()?;
+        sh("/bin/kill", &["-HUP", &field_pid])?;
+        sleep_ms(100);
+        Ok(())
+    })?;
+    check(
+        "Field keeps the front when the user switches to a window it had before the agent's key",
+        kept(&seen, began),
+        listed(&seen, began),
+    );
+    sh_lenient("/bin/kill", &["-TERM", &field_pid]);
+    Ok(())
+}
+
+/// Run `before`, then bring Field (`field_pid`) to the front, as Command-Tab
+/// would, and watch the front for 2.5 s: what came to the front, and when
+/// Field was brought. Then bring `user_pid` back.
+fn switch_to_field(
+    field_pid: &str,
+    user_pid: i64,
+    before: impl FnOnce() -> Result<()>,
+) -> Result<(Fronts, u128)> {
+    let watch = std::process::Command::new(tool("probe")?)
+        .args(["fronts", "10"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    sleep_ms(300);
+    allow_on_your_screen(
+        "Field",
+        3000,
+        "the user's switch to Field, played by the test",
+    );
+    let ran = before();
+    let began = now_ms();
+    if ran.is_ok() {
+        sh(tool("probe")?, &["activate", field_pid]).ok();
+        sleep_ms(2500);
+    }
+    std::process::Command::new("/bin/kill")
+        .arg(watch.id().to_string())
+        .status()
+        .ok();
+    let output = String::from_utf8_lossy(&watch.wait_with_output()?.stdout).to_string();
+    if user_pid > 0 {
+        sh_lenient(tool("probe")?, &["activate", &user_pid.to_string()]);
+        sleep_ms(500);
+    }
+    ran?;
+    Ok((fronts(&output), began))
+}
+
+/// Whether Field came to the front from `began` and was still there at the
+/// end.
+fn kept(seen: &Fronts, began: u128) -> bool {
+    seen.iter().any(|f| f.2 == "Field" && f.0 >= began)
+        && seen.last().is_some_and(|f| f.2 == "Field")
 }
 
 /// Start Field outside `launch_app` with its window closed and a New Window
@@ -234,6 +356,7 @@ fn start_field() -> Result<(u64, PathBuf)> {
     for e in [
         "FIELD_AWAY=close".to_string(),
         "FIELD_NEW_WINDOW=activate".into(),
+        "FIELD_HUP=key".into(),
         format!("FIELD_OUT={}", out_file.display()),
         "FIELD_LIFETIME_MS=120000".into(),
     ] {

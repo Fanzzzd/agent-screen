@@ -11,20 +11,22 @@
 //! or focus into a background app's text field brings up, gets the same
 //! give-back right after the action, and so does any app that comes to the
 //! front right after an agent's key, click or element action reached it,
-//! as Finder does for Command-F (#466). The user's keys meanwhile count for
+//! with a window that input opened or one on an Agent Display focused, as
+//! Finder does for Command-F (#466). The user's keys meanwhile count for
 //! the app they had in front (`meant`). The rules are in
 //! `agent_screen_model::launch_front` and `agent_screen_model::input_front`.
 
-use agent_screen_model::input_front::{self, INPUT_AFTER, Taken};
+use agent_screen_model::input_front::{self, AfterInput, FOCUS_SETTLES, INPUT_AFTER, Taken};
 use agent_screen_model::launch_front::{self, ACTIVATE_AFTER, GIVE_BACK, Guards};
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 static GUARDS: Mutex<Guards<Instant>> = Mutex::new(Guards::new());
 
-/// When the agents' input last reached each app: a posted key or click, or
-/// an element action. Kept `INPUT_AFTER`.
-static INPUTS: Mutex<Vec<(i32, Instant)>> = Mutex::new(Vec::new());
+/// The agents' latest input to each app: a posted key or click, or an
+/// element action. Kept `INPUT_KEPT`.
+static INPUTS: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 
 /// The spans in which an app held the front by an agent's doing, until its
 /// give-back ended.
@@ -60,10 +62,11 @@ impl Drop for Guard {
 /// `pid`, with bundle id `bundle`, came to the front after `previous`, as
 /// macOS reported it. While a launch of `pid` is guarded, or when `pid` is
 /// a system panel such as autofill's that came up right after an agent's
-/// action (`launch_front::panel_give_back_to`), or within `INPUT_AFTER` of
-/// the agent's input to `pid` (`input_front::give_back_after_input`), give
-/// the front back on a thread of its own. Called on the main thread: it
-/// reads only the guards and the last actions' times.
+/// action (`launch_front::panel_give_back_to`), give the front back on a
+/// thread of its own. An activation right after the agent's input to the
+/// app is the Shell's to hand to `after_input`, which knows the agents'
+/// apps. Called on the main thread: it reads only the guards and the last
+/// actions' times.
 pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
     let now = Instant::now();
     let launch = lock(&GUARDS).since(pid, now);
@@ -75,13 +78,35 @@ pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
                 _ => return,
             }
         }
-        // The agents' browser instance has its own rule (ADR 0022).
-        None if super::devtools::is_agents(pid) => return,
-        None => match last_input(pid, now) {
-            Some(at) => (Why::Input, at),
-            None => return,
-        },
+        None => return,
     };
+    start(pid, previous, why, since, now);
+}
+
+/// `pid` came to the front at `at`, after `previous`, which is an agent's
+/// app when `previous_agents` says so. Within `INPUT_AFTER` of the agent's
+/// input to `pid`, give the front back on a thread of its own as
+/// `input_front::give_back_after_input` says, and say true: that input
+/// decides, not the rule for apps on an Agent Display. A launch's guard
+/// decides first. Called on the main thread.
+pub(crate) fn after_input(
+    pid: i32,
+    previous: Option<i32>,
+    previous_agents: bool,
+    at: Instant,
+) -> bool {
+    let Some((since, _)) = last_input(pid, at) else {
+        return false;
+    };
+    if lock(&GUARDS).since(pid, at).is_none() {
+        start(pid, previous, Why::Input { previous_agents }, since, at);
+    }
+    true
+}
+
+/// Give the front back from `pid`, which came to the front at `now` after
+/// `previous`, for `why`, from `since` on, on a thread of its own.
+fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant) {
     if previous.is_none_or(|p| p == pid) {
         return;
     }
@@ -96,7 +121,9 @@ pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
         let to = match why {
             Why::Launch => decide(pid, previous, since),
             Why::Panel => decide_panel(pid, previous, since, now),
-            Why::Input => decide_input(pid, previous, since, now),
+            Why::Input { previous_agents } => {
+                decide_input(pid, previous, previous_agents, since, now)
+            }
         };
         if let Some(to) = to {
             match why {
@@ -106,16 +133,21 @@ pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
                 Why::Panel => log::info!(
                     "launch: system panel pid {pid} came to the front after an agent's action; giving the front back to pid {to}"
                 ),
-                Why::Input => log::info!(
+                Why::Input { .. } => log::info!(
                     "launch: pid {pid} made itself the front app {} ms after an agent's input to it; giving the front back to pid {to}",
                     now.duration_since(since).as_millis()
                 ),
             }
-            // The user's keys from the activation on went to `pid` only
-            // because it was in front.
-            lock(&TAKEN).begin(pid, to, now);
+            let input = matches!(why, Why::Input { .. });
+            // The user's keys from the input on went to `pid` only because
+            // it came to the front: they can't reach it before that.
+            if input {
+                lock(&TAKEN).begin(pid, to, since);
+            }
             give_back(pid, to, since);
-            lock(&TAKEN).end(pid, Instant::now());
+            if input {
+                lock(&TAKEN).end(pid, Instant::now());
+            }
         }
         lock(&GIVING).retain(|&p| p != pid);
     });
@@ -128,26 +160,55 @@ enum Why {
     Launch,
     /// A system panel right after an agent's action.
     Panel,
-    /// The agent's input to the app just before (`note_input`).
-    Input,
+    /// The agent's input to the app just before (`note_input`), the app
+    /// before it being an agent's app or not.
+    Input { previous_agents: bool },
 }
 
-/// The agent's key, click or element action reached `pid` just now: an
-/// activation of `pid` in the next `INPUT_AFTER` is that input's doing.
+/// The agent's input to an app: when it last reached the app, and the ids
+/// of every window there was when this run of input began, at most
+/// `INPUT_AFTER` earlier, for telling a window it opened from one the user
+/// had.
+struct Input {
+    pid: i32,
+    at: Instant,
+    windows_at: Instant,
+    windows: Arc<HashSet<u32>>,
+}
+
+/// How long an input stays known: past `INPUT_AFTER`, for an activation
+/// the Shell handles late.
+const INPUT_KEPT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The agent's key, click or element action is about to reach `pid`: an
+/// activation of `pid` in the next `INPUT_AFTER` may be that input's doing.
+/// Lists the windows there are first when the last list is `INPUT_AFTER`
+/// old, so a window the input opens shows as new.
 pub(crate) fn note_input(pid: i32) {
     let now = Instant::now();
+    let fresh = lock(&INPUTS)
+        .iter()
+        .find(|i| i.pid == pid)
+        .filter(|i| i.windows_at + INPUT_AFTER >= now)
+        .map(|i| (i.windows_at, i.windows.clone()));
+    let (windows_at, windows) = fresh.unwrap_or_else(|| (now, Arc::new(super::cg::all_ids())));
     let mut inputs = lock(&INPUTS);
-    inputs.retain(|&(p, at)| p != pid && at + INPUT_AFTER >= now);
-    inputs.push((pid, now));
+    inputs.retain(|i| i.pid != pid && i.at + INPUT_KEPT >= now);
+    inputs.push(Input {
+        pid,
+        at: now,
+        windows_at,
+        windows,
+    });
 }
 
 /// When the agent's input last reached `pid`, `INPUT_AFTER` or less before
-/// `now`.
-fn last_input(pid: i32, now: Instant) -> Option<Instant> {
+/// `at`, with the windows there were before it.
+fn last_input(pid: i32, at: Instant) -> Option<(Instant, Arc<HashSet<u32>>)> {
     lock(&INPUTS)
         .iter()
-        .find(|&&(p, at)| p == pid && at + INPUT_AFTER >= now)
-        .map(|&(_, at)| at)
+        .find(|i| i.pid == pid && i.at <= at && i.at + INPUT_AFTER >= at)
+        .map(|i| (i.at, i.windows.clone()))
 }
 
 /// The app a key of the user's that went to `pid` at `at` was meant for,
@@ -157,16 +218,24 @@ pub(crate) fn meant(pid: i32, at: Instant) -> Option<i32> {
     lock(&TAKEN).meant(pid, at)
 }
 
-/// Whether the agent's input reached `pid` in the last `INPUT_AFTER`: an
-/// activation of it now gets the give-back here, not a second one.
-pub(crate) fn input_just_reached(pid: i32) -> bool {
-    last_input(pid, Instant::now()).is_some()
-}
-
-/// Who gets the front back from `pid`, which came to the front at `now`
-/// after the agent's input to it at `input_at`
-/// (`input_front::give_back_after_input`). Blocking.
-fn decide_input(pid: i32, previous: Option<i32>, input_at: Instant, now: Instant) -> Option<i32> {
+/// Who gets the front back from `pid`, which came to the front at
+/// `activated_at` after the agent's input to it at `input_at`
+/// (`input_front::give_back_after_input`). Waits up to
+/// `input_front::FOCUS_SETTLES` for the app's focused window to be the
+/// input's doing. Blocking.
+fn decide_input(
+    pid: i32,
+    previous: Option<i32>,
+    previous_agents: bool,
+    input_at: Instant,
+    activated_at: Instant,
+) -> Option<i32> {
+    if previous_agents {
+        log::info!(
+            "launch: pid {pid} came to the front after an agent's input, over pid {previous:?}, an agent's app too; no give-back"
+        );
+        return None;
+    }
     let own = i32::try_from(std::process::id()).unwrap_or(-1);
     let ours = super::ime::holding(pid)
         || super::armed_hold::holding()
@@ -176,7 +245,49 @@ fn decide_input(pid: i32, previous: Option<i32>, input_at: Instant, now: Instant
     if user_chose {
         log::info!("launch: the user brought pid {pid} forward; it stays in front");
     }
-    input_front::give_back_after_input(previous, pid, own, Some(input_at), ours, user_chose, now)
+    let agents_window = !ours && !user_chose && input_window(pid, activated_at);
+    input_front::give_back_after_input(
+        &AfterInput {
+            pid,
+            previous,
+            previous_agents,
+            own,
+            input_at: Some(input_at),
+            activated_at,
+            agents_window,
+            ours,
+            user_chose,
+        },
+        Instant::now(),
+    )
+}
+
+/// Whether `pid`'s focused window is the agent's input's doing
+/// (`input_front::agents_window`): new since the input began, or on an
+/// Agent Display. Looks until `FOCUS_SETTLES` after `activated_at`.
+/// Blocking.
+fn input_window(pid: i32, activated_at: Instant) -> bool {
+    let Some((_, existed)) = last_input(pid, activated_at) else {
+        return false;
+    };
+    let mut focused = None;
+    loop {
+        focused = super::ax::focused_window_id(pid).or(focused);
+        if input_front::agents_window(
+            focused,
+            |w| existed.contains(&w),
+            super::input::on_agent_display,
+        ) {
+            return true;
+        }
+        if activated_at.elapsed() >= FOCUS_SETTLES {
+            log::info!(
+                "launch: pid {pid} came to the front after an agent's input with window {focused:?}, which was there before and isn't on an Agent Display; it stays in front"
+            );
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 /// The e2e instance's stand-in for a system panel, a fixture app's bundle

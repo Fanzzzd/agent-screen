@@ -4,8 +4,9 @@
 //! makes Finder the active app. Finder then stayed in front for 10 minutes
 //! while the user typed into Stickies on their screen, and their keys went
 //! to Finder. Agent Screen gives the front back to the app the user had in
-//! front, as for a launch (`launch_front`), unless the user brought the app
-//! forward themselves or Agent Screen did.
+//! front, as for a launch (`launch_front`), when the app's focused window
+//! is new since the input or sits on an Agent Display, unless the user
+//! brought the app forward themselves or Agent Screen did.
 //!
 //! The keys the user typed while the app held the front went to it only
 //! because it was in front: they count for the app the user had in front,
@@ -14,34 +15,86 @@
 
 use std::time::Duration;
 
-use crate::launch_front::{GIVE_BACK, give_back_to};
+use crate::launch_front::{GIVE_BACK, RETURN_FRONT_WITHIN, give_back_to};
 
 /// How long after the agent's last input to an app the app's activation is
 /// still that input's doing: Finder activated about 0.7 s after Command-F.
 /// As long as a display counts as just driven (`new_window::ACTION_WINDOW`).
 pub const INPUT_AFTER: Duration = Duration::from_secs(3);
 
-/// The app to give the front back to when `pid` came to the front at `now`
-/// after `previous`, Agent Screen being `own`: `previous`, when the agent's
-/// last input to `pid` was at `input_at`, `INPUT_AFTER` or less before,
-/// unless Agent Screen itself brought `pid` forward (`ours`) or the user
-/// did (`user_chose`), as `launch_front::give_back_to` says. An app the
-/// agent's input didn't reach keeps the front: the user may have switched
-/// to it with Command-Tab, which no event monitor sees.
-pub fn give_back_after_input<T>(
-    previous: Option<i32>,
-    pid: i32,
-    own: i32,
-    input_at: Option<T>,
-    ours: bool,
-    user_chose: bool,
-    now: T,
-) -> Option<i32>
+/// How long after the app came to the front its focused window may take to
+/// show which window brought it: an app may activate itself a moment
+/// before it makes the window its input opened key.
+pub const FOCUS_SETTLES: Duration = Duration::from_millis(500);
+
+/// Whether the app's focused window `focused`, once the app came to the
+/// front, is the agent's input's doing: a window that didn't exist at the
+/// input (`existed`), as Finder's search window, or one on an Agent Display
+/// (`on_agent_display`). The user's Command-Tab, an AeroSpace focus key, a
+/// Notification Center banner, Stage Manager or `open` from a terminal
+/// bring an existing window of theirs forward, which no event monitor
+/// sees: the app is theirs to keep in front. No window, as Accessibility
+/// names none, leaves it in front too.
+pub fn agents_window(
+    focused: Option<u32>,
+    existed: impl Fn(u32) -> bool,
+    on_agent_display: impl Fn(u32) -> bool,
+) -> bool {
+    focused.is_some_and(|w| !existed(w) || on_agent_display(w))
+}
+
+/// An app's activation right after the agent's input to it, as
+/// `give_back_after_input` weighs it.
+#[derive(Clone, Copy, Debug)]
+pub struct AfterInput<T> {
+    /// The app that came to the front.
+    pub pid: i32,
+    /// The app the user had in front before it.
+    pub previous: Option<i32>,
+    /// `previous` is an agent's app too: one an agent started on its
+    /// display, or the agents' browser instance.
+    pub previous_agents: bool,
+    /// Agent Screen's own pid.
+    pub own: i32,
+    /// When the agent's last input reached `pid`.
+    pub input_at: Option<T>,
+    /// When `pid` came to the front.
+    pub activated_at: T,
+    /// The app's focused window is the input's doing (`agents_window`).
+    pub agents_window: bool,
+    /// Agent Screen itself brought `pid` forward.
+    pub ours: bool,
+    /// The user brought `pid` forward, with a click the monitors saw.
+    pub user_chose: bool,
+}
+
+/// The app to give the front back to, deciding at `now`: `previous`, when
+/// the agent's last input reached the app `INPUT_AFTER` or less before it
+/// came to the front and its focused window is that input's doing, unless
+/// Agent Screen itself brought it forward or the user did, as
+/// `launch_front::give_back_to` says. Never to another agent's app: the
+/// front would only move from one agent's app to the next, and it kept
+/// the user's keys (`launch_front::return_front_to`). Never once the
+/// decision comes `RETURN_FRONT_WITHIN` after the activation: the user may
+/// have moved on (`launch_front::return_front_stale`).
+pub fn give_back_after_input<T>(a: &AfterInput<T>, now: T) -> Option<i32>
 where
     T: Copy + Ord + std::ops::Add<Duration, Output = T>,
 {
-    let agents = input_at.is_some_and(|at| at + INPUT_AFTER >= now);
-    give_back_to(previous, pid, own, agents, ours, user_chose)
+    let input = a
+        .input_at
+        .is_some_and(|at| at + INPUT_AFTER >= a.activated_at);
+    if a.previous_agents || now > a.activated_at + RETURN_FRONT_WITHIN {
+        return None;
+    }
+    give_back_to(
+        a.previous,
+        a.pid,
+        a.own,
+        input && a.agents_window,
+        a.ours,
+        a.user_chose,
+    )
 }
 
 /// How long after a give-back ends a key of the user's to the app still
@@ -126,36 +179,36 @@ mod tests {
     const FINDER: i32 = 300;
     const STICKIES: i32 = 400;
     const OWN: i32 = 100;
+    const NOTES: i32 = 500;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
 
+    /// Command-F to Finder at 1 s; Finder came to the front at
+    /// `activated` ms with its new search window focused.
+    fn search(activated: u64) -> AfterInput<Duration> {
+        AfterInput {
+            pid: FINDER,
+            previous: Some(STICKIES),
+            previous_agents: false,
+            own: OWN,
+            input_at: Some(ms(1_000)),
+            activated_at: ms(activated),
+            agents_window: true,
+            ours: false,
+            user_chose: false,
+        }
+    }
+
     #[test]
     fn an_app_that_activates_itself_after_the_agents_key_gives_the_front_back() {
-        // Command-F to Finder at 1 s; Finder came to the front 0.7 s later.
         assert_eq!(
-            give_back_after_input(
-                Some(STICKIES),
-                FINDER,
-                OWN,
-                Some(ms(1_000)),
-                false,
-                false,
-                ms(1_700)
-            ),
+            give_back_after_input(&search(1_700), ms(1_750)),
             Some(STICKIES)
         );
         assert_eq!(
-            give_back_after_input(
-                Some(STICKIES),
-                FINDER,
-                OWN,
-                Some(ms(1_000)),
-                false,
-                false,
-                ms(4_000)
-            ),
+            give_back_after_input(&search(4_000), ms(4_100)),
             Some(STICKIES),
             "up to INPUT_AFTER after the input"
         );
@@ -163,53 +216,89 @@ mod tests {
 
     #[test]
     fn an_app_the_agent_didnt_just_drive_keeps_the_front() {
-        // As after the user's Command-Tab to it.
-        assert_eq!(
-            give_back_after_input(Some(STICKIES), FINDER, OWN, None, false, false, ms(1_700)),
-            None
-        );
-        assert_eq!(
-            give_back_after_input(
-                Some(STICKIES),
-                FINDER,
-                OWN,
-                Some(ms(1_000)),
-                false,
-                false,
-                ms(4_001)
-            ),
-            None
-        );
+        let none = AfterInput {
+            input_at: None,
+            ..search(1_700)
+        };
+        assert_eq!(give_back_after_input(&none, ms(1_750)), None);
+        assert_eq!(give_back_after_input(&search(4_001), ms(4_050)), None);
+    }
+
+    #[test]
+    fn an_existing_window_the_user_switched_to_keeps_the_front() {
+        // Command-Tab to Finder 0.2 s after the agent's key: its focused
+        // window is the user's, there before the key.
+        let switched = AfterInput {
+            agents_window: false,
+            ..search(1_200)
+        };
+        assert_eq!(give_back_after_input(&switched, ms(1_250)), None);
     }
 
     #[test]
     fn the_users_choice_or_agent_screens_own_keeps_the_front() {
-        let after = |ours, user| {
+        let after = |ours, user_chose| {
             give_back_after_input(
-                Some(STICKIES),
-                FINDER,
-                OWN,
-                Some(ms(1_000)),
-                ours,
-                user,
-                ms(1_200),
+                &AfterInput {
+                    ours,
+                    user_chose,
+                    ..search(1_200)
+                },
+                ms(1_250),
             )
         };
         assert_eq!(after(false, true), None, "the user clicked a Finder window");
         assert_eq!(after(true, false), None, "an Input Loan brought it");
         // Never to Agent Screen, as after a click in the Viewer.
+        let over_own = AfterInput {
+            previous: Some(OWN),
+            ..search(1_200)
+        };
+        assert_eq!(give_back_after_input(&over_own, ms(1_250)), None);
+    }
+
+    #[test]
+    fn the_front_never_goes_back_to_another_agents_app() {
+        // Notes, which an agent started, was in front: it would keep the
+        // user's keys.
+        let after_notes = AfterInput {
+            previous: Some(NOTES),
+            previous_agents: true,
+            ..search(1_200)
+        };
+        assert_eq!(give_back_after_input(&after_notes, ms(1_250)), None);
+    }
+
+    #[test]
+    fn a_late_decision_leaves_the_front() {
         assert_eq!(
-            give_back_after_input(
-                Some(OWN),
-                FINDER,
-                OWN,
-                Some(ms(1_000)),
-                false,
-                false,
-                ms(1_200)
-            ),
-            None
+            give_back_after_input(&search(1_200), ms(3_200)),
+            Some(STICKIES)
         );
+        assert_eq!(
+            give_back_after_input(&search(1_200), ms(3_201)),
+            None,
+            "past RETURN_FRONT_WITHIN"
+        );
+    }
+
+    #[test]
+    fn a_new_window_or_one_on_an_agent_display_is_the_inputs_doing() {
+        const SEARCH: u32 = 90;
+        const USERS: u32 = 10;
+        const ON_DISPLAY: u32 = 20;
+        let existed = |w: u32| w == USERS || w == ON_DISPLAY;
+        let on_display = |w: u32| w == ON_DISPLAY;
+        assert!(agents_window(Some(SEARCH), existed, on_display), "new");
+        assert!(
+            agents_window(Some(ON_DISPLAY), existed, on_display),
+            "on an Agent Display, as after the agent's click in it"
+        );
+        assert!(
+            !agents_window(Some(USERS), existed, on_display),
+            "the user's own window, as after Command-Tab"
+        );
+        assert!(!agents_window(None, existed, on_display), "no window");
     }
 
     #[test]

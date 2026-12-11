@@ -46,9 +46,23 @@ impl Shell {
         }
         let own = std::process::id() as i32;
         let instance = crate::mac::devtools::is_agents(pid);
-        // Right after the agent's input to it, `launch_front` gives the
-        // front back already (#466).
-        if !instance && crate::mac::launch_front::input_just_reached(pid) {
+        let started = |p: i32| {
+            self.core
+                .read(cx)
+                .displays
+                .virtual_displays()
+                .any(|d| d.started.contains(&p))
+        };
+        // Right after the agent's input to it, that input decides
+        // (`launch_front::after_input`, #466).
+        if !instance
+            && crate::mac::launch_front::after_input(
+                pid,
+                previous,
+                previous.is_some_and(|p| started(p) || crate::mac::devtools::is_agents(p)),
+                at,
+            )
+        {
             return;
         }
         // Over Agent Screen, as after a Viewer click (#41), only the agents'
@@ -58,13 +72,6 @@ impl Shell {
             agent_screen_model::agent_browser::front_to_return(previous, own, pid, instance)
         else {
             return;
-        };
-        let started = |p: i32| {
-            self.core
-                .read(cx)
-                .displays
-                .virtual_displays()
-                .any(|d| d.started.contains(&p))
         };
         let agents = instance || started(pid);
         if !agents || crate::mac::ime::holding(pid) {
