@@ -20,10 +20,11 @@ pub use arrange::{
     side, switch_side, tuck_away,
 };
 use arrange::{FILLERS, MAX_FILLERS, screens, tuck_away_restoring, tucked, twins_ours};
+#[cfg(debug_assertions)]
+pub use policy::debug_pause_new_displays;
 pub use policy::{
-    allow_new_displays, creation_refusal, debug_pause_new_displays, extend_new_displays,
-    hold_again_after_panic, paused_by_mirror, restore_connect_policy,
-    restore_connect_policy_after_panic,
+    allow_new_displays, creation_refusal, extend_new_displays, hold_again_after_panic,
+    paused_by_mirror, restore_connect_policy, restore_connect_policy_after_panic,
 };
 use policy::{record, refusal_after, secs, wall};
 use unmirror::{

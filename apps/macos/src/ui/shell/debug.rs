@@ -3,9 +3,11 @@ use super::setup_clients::agents_test_home;
 use super::{By, Shell};
 use crate::dismissal;
 use crate::i18n::t;
+#[cfg(debug_assertions)]
+use crate::mac::cg;
 use crate::mac::native::{MenuAction, Native};
 use crate::mac::permissions::{self, Permission};
-use crate::mac::{assist, cg, update};
+use crate::mac::{assist, update};
 use crate::model::DisplayId;
 use crate::ui::cards;
 use crate::ui::input_bar;
