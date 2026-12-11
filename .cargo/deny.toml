@@ -39,5 +39,17 @@ allow = [
 ]
 exceptions = []
 
+# Vulnerabilities and unsound code always fail. An unmaintained crate is
+# listed here only when no maintained release exists and it reaches us
+# through GPUI or another dependency we cannot change; drop the entry once
+# the parent moves off it. .github/workflows/audit.yml runs this weekly.
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; used by gpui and app timestamps (move app code to jiff)" },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; reaches us through metal and core-video" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz unmaintained; reaches us through gpui -> usvg" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; reaches us through gpui -> usvg/fontdb" },
+    { id = "RUSTSEC-2026-0370", reason = "zbus family unmaintained; gpui's Linux backend only, never built for macOS" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus family unmaintained; gpui's Linux backend only, never built for macOS" },
+    { id = "RUSTSEC-2026-0372", reason = "zbus family unmaintained; gpui's Linux backend only, never built for macOS" },
+]

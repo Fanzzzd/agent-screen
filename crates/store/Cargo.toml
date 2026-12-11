@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 agent-screen-model = { path = "../model" }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde_json = "1"
 log = "0.4"
 base64 = "0.22"

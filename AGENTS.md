@@ -47,7 +47,7 @@ Before committing, run what CI runs:
 
 ```sh
 pnpm check        # <= 800-line check, architecture, cargo fmt --all --check, clippy -D warnings, lint ratchet, cargo test --workspace
-pnpm check:tools  # cargo deny (licenses/sources/bans), cargo shear, typos, shellcheck
+pnpm check:tools  # cargo deny (licenses/sources/bans), cargo shear, typos, shellcheck, actionlint, zizmor
 ```
 
 The test scripts are Rust too, in `tests/e2e` (see `docs/DEVELOPMENT.md`, Test). Clippy covers them; CI doesn't run them, since they need a Mac with the app's grants.
