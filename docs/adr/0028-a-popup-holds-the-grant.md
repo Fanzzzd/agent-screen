@@ -1,6 +1,6 @@
 # A pop-up a real click opened holds the grant until the agent's next action
 
-Accepted, 2026-12-02. Amends ADR 0025.
+Accepted, 2026-12-02. Amends ADR 0025. Amended 2026-12-11: typing keeps the hold.
 
 Some apps draw their own pop-ups and show them only while the app is in front. WeChat's profile card, its "more" menu and its search results are borderless windows of the app, not AppKit menus. In issue #348 an agent worked in a handed-over WeChat window in Auto. A background click opened no menu, so it made the click with `real_input`. The menu opened. ADR 0025 ends a grant the mode opened "as soon as nothing waits or runs" and always puts the user's front app back, so the menu closed a moment after the reply's screenshot showed it. The agent's next click, aimed at a menu item, selected text in the chat under the menu. It could have pressed a destructive control.
 
@@ -14,10 +14,10 @@ A pop-up is a window of the clicked app on the display that was not on screen be
 
 The hold ends at the first of:
 
-- The session's next input on that display has run: a click, a key, typed text, a scroll, a drag or an element action. A pointer move and a press still held end nothing, since a hover opens a submenu and the release follows. An input that was refused sent nothing and ends nothing. A `real_input` click runs as a new loan in the same grant, and the hold stays on while that loan runs. Its outcome decides (`popup_hold::after_next_input`): a click that opened a pop-up begins a new hold; one that pressed and opened none ends the hold; a loan refused before it pressed sent nothing, and the hold stays until another of these ends it.
+- The session's next input on that display has run: a click, a scroll, a drag or an element action, or Return, Enter, Escape or Tab with no pop-up of the app open after them. Other keys and typed text keep the hold ("Typing keeps the hold" below). A pointer move and a press still held end nothing, since a hover opens a submenu and the release follows. An input that was refused sent nothing and ends nothing. A `real_input` click runs as a new loan in the same grant, and the hold stays on while that loan runs. Its outcome decides (`popup_hold::after_next_input`): a click that opened a pop-up begins a new hold; one that pressed and opened none ends the hold; a loan refused before it pressed sent nothing, and the hold stays until another of these ends it.
 - The pop-up closes.
 - The user touches the mouse or keyboard. Auto's rule is unchanged: the first event ends the grant and the armed hold delivers it. In YOLO the Stop chord and the 1.5 s after the first held event end it, as for a loan.
-- 20 s pass (`POPUP_HOLD_CAP_MS`).
+- 20 s pass (`POPUP_HOLD_CAP_MS`) since the click or the session's last typing, and 60 s since the click at most (`POPUP_HOLD_MAX_MS`).
 - The session calls `input_queue done`, its display ends or is taken over, or it disconnects.
 
 Then the grant ends and restores the pointer, the front app and its focused window, as ADR 0025 says. Nothing else in ADR 0025 changes.
@@ -48,6 +48,20 @@ The watch looks at intervals, so it cannot see a pop-up that opens and closes be
 
 A hold teaches the same only when all of this is seen (`popup_hold::learned_from_hold`): the pop-up was open, with its app in front, as the hold ended; the grant's end restored the user's front app, the restore was confirmed, and that app is known, is another than the pop-up's and is still in front after the wait; the pop-up was gone after; and the session sent no input since the click that opened it. A grant whose end only checked the user's front app, a restore that failed or was not confirmed, a front app that could not be read, or a choice the agent made in the pop-up teaches nothing.
 
+## Typing keeps the hold (2026-12-11)
+
+A search box is the common case where the pop-up a real click opens needs keys before a choice. In WeChat 4.x an agent in YOLO made a `real_input` click on the search box. Its results pop-up opened and the grant was held. The agent then sent `cmd+a` and typed a name. The first key ended the hold, the user's front app came back, and WeChat hid its results: no result ever showed, and Return did nothing. Under the first rule an agent could not search and pick in such an app.
+
+Keys and typed text the holding session sends to the held display now keep the hold (`popup_hold::Next`). They go where keys on that display go, which after the click is the field it focused, and they run with the app in front, so its results show. Each renews the cap: 20 s from the last typing, and never more than 60 s after the click, so an agent that types without end still gives the front back.
+
+Return, keypad Enter, Escape and Tab, alone or among other keys or in typed text, choose, cancel or leave the field. After one has run, the hold ends unless a pop-up of the app is still open on the display (`popup_hold::after_next_input`): the one the hold is for, or one the app opened since the click. Return that chose a result closes the results, and the front comes back. Tab that moved to the results' list leaves them open, and the agent chooses next. The look comes after the wait for a closing menu to fade, 300 ms at most.
+
+An app may draw the results for new text in a new window. Once the session has typed, a hold whose pop-up left the screen follows another pop-up of the same app on the display that was not on screen before the click (`popup_hold::follows`). Before any typing the first rule stands: the pop-up closed, and the hold ends.
+
+A click, a scroll, a drag and an element action end the hold as before. The other ends are unchanged: the user's first touch, the pop-up closing, `input_queue done`, the display's end or Takeover, the session's disconnect. No other session's loan runs while the agent types, and only a grant the mode opened is held.
+
+The reply to the click that opened the pop-up says the agent may type into the field first, and a key or typed text that kept the hold says so in its reply. Text typed under a hold no longer gets the note that it went to an open menu: the field the click focused takes it.
+
 ## Considered options
 
 - A second argument on the same call, for the item to choose. The agent learns where the item is only from the screenshot of the open pop-up, so the pop-up has to live across two calls.
@@ -55,11 +69,14 @@ A hold teaches the same only when all of this is seen (`popup_hold::learned_from
 - No cap, until the pop-up closes. An agent that stops calling would keep the user's front app away.
 - Holding a grant the user opened. The user allowed one click, and the card would have to say that the app then stays in front for up to 20 s. Left for a later decision.
 - Leaving the handed-over app in front for the session. The user's keys would go to a window they cannot see.
+- Ending the hold at every key, as at first (2026-12-02). A search box's results never show, so the agent can't choose one.
+- Keeping the hold through Return, Escape and Tab as through other keys. A Return that chose a result would leave the user's front app away until the cap.
+- Typing that renews the cap with no upper bound. An agent typing in a loop would keep the user's front app away.
 
 ## Consequences
 
 - In Auto and YOLO the agent's app can stay in front for up to 20 s after a real click, with the Red Glow on. The user's first touch still ends it in Auto.
-- A session that scrolls or types in the held pop-up ends the hold, and the app may close the pop-up. The next click aimed at it is then refused, and the agent opens it again.
+- A session that scrolls in the held pop-up ends the hold, and the app may close the pop-up. The next click aimed at it is then refused, and the agent opens it again. Typing keeps the hold, for 60 s after the click at most.
 - A real click that opens nothing takes up to 400 ms longer to give the pointer back, in every mode: the look runs in a grant the user opened too, so the reply can name the pop-up.
 - The Input Bar and the queue's card count a held grant toward 20 s where an idle grant counts toward 30 s.
 - A background click costs one more read of the window list and a watch on the shared thread. Measured 2026-12-02 in the test app at load 25 to 50: 25 ms of processor time when nothing opens (94 looks in 690 ms), 16 ms when a pop-up opens and stays (28 looks), and 5 ms or less when a pop-up came and went or opened off the display, where the watch stops early.

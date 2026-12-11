@@ -959,21 +959,19 @@ impl InputQueue {
         self.opened.get(&id).copied()
     }
 
-    /// The hold real click `request` began is over: its pop-up closed
-    /// (`Queue::release_popup`). Whether it was still on.
-    pub fn release_popup(&mut self, request: RequestId) -> bool {
-        let now = self.now();
-        let released = self.queue.release_popup(request, now);
-        self.tick();
-        released
-    }
-
     /// The session's next input on the display whose pop-up real click
-    /// `request` opened is over, one that took no loan, and sent
-    /// something or nothing (`sent`): the pop-up may have closed by it,
-    /// and the hold ends or goes on by what it sent
-    /// (`Queue::next_input`). Whether the hold ended.
-    pub fn next_input(&mut self, request: RequestId, sent: bool) -> bool {
+    /// `request` opened is over, one that took no loan: it was `next`, it
+    /// sent something or nothing (`sent`), and a pop-up of the held app
+    /// was open after it or not (`open_after`). The pop-up may have closed
+    /// by it, and the hold ends or goes on by it (`Queue::next_input`).
+    /// Whether the hold ended.
+    pub fn next_input(
+        &mut self,
+        request: RequestId,
+        next: popup_hold::Next,
+        sent: bool,
+        open_after: bool,
+    ) -> bool {
         self.popup_acted(request);
         let input = if sent {
             popup_hold::Input::Sent
@@ -981,7 +979,27 @@ impl InputQueue {
             popup_hold::Input::Nothing
         };
         let now = self.now();
-        let ended = self.queue.next_input(request, input, now);
+        let ended = self.queue.next_input(request, next, input, open_after, now);
+        self.tick();
+        ended
+    }
+
+    /// The pop-up the hold of real click `request` is for left the screen,
+    /// and `successor` is a pop-up its app opened since the click, if any
+    /// (`Queue::popup_gone`). Whether the hold ended.
+    pub fn popup_gone(&mut self, request: RequestId, successor: Option<u32>) -> bool {
+        let now = self.now();
+        let ended = self.queue.popup_gone(request, successor, now);
+        if !ended
+            && let Some(window) = self
+                .queue
+                .popup_hold()
+                .filter(|hold| hold.request == request)
+                .map(|hold| hold.window)
+            && let Some(held) = self.held.as_mut().filter(|held| held.request == request)
+        {
+            held.window = window;
+        }
         self.tick();
         ended
     }
@@ -1646,6 +1664,7 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_screen_model::popup_hold::Next;
 
     fn display_owner(connection: u64) -> DisplayOwner {
         DisplayOwner {
@@ -1886,7 +1905,7 @@ mod tests {
         // The Input Bar counts the hold toward its cap, not the idle time.
         assert_eq!(input.popup_hold_seconds(), Some(0));
         // The next input ran, or the pop-up closed.
-        assert!(input.release_popup(click));
+        assert!(input.popup_gone(click, None));
         assert!(input.queue.grant().is_none());
         assert!(input.ending().is_some_and(|end| end.restore));
         assert!(input.status(&owner, None, false)["popupHold"].is_null());
@@ -1930,7 +1949,7 @@ mod tests {
         assert!(input.popup_opened(click, 7, CARD));
         input.finish_loan(click, None, true);
         input.loan_done(&owner, click);
-        assert!(input.release_popup(click));
+        assert!(input.popup_gone(click, None));
         let held = input.take_held().unwrap();
         assert_eq!((held.pid, held.window, held.acted), (7, 77, false));
         // Read once.
@@ -1942,10 +1961,10 @@ mod tests {
         input.finish_loan(click, None, true);
         input.loan_done(&owner, click);
         // Another hold's input marks nothing, and ends nothing.
-        assert!(!input.next_input(click + 1, true));
+        assert!(!input.next_input(click + 1, Next::Other, true, true));
         assert!(!input.held.unwrap().acted);
         assert!(input.queue.popup_hold().is_some());
-        assert!(input.next_input(click, true));
+        assert!(input.next_input(click, Next::Other, true, true));
         assert!(input.queue.grant().is_none());
         assert!(input.take_held().unwrap().acted);
 
@@ -1961,6 +1980,32 @@ mod tests {
     }
 
     #[test]
+    fn typing_keeps_the_hold_and_it_follows_the_apps_results_window() {
+        let (mut input, owner, click) = loan_in_auto();
+        assert!(input.popup_opened(click, 7, CARD));
+        input.finish_loan(click, None, true);
+        input.loan_done(&owner, click);
+        // Select All, then the query: the app stays in front.
+        assert!(!input.next_input(click, Next::Typing, true, true));
+        assert!(!input.next_input(click, Next::Typing, true, false));
+        assert!(input.queue.grant().is_some());
+        // The app drew its results in a new window: the hold follows it,
+        // and the grant's end reads that one.
+        assert!(!input.popup_gone(click, Some(78)));
+        assert_eq!(
+            input.status(&owner, None, false)["popupHold"]["windowId"],
+            78
+        );
+        assert_eq!(input.held.unwrap().window, 78);
+        // Return chose a result and closed them: the front comes back.
+        assert!(input.next_input(click, Next::MovesOn, true, false));
+        assert!(input.queue.grant().is_none());
+        assert!(input.ending().is_some_and(|end| end.restore));
+        let held = input.take_held().unwrap();
+        assert_eq!((held.window, held.acted), (78, true));
+    }
+
+    #[test]
     fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
         // A background click, refused before its press: the hold stays for
         // the click the agent sends instead.
@@ -1968,7 +2013,7 @@ mod tests {
         assert!(input.popup_opened(click, 7, CARD));
         input.finish_loan(click, None, true);
         input.loan_done(&owner, click);
-        assert!(!input.next_input(click, false));
+        assert!(!input.next_input(click, Next::Other, false, true));
         assert!(input.queue.grant().is_some());
         assert_eq!(
             input.status(&owner, None, false)["popupHold"]["windowId"],
@@ -1976,7 +2021,7 @@ mod tests {
         );
         // It may still have closed the pop-up: nothing is learned from it.
         assert!(input.held.unwrap().acted);
-        assert!(input.next_input(click, true));
+        assert!(input.next_input(click, Next::Other, true, true));
         assert!(input.queue.grant().is_none());
         assert!(input.ending().is_some_and(|end| end.restore));
 
@@ -2013,7 +2058,7 @@ mod tests {
         assert!(input.popup_opened(click, 7, CARD));
         input.finish_loan(click, None, true);
         input.loan_done(&owner, click);
-        assert!(input.release_popup(click));
+        assert!(input.popup_gone(click, None));
         let end = input.ending().unwrap();
         input.ended(end);
         assert_eq!(input.take_held(), None);
