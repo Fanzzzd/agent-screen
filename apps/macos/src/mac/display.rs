@@ -1503,8 +1503,9 @@ fn parking_failure(
         .map(|&d| format!("{d} {} {}", role(d), rect(d)))
         .collect();
     format!(
-        "tucked={} not restored=[{}] untucked fillers=[{}] online=[{}]",
+        "tucked={} attached={} not restored=[{}] untucked fillers=[{}] online=[{}]",
         tucked(id, ids, arriving),
+        arrangement::attached(id, &screens(&cg::active_displays(), ids, &[])),
         moved.join("; "),
         untucked.join(", "),
         all.join("; ")
@@ -1517,7 +1518,8 @@ fn parking_failure(
 ///
 /// True once display `id` sits somewhere `arrangement::out_of_the_way`
 /// accepts, or stays frozen on the other side (`arrangement::OldSide`), the
-/// plan or wherever macOS attached it instead. A display
+/// plan or wherever macOS attached it instead, and is attached to the
+/// user's displays (`arrangement::attached`). A display
 /// WindowServer has only just added ignores the configuration, so callers
 /// try again.
 pub fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
@@ -1555,14 +1557,8 @@ fn tuck_away_restoring(
         return true;
     }
     let online = cg::active_displays();
-    let restore: Vec<(u32, (f64, f64))> = before
-        .iter()
-        .copied()
-        .filter(|&(d, (x, y))| {
-            let now = cg::display_bounds(d);
-            d != id && online.contains(&d) && (now.x, now.y) != (x, y)
-        })
-        .collect();
+    // A display of ours that floated before stays where macOS attached it.
+    let restore = arrangement::put_back(&screens(&online, virtual_ids, &[]), before, id);
     let screens = screens(&online, virtual_ids, &restore);
     let mut moves: Vec<(u32, (f64, f64))> = plan(&screens, arriving)
         .into_iter()
@@ -1598,7 +1594,13 @@ fn tuck_away_restoring(
         let now = cg::display_bounds(d);
         !after.contains(&d) || (now.x, now.y) == (x, y)
     });
-    !parking_refused() && restored && placed(id, &self::screens(&after, virtual_ids, &[]), arriving)
+    let screens = self::screens(&after, virtual_ids, &[]);
+    // Attached too: a display verified floating moved at the next display
+    // change, and the next creation could never put it back.
+    !parking_refused()
+        && restored
+        && placed(id, &screens, arriving)
+        && arrangement::attached(id, &screens)
 }
 
 /// Why the user's arrangement from the Displays window didn't apply.
