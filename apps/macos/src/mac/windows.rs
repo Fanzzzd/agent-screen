@@ -1129,6 +1129,21 @@ static SPACE_ELIGIBLE: LazyLock<Arc<RwLock<agent_screen_model::model::SpaceEligi
 static RECORDED_SERIALS: LazyLock<Arc<RwLock<agent_screen_model::model::RecordSerialsMap>>> =
     LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
 
+/// Live Agent Displays no Agent Session holds (`Displays::unheld_ids`), bound
+/// to `Core::displays`, for a give-back off the main thread.
+static UNHELD: LazyLock<Arc<RwLock<Vec<DisplayId>>>> =
+    LazyLock::new(|| Arc::new(RwLock::new(Vec::new())));
+
+pub fn unheld_handle() -> Arc<RwLock<Vec<DisplayId>>> {
+    UNHELD.clone()
+}
+
+/// Whether display `id` is a live Agent Display no Agent Session holds,
+/// such as one the user made with Peek's +.
+pub fn is_unheld_display(id: DisplayId) -> bool {
+    UNHELD.read().is_ok_and(|g| g.contains(&id))
+}
+
 pub fn recorded_owners_handle() -> Arc<RwLock<BTreeMap<u32, DisplayId>>> {
     RECORDED_OWNERS.clone()
 }

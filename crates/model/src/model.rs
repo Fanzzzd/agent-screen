@@ -512,9 +512,19 @@ impl<H> Display<H> {
             Holder::Mine
         } else if self.owner.is_some() {
             Holder::OtherSession
+        } else if self.is_virtual() {
+            Holder::Unheld
         } else {
             Holder::Other
         }
+    }
+
+    /// A live Agent Display no Agent Session holds, such as one the user
+    /// made with Peek's +. Its windows are the user's, as on their screen:
+    /// place_window takes or asks for them as the Autonomy Mode allows (ADR
+    /// 0017, amended 2026-12-11).
+    pub fn is_unheld(&self) -> bool {
+        self.is_virtual() && self.owner.is_none() && !self.is_ended()
     }
 
     pub(crate) fn bump_record_serial(&mut self, window: WindowId) -> u64 {
@@ -710,6 +720,9 @@ pub struct Displays<H> {
     /// handover markers (`(display_id, window_id) -> (lifetime, record_serial,
     /// handing_over_serial)`).
     record_serials_sink: Option<std::sync::Arc<std::sync::RwLock<RecordSerialsMap>>>,
+    /// Optional shared snapshot of `unheld_ids`, for code off the main
+    /// thread that returns a window to one of them.
+    unheld_sink: Option<std::sync::Arc<std::sync::RwLock<Vec<DisplayId>>>>,
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
     pub turns: crate::window_turn::Turns,
@@ -727,6 +740,7 @@ impl<H> Default for Displays<H> {
             owners_sink: None,
             space_eligible_sink: None,
             record_serials_sink: None,
+            unheld_sink: None,
             turns: Default::default(),
             transit: Default::default(),
         }
@@ -980,6 +994,24 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
     }
 
+    /// Bind a shared list of `unheld_ids`, updated with every display
+    /// lifecycle mutation.
+    pub fn bind_unheld(&mut self, sink: std::sync::Arc<std::sync::RwLock<Vec<DisplayId>>>) {
+        self.unheld_sink = Some(sink);
+        self.publish_recorded_owners();
+    }
+
+    /// Live Agent Displays no Agent Session holds (`Display::is_unheld`),
+    /// other than the Transit Display, which has its own rules (ADR 0031).
+    /// place_window offers their windows as the user's (ADR 0017).
+    pub fn unheld_ids(&self) -> Vec<DisplayId> {
+        self.list
+            .iter()
+            .filter(|d| d.is_unheld() && self.transit.display != Some(d.id))
+            .map(|d| d.id)
+            .collect()
+    }
+
     pub(crate) fn publish_recorded_owners(&self) {
         if let Some(sink) = &self.owners_sink
             && let Ok(mut guard) = sink.write()
@@ -995,6 +1027,11 @@ impl<H> Displays<H> {
             && let Ok(mut guard) = sink.write()
         {
             *guard = self.recorded_serials();
+        }
+        if let Some(sink) = &self.unheld_sink
+            && let Ok(mut guard) = sink.write()
+        {
+            *guard = self.unheld_ids();
         }
     }
 
@@ -1816,6 +1853,9 @@ impl<H> Displays<H> {
             .iter()
             .filter(|d| d.id != id && !self.same_session(id, d.id))
             .filter(|d| self.transit.display != Some(d.id))
+            // A display no session holds keeps no window from an agent: its
+            // windows are the user's (ADR 0017).
+            .filter(|d| !d.is_unheld())
             .any(|d| d.holds(target))
     }
 
@@ -2008,8 +2048,15 @@ impl<H> Displays<H> {
         if let Some(window) = gave.filter(|_| ticket.authority == Authority::User) {
             self.user_gave(id, window);
         }
-        // Off the Transit Display for good (ADR 0031).
+        // Off any display no session holds for good: a record it had there
+        // would follow it when the user dismisses that display (ADR 0017).
         let window = ticket.target.window_id;
+        for d in &mut self.list {
+            if d.id != id && d.is_unheld() && self.transit.display != Some(d.id) {
+                d.forget(window);
+            }
+        }
+        // Off the Transit Display for good (ADR 0031).
         if self.transit.leave(window).is_some()
             && let Some(t) = self.transit.display
             && t != id
@@ -3974,6 +4021,51 @@ mod tests {
         d.begin_takeover(7);
         assert_eq!(over(&mut d, 7, users(1), &safari()), Err(Refusal::Takeover));
         assert_eq!(over(&mut d, 8, users(1), &safari()), Ok(()));
+    }
+
+    /// A display the user made with Peek's +: no owner. A window on it is
+    /// the user's, as on their screen (ADR 0017, amended 2026-12-11). In
+    /// the incident WeChat sat on one, and every place_window answered
+    /// "isn't yours. Ask the user", in YOLO too.
+    #[test]
+    fn a_display_no_session_holds_gives_its_windows_like_the_users_screen() {
+        use crate::placement::Holder;
+        let mut d = displays();
+        d.add(20, "Agent Screen 2".into(), DEFAULT_SIZE, None, ());
+        d.add(21, "Agent Screen 3".into(), DEFAULT_SIZE, None, ());
+        d.transit.display = Some(21);
+        assert_eq!(d.get(20).unwrap().holder(Some("s")), Holder::Unheld);
+        assert!(d.get(20).unwrap().is_unheld());
+        assert_eq!(
+            d.unheld_ids(),
+            vec![20],
+            "the Transit Display has its own rules"
+        );
+        // A record it has keeps the window from no agent.
+        let wechat = users(3);
+        d.get_mut(20)
+            .unwrap()
+            .claim(wechat, Origin::HandedOver, None);
+        assert!(!d.owned_elsewhere(7, wechat));
+        assert_eq!(d.held_by(7, wechat, Some(20)), None);
+        // YOLO takes it as the mode's Handover, and the display it left
+        // forgets it, so dismissing that display doesn't pull it back.
+        assert_eq!(
+            over(
+                &mut d,
+                7,
+                wechat,
+                &Authority::Mode(crate::autonomy::Mode::Yolo)
+            ),
+            Ok(())
+        );
+        assert!(!d.get(20).unwrap().records.contains_key(&3));
+        assert_eq!(d.get(7).unwrap().records[&3].origin, Origin::HandedOver);
+        // An agent's display is never unheld, live or ended.
+        assert!(!d.get(7).unwrap().is_unheld());
+        d.end(7, EndReason::Finished);
+        assert_eq!(d.get(7).unwrap().holder(Some("s")), Holder::Review);
+        assert!(!d.unheld_ids().contains(&7));
     }
 
     #[test]

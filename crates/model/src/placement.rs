@@ -142,23 +142,47 @@ pub enum Holder {
     /// A Review Display: its Agent Session stopped using it, and it waits
     /// for the user.
     Review,
-    /// No Agent Session of this app uses it: a display the user made from
-    /// Peek, a spare, or another Agent Screen instance's display.
+    /// A live Agent Display of this app that no Agent Session holds, such
+    /// as one the user made with Peek's +. Its windows are the user's:
+    /// place_window takes or asks for them as the Autonomy Mode allows
+    /// (ADR 0017, amended 2026-12-11).
+    Unheld,
+    /// A display this app doesn't hold: a spare, or another Agent Screen
+    /// instance's display.
     Other,
 }
 
+/// What place_window does next for a window on a display that `holder`
+/// has, in the words of the replies that name it. Never "ask the user":
+/// place_window opens the card itself when the user's word is needed.
+const NEXT_FOR_USERS: &str = "Call place_window again: Agent Screen moves the window to your display or asks the user for it on a card, as the user's Autonomy Mode allows";
+const NEXT_FOR_SESSION: &str = "Call place_window again: another session's document window comes to you by Window Turn (read turns in the reply)";
+
 impl Holder {
+    /// The name replies give the holder, as in launch_app's `windowsOn`.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Holder::Mine => "mine",
+            Holder::OtherSession => "otherSession",
+            Holder::Review => "review",
+            Holder::Unheld => "unheld",
+            Holder::Other => "other",
+        }
+    }
+
     /// The holder to name for an app's windows on displays with these
     /// holders: the session's own display first, since place_window moves
-    /// a window from there, then a Review Display, since the user can take
-    /// a window back from it, and another session only when every display
-    /// is one.
+    /// a window from there, then a Review Display or one no session holds,
+    /// since place_window takes or asks for their windows, and another
+    /// session only when every display is one.
     pub fn of_all(holders: impl IntoIterator<Item = Holder>) -> Holder {
         let holders: Vec<Holder> = holders.into_iter().collect();
         if holders.contains(&Holder::Mine) {
             Holder::Mine
         } else if holders.contains(&Holder::Review) {
             Holder::Review
+        } else if holders.contains(&Holder::Unheld) {
+            Holder::Unheld
         } else if !holders.is_empty() && holders.iter().all(|h| *h == Holder::OtherSession) {
             Holder::OtherSession
         } else {
@@ -200,28 +224,24 @@ pub fn no_window_named(id: i64, sighting: &WindowSighting, holder_label: Option<
         WindowSighting::OnAgentDisplay(Holder::Mine) => format!(
             "window {id} is on another of your Agent Displays, and it moved or closed while place_window looked for it. Call list_windows on your displays, then place_window again"
         ),
-        WindowSighting::OnAgentDisplay(Holder::OtherSession) => match holder_label {
-            Some(label) => format!(
-                "window {id} is on {label}, which another agent session holds, and it moved or closed while place_window looked for it, or it is a panel or dialog. Call list_windows with strays: true, then place_window again: for another session's window it asks the user"
-            ),
-            None => format!(
-                "window {id} is on another Agent Display, which another agent session holds, and it moved or closed while place_window looked for it, or it is a panel or dialog. Call list_windows with strays: true, then place_window again: for another session's window it asks the user"
-            ),
-        },
-        WindowSighting::OnAgentDisplay(Holder::Review) => match holder_label {
-            Some(label) => format!(
-                "window {id} is on {label}, an Agent Display whose session ended, waiting for the user to review it. Ask the user to take it back, then call place_window again"
-            ),
-            None => format!(
-                "window {id} is on an Agent Display whose session ended, waiting for the user to review it. Ask the user to take it back, then call place_window again"
-            ),
-        },
+        WindowSighting::OnAgentDisplay(Holder::OtherSession) => format!(
+            "window {id} is on {}, which another agent session holds, and it moved or closed while place_window looked for it, or it is a panel or dialog. {NEXT_FOR_SESSION}",
+            holder_label.unwrap_or("another Agent Display")
+        ),
+        WindowSighting::OnAgentDisplay(Holder::Review) => format!(
+            "window {id} is on {}, an Agent Display whose session ended, waiting for the user to review it, and it moved or closed while place_window looked for it, or it is a panel or dialog. {NEXT_FOR_USERS}",
+            holder_label.unwrap_or("an Agent Display")
+        ),
+        WindowSighting::OnAgentDisplay(Holder::Unheld) => format!(
+            "window {id} is on {}, an Agent Display no agent session uses, and it moved or closed while place_window looked for it, or it is a panel or dialog. {NEXT_FOR_USERS}",
+            holder_label.unwrap_or("an Agent Display")
+        ),
         WindowSighting::OnAgentDisplay(Holder::Other) => match holder_label {
             Some(label) => format!(
-                "window {id} is on {label}, which isn't yours. Ask the user to bring it to their screen, then call place_window again"
+                "window {id} is on {label}, a display this Agent Screen doesn't manage, so it can't move the window from there. The user can drag it to their screen; then call place_window again"
             ),
             None => format!(
-                "window {id} is on another Agent Display, which isn't yours. Ask the user to bring it to their screen, then call place_window again"
+                "window {id} is on a display this Agent Screen doesn't manage, so it can't move the window from there. The user can drag it to their screen; then call place_window again"
             ),
         },
     }
@@ -337,37 +357,46 @@ pub fn no_app_window_named(
         }
         AppSighting::OnAgentDisplay(Holder::OtherSession) => match holder_label {
             Some(label) if plural => format!(
-                "its windows on screen are on {label}, which other agent sessions hold, and they are panels or dialogs, or they moved while place_window looked. Call place_window again: for another session's document window it asks the user"
+                "its windows on screen are on {label}, which other agent sessions hold, and they are panels or dialogs, or they moved while place_window looked. {NEXT_FOR_SESSION}"
             ),
             Some(label) => format!(
-                "its windows on screen are on {label}, which another agent session holds, and they are panels or dialogs, or they moved while place_window looked. Call place_window again: for another session's document window it asks the user"
+                "its windows on screen are on {label}, which another agent session holds, and they are panels or dialogs, or they moved while place_window looked. {NEXT_FOR_SESSION}"
             ),
-            None => {
-                "its windows on screen are on other Agent Displays, which other agent sessions hold, and they are panels or dialogs, or they moved while place_window looked. Call place_window again: for another session's document window it asks the user"
-                    .into()
-            }
+            None => format!(
+                "its windows on screen are on other Agent Displays, which other agent sessions hold, and they are panels or dialogs, or they moved while place_window looked. {NEXT_FOR_SESSION}"
+            ),
         },
         AppSighting::OnAgentDisplay(Holder::Review) => match holder_label {
             Some(label) if plural => format!(
-                "its windows on screen are on {label}, Agent Displays whose sessions ended, waiting for the user to review them. Ask the user to take one back, then call place_window again"
+                "its windows on screen are on {label}, Agent Displays whose sessions ended, waiting for the user to review them, and they are panels or dialogs, or they moved while place_window looked. {NEXT_FOR_USERS}"
             ),
             Some(label) => format!(
-                "its window is on {label}, an Agent Display whose session ended, waiting for the user to review it. Ask the user to take it back, then call place_window again"
+                "its window is on {label}, an Agent Display whose session ended, waiting for the user to review it, and it is a panel or dialog, or it moved while place_window looked. {NEXT_FOR_USERS}"
             ),
-            None => {
-                "its window is on an Agent Display whose session ended, waiting for the user to review it. Ask the user to take it back, then call place_window again"
-                    .into()
-            }
+            None => format!(
+                "its window is on an Agent Display whose session ended, waiting for the user to review it, and it is a panel or dialog, or it moved while place_window looked. {NEXT_FOR_USERS}"
+            ),
+        },
+        AppSighting::OnAgentDisplay(Holder::Unheld) => match holder_label {
+            Some(label) if plural => format!(
+                "its windows on screen are on {label}, Agent Displays no agent session uses, and they are panels or dialogs, or they moved while place_window looked. {NEXT_FOR_USERS}"
+            ),
+            Some(label) => format!(
+                "its window is on {label}, an Agent Display no agent session uses, and it is a panel or dialog, or it moved while place_window looked. {NEXT_FOR_USERS}"
+            ),
+            None => format!(
+                "its window is on an Agent Display no agent session uses, and it is a panel or dialog, or it moved while place_window looked. {NEXT_FOR_USERS}"
+            ),
         },
         AppSighting::OnAgentDisplay(Holder::Other) => match holder_label {
             Some(label) if plural => format!(
-                "its windows on screen are on {label}, which aren't yours. Ask the user to bring one to their screen, then call place_window again"
+                "its windows on screen are on {label}, displays this Agent Screen doesn't manage, so it can't move them from there. The user can drag one to their screen; then call place_window again"
             ),
             Some(label) => format!(
-                "its windows on screen are on {label}, which isn't yours. Ask the user to bring one to their screen, then call place_window again"
+                "its windows on screen are on {label}, a display this Agent Screen doesn't manage, so it can't move them from there. The user can drag one to their screen; then call place_window again"
             ),
             None => {
-                "its windows on screen are on another Agent Display, which isn't yours. Ask the user to bring one to their screen, then call place_window again"
+                "its windows on screen are on a display this Agent Screen doesn't manage, so it can't move them from there. The user can drag one to their screen; then call place_window again"
                     .into()
             }
         },
@@ -713,6 +742,53 @@ mod tests {
         assert!(
             msg_and.contains("which another agent session holds"),
             "{msg_and}"
+        );
+    }
+
+    /// 2026-12-11: WeChat sat on a display the user made with Peek's +,
+    /// and place_window told the agent "isn't yours. Ask the user to bring
+    /// one to their screen". The agent gave up and called it closed.
+    /// place_window opens the card itself, so no answer about a window it
+    /// can take or ask for sends the agent to the user.
+    #[test]
+    fn a_window_place_window_can_take_or_ask_for_never_sends_the_agent_to_the_user() {
+        use Holder::*;
+        assert_eq!(Holder::of_all([OtherSession, Unheld]), Unheld);
+        assert_eq!(Holder::of_all([Unheld, Review]), Review);
+        assert_eq!(Holder::of_all([Unheld, Mine]), Mine);
+        assert_eq!(Holder::of_all([Unheld, Other]), Unheld);
+        for holder in [Unheld, Review, OtherSession] {
+            let label = Some(("Agent Screen 1", 1));
+            for text in [
+                no_app_window("WeChat", &AppSighting::OnAgentDisplay(holder)),
+                no_app_window_named("WeChat", &AppSighting::OnAgentDisplay(holder), label),
+                no_window(7, &WindowSighting::OnAgentDisplay(holder)),
+                no_window_named(
+                    7,
+                    &WindowSighting::OnAgentDisplay(holder),
+                    Some("Agent Screen 1"),
+                ),
+            ] {
+                for banned in ["Ask the user", "ask the user", "isn't yours", "closed."] {
+                    assert!(!text.contains(banned), "{text:?} contains {banned:?}");
+                }
+                assert!(text.contains("Call place_window again"), "{text}");
+            }
+        }
+        let unheld = no_app_window_named(
+            "WeChat",
+            &AppSighting::OnAgentDisplay(Unheld),
+            Some(("Agent Screen 1", 1)),
+        );
+        assert!(
+            unheld.contains("Agent Screen 1, an Agent Display no agent session uses"),
+            "{unheld}"
+        );
+        assert!(unheld.contains("Autonomy Mode"), "{unheld}");
+        let held = no_window(7, &WindowSighting::OnAgentDisplay(OtherSession));
+        assert!(
+            held.contains("Window Turn") && !held.contains("asks the user"),
+            "{held}"
         );
     }
 
