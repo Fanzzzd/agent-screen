@@ -17,9 +17,7 @@
 //! the app they had in front (`meant`). The rules are in
 //! `agent_screen_model::launch_front` and `agent_screen_model::input_front`.
 
-use agent_screen_model::input_front::{
-    self, AfterInput, Brought, FOCUS_SETTLES, INPUT_AFTER, Taken,
-};
+use agent_screen_model::input_front::{self, AfterInput, Brought, FOCUS_SETTLES, Inputs, Taken};
 use agent_screen_model::launch_front::{self, ACTIVATE_AFTER, GIVE_BACK, Guards};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -27,9 +25,9 @@ use std::time::Instant;
 
 static GUARDS: Mutex<Guards<Instant>> = Mutex::new(Guards::new());
 
-/// The agents' latest input to each app: a posted key or click, or an
-/// element action. Kept `INPUT_KEPT`.
-static INPUTS: Mutex<Vec<Input>> = Mutex::new(Vec::new());
+/// The agents' recent inputs to each app, a posted key or click or an
+/// element action, with the ids of every window there was before them.
+static INPUTS: Mutex<Inputs<Instant, Arc<HashSet<u32>>>> = Mutex::new(Inputs::new());
 
 /// The spans in which an app held the front by an agent's doing, until its
 /// give-back ended.
@@ -110,15 +108,28 @@ pub(crate) fn after_input(
 /// Give the front back from `pid`, which came to the front at `now` after
 /// `previous`, for `why`, from `since` on, on a thread of its own.
 fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant) {
-    if previous.is_none_or(|p| p == pid) {
+    let Some(before) = previous.filter(|&p| p != pid) else {
         return;
-    }
+    };
     {
         let mut giving = lock(&GIVING);
         if giving.contains(&pid) {
             return;
         }
         giving.push(pid);
+    }
+    // The user's keys from the input on went to `pid` only because it came
+    // to the front: they can't reach it before that. The span opens now,
+    // not once the give-back is decided, up to `FOCUS_SETTLES` later: the
+    // launch's watch may read the keys meanwhile (ADR 0007).
+    let input = matches!(
+        why,
+        Why::Input {
+            previous_agents: false
+        }
+    );
+    if input {
+        lock(&TAKEN).begin(pid, before, since);
     }
     std::thread::spawn(move || {
         let to = match why {
@@ -141,16 +152,12 @@ fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant
                     now.duration_since(since).as_millis()
                 ),
             }
-            let input = matches!(why, Why::Input { .. });
-            // The user's keys from the input on went to `pid` only because
-            // it came to the front: they can't reach it before that.
-            if input {
-                lock(&TAKEN).begin(pid, to, since);
-            }
             give_back(pid, to, since);
             if input {
                 lock(&TAKEN).end(pid, Instant::now());
             }
+        } else if input {
+            lock(&TAKEN).cancel(pid, since);
         }
         lock(&GIVING).retain(|&p| p != pid);
     });
@@ -168,50 +175,24 @@ enum Why {
     Input { previous_agents: bool },
 }
 
-/// The agent's input to an app: when it last reached the app, and the ids
-/// of every window there was when this run of input began, at most
-/// `INPUT_AFTER` earlier, for telling a window it opened from one the user
-/// had.
-struct Input {
-    pid: i32,
-    at: Instant,
-    windows_at: Instant,
-    windows: Arc<HashSet<u32>>,
-}
-
-/// How long an input stays known: past `INPUT_AFTER`, for an activation
-/// the Shell handles late.
-const INPUT_KEPT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// The agent's key, click or element action is about to reach `pid`: an
 /// activation of `pid` in the next `INPUT_AFTER` may be that input's doing.
 /// Lists the windows there are first when the last list is `INPUT_AFTER`
-/// old, so a window the input opens shows as new.
+/// old, so a window the input opens shows as new. The list asks
+/// WindowServer: call it off the main thread.
 pub(crate) fn note_input(pid: i32) {
     let now = Instant::now();
-    let fresh = lock(&INPUTS)
-        .iter()
-        .find(|i| i.pid == pid)
-        .filter(|i| i.windows_at + INPUT_AFTER >= now)
-        .map(|i| (i.windows_at, i.windows.clone()));
-    let (windows_at, windows) = fresh.unwrap_or_else(|| (now, Arc::new(super::cg::all_ids())));
-    let mut inputs = lock(&INPUTS);
-    inputs.retain(|i| i.pid != pid && i.at + INPUT_KEPT >= now);
-    inputs.push(Input {
-        pid,
-        at: now,
-        windows_at,
-        windows,
-    });
+    // Not under the lock: WindowServer can be slow, and the main thread
+    // reads `INPUTS` on every activation.
+    let needs = lock(&INPUTS).needs_list(pid, now);
+    let list = needs.then(|| Arc::new(super::cg::all_ids()));
+    lock(&INPUTS).note(pid, now, list);
 }
 
-/// When the agent's input last reached `pid`, `INPUT_AFTER` or less before
-/// `at`, with the windows there were before it.
+/// The agent's input an activation of `pid` at `at` may be the doing of,
+/// with the windows there were before it (`input_front::Inputs::before`).
 fn last_input(pid: i32, at: Instant) -> Option<(Instant, Arc<HashSet<u32>>)> {
-    lock(&INPUTS)
-        .iter()
-        .find(|i| i.pid == pid && i.at <= at && i.at + INPUT_AFTER >= at)
-        .map(|i| (i.at, i.windows.clone()))
+    lock(&INPUTS).before(pid, at)
 }
 
 /// The app a key of the user's that went to `pid` at `at` was meant for,

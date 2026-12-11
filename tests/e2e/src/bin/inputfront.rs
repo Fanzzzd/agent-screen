@@ -11,7 +11,9 @@
 //! display. Then a stand-in for the user types into whichever app is in
 //! front, a key every 40 ms through the control socket's `debugUserKey`, as
 //! the global key monitor reports their typing, while the agent presses
-//! Command-N on the display. `probe fronts` lists the apps that come to the
+//! Command-N on the display and types on at once, as an agent types into
+//! Finder's search field: the key after the activation mustn't hide the
+//! Command-N that brought Field. `probe fronts` lists the apps that come to the
 //! front meanwhile; macOS reports an activation only once it happened, so
 //! Field may hold the front for a few ms, and the check allows 300.
 //!
@@ -185,6 +187,11 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
         "computer",
         json!({ "display_id": id, "action": "key", "text": "cmd+n", "screenshot": false }),
     )?;
+    // The agent types on into the window Command-N opened.
+    let typed_on = client.tool(
+        "computer",
+        json!({ "display_id": id, "action": "type", "text": "x", "screenshot": false }),
+    )?;
     // Field may activate itself late: watch a while longer.
     sleep_ms(4000);
     let ended = now_ms();
@@ -200,6 +207,11 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
     let seen = fronts(&output);
     person?;
     anyhow::ensure!(!pressed.is_error, "pressing Command-N: {}", pressed.text());
+    anyhow::ensure!(
+        !typed_on.is_error,
+        "typing after Command-N: {}",
+        typed_on.text()
+    );
     let user = seen.first().map(|f| f.2.clone()).unwrap_or_default();
     check(
         "Field activated itself after the agent's Command-N",
