@@ -26,6 +26,7 @@ This file is for agents working on Agent Screen's code. `docs/agents/AGENTS.md` 
 - App state is a `Record` in `crates/store` (ADR 0035); add no JSON state file. Settings that grant agents more are sealed (ADR 0036), and no CLI or debug method outside the `e2e` instance writes them.
 - Source files outside `vendor/` must stay at or below 800 lines, enforced by `.github/scripts/check-file-lines.py` (with `rustfmt.toml`, `clippy.toml`, and `[workspace.lints]` at the repo root). Use `#[expect(..., reason = "...")]` instead of bare `#[allow(...)]` for justified lint suppressions. Split growing files along `CONTEXT.md` domain seams rather than slicing mechanically by line count, and extract large `#[cfg(test)]` suites into dedicated test modules. Never add entries to or raise budgets in `.github/scripts/file-lines-ratchet.txt`; after shrinking or finishing a ratcheted file, run `.github/scripts/check-file-lines.py --tighten`.
 - Lints the code is migrating to (`unreachable_pub`, pedantic, `unwrap_used`, `let_underscore_must_use`, `undocumented_unsafe_blocks`, `print_*`, `use_self`, …) live in `RATCHET_FLAGS` of `.github/scripts/check-lint-ratchet.py`, with per-file counts in `.config/lint-ratchet.txt`. New code passes them all; never add entries or raise counts. When you touch a listed file, clear its warnings if it is cheap, then run `.github/scripts/check-lint-ratchet.py --tighten`. A lint with no entries left moves to `[workspace.lints]` as `deny`.
+- Layering is checked by `.github/scripts/check-architecture.py`: workspace crates depend only along `CRATE_DEPS` (`model` has no internal deps and only `futures`/`serde_json`; `model`, `store`, `mcp` take no macOS binding crate), and inside `apps/macos/src` a lower layer never names a higher one (`mac/` and `phone/` name no `control`/`core`/`ui`, `core` names no `ui`/`control`, `control` names no `ui`). Legacy references sit in `.config/architecture-ratchet.txt` and only shrink; invert them (pass a callback, emit an event, move the type down) rather than adding entries.
 
 ## Testing on this Mac
 
@@ -45,7 +46,7 @@ The developer's Agent Screen, AeroSpace and apps are running while you work.
 Before committing, run what CI runs:
 
 ```sh
-pnpm check        # <= 800-line check, cargo fmt --all --check, clippy -D warnings, lint ratchet, cargo test --workspace
+pnpm check        # <= 800-line check, architecture, cargo fmt --all --check, clippy -D warnings, lint ratchet, cargo test --workspace
 pnpm check:tools  # cargo deny (licenses/sources/bans), cargo shear, typos, shellcheck
 ```
 

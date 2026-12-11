@@ -6,10 +6,11 @@
     "check": "turbo run check:rust",
     "check:lines": ".github/scripts/check-file-lines.py",
     "check:lint-ratchet": ".github/scripts/check-lint-ratchet.py",
+    "check:architecture": ".github/scripts/check-architecture.py",
     "check:tools": "cargo deny --config .cargo/deny.toml check licenses sources bans && cargo shear --locked --deny-warnings && typos --config .config/typos.toml && shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh",
     "dev": "turbo run dev",
     "deploy": "turbo run deploy",
-    "check:rust": ".github/scripts/check-file-lines.py && cargo fmt --all --check && CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings && .github/scripts/check-lint-ratchet.py && cargo test --workspace --locked"
+    "check:rust": ".github/scripts/check-file-lines.py && .github/scripts/check-architecture.py && cargo fmt --all --check && CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings && .github/scripts/check-lint-ratchet.py && cargo test --workspace --locked"
   },
   "devDependencies": {
     "turbo": "^2.11.10"

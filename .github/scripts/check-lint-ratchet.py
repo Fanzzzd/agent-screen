@@ -35,7 +35,31 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Set
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ratchet_lib import (  # noqa: E402
+    Site,
+    bootstrap,
+    check,
+    check_base,
+    count_sites,
+    emit_error,
+    load_ratchet,
+    report,
+    tighten,
+    write_ratchet,
+)
+
+SCRIPT = ".github/scripts/check-lint-ratchet.py"
+HEADER = f"""\
+# Decreasing lint ratchet, checked by {SCRIPT}.
+# Format: <count> <lint> <repo_relative_path>
+#
+# Rules:
+# - Never add entries or raise a count. New code passes every ratcheted lint.
+# - After fixing diagnostics, run the script with --tighten to lower counts.
+"""
 
 # Order matters: a later flag overrides an earlier one for the same lint.
 RATCHET_FLAGS: List[str] = [
@@ -69,8 +93,6 @@ RATCHET_FLAGS: List[str] = [
 
 IGNORED_PREFIXES = ("vendor/",)
 
-Key = Tuple[str, str]  # (lint, repo-relative path)
-Site = Tuple[str, str, int, int, str]  # (lint, path, line, column, message)
 
 
 def run_clippy(root: Path) -> Iterable[str]:
@@ -122,111 +144,6 @@ def parse_sites(lines: Iterable[str]) -> Set[Site]:
             (code, path, span["line_start"], span["column_start"], diag.get("message", ""))
         )
     return sites
-
-
-def count_sites(sites: Iterable[Site]) -> Dict[Key, int]:
-    counts: Dict[Key, int] = defaultdict(int)
-    for lint, path, _line, _col, _msg in sites:
-        counts[(lint, path)] += 1
-    return dict(counts)
-
-
-def load_ratchet(path: Path) -> Tuple[Dict[Key, int], List[str]]:
-    ratchet: Dict[Key, int] = {}
-    errors: List[str] = []
-    if not path.exists():
-        return ratchet, errors
-    for n, raw in enumerate(path.read_text().splitlines(), start=1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) != 3 or not parts[0].isdigit():
-            errors.append(f"{path}:{n}: expected '<count> <lint> <path>', got {raw!r}")
-            continue
-        key = (parts[1], parts[2])
-        if key in ratchet:
-            errors.append(f"{path}:{n}: duplicate entry for {parts[1]} {parts[2]}")
-        ratchet[key] = int(parts[0])
-    return ratchet, errors
-
-
-HEADER = """\
-# Decreasing lint ratchet, checked by .github/scripts/check-lint-ratchet.py.
-# Format: <count> <lint> <repo_relative_path>
-#
-# Rules:
-# - Never add entries or raise a count. New code passes every ratcheted lint.
-# - After fixing diagnostics, run the script with --tighten to lower counts.
-"""
-
-
-def write_ratchet(path: Path, ratchet: Dict[Key, int]) -> None:
-    body = "".join(
-        f"{count} {lint} {rel}\n"
-        for (lint, rel), count in sorted(ratchet.items())
-        if count > 0
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(HEADER + body)
-
-
-def emit_error(rel: Optional[str], line: Optional[int], msg: str) -> None:
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        where = ""
-        if rel:
-            where = f" file={rel}" + (f",line={line}" if line else "")
-        print(f"::error{where}::{msg}")
-    print(f"error: {msg}", file=sys.stderr)
-
-
-def check(
-    counts: Dict[Key, int],
-    ratchet: Dict[Key, int],
-    sites: Set[Site],
-) -> List[Tuple[Optional[str], Optional[int], str]]:
-    errors: List[Tuple[Optional[str], Optional[int], str]] = []
-    for key in sorted(set(counts) | set(ratchet)):
-        lint, rel = key
-        actual = counts.get(key, 0)
-        budget = ratchet.get(key, 0)
-        if actual > budget:
-            what = (
-                f"{actual} {lint} warnings, budget {budget}"
-                if budget
-                else f"new {lint} warnings ({actual}); new code must pass ratcheted lints"
-            )
-            errors.append((rel, None, f"{rel}: {what}"))
-            for s_lint, s_rel, s_line, _col, s_msg in sorted(sites):
-                if s_lint == lint and s_rel == rel:
-                    errors.append((rel, s_line, f"{lint}: {s_msg}"))
-        elif actual < budget:
-            errors.append(
-                (
-                    rel,
-                    None,
-                    f"{rel}: {lint} fell from {budget} to {actual}; "
-                    "lock it in with .github/scripts/check-lint-ratchet.py --tighten",
-                )
-            )
-    return errors
-
-
-def check_base(current: Dict[Key, int], base: Dict[Key, int]) -> List[str]:
-    """Entries may only shrink. A lint the base does not ratchet yet may come
-    in with all its entries: adding a lint makes the set stricter."""
-    errors = []
-    base_lints = {lint for lint, _rel in base}
-    for (lint, rel), count in sorted(current.items()):
-        if lint not in base_lints:
-            continue
-        if (lint, rel) not in base:
-            errors.append(f"{rel}: cannot add {lint} to the lint ratchet")
-        elif count > base[(lint, rel)]:
-            errors.append(
-                f"{rel}: {lint} budget raised from {base[(lint, rel)]} to {count}"
-            )
-    return errors
 
 
 def main() -> int:
@@ -285,12 +202,11 @@ def main() -> int:
     counts = count_sites(sites)
 
     if args.bootstrap:
-        ratchet = {k: max(v, ratchet.get(k, 0)) for k, v in counts.items()}
-        write_ratchet(ratchet_path, ratchet)
+        ratchet = bootstrap(ratchet, counts)
+        write_ratchet(ratchet_path, HEADER, ratchet)
     elif args.tighten:
-        ratchet = {k: min(v, counts.get(k, 0)) for k, v in ratchet.items()}
-        write_ratchet(ratchet_path, ratchet)
-        ratchet = {k: v for k, v in ratchet.items() if v > 0}
+        ratchet = tighten(ratchet, counts)
+        write_ratchet(ratchet_path, HEADER, ratchet)
 
     if args.summary:
         per_lint: Dict[str, int] = defaultdict(int)
@@ -299,12 +215,9 @@ def main() -> int:
         for lint, count in sorted(per_lint.items(), key=lambda kv: -kv[1]):
             print(f"{count:6d} {lint}")
 
-    errors = check(counts, ratchet, sites)
+    errors = check(counts, ratchet, sites, SCRIPT)
     if errors:
-        for rel, line, msg in errors:
-            emit_error(rel, line, msg)
-        print(f"Lint ratchet failed with {len(errors)} message(s).", file=sys.stderr)
-        return 1
+        return report(errors)
 
     total = sum(ratchet.values())
     print(f"Lint ratchet holds: {total} legacy warnings in {len(ratchet)} (lint, file) pairs.")

@@ -13,6 +13,13 @@ Agent Screen splits cleanly into four workspace layers:
   - `src/web/` — Read-only loopback Web Preview server (ADR 0019).
   - `src/phone/` — Connected Phone Screens (Android ADB/scrcpy, iOS USB/WDA/Mirroring/Simulator, ADR 0033).
 
+## Layer Rules
+
+`.github/scripts/check-architecture.py` enforces these in CI.
+
+- Crates: `model` <- `store` <- `mcp` <- `apps/macos`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` depends on `futures` and `serde_json` only. `model`, `store` and `mcp` take no macOS binding crate (`objc2*`, `gpui*`, `core-*`, …).
+- App modules, lowest first: OS bridges (`mac/`, `phone/`) <- services (`web/`, `loan/`, root files such as `state.rs`, `lifecycle.rs`, `autonomy.rs`) <- runtime (`core/` <- `control/`, plus `transit.rs`) <- `ui/`. A module names only modules at or below its layer. Existing upward references are listed in `.config/architecture-ratchet.txt` and may only shrink.
+
 ## Feature-to-Folder Map
 
 Use `CONTEXT.md` for domain terminology and this table to jump straight to the right folders for a task:

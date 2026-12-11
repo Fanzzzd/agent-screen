@@ -43,6 +43,10 @@ jobs:
         run: .github/scripts/test-file-lines.sh
       - name: Do the lint ratchet rules hold?
         run: .github/scripts/test-lint-ratchet.sh
+      - name: Do crates and app modules keep their layers?
+        run: .github/scripts/check-architecture.py
+      - name: Do the architecture rules hold?
+        run: .github/scripts/test-architecture.sh
       # Ratchets only shrink: a pull request may lower a budget, never add
       # an entry or raise one, compared with the branch it merges into.
       - name: Do the ratchets only shrink?
@@ -57,6 +61,9 @@ jobs:
           .github/scripts/check-file-lines.py --base-ratchet "$base/file-lines.txt"
           if git show "FETCH_HEAD:.config/lint-ratchet.txt" > "$base/lint.txt" 2>/dev/null; then
             .github/scripts/check-lint-ratchet.py --base-ratchet "$base/lint.txt" --base-only
+          fi
+          if git show "FETCH_HEAD:.config/architecture-ratchet.txt" > "$base/architecture.txt" 2>/dev/null; then
+            .github/scripts/check-architecture.py --base-ratchet "$base/architecture.txt"
           fi
       - name: Do shell scripts pass ShellCheck?
         run: shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh
