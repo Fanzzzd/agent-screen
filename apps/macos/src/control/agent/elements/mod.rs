@@ -383,6 +383,8 @@ pub(super) async fn element_action(
         }
         forwarder.remember_user_window(window.target.pid).await;
     }
+    // A press or focus may make the app activate itself (#466).
+    crate::mac::launch_front::note_input(window.target.pid);
     let action_note = match act(
         core,
         id,

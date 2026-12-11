@@ -46,6 +46,11 @@ impl Shell {
         }
         let own = std::process::id() as i32;
         let instance = crate::mac::devtools::is_agents(pid);
+        // Right after the agent's input to it, `launch_front` gives the
+        // front back already (#466).
+        if !instance && crate::mac::launch_front::input_just_reached(pid) {
+            return;
+        }
         // Over Agent Screen, as after a Viewer click (#41), only the agents'
         // browser instance gives the front back: the user's next keys would
         // go to the agents' profile.
