@@ -315,6 +315,15 @@ pub fn note_ours(pid: i32) {
     ours.push((pid, now));
 }
 
+/// Whether Agent Screen brought `pid` forward itself in the last
+/// `transit::OURS_MS` (`note_ours`).
+pub(crate) fn ours_lately(pid: i32) -> bool {
+    let span = std::time::Duration::from_millis(agent_screen_model::transit::OURS_MS);
+    lock(&OURS)
+        .iter()
+        .any(|&(p, at)| p == pid && at.elapsed() <= span)
+}
+
 /// What brought `pid` to the front, as the Transit Display reads it (rule
 /// 7 of ADR 0031): Agent Screen's own Input Loan, front hold, Keyboard
 /// Borrow, activation or launch of it, else the user's latest Dock click
@@ -470,7 +479,10 @@ fn timed_targets(
         .into_iter()
         .map(|(at, towards)| {
             let to = match towards {
-                Towards::App(p) => Some(p),
+                // A key that went to an app only because an agent's input
+                // had just brought it to the front was meant for the app
+                // the user had in front (#466).
+                Towards::App(p) => Some(super::launch_front::meant(p, at).unwrap_or(p)),
                 Towards::Window(id, front) => shown
                     .iter()
                     .find(|w| w.target.window_id == id)

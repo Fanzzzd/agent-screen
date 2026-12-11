@@ -73,6 +73,11 @@ pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) {
 /// `deliver` with the process's turn already taken.
 pub(super) fn post_now(event: &CGEvent, pid: i32, authenticate: bool) {
     crate::mac::ime::note_posted();
+    // A key or click may make the app activate itself (#466); a hover
+    // doesn't.
+    if CGEvent::r#type(Some(event)) != CGEventType::MouseMoved {
+        crate::mac::launch_front::note_input(pid);
+    }
     stamp_time(event);
     if !unsafe { SSPostEventToPid(pid, event, authenticate) } {
         CGEvent::post_to_pid(pid, Some(event));

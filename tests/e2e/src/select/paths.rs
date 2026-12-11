@@ -182,6 +182,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/held/**", &[WindowAccess, Windows]),
     ("crates/model/src/ime.rs", &[InputMethod]),
     ("crates/model/src/inventory.rs", &[Settings]),
+    ("crates/model/src/input_front.rs", &[Windows, AgentInput]),
     ("crates/model/src/input_queue/**", &[InputQueue]),
     ("crates/model/src/key_hold.rs", &[AgentInput, Windows]),
     ("crates/model/src/key_window.rs", &[AgentInput]),

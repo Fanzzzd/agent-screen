@@ -164,6 +164,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     // later and shows the app again, as a user closes a chat app's window
     // and leaves the app running (#413); a reopen (a Dock click) shows the
     // window again without activating the app, and SIGHUP closes it again.
+    // FIELD_HUP=key: SIGHUP shows the window and makes it Field's key
+    // window instead, without activating Field, as a window of the user's
+    // an app had before an agent's input (#466).
     let away = env["FIELD_AWAY"]
     if away == "minimize" || away == "hide" || away == "close" {
       NSApp.hide(nil)
@@ -202,7 +205,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NSApp.unhideWithoutActivation() }
       }
       signal(SIGHUP, SIG_IGN)
-      hup.setEventHandler { [unowned self] in self.window.close() }
+      hup.setEventHandler { [unowned self] in
+        if env["FIELD_HUP"] == "key" {
+          self.window.makeKeyAndOrderFront(nil)
+        } else {
+          self.window.close()
+        }
+      }
       hup.resume()
     }
     // Outside "close", SIGHUP minimizes the window to the Dock, as the
