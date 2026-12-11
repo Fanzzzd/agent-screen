@@ -41,6 +41,23 @@ jobs:
         run: .github/scripts/check-file-lines.py
       - name: Do the source file line-limit rules hold?
         run: .github/scripts/test-file-lines.sh
+      - name: Do the lint ratchet rules hold?
+        run: .github/scripts/test-lint-ratchet.sh
+      # Ratchets only shrink: a pull request may lower a budget, never add
+      # an entry or raise one, compared with the branch it merges into.
+      - name: Do the ratchets only shrink?
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          base="$(mktemp -d)"
+          git show "FETCH_HEAD:.github/scripts/file-lines-ratchet.txt" > "$base/file-lines.txt"
+          .github/scripts/check-file-lines.py --base-ratchet "$base/file-lines.txt"
+          if git show "FETCH_HEAD:.config/lint-ratchet.txt" > "$base/lint.txt" 2>/dev/null; then
+            .github/scripts/check-lint-ratchet.py --base-ratchet "$base/lint.txt" --base-only
+          fi
       - name: Do shell scripts pass ShellCheck?
         run: shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh
       - name: Are source and documentation files free of typos?
@@ -184,6 +201,10 @@ jobs:
         with:
           tool: nextest
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The stricter lints the code is migrating to: per-file counts may
+      # only fall (.config/lint-ratchet.txt).
+      - name: Do ratcheted lints stay within their budgets?
+        run: .github/scripts/check-lint-ratchet.py
       - run: cargo nextest run --workspace --locked
       - run: cargo test --doc --workspace --locked
       # The app says it needs macOS 15. It builds only with the macOS 26
