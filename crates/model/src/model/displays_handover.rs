@@ -144,8 +144,15 @@ impl<H> Displays<H> {
         if let Some(window) = gave.filter(|_| ticket.authority == Authority::User) {
             self.user_gave(id, window);
         }
-        // Off the Transit Display for good (ADR 0031).
+        // Off any display no session holds for good: a record it had there
+        // would follow it when the user dismisses that display (ADR 0017).
         let window = ticket.target.window_id;
+        for d in &mut self.list {
+            if d.id != id && d.is_unheld() && self.transit.display != Some(d.id) {
+                d.forget(window);
+            }
+        }
+        // Off the Transit Display for good (ADR 0031).
         if self.transit.leave(window).is_some()
             && let Some(t) = self.transit.display
             && t != id

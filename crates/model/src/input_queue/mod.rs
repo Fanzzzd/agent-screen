@@ -224,8 +224,15 @@ pub struct PopupHold {
     pub owner: Owner,
     /// The pop-up's window.
     pub window: u32,
-    /// The grant ends then at the latest.
+    /// The grant ends then at the latest: the cap after the click, or
+    /// after the session's last typing (`popup_hold::renewed`).
     pub until_ms: u64,
+    /// When the click that began the hold ran: the hold ends
+    /// `POPUP_HOLD_MAX_MS` after it at the latest.
+    pub began_ms: u64,
+    /// The session typed under the hold: the app may have drawn its
+    /// results in a new pop-up (`popup_hold::follows`).
+    pub typed: bool,
     /// The holding session's next loan on that display, while it runs: the
     /// hold stays through it, and what the loan did decides whether it
     /// goes on (`Queue::finish`).

@@ -291,6 +291,7 @@ pub fn watch_activations() {
         crate::mac::input::note_activation(pid);
         if let Some(pid) = pid {
             crate::control::agent::note_reopen_pid_activated(pid);
+            crate::mac::launch_front::activated(pid, previous);
             send(Native::Activated { pid, previous });
         }
     });

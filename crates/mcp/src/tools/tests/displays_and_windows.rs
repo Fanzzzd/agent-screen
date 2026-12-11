@@ -232,6 +232,38 @@ fn launch_output_says_why_and_whether_it_ran() {
     assert!(!note.to_lowercase().contains("ask the user"), "{note}");
     let alone = launch_output(&json!({ "wasRunning": true, "reason": "no_new_window" }));
     assert!(alone.get("turns").is_none());
+    // 2026-12-11: WeChat's window sat on a display the user made, and
+    // the note said it was on the user's screen and that place_window
+    // asks them. The note says where it is and that place_window takes
+    // or asks for it itself.
+    for reason in ["no_new_window", "app_busy", "menus_unreadable"] {
+        let on = json!([{ "display": "Agent Screen 1", "holder": "unheld" }]);
+        let away = launch_output(&json!({ "wasRunning": true, "reason": reason, "windowsOn": on }));
+        assert_eq!(away["windowsOn"], on);
+        let note = away["note"].as_str().unwrap();
+        assert!(
+            note.contains("not on the user's screen but on Agent Screen 1 (an Agent Display no agent session uses)"),
+            "{note}"
+        );
+        assert!(
+            note.contains("place_window") && note.contains("Autonomy Mode"),
+            "{note}"
+        );
+        assert!(!note.to_lowercase().contains("ask the user"), "{note}");
+        assert!(!note.contains("window open on the user's screen"), "{note}");
+    }
+    for reason in [
+        "no_new_window",
+        "app_busy",
+        "menus_unreadable",
+        "existing_window",
+    ] {
+        let note = launch_output(&json!({ "wasRunning": true, "reason": reason }))["note"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!note.contains("Agent Screen asks the user for"), "{note}");
+    }
     let shared = launch_output(&json!({
         "window": { "windowId": 9 }, "wasRunning": true, "shared": true,
     }));

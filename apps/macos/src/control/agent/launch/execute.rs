@@ -121,6 +121,7 @@ pub(super) async fn launch_now(
             pid: None,
             shared: false,
             turns: None,
+            windows_on: Vec::new(),
         });
     }
     // New windows go straight onto the display, before the user sees them
@@ -179,6 +180,12 @@ pub(super) async fn launch_now(
     // The new window may take the app's key focus from the user's window
     // before Agent Screen sees it: note theirs now, to hand it back after.
     let mut user_window = None;
+    // A running app asked for a window may activate itself as it shows it,
+    // as Finder does: the user's front app gets the front back while the
+    // launch runs and a moment after (`mac::launch_front`).
+    let _front_guard = running
+        .filter(|_| !fresh)
+        .map(crate::mac::launch_front::guard);
     if let Some(pid) = running.filter(|_| !fresh) {
         core.update(cx, |c, _| c.forwarder(id))
             .remember_user_window(pid)

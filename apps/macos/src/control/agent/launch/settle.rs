@@ -454,6 +454,7 @@ pub(super) async fn settle_window(
                 pid: (!was_running).then_some(pid),
                 shared: false,
                 turns: None,
+                windows_on: Vec::new(),
             });
         }
         // A background reopen goes on to its next step while no window came
@@ -637,6 +638,7 @@ pub(super) async fn settle_window(
         pid: (!was_running).then_some(pid),
         shared: false,
         turns,
+        windows_on: Vec::new(),
         reason: Some(if !was_running {
             "still_starting"
         } else if reopen_cascade.is_some() {

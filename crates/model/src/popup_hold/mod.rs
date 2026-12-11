@@ -10,18 +10,26 @@
 //! the app stays in front, with the Red Glow and the Input Bar, until the
 //! session's next input on that display has run, the pop-up closes, the
 //! user touches the mouse or keyboard, or `POPUP_HOLD_CAP_MS` passes. Then
-//! it ends and restores as before.
+//! it ends and restores as before. Keys and typed text the session sends
+//! meanwhile keep it (`Next`): a search box's results show only while its
+//! app is in front, and the agent types before it chooses.
 //!
 //! On the background route nothing brings the app to the front, so such a
 //! pop-up closes as it opens, or never shows. The reply then says why, and
 //! to make the click that opens one with `real_input`.
 
 use crate::input_queue::Opened;
+use crate::keychord::KeyChord;
 use crate::model::Rect;
 use crate::open_menu::{Listed, MENU_LAYER, Menu};
 
-/// The longest a held grant keeps the agent's app in front, in ms.
+/// The longest a held grant keeps the agent's app in front, in ms, from
+/// the click that began the hold or from the session's last typing.
 pub const POPUP_HOLD_CAP_MS: u64 = 20_000;
+
+/// The longest a hold lasts from the click that began it, in ms, however
+/// long the session types.
+pub const POPUP_HOLD_MAX_MS: u64 = 60_000;
 
 /// How long a real click's pop-up gets to show before the loan ends, in
 /// ms, and how often to look.
@@ -110,11 +118,53 @@ pub fn is_next_input(method: &str) -> bool {
     )
 }
 
+/// What the holding session's next input on the held display does to the
+/// pop-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Typed text, or keys without Return, Enter, Escape or Tab: it edits
+    /// the field the click put the caret in, or moves a highlight with
+    /// the arrows. A search box's results show only while its app is in
+    /// front, so the hold goes on.
+    Typing,
+    /// Return, Enter, Escape or Tab, alone or among other keys or text: it
+    /// chooses, cancels or leaves the field. The hold goes on only while a
+    /// pop-up of the app is still open after it.
+    MovesOn,
+    /// A click, a scroll, a drag or an element action: a choice in the
+    /// pop-up, or elsewhere.
+    Other,
+}
+
+impl Next {
+    /// What control method `method` is, with its `keys` for a key and its
+    /// `text` for typed text. Keys that do not parse are `Other`: the call
+    /// is refused before it sends anything.
+    pub fn of(method: &str, keys: Option<&str>, text: Option<&str>) -> Self {
+        /// Return, keypad Enter, Tab and Escape.
+        const MOVE_ON: [u16; 4] = [36, 76, 48, 53];
+        match method {
+            "key" | "holdKey" => match keys.map(KeyChord::parse_sequence) {
+                Some(Ok(chords)) if chords.iter().any(|c| MOVE_ON.contains(&c.code)) => {
+                    Self::MovesOn
+                }
+                Some(Ok(_)) => Self::Typing,
+                _ => Self::Other,
+            },
+            "type" => match text {
+                Some(text) if text.contains(['\n', '\r', '\t']) => Self::MovesOn,
+                Some(_) => Self::Typing,
+                None => Self::Other,
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
 /// What came of an input the holding session sent to the held display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
-    /// It went out, whole or in part: it chose in the pop-up, or went
-    /// elsewhere.
+    /// It went out, whole or in part.
     Sent,
     /// Nothing went out: it was refused first, as a click whose target
     /// changed, or it waits.
@@ -124,7 +174,7 @@ pub enum Input {
 /// What a hold does once its session's next input is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
-    /// It goes on, for the input the agent sends instead, until another of
+    /// It goes on, for the input the agent sends next, until another of
     /// its ends: the pop-up closes, the user touches, the cap.
     Stays,
     /// It is over: the grant ends and the user's front app comes back
@@ -134,14 +184,36 @@ pub enum Held {
 
 /// Whether a hold goes on after its session's next input on the display,
 /// which did not open a pop-up of its own (`after_click` holds for that
-/// one). An input that sent something ends it, whatever waits in the
-/// queue. One that sent nothing chose nothing: the pop-up is still what
-/// the agent acts on next.
-pub fn after_next_input(input: Input) -> Held {
-    match input {
-        Input::Sent => Held::Ends,
-        Input::Nothing => Held::Stays,
+/// one). `open_after` says whether a pop-up of the held app is still on
+/// the display once the input ran. Typing keeps the hold: the app's
+/// results show only while it is in front. Return, Enter, Escape or Tab
+/// keep it only while a pop-up is still open, as results that stay after
+/// Tab. Any other input that sent something ends it, whatever waits in
+/// the queue. One that sent nothing chose nothing: the pop-up is still
+/// what the agent acts on next.
+pub fn after_next_input(next: Next, input: Input, open_after: bool) -> Held {
+    match (input, next) {
+        (Input::Nothing, _) | (Input::Sent, Next::Typing) => Held::Stays,
+        (Input::Sent, Next::MovesOn) if open_after => Held::Stays,
+        (Input::Sent, _) => Held::Ends,
     }
+}
+
+/// When a hold that began at `began` ends at the latest, once its session
+/// typed at `now`: `POPUP_HOLD_CAP_MS` from then, and never later than
+/// `POPUP_HOLD_MAX_MS` after the click.
+pub fn renewed(began: u64, now: u64) -> u64 {
+    now.saturating_add(POPUP_HOLD_CAP_MS)
+        .min(began.saturating_add(POPUP_HOLD_MAX_MS))
+}
+
+/// The window a hold follows once its pop-up `window` left the screen:
+/// `successor`, another pop-up of the same app on the display, when the
+/// session typed since the click (`typed`), since an app may draw its
+/// results for the new text in a new window. Otherwise None, and the hold
+/// ends.
+pub fn follows(window: u32, typed: bool, successor: Option<u32>) -> Option<u32> {
+    successor.filter(|next| typed && *next != window)
 }
 
 /// What a background click's reply adds about the app's pop-ups.
@@ -160,13 +232,13 @@ pub enum BackgroundNote {
 impl BackgroundNote {
     pub fn text(self) -> &'static str {
         match self {
-            BackgroundNote::ClosedAtOnce => {
+            Self::ClosedAtOnce => {
                 "A pop-up of this app opened at the click and closed at once: the app shows pop-ups only while it is in front, and here it works in the background. Make the click that opens one with real_input: true. Agent Screen then keeps the app in front until your next action on this display, so you can choose in the pop-up."
             }
-            BackgroundNote::Known => {
+            Self::Known => {
                 "This app shows pop-ups only while it is in front, and it is in the background now. If this click was meant to open a pop-up, a menu or a list, make it with real_input: true."
             }
-            BackgroundNote::Elsewhere => {
+            Self::Elsewhere => {
                 "The click opened a pop-up at the user's pointer, off this display, where you can't see or use it: the app places it at the real pointer. Make the click that opens it with real_input: true, which puts the pointer on this display first."
             }
         }

@@ -354,6 +354,39 @@ pub fn user_acted_since(pid: i32, since: std::time::Instant) -> bool {
     user_acted_where(pid, |at| at >= since, false)
 }
 
+/// Whether the user brought `pid` forward themselves at `since` or later:
+/// a click on one of its windows, or on the Dock's, Finder's or a
+/// launcher's, or a key in a launcher. Keys typed to `pid` don't count:
+/// they went to it because it came to the front (`launch_front`).
+/// Blocking.
+pub(crate) fn user_brought_forward(pid: i32, since: std::time::Instant) -> bool {
+    let input: Vec<Towards> = USER_INPUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(at, _)| *at >= since)
+        .map(|&(_, towards)| towards)
+        .collect();
+    if input.is_empty() {
+        return false;
+    }
+    let shown = if input.iter().any(|t| matches!(t, Towards::Window(..))) {
+        super::cg::on_screen_windows()
+    } else {
+        Vec::new()
+    };
+    input.into_iter().any(|towards| match towards {
+        Towards::App(p) => super::app::is_launcher(p),
+        Towards::Window(id, front) => shown
+            .iter()
+            .find(|w| w.target.window_id == id)
+            .map(|w| w.target.pid)
+            .or(front)
+            .is_some_and(|p| p == pid || super::app::opens_things(p)),
+        Towards::Unknown => false,
+    })
+}
+
 /// The windows the user's recent clicks went to, with how many ms ago,
 /// for the activity monitor's start (ADR 0025).
 pub fn recent_windows() -> Vec<(u32, u64)> {

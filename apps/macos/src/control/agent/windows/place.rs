@@ -232,11 +232,14 @@ pub(in crate::control::agent) async fn place_window_action(
         // The user's windows that match, front to back, with their
         // apps' bundle ids, which Window Access goes by.
         // A window stuck on a spare is the user's, and so is one waiting on
-        // the Transit Display (ADR 0031).
-        let spares = core.read_with(cx, |c, _| {
+        // the Transit Display (ADR 0031) and one on an Agent Display no
+        // session holds, such as one the user made with Peek's + (ADR 0017).
+        let (spares, unheld) = core.read_with(cx, |c, _| {
             let mut ids = c.spare_ids();
             ids.extend(c.displays.transit.display);
-            ids
+            let unheld = c.displays.unheld_ids();
+            ids.extend(unheld.iter().copied());
+            (ids, unheld)
         });
         let mut candidates: Vec<(windows::Window, Option<String>)> = off(cx, {
             let matcher = matcher.clone();
@@ -257,6 +260,15 @@ pub(in crate::control::agent) async fn place_window_action(
             }
         })
         .await;
+        for (w, _) in &candidates {
+            if windows::on_any(&w.bounds, &unheld) {
+                log::info!(
+                    "display {id}: place_window found window {} ({}) on a display no session holds; it goes as the user's window, by the Autonomy Mode or the card",
+                    w.target.window_id,
+                    w.app
+                );
+            }
+        }
         let mut recovering = false;
         if candidates.is_empty() {
             // Another session's window, or one on a Review Display:
@@ -351,6 +363,7 @@ pub(in crate::control::agent) async fn place_window_action(
                 (message, ax::lock_shield_error_message())
             })
             .await;
+            log::info!("display {id}: place_window offered nothing: {message}");
             if let Some(why) = lock_why {
                 return Err(ControlError::failed(format!("{message}: {why}")));
             }

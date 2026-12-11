@@ -35,6 +35,24 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
     }
 
+    /// Bind a shared list of `unheld_ids`, updated with every display
+    /// lifecycle mutation.
+    pub fn bind_unheld(&mut self, sink: std::sync::Arc<std::sync::RwLock<Vec<DisplayId>>>) {
+        self.unheld_sink = Some(sink);
+        self.publish_recorded_owners();
+    }
+
+    /// Live Agent Displays no Agent Session holds (`Display::is_unheld`),
+    /// other than the Transit Display, which has its own rules (ADR 0031).
+    /// `place_window` offers their windows as the user's (ADR 0017).
+    pub fn unheld_ids(&self) -> Vec<DisplayId> {
+        self.list
+            .iter()
+            .filter(|d| d.is_unheld() && self.transit.display != Some(d.id))
+            .map(|d| d.id)
+            .collect()
+    }
+
     pub(crate) fn publish_recorded_owners(&self) {
         if let Some(sink) = &self.owners_sink
             && let Ok(mut guard) = sink.write()
@@ -50,6 +68,11 @@ impl<H> Displays<H> {
             && let Ok(mut guard) = sink.write()
         {
             *guard = self.recorded_serials();
+        }
+        if let Some(sink) = &self.unheld_sink
+            && let Ok(mut guard) = sink.write()
+        {
+            *guard = self.unheld_ids();
         }
     }
 

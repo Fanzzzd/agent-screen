@@ -11,7 +11,7 @@ use super::running::{
     start_key_hold,
 };
 use super::settle::settle_window;
-use super::{Launched, held_turn, open_in_background};
+use super::{Launched, held_turn, open_in_background, windows_away};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::mac::{app, windows};
@@ -179,6 +179,7 @@ pub(super) async fn open_window(
                                             pid: None,
                                             shared: false,
                                             turns: None,
+                                            windows_on: Vec::new(),
                                         });
                                     }
                                 }
@@ -346,6 +347,7 @@ pub(super) async fn open_window(
                             pid: None,
                             shared: false,
                             turns: None,
+                            windows_on: Vec::new(),
                         });
                     }
                     if let Some(active_catch) = catch.take() {
@@ -386,14 +388,28 @@ pub(super) async fn open_window(
                             }
                             Err(ControlError::failed(text))
                         }
-                        RunningWindowStop::Missing(reason) => Ok(Launched {
-                            window: None,
-                            was_running,
-                            reason: Some(reopen_refusal.unwrap_or(reason)),
-                            pid: None,
-                            shared: false,
-                            turns,
-                        }),
+                        RunningWindowStop::Missing(reason) => {
+                            let windows_on = match (reason, &turns) {
+                                ("no_new_window" | "menus_unreadable" | "app_busy", None) => {
+                                    windows_away(core, id, pid, cx).await
+                                }
+                                _ => Vec::new(),
+                            };
+                            if !windows_on.is_empty() {
+                                log::info!(
+                                    "launch: {name} opened no window ({reason}); its windows are on {windows_on:?}, none on the user's screen"
+                                );
+                            }
+                            Ok(Launched {
+                                window: None,
+                                was_running,
+                                reason: Some(reopen_refusal.unwrap_or(reason)),
+                                pid: None,
+                                shared: false,
+                                turns,
+                                windows_on,
+                            })
+                        }
                     };
                 }
             }

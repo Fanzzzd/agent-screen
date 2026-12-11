@@ -454,7 +454,7 @@ impl Shell {
                         .filter(|_| matches!(outcome, Outcome::Done))
                         .and_then(|(pid, before)| {
                             crate::mac::popups::opened_by_click(display, pid, &before, &ok)
-                                .map(|popup| (pid, popup))
+                                .map(|popup| (pid, popup, before))
                         });
                     if detach {
                         real_input::associate_mouse(true);
@@ -476,18 +476,20 @@ impl Shell {
                     if real_input::touched() && core.input_queue.queue.grant().is_some() {
                         core.input_queue.revoke();
                     }
-                    let held = popup
-                        .filter(|(pid, popup)| core.input_queue.popup_opened(id, *pid, *popup));
+                    let held = popup.filter(|(pid, popup, _)| {
+                        core.input_queue.popup_opened(id, *pid, *popup)
+                    });
                     core.input_queue.finish_loan(id, failure, sent);
                     cx.notify();
                     held
                 });
-                if let Some((pid, popup)) = held {
+                if let Some((pid, popup, before)) = held {
                     log::info!(
                         "input queue: request {id} opened pop-up {} of app {pid}; the grant is held for it",
                         popup.window
                     );
-                    shell.watch_popup_hold(id, popup.window, cx);
+                    crate::mac::popups::hold_began(id, display, pid, before);
+                    shell.watch_popup_hold(id, cx);
                 }
                 shell.drive_queue(cx);
             });
@@ -497,14 +499,16 @@ impl Shell {
 
     /// While the pop-up of real click `request` holds the grant open, look
     /// whether it is still on screen: once it closed, the hold ends and
-    /// the user's front app comes back (ADR 0028). Ends by itself when the
-    /// hold is over another way.
-    fn watch_popup_hold(&mut self, request: u64, window: u32, cx: &mut Context<Self>) {
+    /// the user's front app comes back (ADR 0028). After the session typed,
+    /// a pop-up the app opened for the new text takes its place
+    /// (`Queue::popup_gone`). Ends by itself when the hold is over another
+    /// way.
+    fn watch_popup_hold(&mut self, request: u64, cx: &mut Context<Self>) {
         let every = Duration::from_millis(agent_screen_model::popup_hold::HELD_LOOK_MS);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(every).await;
-                let held = this
+                let window = this
                     .update(cx, |shell, cx| {
                         shell
                             .core
@@ -512,31 +516,46 @@ impl Shell {
                             .input_queue
                             .queue
                             .popup_hold()
-                            .is_some_and(|hold| hold.request == request)
+                            .filter(|hold| hold.request == request)
+                            .map(|hold| hold.window)
                     })
-                    .unwrap_or(false);
-                if !held {
+                    .ok()
+                    .flatten();
+                let Some(window) = window else {
                     return;
-                }
-                let open = cx
+                };
+                if cx
                     .background_executor()
                     .spawn(async move { crate::mac::popups::open(window) })
-                    .await;
-                if open {
+                    .await
+                {
                     continue;
                 }
-                let _ = this.update(cx, |shell, cx| {
-                    let released = shell.core.update(cx, |core, cx| {
-                        let released = core.input_queue.release_popup(request);
-                        cx.notify();
+                let successor = cx
+                    .background_executor()
+                    .spawn(async move { crate::mac::popups::held_open(request, window) })
+                    .await;
+                let released = this
+                    .update(cx, |shell, cx| {
+                        let released = shell.core.update(cx, |core, cx| {
+                            let released = core.input_queue.popup_gone(request, successor);
+                            cx.notify();
+                            released
+                        });
+                        if released {
+                            log::info!("input queue: pop-up {window} closed; its hold ends");
+                            shell.drive_queue(cx);
+                        } else if let Some(next) = successor {
+                            log::info!(
+                                "input queue: pop-up {window} closed after typing; the hold follows pop-up {next}"
+                            );
+                        }
                         released
-                    });
-                    if released {
-                        log::info!("input queue: pop-up {window} closed; its hold ends");
-                        shell.drive_queue(cx);
-                    }
-                });
-                return;
+                    })
+                    .unwrap_or(true);
+                if released {
+                    return;
+                }
             }
         })
         .detach();

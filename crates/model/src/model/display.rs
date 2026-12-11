@@ -28,7 +28,7 @@ pub struct Display<H> {
     pub ended: Option<EndReason>,
     /// Windows Agent Screen put on this display, by id.
     pub records: BTreeMap<WindowId, Record>,
-    /// Processes launch_app started for this display. Their windows are
+    /// Processes `launch_app` started for this display. Their windows are
     /// the Agent Session's wherever they open; other apps' may be the user's.
     pub started: std::collections::BTreeSet<i32>,
     /// Windows the user took back. They are the user's from then on, even
@@ -156,7 +156,7 @@ impl<H> Display<H> {
         self.owner.as_ref().map(|o| o.session_key.as_str())
     }
 
-    /// Who has this display, as place_window names it to the session with
+    /// Who has this display, as `place_window` names it to the session with
     /// key `asking`: the asking session's own live display is Mine, never
     /// another session's (ADR 0016).
     pub fn holder(&self, asking: Option<&str>) -> crate::placement::Holder {
@@ -167,9 +167,19 @@ impl<H> Display<H> {
             Holder::Mine
         } else if self.owner.is_some() {
             Holder::OtherSession
+        } else if self.is_virtual() {
+            Holder::Unheld
         } else {
             Holder::Other
         }
+    }
+
+    /// A live Agent Display no Agent Session holds, such as one the user
+    /// made with Peek's +. Its windows are the user's, as on their screen:
+    /// `place_window` takes or asks for them as the Autonomy Mode allows (ADR
+    /// 0017, amended 2026-12-11).
+    pub fn is_unheld(&self) -> bool {
+        self.is_virtual() && self.owner.is_none() && !self.is_ended()
     }
 
     pub(crate) fn bump_record_serial(&mut self, window: WindowId) -> u64 {

@@ -19,7 +19,7 @@ pub use arrange::{
     origins, release_fillers, release_fillers_twinning_ours, set_in_use, set_side, set_strays,
     side, switch_side, tuck_away,
 };
-use arrange::{FILLERS, MAX_FILLERS, tuck_away_restoring, tucked, twins_ours};
+use arrange::{FILLERS, MAX_FILLERS, screens, tuck_away_restoring, tucked, twins_ours};
 pub use policy::{
     allow_new_displays, creation_refusal, debug_pause_new_displays, extend_new_displays,
     hold_again_after_panic, paused_by_mirror, restore_connect_policy,
@@ -664,8 +664,9 @@ fn parking_failure(
         .map(|&d| format!("{d} {} {}", role(d), rect(d)))
         .collect();
     format!(
-        "tucked={} not restored=[{}] untucked fillers=[{}] online=[{}]",
+        "tucked={} attached={} not restored=[{}] untucked fillers=[{}] online=[{}]",
         tucked(id, ids, arriving),
+        arrangement::attached(id, &screens(&cg::active_displays(), ids, &[])),
         moved.join("; "),
         untucked.join(", "),
         all.join("; ")

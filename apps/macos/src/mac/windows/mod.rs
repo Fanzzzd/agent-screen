@@ -24,6 +24,7 @@ pub use presence::{
     recorded_owners_snapshot, seen_on, space_eligible_handle, space_eligible_owner,
     window_presence,
 };
+pub(crate) use presence::{is_unheld_display, unheld_handle};
 pub use recovery::{Recovered, app_state, bring_out_if, from_other_space_if, recover_if};
 pub use restore::{PutBackError, put_back};
 

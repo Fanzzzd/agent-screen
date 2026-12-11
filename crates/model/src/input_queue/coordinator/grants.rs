@@ -127,21 +127,19 @@ impl InputQueue {
         self.opened.get(&id).copied()
     }
 
-    /// The hold real click `request` began is over: its pop-up closed
-    /// (`Queue::release_popup`). Whether it was still on.
-    pub fn release_popup(&mut self, request: RequestId) -> bool {
-        let now = self.now();
-        let released = self.queue.release_popup(request, now);
-        self.tick();
-        released
-    }
-
     /// The session's next input on the display whose pop-up real click
-    /// `request` opened is over, one that took no loan, and sent
-    /// something or nothing (`sent`): the pop-up may have closed by it,
-    /// and the hold ends or goes on by what it sent
-    /// (`Queue::next_input`). Whether the hold ended.
-    pub fn next_input(&mut self, request: RequestId, sent: bool) -> bool {
+    /// `request` opened is over, one that took no loan: it was `next`, it
+    /// sent something or nothing (`sent`), and a pop-up of the held app
+    /// was open after it or not (`open_after`). The pop-up may have closed
+    /// by it, and the hold ends or goes on by it (`Queue::next_input`).
+    /// Whether the hold ended.
+    pub fn next_input(
+        &mut self,
+        request: RequestId,
+        next: popup_hold::Next,
+        sent: bool,
+        open_after: bool,
+    ) -> bool {
         self.popup_acted(request);
         let input = if sent {
             popup_hold::Input::Sent
@@ -149,7 +147,27 @@ impl InputQueue {
             popup_hold::Input::Nothing
         };
         let now = self.now();
-        let ended = self.queue.next_input(request, input, now);
+        let ended = self.queue.next_input(request, next, input, open_after, now);
+        self.tick();
+        ended
+    }
+
+    /// The pop-up the hold of real click `request` is for left the screen,
+    /// and `successor` is a pop-up its app opened since the click, if any
+    /// (`Queue::popup_gone`). Whether the hold ended.
+    pub fn popup_gone(&mut self, request: RequestId, successor: Option<u32>) -> bool {
+        let now = self.now();
+        let ended = self.queue.popup_gone(request, successor, now);
+        if !ended
+            && let Some(window) = self
+                .queue
+                .popup_hold()
+                .filter(|hold| hold.request == request)
+                .map(|hold| hold.window)
+            && let Some(held) = self.held.as_mut().filter(|held| held.request == request)
+        {
+            held.window = window;
+        }
         self.tick();
         ended
     }

@@ -175,6 +175,51 @@ fn fates() {
     );
 }
 
+/// A display the user made with Peek's +: no owner. A window on it is
+/// the user's, as on their screen (ADR 0017, amended 2026-12-11). In
+/// the incident `WeChat` sat on one, and every `place_window` answered
+/// "isn't yours. Ask the user", in YOLO too.
+#[test]
+fn a_display_no_session_holds_gives_its_windows_like_the_users_screen() {
+    use crate::placement::Holder;
+    let mut d = displays();
+    d.add(20, "Agent Screen 2".into(), DEFAULT_SIZE, None, ());
+    d.add(21, "Agent Screen 3".into(), DEFAULT_SIZE, None, ());
+    d.transit.display = Some(21);
+    assert_eq!(d.get(20).unwrap().holder(Some("s")), Holder::Unheld);
+    assert!(d.get(20).unwrap().is_unheld());
+    assert_eq!(
+        d.unheld_ids(),
+        vec![20],
+        "the Transit Display has its own rules"
+    );
+    // A record it has keeps the window from no agent.
+    let wechat = users(3);
+    d.get_mut(20)
+        .unwrap()
+        .claim(wechat, Origin::HandedOver, None);
+    assert!(!d.owned_elsewhere(7, wechat));
+    assert_eq!(d.held_by(7, wechat, Some(20)), None);
+    // YOLO takes it as the mode's Handover, and the display it left
+    // forgets it, so dismissing that display doesn't pull it back.
+    assert_eq!(
+        over(
+            &mut d,
+            7,
+            wechat,
+            &Authority::Mode(crate::autonomy::Mode::Yolo)
+        ),
+        Ok(())
+    );
+    assert!(!d.get(20).unwrap().records.contains_key(&3));
+    assert_eq!(d.get(7).unwrap().records[&3].origin, Origin::HandedOver);
+    // An agent's display is never unheld, live or ended.
+    assert!(!d.get(7).unwrap().is_unheld());
+    d.end(7, EndReason::Finished);
+    assert_eq!(d.get(7).unwrap().holder(Some("s")), Holder::Review);
+    assert!(!d.unheld_ids().contains(&7));
+}
+
 #[test]
 fn the_session_own_other_display_is_mine() {
     use crate::placement::Holder;
@@ -405,7 +450,7 @@ fn a_window_that_left_on_its_own_stays_marked_until_placed_again() {
     assert!(!left(&d, 8, 1));
 }
 
-/// place_window reads the record, claims the window and holds it for
+/// `place_window` reads the record, claims the window and holds it for
 /// over a second. A regather that marks the record meanwhile saw the
 /// window leave on its own: a placement that then fails puts the old
 /// record back and keeps that mark.

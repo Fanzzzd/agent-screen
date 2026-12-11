@@ -379,7 +379,8 @@ pub(in crate::control::agent) async fn queued_click(
             );
             out["note"] = json!(if held {
                 format!(
-                    "{named} Agent Screen keeps its app in front, with the user's front app waiting behind it, until your next input on this display has run, the pop-up closes, the user touches the mouse or keyboard, or {} s pass. Choose in the pop-up now, in your next call, with a normal click; use real_input again only for a click that opens a further pop-up.",
+                    "{named} Agent Screen keeps its app in front, with the user's front app waiting behind it, until your next click, scroll, drag or element action on this display has run, the pop-up closes, the user touches the mouse or keyboard, or {} s pass. Choose in the pop-up now with a normal click. If the click focused a field, as a search box, type into it first with key and type: they keep the app in front and restart the {} s, so its results can show. Return, Escape and Tab end the hold unless a pop-up is still open after them. Use real_input again only for a click that opens a further pop-up.",
+                    agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000,
                     agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000
                 )
             } else {

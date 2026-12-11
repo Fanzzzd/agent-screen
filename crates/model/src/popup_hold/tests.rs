@@ -180,10 +180,88 @@ fn what_teaches_that_an_app_closes_its_pop_ups_in_the_background() {
 
 #[test]
 fn an_input_that_sent_something_ends_the_hold_and_one_that_sent_nothing_keeps_it() {
-    assert_eq!(after_next_input(Input::Sent), Held::Ends);
+    assert_eq!(after_next_input(Next::Other, Input::Sent, true), Held::Ends);
+    assert_eq!(
+        after_next_input(Next::Other, Input::Sent, false),
+        Held::Ends
+    );
     // Refused before its press, as a click whose target changed: the
     // pop-up is still what the agent acts on next.
-    assert_eq!(after_next_input(Input::Nothing), Held::Stays);
+    for next in [Next::Other, Next::Typing, Next::MovesOn] {
+        assert_eq!(after_next_input(next, Input::Nothing, false), Held::Stays);
+    }
+}
+
+#[test]
+fn typing_into_the_field_keeps_the_hold_so_its_results_can_show() {
+    // A search box whose results show only while the app is in front:
+    // Select All, then the query, then a look at the results.
+    for (method, keys, text) in [
+        ("key", Some("cmd+a"), None),
+        ("type", None, Some("Atticus")),
+        ("key", Some("down down"), None),
+        ("key", Some("backspace"), None),
+        ("holdKey", Some("shift"), None),
+    ] {
+        let next = Next::of(method, keys, text);
+        assert_eq!(next, Next::Typing, "{method} {keys:?} {text:?}");
+        // Whether the app's pop-up is still open does not matter: its
+        // results may come later.
+        assert_eq!(after_next_input(next, Input::Sent, false), Held::Stays);
+        assert_eq!(after_next_input(next, Input::Sent, true), Held::Stays);
+    }
+}
+
+#[test]
+fn return_escape_and_tab_end_the_hold_unless_a_pop_up_is_still_open() {
+    for (method, keys, text) in [
+        ("key", Some("Return"), None),
+        ("key", Some("enter"), None),
+        ("key", Some("kp_enter"), None),
+        ("key", Some("Escape"), None),
+        ("key", Some("shift+tab"), None),
+        ("key", Some("cmd+a Return"), None),
+        ("type", None, Some("Atticus\n")),
+        ("type", None, Some("a\tb")),
+    ] {
+        let next = Next::of(method, keys, text);
+        assert_eq!(next, Next::MovesOn, "{method} {keys:?} {text:?}");
+        // It chose a result, or closed the results: the user's front
+        // app comes back.
+        assert_eq!(after_next_input(next, Input::Sent, false), Held::Ends);
+        // The results are still open, as after Tab: the agent chooses
+        // in them next.
+        assert_eq!(after_next_input(next, Input::Sent, true), Held::Stays);
+    }
+}
+
+#[test]
+fn clicks_scrolls_drags_and_element_actions_are_not_typing() {
+    for method in ["click", "mouseUp", "drag", "scroll", "elementAction"] {
+        assert_eq!(Next::of(method, None, None), Next::Other, "{method}");
+    }
+    // Keys that do not parse are refused before they send anything.
+    assert_eq!(Next::of("key", Some("cmd+nosuchkey"), None), Next::Other);
+    assert_eq!(Next::of("type", None, None), Next::Other);
+}
+
+#[test]
+fn typing_renews_the_cap_up_to_an_absolute_bound() {
+    assert_eq!(renewed(1_000, 5_000), 5_000 + POPUP_HOLD_CAP_MS);
+    // Never later than the bound after the click, however long the
+    // session types.
+    assert_eq!(renewed(1_000, 50_000), 1_000 + POPUP_HOLD_MAX_MS);
+    assert_eq!(renewed(1_000, 90_000), 1_000 + POPUP_HOLD_MAX_MS);
+}
+
+#[test]
+fn a_hold_follows_the_results_window_only_after_typing() {
+    // The app drew the results for the new text in a new window.
+    assert_eq!(follows(77, true, Some(78)), Some(78));
+    // Nothing typed: the pop-up closed, and with it the hold.
+    assert_eq!(follows(77, false, Some(78)), None);
+    assert_eq!(follows(77, true, None), None);
+    assert_eq!(follows(77, true, Some(77)), None);
 }
 
 #[test]

@@ -151,7 +151,7 @@ pub(super) async fn window_access(a: &Args<'_>, control: &Control) -> Result<Out
     Ok(Output::Object(access_output(&action, reply)))
 }
 
-/// place_window's result: the frame the window ended with, and a note
+/// `place_window`'s result: the frame the window ended with, and a note
 /// when it isn't the one asked for.
 pub(super) fn place_output(reply: &Object, asked: &[(&str, Option<f64>); 4]) -> Value {
     let mut out = json!({ "placed": true });
@@ -216,7 +216,7 @@ pub(super) fn place_output(reply: &Object, asked: &[(&str, Option<f64>); 4]) -> 
     out
 }
 
-/// window_access's control call, checked here so a mistake costs no
+/// `window_access`'s control call, checked here so a mistake costs no
 /// round trip: grant and return need the user's words and a target.
 pub(super) fn window_access_params(a: &Args<'_>) -> Result<Value, ControlError> {
     let action = a
@@ -285,7 +285,7 @@ pub(super) fn window_access_params(a: &Args<'_>) -> Result<Value, ControlError> 
     }))
 }
 
-/// window_access's result: the app's status, and a word on what changed.
+/// `window_access`'s result: the app's status, and a word on what changed.
 pub(super) fn access_output(action: &str, reply: Object) -> Value {
     let mut out = Value::Object(reply);
     let changed = out.get("changed") != Some(&Value::Bool(false));
@@ -316,13 +316,13 @@ pub(super) fn access_output(action: &str, reply: Object) -> Value {
     out
 }
 
-/// What launch_app returns: the window, or why there is none and what to
+/// What `launch_app` returns: the window, or why there is none and what to
 /// do next. `wasRunning` says whether the app was already running.
-/// launch_app's note for a window in the user's own process of a browser
+/// `launch_app`'s note for a window in the user's own process of a browser
 /// that refuses a separate instance for agents (ADR 0022).
 const SHARED_BROWSER: &str = "This window opened in the user's own browser process: Agent Screen runs a separate instance for agents only for browsers verified to work that way, such as Google Chrome. While the user works in another window of this browser, your clicks and keys here go through accessibility only, which most web pages ignore, so your work in this window may stop until the user switches to another app. For long unattended web work, launch Google Chrome.";
 
-/// What launch_app says when the running app's window is with another
+/// What `launch_app` says when the running app's window is with another
 /// agent session, named in `turns`.
 const HELD_NOTE: &str = "The app was already running, couldn't open a new window, and its window is with another agent session, named in turns (peer has it; pst is what that session is doing); nothing was created or moved. Call place_window with that window_id to ask for it, or work without it. Don't ask the user to quit the app: that session is using it.";
 
@@ -343,6 +343,52 @@ pub(super) fn launch_output(reply: &Value) -> Value {
         });
     }
     out
+}
+
+/// `launch_app`'s note when the running app opened no window and none of its
+/// windows is on the user's screen: they are on the Agent Displays the app
+/// lists in `windowsOn`. The plain notes say the window is on the user's
+/// screen, which sent an agent to the user for `WeChat` on a display the user
+/// had made (2026-12-11).
+fn windows_on_note(reason: &str, on: Option<&Value>) -> Option<String> {
+    let why = match reason {
+        "no_new_window" => {
+            "its menus have no command that opens a plain new window, as in Calculator or Notes"
+        }
+        "menus_unreadable" => "Agent Screen couldn't read or use its menus",
+        "app_busy" => "its New Window command is greyed out, as while it shows a dialog",
+        _ => return None,
+    };
+    let on = on?.as_array()?;
+    let places: Vec<String> = on
+        .iter()
+        .filter_map(|d| {
+            let label = d.get("display")?.as_str()?;
+            let whose = match d.get("holder").and_then(Value::as_str) {
+                Some("unheld") => "an Agent Display no agent session uses",
+                Some("review") => "an Agent Display whose session ended, waiting for review",
+                Some("mine") => "one of your other displays",
+                Some("otherSession") => "another agent session's display",
+                _ => "a display this Agent Screen doesn't manage",
+            };
+            Some(format!("{label} ({whose})"))
+        })
+        .collect();
+    if places.is_empty() {
+        return None;
+    }
+    let next = if on
+        .iter()
+        .all(|d| d.get("holder").and_then(Value::as_str) == Some("other"))
+    {
+        "Agent Screen can't move a window from a display it doesn't manage: the user can drag it to their screen, then call place_window with the app's name."
+    } else {
+        "Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. It is not closed."
+    };
+    Some(format!(
+        "The app was already running, and its window is not on the user's screen but on {}; {why}, so nothing was created or moved. {next}",
+        places.join(" and ")
+    ))
 }
 
 fn launch_reason(reply: &Value) -> Value {
@@ -379,13 +425,13 @@ fn launch_reason(reply: &Value) -> Value {
                 .unwrap_or("still_starting");
             let note = match reason {
                 "existing_window" => {
-                    "The app was already running and opened the file in a window it already had, which may be the user's; nothing moved. If you need that window, call place_window with its id: Agent Screen asks the user for it."
+                    "The app was already running and opened the file in a window it already had, which may be the user's; nothing moved. If you need that window, call place_window with its id: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows."
                 }
                 "just_started" => {
                     "The app started moments ago, by the user or another agent, and isn't ready to open a window yet; nothing moved. Wait a few seconds and call launch_app again. Don't ask the user to quit it: its first window may be someone's work."
                 }
                 "no_new_window" => {
-                    "The app was already running with a window open on the user's screen, and its menus have no command that opens a plain new window, as in Calculator or Notes; nothing was created or moved. Call place_window with the app's name: Agent Screen asks the user for that window. A closed, minimized, hidden or other-Space window would have come onto your display by itself. Once all its windows are on your display, launch_app with open opens a URL in its window."
+                    "The app was already running with a window open on the user's screen, and its menus have no command that opens a plain new window, as in Calculator or Notes; nothing was created or moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. A closed, minimized, hidden or other-Space window would have come onto your display by itself. Once all its windows are on your display, launch_app with open opens a URL in its window."
                 }
                 "reopen_failed" => {
                     "The app is running with no window open anywhere, and reopening it in the background (the reopen event, open -g, then its Window menu) showed none; nothing moved. Call launch_app again in a few seconds, or launch_app with open to have it open a file or URL in a new window."
@@ -394,10 +440,10 @@ fn launch_reason(reply: &Value) -> Value {
                     "The app is running with no window open, and its window is a Protected App's or one the user keeps or took back, so Agent Screen didn't reopen it without their word; nothing moved. Ask the user to open it, then call place_window with the app's name: Agent Screen asks them for it."
                 }
                 "menus_unreadable" => {
-                    "The app was already running with a window open on the user's screen, and Agent Screen couldn't read or use its menus, so it didn't ask for a window; nothing moved. Call place_window with the app's name: Agent Screen asks the user for that window. Once all its windows are on your display, launch_app with open opens a URL in its window."
+                    "The app was already running with a window open on the user's screen, and Agent Screen couldn't read or use its menus, so it didn't ask for a window; nothing moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. Once all its windows are on your display, launch_app with open opens a URL in its window."
                 }
                 "app_busy" => {
-                    "The app was already running with a window open on the user's screen, and its New Window command is greyed out, as while it shows a dialog; nothing moved. Call place_window with the app's name to ask the user for that window, or call launch_app again once the dialog is gone."
+                    "The app was already running with a window open on the user's screen, and its New Window command is greyed out, as while it shows a dialog; nothing moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. Or call launch_app again once the dialog is gone."
                 }
                 "still_opening" => {
                     "The app was already running and hadn't shown the file yet. When a window showing the file opens in the next 30 s, it moves onto your display; call list_windows to check. A window the user opens meanwhile stays theirs. If none comes, ask the user to hand the window over."
@@ -406,7 +452,13 @@ fn launch_reason(reply: &Value) -> Value {
                     "The app is still starting. Its first window in the next 30 s moves onto the display, unless the user opens it themselves or takes the app back; call list_windows to check, and list_windows with strays: true for a window to place_window."
                 }
             };
-            json!({ "window": null, "wasRunning": was_running, "reason": reason, "note": note })
+            let away = windows_on_note(reason, reply.get("windowsOn"));
+            let note = away.as_deref().unwrap_or(note);
+            let mut out = json!({ "window": null, "wasRunning": was_running, "reason": reason, "note": note });
+            if let Some(on) = reply.get("windowsOn") {
+                out["windowsOn"] = on.clone();
+            }
+            out
         }
     }
 }
@@ -427,7 +479,7 @@ pub(super) fn strayed_note(result: &serde_json::Map<String, Value>) -> String {
         let next = if w.get("placeable") == Some(&Value::Bool(true)) {
             "If your action opened it, call place_window with that id."
         } else {
-            "If you need it, call place_window with that id: Agent Screen asks the user for it."
+            "If you need it, call place_window with that id: Agent Screen moves it or asks the user for it, as the user's Autonomy Mode allows."
         };
         note.push_str(&format!(
             " A new {app} window, {id}, opened on the user's screen and stayed there: the user was using the app too, or it opened long after your last action. {next}"

@@ -261,7 +261,7 @@ pub(in crate::control::agent) struct Holders(
 );
 
 impl Holders {
-    pub(super) fn of(core: &Core, asking: DisplayId) -> Holders {
+    pub(in crate::control::agent) fn of(core: &Core, asking: DisplayId) -> Holders {
         let session = core.displays.get(asking).and_then(|d| d.session());
         Holders(
             core.displays
@@ -276,7 +276,11 @@ impl Holders {
     /// centralized ownership rule (`effective_agent_display`, ADR 0018), and
     /// its label when known or derivable from a cross-instance `0x5353` serial
     /// (#189, L10). Blocking.
-    pub(super) fn at_named(&self, window_id: u32, bounds: &Rect) -> (Holder, Option<String>) {
+    pub(in crate::control::agent) fn at_named(
+        &self,
+        window_id: u32,
+        bounds: &Rect,
+    ) -> (Holder, Option<String>) {
         let online = windows::online_display_areas();
         let recorded = windows::recorded_owner(window_id);
         let Some((id, _)) =

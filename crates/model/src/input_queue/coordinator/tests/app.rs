@@ -2,6 +2,7 @@ use super::super::status::seconds;
 use super::*;
 use crate::input_queue::Status;
 use crate::model::Owner as DisplayOwner;
+use crate::popup_hold::Next;
 
 fn display_owner(connection: u64) -> DisplayOwner {
     DisplayOwner {
@@ -239,7 +240,7 @@ fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
     // The Input Bar counts the hold toward its cap, not the idle time.
     assert_eq!(input.popup_hold_seconds(), Some(0));
     // The next input ran, or the pop-up closed.
-    assert!(input.release_popup(click));
+    assert!(input.popup_gone(click, None));
     assert!(input.queue.grant().is_none());
     assert!(input.ending().is_some_and(|end| end.restore));
     assert!(input.status(&owner, None, false)["popupHold"].is_null());
@@ -283,7 +284,7 @@ fn the_grants_end_reads_the_held_pop_up_and_whether_the_session_acted() {
     assert!(input.popup_opened(click, 7, CARD));
     input.finish_loan(click, None, true);
     input.loan_done(&owner, click);
-    assert!(input.release_popup(click));
+    assert!(input.popup_gone(click, None));
     let held = input.take_held().unwrap();
     assert_eq!((held.pid, held.window, held.acted), (7, 77, false));
     // Read once.
@@ -295,10 +296,10 @@ fn the_grants_end_reads_the_held_pop_up_and_whether_the_session_acted() {
     input.finish_loan(click, None, true);
     input.loan_done(&owner, click);
     // Another hold's input marks nothing, and ends nothing.
-    assert!(!input.next_input(click + 1, true));
+    assert!(!input.next_input(click + 1, Next::Other, true, true));
     assert!(!input.held.unwrap().acted);
     assert!(input.queue.popup_hold().is_some());
-    assert!(input.next_input(click, true));
+    assert!(input.next_input(click, Next::Other, true, true));
     assert!(input.queue.grant().is_none());
     assert!(input.take_held().unwrap().acted);
 
@@ -314,6 +315,32 @@ fn the_grants_end_reads_the_held_pop_up_and_whether_the_session_acted() {
 }
 
 #[test]
+fn typing_keeps_the_hold_and_it_follows_the_apps_results_window() {
+    let (mut input, owner, click) = loan_in_auto();
+    assert!(input.popup_opened(click, 7, CARD));
+    input.finish_loan(click, None, true);
+    input.loan_done(&owner, click);
+    // Select All, then the query: the app stays in front.
+    assert!(!input.next_input(click, Next::Typing, true, true));
+    assert!(!input.next_input(click, Next::Typing, true, false));
+    assert!(input.queue.grant().is_some());
+    // The app drew its results in a new window: the hold follows it,
+    // and the grant's end reads that one.
+    assert!(!input.popup_gone(click, Some(78)));
+    assert_eq!(
+        input.status(&owner, None, false)["popupHold"]["windowId"],
+        78
+    );
+    assert_eq!(input.held.unwrap().window, 78);
+    // Return chose a result and closed them: the front comes back.
+    assert!(input.next_input(click, Next::MovesOn, true, false));
+    assert!(input.queue.grant().is_none());
+    assert!(input.ending().is_some_and(|end| end.restore));
+    let held = input.take_held().unwrap();
+    assert_eq!((held.window, held.acted), (78, true));
+}
+
+#[test]
 fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
     // A background click, refused before its press: the hold stays for
     // the click the agent sends instead.
@@ -321,7 +348,7 @@ fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
     assert!(input.popup_opened(click, 7, CARD));
     input.finish_loan(click, None, true);
     input.loan_done(&owner, click);
-    assert!(!input.next_input(click, false));
+    assert!(!input.next_input(click, Next::Other, false, true));
     assert!(input.queue.grant().is_some());
     assert_eq!(
         input.status(&owner, None, false)["popupHold"]["windowId"],
@@ -329,7 +356,7 @@ fn a_next_input_that_sent_nothing_leaves_the_hold_on() {
     );
     // It may still have closed the pop-up: nothing is learned from it.
     assert!(input.held.unwrap().acted);
-    assert!(input.next_input(click, true));
+    assert!(input.next_input(click, Next::Other, true, true));
     assert!(input.queue.grant().is_none());
     assert!(input.ending().is_some_and(|end| end.restore));
 
@@ -366,7 +393,7 @@ fn a_grants_end_forgets_the_pop_up_it_was_held_for() {
     assert!(input.popup_opened(click, 7, CARD));
     input.finish_loan(click, None, true);
     input.loan_done(&owner, click);
-    assert!(input.release_popup(click));
+    assert!(input.popup_gone(click, None));
     let end = input.ending().unwrap();
     input.ended(end);
     assert_eq!(input.take_held(), None);

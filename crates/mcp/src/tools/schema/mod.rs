@@ -449,8 +449,9 @@ pub fn definitions() -> Vec<Value> {
                 "started for you moves at once (ids from list_windows with strays: true), and so does one from another of",
                 "your displays. A window another agent session has moves to you when that session is done with it, has marked",
                 "it free, or has not used it for 30 s; until then the call waits up to timeout_seconds and answers window_pending.",
-                "Nobody asks the user. Any other window is the user's: Agent Screen asks the user and the call",
-                "waits up to timeout_seconds; handed over, it is on the display as a Handover. When the user told you in this",
+                "Nobody asks the user. Any other window is the user's, also one on a display no agent session uses, such as",
+                "one the user made: Agent Screen moves it or asks the user on a card itself, as the user's Autonomy Mode allows,",
+                "and the call waits up to timeout_seconds; handed over, it is on the display as a Handover. When the user told you in this",
                 "chat to take that window, pass their words as user_instruction and it moves without asking; so does a",
                 "window of an app under window_access. Start GUI apps with launch_app, not open -a, so their windows come",
                 "here without asking; their new windows usually follow by themselves.",
@@ -462,7 +463,7 @@ pub fn definitions() -> Vec<Value> {
             object(
                 json!({
                     "display_id": display_id(),
-                    "window_id": { "type": "integer", "description": "The window to move: a stray, the user's, one on another of your displays, another session's (it moves by turn), or one already here." },
+                    "window_id": { "type": "integer", "description": "The window to move: a stray, the user's (on their screen or on a display no session uses), one on another of your displays, another session's (it moves by turn), or one already here." },
                     "app": { "type": "string", "description": "Instead of window_id: the app whose front window to move, by name or bundle id, e.g. \"UTM\" or \"com.utmapp.UTM\"." },
                     "x": { "type": "number", "description": "Left edge in screenshot pixels from the display's left edge." },
                     "y": { "type": "number", "description": "Top edge in screenshot pixels from the display's top edge." },

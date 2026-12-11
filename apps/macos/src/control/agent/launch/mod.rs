@@ -15,11 +15,13 @@ use super::Args;
 use super::displays::lifetime::input_display;
 use super::screenshot::{display_scale, in_shot};
 use super::windows::reopen::{ReopenCascade, ReopenWatchGuard};
+use super::windows::strays::Holders;
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{app, ax, devtools, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::placement::Holder;
 use agent_screen_model::window_turn;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -267,6 +269,41 @@ pub(super) fn user_key_window(pid: i32) -> Option<WindowTarget> {
     (!crate::mac::input::on_agent_display_at(window.bounds)).then_some(window.target)
 }
 
+/// Where app `pid`'s document windows are when none is on the user's
+/// screen: each Agent Display that has one, labelled, with who has it, as
+/// the session of display `id` sees them. Empty when one is on the user's
+/// screen or it has none on screen.
+async fn windows_away(
+    core: &Entity<Core>,
+    id: DisplayId,
+    pid: i32,
+    cx: &mut AsyncApp,
+) -> Vec<(String, Holder)> {
+    let holders = core.read_with(cx, |c, _| Holders::of(c, id));
+    off(cx, move || {
+        let windows: Vec<windows::Window> = windows::all()
+            .into_iter()
+            .filter(|w| w.target.pid == pid && w.layer == 0)
+            .collect();
+        if windows
+            .iter()
+            .any(|w| windows::display_role(w).accepts_window_request())
+        {
+            return Vec::new();
+        }
+        let mut away: Vec<(String, Holder)> = Vec::new();
+        for w in &windows {
+            let (holder, label) = holders.at_named(w.target.window_id, &w.bounds);
+            let label = label.unwrap_or_else(|| "another display".into());
+            if !away.iter().any(|(l, _)| *l == label) {
+                away.push((label, holder));
+            }
+        }
+        away
+    })
+    .await
+}
+
 /// The window of running app `pid` that another live Agent Session holds
 /// on its display, as display `id`'s session reads it in `turns`.
 pub(super) async fn held_turn(
@@ -335,6 +372,11 @@ pub(super) struct Launched {
     /// The running app's window another live Agent Session holds, when
     /// the launch opened none for that reason.
     turns: Option<window_turn::Entry>,
+    /// When the launch opened none and none of the running app's windows
+    /// is on the user's screen: the Agent Displays its windows are on, with
+    /// who has each, so the reply doesn't send the agent to the user's
+    /// screen.
+    windows_on: Vec<(String, Holder)>,
 }
 
 pub(super) async fn launch(
@@ -577,6 +619,7 @@ pub(super) async fn already_running(
             pid: None,
             shared: false,
             turns: None,
+            windows_on: Vec::new(),
         }),
         None => Err(ControlError::failed(format!(
             "{name} is already running (pid {}) and allows only one instance: the new instance quit at once and passed its arguments to the running one, which has no window on this display. Ask the user to quit {name}, then call launch_app again; or call launch_app without arguments and environment to ask the running app for a new window",
@@ -638,6 +681,13 @@ pub(super) async fn launch_app(
     };
     if launched.shared {
         reply["shared"] = json!(true);
+    }
+    if !launched.windows_on.is_empty() {
+        reply["windowsOn"] = launched
+            .windows_on
+            .iter()
+            .map(|(label, holder)| json!({ "display": label, "holder": holder.tag() }))
+            .collect();
     }
     if let Some(bundle) = &bundle {
         reply["bundleId"] = json!(bundle);

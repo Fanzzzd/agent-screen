@@ -636,7 +636,6 @@
 1 clippy::doc_markdown crates/mcp/src/tools/schema/parameters.rs
 2 clippy::doc_markdown crates/mcp/src/tools/takeover.rs
 1 clippy::doc_markdown crates/mcp/src/tools/tests/screen.rs
-6 clippy::doc_markdown crates/mcp/src/tools/windows.rs
 2 clippy::doc_markdown crates/mcp/tests/element_steps.rs
 2 clippy::doc_markdown crates/mcp/tests/input_queue_protocol.rs
 1 clippy::doc_markdown crates/mcp/tests/phone_tools.rs
@@ -676,20 +675,17 @@
 1 clippy::doc_markdown crates/model/src/lib.rs
 1 clippy::doc_markdown crates/model/src/location.rs
 2 clippy::doc_markdown crates/model/src/menu_press.rs
-2 clippy::doc_markdown crates/model/src/model/display.rs
 1 clippy::doc_markdown crates/model/src/model/displays_lifecycle.rs
 2 clippy::doc_markdown crates/model/src/model/displays_placement.rs
 2 clippy::doc_markdown crates/model/src/model/geometry.rs
 5 clippy::doc_markdown crates/model/src/model/serials.rs
 1 clippy::doc_markdown crates/model/src/model/tests/mod.rs
-1 clippy::doc_markdown crates/model/src/model/tests/placement.rs
 8 clippy::doc_markdown crates/model/src/model/types.rs
 4 clippy::doc_markdown crates/model/src/new_window/mod.rs
 5 clippy::doc_markdown crates/model/src/open_menu.rs
 6 clippy::doc_markdown crates/model/src/phone.rs
 2 clippy::doc_markdown crates/model/src/phone_tree.rs
 1 clippy::doc_markdown crates/model/src/physical_display.rs
-13 clippy::doc_markdown crates/model/src/placement.rs
 1 clippy::doc_markdown crates/model/src/pointer_geometry.rs
 10 clippy::doc_markdown crates/model/src/presence.rs
 5 clippy::doc_markdown crates/model/src/real_click/mod.rs
@@ -1042,7 +1038,7 @@
 6 clippy::let_underscore_must_use apps/macos/src/ui/shell/events.rs
 9 clippy::let_underscore_must_use apps/macos/src/ui/shell/handover.rs
 4 clippy::let_underscore_must_use apps/macos/src/ui/shell/input_grants.rs
-9 clippy::let_underscore_must_use apps/macos/src/ui/shell/input_queue.rs
+8 clippy::let_underscore_must_use apps/macos/src/ui/shell/input_queue.rs
 1 clippy::let_underscore_must_use apps/macos/src/ui/shell/menus.rs
 1 clippy::let_underscore_must_use apps/macos/src/ui/shell/mod.rs
 8 clippy::let_underscore_must_use apps/macos/src/ui/shell/peek.rs
@@ -2414,8 +2410,6 @@
 8 clippy::use_self crates/model/src/passthrough/mod.rs
 2 clippy::use_self crates/model/src/phone.rs
 2 clippy::use_self crates/model/src/phone_tree.rs
-25 clippy::use_self crates/model/src/placement.rs
-3 clippy::use_self crates/model/src/popup_hold/mod.rs
 32 clippy::use_self crates/model/src/presence.rs
 11 clippy::use_self crates/model/src/real_click/mod.rs
 22 clippy::use_self crates/model/src/request/mod.rs

@@ -33,6 +33,9 @@ pub struct Displays<H> {
     /// handover markers (`(display_id, window_id) -> (lifetime, record_serial,
     /// handing_over_serial)`).
     pub(super) record_serials_sink: Option<std::sync::Arc<std::sync::RwLock<RecordSerialsMap>>>,
+    /// Optional shared snapshot of `unheld_ids`, for code off the main
+    /// thread that returns a window to one of them.
+    pub(super) unheld_sink: Option<std::sync::Arc<std::sync::RwLock<Vec<DisplayId>>>>,
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
     pub turns: crate::window_turn::Turns,
@@ -50,6 +53,7 @@ impl<H> Default for Displays<H> {
             owners_sink: None,
             space_eligible_sink: None,
             record_serials_sink: None,
+            unheld_sink: None,
             turns: Default::default(),
             transit: Default::default(),
         }

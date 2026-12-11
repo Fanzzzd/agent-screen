@@ -139,6 +139,60 @@ fn no_stand_in_beside_a_user_display_asleep_or_without_a_closet() {
     }
 }
 
+/// A 0.1.51 VM log: main display 1280x720 at 0,0. The first Agent
+/// Display was made at 1512,-800, 232 pt clear of the main display's
+/// corner, and verified there. The second came at 1280,-1600, and macOS
+/// attached the first at the corner, 1280,-800. Putting it back at 1512
+/// would leave it floating, so parking never verified and every new
+/// display was released.
+#[test]
+fn a_display_floating_before_a_new_one_stays_where_macos_attached_it() {
+    let main = user(1, 0., 0., 1280., 720.);
+    let first = ours_at(144, 1, 1512., -800., 1280., 800.);
+    // Out of the way, but attached to nothing: macOS moves it at the
+    // next display change.
+    assert!(parked_safely(144, &[main, first], R));
+    assert!(!attached(144, &[main, first]));
+    let before = [(1, (0., 0.)), (144, (1512., -800.))];
+    let now = [
+        main,
+        ours_at(144, 1, 1280., -800., 1280., 800.),
+        ours_at(145, 2, 1280., -1600., 1280., 800.),
+    ];
+    assert_eq!(put_back(&now, &before, 145), vec![]);
+    // Nothing to move: both stay, out of the way and attached.
+    assert_eq!(
+        plan(&now, R),
+        vec![(144, (1280., -800.)), (145, (1280., -1600.))]
+    );
+    for id in [144, 145] {
+        assert!(parked_safely(id, &now, R) && attached(id, &now), "{id}");
+    }
+}
+
+#[test]
+fn displays_macos_moved_for_a_new_one_go_back() {
+    let main = user(1, 0., 0., 1728., 1117.);
+    // The user's monitor and a parked display, both attached before.
+    let before = [
+        (1, (0., 0.)),
+        (2, (1728., 0.)),
+        (144, (4288., -800.)),
+        (146, (4288., -1600.)),
+    ];
+    let now = [
+        main,
+        user(2, 3008., 0., 2560., 1440.),
+        ours_at(144, 1, 5568., -800., 1280., 800.),
+        ours_at(146, 3, 4288., -1600., 1280., 800.),
+        ours_at(145, 2, 1728., 0., 1280., 800.),
+    ];
+    assert_eq!(
+        put_back(&now, &before, 145),
+        vec![(2, (1728., 0.)), (144, (4288., -800.))]
+    );
+}
+
 #[test]
 fn parking_requires_the_target_and_user_to_be_enumerated() {
     assert!(!parked_safely(10, &desk(), R));

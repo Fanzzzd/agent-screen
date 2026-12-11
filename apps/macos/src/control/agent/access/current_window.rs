@@ -30,15 +30,21 @@ pub(in crate::control::agent) async fn where_now(
 ) -> Now {
     // A window on the Transit Display is the user's, as one stuck on a
     // spare is (ADR 0031), as `place_window_action` reads it.
+    // So is one on an Agent Display no session holds (ADR 0017).
     let (known, spares): (Vec<DisplayId>, Vec<DisplayId>) = core.read_with(cx, |c, _| {
         let transit = c.displays.transit.display;
+        let unheld = c.displays.unheld_ids();
         (
             c.displays
                 .virtual_displays()
                 .map(|d| d.id)
-                .filter(|&d| Some(d) != transit)
+                .filter(|&d| Some(d) != transit && !unheld.contains(&d))
                 .collect(),
-            c.spare_ids().into_iter().chain(transit).collect(),
+            c.spare_ids()
+                .into_iter()
+                .chain(transit)
+                .chain(unheld.iter().copied())
+                .collect(),
         )
     });
     let window = target.window_id;

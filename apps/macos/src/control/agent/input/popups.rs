@@ -189,6 +189,10 @@ async fn until_faded(core: &Entity<Core>, id: DisplayId, closed: Vec<u32>, cx: &
 /// `type`'s note when its text went to a menu open before and after it.
 const TYPED_INTO_MENU: &str = "A menu was open, and still is, so the text went to the menu, not to a field: type-ahead in an open menu moves its highlight and chooses nothing. Press Return to choose the highlighted item, or Escape to close the menu.";
 
+/// The note on keys and text sent while a real click's pop-up holds its
+/// app in front (ADR 0028).
+pub(in crate::control::agent) const TYPED_UNDER_HOLD: &str = "The app stays in front for the pop-up your real click opened, so results it shows for what you type stay open. Take a screenshot, then choose in the pop-up with a normal click. Return, Escape or Tab end the hold unless a pop-up of the app is still open after them.";
+
 /// Refuse a click or key meant for a menu that closed since the agent's
 /// last call. macOS ends an app's open menu at the user's next click or
 /// key anywhere, their own screen included, and the agent's input would
@@ -305,6 +309,7 @@ pub(in crate::control::agent) async fn update_menus(
     id: DisplayId,
     method: &str,
     seen: Vec<u32>,
+    held: bool,
     reply: &mut Reply,
     cx: &mut AsyncApp,
 ) {
@@ -357,7 +362,10 @@ pub(in crate::control::agent) async fn update_menus(
     {
         SHOWN.with(|m| m.borrow_mut().remove(&id));
     }
+    // Under a pop-up's hold, typing is meant for the field the real
+    // click focused, as a search box whose results the pop-up shows.
     if method == "type"
+        && !held
         && agent_screen_model::open_menu::typed_into_menu(&seen, &menus)
         && let Ok(object) = reply
     {

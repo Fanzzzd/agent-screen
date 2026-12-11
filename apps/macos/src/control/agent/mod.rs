@@ -18,9 +18,12 @@ mod windows;
 use self::dispatch::handle_one;
 use self::displays::lifetime::ended_error;
 use self::input::forget_grab;
-use self::input::popups::{finish_menu_close, open_menus, popup_still_open, update_menus};
+use self::input::popups::{
+    TYPED_UNDER_HOLD, finish_menu_close, open_menus, popup_still_open, update_menus,
+};
 use self::user_display::is_user_display;
 use self::windows::opened::forget_action;
+use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::model::DisplayId;
@@ -209,6 +212,13 @@ pub async fn handle(
                 .map(|hold| hold.request)
         })
     });
+    // What this input does to a held pop-up: typing keeps the hold
+    // (`popup_hold::Next`).
+    let next = agent_screen_model::popup_hold::Next::of(
+        method,
+        p.get("keys").and_then(Value::as_str),
+        p.get("text").and_then(Value::as_str),
+    );
     // The menus open at the agent's last call, for this input.
     let seen = shown.map(open_menus).unwrap_or_default();
     let mut reply = handle_one(core.clone(), connection, method, p, cx).await;
@@ -272,23 +282,55 @@ pub async fn handle(
     }
     // The menus the agent's next input may be meant for.
     if !user_disp && let Some(id) = shown {
-        update_menus(id, method, seen, &mut reply, cx).await;
+        update_menus(id, method, seen, held.is_some(), &mut reply, cx).await;
     }
     // The session's next input on the display is over: once it ran, the
     // grant its real click's pop-up held open ends, and the user's front
-    // app comes back. One that was refused, or waits, sent nothing, and
-    // the hold goes on (`Queue::next_input`). Run or cut short, it may
-    // have closed the pop-up itself.
+    // app comes back. Typing keeps it, and so do Return, Escape and Tab
+    // while a pop-up of the app is still open after them. One that was
+    // refused, or waits, sent nothing, and the hold goes on
+    // (`Queue::next_input`). Run or cut short, it may have closed the
+    // pop-up itself.
     if let Some(request) = held
         && agent_screen_model::popup_hold::is_next_input(method)
     {
+        use agent_screen_model::popup_hold::Next;
         let sent = reply.is_ok();
-        core.update(cx, |c, cx| {
-            if c.input_queue.next_input(request, sent) {
+        let window = core.read_with(cx, |c, _| {
+            c.input_queue
+                .queue
+                .popup_hold()
+                .filter(|hold| hold.request == request)
+                .map(|hold| hold.window)
+        });
+        let open_after = match window {
+            Some(window) if sent && next == Next::MovesOn => {
+                off(cx, move || {
+                    crate::mac::popups::held_open(request, window).is_some()
+                })
+                .await
+            }
+            _ => false,
+        };
+        let ended = core.update(cx, |c, cx| {
+            let ended = c.input_queue.next_input(request, next, sent, open_after);
+            if ended {
                 log::info!("input queue: the next input ran; the pop-up's hold ends");
                 cx.notify();
             }
+            ended
         });
+        if !ended
+            && sent
+            && next != Next::Other
+            && let Ok(object) = &mut reply
+        {
+            let note = match object.get("note").and_then(Value::as_str) {
+                Some(note) => format!("{note} {TYPED_UNDER_HOLD}"),
+                None => TYPED_UNDER_HOLD.to_string(),
+            };
+            object.insert("note".into(), json!(note));
+        }
     }
     if let Some((id, event)) = timeline
         && reply.is_ok()
@@ -457,6 +499,13 @@ pub(super) fn usable(
             return Err(ControlError::not_found(if d.is_user_display() {
                 format!(
                     "screen {id} is attached to another session; call use_display once it is free"
+                )
+            } else if d.is_unheld() {
+                // A display the user made: its windows are the user's, and
+                // place_window takes or asks for them (ADR 0017).
+                format!(
+                    "display {id} ({}) is a display no agent session uses, such as one the user made; you can't act on it. To use a window on it, call place_window on your own display with the app's name: Agent Screen moves the window to your display or asks the user for it on a card, as the user's Autonomy Mode allows",
+                    d.label()
                 )
             } else {
                 format!("display {id} belongs to another session; call create_display to get yours")

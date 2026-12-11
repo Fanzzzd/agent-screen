@@ -1,5 +1,5 @@
 use super::{Owner, PopupHold, Queue, Request, RequestId, Status, Stop};
-use crate::popup_hold::{self, Held, Input};
+use crate::popup_hold::{self, Held, Input, Next};
 
 impl Queue {
     /// FIFO among eligible requests. A Takeover cannot block other sessions.
@@ -170,7 +170,7 @@ impl Queue {
             && hold.next == Some(id)
         {
             hold.next = None;
-            hold.over |= popup_hold::after_next_input(input) == Held::Ends;
+            hold.over |= popup_hold::after_next_input(Next::Other, input, false) == Held::Ends;
         }
         self.refresh_idle(now);
         self.tick(now);
@@ -202,6 +202,8 @@ impl Queue {
                 owner,
                 window,
                 until_ms: until,
+                began_ms: until.saturating_sub(popup_hold::POPUP_HOLD_CAP_MS),
+                typed: false,
                 next: None,
                 over: false,
             });
@@ -233,14 +235,55 @@ impl Queue {
     }
 
     /// The holding session's next input on the held display, one that
-    /// took no loan, is over, and sent `input`: the hold that real click
-    /// `request` began ends or goes on by it
-    /// (`popup_hold::after_next_input`). Whether it ended.
-    pub fn next_input(&mut self, request: RequestId, input: Input, now: u64) -> bool {
-        match popup_hold::after_next_input(input) {
-            Held::Ends => self.release_popup(request, now),
-            Held::Stays => false,
+    /// took no loan, is over: it was `next`, it sent `input`, and a pop-up
+    /// of the held app was still open after it or not (`open_after`). The
+    /// hold that real click `request` began ends or goes on by it
+    /// (`popup_hold::after_next_input`). Typing that keeps it renews its
+    /// cap (`popup_hold::renewed`). Whether it ended.
+    pub fn next_input(
+        &mut self,
+        request: RequestId,
+        next: Next,
+        input: Input,
+        open_after: bool,
+        now: u64,
+    ) -> bool {
+        if self.popup_hold().map(|hold| hold.request) != Some(request) {
+            return false;
         }
+        match popup_hold::after_next_input(next, input, open_after) {
+            Held::Ends => self.release_popup(request, now),
+            Held::Stays => {
+                if input == Input::Sent
+                    && let Some(hold) = self.grant.as_mut().and_then(|g| g.popup.as_mut())
+                {
+                    hold.typed = true;
+                    hold.until_ms = popup_hold::renewed(hold.began_ms, now);
+                }
+                false
+            }
+        }
+    }
+
+    /// The pop-up the hold of real click `request` is for left the
+    /// screen, and `successor` is another pop-up of its app on the display,
+    /// if any. After typing the hold follows it, since the app may have
+    /// drawn its results for the new text there (`popup_hold::follows`);
+    /// otherwise the hold ends (`release_popup`). Whether it ended.
+    pub fn popup_gone(&mut self, request: RequestId, successor: Option<u32>, now: u64) -> bool {
+        let Some(hold) = self
+            .grant
+            .as_mut()
+            .and_then(|g| g.popup.as_mut())
+            .filter(|hold| hold.request == request && !hold.over)
+        else {
+            return false;
+        };
+        if let Some(window) = popup_hold::follows(hold.window, hold.typed, successor) {
+            hold.window = window;
+            return false;
+        }
+        self.release_popup(request, now)
     }
 
     /// The running loan could not be carried out. `finish` then reports it

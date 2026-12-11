@@ -28,6 +28,9 @@ impl<H> Displays<H> {
             .iter()
             .filter(|d| d.id != id && !self.same_session(id, d.id))
             .filter(|d| self.transit.display != Some(d.id))
+            // A display no session holds keeps no window from an agent: its
+            // windows are the user's (ADR 0017).
+            .filter(|d| !d.is_unheld())
             .any(|d| d.holds(target))
     }
 
