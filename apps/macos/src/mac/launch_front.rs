@@ -11,12 +11,15 @@
 //! or focus into a background app's text field brings up, gets the same
 //! give-back right after the action, and so does any app that comes to the
 //! front right after an agent's key, click or element action reached it,
-//! with a window that input opened or one on an Agent Display focused, as
+//! with a window that input opened, or its focused window on an Agent
+//! Display, as
 //! Finder does for Command-F (#466). The user's keys meanwhile count for
 //! the app they had in front (`meant`). The rules are in
 //! `agent_screen_model::launch_front` and `agent_screen_model::input_front`.
 
-use agent_screen_model::input_front::{self, AfterInput, FOCUS_SETTLES, INPUT_AFTER, Taken};
+use agent_screen_model::input_front::{
+    self, AfterInput, Brought, FOCUS_SETTLES, INPUT_AFTER, Taken,
+};
 use agent_screen_model::launch_front::{self, ACTIVATE_AFTER, GIVE_BACK, Guards};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -221,8 +224,8 @@ pub(crate) fn meant(pid: i32, at: Instant) -> Option<i32> {
 /// Who gets the front back from `pid`, which came to the front at
 /// `activated_at` after the agent's input to it at `input_at`
 /// (`input_front::give_back_after_input`). Waits up to
-/// `input_front::FOCUS_SETTLES` for the app's focused window to be the
-/// input's doing. Blocking.
+/// `input_front::FOCUS_SETTLES` for the app's windows to show the input's
+/// doing. Blocking.
 fn decide_input(
     pid: i32,
     previous: Option<i32>,
@@ -255,17 +258,22 @@ fn decide_input(
             input_at: Some(input_at),
             activated_at,
             agents_window,
-            ours,
-            user_chose,
+            brought: if ours {
+                Some(Brought::Ours)
+            } else if user_chose {
+                Some(Brought::User)
+            } else {
+                None
+            },
         },
         Instant::now(),
     )
 }
 
-/// Whether `pid`'s focused window is the agent's input's doing
-/// (`input_front::agents_window`): new since the input began, or on an
-/// Agent Display. Looks until `FOCUS_SETTLES` after `activated_at`.
-/// Blocking.
+/// Whether `pid`'s windows show the agent's input brought it to the front
+/// (`input_front::agents_window`): one on screen that is new since the
+/// input began, or its focused window on an Agent Display. Looks until
+/// `FOCUS_SETTLES` after `activated_at`. Blocking.
 fn input_window(pid: i32, activated_at: Instant) -> bool {
     let Some((_, existed)) = last_input(pid, activated_at) else {
         return false;
@@ -273,8 +281,14 @@ fn input_window(pid: i32, activated_at: Instant) -> bool {
     let mut focused = None;
     loop {
         focused = super::ax::focused_window_id(pid).or(focused);
+        let windows: Vec<u32> = super::cg::on_screen_windows()
+            .into_iter()
+            .filter(|w| w.target.pid == pid && w.layer == 0)
+            .map(|w| w.target.window_id)
+            .collect();
         if input_front::agents_window(
             focused,
+            &windows,
             |w| existed.contains(&w),
             super::input::on_agent_display,
         ) {
@@ -282,7 +296,7 @@ fn input_window(pid: i32, activated_at: Instant) -> bool {
         }
         if activated_at.elapsed() >= FOCUS_SETTLES {
             log::info!(
-                "launch: pid {pid} came to the front after an agent's input with window {focused:?}, which was there before and isn't on an Agent Display; it stays in front"
+                "launch: pid {pid} came to the front after an agent's input with windows {windows:?}, focused {focused:?}, all there before and off the Agent Displays; it stays in front"
             );
             return false;
         }
