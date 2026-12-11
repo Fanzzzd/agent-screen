@@ -314,15 +314,52 @@ pub fn paint_phone_frame(
     );
     // GPUI widens a content mask out to whole device pixels, which lets a
     // column of the padding show at the right edge; narrow it in first.
-    let s = window.scale_factor();
-    let (l, t) = (f32::from(fit.left()), f32::from(fit.top()));
-    let (r, b) = (f32::from(fit.right()), f32::from(fit.bottom()));
-    let (l, t) = ((l * s).ceil() / s, (t * s).ceil() / s);
-    let (r, b) = (((r * s).floor() / s).max(l), ((b * s).floor() / s).max(t));
-    let mask = Bounds::from_corners(point(px(l), px(t)), point(px(r), px(b)));
+    let mask = inner_pixels(window, fit);
     window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
         window.paint_surface(whole, frame.clone());
     });
+}
+
+/// `bounds` shrunk to whole device pixels.
+fn inner_pixels(window: &Window, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    let s = window.scale_factor();
+    let (l, t) = (f32::from(bounds.left()), f32::from(bounds.top()));
+    let (r, b) = (f32::from(bounds.right()), f32::from(bounds.bottom()));
+    let (l, t) = ((l * s).ceil() / s, (t * s).ceil() / s);
+    let (r, b) = (((r * s).floor() / s).max(l), ((b * s).floor() / s).max(t));
+    Bounds::from_corners(point(px(l), px(t)), point(px(r), px(b)))
+}
+
+/// Paints the parts `rects` (`x, y, w, h` in the screenshot's pixels) of a
+/// screenshot `shot` of the whole screen over a phone's picture at `fit`:
+/// what iOS leaves out of the video stream, such as the passcode keypad.
+pub fn paint_phone_overlay(
+    window: &mut Window,
+    fit: Bounds<Pixels>,
+    shot: &CVPixelBuffer,
+    rects: &[(f32, f32, f32, f32)],
+) {
+    let scale = f32::from(fit.size.width) / shot.get_width().max(1) as f32;
+    let whole = Bounds::new(
+        fit.origin,
+        gpui::size(
+            px(shot.get_width() as f32 * scale),
+            px(shot.get_height() as f32 * scale),
+        ),
+    );
+    for &(x, y, w, h) in rects {
+        let part = Bounds::new(
+            point(fit.origin.x + px(x * scale), fit.origin.y + px(y * scale)),
+            gpui::size(px(w * scale), px(h * scale)),
+        )
+        .intersect(&fit);
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: inner_pixels(window, part),
+            }),
+            |window| window.paint_surface(whole, shot.clone()),
+        );
+    }
 }
 
 /// The edge of one corner of an Apple continuous-curvature rounded

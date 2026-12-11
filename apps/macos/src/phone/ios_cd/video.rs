@@ -432,14 +432,20 @@ impl CdVideoStream {
             0,
             session_uuid,
         );
-        let audio_ans = display
-            .start_media_stream(audio_params)
-            .await
-            .map_err(|e| format!("start_media_stream(audio) failed: {e}"))?;
-        let audio_keys = audio_ans
-            .as_dictionary()
-            .map(|d| d.keys().cloned().collect())
-            .unwrap_or_default();
+        // During a phone or FaceTime call iOS refuses the screen's audio
+        // (CoreDeviceError 9022, "A phone or VoIP call is currently in
+        // progress"); try the picture without it.
+        let audio_keys = match display.start_media_stream(audio_params).await {
+            Ok(ans) => ans
+                .as_dictionary()
+                .map(|d| d.keys().cloned().collect())
+                .unwrap_or_default(),
+            Err(err) if super::session::is_media_busy(&err.to_string()) => {
+                log::debug!("ios_cd {udid}: a call is in progress; streaming without audio");
+                Vec::new()
+            }
+            Err(err) => return Err(format!("start_media_stream(audio) failed: {err}")),
+        };
 
         // Start video on display_id = 1 sharing the same session UUID.
         let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();

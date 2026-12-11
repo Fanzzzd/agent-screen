@@ -1580,6 +1580,17 @@ thread_local! {
 /// system shadow. The window takes them only over its content.
 pub fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
     window.setHasShadow(false);
+    // GPUI opens every window titled, its content under a hidden title bar.
+    // macOS draws a titled window's light rim along its top edge, which
+    // showed as a line across the top of the transparent margin. The app
+    // draws these windows' outline itself. A new style mask makes the
+    // window its own first responder, so GPUI's view, which takes the keys
+    // and holds the input context, is made first responder again.
+    let responder = window.firstResponder();
+    window.setStyleMask(window.styleMask() & !objc2_app_kit::NSWindowStyleMask::Titled);
+    if let Some(responder) = responder {
+        window.makeFirstResponder(Some(&responder));
+    }
     let first = MARGINS.with(|m| {
         let mut m = m.borrow_mut();
         m.push((window.retain(), margin));

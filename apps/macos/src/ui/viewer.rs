@@ -1876,12 +1876,23 @@ impl Viewer {
             .into_any_element(),
             Some(frame) if phone.info.available => {
                 let screen = phone.info.screen_size;
+                // What iOS leaves out of the stream on a locked phone (the
+                // passcode keypad), from a screenshot, over the picture.
+                let hidden = crate::phone::ios_cd::secure_overlay(&phone.info);
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window: &mut Window, _| {
                         if let Some(visible) = theme::phone_frame_size(&frame, screen) {
                             let c = content_rect(bounds, (visible.0 as f64, visible.1 as f64));
                             theme::paint_phone_frame(window, c, &frame, visible);
+                            if let Some(hidden) = &hidden {
+                                theme::paint_phone_overlay(
+                                    window,
+                                    c,
+                                    &hidden.shot.0,
+                                    &hidden.rects,
+                                );
+                            }
                         }
                     },
                 )
@@ -1890,7 +1901,9 @@ impl Viewer {
             }
             None if phone.info.available => {
                 let reconnect_id = phone.info.id.clone();
-                let show_unlock_hint = caps.unlock_hint;
+                // During a call the iPhone refuses its screen's stream.
+                let media_busy = crate::phone::ios_cd::media_busy(&phone.info);
+                let show_unlock_hint = caps.unlock_hint && !media_busy;
                 div()
                     .size_full()
                     .flex()
@@ -1910,7 +1923,14 @@ impl Viewer {
                             .text_size(px(12.))
                             .text_color(theme.secondary)
                             .text_center()
-                            .child(t("Connecting to phone…", "正在连接手机画面…")),
+                            .child(if media_busy {
+                                t(
+                                    "The iPhone’s microphone or camera is in use, as during a call. Its screen shows again once they are free.",
+                                    "iPhone 的麦克风或摄像头正在使用中（例如通话），空闲后画面自动恢复。",
+                                )
+                            } else {
+                                t("Connecting to phone…", "正在连接手机画面…")
+                            }),
                     )
                     .when(show_unlock_hint, |d| {
                         d.child(

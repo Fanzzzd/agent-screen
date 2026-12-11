@@ -2198,6 +2198,10 @@ pub fn input_context_current() -> bool {
 /// The input context of the Viewer's view, GPUI's.
 fn input_context(window: &NSWindow) -> Option<&objc2::runtime::AnyObject> {
     let view = window.firstResponder()?;
+    // A window as its own first responder has no input context.
+    if !objc2_foundation::NSObjectProtocol::respondsToSelector(&*view, objc2::sel!(inputContext)) {
+        return None;
+    }
     let context: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![&*view, inputContext] };
     unsafe { context.as_ref() }
 }

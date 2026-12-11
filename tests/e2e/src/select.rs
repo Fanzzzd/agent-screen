@@ -172,6 +172,7 @@ pub const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/give_list.rs", &[Viewer, Windows]),
     ("crates/model/src/glow.rs", &[InputQueue, InputMethod]),
     ("crates/model/src/held.rs", &[WindowAccess, Windows]),
+    ("crates/model/src/hidden.rs", &[Phones]),
     ("crates/model/src/ime.rs", &[InputMethod]),
     ("crates/model/src/inventory.rs", &[Settings]),
     ("crates/model/src/input_queue.rs", &[InputQueue]),

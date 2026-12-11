@@ -885,13 +885,22 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
                                  texture2d<float> y_texture
                                  [[texture(SurfaceInputIndex_YTexture)]],
                                  texture2d<float> cb_cr_texture
-                                 [[texture(SurfaceInputIndex_CbCrTexture)]]) {
+                                 [[texture(SurfaceInputIndex_CbCrTexture)]],
+                                 constant uint *bt709
+                                 [[buffer(SurfaceInputIndex_Bt709)]]) {
   constexpr sampler texture_sampler(mag_filter::linear, min_filter::linear);
-  const float4x4 ycbcrToRGBTransform =
+  // Full-range YCbCr to RGB, BT.601 unless the buffer is tagged BT.709.
+  const float4x4 bt601ToRGB =
       float4x4(float4(+1.0000f, +1.0000f, +1.0000f, +0.0000f),
                float4(+0.0000f, -0.3441f, +1.7720f, +0.0000f),
                float4(+1.4020f, -0.7141f, +0.0000f, +0.0000f),
                float4(-0.7010f, +0.5291f, -0.8860f, +1.0000f));
+  const float4x4 bt709ToRGB =
+      float4x4(float4(+1.0000f, +1.0000f, +1.0000f, +0.0000f),
+               float4(+0.0000f, -0.1873f, +1.8556f, +0.0000f),
+               float4(+1.5748f, -0.4681f, +0.0000f, +0.0000f),
+               float4(-0.7874f, +0.3277f, -0.9278f, +1.0000f));
+  const float4x4 ycbcrToRGBTransform = *bt709 != 0 ? bt709ToRGB : bt601ToRGB;
   float4 ycbcr = float4(
       y_texture.sample(texture_sampler, input.texture_position).r,
       cb_cr_texture.sample(texture_sampler, input.texture_position).rg, 1.0);

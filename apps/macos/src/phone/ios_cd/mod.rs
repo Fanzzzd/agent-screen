@@ -11,6 +11,7 @@
 pub(crate) mod ddi;
 pub(crate) mod input;
 pub(crate) mod pair;
+pub(crate) mod secure;
 pub(crate) mod session;
 pub(crate) mod video;
 
@@ -66,6 +67,22 @@ fn end_prepare(udid: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(udid);
+}
+
+/// What `info`'s stream leaves out while the phone is locked (the passcode
+/// keypad), to paint over its picture; `None` for other routes.
+pub(crate) fn secure_overlay(info: &PhoneInfo) -> Option<std::sync::Arc<secure::SecureOverlay>> {
+    if info.route != PhoneRoute::IosCoreDevice {
+        return None;
+    }
+    session::get(&info.serial)?.secure_overlay()
+}
+
+/// Whether `info`'s iPhone refuses its screen's stream because its
+/// microphone or camera is in use, as during a call.
+pub(crate) fn media_busy(info: &PhoneInfo) -> bool {
+    info.route == PhoneRoute::IosCoreDevice
+        && session::get(&info.serial).is_some_and(|h| h.media_busy())
 }
 
 /// Whether `udid`'s CoreDevice session has mounted DDI + verified RSD services.

@@ -8,5 +8,6 @@
 mod dispatcher;
 mod metal_atlas;
 pub mod metal_renderer;
+mod ycbcr;
 
 pub use dispatcher::{AppleActivity, AppleDispatcher};

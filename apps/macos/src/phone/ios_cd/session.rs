@@ -6,7 +6,9 @@
 use super::ddi::{self, DdiOpError};
 use super::input::CdInput;
 use super::pair::{self, DevModeStatus};
+use super::secure::{self, SecureOverlay};
 use super::video::{CdVideoStream, FrameCallback, VideoStats};
+use crate::phone::stream::SendPixelBuffer;
 use agent_screen_model::ios_coredevice::{
     CdFailure, CdStage, DDI_BUILD, LEASE_IDLE_TIMEOUT, UsbChange, is_ddi_version_acceptable,
     missing_required_services, usb_change,
@@ -32,6 +34,44 @@ const SCROLL_TICK_INTERVAL: Duration = Duration::from_millis(50);
 const DEFAULT_DIMS: (u32, u32) = (1179, 2556);
 /// Least time between two reconnects discovery starts after a USB loss.
 const RECONNECT_GAP: Duration = Duration::from_secs(8);
+/// How often the session looks, while the Viewer shows the phone, whether
+/// the locked phone's picture changed and needs a new screenshot.
+const SECURE_TICK: Duration = Duration::from_millis(250);
+/// How often it asks lockdown whether the phone is locked.
+const LOCK_CHECK_GAP: Duration = Duration::from_secs(1);
+/// The least time between two screenshots: each is a 9 MB PNG on the
+/// tunnel the taps use (iOS 27 refuses JPEG). Short, since the passcode
+/// page goes back to the Lock Screen after about 8 s, and a screenshot
+/// taken while it still slides up is thrown away.
+const SECURE_SHOT_GAP: Duration = Duration::from_secs(1);
+/// How often the Viewer's stream is tried again while the phone's
+/// microphone or camera is in use.
+const MEDIA_BUSY_RETRY: Duration = Duration::from_secs(3);
+/// How long the phone gets to start its display stream; under the stream
+/// layer's own wait for the Viewer, so the session gives up first.
+const VIDEO_START_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// The phone refused its screen's stream (CoreDeviceError 9022): its
+/// microphone or camera is in use, as during a phone or FaceTime call.
+pub(crate) fn is_media_busy(err: &str) -> bool {
+    err.contains("Integer(9022)")
+}
+
+/// What the secure check knows between ticks.
+#[derive(Default)]
+struct SecureWatch {
+    locked: bool,
+    lock_checked: Option<Instant>,
+    /// The stream's luma grid when the last screenshot was compared.
+    reference: Option<Vec<u8>>,
+    /// The stream's luma grid at the last tick, to wait for it to settle.
+    last_grid: Option<Vec<u8>>,
+    shot_at: Option<Instant>,
+    /// The last overlay found and the stream's grid it was found on: the
+    /// passcode page looks the same each time it slides up, so it shows
+    /// again at once, with no new screenshot.
+    cached: Option<(Vec<u8>, Arc<SecureOverlay>)>,
+}
 
 /// The phone backends' shared Tokio runtime. Handle calls and debug ops run on it;
 /// each session actor keeps its own single-threaded `LocalSet` thread because
@@ -192,6 +232,12 @@ struct TelemetryInner {
     usb_device_id: Option<u32>,
     /// When discovery last asked the actor to reconnect after a replug.
     last_reconnect: Option<Instant>,
+    /// What the stream leaves out while the phone is locked (the passcode
+    /// keypad), from the last screenshot.
+    secure: Option<Arc<SecureOverlay>>,
+    /// The phone refuses its screen's stream while its microphone or camera
+    /// is in use.
+    media_busy: bool,
     changed: Option<ChangedCallback>,
 }
 
@@ -211,6 +257,8 @@ impl SharedTelemetry {
                 screen_dims: None,
                 usb_device_id: None,
                 last_reconnect: None,
+                secure: None,
+                media_busy: false,
                 changed: None,
             })),
         }
@@ -287,6 +335,48 @@ impl SharedTelemetry {
                 .unwrap_or_else(|e| e.into_inner())
                 .screen_dims = Some(dims);
         }
+    }
+
+    /// Replace the secure overlay; tells the UI when one appears or goes.
+    fn set_secure(&self, next: Option<Arc<SecureOverlay>>) {
+        let cb = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let flipped = g.secure.is_some() != next.is_some();
+            g.secure = next;
+            flipped.then(|| g.changed.clone()).flatten()
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// Mark whether the phone refuses its stream while its microphone or
+    /// camera is in use; tells the UI when that changes.
+    fn set_media_busy(&self, busy: bool) {
+        let cb = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let flipped = g.media_busy != busy;
+            g.media_busy = busy;
+            flipped.then(|| g.changed.clone()).flatten()
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn media_busy(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .media_busy
+    }
+
+    fn secure(&self) -> Option<Arc<SecureOverlay>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .secure
+            .clone()
     }
 
     fn set_usb_device_id(&self, id: Option<u32>) {
@@ -411,6 +501,8 @@ impl SharedTelemetry {
                 "p95Ms": (g.hid_p95_ms * 100.0).round() / 100.0,
             },
             "failure": failure,
+            "secureRegions": g.secure.as_ref().map_or(0, |o| o.rects.len()),
+            "mediaBusy": g.media_busy,
         })
     }
 }
@@ -545,6 +637,10 @@ impl CdSessionHandle {
             viewer_held: false,
             frame_cb: None,
             last_agent_action: None,
+            latest_frame: Arc::new(Mutex::new(None)),
+            secure_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            secure_watch: Arc::new(Mutex::new(SecureWatch::default())),
+            media_busy_at: None,
         };
         // Drive the actor inside a dedicated single-threaded `LocalSet` runtime so
         // `idevice`'s `#[allow(async_fn_in_trait)]` `IdeviceService::connect` futures
@@ -689,6 +785,17 @@ impl CdSessionHandle {
         self.telemetry.current_dims()
     }
 
+    /// What the stream leaves out while the phone is locked, if anything.
+    pub(crate) fn secure_overlay(&self) -> Option<Arc<SecureOverlay>> {
+        self.telemetry.secure()
+    }
+
+    /// Whether the phone refuses its stream because its microphone or
+    /// camera is in use.
+    pub(crate) fn media_busy(&self) -> bool {
+        self.telemetry.media_busy()
+    }
+
     /// Whether the session's stream is running (a lease is on).
     #[allow(dead_code)]
     pub(crate) fn lease_on(&self) -> bool {
@@ -820,12 +927,21 @@ struct CdSessionActor {
     viewer_held: bool,
     frame_cb: Option<FrameCallback>,
     last_agent_action: Option<Instant>,
+    /// The stream's latest frame, to compare screenshots with.
+    latest_frame: Arc<Mutex<Option<SendPixelBuffer>>>,
+    /// A secure check (lock state, screenshot, comparison) is running.
+    secure_busy: Arc<std::sync::atomic::AtomicBool>,
+    secure_watch: Arc<Mutex<SecureWatch>>,
+    /// When the stream was last refused for a busy microphone or camera.
+    media_busy_at: Option<Instant>,
 }
 
 impl CdSessionActor {
     async fn run(mut self) {
         let mut tick = tokio::time::interval(SCROLL_TICK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut secure_tick = tokio::time::interval(SECURE_TICK);
+        secure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -846,6 +962,11 @@ impl CdSessionActor {
 
                 _ = tick.tick() => {
                     self.handle_tick().await;
+                }
+
+                _ = secure_tick.tick() => {
+                    self.retry_media_busy().await;
+                    self.check_secure();
                 }
             }
         }
@@ -877,7 +998,7 @@ impl CdSessionActor {
                 self.viewer_held = held;
                 self.frame_cb = frame_cb.clone();
                 if let Some(ref video) = self.video {
-                    video.set_frame_callback(frame_cb);
+                    video.set_frame_callback(self.video_frame_cb());
                 }
                 let res = if held {
                     Box::pin(self.ensure_lease()).await
@@ -1236,30 +1357,68 @@ impl CdSessionActor {
         }
         Box::pin(self.ensure_prepared()).await?;
 
-        self.telemetry.set_lease(LeaseState::Starting);
-        self.telemetry
-            .set_state(SessionState::Preparing(CdStage::Starting));
+        // A retry while the microphone or camera is busy leaves the state
+        // alone, so the Viewer keeps saying why there is no picture.
+        if !self.telemetry.media_busy() {
+            self.telemetry.set_lease(LeaseState::Starting);
+            self.telemetry
+                .set_state(SessionState::Preparing(CdStage::Starting));
+        }
 
+        let frame_cb = self.video_frame_cb();
         let Some(tunnel) = self.tunnel.as_mut() else {
             return Err("CoreDevice tunnel unavailable".into());
         };
 
-        let video = match CdVideoStream::start(
-            &self.udid,
-            &mut tunnel.handle,
-            &mut tunnel.handshake,
-            &tunnel.host_ip,
-            &tunnel.peer_ip,
-            self.frame_cb.clone(),
+        // A phone that never answers would hold the actor, and every tap
+        // queued behind it, for good: give up, and the next try opens a
+        // fresh tunnel.
+        let started = tokio::time::timeout(
+            VIDEO_START_TIMEOUT,
+            CdVideoStream::start(
+                &self.udid,
+                &mut tunnel.handle,
+                &mut tunnel.handshake,
+                &tunnel.host_ip,
+                &tunnel.peer_ip,
+                frame_cb,
+            ),
         )
         .await
-        {
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "the phone's display stream did not start within {} s",
+                VIDEO_START_TIMEOUT.as_secs()
+            ))
+        });
+        let video = match started {
             Ok(v) => v,
+            Err(err) if is_media_busy(&err) => {
+                // Not a transport failure: the tunnel stays, and the stream
+                // is tried again (`retry_media_busy`) until the phone frees
+                // its microphone or camera.
+                if self.media_busy_at.is_none() {
+                    log::info!(
+                        "ios_cd {}: the phone's microphone or camera is in use; no stream until it is free",
+                        self.udid
+                    );
+                }
+                self.media_busy_at = Some(Instant::now());
+                self.telemetry.set_media_busy(true);
+                self.telemetry.set_lease(LeaseState::Off);
+                self.telemetry.set_state(SessionState::Ready);
+                return Err(
+                    "the iPhone's microphone or camera is in use (a phone or FaceTime call); its screen streams again when the call ends"
+                        .into(),
+                );
+            }
             Err(err) => {
                 self.fail_transport(err.clone()).await;
                 return Err(err);
             }
         };
+        self.media_busy_at = None;
+        self.telemetry.set_media_busy(false);
 
         let input =
             match CdInput::connect(&self.udid, &mut tunnel.handle, &mut tunnel.handshake).await {
@@ -1278,6 +1437,77 @@ impl CdSessionActor {
         self.telemetry.set_lease(LeaseState::On);
         self.telemetry.set_state(SessionState::Ready);
         Ok(())
+    }
+
+    /// While the Viewer is open and the phone refused its stream for a busy
+    /// microphone or camera, try the stream again every [`MEDIA_BUSY_RETRY`].
+    async fn retry_media_busy(&mut self) {
+        let due = self
+            .media_busy_at
+            .is_some_and(|t| t.elapsed() >= MEDIA_BUSY_RETRY);
+        if !due || !self.viewer_held || self.video.is_some() {
+            return;
+        }
+        if let Err(err) = Box::pin(self.ensure_lease()).await
+            && self.media_busy_at.is_none()
+        {
+            log::info!("ios_cd {}: stream retry failed: {err}", self.udid);
+        }
+    }
+
+    /// The Viewer's frame callback, keeping each frame as the latest too.
+    fn video_frame_cb(&self) -> Option<FrameCallback> {
+        let cb = self.frame_cb.clone()?;
+        let latest = self.latest_frame.clone();
+        Some(Arc::new(move |pb| {
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendPixelBuffer(pb.clone()));
+            cb(pb);
+        }))
+    }
+
+    /// While the Viewer streams a locked phone, show what iOS leaves out of
+    /// the stream (the passcode keypad) from a screenshot. A screenshot is
+    /// taken only when the locked phone's picture changed since the last
+    /// one, so taps on the keypad never queue behind one. Runs beside the
+    /// actor, on its own connections.
+    fn check_secure(&mut self) {
+        use std::sync::atomic::Ordering;
+        let streaming = self.viewer_held && self.video.is_some();
+        let Some(tunnel) = self.tunnel.as_ref().filter(|_| streaming) else {
+            *self.latest_frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut w = self.secure_watch.lock().unwrap_or_else(|e| e.into_inner());
+            // Keep the cached keypad for the next time the Viewer opens.
+            *w = SecureWatch {
+                cached: w.cached.take(),
+                ..SecureWatch::default()
+            };
+            drop(w);
+            self.telemetry.set_secure(None);
+            return;
+        };
+        if self.secure_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (udid, telemetry, latest, busy, watch) = (
+            self.udid.clone(),
+            self.telemetry.clone(),
+            self.latest_frame.clone(),
+            self.secure_busy.clone(),
+            self.secure_watch.clone(),
+        );
+        let (mut handle, mut handshake) = (tunnel.handle.clone(), tunnel.handshake.clone());
+        tokio::task::spawn_local(async move {
+            secure_step(
+                &udid,
+                &telemetry,
+                &latest,
+                &watch,
+                &mut handle,
+                &mut handshake,
+            )
+            .await;
+            busy.store(false, Ordering::Release);
+        });
     }
 
     async fn release_lease(&mut self) {
@@ -1464,4 +1694,156 @@ pub(crate) fn debug_all() -> Value {
         map.insert(udid, handle.debug_state());
     }
     Value::Object(map)
+}
+
+/// One look by [`CdSessionActor::check_secure`].
+async fn secure_step(
+    udid: &str,
+    telemetry: &SharedTelemetry,
+    latest: &Arc<Mutex<Option<SendPixelBuffer>>>,
+    watch: &Arc<Mutex<SecureWatch>>,
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+) {
+    let lock_due = watch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lock_checked
+        .is_none_or(|t| t.elapsed() >= LOCK_CHECK_GAP);
+    if lock_due {
+        let locked = match secure::is_locked(udid).await {
+            Ok(locked) => locked,
+            Err(err) => {
+                log::debug!("ios_cd {udid}: lock check failed: {err}");
+                false
+            }
+        };
+        let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
+        w.locked = locked;
+        w.lock_checked = Some(Instant::now());
+    }
+    let latest_frame = || {
+        latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| SendPixelBuffer(f.0.clone()))
+    };
+    let (locked, reference, shot_at) = {
+        let w = watch.lock().unwrap_or_else(|e| e.into_inner());
+        (w.locked, w.reference.clone(), w.shot_at)
+    };
+    if !locked {
+        let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
+        w.reference = None;
+        drop(w);
+        telemetry.set_secure(None);
+        return;
+    }
+    let Some(now) = latest_frame().and_then(|f| secure::luma_grid(&f.0)) else {
+        return;
+    };
+    let settled = {
+        let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
+        let settled = w
+            .last_grid
+            .as_ref()
+            .is_some_and(|last| !agent_screen_model::hidden::scene_changed(last, &now));
+        w.last_grid = Some(now.clone());
+        settled
+    };
+    if let Some(reference) = &reference
+        && !agent_screen_model::hidden::scene_changed(reference, &now)
+    {
+        return;
+    }
+    let cached = watch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cached
+        .clone()
+        .filter(|(grid, _)| !agent_screen_model::hidden::scene_changed(grid, &now));
+    if let Some((grid, overlay)) = cached {
+        log::debug!("ios_cd {udid}: secure overlay from cache");
+        watch.lock().unwrap_or_else(|e| e.into_inner()).reference = Some(grid);
+        telemetry.set_secure(Some(overlay));
+        return;
+    }
+    if reference.is_some() {
+        // The picture moved on: what the last screenshot found is stale.
+        telemetry.set_secure(None);
+    }
+    // A screenshot mid-animation, as the passcode page slides up, would
+    // put the keys where they no longer are.
+    if !settled || shot_at.is_some_and(|t| t.elapsed() < SECURE_SHOT_GAP) {
+        return;
+    }
+    watch.lock().unwrap_or_else(|e| e.into_inner()).shot_at = Some(Instant::now());
+    let Some(before) = latest_frame() else {
+        return;
+    };
+    let Some((overlay, frame)) = secure_shot(udid, handle, handshake, before, latest_frame).await
+    else {
+        return;
+    };
+    let after = secure::luma_grid(&frame.0);
+    if after
+        .as_ref()
+        .is_none_or(|after| agent_screen_model::hidden::scene_changed(&now, after))
+    {
+        // The picture changed while the screenshot was taken; look again.
+        log::debug!("ios_cd {udid}: secure screenshot discarded: the picture changed meanwhile");
+        return;
+    }
+    {
+        let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(grid), Some(overlay)) = (&after, &overlay) {
+            w.cached = Some((grid.clone(), overlay.clone()));
+        }
+        w.reference = after;
+    }
+    telemetry.set_secure(overlay);
+}
+
+/// A screenshot of the locked phone and what the stream lacks of it, with
+/// the stream frame it was compared with.
+async fn secure_shot(
+    udid: &str,
+    handle: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    before: SendPixelBuffer,
+    latest_frame: impl Fn() -> Option<SendPixelBuffer>,
+) -> Option<(Option<Arc<SecureOverlay>>, SendPixelBuffer)> {
+    let started = Instant::now();
+    // iOS 27 refuses `jpeg` ("Cannot initialize ScreenshotImageFormat from
+    // invalid String value jpeg"), so this is the full PNG.
+    let png = match super::input::take_screenshot(handle, handshake).await {
+        Ok(png) => png,
+        Err(err) => {
+            log::debug!("ios_cd {udid}: secure screenshot failed: {err}");
+            return None;
+        }
+    };
+    let shot_ms = started.elapsed().as_millis();
+    let frame = latest_frame()?;
+    let compared = tokio::task::spawn_blocking(move || {
+        // The whole wrappers, not their fields: only the wrapper is `Send`.
+        let (before, frame) = (before, frame);
+        let (shot, _, _) = crate::phone::frame::decode_to_pixel_buffer(&png, None).ok()?;
+        // Against the frames before and after the screenshot, so what moved
+        // meanwhile (a scrolling carrier name) is not taken for hidden.
+        let rects = secure::hidden_in(&before.0, &frame.0, &shot);
+        Some((SendPixelBuffer(shot), rects, frame))
+    })
+    .await
+    .ok()
+    .flatten();
+    let (shot, rects, frame) = compared?;
+    log::info!(
+        "ios_cd {udid}: locked; screenshot in {shot_ms} ms, {} hidden region(s), {} ms total",
+        rects.len(),
+        started.elapsed().as_millis()
+    );
+    let overlay = (!rects.is_empty()).then(|| Arc::new(SecureOverlay { shot, rects }));
+    Some((overlay, frame))
 }

@@ -1406,6 +1406,12 @@ impl MetalRenderer {
                 )
                 .unwrap();
 
+            let bt709 = u32::from(crate::ycbcr::is_bt709(surface.image_buffer.as_concrete_TypeRef() as _));
+            command_encoder.set_fragment_bytes(
+                SurfaceInputIndex::Bt709 as u64,
+                mem::size_of_val(&bt709) as u64,
+                &bt709 as *const u32 as *const _,
+            );
             command_encoder.set_vertex_bytes(
                 SurfaceInputIndex::TextureSize as u64,
                 mem::size_of_val(&texture_size) as u64,
@@ -1799,7 +1805,9 @@ enum SurfaceInputIndex {
     TextureSize = 3,
     YTexture = 4,
     CbCrTexture = 5,
+    Bt709 = 6,
 }
+
 
 #[repr(C)]
 enum PathRasterizationInputIndex {
