@@ -164,6 +164,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         "crates/model/src/card.rs",
         &[Takeover, WindowAccess, InputQueue],
     ),
+    ("crates/model/src/catch_workers.rs", &[Windows]),
     ("crates/model/src/claims.rs", &[Windows]),
     ("crates/model/src/connect_policy.rs", &[Displays]),
     ("crates/model/src/cursor_guard.rs", &[Displays, InputQueue]),
