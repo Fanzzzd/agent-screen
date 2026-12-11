@@ -2156,7 +2156,7 @@
 3 clippy::undocumented_unsafe_blocks apps/macos/src/mac/native/appearance.rs
 14 clippy::undocumented_unsafe_blocks apps/macos/src/mac/native/glow.rs
 8 clippy::undocumented_unsafe_blocks apps/macos/src/mac/native/mod.rs
-14 clippy::undocumented_unsafe_blocks apps/macos/src/mac/native/monitors.rs
+13 clippy::undocumented_unsafe_blocks apps/macos/src/mac/native/monitors.rs
 16 clippy::undocumented_unsafe_blocks apps/macos/src/mac/native/panels.rs
 13 clippy::undocumented_unsafe_blocks apps/macos/src/mac/native/status_menu.rs
 4 clippy::undocumented_unsafe_blocks apps/macos/src/mac/notify.rs

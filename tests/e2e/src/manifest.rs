@@ -422,6 +422,7 @@ pub const SCRIPTS: &[Script] = &[
     script("phonescreen", &[Phones, Takeover], Core, Hook, 0).hands_off(),
     script("phonesetup", &[Phones, Peek, Viewer], Core, Hook, 0).hands_off(),
     script("phoneviewer", &[Phones, Viewer], Core, Hook, 0).hands_off(),
+    script("panelfront", &[Windows, AgentInput], Full, Agent, 1).hands_off(),
     script("panelshadow", &[Peek, Viewer, Settings], Core, Hook, 0).hands_off(),
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
     script("viewerdrag", &[ViewerInput], Full, Hook, 2),
