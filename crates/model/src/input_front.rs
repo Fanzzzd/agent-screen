@@ -113,6 +113,9 @@ where
 /// the Shell handles late.
 pub const INPUT_KEPT: Duration = Duration::from_secs(10);
 
+/// Inputs to one app closer together than this keep one entry in `Inputs`.
+pub const INPUT_SPACING: Duration = Duration::from_millis(50);
+
 /// The agents' recent inputs to each app, a posted key or click or an
 /// element action, with the lists of windows there were before them, `W`.
 /// The agent may post more keys between the app's activation and the
@@ -166,7 +169,18 @@ where
         if let Some(list) = list {
             self.lists.push((pid, now, list));
         }
-        self.inputs.push((pid, now));
+        // `before` needs a run's first input only: a fast `type` posting a
+        // key every few ms keeps one entry per `INPUT_SPACING`, so the scans
+        // under the lock stay short.
+        let recent = self
+            .inputs
+            .iter()
+            .rev()
+            .find(|&&(p, _)| p == pid)
+            .is_some_and(|&(_, at)| at + INPUT_SPACING > now);
+        if !recent {
+            self.inputs.push((pid, now));
+        }
     }
 
     /// The input an activation of `pid` at `at` may be the doing of: the
@@ -471,6 +485,18 @@ mod tests {
             Some((ms(3_100), WITH_SEARCH)),
             "a later activation weighs the later list"
         );
+    }
+
+    #[test]
+    fn a_fast_run_of_inputs_keeps_one_entry_per_spacing() {
+        let mut inputs = Inputs::new();
+        inputs.note(FINDER, ms(0), Some(USERS));
+        for at in (5..1_000).step_by(5) {
+            inputs.note(FINDER, ms(at), None);
+        }
+        // One entry per 50 ms, the run's first still the one weighed.
+        assert_eq!(inputs.inputs.len(), 20);
+        assert_eq!(inputs.before(FINDER, ms(1_100)), Some((ms(0), USERS)));
     }
 
     #[test]

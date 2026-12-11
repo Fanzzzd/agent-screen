@@ -182,9 +182,10 @@ enum Why {
 /// WindowServer: call it off the main thread.
 pub(crate) fn note_input(pid: i32) {
     let now = Instant::now();
-    let list = lock(&INPUTS)
-        .needs_list(pid, now)
-        .then(|| Arc::new(super::cg::all_ids()));
+    // Not under the lock: WindowServer can be slow, and the main thread
+    // reads `INPUTS` on every activation.
+    let needs = lock(&INPUTS).needs_list(pid, now);
+    let list = needs.then(|| Arc::new(super::cg::all_ids()));
     lock(&INPUTS).note(pid, now, list);
 }
 
