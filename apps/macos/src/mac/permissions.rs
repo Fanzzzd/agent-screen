@@ -1,17 +1,18 @@
-//! Screen Recording and Accessibility: whether Agent Screen has them, asking
-//! for them, and the System Settings panes where the user turns them on.
+//! Screen Recording and Accessibility: whether Agent Screen has them and
+//! the System Settings panes where the user turns them on.
 //!
-//! macOS shows each permission's prompt only while the app has no entry in
-//! the list; after that the only way is the pane. The prompts never come up
-//! at launch: the setup window asks when the user clicks. On macOS 26 the
-//! Accessibility check at launch already adds an entry, switched off, but
-//! nothing adds a Screen Recording entry until the app asks: before that
-//! the Screen & System Audio Recording pane has no Agent Screen row.
+//! On macOS 26 a fresh install has no Screen Recording row in System Settings
+//! until the app is dragged in or requested. Rather than invoking macOS's
+//! separate permission consent prompts (`CGRequestScreenCaptureAccess` or
+//! `AXIsProcessTrustedWithOptions` with prompt), Agent Screen opens the
+//! System Settings pane directly with the floating drag helper (`assist`),
+//! which adds and enables the app in one drag without leaving macOS's alert
+//! and System Settings open together.
 
 use super::cg;
 use crate::i18n::t;
 pub use agent_screen_model::tcc_reset::{Script, Tools, reset_commands};
-use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+use objc2_core_graphics::CGPreflightScreenCaptureAccess;
 use std::ffi::{CString, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -23,7 +24,10 @@ pub enum Permission {
 }
 
 impl Permission {
-    pub const ALL: [Permission; 2] = [Permission::ScreenRecording, Permission::Accessibility];
+    /// Accessibility first (takes effect immediately with no modal sheet),
+    /// Screen Recording second (so macOS's "Quit & Reopen" sheet lands only
+    /// once both permissions are in place and never blocks Accessibility).
+    pub const ALL: [Permission; 2] = [Permission::Accessibility, Permission::ScreenRecording];
 
     /// The name System Settings uses.
     pub fn name(self) -> &'static str {
@@ -142,9 +146,9 @@ pub fn screen_recording_at_launch() -> bool {
     *AT_LAUNCH.get_or_init(|| CGPreflightScreenCaptureAccess())
 }
 
-/// Whether the permission's list in System Settings has an entry for
-/// Agent Screen, on or off. None when macOS doesn't say.
-pub fn listed(p: Permission) -> Option<bool> {
+/// Raw `TCCAccessPreflight` answer for `p`: 0 granted, 1 denied, 2 no entry
+/// yet. None when macOS doesn't expose the symbol.
+pub fn tcc_preflight_raw(p: Permission) -> Option<i32> {
     type Preflight = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
     static PREFLIGHT: OnceLock<Option<Preflight>> = OnceLock::new();
     let preflight = (*PREFLIGHT.get_or_init(|| unsafe {
@@ -158,39 +162,33 @@ pub fn listed(p: Permission) -> Option<bool> {
         (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, Preflight>(f))
     }))?;
     let service = objc2_core_foundation::CFString::from_str(p.service());
-    // 0 granted, 1 denied, 2 no entry yet.
-    let answer = unsafe { preflight(&*service as *const _ as *const c_void, std::ptr::null()) };
-    Some(answer != 2)
+    Some(unsafe { preflight(&*service as *const _ as *const c_void, std::ptr::null()) })
 }
 
-/// Ask for the permission: put Agent Screen in the permission's list, then
-/// open its pane. Only asking adds the entry: a pane opened before it, as
-/// by a user who went to System Settings alone, has no Agent Screen row.
-/// macOS shows its prompt, or on macOS 26 opens the pane itself, only the
-/// first time; asking again is harmless, so it asks whatever `listed`
-/// says, which can be wrong or unknown.
-pub fn request(p: Permission) {
-    let before = listed(p);
-    match p {
-        Permission::ScreenRecording => {
-            CGRequestScreenCaptureAccess();
-        }
-        Permission::Accessibility => super::ax::request_trust(),
-    }
-    log::info!(
-        "{p:?}: asked macOS; in the list before: {before:?}, after: {:?}",
-        listed(p)
-    );
-    open_pane(p);
-}
-
+/// Open the System Settings pane for `p`, without showing macOS's separate
+/// permission request alert.
 pub fn open_pane(p: Permission) {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg(format!(
-            "x-apple.systempreferences:com.apple.preference.security?{}",
-            p.anchor()
-        ))
-        .spawn();
+    open_settings_url(&format!(
+        "x-apple.systempreferences:com.apple.preference.security?{}",
+        p.anchor()
+    ));
+}
+
+/// Open a System Settings deep-link URL via `NSWorkspace` (no subprocess)
+/// and bring an already-running, hidden or background System Settings
+/// instance forward.
+pub fn open_settings_url(url_str: &str) {
+    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+    use objc2_foundation::{NSString, NSURL};
+    for app in NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+        "com.apple.systempreferences",
+    )) {
+        app.unhide();
+        app.activateWithOptions(NSApplicationActivationOptions::empty());
+    }
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(url_str)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
 }
 
 /// Start a fresh copy of the app once this one has quit, then quit.
@@ -299,8 +297,21 @@ pub fn spawn_reset(script: &Script) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Clear the instance's `PermissionsSeen` history so post-reset setup opens
+/// cleanly without flagging freshly reset permissions as stale.
+fn clear_permissions_seen() {
+    let _ = crate::state::store().put(&agent_screen_store::records::PermissionsSeen::default());
+}
+
+/// Start `script` and clear `PermissionsSeen` once it has been spawned.
+pub fn spawn_reset_and_clear(script: &Script) -> Result<(), String> {
+    spawn_reset(script)?;
+    clear_permissions_seen();
+    Ok(())
+}
+
 /// Reset Permissions: start the helper; the caller then quits, which
 /// ends every Agent Display.
 pub fn reset_and_relaunch() -> Result<(), String> {
-    spawn_reset(&reset_script()?)
+    spawn_reset_and_clear(&reset_script()?)
 }

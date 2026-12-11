@@ -16,7 +16,10 @@ pub(crate) enum SetupTone {
     Neutral,
     Secondary,
     Warning,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the Viewer paints it, but no setup plan uses it yet"
+    )]
     Error,
 }
 
@@ -28,7 +31,10 @@ pub(crate) enum SetupAction {
     RestartAdb,
     RemoveEndpoint,
     RetryEndpoint,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the Viewer handles it, but no setup plan offers it yet"
+    )]
     OpenCameraSettings,
     AskTrust,
     RevealDeveloperMode,
@@ -880,7 +886,6 @@ pub(crate) fn preview_plan(code: &str) -> Option<SetupPlan> {
 /// Legacy placeholder for `IosUsbPending` / `IosCoreDevice` phones whose live
 /// session has no stage yet; kept until the driver calls
 /// [`plan_for_coredevice_stage`] directly.
-#[allow(dead_code)]
 pub(crate) fn plan_for_coredevice_stub(info: &PhoneInfo, retrying: bool) -> Option<SetupPlan> {
     if info.available {
         return None;

@@ -1,6 +1,9 @@
 //! What the pipe tests share: a home directory with a socket that plays the
 //! app, and the app's v1 handler, in process.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration-test fixture helpers are only partially used by each test binary"
+)]
 
 use agent_screen_mcp::AppLink;
 use agent_screen_mcp::endpoint::{Reader, Writer};

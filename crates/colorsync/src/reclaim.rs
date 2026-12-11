@@ -192,6 +192,10 @@ fn read() -> Result<(plist::Value, Stamp, u32, u32, u32), String> {
     let mut file = open_no_follow(REGISTRY, libc::O_RDONLY, 0)?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
+    #[expect(
+        clippy::verbose_file_reads,
+        reason = "reads metadata and contents from the same opened fd to avoid TOCTOU"
+    )]
     file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     let value =
         plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
@@ -222,10 +226,14 @@ fn write_over(
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut name))
         .map_err(|e| e.to_string())?;
-    let temp = dir.join(format!(
-        ".agent-screen-{}",
-        name.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    ));
+    let hex = name
+        .iter()
+        .fold(String::with_capacity(name.len() * 2), |mut out, b| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+            out
+        });
+    let temp = dir.join(format!(".agent-screen-{hex}"));
     let temp = temp.to_str().unwrap().to_string();
     let mut file = open_no_follow(&temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
     let result = (|| {

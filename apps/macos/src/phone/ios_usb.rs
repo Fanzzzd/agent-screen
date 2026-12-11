@@ -684,7 +684,7 @@ pub(crate) fn start_installed_wda_managed(
         let task = tokio::spawn(async move {
             let service = XCUITestService::new(runner_provider);
             let mut listener = WdaBootstrapListener;
-            service.run(cfg, &mut listener, None).await
+            Box::pin(service.run(cfg, &mut listener, None)).await
         });
         let deadline = Instant::now() + readiness_timeout;
         loop {
@@ -1592,7 +1592,10 @@ fn wda_snapshot_limits_payload(mode: SnapshotMode) -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site passes each value it already holds"
+)]
 async fn set_wda_snapshot_mode(
     serial: &str,
     route: WdaRoute,
@@ -2564,7 +2567,6 @@ async fn wda_source(
         .ok_or_else(|| WdaHttpError::other("WDA source returned non-string value"))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn wda_tap(
     provider: &dyn IdeviceProvider,
     pool: Option<&HttpConnSlot>,
@@ -2603,7 +2605,6 @@ async fn wda_tap(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn wda_double_tap(
     provider: &dyn IdeviceProvider,
     pool: Option<&HttpConnSlot>,
@@ -2645,7 +2646,10 @@ async fn wda_double_tap(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site passes each value it already holds"
+)]
 async fn wda_touch_and_hold(
     provider: &dyn IdeviceProvider,
     pool: Option<&HttpConnSlot>,
@@ -2714,7 +2718,10 @@ fn wda_swipe_actions_payload(start: (f64, f64), end: (f64, f64), duration_ms: u6
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site passes each value it already holds"
+)]
 async fn wda_swipe(
     provider: &dyn IdeviceProvider,
     pool: Option<&HttpConnSlot>,

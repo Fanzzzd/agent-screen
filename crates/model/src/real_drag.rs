@@ -116,7 +116,7 @@ pub fn travel(from: (f64, f64), to: (f64, f64), drop: Rect) -> Vec<(f64, f64)> {
     // `to` lies on it: find where, between the press and the release.
     let (mut outside, mut inside) = (0.0, 1.0);
     for _ in 0..40 {
-        let mid = (outside + inside) / 2.0;
+        let mid = f64::midpoint(outside, inside);
         if drop.contains(at(mid)) {
             inside = mid;
         } else {

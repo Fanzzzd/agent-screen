@@ -1,0 +1,33 @@
+# Dependency updates, one grouped pull request per ecosystem a week.
+# Titles read `build: bump ...` to pass check-pr-title.sh.
+# A 7-day cooldown skips releases younger than a week, the window in which
+# most compromised crate and action releases have been caught and yanked.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+    # Major versions and the pinned GPUI revision move by hand.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      cargo:
+        patterns: ["*"]

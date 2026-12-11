@@ -314,7 +314,10 @@ fn strand(control: &Control, pid: u32, left: f64, top: f64) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "e2e takeover scenario helper takes display, window, and step inputs explicitly"
+)]
 fn round(
     control: &Control,
     id: u64,

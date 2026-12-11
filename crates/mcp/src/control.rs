@@ -133,6 +133,8 @@ pub struct Control {
     /// act_on_element's changes and wait_for_change, and whether its read
     /// stopped at the element budget.
     trees: std::sync::Mutex<HashMap<TreeKey, (String, bool)>>,
+    /// The App Notes each session was shown (ADR 0037).
+    notes_seen: crate::session::NotesSeen,
 }
 
 /// A window's tree in one read scope: display, window and scope.
@@ -228,6 +230,10 @@ impl Control {
 
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    pub fn notes_seen(&self) -> &crate::session::NotesSeen {
+        &self.notes_seen
     }
 
     /// Keep a window's latest tree, and whether its read was truncated;

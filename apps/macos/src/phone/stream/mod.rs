@@ -313,7 +313,6 @@ impl PhoneStreamNotice {
     /// notices offer `"Retry 60 FPS"` / `"重试 60 FPS"`; stream-unavailable
     /// notices without a Camera-TCC cause (including remote TCP iPhones that
     /// have no 60 FPS CoreMediaIO tier) offer `"Retry"` / `"重试"`.
-    #[allow(dead_code)]
     pub fn retry_label_en_zh(&self) -> (&'static str, &'static str) {
         if self.is_camera_permission() {
             ("Open Camera Settings", "打开相机设置")
@@ -332,7 +331,6 @@ impl PhoneStreamNotice {
     }
 
     /// Localized action button label for this notice via [`crate::i18n::t`].
-    #[allow(dead_code)]
     pub fn retry_label(&self) -> &'static str {
         let (en, zh) = self.retry_label_en_zh();
         crate::i18n::t(en, zh)
@@ -1439,7 +1437,10 @@ fn check_entry_valid(
     .unwrap_or(ValidCheck::Gone)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site passes each value it already holds"
+)]
 async fn open_tier_bg(
     tier: StreamTier,
     info: &PhoneInfo,
@@ -2102,7 +2103,7 @@ mod tests {
     #[test]
     fn supervisor_set_mode_false_reopens_current_tier_and_all_tiers_failed_combines_notice() {
         let opens = Arc::new(AtomicUsize::new(0));
-        let opens_in = opens.clone();
+        let opens_in = opens;
         let handles: Arc<Mutex<Vec<Arc<FakeTransportHandle>>>> = Arc::default();
         let handles_in = handles.clone();
 
@@ -2263,7 +2264,7 @@ mod tests {
             .prepare_retry(&id)
             .expect("active wants should schedule new supervisor");
         assert_eq!(new_gen, 2);
-        let entry = streams.entries.get(&id).unwrap();
+        let entry = &streams.entries[&id];
         assert_eq!(entry.generation, 2);
         assert_eq!(entry.recovery_seq, 1);
         assert!(entry.notice.is_none());
@@ -2277,19 +2278,19 @@ mod tests {
         // Transition available: true -> false clears latest + bumps epoch.
         let epoch_before = entry.latest.epoch();
         assert!(streams.apply_info_update(&sample_info(&id, PhoneRoute::IosWda, false)));
-        let entry = streams.entries.get(&id).unwrap();
+        let entry = &streams.entries[&id];
         assert!(entry.latest.epoch() > epoch_before);
         let seq_before_recovery = entry.recovery_seq;
 
         // Transition available: false -> true bumps recovery_seq.
         assert!(!streams.apply_info_update(&sample_info(&id, PhoneRoute::IosWda, true)));
-        let entry = streams.entries.get(&id).unwrap();
+        let entry = &streams.entries[&id];
         assert_eq!(entry.recovery_seq, seq_before_recovery + 1);
 
         // Empty wants: prepare_retry bumps generation without starting a supervisor.
         streams.entries.get_mut(&id).unwrap().wants.clear();
         assert!(streams.prepare_retry(&id).is_none());
-        let entry = streams.entries.get(&id).unwrap();
+        let entry = &streams.entries[&id];
         assert_eq!(entry.generation, 3);
         assert!(!entry.running);
     }

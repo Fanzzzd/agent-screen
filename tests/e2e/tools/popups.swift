@@ -8,6 +8,12 @@
 // which opens a menu of three items in a window of its own. A press on
 // anything else in the main window says `got=main`.
 //
+// The main window also has a "search" box, as a chat app's. A press on it
+// takes the keys and orders in a results pop-up under it, which closes as
+// the card does. Typed keys edit the query, and the results list it.
+// Return chooses the first result (`got=result-<query>`), Escape closes
+// the results.
+//
 //   POPUPS_CLOSE        when the card and the menu close by themselves:
 //                       resign-active (default) once the app is not the
 //                       front app, also when one opens while it is not;
@@ -25,7 +31,8 @@
 // SIGUSR1 closes the card and the menu (`closed=signal`), as when something
 // other than the agent closes them.
 //
-// The title says "popups card=0|1 menu=0|1 got=<item or main> closed=<why>".
+// The title says "popups card=0|1 menu=0|1 results=0|1 query=<query>
+// got=<item or main> closed=<why>".
 // It does not say whether the app is in front: a real click compares the
 // element under it before and after the window comes forward, and for this
 // window that element is the window, with its title.
@@ -45,6 +52,8 @@ let cardRect = NSRect(x: 120, y: 20, width: 240, height: 180)
 let moreRect = NSRect(x: 170, y: 10, width: 60, height: 30)
 let itemHeight: CGFloat = 30
 let menuSize = NSSize(width: 180, height: 3 * itemHeight)
+let searchRect = NSRect(x: 20, y: 230, width: 300, height: 30)
+let resultsRect = NSRect(x: 20, y: 262, width: 300, height: 96)
 
 func note(_ line: String) {
   guard let path = env["POPUPS_LOG"] else { return }
@@ -62,13 +71,16 @@ func frontmost() -> Bool {
 
 final class Pressed: NSView {
   var onPress: (NSPoint) -> Void = { _ in }
+  var onKey: (NSEvent) -> Void = { _ in }
   var paint: (NSRect) -> Void = { _ in }
   override var isFlipped: Bool { true }
+  override var acceptsFirstResponder: Bool { true }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func draw(_ dirty: NSRect) { paint(bounds) }
   override func mouseDown(with event: NSEvent) {
     onPress(convert(event.locationInWindow, from: nil))
   }
+  override func keyDown(with event: NSEvent) { onKey(event) }
 }
 
 /// A borderless pop-up that can be key and main, as an app's own card is.
@@ -87,6 +99,9 @@ final class App: NSObject, NSApplicationDelegate {
   var card: Popup!
   var menu: Popup?
   var cardOpen = false
+  var results: Popup?
+  var resultsFace: Pressed?
+  var query = ""
   var got = "none"
   var why = "none"
   var signals: DispatchSourceSignal?
@@ -101,10 +116,17 @@ final class App: NSObject, NSApplicationDelegate {
       NSColor.systemBlue.setFill(); NSBezierPath(ovalIn: avatarRect).fill()
       label("avatar", at: NSPoint(x: avatarRect.minX + 16, y: avatarRect.maxY + 6))
       label("main", at: NSPoint(x: 20, y: bounds.height - 40))
+      NSColor(white: 0.93, alpha: 1).setFill(); searchRect.fill()
+      label("search " + self.query, at: NSPoint(x: searchRect.minX + 8, y: searchRect.minY + 6))
     }
+    content.onKey = { [weak self] event in self?.typed(event) }
     content.onPress = { [weak self] at in
       guard let self else { return }
-      if avatarRect.contains(at) {
+      if searchRect.contains(at) {
+        note("press search x=\(Int(at.x)) y=\(Int(at.y))")
+        self.window.makeFirstResponder(self.window.contentView)
+        self.openResults()
+      } else if avatarRect.contains(at) {
         note("press avatar x=\(Int(at.x)) y=\(Int(at.y))")
         self.openCard()
       } else {
@@ -222,6 +244,64 @@ final class App: NSObject, NSApplicationDelegate {
     checkFront()
   }
 
+  func openResults() {
+    if results == nil {
+      let panel = Popup(
+        contentRect: screenFrame(resultsRect), styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered, defer: false)
+      panel.hasShadow = true
+      panel.hidesOnDeactivate = false
+      panel.isReleasedWhenClosed = false
+      let face = Pressed(frame: NSRect(origin: .zero, size: resultsRect.size))
+      face.paint = { [weak self] bounds in
+        NSColor(calibratedRed: 0.9, green: 1, blue: 0.9, alpha: 1).setFill(); bounds.fill()
+        let query = self?.query ?? ""
+        label(query.isEmpty ? "type to search" : "result-" + query, at: NSPoint(x: 12, y: 8), bold: true)
+      }
+      panel.contentView = face
+      results = panel
+      resultsFace = face
+    }
+    guard let panel = results else { return }
+    panel.setFrame(screenFrame(resultsRect), display: true)
+    panel.orderFront(nil)
+    if panel.parent == nil { window.addChildWindow(panel, ordered: .above) }
+    note("open results window=\(panel.windowNumber) front=\(frontmost() ? 1 : 0)")
+    update()
+    checkFront()
+  }
+
+  /// A key for the search box: it edits the query while the results are
+  /// open, Return chooses the first result and Escape closes them.
+  func typed(_ event: NSEvent) {
+    note("key code=\(event.keyCode) chars=\(event.characters ?? "") front=\(frontmost() ? 1 : 0)")
+    guard results?.isVisible == true else { return }
+    if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty { return }
+    switch event.keyCode {
+    case 36, 76:
+      got = query.isEmpty ? "none" : "result-" + query
+      closeResults(why: "chosen")
+    case 53:
+      closeResults(why: "escape")
+    case 51:
+      if !query.isEmpty { query.removeLast() }
+    default:
+      query += event.characters ?? ""
+    }
+    resultsFace?.needsDisplay = true
+    window.contentView?.needsDisplay = true
+    update()
+  }
+
+  func closeResults(why: String) {
+    guard let panel = results, panel.isVisible else { return }
+    self.why = why
+    note("close results why=\(why)")
+    window.removeChildWindow(panel)
+    panel.orderOut(nil)
+    update()
+  }
+
   func openMenu() {
     closeMenu(why: "reopen")
     var frame: NSRect
@@ -272,6 +352,7 @@ final class App: NSObject, NSApplicationDelegate {
 
   func closeAll(why: String) {
     closeMenu(why: why)
+    closeResults(why: why)
     if cardOpen {
       cardOpen = false
       self.why = why
@@ -284,7 +365,7 @@ final class App: NSObject, NSApplicationDelegate {
 
   func update() {
     window.title =
-      "popups card=\(cardOpen ? 1 : 0) menu=\(menu == nil ? 0 : 1) got=\(got) closed=\(why)"
+      "popups card=\(cardOpen ? 1 : 0) menu=\(menu == nil ? 0 : 1) results=\(results?.isVisible == true ? 1 : 0) query=\(query) got=\(got) closed=\(why)"
     guard let path = env["POPUPS_STATE"] else { return }
     let main = window.frame
     let top = main.maxY
@@ -302,7 +383,11 @@ final class App: NSObject, NSApplicationDelegate {
       "cardOpen": cardOpen,
       "cardWindow": card.windowNumber,
       "menuOpen": menu != nil,
+      "search": relative(screenFrame(searchRect)),
+      "resultsOpen": results?.isVisible == true,
+      "query": query,
     ]
+    if let results, results.isVisible { state["resultsWindow"] = results.windowNumber }
     if let menu {
       let f = menu.frame
       state["menu"] = relative(f)

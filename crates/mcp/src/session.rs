@@ -292,3 +292,60 @@ mod tests {
         assert_eq!(ids.len(), 100);
     }
 }
+
+/// The App Notes each session was shown (ADR 0037), by session key and
+/// bundle id, with a hash of the note's text: a note shows once per
+/// session, and again only after it changed.
+#[derive(Default)]
+pub struct NotesSeen(
+    std::sync::Mutex<std::collections::HashMap<String, std::collections::HashMap<String, u64>>>,
+);
+
+/// Sessions kept before the oldest are forgotten: one forgotten sees its
+/// notes once more.
+const NOTES_SEEN_SESSIONS: usize = 512;
+
+impl NotesSeen {
+    fn hash(text: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Whether `session` should be shown app `bundle`'s note `text` now,
+    /// marking it shown.
+    pub fn first(&self, session: &str, bundle: &str, text: &str) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() >= NOTES_SEEN_SESSIONS && !seen.contains_key(session) {
+            seen.clear();
+        }
+        let hash = Self::hash(text);
+        seen.entry(session.to_string())
+            .or_default()
+            .insert(bundle.to_ascii_lowercase(), hash)
+            != Some(hash)
+    }
+
+    /// Mark app `bundle`'s note `text` shown to `session`, as when it read
+    /// or wrote the note itself.
+    pub fn mark(&self, session: &str, bundle: &str, text: &str) {
+        self.first(session, bundle, text);
+    }
+}
+
+#[cfg(test)]
+mod notes_seen_tests {
+    use super::NotesSeen;
+
+    #[test]
+    fn a_note_shows_once_per_session_and_again_when_it_changes() {
+        let seen = NotesSeen::default();
+        assert!(seen.first("a", "com.tencent.WeWorkMac", "tip"));
+        assert!(!seen.first("a", "com.tencent.weworkmac", "tip"));
+        assert!(seen.first("b", "com.tencent.WeWorkMac", "tip"));
+        assert!(seen.first("a", "com.tencent.WeWorkMac", "tip 2"));
+        seen.mark("a", "com.apple.Safari", "x");
+        assert!(!seen.first("a", "com.apple.Safari", "x"));
+    }
+}

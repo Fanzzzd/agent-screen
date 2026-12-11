@@ -16,3 +16,6 @@ target/
 node_modules/
 .turbo/
 .wrangler/
+
+# Python bytecode from the .github/scripts checkers
+__pycache__/

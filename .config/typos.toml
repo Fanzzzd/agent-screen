@@ -1,0 +1,53 @@
+# Spellcheck policy enforced by `typos` (aligned with zed-industries/zed and astral-sh/uv).
+# Run: typos --config .config/typos.toml
+
+[files]
+ignore-files = true
+ignore-hidden = false
+extend-exclude = [
+    ".git/",
+    "vendor/",
+    "CHANGELOG.md",
+    "THIRD_PARTY_NOTICES.md",
+    "apps/website/public/",
+    # Intentional dropped-keystroke test fixtures (e.g. "Apartmet", "Hel", "abd").
+    "crates/model/src/typing.rs",
+    # Intentional truncated JSONC parser error fixture (`{"a": tru}`).
+    "crates/mcp/src/install/jsonc.rs",
+    # Local HTML prototype fixture.
+    "docs/prototypes/",
+]
+
+[default]
+extend-ignore-re = [
+    # Plural "PNGs" triggers a false split on "PN".
+    "PNGs",
+    # Intentional hyphenated compound ("mis-scan").
+    "mis-scan",
+    # Polish "nowe okno" (New Window) localization entry.
+    "nowe okno",
+    "Nowe okno",
+    # Mock dedicated WDA session id in phone unit tests ("ded-sid").
+    "ded-sid",
+]
+
+[default.extend-words]
+# Apple / macOS / Linux / OpenSSL domain terms.
+udid = "udid"
+UDID = "UDID"
+replayd = "replayd"
+EIS = "EIS"
+caf = "caf"
+passin = "passin"
+# E2E script name (`tests/e2e/src/bin/placeheld.rs`).
+placeheld = "placeheld"
+# Short coordinate / test-name abbreviations and snake_case possessives.
+iy = "iy"
+nd = "nd"
+rto = "rto"
+froms = "froms"
+signins = "signins"
+anothers = "anothers"
+entrys = "entrys"
+launchs = "launchs"
+processs = "processs"

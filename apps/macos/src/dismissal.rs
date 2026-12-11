@@ -220,6 +220,28 @@ pub fn give_back(target: WindowTarget, home: Option<&Home>, main_name: Option<&s
         }
         return true;
     }
+    // A window taken from an Agent Display no session holds, such as one
+    // the user made with Peek's +, goes back there while it still is one:
+    // the user put it there (ADR 0017). Claimed for that display, AeroSpace
+    // leaves it there.
+    if let Some(home) = home.filter(|h| !h.minimized)
+        && let Some(display) = unheld_home(home)
+    {
+        claims::claim(target.window_id, display);
+        if ax::set_frame(target, home.frame).is_ok()
+            && windows::physically_on_display(display, target)
+        {
+            log::info!(
+                "window {} went back to display {display}, which no session holds",
+                target.window_id
+            );
+            return true;
+        }
+        log::info!(
+            "window {} didn't go back to display {display}; it goes to the user's screen",
+            target.window_id
+        );
+    }
     // The window stays claimed until it is off every Agent Display.
     // AeroSpace leaves an unclaimed window its app keeps on one where it is,
     // and the user would never see it again.
@@ -375,6 +397,15 @@ fn user_stage_home(home: Option<&Home>) -> Option<(crate::model::DisplayId, &Hom
 #[cfg(not(debug_assertions))]
 fn user_stage_home(_: Option<&Home>) -> Option<(crate::model::DisplayId, &Home)> {
     None
+}
+
+/// The live Agent Display no session holds that the home's middle is on.
+/// Blocking.
+fn unheld_home(home: &Home) -> Option<crate::model::DisplayId> {
+    let mid = home.frame.mid();
+    cg::active_displays()
+        .into_iter()
+        .find(|&d| windows::is_unheld_display(d) && cg::display_bounds(d).contains(mid))
 }
 
 /// The stage, when the home's middle is on it.

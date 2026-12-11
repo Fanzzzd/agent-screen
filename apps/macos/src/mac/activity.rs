@@ -533,7 +533,7 @@ fn display_sleep_pids() -> BTreeSet<i32> {
     };
     let key = NSString::from_str("AssertType");
     let mut pids = BTreeSet::new();
-    for pid in dict.allKeys().iter() {
+    for pid in &dict.allKeys() {
         let Some(list) = dict.objectForKey(&pid) else {
             continue;
         };

@@ -1,11 +1,12 @@
 //! Agent Displays: where they park, what they wear, what keeps the Mac
 //! working well with them, and the Transit Display's experiment.
 
-use super::widgets::{self, Frame, Keyboard};
+use super::widgets::{self, Frame};
 use super::{Blocks, Setup};
 use crate::i18n::t;
 use crate::mac::aerospace::Ignoring;
 use crate::mac::native::{self, MenuAction, Native};
+use crate::ui::kit::{Keyboard, key_button};
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::Theme;
 use agent_screen_model::arrangement::{ParkChoice, ParkMode, ParkSetting, Side};
@@ -178,7 +179,7 @@ impl Setup {
                 "通用控制把另一台 Mac 链接在哪里",
             ))
             .action(
-                widgets::key_button(
+                key_button(
                     "setup-screens",
                     t("Show…", "查看…"),
                     None,
@@ -204,7 +205,7 @@ impl Setup {
             ),
             Choice::Custom => t("Your picture. Not in screenshots", "你选的图片，截图中不含"),
         };
-        let choose = widgets::key_button(
+        let choose = key_button(
             "setup-wallpaper",
             t("Choose…", "选择…"),
             None,
@@ -353,7 +354,7 @@ impl Setup {
             } else {
                 (t("Install…", "安装…"), false)
             };
-            widgets::key_button(
+            key_button(
                 "setup-colorsync",
                 label,
                 fix.then_some(theme.orange),
@@ -407,7 +408,7 @@ impl Setup {
 
     pub(super) fn aerospace_action(&self, theme: &Theme) -> AnyElement {
         if !self.pinned.is_empty() {
-            widgets::key_button(
+            key_button(
                 "setup-aerospace-config",
                 t("Open Config…", "打开配置…"),
                 Some(theme.orange),
@@ -418,7 +419,7 @@ impl Setup {
         } else if self.aerospace == Some(Ignoring::Yes) {
             widgets::done(t("On", "已开启"), theme)
         } else {
-            widgets::key_button(
+            key_button(
                 "setup-aerospace",
                 t("Set Up…", "配置…"),
                 super::aerospace_unset(self.aerospace).then_some(theme.orange),

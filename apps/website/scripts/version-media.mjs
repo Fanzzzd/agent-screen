@@ -85,6 +85,23 @@ function main() {
     );
     process.exit(1);
   }
+  const repoSkill = readFileSync(new URL("../../../skills/agent-screen/SKILL.md", import.meta.url), "utf8");
+  const webSkillPath = new URL("../public/SKILL.md", import.meta.url);
+  let webSkill = null;
+  try {
+    webSkill = readFileSync(webSkillPath, "utf8");
+  } catch {
+    webSkill = null;
+  }
+  if (webSkill !== repoSkill) {
+    if (check) {
+      console.error("public/SKILL.md does not match skills/agent-screen/SKILL.md. Run: node scripts/version-media.mjs");
+      process.exit(1);
+    } else {
+      writeFileSync(webSkillPath, repoSkill);
+      updated += 1;
+    }
+  }
   if (check) {
     if (stale.length) {
       console.error(`Stale ${names} versions in: ${stale.join(", ")}. Run: node scripts/version-media.mjs`);

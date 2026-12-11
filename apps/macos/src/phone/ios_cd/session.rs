@@ -133,7 +133,7 @@ pub(crate) struct TunnelConn {
     pub provider: UsbmuxdProvider,
     pub host_ip: String,
     pub peer_ip: String,
-    #[allow(dead_code)] // Useful for diagnostics.
+    #[expect(dead_code, reason = "kept from the RSD handshake for diagnostics")]
     pub rsd_port: u16,
     pub handle: AdapterHandle,
     pub handshake: RsdHandshake,
@@ -178,7 +178,7 @@ pub(crate) async fn open_tunnel(udid: &str) -> Result<TunnelConn, DdiOpError> {
         .connect_to_service_port(info.server_rsd_port)
         .await
         .map_err(map_tunnel_err)?;
-    let handshake = RsdHandshake::new(rsd_stream)
+    let handshake = Box::pin(RsdHandshake::new(rsd_stream))
         .await
         .map_err(map_tunnel_err)?;
 
@@ -449,10 +449,6 @@ impl SharedTelemetry {
             .unwrap_or_else(|e| e.into_inner())
             .state
             .clone()
-    }
-
-    fn lease(&self) -> LeaseState {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).lease
     }
 
     fn is_first_download(&self) -> bool {
@@ -796,12 +792,6 @@ impl CdSessionHandle {
         self.telemetry.media_busy()
     }
 
-    /// Whether the session's stream is running (a lease is on).
-    #[allow(dead_code)]
-    pub(crate) fn lease_on(&self) -> bool {
-        self.telemetry.lease() == LeaseState::On
-    }
-
     /// True while a first-time DDI download is part of the current preparation run.
     pub(crate) fn is_first_download(&self) -> bool {
         self.telemetry.is_first_download()
@@ -951,17 +941,17 @@ impl CdSessionActor {
                     let Some(cmd) = cmd else {
                         break;
                     };
-                    if self.handle_cmd(cmd).await {
+                    if Box::pin(self.handle_cmd(cmd)).await {
                         break;
                     }
                 }
 
                 _ = self.move_notify.notified() => {
-                    self.flush_pending_move().await;
+                    Box::pin(self.flush_pending_move()).await;
                 }
 
                 _ = tick.tick() => {
-                    self.handle_tick().await;
+                    Box::pin(self.handle_tick()).await;
                 }
 
                 _ = secure_tick.tick() => {
@@ -971,7 +961,7 @@ impl CdSessionActor {
             }
         }
 
-        self.teardown_all().await;
+        Box::pin(self.teardown_all()).await;
     }
 
     async fn handle_cmd(&mut self, cmd: SessionCmd) -> bool {
@@ -1005,7 +995,7 @@ impl CdSessionActor {
                 } else {
                     if let Some(ref mut input) = self.input {
                         let dims = self.telemetry.current_dims();
-                        if let Err(err) = input.release_active_touches(dims).await {
+                        if let Err(err) = Box::pin(input.release_active_touches(dims)).await {
                             log::debug!(
                                 "ios_cd {}: release_active_touches on viewer close failed: {err}",
                                 self.udid
@@ -1016,7 +1006,7 @@ impl CdSessionActor {
                         .last_agent_action
                         .is_none_or(|t| t.elapsed() >= LEASE_IDLE_TIMEOUT)
                     {
-                        self.release_lease().await;
+                        Box::pin(self.release_lease()).await;
                     }
                     Ok(())
                 };
@@ -1025,26 +1015,26 @@ impl CdSessionActor {
             SessionCmd::PointerDown { pt, size, reply } => {
                 // Discard any stale move queued before this new press.
                 *self.pending_move.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let res = self.run_hid_action(HidAction::Down(pt, size)).await;
+                let res = Box::pin(self.run_hid_action(HidAction::Down(pt, size))).await;
                 send_reply(reply, res);
             }
             SessionCmd::PointerUp { pt, size, reply } => {
                 // Flush the latest move before lifting so fast drags land at their endpoint.
-                self.flush_pending_move().await;
-                let res = self.run_hid_action(HidAction::Up(pt, size)).await;
+                Box::pin(self.flush_pending_move()).await;
+                let res = Box::pin(self.run_hid_action(HidAction::Up(pt, size))).await;
                 send_reply(reply, res);
             }
             SessionCmd::Wheel { event, reply } => {
                 let now = monotonic_now();
-                let res = self.run_hid_action(HidAction::Wheel(event, now)).await;
+                let res = Box::pin(self.run_hid_action(HidAction::Wheel(event, now))).await;
                 send_reply(reply, res);
             }
             SessionCmd::Tap { pt, size, reply } => {
-                let res = self.run_hid_action(HidAction::Tap(pt, size)).await;
+                let res = Box::pin(self.run_hid_action(HidAction::Tap(pt, size))).await;
                 send_reply(reply, res);
             }
             SessionCmd::DoubleTap { pt, size, reply } => {
-                let res = self.run_hid_action(HidAction::DoubleTap(pt, size)).await;
+                let res = Box::pin(self.run_hid_action(HidAction::DoubleTap(pt, size))).await;
                 send_reply(reply, res);
             }
             SessionCmd::LongPress {
@@ -1053,9 +1043,9 @@ impl CdSessionActor {
                 duration_ms,
                 reply,
             } => {
-                let res = self
-                    .run_hid_action(HidAction::LongPress(pt, size, duration_ms))
-                    .await;
+                let res =
+                    Box::pin(self.run_hid_action(HidAction::LongPress(pt, size, duration_ms)))
+                        .await;
                 send_reply(reply, res);
             }
             SessionCmd::Drag {
@@ -1065,21 +1055,21 @@ impl CdSessionActor {
                 duration_ms,
                 reply,
             } => {
-                let res = self
-                    .run_hid_action(HidAction::Drag(from, to, size, duration_ms))
-                    .await;
+                let res =
+                    Box::pin(self.run_hid_action(HidAction::Drag(from, to, size, duration_ms)))
+                        .await;
                 send_reply(reply, res);
             }
             SessionCmd::PressKey { key, size, reply } => {
-                let res = self.run_hid_action(HidAction::Key(key, size)).await;
+                let res = Box::pin(self.run_hid_action(HidAction::Key(key, size))).await;
                 send_reply(reply, res);
             }
             SessionCmd::TypeText { text, reply } => {
-                let res = self.handle_type_text(&text).await;
+                let res = Box::pin(self.handle_type_text(&text)).await;
                 send_reply(reply, res);
             }
             SessionCmd::CapturePng { reply } => {
-                let res = self.handle_capture_png().await;
+                let res = Box::pin(self.handle_capture_png()).await;
                 send_reply(reply, res);
             }
             SessionCmd::Release { reply } => {
@@ -1087,7 +1077,7 @@ impl CdSessionActor {
                 self.viewer_held = false;
                 self.frame_cb = None;
                 self.last_agent_action = None;
-                self.release_lease().await;
+                Box::pin(self.release_lease()).await;
                 send_reply(reply, ());
             }
             SessionCmd::UsbChanged { present } => {
@@ -1095,7 +1085,7 @@ impl CdSessionActor {
             }
             SessionCmd::Shutdown { reply } => {
                 *self.pending_move.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.teardown_all().await;
+                Box::pin(self.teardown_all()).await;
                 send_reply(reply, ());
                 return true;
             }
@@ -1112,7 +1102,7 @@ impl CdSessionActor {
         let Some(mv) = next else {
             return;
         };
-        if let Err(err) = self.run_hid_action(HidAction::Move(mv.pt, mv.size)).await {
+        if let Err(err) = Box::pin(self.run_hid_action(HidAction::Move(mv.pt, mv.size))).await {
             log::warn!("ios_cd {}: pointer move failed: {err}", self.udid);
         }
     }
@@ -1122,11 +1112,11 @@ impl CdSessionActor {
             && input.has_active_scroll()
         {
             let dims = self.telemetry.current_dims();
-            let res = input.on_scroll_tick(monotonic_now(), dims).await;
+            let res = Box::pin(input.on_scroll_tick(monotonic_now(), dims)).await;
             self.telemetry.sync_hid(input);
             if let Err(err) = res {
                 log::warn!("ios_cd {}: scroll tick lift failed: {err}", self.udid);
-                self.fail_transport(err).await;
+                Box::pin(self.fail_transport(err)).await;
                 return;
             }
         }
@@ -1143,15 +1133,15 @@ impl CdSessionActor {
                 self.udid,
                 LEASE_IDLE_TIMEOUT.as_secs()
             );
-            self.release_lease().await;
+            Box::pin(self.release_lease()).await;
         }
     }
 
     async fn run_hid_action(&mut self, action: HidAction) -> Result<(), String> {
         let retryable = action.retryable();
-        let first = self.try_hid_action(action.clone()).await;
+        let first = Box::pin(self.try_hid_action(action.clone())).await;
         if first.is_err() && retryable && self.lost_but_attached().await {
-            return self.try_hid_action(action).await;
+            return Box::pin(self.try_hid_action(action)).await;
         }
         first
     }
@@ -1163,32 +1153,32 @@ impl CdSessionActor {
             return Err("CoreDevice HID client is not connected".into());
         };
         let res = match action {
-            HidAction::Down(pt, size) => input.touch_down(pt, size).await,
-            HidAction::Move(pt, size) => input.touch_move(pt, size).await,
-            HidAction::Up(pt, size) => input.touch_up(pt, size).await,
-            HidAction::Wheel(event, now) => input.on_wheel(event, now).await,
-            HidAction::Tap(pt, size) => input.tap(pt, size).await,
-            HidAction::DoubleTap(pt, size) => input.double_tap(pt, size).await,
+            HidAction::Down(pt, size) => Box::pin(input.touch_down(pt, size)).await,
+            HidAction::Move(pt, size) => Box::pin(input.touch_move(pt, size)).await,
+            HidAction::Up(pt, size) => Box::pin(input.touch_up(pt, size)).await,
+            HidAction::Wheel(event, now) => Box::pin(input.on_wheel(event, now)).await,
+            HidAction::Tap(pt, size) => Box::pin(input.tap(pt, size)).await,
+            HidAction::DoubleTap(pt, size) => Box::pin(input.double_tap(pt, size)).await,
             HidAction::LongPress(pt, size, duration_ms) => {
-                input.long_press(pt, size, duration_ms).await
+                Box::pin(input.long_press(pt, size, duration_ms)).await
             }
             HidAction::Drag(from, to, size, duration_ms) => {
-                input.drag(from, to, size, duration_ms).await
+                Box::pin(input.drag(from, to, size, duration_ms)).await
             }
-            HidAction::Key(key, size) => input.press_key(key, size).await,
+            HidAction::Key(key, size) => Box::pin(input.press_key(key, size)).await,
         };
         self.telemetry.sync_hid(input);
         if let Err(ref err) = res {
             log::warn!("ios_cd {}: HID send failed: {err}", self.udid);
-            self.fail_transport(err.clone()).await;
+            Box::pin(self.fail_transport(err.clone())).await;
         }
         res
     }
 
     async fn handle_type_text(&mut self, text: &str) -> Result<(), String> {
-        let first = self.try_type_text(text).await;
+        let first = Box::pin(self.try_type_text(text)).await;
         if first.is_err() && self.lost_but_attached().await {
-            return self.try_type_text(text).await;
+            return Box::pin(self.try_type_text(text)).await;
         }
         first
     }
@@ -1199,21 +1189,19 @@ impl CdSessionActor {
         let (Some(input), Some(tunnel)) = (self.input.as_mut(), self.tunnel.as_mut()) else {
             return Err("CoreDevice session is not ready for text input".into());
         };
-        let res = input
-            .type_text(&mut tunnel.handle, &mut tunnel.handshake, text)
-            .await;
+        let res = Box::pin(input.type_text(&mut tunnel.handle, &mut tunnel.handshake, text)).await;
         self.telemetry.sync_hid(input);
         if let Err(ref err) = res {
             log::warn!("ios_cd {}: pasteboard type_text failed: {err}", self.udid);
-            self.fail_transport(err.clone()).await;
+            Box::pin(self.fail_transport(err.clone())).await;
         }
         res
     }
 
     async fn handle_capture_png(&mut self) -> Result<Vec<u8>, String> {
-        let first = self.try_capture_png().await;
+        let first = Box::pin(self.try_capture_png()).await;
         if first.is_err() && self.lost_but_attached().await {
-            return self.try_capture_png().await;
+            return Box::pin(self.try_capture_png()).await;
         }
         first
     }
@@ -1224,7 +1212,11 @@ impl CdSessionActor {
         let Some(tunnel) = self.tunnel.as_mut() else {
             return Err("CoreDevice tunnel is not connected".into());
         };
-        let res = super::input::take_screenshot(&mut tunnel.handle, &mut tunnel.handshake).await;
+        let res = Box::pin(super::input::take_screenshot(
+            &mut tunnel.handle,
+            &mut tunnel.handshake,
+        ))
+        .await;
         match &res {
             Ok(png) => {
                 if let Some(dims) = png_ihdr_dims(png) {
@@ -1233,7 +1225,7 @@ impl CdSessionActor {
             }
             Err(err) => {
                 log::warn!("ios_cd {}: take_screenshot failed: {err}", self.udid);
-                self.fail_transport(err.clone()).await;
+                Box::pin(self.fail_transport(err.clone())).await;
             }
         }
         res
@@ -1280,7 +1272,7 @@ impl CdSessionActor {
         }
 
         if self.tunnel.is_none() {
-            match open_tunnel(&self.udid).await {
+            match Box::pin(open_tunnel(&self.udid)).await {
                 Ok(t) => self.set_tunnel(t),
                 Err(err) => return Err(self.apply_ddi_err(err)),
             }
@@ -1293,7 +1285,7 @@ impl CdSessionActor {
 
         let mount_res = {
             let tunnel = self.tunnel.as_mut().expect("tunnel opened above");
-            ddi::ensure_ddi_mounted(
+            Box::pin(ddi::ensure_ddi_mounted(
                 &self.udid,
                 &tunnel.provider,
                 &mut tunnel.handle,
@@ -1301,7 +1293,7 @@ impl CdSessionActor {
                 None,
                 false,
                 on_stage,
-            )
+            ))
             .await
         };
 
@@ -1319,7 +1311,7 @@ impl CdSessionActor {
         if report.installed_fresh {
             self.close_tunnel().await;
             tokio::time::sleep(FRESH_TUNNEL_DELAY).await;
-            match open_tunnel(&self.udid).await {
+            match Box::pin(open_tunnel(&self.udid)).await {
                 Ok(t) => self.set_tunnel(t),
                 Err(err) => return Err(self.apply_ddi_err(err)),
             }
@@ -1373,7 +1365,7 @@ impl CdSessionActor {
         // A phone that never answers would hold the actor, and every tap
         // queued behind it, for good: give up, and the next try opens a
         // fresh tunnel.
-        let started = tokio::time::timeout(
+        let started = Box::pin(tokio::time::timeout(
             VIDEO_START_TIMEOUT,
             CdVideoStream::start(
                 &self.udid,
@@ -1383,7 +1375,7 @@ impl CdSessionActor {
                 &tunnel.peer_ip,
                 frame_cb,
             ),
-        )
+        ))
         .await
         .unwrap_or_else(|_| {
             Err(format!(
@@ -1413,22 +1405,27 @@ impl CdSessionActor {
                 );
             }
             Err(err) => {
-                self.fail_transport(err.clone()).await;
+                Box::pin(self.fail_transport(err.clone())).await;
                 return Err(err);
             }
         };
         self.media_busy_at = None;
         self.telemetry.set_media_busy(false);
 
-        let input =
-            match CdInput::connect(&self.udid, &mut tunnel.handle, &mut tunnel.handshake).await {
-                Ok(i) => i,
-                Err(err) => {
-                    video.stop().await;
-                    self.fail_transport(err.clone()).await;
-                    return Err(err);
-                }
-            };
+        let input = match Box::pin(CdInput::connect(
+            &self.udid,
+            &mut tunnel.handle,
+            &mut tunnel.handshake,
+        ))
+        .await
+        {
+            Ok(i) => i,
+            Err(err) => {
+                Box::pin(video.stop()).await;
+                Box::pin(self.fail_transport(err.clone())).await;
+                return Err(err);
+            }
+        };
 
         self.telemetry.set_video_stats(Some(video.stats().clone()));
         self.telemetry.sync_hid(&input);
@@ -1497,14 +1494,14 @@ impl CdSessionActor {
         );
         let (mut handle, mut handshake) = (tunnel.handle.clone(), tunnel.handshake.clone());
         tokio::task::spawn_local(async move {
-            secure_step(
+            Box::pin(secure_step(
                 &udid,
                 &telemetry,
                 &latest,
                 &watch,
                 &mut handle,
                 &mut handshake,
-            )
+            ))
             .await;
             busy.store(false, Ordering::Release);
         });
@@ -1513,11 +1510,11 @@ impl CdSessionActor {
     async fn release_lease(&mut self) {
         let dims = self.telemetry.current_dims();
         if let Some(mut input) = self.input.take() {
-            input.shutdown(dims).await;
+            Box::pin(input.shutdown(dims)).await;
             self.telemetry.sync_hid(&input);
         }
         if let Some(video) = self.video.take() {
-            video.stop().await;
+            Box::pin(video.stop()).await;
         }
         self.telemetry.set_video_stats(None);
         self.telemetry.set_lease(LeaseState::Off);
@@ -1556,8 +1553,7 @@ impl CdSessionActor {
                 "ios_cd {}: USB attachment changed (present: {present}); dropping the old tunnel",
                 self.udid
             );
-            self.fail_transport("iPhone USB cable unplugged".into())
-                .await;
+            Box::pin(self.fail_transport("iPhone USB cable unplugged".into())).await;
         }
         if !present {
             return;
@@ -1574,13 +1570,13 @@ impl CdSessionActor {
     }
 
     async fn teardown_all(&mut self) {
-        self.release_lease().await;
+        Box::pin(self.release_lease()).await;
         self.close_tunnel().await;
         self.telemetry.set_state(SessionState::Idle);
     }
 
     async fn fail_transport(&mut self, detail: String) {
-        self.release_lease().await;
+        Box::pin(self.release_lease()).await;
         self.close_tunnel().await;
         self.telemetry
             .set_state(SessionState::Failed(CdFailure::UsbLost { detail }));
@@ -1782,7 +1778,8 @@ async fn secure_step(
     let Some(before) = latest_frame() else {
         return;
     };
-    let Some((overlay, frame)) = secure_shot(udid, handle, handshake, before, latest_frame).await
+    let Some((overlay, frame)) =
+        Box::pin(secure_shot(udid, handle, handshake, before, latest_frame)).await
     else {
         return;
     };
@@ -1817,7 +1814,7 @@ async fn secure_shot(
     let started = Instant::now();
     // iOS 27 refuses `jpeg` ("Cannot initialize ScreenshotImageFormat from
     // invalid String value jpeg"), so this is the full PNG.
-    let png = match super::input::take_screenshot(handle, handshake).await {
+    let png = match Box::pin(super::input::take_screenshot(handle, handshake)).await {
         Ok(png) => png,
         Err(err) => {
             log::debug!("ios_cd {udid}: secure screenshot failed: {err}");

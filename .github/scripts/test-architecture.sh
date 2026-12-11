@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Self-tests for check-architecture.py on synthetic repositories.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+check="$here/check-architecture.py"
+unset GITHUB_ACTIONS
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+failed=0
+
+expect() { # <name> <pass|fail> <cmd...>
+  local name="$1" want="$2"
+  shift 2
+  local got=pass
+  "$@" >/dev/null 2>&1 || got=fail
+  if [[ "$got" == "$want" ]]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name: want $want, got $got"
+    failed=1
+  fi
+}
+
+pkg() { # <name> <dep>...
+  local name="$1" deps="" sep=""
+  shift
+  for d in "$@"; do deps+="$sep{\"name\":\"$d\",\"kind\":null}"; sep=","; done
+  printf '{"name":"%s","dependencies":[%s]}' "$name" "$deps"
+}
+
+metadata() { # <package json>...
+  local IFS=,
+  printf '{"packages":[%s]}' "$*" > "$tmp/meta.json"
+}
+
+good_crates() {
+  metadata "$(pkg agent-screen-model futures serde_json)" \
+    "$(pkg agent-screen-store agent-screen-model)" \
+    "$(pkg agent-screen-mcp agent-screen-model agent-screen-store tokio)" \
+    "$(pkg agent-screen agent-screen-model gpui objc2)"
+}
+
+src="$tmp/apps/macos/src"
+mkdir -p "$src/mac" "$src/ui" "$src/control"
+printf 'use crate::model::X;\n// crate::ui::Comment is ignored\n' > "$src/mac/a.rs"
+printf 'use crate::{mac, control::server};\n' > "$src/ui/b.rs"
+: > "$tmp/r.txt"
+run() { "$check" --root "$tmp" --ratchet "$tmp/r.txt" --metadata "$tmp/meta.json" "$@"; }
+
+good_crates
+expect "allowed crate and module edges pass; comments ignored" pass run
+
+metadata "$(pkg agent-screen-model agent-screen-store)"
+expect "model depending on store fails" fail run
+metadata "$(pkg agent-screen-model rusqlite)"
+expect "model taking an unlisted dependency fails" fail run
+metadata "$(pkg agent-screen-store agent-screen-model objc2-app-kit)"
+expect "store depending on a macOS binding fails" fail run
+metadata "$(pkg agent-screen-new)"
+expect "a workspace crate without a rule fails" fail run
+good_crates
+
+printf 'use crate::{model, ui::kit};\n' > "$src/mac/c.rs"
+expect "mac naming ui inside a group import fails" fail run
+expect "--bootstrap records it" pass run --bootstrap
+grep -q '^1 mac->ui apps/macos/src/mac/c.rs$' "$tmp/r.txt" || { echo "FAIL bootstrap wrote $(cat "$tmp/r.txt")"; failed=1; }
+
+printf 'fn f() { crate::ui::show(); crate::core::get(); }\n' > "$src/mac/c.rs"
+expect "a second forbidden edge in a ratcheted file fails" fail run
+
+printf 'use crate::model;\n' > "$src/mac/c.rs"
+expect "a removed reference fails until tightened" fail run
+expect "--tighten drops it" pass run --tighten
+
+printf '1 mac->ui apps/macos/src/mac/c.rs\n' > "$tmp/base.txt"
+printf '1 mac->ui apps/macos/src/mac/c.rs\n1 mac->ui apps/macos/src/mac/d.rs\n' > "$tmp/r.txt"
+expect "adding an entry against the base fails" fail run --base-ratchet "$tmp/base.txt"
+
+exit "$failed"

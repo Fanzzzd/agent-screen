@@ -111,7 +111,7 @@ pub fn decide(made: &[i64], now: i64, began: i64, need: usize, limits: Limits) -
         return Verdict::Go;
     }
     // Room comes when enough of the oldest have left the window.
-    recent.sort();
+    recent.sort_unstable();
     let leaving = recent[recent.len() + need - limits.budget - 1];
     Verdict::Wait {
         secs: (leaving + WINDOW - now).max(1) as u64,

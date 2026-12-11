@@ -144,7 +144,7 @@ async fn settle_closing(cx: &mut AsyncApp) {
 /// `displayId`, the stage: a PNG of Agent Screen's windows on it, with
 /// the wallpaper behind them, once two captures `SETTLE_GAP` apart match.
 async fn snapshot(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
-    let id = p.int("displayId").unwrap_or(0) as DisplayId;
+    let id = p.require_int("displayId")? as DisplayId;
     if id == 0 || stage(cx)? != id {
         return Err(ControlError::invalid(
             "displayId must be the live stage display (debugShow stage)",

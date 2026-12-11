@@ -1,0 +1,37 @@
+# Clippy rules for `crates/model`: enforces that pure domain logic stays free
+# of OS, filesystem, process, and environment calls (AGENTS.md).
+# Note: Clippy does not merge parent clippy.toml files, so shared settings are
+# repeated here.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
+too-many-lines-threshold = 120
+too-many-arguments-threshold = 7
+cognitive-complexity-threshold = 25
+type-complexity-threshold = 250
+
+disallowed-types = [
+    { path = "std::fs::DirBuilder", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::DirEntry", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::File", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::OpenOptions", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::ReadDir", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::process::Command", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+]
+
+disallowed-methods = [
+    { path = "serde_json::from_reader", reason = "Use `serde_json::from_slice` or `serde_json::from_str` instead." },
+    { path = "std::fs::read", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::read_to_string", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::write", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::remove_file", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::remove_dir_all", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::create_dir", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::create_dir_all", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::fs::metadata", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::env::var", reason = "crates/model holds pure OS-free domain rules; pass values as parameters (AGENTS.md)" },
+    { path = "std::env::var_os", reason = "crates/model holds pure OS-free domain rules; pass values as parameters (AGENTS.md)" },
+    { path = "std::env::current_dir", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+]

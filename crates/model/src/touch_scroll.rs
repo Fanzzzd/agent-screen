@@ -80,12 +80,12 @@ fn clamp_point(x: f64, y: f64, bounds: (f64, f64, f64, f64)) -> (f64, f64) {
     let cx = if x.is_finite() {
         x.clamp(bounds.0, bounds.1)
     } else {
-        (bounds.0 + bounds.1) * 0.5
+        f64::midpoint(bounds.0, bounds.1)
     };
     let cy = if y.is_finite() {
         y.clamp(bounds.2, bounds.3)
     } else {
-        (bounds.2 + bounds.3) * 0.5
+        f64::midpoint(bounds.2, bounds.3)
     };
     (cx, cy)
 }

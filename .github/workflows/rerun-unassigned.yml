@@ -7,7 +7,7 @@
 # workflow_run uses this file from main, so a change here acts after merge.
 name: Rerun jobs no runner took
 
-on:
+on:  # zizmor: ignore[dangerous-triggers] reruns jobs by id through gh; never checks out or runs the triggering code
   workflow_run:
     workflows: [CI, Release]
     types: [completed]
@@ -25,6 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          persist-credentials: false
           sparse-checkout: .github/scripts
       - name: Rerun the jobs if no runner took them
         env:

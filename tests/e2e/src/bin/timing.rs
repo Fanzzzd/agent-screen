@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 
 fn report(what: &str, values: &[i64]) {
     let mut sorted = values.to_vec();
-    sorted.sort();
+    sorted.sort_unstable();
     let at = |q: f64| {
         let i = ((q * sorted.len() as f64).ceil() as usize).min(sorted.len());
         json!(i.checked_sub(1).and_then(|i| sorted.get(i)))

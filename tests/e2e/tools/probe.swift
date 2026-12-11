@@ -94,6 +94,11 @@ case "displays":
   var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
   CGGetActiveDisplayList(32, &ids, &n)
   print(ids[0..<Int(n)].filter { CGDisplayVendorNumber($0) == 0x5353 }.count)
+case "agentids":
+  // The ids of the active Agent Screen displays, one per line.
+  var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
+  CGGetActiveDisplayList(32, &ids, &n)
+  for id in ids[0..<Int(n)] where CGDisplayVendorNumber(id) == 0x5353 { print(id) }
 case "bounds":
   // The global bounds of display ID, in points: x y width height.
   let b = CGDisplayBounds(CGDirectDisplayID(UInt32(args[2])!))

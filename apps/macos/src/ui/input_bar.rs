@@ -7,7 +7,8 @@
 //! the Red Glow. Its Stop ends the grant as the card's does, or the
 //! borrow before its next key.
 
-use super::help_card::{self, Tone};
+use super::cards::help::queue::{Phase, queue_title, running_view};
+use super::kit::{self, Tone};
 use super::shell::{Shell, UNNAMED_CLIENT, shown_client, tell};
 use super::theme;
 use crate::core::Core;
@@ -116,17 +117,13 @@ impl Render for InputBar {
         let chord = t("⌃⌥⌘. to stop", "按 ⌃⌥⌘. 停止");
         let chip = core.input_queue.queue.mode_grant();
         let (title, how, clock, stops) = if core.input_queue.queue.grant().is_some() {
-            let view = help_card::running_view(core, None);
-            let title = help_card::queue_title(&view);
+            let view = running_view(core, None);
+            let title = queue_title(&view);
             let (how, clock) = match view.phase {
                 _ if mode == Mode::Yolo => (Some(chord), None),
-                help_card::Phase::Waiting { idle, limit, .. } => (
+                Phase::Waiting { idle, limit, .. } => (
                     None,
-                    Some(format!(
-                        "{} / {}",
-                        help_card::clock(idle),
-                        help_card::clock(limit)
-                    )),
+                    Some(format!("{} / {}", kit::clock(idle), kit::clock(limit))),
                 ),
                 _ => (Some(t("Move the mouse to stop", "动鼠标即可停止")), None),
             };
@@ -238,37 +235,37 @@ impl Render for InputBar {
                             div()
                                 .flex_none()
                                 .text_color(theme.secondary)
-                                .font_features(help_card::tabular())
+                                .font_features(kit::tabular())
                                 .child(clock),
                         )
                     })
                     .when(!matches!(stops, Stops::Nothing), |d| {
                         d.child(
-                            help_card::button(
-                                "input-bar-stop",
-                                t("Stop", "停止"),
-                                Tone::Stop,
-                                &theme,
-                            )
-                            .flex_none()
-                            .h(px(30.))
-                            .px(px(13.))
-                            .on_click(move |_, _, cx| match stops {
-                                Stops::Grant => tell(&stop, cx, |shell, cx| shell.revoke_input(cx)),
-                                Stops::Keyboard => {
-                                    stop_keyboard();
-                                    tell(&stop, cx, |shell, cx| {
-                                        shell.sync_glow(cx);
-                                    })
-                                }
-                                Stops::Autonomy => {
-                                    preview_keyboard(None);
-                                    tell(&stop, cx, |shell, cx| {
-                                        shell.stop_autonomy(crate::autonomy::Source::InputBar, cx)
-                                    })
-                                }
-                                Stops::Nothing => {}
-                            }),
+                            kit::button("input-bar-stop", t("Stop", "停止"), Tone::Stop, &theme)
+                                .flex_none()
+                                .h(px(30.))
+                                .px(px(13.))
+                                .on_click(move |_, _, cx| match stops {
+                                    Stops::Grant => {
+                                        tell(&stop, cx, |shell, cx| shell.revoke_input(cx))
+                                    }
+                                    Stops::Keyboard => {
+                                        stop_keyboard();
+                                        tell(&stop, cx, |shell, cx| {
+                                            shell.sync_glow(cx);
+                                        })
+                                    }
+                                    Stops::Autonomy => {
+                                        preview_keyboard(None);
+                                        tell(&stop, cx, |shell, cx| {
+                                            shell.stop_autonomy(
+                                                crate::autonomy::Source::InputBar,
+                                                cx,
+                                            )
+                                        })
+                                    }
+                                    Stops::Nothing => {}
+                                }),
                         )
                     })
                     .when(matches!(stops, Stops::Nothing), |d| d.pr(px(14.)))

@@ -350,7 +350,7 @@ fn handle_idevice_exit(
     if allow_xcode_rebuild && failure.should_auto_rebuild() {
         let udid_owned = udid.to_string();
         let on_change_bg = Arc::clone(&on_change);
-        let failure_bg = failure.clone();
+        let failure_bg = failure;
         if let Err(err) = std::thread::Builder::new()
             .name(format!("wda-rebuild-{udid_owned}"))
             .spawn(move || {

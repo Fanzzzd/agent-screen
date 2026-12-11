@@ -775,7 +775,10 @@ fn record_mjpeg_error(slot: &Mutex<Option<String>>, msg: String) {
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site passes each value it already holds"
+)]
 fn spawn_wda_mjpeg_pipeline(
     udid: String,
     max_dim: Arc<AtomicU32>,

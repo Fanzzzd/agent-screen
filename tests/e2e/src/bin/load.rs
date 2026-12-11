@@ -205,7 +205,7 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
         .into_iter()
         .flat_map(|w| w.join().unwrap_or_default())
         .collect();
-    steps.sort();
+    steps.sort_unstable();
     let at = |q: f64| {
         steps
             .get(((steps.len() as f64 * q) as usize).min(steps.len().saturating_sub(1)))

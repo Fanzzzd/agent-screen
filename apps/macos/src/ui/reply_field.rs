@@ -232,7 +232,7 @@ impl EntityInputHandler for ReplyField {
             Some(selected) => {
                 let mut utf16 = 0;
                 let mut caret = inserted.start;
-                for c in self.content[inserted.clone()].chars() {
+                for c in self.content[inserted].chars() {
                     if utf16 >= selected.end {
                         break;
                     }

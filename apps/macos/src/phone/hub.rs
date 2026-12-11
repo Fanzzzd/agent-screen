@@ -270,13 +270,15 @@ mod tests {
     fn ui_and_control_do_not_leak_phone_platform_or_backend_submodules() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
 
-        for rel in ["ui/viewer.rs", "ui/shell.rs", "ui/device_card.rs"] {
-            let path = root.join(rel);
+        let mut ui_files = vec![root.join("ui/viewer.rs"), root.join("ui/device_card.rs")];
+        collect_rs_files(&root.join("ui/shell"), &mut ui_files);
+        for path in ui_files {
             let src = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             assert!(
                 !src.contains("PhonePlatform::"),
-                "{rel} must not branch on PhonePlatform:: (use phone::caps / phone::setup / PhoneRoute)"
+                "{} must not branch on PhonePlatform:: (use phone::caps / phone::setup / PhoneRoute)",
+                path.display()
             );
         }
 

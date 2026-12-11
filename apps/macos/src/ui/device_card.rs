@@ -5,7 +5,7 @@
 //! phones and forwards, and explains how to connect iPhone, Android, or
 //! Simulator devices.
 
-use super::help_card::{BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
+use super::kit::{BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
 use super::reply_field::{ReplyEvent, ReplyField};
 use super::shell::{Shell, tell};
 use super::theme::{self, Theme};

@@ -3,11 +3,15 @@
 //! the DevTools pipe's drags.
 //! Nothing here touches the OS.
 
+#![forbid(unsafe_code)]
+
 pub mod access;
 pub mod agent_browser;
 pub mod alerts;
+pub mod app_notes;
 pub mod app_turn;
 pub mod arrangement;
+pub mod assist;
 pub mod autonomy;
 pub mod bring_out;
 pub mod budget;
@@ -37,6 +41,7 @@ pub mod key_window;
 pub mod keychord;
 pub mod landing;
 pub mod launch;
+pub mod launch_front;
 pub mod location;
 pub mod mcp_process;
 pub mod menu_press;
@@ -90,7 +95,24 @@ pub mod window_turn;
 
 pub mod diagnostics;
 pub mod peek;
+#[cfg_attr(
+    test,
+    expect(
+        clippy::redundant_clone,
+        reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+    )
+)]
+#[expect(
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 pub mod phone;
+#[expect(
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    reason = "phone_tree.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 pub mod phone_tree;
 pub mod pointer_geometry;
 pub mod web_preview;

@@ -2104,7 +2104,7 @@ mod tests {
         // 36,000 UTF-8 bytes splits into two <= 32 KiB chunks.
         let text = "你".repeat(12_000);
         let expected = text.clone();
-        let control_bg = control.clone();
+        let control_bg = control;
         let sender = std::thread::spawn(move || control_bg.paste_text(&text));
 
         let read_set_clipboard = |sock: &mut TcpStream| -> (u64, bool, Vec<u8>) {

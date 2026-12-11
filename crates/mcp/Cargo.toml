@@ -1,6 +1,6 @@
 [package]
 name = "agent-screen-mcp"
-version = "0.1.50"
+version = "0.1.51"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -26,3 +26,6 @@ yaml-rust2 = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

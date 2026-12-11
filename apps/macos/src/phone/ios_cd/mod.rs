@@ -692,7 +692,7 @@ fn installed_ddi_json(ddi: &InstalledDdi) -> Value {
 async fn op_status(args: &Map<String, Value>) -> Result<Value, String> {
     let t0 = Instant::now();
     let udid = resolve_udid(args).await?;
-    let mut tunnel = session::open_tunnel(&udid)
+    let mut tunnel = Box::pin(session::open_tunnel(&udid))
         .await
         .map_err(ddi::DdiOpError::into_message)?;
 
@@ -704,11 +704,11 @@ async fn op_status(args: &Map<String, Value>) -> Result<Value, String> {
         pair::DevModeStatus::Failed(m) => json!(format!("error: {m}")),
     };
 
-    let installed = match ddi::inspect_installed_ddi(
+    let installed = match Box::pin(ddi::inspect_installed_ddi(
         &tunnel.provider,
         &mut tunnel.handle,
         &mut tunnel.handshake,
-    )
+    ))
     .await
     {
         Ok(d) => installed_ddi_json(&d),
@@ -746,7 +746,7 @@ async fn op_mount(args: &Map<String, Value>) -> Result<Value, String> {
         let _stopped = session::stop(&udid).await;
     }
 
-    let mut tunnel = session::open_tunnel(&udid)
+    let mut tunnel = Box::pin(session::open_tunnel(&udid))
         .await
         .map_err(ddi::DdiOpError::into_message)?;
 
@@ -760,7 +760,7 @@ async fn op_mount(args: &Map<String, Value>) -> Result<Value, String> {
                 .push(stage.as_str().to_string());
         });
 
-    let report = match ddi::ensure_ddi_mounted(
+    let report = match Box::pin(ddi::ensure_ddi_mounted(
         &udid,
         &tunnel.provider,
         &mut tunnel.handle,
@@ -768,7 +768,7 @@ async fn op_mount(args: &Map<String, Value>) -> Result<Value, String> {
         explicit_dir.as_deref(),
         force,
         on_stage,
-    )
+    ))
     .await
     {
         Ok(r) => r,
@@ -782,7 +782,7 @@ async fn op_mount(args: &Map<String, Value>) -> Result<Value, String> {
     if report.installed_fresh {
         tunnel.close().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        tunnel = session::open_tunnel(&udid)
+        tunnel = Box::pin(session::open_tunnel(&udid))
             .await
             .map_err(ddi::DdiOpError::into_message)?;
     }
@@ -839,13 +839,13 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
     // Pause any existing session on this UDID so the gate has exclusive displayservice ownership.
     let _stopped_prev = session::stop(&udid).await;
 
-    let mut tunnel = session::open_tunnel(&udid)
+    let mut tunnel = Box::pin(session::open_tunnel(&udid))
         .await
         .map_err(ddi::DdiOpError::into_message)?;
 
     let noop_stage: Arc<dyn Fn(agent_screen_model::ios_coredevice::CdStage) + Send + Sync> =
         Arc::new(|_| {});
-    let report = match ddi::ensure_ddi_mounted(
+    let report = match Box::pin(ddi::ensure_ddi_mounted(
         &udid,
         &tunnel.provider,
         &mut tunnel.handle,
@@ -853,7 +853,7 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
         explicit_dir.as_deref(),
         false,
         noop_stage,
-    )
+    ))
     .await
     {
         Ok(r) => r,
@@ -866,7 +866,7 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
     if report.installed_fresh {
         tunnel.close().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
-        tunnel = session::open_tunnel(&udid)
+        tunnel = Box::pin(session::open_tunnel(&udid))
             .await
             .map_err(ddi::DdiOpError::into_message)?;
     }
@@ -906,14 +906,14 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
             });
     });
 
-    let stream = match video::CdVideoStream::start(
+    let stream = match Box::pin(video::CdVideoStream::start(
         &udid,
         &mut tunnel.handle,
         &mut tunnel.handshake,
         &tunnel.host_ip,
         &tunnel.peer_ip,
         Some(cb),
-    )
+    ))
     .await
     {
         Ok(s) => s,
@@ -926,17 +926,22 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
     let t_start = stream.started_at();
     *stream_t0_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(t_start);
 
-    let mut hid =
-        match input::CdInput::connect(&udid, &mut tunnel.handle, &mut tunnel.handshake).await {
-            Ok(h) => h,
-            Err(err) => {
-                stream.stop().await;
-                tunnel.close().await;
-                return Err(err);
-            }
-        };
+    let mut hid = match Box::pin(input::CdInput::connect(
+        &udid,
+        &mut tunnel.handle,
+        &mut tunnel.handshake,
+    ))
+    .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            Box::pin(stream.stop()).await;
+            tunnel.close().await;
+            return Err(err);
+        }
+    };
 
-    let hid_surfaces = hid.connected_surface_count().await.unwrap_or(0);
+    let hid_surfaces = Box::pin(hid.connected_surface_count()).await.unwrap_or(0);
     let mut hid_send_ms = Vec::<f64>::new();
     let mut swipe_windows = Vec::<(f64, f64)>::new();
     let mut input_to_frame_ms = Vec::<f64>::new();
@@ -945,7 +950,7 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
         let end = Instant::now() + Duration::from_secs(seconds);
         let mut err_out = Ok(());
         while Instant::now() < end {
-            match hid.send_empty_multitouch().await {
+            match Box::pin(hid.send_empty_multitouch()).await {
                 Ok(ms) => hid_send_ms.push(ms),
                 Err(e) => {
                     err_out = Err(e);
@@ -979,7 +984,7 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
             for i in 0..=steps {
                 let frac = i as f64 / steps as f64;
                 let x = (f64::from(x0) + (f64::from(x1) - f64::from(x0)) * frac).round() as u16;
-                match hid.send_raw_touch(TOUCHSCREEN_STATE_CONTACT, x, y).await {
+                match Box::pin(hid.send_raw_touch(TOUCHSCREEN_STATE_CONTACT, x, y)).await {
                     Ok(ms) => hid_send_ms.push(ms),
                     Err(e) => {
                         err_out = Err(e);
@@ -991,7 +996,7 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
                 }
                 tokio::time::sleep(Duration::from_millis(16)).await;
             }
-            match hid.send_raw_touch(TOUCHSCREEN_STATE_RELEASE, x1, y).await {
+            match Box::pin(hid.send_raw_touch(TOUCHSCREEN_STATE_RELEASE, x1, y)).await {
                 Ok(ms) => hid_send_ms.push(ms),
                 Err(e) => {
                     err_out = Err(e);
@@ -1018,8 +1023,8 @@ async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> {
     let stats = stream.stats().clone();
     let negotiation = stream.negotiation().clone();
     let dims_cur = stats.dims().unwrap_or((1179, 2556));
-    hid.shutdown(dims_cur).await;
-    stream.stop().await;
+    Box::pin(hid.shutdown(dims_cur)).await;
+    Box::pin(stream.stop()).await;
     tunnel.close().await;
 
     loop_res?;
@@ -1160,10 +1165,14 @@ async fn op_screenshot(args: &Map<String, Value>) -> Result<Value, String> {
     let png = if let Some(existing) = session::get(&udid) {
         existing.capture_png().await?
     } else {
-        let mut tunnel = session::open_tunnel(&udid)
+        let mut tunnel = Box::pin(session::open_tunnel(&udid))
             .await
             .map_err(ddi::DdiOpError::into_message)?;
-        let res = input::take_screenshot(&mut tunnel.handle, &mut tunnel.handshake).await;
+        let res = Box::pin(input::take_screenshot(
+            &mut tunnel.handle,
+            &mut tunnel.handshake,
+        ))
+        .await;
         tunnel.close().await;
         res?
     };

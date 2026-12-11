@@ -244,7 +244,9 @@ fn time_main_thread(
     std::thread::spawn(move || {
         let control = Control::connect()?;
         std::thread::sleep(
-            (CHANGE_AFTER - Duration::from_millis(200)).saturating_sub(clicked.elapsed()),
+            CHANGE_AFTER
+                .saturating_sub(Duration::from_millis(200))
+                .saturating_sub(clicked.elapsed()),
         );
         let mut turns = Vec::new();
         while clicked.elapsed() < ACTION_WINDOW + Duration::from_millis(300) {

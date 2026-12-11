@@ -1,0 +1,356 @@
+use super::drag::{PanelKey, foreign_recorded_top_window_in};
+use crate::mac::{cg, click_diagnostics as diagnostics};
+use crate::model::{Rect, WindowTarget};
+use agent_screen_model::open_menu::press_reaches;
+use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub(super) struct Hit {
+    /// Where input goes: for a file panel, the process that draws it.
+    pub(super) target: WindowTarget,
+    /// The app's own window: for a file panel, the empty one in front.
+    pub(super) host: WindowTarget,
+    pub(super) bounds: Rect,
+    pub(super) layer: i64,
+    /// For a popover whose content another process draws (#306), that
+    /// content's frame inside `bounds`. `target` draws only this part:
+    /// a point outside it, such as on the arrow, goes to `host`. None for
+    /// a file panel drawn at the host's frame, and for any other window.
+    pub(super) content: Option<Rect>,
+}
+
+pub(super) fn topmost_hit_in(hits: &[Hit], at: (f64, f64)) -> Option<Hit> {
+    hits.iter()
+        .find(|h| h.bounds.contains(at))
+        .map(|h| h.at(at))
+}
+
+impl Hit {
+    /// Where a point on this window goes: a point of a popover outside
+    /// the content another process draws, such as on its arrow, goes to
+    /// the app's window.
+    pub(super) fn at(self, at: (f64, f64)) -> Hit {
+        match self.content {
+            Some(content) if !content.contains(at) => Hit {
+                target: self.host,
+                content: None,
+                ..self
+            },
+            _ => self,
+        }
+    }
+
+    /// Whether keys need a click on this window first: a file panel drawn
+    /// at the app's window's frame takes keys only once clicked. A popover
+    /// another process draws gets none: the click would land on its
+    /// controls before the key.
+    pub(super) fn needs_wake(&self, pressed_panels: &[u32]) -> bool {
+        self.target != self.host
+            && self.content.is_none()
+            && !pressed_panels.contains(&self.target.window_id)
+    }
+
+    /// The point AppKit routes a scroll by: relative to the frame
+    /// WindowServer reports for the target, else to the content or window
+    /// frame hit-tested.
+    pub(super) fn scroll_location(&self, at: (f64, f64), routed: Option<Rect>) -> (f64, f64) {
+        diagnostics::local_point(at, routed.or(self.content).or(Some(self.bounds)))
+    }
+}
+
+pub fn foreign_window_at(
+    display: crate::model::DisplayId,
+    at: (f64, f64),
+) -> Option<(WindowTarget, crate::model::DisplayId)> {
+    // Only inspects `top.host` and `top.layer`, which `mark_panels` never
+    // changes, so no `remote_panels` (`OptionAll`) scan is needed.
+    let owners = crate::mac::windows::recorded_owners_snapshot();
+    foreign_recorded_top_window_in(&hits_on_screen(), display, at, &owners)
+}
+
+/// Combined foreign-window guard and top-window lookup for an agent click
+/// at `at` on `display`, using a single hit list. Returns `Err((host, owner))`
+/// when a foreign recorded window is topmost at `at`, else `Ok(window_at)`.
+pub fn click_check_at(
+    display: crate::model::DisplayId,
+    at: (f64, f64),
+) -> Result<Option<(WindowTarget, Rect)>, (WindowTarget, crate::model::DisplayId)> {
+    let list = hits();
+    let owners = crate::mac::windows::recorded_owners_snapshot();
+    click_check_in(&list, display, at, &owners)
+}
+
+pub(super) fn click_check_in(
+    list: &[Hit],
+    display: crate::model::DisplayId,
+    at: (f64, f64),
+    owners: &std::collections::BTreeMap<u32, crate::model::DisplayId>,
+) -> Result<Option<(WindowTarget, Rect)>, (WindowTarget, crate::model::DisplayId)> {
+    if let Some(foreign) = foreign_recorded_top_window_in(list, display, at, owners) {
+        return Err(foreign);
+    }
+    // A popover's arrow or border is the app's window, as a press there
+    // goes to it (`Hit::at`); its content is another process's view.
+    let target = topmost_hit_in(list, at)
+        .filter(|h| h.layer == 0 && h.target == h.host)
+        .map(|h| (h.target, h.bounds));
+    Ok(target)
+}
+
+/// Candidate Accessibility owner PIDs for an open `NSMenu` (`layer == 101`):
+/// the menu's own target/host PIDs plus, when drawn by an out-of-process
+/// `.xpc`/`.appex` view service, only the matching remote-panel host PID or
+/// the single frontmost host window under/adjacent to `menu.bounds` (L7, #207).
+pub(super) fn menu_pids_for(menu: &Hit, windows: &[Hit]) -> Vec<i32> {
+    let on_display = cg::active_displays()
+        .into_iter()
+        .map(cg::display_bounds)
+        .find(|b| b.intersects(&menu.bounds));
+    resolve_menu_pids(menu, windows, on_display, cg::is_remote_view_service)
+}
+
+pub(super) fn resolve_menu_pids(
+    menu: &Hit,
+    windows: &[Hit],
+    on_display: Option<Rect>,
+    is_remote: impl Fn(i32) -> bool,
+) -> Vec<i32> {
+    let mut pids = vec![menu.target.pid];
+    if menu.host.pid != menu.target.pid {
+        pids.push(menu.host.pid);
+        return pids;
+    }
+    if is_remote(menu.target.pid) {
+        // First prefer an explicit remote-panel window backed by this `.appex`.
+        for w in windows {
+            if (0..=8).contains(&w.layer)
+                && w.target.pid == menu.target.pid
+                && w.host.pid != menu.target.pid
+                && on_display.is_none_or(|d| w.bounds.intersects(&d))
+            {
+                if !pids.contains(&w.host.pid) {
+                    pids.push(w.host.pid);
+                }
+                return pids;
+            }
+        }
+        // Otherwise pick only the frontmost host window on that display whose
+        // frame intersects or sits within 48 pt of the open menu (`windows` is
+        // in front-to-back Z-order), never unrelated apps on the display (L7).
+        for w in windows {
+            if (0..=8).contains(&w.layer)
+                && on_display.is_none_or(|d| w.bounds.intersects(&d))
+                && w.bounds.inset(-48.0, -48.0).intersects(&menu.bounds)
+                && !pids.contains(&w.host.pid)
+            {
+                pids.push(w.host.pid);
+                break;
+            }
+        }
+    }
+    pids
+}
+
+/// What a press at `at` hits now: the window that takes it and the app's
+/// window hosting it, for `open_menu::press_reaches`. The look every route
+/// of a press aimed at a pop-up takes just before it presses, by the hit
+/// test of the posted press itself (`Worker::still_goes`).
+pub fn press_hit_at(at: (f64, f64)) -> Option<(u32, u32)> {
+    topmost_hit_in(&hits(), at).map(|h| (h.target.window_id, h.host.window_id))
+}
+
+/// Whether a press at `at` may go out: it is aimed at no pop-up, or at
+/// pop-up `aim`, which it still hits (`press_hit_at`).
+pub fn aimed_press_reaches(aim: Option<u32>, at: (f64, f64)) -> bool {
+    aim.is_none_or(|aim| press_reaches(aim, press_hit_at(at)))
+}
+
+/// The windows a press can reach, front to back, as
+/// `agent_screen_model::open_menu` reads them: what a screenshot shows at a
+/// point, and what is there now (`aimed_popup`, `aim_holds`).
+pub fn reachable_listed() -> Vec<agent_screen_model::open_menu::Listed> {
+    let menu = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey) as i64;
+    let status = CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey) as i64;
+    cg::on_screen_hit_listed(menu, status)
+}
+
+/// Windows input can reach, front to back, without scanning off-screen
+/// remote panels.
+fn hits_on_screen() -> Vec<Hit> {
+    let menu = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey) as i64;
+    let status = CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey) as i64;
+    cg::on_screen_hit_candidates(menu, status)
+        .into_iter()
+        .map(|(target, layer, bounds)| Hit {
+            host: target,
+            target,
+            bounds,
+            layer,
+            content: None,
+        })
+        .collect()
+}
+
+/// Short-lived cache of `cg::remote_panels()` keyed by the on-screen window
+/// layout (`PanelKey`), matching `DragSight`'s invariant with a 500 ms TTL so
+/// an out-of-process `.appex` swap behind an unmoved host window refreshes too.
+pub(super) const PANEL_CACHE_TTL: Duration = Duration::from_millis(500);
+
+pub(super) type PanelCacheEntry = (Vec<PanelKey>, Instant, Vec<cg::WindowInfo>);
+
+static PANEL_CACHE: std::sync::Mutex<Option<PanelCacheEntry>> = std::sync::Mutex::new(None);
+
+pub(super) fn panel_keys(list: &[Hit]) -> Vec<PanelKey> {
+    list.iter().map(|h| (h.host, h.layer, h.bounds)).collect()
+}
+
+pub(super) fn panel_cache_valid(entry: &PanelCacheEntry, key: &[PanelKey], now: Instant) -> bool {
+    entry.0.as_slice() == key && now.saturating_duration_since(entry.1) < PANEL_CACHE_TTL
+}
+
+fn cached_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
+    let key = panel_keys(list);
+    let now = Instant::now();
+    if let Some(entry) = PANEL_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        && panel_cache_valid(entry, &key, now)
+    {
+        return entry.2.clone();
+    }
+    let panels = cg::remote_panels();
+    *PANEL_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((key, Instant::now(), panels.clone()));
+    panels
+}
+
+/// Windows input can reach, front to back. The desktop is left out on
+/// purpose: a click on Finder's desktop window counts as a wallpaper click,
+/// and with "click wallpaper to reveal desktop" on (the default since macOS
+/// 14) it slides every window on every display aside, the user's included.
+pub(super) fn hits() -> Vec<Hit> {
+    let mut list = hits_on_screen();
+    let panels = cached_remote_panels(&list);
+    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    mark_panels(&mut list, &panels, popup_menu);
+    list
+}
+
+#[cfg(test)]
+pub(super) fn hit_list(
+    on_screen: Vec<cg::WindowInfo>,
+    panels: Vec<cg::WindowInfo>,
+    menu: i64,
+    status: i64,
+    popup_menu: i64,
+    is_remote: impl Fn(i32) -> bool,
+) -> Vec<Hit> {
+    let mut list = reachable(on_screen, menu, status);
+    mark_panels_using(&mut list, &panels, popup_menu, is_remote);
+    list
+}
+
+/// The on-screen windows a press can reach, front to back, each its own
+/// target until `mark_panels`.
+pub(super) fn reachable(on_screen: Vec<cg::WindowInfo>, menu: i64, status: i64) -> Vec<Hit> {
+    on_screen
+        .into_iter()
+        .filter(|w| {
+            // From 1000 up are overlays that take no clicks, such as the
+            // one screencapture spreads over every display while recording.
+            (0..1000).contains(&w.layer)
+                && w.layer != menu
+                && w.layer != status
+                && w.owner_name != "Window Server"
+                && w.owner_name != "Dock"
+                && w.alpha > 0.0
+        })
+        .map(|w| Hit {
+            host: w.target,
+            target: w.target,
+            bounds: w.bounds,
+            layer: w.layer,
+            content: None,
+        })
+        .collect()
+}
+
+/// An app's file panel is drawn by another process, behind an empty
+/// window of the app's, and a popover's content (Finder's Share pop-up,
+/// #306) inside the app's popover window: input sent to the app never
+/// reaches it. Point each such hit at the process that draws it.
+pub(super) fn mark_panels(list: &mut [Hit], panels: &[cg::WindowInfo], popup_menu: i64) {
+    mark_panels_using(list, panels, popup_menu, cg::is_remote_view_service);
+}
+
+fn mark_panels_using(
+    list: &mut [Hit],
+    panels: &[cg::WindowInfo],
+    popup_menu: i64,
+    is_remote: impl Fn(i32) -> bool,
+) {
+    use agent_screen_model::remote_view::{self, Host};
+    let remote: Vec<bool> = list.iter().map(|h| is_remote(h.target.pid)).collect();
+    let hosts: Vec<Host> = list
+        .iter()
+        .map(|h| Host {
+            frame: h.bounds,
+            layer: h.layer,
+            // An open menu keeps its own routing (#207).
+            allow_inset: h.layer != popup_menu,
+        })
+        .collect();
+    let views: Vec<(Rect, i64)> = panels.iter().map(|p| (p.bounds, p.layer)).collect();
+    let fits = remote_view::assign(&hosts, &views, |h, v| {
+        !remote[h] && panels[v].target.pid != list[h].target.pid
+    });
+    for (hit, fit) in list.iter_mut().zip(fits) {
+        let Some((v, fit)) = fit else {
+            continue;
+        };
+        let target = panels[v].target;
+        if fit == remote_view::Fit::Inset {
+            log::debug!(
+                "input: popover {:?} drawn by remote view {target:?}",
+                hit.host
+            );
+            hit.content = Some(views[v].0);
+        }
+        hit.target = target;
+    }
+}
+
+/// Windows input can reach, front to back, reading `cg::remote_panels()` live
+/// (bypassing `PANEL_CACHE`) for real-input planning and execution protection
+/// checks so a replaced hosted view process can never slip past a cached PID.
+pub(super) fn hits_fresh() -> Vec<Hit> {
+    let mut list = hits_on_screen();
+    let panels = cg::remote_panels();
+    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    mark_panels(&mut list, &panels, popup_menu);
+    list
+}
+
+/// Whether a press at a global point hits a list or panel, so Agent Screen
+/// takes the front only after its release (`viewer_press`).
+pub fn on_list(at: (f64, f64)) -> bool {
+    // Pid and bounds are all the rule reads: no panel lookup, as this runs
+    // on the main thread at every press.
+    is_list(&hits_on_screen(), at)
+}
+
+/// Whether a press at `at` hits a list or panel of `list`'s windows, front
+/// to back (`viewer_press`).
+pub(super) fn is_list(list: &[Hit], at: (f64, f64)) -> bool {
+    use agent_screen_model::viewer_press::{Front, Window, front_for_press};
+    let windows: Vec<Window> = list
+        .iter()
+        .map(|h| Window {
+            pid: h.host.pid,
+            bounds: h.bounds,
+        })
+        .collect();
+    front_for_press(&windows, at) == Front::AfterRelease
+}

@@ -217,6 +217,23 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         }.fire()
       }
     }
+    // FIELD_NEW_WINDOW=activate: a File menu with New Window (Command-N)
+    // that opens a window titled "Field new" and activates Field first, as
+    // Finder's New Finder Window does.
+    if env["FIELD_NEW_WINDOW"] == "activate" {
+      let bar = NSMenu()
+      let appItem = NSMenuItem()
+      appItem.submenu = NSMenu(title: "Field")
+      bar.addItem(appItem)
+      let fileItem = NSMenuItem()
+      let file = NSMenu(title: "File")
+      let item = NSMenuItem(title: "New Window", action: #selector(newWindow(_:)), keyEquivalent: "n")
+      item.target = self
+      file.addItem(item)
+      fileItem.submenu = file
+      bar.addItem(fileItem)
+      NSApp.mainMenu = bar
+    }
     // FIELD_REOPEN=ms: close the window after ms and open a new one, titled
     // "Field again", as a VM viewer does when its guest reboots (#46).
     if let ms = Double(ProcessInfo.processInfo.environment["FIELD_REOPEN"] ?? "") {
@@ -232,6 +249,18 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         self.window.makeKeyAndOrderFront(nil)
       }
     }
+  }
+
+  var opened: [NSWindow] = []
+
+  @objc func newWindow(_ sender: Any?) {
+    let window = NSWindow(contentRect: NSRect(x: 240, y: 240, width: 600, height: 300),
+                          styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    window.title = "Field new"
+    window.isReleasedWhenClosed = false
+    opened.append(window)
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
   }
 
   /// A Dock click or a reopen event on an app with no window open shows

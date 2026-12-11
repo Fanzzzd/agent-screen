@@ -7,6 +7,7 @@ use super::{Blocks, ResetStep, Setup};
 use crate::i18n::t;
 use crate::mac::notify;
 use crate::mac::permissions::Permission;
+use crate::ui::kit::key_button;
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
@@ -84,20 +85,20 @@ impl Setup {
         let shell = self.shell.clone();
         let restart_here = p == Permission::ScreenRecording && granted && self.restart;
         let waiting = self.waiting == Some(p) && !granted;
-        let stuck = waiting && self.still_off;
+        let stuck_reason = waiting.then_some(self.stuck_reason).flatten();
+        let stuck = stuck_reason.is_some();
         let blue = accent.then_some(theme.accent);
         let action = if stuck {
-            let reset = shell.clone();
-            widgets::key_button(
+            key_button(
                 "setup-reset-still-off",
                 t("Reset & Reopen…", "重置并重启…"),
                 blue,
                 theme,
-                move |cx| tell(&reset, cx, |shell, cx| shell.ask_reset(cx)),
+                move |cx| tell(&shell, cx, |shell, cx| shell.ask_reset(cx)),
             )
             .into_any_element()
         } else if restart_here {
-            widgets::key_button(
+            key_button(
                 "setup-restart",
                 t("Reopen Agent Screen", "重新打开 Agent Screen"),
                 blue,
@@ -109,7 +110,7 @@ impl Setup {
             widgets::done(t("On", "已开启"), theme)
         } else {
             let next = self.next() == Some(p);
-            widgets::key_button(
+            key_button(
                 grant_id,
                 if waiting {
                     t("Open Settings Again…", "重新打开设置…")
@@ -130,19 +131,23 @@ impl Setup {
                 ),
                 theme.orange,
             ))
-        } else if stuck {
-            Some((
-                t(
+        } else if let Some(reason) = stuck_reason {
+            let text = match reason {
+                agent_screen_model::assist::StuckReason::Duplicate => t(
+                    "Multiple Agent Screen entries in System Settings. Reset clears old entries",
+                    "系统设置中存在重名条目，重置可清除旧条目",
+                ),
+                agent_screen_model::assist::StuckReason::StillOff => t(
                     "Already on? Reset clears the old entry",
                     "已开启仍无效？重置可清除旧条目",
                 ),
-                theme.orange,
-            ))
+            };
+            Some((text, theme.orange))
         } else if waiting {
             Some((
                 t(
-                    "Turn on Agent Screen in System Settings. This row updates by itself.",
-                    "在系统设置中打开 Agent Screen 的开关，此处会自动更新",
+                    "Drag or turn on Agent Screen in System Settings. This row updates by itself.",
+                    "在系统设置中拖入或开启 Agent Screen，此处会自动更新",
                 ),
                 theme.secondary,
             ))
@@ -171,7 +176,7 @@ impl Setup {
         let action = match self.notifications {
             notify::Auth::Allowed => widgets::done(t("On", "已开启"), theme),
             notify::Auth::Unknown => div().into_any_element(),
-            auth => widgets::key_button(
+            auth => key_button(
                 "setup-notifications",
                 if auth == notify::Auth::Denied {
                     t("Open Settings…", "打开设置…")
@@ -202,14 +207,14 @@ impl Setup {
             .flex()
             .justify_end()
             .gap(px(8.))
-            .child(widgets::key_button(
+            .child(key_button(
                 "setup-reset-cancel",
                 t("Cancel", "取消"),
                 None,
                 theme,
                 move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_reset(cx)),
             ))
-            .child(widgets::key_button(
+            .child(key_button(
                 "setup-reset-go",
                 t("Reset & Reopen", "重置并重启"),
                 Some(theme.orange),

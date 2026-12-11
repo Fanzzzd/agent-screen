@@ -428,7 +428,7 @@ mod tests {
             assert!(clock <= BORROW_DEADLINE);
             let key_start = clock;
             clock += Duration::from_millis(3) + KEY_HELD;
-            clock += key_up_wait(clock - key_start);
+            clock += key_up_wait(clock.saturating_sub(key_start));
         }
         assert_eq!(clock, BORROW_LONGEST);
         let unpaced = (Duration::from_millis(3) + BORROW_PER_KEY) * MAX_BORROW_KEYS as u32;

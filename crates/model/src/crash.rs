@@ -446,7 +446,11 @@ mod tests {
                 "AgentScreen::main",
             ]
         );
-        let long: String = (0..100).map(|i| format!("{i}: frame{i}\n")).collect();
+        let long = (0..100).fold(String::new(), |mut out, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "{i}: frame{i}");
+            out
+        });
         assert_eq!(trim_backtrace(&long).len(), MAX_FRAMES);
         assert!(trim_backtrace("no frames here").is_empty());
     }

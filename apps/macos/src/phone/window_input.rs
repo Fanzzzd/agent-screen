@@ -509,7 +509,10 @@ fn build_mouse_event(
     Ok(event)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site passes each value it already holds"
+)]
 fn post_mouse_with_bounds(
     source: Option<&CGEventSource>,
     target: WindowTarget,
@@ -851,7 +854,10 @@ fn build_scroll_event(
     Ok(event)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site passes each value it already holds"
+)]
 fn scroll_wheel_with_bounds(
     source: Option<&CGEventSource>,
     target: WindowTarget,

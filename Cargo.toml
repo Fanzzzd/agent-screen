@@ -8,7 +8,69 @@ exclude = ["vendor"]
 [patch."https://github.com/zed-industries/zed"]
 gpui_apple = { path = "vendor/gpui_apple" }
 
+# Skip full variable debuginfo for faster local incremental builds while keeping
+# file names and line numbers in backtraces (same strategy as astral-sh/uv#21546).
+[profile.dev]
+debug = "line-tables-only"
+
 # The test builds draw and lay out at about the speed users get: GPUI
 # unoptimized takes tens of ms a frame, which hides what animations do.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Workspace-wide compiler and Clippy lints (aligned with astral-sh/uv and
+# zed-industries/zed, plus stricter anti-slop and async-safety guardrails).
+[workspace.lints.rust]
+non_ascii_idents = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Zed's strict correctness & performance baseline
+dbg_macro = "deny"
+declare_interior_mutable_const = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+redundant_clone = "deny"
+todo = "deny"
+
+# uv's restriction baseline
+empty_drop = "deny"
+empty_structs_with_brackets = "deny"
+get_unwrap = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+
+# Stricter anti-slop, async-safety, and crash-prevention guardrails
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+await_holding_lock = "deny"
+cloned_instead_of_copied = "deny"
+duration_suboptimal_units = "deny"
+explicit_iter_loop = "deny"
+flat_map_option = "deny"
+format_collect = "deny"
+implicit_clone = "deny"
+inconsistent_struct_constructor = "deny"
+inefficient_to_string = "deny"
+invalid_upcast_comparisons = "deny"
+large_futures = "deny"
+let_underscore_future = "deny"
+lossy_float_literal = "deny"
+macro_use_imports = "deny"
+manual_assert = "deny"
+manual_is_variant_and = "deny"
+manual_midpoint = "deny"
+mut_mut = "deny"
+mutex_atomic = "deny"
+needless_bitwise_bool = "deny"
+needless_for_each = "deny"
+negative_feature_names = "deny"
+panic = "deny"
+stable_sort_primitive = "deny"
+unchecked_time_subtraction = "deny"
+unimplemented = "deny"
+verbose_file_reads = "deny"
+zero_sized_map_values = "deny"

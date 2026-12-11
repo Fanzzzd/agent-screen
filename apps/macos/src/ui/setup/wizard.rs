@@ -6,6 +6,7 @@ use super::permissions::perm_note;
 use super::widgets::{self, Frame};
 use super::{Blocks, Prompt, Setup, local};
 use crate::i18n::t;
+use crate::ui::kit::{key_button, key_button_if};
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use agent_screen_model::settings::{Primary, Wizard};
@@ -32,7 +33,11 @@ impl Setup {
                 if ready {
                     t("Done", "已完成").to_string()
                 } else {
-                    t("2 required", "2 项必需").to_string()
+                    match self.status.missing().len() {
+                        0 => t("Reopen needed", "需重新打开").to_string(),
+                        1 => t("1 required", "1 项必需").to_string(),
+                        _ => t("2 required", "2 项必需").to_string(),
+                    }
                 },
             ),
             (
@@ -169,7 +174,7 @@ impl Setup {
             move |cx: &mut gpui::App| local(&this, cx, move |setup, cx| setup.wizard_go(n, cx))
         };
         let primary = match wizard.primary(ready, connected, prompt_done) {
-            Primary::Continue { enabled } => widgets::key_button_if(
+            Primary::Continue { enabled } => key_button_if(
                 "setup-wizard-continue",
                 t("Continue", "继续"),
                 enabled.then_some(theme.accent),
@@ -177,7 +182,7 @@ impl Setup {
                 theme,
                 to(step + 1),
             ),
-            Primary::Done { enabled } => widgets::key_button_if(
+            Primary::Done { enabled } => key_button_if(
                 "setup-wizard-done",
                 t("Done", "完成"),
                 enabled.then_some(theme.accent),
@@ -185,7 +190,7 @@ impl Setup {
                 theme,
                 finish.clone(),
             ),
-            Primary::OpenSettings => widgets::key_button(
+            Primary::OpenSettings => key_button(
                 "setup-wizard-done",
                 t("Open Settings", "进入设置"),
                 None,
@@ -198,9 +203,15 @@ impl Setup {
             1 => {
                 let shell = self.shell.clone();
                 blocks.add(Some(self.wizard_header(theme)));
+                let show_reset = agent_screen_model::settings::show_wizard_reset(
+                    wizard.returning,
+                    self.had_missing_before,
+                    self.stuck_reason.is_some(),
+                    self.reset != super::ResetStep::Idle,
+                );
                 blocks.add(widgets::section(
                     t("Required", "必需"),
-                    Some(self.reset_link(theme)),
+                    show_reset.then(|| self.reset_link(theme)),
                     self.required_rows(!ready, theme),
                     None,
                     Frame::default(),
@@ -217,7 +228,7 @@ impl Setup {
                 (
                     Some(perm_note()),
                     Some(
-                        widgets::key_button("setup-close", t("Later", "稍后"), None, theme, {
+                        key_button("setup-close", t("Later", "稍后"), None, theme, {
                             move |cx| tell(&shell, cx, |shell, cx| shell.close_setup(cx))
                         })
                         .into_any_element(),
@@ -247,7 +258,7 @@ impl Setup {
                 (
                     None,
                     Some(
-                        widgets::key_button(
+                        key_button(
                             "setup-wizard-skip",
                             t("Skip", "跳过"),
                             None,

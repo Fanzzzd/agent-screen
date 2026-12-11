@@ -1,0 +1,545 @@
+use super::forwarder::Forwarder;
+use super::stamping::post_now;
+use super::{PopupTyped, Refused, Sent, flags, is_front, on_agent_display, typed_text};
+use crate::keychord::KeyChord;
+use crate::mac::cg;
+use crate::model::{Rect, WindowTarget};
+use agent_screen_model::app_turn::What;
+use objc2_core_graphics::{CGEvent, CGEventFlags};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// After a key, give the app a moment to take it and to run what a new
+/// choice triggers, such as a change handler that focuses another field,
+/// so the focus check before the next key sees it: until the pop-up shows
+/// another item, at most `KEY_SETTLE`, then a little longer, never past
+/// `until`, which leaves time for that check before the next key is due
+/// (`type_ahead::Pacer`). `before` is what the pop-up showed just before
+/// the key.
+fn settle_key(element: &crate::mac::ax::Sendable, before: &Option<String>, until: Instant) {
+    let shows_by = until.min(Instant::now() + KEY_SETTLE);
+    loop {
+        let left = shows_by.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(15).min(left));
+        if crate::mac::ax::string_attribute(element.get(), "AXValue") != *before {
+            let left = until.saturating_duration_since(Instant::now());
+            thread::sleep(Duration::from_millis(80).min(left));
+            return;
+        }
+    }
+}
+
+/// How long `settle_key` waits for the pop-up to show a new item.
+const KEY_SETTLE: Duration = Duration::from_millis(90);
+
+/// Wait out a type-ahead search an earlier title may have started, or
+/// until the user takes over. False on a Takeover.
+pub(super) fn wait_typeahead(stopped: &std::sync::atomic::AtomicBool) -> bool {
+    let until = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < until {
+        if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        thread::sleep(
+            Duration::from_millis(10).min(until.saturating_duration_since(Instant::now())),
+        );
+    }
+    !stopped.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Forwarder {
+    /// Type text as Unicode, independent of the keyboard layout. One
+    /// character per event: many apps read only the first character of a
+    /// key event, so batching drops text. Newlines and tabs are the Return
+    /// and Tab keys, so they submit and move between fields. The events
+    /// carry no modifiers, whatever the user holds down meanwhile. False
+    /// when no window on the display can take the text.
+    pub async fn type_text(&self, text: String, within: Rect) -> Sent {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let Some(()) = w.focus_something_waking_checked(within, true, &is_stopped) else {
+                return Sent::Nowhere;
+            };
+            if is_stopped() {
+                return Sent::Nowhere;
+            }
+            let Some(target) = w.focused else {
+                return Sent::Nowhere;
+            };
+            // The caller checked where keys go with the app in the
+            // background. Brought to the front since, it sends keys to its
+            // focused window, maybe the user's: stop before the next key.
+            let front_at_start = is_front(target.pid);
+            let text = typed_text(&text);
+            // Right after another call, the first key waits, so a page
+            // that drops keys coming too fast gets it (#369). Before the
+            // field is read, so a cmd+a or Delete just sent has applied.
+            if let Some(at) = w.last_key {
+                let since = at.elapsed().as_millis() as u64;
+                let wait = agent_screen_model::typing::first_key_wait(since);
+                if wait > 0 {
+                    thread::sleep(Duration::from_millis(wait));
+                }
+            }
+            // A field that says what it holds is read back after, unless
+            // Return or Tab moves on from it.
+            let field = (!text.contains(['\n', '\r', '\t']))
+                .then(|| crate::mac::ax::focused_text(target))
+                .flatten()
+                .map(|f| {
+                    let before =
+                        crate::mac::ax::string_attribute(&f, "AXValue").unwrap_or_default();
+                    (f, before)
+                });
+            for (typed, character) in text.chars().enumerate() {
+                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Sent::Typed(typed);
+                }
+                if !front_at_start && is_front(target.pid) {
+                    return Sent::Fronted(typed);
+                }
+                w.character(target, character);
+                thread::sleep(Duration::from_millis(4));
+            }
+            // A page can drop keys that come faster than its script runs
+            // (#50): the text is in the field, or the call says it isn't.
+            // A busy page is still taking keys in while its text grows, and
+            // Chromium's accessibility shows nothing new until the page's
+            // script is idle: judge once the text has changed and then held
+            // still for 1.5 s, within 5 s.
+            // A field that never changes, as a word typed over the same
+            // word, is given up on sooner. A Takeover ends the wait.
+            if let Some((field, before)) = field {
+                use agent_screen_model::typing::{READ_EVERY_MS, Readback, readback};
+                let mut shown = before.clone();
+                let mut still = 0;
+                for _ in 0..200 {
+                    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Sent::Typed(text.chars().count());
+                    }
+                    let now =
+                        crate::mac::ax::string_attribute(&field, "AXValue").unwrap_or_default();
+                    still = if now == shown { still + 1 } else { 0 };
+                    shown = now;
+                    let verdict = readback(&text, &before, &shown, still);
+                    // The page may take the key a while after it went out:
+                    // spacing counts from when the field showed it.
+                    if verdict == Readback::Landed {
+                        w.last_key = Some(Instant::now());
+                    }
+                    match verdict {
+                        Readback::Landed | Readback::Unconfirmed => return Sent::All,
+                        Readback::Dropped => return Sent::Dropped(shown),
+                        Readback::Wait => thread::sleep(Duration::from_millis(READ_EVERY_MS)),
+                    }
+                }
+            }
+            Sent::All
+        })
+        .await
+        .unwrap_or(Sent::Nowhere)
+    }
+
+    /// Type `keys` into a closed pop-up button, as type-ahead, with keys
+    /// posted to the button's process only. No menu opens, so nothing takes
+    /// the user's keyboard (ADR 0001): the keys never hold a space, and no
+    /// click wakes the window. The first key goes out only once the button
+    /// is its app's focused element. Each key goes out only while the
+    /// button's window is on this display and is its app's key window, the
+    /// app hasn't come to the front, no Takeover started, and the last key
+    /// went out less than `type_ahead::KEY_GAP` before.
+    ///
+    /// A user who clicks their own window of the same app between the check
+    /// and the key could still get that one key: the check is an AX call,
+    /// the key a post, and nothing makes them one step.
+    pub async fn choose_closed_popup(
+        &self,
+        target: WindowTarget,
+        element: crate::mac::ax::Sendable,
+        keys: String,
+        within: Rect,
+    ) -> PopupTyped {
+        if keys.contains(char::is_whitespace) || keys.is_empty() {
+            return PopupTyped::Spaced;
+        }
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let placed =
+                || cg::window_bounds(target.window_id).is_some_and(|b| within.contains(b.mid()));
+            if !placed() {
+                return PopupTyped::Gone;
+            }
+            if !crate::mac::app_turn::take(target.pid, What::Keys) {
+                return PopupTyped::Busy;
+            }
+            // Keys typed while an earlier search goes on add to it.
+            if !wait_typeahead(&stopped) {
+                return PopupTyped::Stopped(0);
+            }
+            if !placed() {
+                return PopupTyped::Gone;
+            }
+            w.refused = None;
+            w.focus_waking_checked(target, false, &is_stopped);
+            if is_stopped() {
+                return PopupTyped::Stopped(0);
+            }
+            if !w.keys_reach_checked(target, &is_stopped) {
+                return if is_stopped() {
+                    PopupTyped::Stopped(0)
+                } else {
+                    PopupTyped::Refused
+                };
+            }
+            if !crate::mac::ax::is_window_or_sheet_focused(target) && !is_front(target.pid) {
+                if is_stopped() {
+                    return PopupTyped::Stopped(0);
+                }
+                let _ = crate::mac::ax::make_main_if(target, || !is_stopped());
+                w.send_focus_checked(target, &is_stopped);
+            }
+            if is_stopped() {
+                return PopupTyped::Stopped(0);
+            }
+            // The keys go to the app's focused element, which must be the
+            // button: read it back. An ExtensionKit `.appex` button may report
+            // its own service pid while hosted inside `target.pid` (#205).
+            let element_pid = crate::mac::ax::pid_of(element.get()).unwrap_or(target.pid);
+            let key_pid = if element_pid != target.pid && cg::is_remote_view_service(element_pid) {
+                element_pid
+            } else {
+                target.pid
+            };
+            let focused_button = || {
+                crate::mac::ax::is_focused_element(target.pid, element.get())
+                    || (element_pid != target.pid
+                        && crate::mac::ax::is_focused_element(element_pid, element.get()))
+            };
+            match crate::mac::ax::set_attribute_result_if(
+                element.get(),
+                "AXFocused",
+                objc2_core_foundation::CFBoolean::new(true),
+                || !is_stopped(),
+            ) {
+                None if is_stopped() => return PopupTyped::Stopped(0),
+                Some(crate::mac::ax::Action::Done) => {}
+                _ => return PopupTyped::Unfocused,
+            }
+            // Chromium moves focus a moment after it answers: look for up
+            // to 300 ms, and send nothing if it never arrives.
+            let asked = Instant::now();
+            while !focused_button() {
+                if is_stopped() {
+                    return PopupTyped::Stopped(0);
+                }
+                if asked.elapsed() >= Duration::from_millis(300) {
+                    return PopupTyped::Unfocused;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let front_at_start = is_front(target.pid);
+            // The pacing reads one clock, from the button's focus check on.
+            let mut pacer = agent_screen_model::type_ahead::Pacer::new();
+            let clock = |at: Instant| at.saturating_duration_since(asked);
+            let mut checked_from = Instant::now();
+            let mut shown = None;
+            for (typed, character) in keys.chars().enumerate() {
+                if typed > 0 {
+                    let until = asked + pacer.settle_until(clock(Instant::now()));
+                    settle_key(&element, &shown, until);
+                    checked_from = Instant::now();
+                }
+                if is_stopped() {
+                    return PopupTyped::Stopped(typed);
+                }
+                shown = crate::mac::ax::string_attribute(element.get(), "AXValue");
+                let mut units = [0u16; 2];
+                let units = character.encode_utf16(&mut units);
+                let events: Vec<_> = [true, false]
+                    .into_iter()
+                    .filter_map(|down| {
+                        let event = CGEvent::new_keyboard_event(w.source.as_deref(), 0, down)?;
+                        CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+                        unsafe {
+                            CGEvent::keyboard_set_unicode_string(
+                                Some(&event),
+                                units.len() as _,
+                                units.as_ptr(),
+                            )
+                        };
+                        Some(event)
+                    })
+                    .collect();
+                // The key goes to another process, as a pop-up's own:
+                // take its turn too, before the gap is measured.
+                if !crate::mac::app_turn::take(key_pid, What::Keys) {
+                    return PopupTyped::Busy;
+                }
+                if is_stopped() {
+                    return PopupTyped::Stopped(typed);
+                }
+                // The app sends every key to its key window and focused
+                // element: another one now would get the rest, as a window
+                // the user clicked, or a field the page's change handler or
+                // the pop-up's action focused. A Take Back moves the window
+                // off the display. Checked once per key, with the turn held
+                // just before the key, so nothing comes between the check
+                // and the key; a second check would push the key past
+                // type_ahead::KEY_GAP.
+                let reaches_button = !(!front_at_start && is_front(target.pid))
+                    && placed()
+                    && (crate::mac::ax::is_window_or_sheet_focused(target)
+                        || (key_pid != target.pid
+                            && crate::mac::ax::focused_window_id(target.pid).is_none()))
+                    && focused_button();
+                if !reaches_button {
+                    return PopupTyped::Interrupted(typed);
+                }
+                let now = clock(Instant::now());
+                pacer.checked(clock(checked_from), now);
+                if pacer.too_late(now) {
+                    log::info!(
+                        "input: pop-up key {typed} of {} would go out {:?} after the last, past {:?}; the slowest check took {:?}",
+                        keys.chars().count(),
+                        pacer.gap(now).unwrap_or_default(),
+                        agent_screen_model::type_ahead::KEY_GAP,
+                        pacer.slowest_check(),
+                    );
+                    return PopupTyped::Slow(typed);
+                }
+                // The key's event time, which the app's search measures, is
+                // stamped as it goes out.
+                pacer.sent(clock(Instant::now()));
+                for event in &events {
+                    post_now(event, key_pid, true);
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+            PopupTyped::Typed
+        })
+        .await
+        .unwrap_or(PopupTyped::Gone)
+    }
+
+    /// Note the app's key window, if it is the user's, to hand key focus
+    /// back to once the agent is done: before an action that makes one of
+    /// the agent's windows key, such as asking a running app for a new one.
+    pub async fn remember_user_window(&self, pid: i32) {
+        self.run(move |w| {
+            let focused = crate::mac::ax::focused_window_id(pid);
+            let agents = focused.is_some_and(on_agent_display);
+            match agent_screen_model::shared_app::user_window_to_remember(focused, agents) {
+                Some(id) => {
+                    log::debug!("input: pid {pid}'s user window {id} has focus; handing it back after");
+                    w.remember(WindowTarget { pid, window_id: id });
+                }
+                None => log::debug!(
+                    "input: pid {pid}'s focused window {focused:?} isn't the user's; nothing to hand back"
+                ),
+            }
+        })
+        .await;
+    }
+
+    /// Note `window` as the user's, to hand key focus back to at the next
+    /// [`Self::keys_done`]: the agent's keys meanwhile used up an earlier
+    /// note of it.
+    pub async fn remember_window(&self, window: WindowTarget) {
+        self.run(move |w| w.remember(window)).await;
+    }
+
+    /// Send keys to `target` from now on, as a click on it would.
+    /// Make the first window of an app just started in the background
+    /// take clicks: see `Worker::wake`.
+    /// Spend the click a new window drops, without waiting for it: finding
+    /// an empty spot asks the app, which takes a while just after it
+    /// starts. Input sent after it on this display waits its turn.
+    pub fn wake(&self, target: WindowTarget, bounds: Rect) {
+        let stopped = self.stopped.clone();
+        self.send(move |w| {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return;
+            }
+            if crate::mac::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.wake_checked(target, bounds, &is_stopped);
+            }
+        });
+    }
+
+    /// Like `wake`, waiting for it and also checking `extra_stop()` before and
+    /// after `app_turn::take` and inside `wake_checked` so a keyboard Stop,
+    /// mode change, or armed-hold expiry while queued cancels the wake click.
+    pub async fn wake_now_if(
+        &self,
+        target: WindowTarget,
+        bounds: Rect,
+        extra_stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed) || extra_stop();
+            if is_stopped() {
+                return;
+            }
+            if crate::mac::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.wake_checked(target, bounds, &is_stopped);
+            }
+        })
+        .await;
+    }
+
+    pub async fn focus(&self, target: WindowTarget) {
+        self.focus_if(target, || true).await;
+    }
+
+    /// Like `focus`, also checking `still_valid()` before and after
+    /// `app_turn::take` and inside `focus_waking_checked` so a Take Back,
+    /// Hand Over, or onward transfer while queued cancels focus/wake (#413).
+    pub async fn focus_if(
+        &self,
+        target: WindowTarget,
+        still_valid: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            let is_stopped =
+                || stopped.load(std::sync::atomic::Ordering::Relaxed) || !still_valid();
+            if is_stopped() {
+                return;
+            }
+            if crate::mac::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+                w.focus_waking_checked(target, true, &is_stopped);
+            }
+        })
+        .await;
+    }
+
+    /// Press a key chord and keep it down, for apps that act on held keys.
+    /// The caller waits off the worker, so other input on the display isn't
+    /// held up. The window it went to, or None when nothing can take keys.
+    pub async fn chord(&self, chord: KeyChord, down: bool, within: Rect) -> Option<WindowTarget> {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            // A takeover since the agent asked: no key goes down. The caller
+            // reads `agent_stopped`.
+            let is_stopped = || down && stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return None;
+            }
+            w.focus_something_waking_checked(within, true, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
+            let target = w.focused?;
+            w.key(chord.code, down, flags(chord.modifiers), true);
+            Some(target)
+        })
+        .await
+        .flatten()
+    }
+
+    /// Release a held chord in the window it was pressed in, even if keys
+    /// go elsewhere now or it left the display.
+    pub async fn release_chord(&self, chord: KeyChord, target: WindowTarget) {
+        self.run(move |w| w.key_to(target, chord.code, false, flags(chord.modifiers), true))
+            .await;
+    }
+
+    /// The user left the Viewer: hand focus back to their window in a
+    /// shared app, if keys typed there took it.
+    pub fn hand_back(&self) {
+        let stopped = self.stopped.clone();
+        self.send(move |w| w.restore_focus(&stopped));
+    }
+
+    /// Done with keys for now: hand focus back to the user's window in a
+    /// shared app, if the agent's keys took it.
+    pub async fn keys_done(&self) {
+        let stopped = self.stopped.clone();
+        self.run(move |w| w.restore_focus(&stopped)).await;
+    }
+
+    /// Forget the keyboard target if it is `target`, as when the user takes
+    /// that window back.
+    pub async fn forget_target(&self, target: WindowTarget) {
+        self.run(move |w| {
+            if w.focused == Some(target) {
+                w.focused = None;
+            }
+        })
+        .await;
+    }
+
+    /// Why the last keys found nowhere to go, if the app's focused window
+    /// was off the Agent Displays; cleared by reading it.
+    pub async fn take_refused(&self) -> Option<Refused> {
+        self.run(|w| w.refused.take()).await.flatten()
+    }
+
+    /// The app keys on the display would go to, without focusing or
+    /// sending anything.
+    pub async fn keys_app(&self, within: Rect) -> Option<i32> {
+        self.run(move |w| w.peek_for_keys(within).map(|h| h.host.pid))
+            .await
+            .flatten()
+    }
+
+    /// The window keys would go to now, if any.
+    pub async fn keys_target(&self, within: Rect) -> Option<WindowTarget> {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stopped() {
+                return None;
+            }
+            // No wake: its click would count as the user's input and stop
+            // the borrow, which brings the app to the front itself.
+            w.focus_something_waking_checked(within, false, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
+            w.focused
+        })
+        .await
+        .flatten()
+    }
+
+    /// How many times the chord went out, or None when no window on the
+    /// display can take the keys. Fewer than `count` when the target's app
+    /// came to the front meanwhile, where its focused window may be the
+    /// user's (#110).
+    pub async fn press(&self, chord: KeyChord, count: i64, within: Rect) -> Option<i64> {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            w.focus_something_waking_checked(within, true, &is_stopped)?;
+            if is_stopped() {
+                return None;
+            }
+            let pid = w.focused?.pid;
+            let front_at_start = is_front(pid);
+            for pressed in 0..count.max(1) {
+                // A takeover stops the presses still to go, the first
+                // included (#287). The caller reads `agent_stopped`.
+                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Some(pressed);
+                }
+                if !front_at_start && is_front(pid) {
+                    return Some(pressed);
+                }
+                w.key(chord.code, true, flags(chord.modifiers), true);
+                thread::sleep(Duration::from_millis(20));
+                w.key(chord.code, false, flags(chord.modifiers), true);
+            }
+            Some(count.max(1))
+        })
+        .await
+        .flatten()
+    }
+}

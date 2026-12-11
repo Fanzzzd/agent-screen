@@ -406,7 +406,7 @@ async fn connect_cryptexd(
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
 ) -> Result<CryptexdClient<Box<dyn ReadWrite>>, IdeviceError> {
-    handshake.connect(handle).await
+    Box::pin(handshake.connect(handle)).await
 }
 
 /// `Send`-safe equivalent of `cryptexd::installed_ddi` (`RsdService::connect_rsd` omits `+ Send`).
@@ -414,9 +414,8 @@ async fn query_installed_cryptex_ddi(
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
 ) -> Result<Option<InstalledCryptex>, IdeviceError> {
-    let client = connect_cryptexd(handle, handshake).await?;
-    Ok(client
-        .copy_installed()
+    let client = Box::pin(connect_cryptexd(handle, handshake)).await?;
+    Ok(Box::pin(client.copy_installed())
         .await?
         .into_iter()
         .find(|c| c.identifier == DDI_CRYPTEX_IDENTIFIER))
@@ -428,7 +427,7 @@ pub(crate) async fn inspect_installed_ddi(
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
 ) -> Result<InstalledDdi, DdiOpError> {
-    match query_installed_cryptex_ddi(handle, handshake).await {
+    match Box::pin(query_installed_cryptex_ddi(handle, handshake)).await {
         Ok(Some(c)) => {
             return Ok(InstalledDdi::Cryptex {
                 identifier: c.identifier,
@@ -623,7 +622,7 @@ pub(crate) async fn ensure_ddi_mounted(
     let t0 = Instant::now();
     on_stage(CdStage::Checking);
 
-    let before = inspect_installed_ddi(provider, handle, handshake).await?;
+    let before = Box::pin(inspect_installed_ddi(provider, handle, handshake)).await?;
 
     let local_xcode = detect_local_xcode_ddi();
     let avail = DdiAvailability {
@@ -765,27 +764,30 @@ pub(crate) async fn ensure_ddi_mounted(
 
     // Step A + B + C: Read chip identifiers, nonce, and fetch Apple TSS signature.
     on_stage(CdStage::Signing);
-    let chip_instance = connect_cryptexd(handle, handshake)
-        .await
-        .map_err(map_device_err)?
-        .read_personalization_identifiers()
-        .await
-        .map_err(map_device_err)?;
+    let chip_instance = Box::pin(
+        Box::pin(connect_cryptexd(handle, handshake))
+            .await
+            .map_err(map_device_err)?
+            .read_personalization_identifiers(),
+    )
+    .await
+    .map_err(map_device_err)?;
 
     let nonce_domain = assets.nonce_domain().map_err(map_device_err)?;
-    let nonce = connect_cryptexd(handle, handshake)
-        .await
-        .map_err(map_device_err)?
-        .cryptex_nonce(nonce_domain)
-        .await
-        .map_err(map_device_err)?;
+    let nonce = Box::pin(
+        Box::pin(connect_cryptexd(handle, handshake))
+            .await
+            .map_err(map_device_err)?
+            .cryptex_nonce(nonce_domain),
+    )
+    .await
+    .map_err(map_device_err)?;
 
     let mut tss_req = TSSRequest::new();
     tss_req
         .add_cryptex1_tags(&assets.build_identity, &chip_instance, &nonce)
         .map_err(map_device_err)?;
-    let tss_resp = tss_req
-        .send()
+    let tss_resp = Box::pin(tss_req.send())
         .await
         .map_err(map_tss_err)?
         .into_dictionary()
@@ -820,11 +822,10 @@ pub(crate) async fn ensure_ddi_mounted(
                 log::info!(
                     "ios_cd {udid}: uninstalling older cryptex DDI {identifier} ({old_version})"
                 );
-                let client = connect_cryptexd(handle, handshake)
+                let client = Box::pin(connect_cryptexd(handle, handshake))
                     .await
                     .map_err(map_device_err)?;
-                client
-                    .uninstall(&identifier, None)
+                Box::pin(client.uninstall(&identifier, None))
                     .await
                     .map_err(map_device_err)?;
             }
@@ -857,11 +858,13 @@ pub(crate) async fn ensure_ddi_mounted(
         assets.volumehash.clone(),
         cryptex1_props.clone(),
     );
-    let install_res = connect_cryptexd(handle, handshake)
-        .await
-        .map_err(map_device_err)?
-        .install(install_req)
-        .await;
+    let install_res = Box::pin(
+        Box::pin(connect_cryptexd(handle, handshake))
+            .await
+            .map_err(map_device_err)?
+            .install(install_req),
+    )
+    .await;
     if let Err(err) = install_res {
         let mapped = map_device_err(err);
         let is_mount_eexist = matches!(
@@ -873,9 +876,10 @@ pub(crate) async fn ensure_ddi_mounted(
             log::warn!(
                 "ios_cd {udid}: cryptexd install hit /System/Developer EEXIST; clearing conflicting mount and retrying once"
             );
-            if let Ok(Some(existing)) = query_installed_cryptex_ddi(handle, handshake).await
-                && let Ok(client) = connect_cryptexd(handle, handshake).await
-                && let Err(e) = client.uninstall(&existing.identifier, None).await
+            if let Ok(Some(existing)) =
+                Box::pin(query_installed_cryptex_ddi(handle, handshake)).await
+                && let Ok(client) = Box::pin(connect_cryptexd(handle, handshake)).await
+                && let Err(e) = Box::pin(client.uninstall(&existing.identifier, None)).await
             {
                 log::debug!("ios_cd {udid}: retry uninstall cryptex ignored error: {e}");
             }
@@ -892,18 +896,20 @@ pub(crate) async fn ensure_ddi_mounted(
                 assets.volumehash,
                 cryptex1_props,
             );
-            connect_cryptexd(handle, handshake)
-                .await
-                .map_err(map_device_err)?
-                .install(retry_req)
-                .await
-                .map_err(map_device_err)?;
+            Box::pin(
+                Box::pin(connect_cryptexd(handle, handshake))
+                    .await
+                    .map_err(map_device_err)?
+                    .install(retry_req),
+            )
+            .await
+            .map_err(map_device_err)?;
         } else {
             return Err(mapped);
         }
     }
 
-    let installed = query_installed_cryptex_ddi(handle, handshake)
+    let installed = Box::pin(query_installed_cryptex_ddi(handle, handshake))
         .await
         .map_err(map_device_err)?
         .ok_or_else(|| {

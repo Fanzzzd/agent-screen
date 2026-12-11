@@ -470,14 +470,20 @@ mod tests {
     use super::*;
 
     fn hex(text: &str) -> String {
-        text.bytes().map(|b| format!("{b:02x}")).collect()
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(text.len() * 2);
+        for b in text.bytes() {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
     }
 
     fn plist(strings: &[&str]) -> String {
-        let items: String = strings
-            .iter()
-            .map(|s| format!("\t\t<string>{s}</string>\n"))
-            .collect();
+        use std::fmt::Write as _;
+        let mut items = String::new();
+        for s in strings {
+            let _ = writeln!(items, "\t\t<string>{s}</string>");
+        }
         format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Partitions</key>\n\t<array>\n{items}\t</array>\n</dict>\n</plist>\n"
         )
@@ -659,7 +665,7 @@ mod tests {
             Check::Good
         );
         // The seq is under the MAC: raising it forges.
-        let mut bumped = seal.clone();
+        let mut bumped = seal;
         bumped[8] = bumped[8].wrapping_add(1);
         assert_eq!(
             state.check(1, "default/autonomy", b"a", &bumped),

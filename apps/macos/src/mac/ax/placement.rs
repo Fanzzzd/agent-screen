@@ -1,0 +1,373 @@
+use super::actions::{with_moves_direct, with_moves_direct_if};
+use super::ffi::{
+    application, attribute, elements_attribute, set_attribute_answer_if, string_attribute,
+    try_elements_attribute, window_id,
+};
+use super::set_size;
+use super::window::{
+    ax_value, set_position, set_position_if, set_size_if, size_value, window_element,
+};
+use crate::model::{Rect, WindowTarget};
+use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFRetained, CFString, CGPoint, CGSize};
+
+#[derive(Debug)]
+pub enum MoveError {
+    NoWindow,
+    Rejected,
+    /// macOS reports the screen as locked, so Accessibility refuses window
+    /// queries and moves (#423).
+    ScreenLocked,
+    /// The screen is unlocked, yet macOS `notifyd` lock-shield flags are stuck
+    /// non-zero (for example after a WindowServer restart while locked), so
+    /// AppKit Accessibility refuses to vend or move windows until the Mac is
+    /// locked and unlocked once (#423).
+    LockShieldStuck,
+    /// The display ended or entered Takeover before the AX write ran.
+    Cancelled,
+    /// Sent off the Agent Displays, the window is still on one. It stays
+    /// claimed there.
+    StillOnAgentDisplay,
+}
+
+impl std::fmt::Display for MoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MoveError::NoWindow => "no such window",
+            MoveError::Rejected => "the app rejected the change",
+            MoveError::ScreenLocked => "the screen is locked; unlock the Mac and retry",
+            MoveError::LockShieldStuck => {
+                "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility"
+            }
+            MoveError::Cancelled => "the display ended",
+            MoveError::StillOnAgentDisplay => "the window is still on an Agent Display",
+        })
+    }
+}
+
+impl MoveError {
+    fn lock_message(self) -> Option<&'static str> {
+        match self {
+            MoveError::ScreenLocked => Some("the screen is locked; unlock the Mac and retry"),
+            MoveError::LockShieldStuck => Some(
+                "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Human-readable reason when macOS Accessibility is blocked by a locked screen
+/// or a sustained stuck lock-screen shield (#423). Blocking: a suspected
+/// stuck shield waits up to 300 ms to confirm. The window primitives here
+/// never call it, since the Viewer input worker and background tidies call
+/// them and discard their errors; only agent-facing callers ask it once a
+/// move or lookup has failed.
+pub fn lock_shield_error_message() -> Option<&'static str> {
+    lock_shield_move_error().and_then(MoveError::lock_message)
+}
+
+fn lock_shield_move_error() -> Option<MoveError> {
+    match crate::mac::cg::lock_shield_state() {
+        agent_screen_model::diagnostics::LockShieldState::Clear => None,
+        agent_screen_model::diagnostics::LockShieldState::ScreenLocked => {
+            Some(MoveError::ScreenLocked)
+        }
+        agent_screen_model::diagnostics::LockShieldState::StuckShield { .. } => {
+            Some(MoveError::LockShieldStuck)
+        }
+    }
+}
+
+pub fn move_into(target: WindowTarget, bounds: Rect) -> Result<(), MoveError> {
+    move_into_if(target, bounds, || true)
+}
+
+/// Like `move_into`, re-checking `still_valid()` after AX window lookup and
+/// after App Turn acquisition immediately before each `AXPosition`/`AXSize`
+/// mutation so an ended display or Takeover never moves a window.
+pub fn move_into_if(
+    target: WindowTarget,
+    bounds: Rect,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), MoveError> {
+    // A removed display has empty bounds; the window would land in a
+    // corner of the main screen.
+    if bounds.width <= 80.0 || bounds.height <= 80.0 {
+        return Err(MoveError::Rejected);
+    }
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    move_element_into_if(&window, bounds, &still_valid)
+}
+
+/// Move every window of `pid` into `bounds`; how many there were.
+pub fn move_all_into(pid: i32, bounds: Rect) -> usize {
+    elements_attribute(&application(pid), "AXWindows")
+        .iter()
+        .filter(|w| string_attribute(w, "AXRole").as_deref() == Some("AXWindow"))
+        .filter(|w| move_element_into(w, bounds).is_ok())
+        .count()
+}
+
+/// Center a window element inside `bounds`, shrunk to fit. A window going
+/// onto a claimed display is claimed first. A claimed window going anywhere
+/// else keeps its claim until it is off every claimed display, and keeps it
+/// when it doesn't get off. Blocking.
+pub fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
+    move_element_into_if(window, bounds, &|| true)
+}
+
+pub fn move_element_into_if(
+    window: &AXUIElement,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    if bounds.width <= 80.0 || bounds.height <= 80.0 {
+        return Err(MoveError::Rejected);
+    }
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let id = window_id(window);
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let onto_claimed = id.is_some_and(|id| crate::mac::claims::moving_into(id, bounds));
+    let moved = with_moves_direct_if(window, None, still_valid, || {
+        fit_into_if(window, bounds, still_valid)
+    });
+    match id {
+        Some(id) if !onto_claimed && crate::mac::claims::display_of(id).is_some() => {
+            let off = crate::mac::claims::release_once_off(id, moved.is_ok());
+            moved.and(if off {
+                Ok(())
+            } else {
+                Err(MoveError::StillOnAgentDisplay)
+            })
+        }
+        _ => moved,
+    }
+}
+
+fn fit_into_if(
+    window: &AXUIElement,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    let area = bounds.inset(40.0, 40.0);
+    let size = attribute(window, "AXSize")
+        .and_then(|v| size_value(&v))
+        .unwrap_or(CGSize::new(800.0, 600.0));
+    let fitted = (size.width.min(area.width), size.height.min(area.height));
+    let (mid_x, mid_y) = area.mid();
+    match set_position_if(
+        window,
+        mid_x - fitted.0 / 2.0,
+        mid_y - fitted.1 / 2.0,
+        still_valid,
+    ) {
+        None if !still_valid() => return Err(MoveError::Cancelled),
+        None | Some(false) => return Err(MoveError::Rejected),
+        Some(true) => {}
+    }
+    if fitted != (size.width, size.height)
+        && set_size_if(window, fitted.0, fitted.1, still_valid).is_none()
+        && !still_valid()
+    {
+        return Err(MoveError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Move a window's top-left origin without writing `AXSize`, as a title-bar
+/// drag does. Called on every Viewer drag tick, which discards the error,
+/// so it never waits on the lock-shield check (#423).
+pub fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), MoveError> {
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    with_moves_direct(&window, None, || {
+        if !set_position(&window, x, y) {
+            return Err(MoveError::Rejected);
+        }
+        Ok(())
+    })
+}
+
+/// Put a window back at an exact global frame. Its callers (hand-back,
+/// keep-inside tidy) only log or discard the error, so it never waits on
+/// the lock-shield check (#423).
+pub fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    with_moves_direct(&window, None, || {
+        if !set_position(&window, frame.x, frame.y) {
+            return Err(MoveError::Rejected);
+        }
+        set_size(&window, frame.width, frame.height);
+        Ok(())
+    })
+}
+
+/// Restore a window's exact origin and size, returning true only when
+/// Accessibility accepts both `AXPosition` and `AXSize`.
+pub fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
+    with_moves_direct(window, None, || {
+        let pos_ok = set_position(window, frame.x, frame.y);
+        let size_ok = set_size(window, frame.width, frame.height);
+        if pos_ok && size_ok {
+            Ok(())
+        } else {
+            Err(MoveError::Rejected)
+        }
+    })
+    .is_ok()
+}
+
+/// Put a window back at an exact frame for a caller that holds its
+/// process's input gate itself, as a real-input loan does.
+pub fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
+    let write = |name: &str, value: Option<CFRetained<AXValue>>| {
+        value.is_some_and(|v| unsafe {
+            window.set_attribute_value(&CFString::from_str(name), &v) == AXError::Success
+        })
+    };
+    let at = || ax_value(AXValueType::CGPoint, &CGPoint::new(frame.x, frame.y));
+    let placed = write("AXPosition", at());
+    write(
+        "AXSize",
+        ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height)),
+    );
+    // An app that keeps windows on one screen clamps a size against where
+    // the window was: place it again at its size.
+    placed && write("AXPosition", at())
+}
+
+/// Give a window the frame an agent asked for. Position, size, then
+/// position again: an app that keeps its windows on one screen clamps a
+/// size against where the window was, and the second move puts it where
+/// asked once it has its new size. Every write is made whatever the app
+/// answers to the one before: Chromium answers with an error and takes the
+/// frame anyway (#167). An error means some write was refused, and only the
+/// frame the window has after says what happened.
+/// Like `set_frame_asked`, re-checking `still_valid()` after AX window lookup
+/// and after App Turn acquisition immediately before each `AXPosition` and
+/// `AXSize` write so an ended display or Takeover never mutates the frame.
+pub fn set_frame_asked_if(
+    target: WindowTarget,
+    frame: Rect,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), MoveError> {
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let write = |name: &str, value: Option<CFRetained<AXValue>>| -> Result<AXError, MoveError> {
+        let Some(value) = value else {
+            return Ok(AXError::IllegalArgument);
+        };
+        set_attribute_answer_if(&window, name, &value, &still_valid).ok_or(MoveError::Cancelled)
+    };
+    let at = || ax_value(AXValueType::CGPoint, &CGPoint::new(frame.x, frame.y));
+    let answers = with_moves_direct_if(&window, None, &still_valid, || {
+        let first = write("AXPosition", at())?;
+        let second = write(
+            "AXSize",
+            ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height)),
+        )?;
+        let third = write("AXPosition", at())?;
+        Ok([first, second, third])
+    })?;
+    if answers.iter().all(|a| *a == AXError::Success) {
+        Ok(())
+    } else {
+        log::info!(
+            "window {}: setting its frame, the app answered AXPosition {}, AXSize {}, AXPosition {}",
+            target.window_id,
+            answers[0].0,
+            answers[1].0,
+            answers[2].0
+        );
+        Err(MoveError::Rejected)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReparkMoveError {
+    TimedOut,
+    Failed,
+}
+
+/// Bounded-timeout Accessibility frame write for `Core::repark` shifts (`M3`, `L2`),
+/// re-checking `still_valid()` before lookup, after App Turn acquisition, and
+/// before each `AXPosition`/`AXSize` write so a Take Back, Hand Over, or
+/// `keep_reopened_with_user` commit cancels the shift cleanly (#413).
+pub fn set_frame_repark_if(
+    target: WindowTarget,
+    frame: Rect,
+    timeout_secs: f32,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), ReparkMoveError> {
+    if !still_valid() {
+        return Ok(());
+    }
+    let app = application(target.pid);
+    unsafe { app.set_messaging_timeout(timeout_secs) };
+    let list = try_elements_attribute(&app, "AXWindows").map_err(|err| {
+        if err == AXError::CannotComplete {
+            ReparkMoveError::TimedOut
+        } else {
+            ReparkMoveError::Failed
+        }
+    })?;
+    let mut found = None;
+    for w in list {
+        unsafe { w.set_messaging_timeout(timeout_secs) };
+        if window_id(&w) == Some(target.window_id) {
+            found = Some(w);
+            break;
+        }
+    }
+    let window = found.ok_or(ReparkMoveError::Failed)?;
+    if !still_valid() {
+        return Ok(());
+    }
+    let write = |name: &str, value: Option<CFRetained<AXValue>>| -> Result<AXError, MoveError> {
+        let Some(value) = value else {
+            return Ok(AXError::IllegalArgument);
+        };
+        set_attribute_answer_if(&window, name, &value, &still_valid).ok_or(MoveError::Cancelled)
+    };
+    let at = || ax_value(AXValueType::CGPoint, &CGPoint::new(frame.x, frame.y));
+    let answers = match with_moves_direct_if(&window, Some(timeout_secs), &still_valid, || {
+        let first = write("AXPosition", at())?;
+        let second = write(
+            "AXSize",
+            ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height)),
+        )?;
+        let third = write("AXPosition", at())?;
+        Ok([first, second, third])
+    }) {
+        Ok(answers) => answers,
+        Err(MoveError::Cancelled) => return Ok(()),
+        Err(_) => return Err(ReparkMoveError::Failed),
+    };
+    if answers.contains(&AXError::CannotComplete) {
+        return Err(ReparkMoveError::TimedOut);
+    }
+    if answers.iter().all(|a| *a == AXError::Success) {
+        return Ok(());
+    }
+    if crate::mac::cg::window_bounds(target.window_id)
+        .is_some_and(|b| (b.x - frame.x).abs() <= 2.0 && (b.y - frame.y).abs() <= 2.0)
+    {
+        return Ok(());
+    }
+    Err(ReparkMoveError::Failed)
+}

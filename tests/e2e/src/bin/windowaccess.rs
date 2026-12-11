@@ -213,7 +213,10 @@ fn claimed(window: u64) -> bool {
         .is_some_and(|v| ids(&v["windows"]).contains(&window))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "e2e scenario helper threads stage, client, window handles, and language/tag labels"
+)]
 fn steps(
     stage: &Control,
     stage_id: u64,

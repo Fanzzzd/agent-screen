@@ -276,7 +276,7 @@ fn profile(samples: &[[usize; DEPTH]]) -> (String, String) {
     common.sort_by(|a, b| b.1.cmp(a.1));
     for (stack, n) in common.iter().take(5) {
         full.push_str(&format!("\nstack seen {n} times:\n"));
-        for f in stack.iter() {
+        for f in *stack {
             full.push_str(&format!("    {f}\n"));
         }
     }

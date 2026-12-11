@@ -2,7 +2,7 @@
 //! sidebar's marks, the order of the client list, the first-launch wizard,
 //! and the one inline confirmation open at a time. The app draws them.
 
-/// A page of Settings, in sidebar order; ⌘1 to ⌘6 select them.
+/// A page of Settings, in sidebar order; ⌘1 to ⌘7 select them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Pane {
     #[default]
@@ -11,16 +11,19 @@ pub enum Pane {
     Autonomy,
     Agents,
     Displays,
+    /// App Notes (ADR 0037).
+    AppNotes,
     Updates,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 6] = [
+    pub const ALL: [Pane; 7] = [
         Pane::Overview,
         Pane::Permissions,
         Pane::Autonomy,
         Pane::Agents,
         Pane::Displays,
+        Pane::AppNotes,
         Pane::Updates,
     ];
 
@@ -31,6 +34,7 @@ impl Pane {
             Pane::Autonomy => "autonomy",
             Pane::Agents => "agents",
             Pane::Displays => "displays",
+            Pane::AppNotes => "app-notes",
             Pane::Updates => "updates",
         }
     }
@@ -39,7 +43,7 @@ impl Pane {
         Pane::ALL.into_iter().find(|p| p.as_str() == name)
     }
 
-    /// The pane ⌘`n` selects, 1 to 6.
+    /// The pane ⌘`n` selects, 1 to 7.
     pub fn numbered(n: usize) -> Option<Pane> {
         n.checked_sub(1).and_then(|i| Pane::ALL.get(i).copied())
     }
@@ -111,7 +115,7 @@ impl ClientOrder {
             .filter(|(_, (id, _))| !self.0.iter().any(|o| o == id))
             .map(|(i, (id, pill))| (pill.rank(), i, *id))
             .collect();
-        new.sort();
+        new.sort_unstable();
         self.0
             .extend(new.into_iter().map(|(_, _, id)| id.to_string()));
     }
@@ -335,6 +339,19 @@ pub fn returning(connected: usize, loaded_before: bool) -> bool {
     connected > 0 || loaded_before
 }
 
+/// Whether Wizard Step 1 should surface the `Reset Permissions…` link.
+/// Hidden on a clean first install so new users see only the grant actions;
+/// appears automatically once the user is returning, previously had a now-
+/// missing permission, hit a stuck grant, or already opened a reset prompt.
+pub fn show_wizard_reset(
+    returning: bool,
+    had_missing_before: bool,
+    stuck: bool,
+    reset_open: bool,
+) -> bool {
+    returning || had_missing_before || stuck || reset_open
+}
+
 impl Wizard {
     pub fn open(returning: bool) -> Wizard {
         Wizard { step: 1, returning }
@@ -421,9 +438,10 @@ mod tests {
             assert_eq!(Pane::parse(pane.as_str()), Some(pane));
         }
         assert_eq!(Pane::numbered(1), Some(Pane::Overview));
-        assert_eq!(Pane::numbered(6), Some(Pane::Updates));
+        assert_eq!(Pane::numbered(6), Some(Pane::AppNotes));
+        assert_eq!(Pane::numbered(7), Some(Pane::Updates));
         assert_eq!(Pane::numbered(0), None);
-        assert_eq!(Pane::numbered(7), None);
+        assert_eq!(Pane::numbered(8), None);
         assert_eq!(Pane::Overview.step(false), Pane::Overview);
         assert_eq!(Pane::Overview.step(true), Pane::Permissions);
         assert_eq!(Pane::Updates.step(true), Pane::Updates);
@@ -621,6 +639,15 @@ mod tests {
         let g = groups(&fixed, &order);
         assert!(g.fixing.is_empty());
         assert_eq!(g.listed, vec![0, 1]);
+    }
+
+    #[test]
+    fn wizard_reset_link_hides_on_clean_first_install() {
+        assert!(!show_wizard_reset(false, false, false, false));
+        assert!(show_wizard_reset(true, false, false, false));
+        assert!(show_wizard_reset(false, true, false, false));
+        assert!(show_wizard_reset(false, false, true, false));
+        assert!(show_wizard_reset(false, false, false, true));
     }
 
     #[test]

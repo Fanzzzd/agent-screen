@@ -436,6 +436,14 @@ pub fn protected_pid(pid: i32) -> bool {
     !unrestricted() && is_protected_pid_raw(pid)
 }
 
+/// What the Input Queue reads: this Mac's mode and Protected Apps.
+pub fn gate() -> agent_screen_model::input_queue::Gate {
+    agent_screen_model::input_queue::Gate {
+        mode,
+        protected: protected_pid,
+    }
+}
+
 /// The activity monitor runs while the mode is Auto, and only then.
 pub fn sync_monitor(mode: Mode) {
     crate::mac::hotkey::sync(mode);

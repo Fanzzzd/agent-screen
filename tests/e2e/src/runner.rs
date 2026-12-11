@@ -1,0 +1,143 @@
+use crate::input::{Outcome, RUNNING, YOU_ACTED, finish_sign, open_sign, script_name};
+use crate::screen::{finish_sighting, start_sighting};
+use crate::{bundle_debug, manifest, prebuild_tools, sign_step};
+use anyhow::{Context, Result};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+static FAILURES: AtomicIsize = AtomicIsize::new(0);
+pub(super) static PASSES: AtomicIsize = AtomicIsize::new(0);
+pub(super) static FIRST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn note_failure(label: &str) {
+    FIRST_FAILURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(|| label.to_string());
+}
+
+pub fn check(label: &str, ok: bool, detail: impl AsRef<str>) -> bool {
+    let detail = detail.as_ref();
+    let tag = if ok { "ok  " } else { "FAIL" };
+    if detail.is_empty() {
+        println!("{tag} {label}");
+    } else {
+        println!("{tag} {label}: {detail}");
+    }
+    sign_step(&format!("{} {label}", if ok { "✓" } else { "✗" }));
+    if ok {
+        PASSES.fetch_add(1, Ordering::SeqCst);
+    } else {
+        note_failure(label);
+        fail();
+    }
+    ok
+}
+
+/// Count a failure without printing a check line.
+pub fn fail() {
+    FAILURES.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn failed() -> isize {
+    FAILURES.load(Ordering::SeqCst)
+}
+
+/// Take back failures from a case whose run doesn't count.
+pub fn voided(count: isize) {
+    FAILURES.fetch_sub(count, Ordering::SeqCst);
+}
+
+/// Stop here without failing, unless the test showed a window on the
+/// user's screen first.
+pub fn skip(reason: &str) -> ! {
+    println!("skip: {reason}");
+    if !finish_sighting() {
+        finish_sign(Outcome::Failed);
+        std::process::exit(1);
+    }
+    finish_sign(Outcome::Skipped(reason));
+    std::process::exit(0);
+}
+
+/// The lock runs of the isolated e2e instance take, as `lockf` does.
+pub const E2E_LOCK: &str = "/tmp/agent-screen-e2e.lock";
+
+/// Take `E2E_LOCK` for the life of the returned file, waiting while
+/// another run holds it, so two runs never share the e2e app. None when
+/// `AGENTSCREEN_E2E_LOCKED=1` says a caller holds it already (as
+/// `lockf /tmp/agent-screen-e2e.lock …` around this run does, which would
+/// otherwise wait on itself forever).
+pub fn hold_e2e_lock() -> Result<Option<std::fs::File>> {
+    if std::env::var("AGENTSCREEN_E2E_LOCKED").is_ok_and(|v| v == "1") {
+        return Ok(None);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(E2E_LOCK)
+        .with_context(|| format!("open {E2E_LOCK}"))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!(
+                "waiting for {E2E_LOCK}: another e2e run holds it. If this run is under lockf on that file already, set AGENTSCREEN_E2E_LOCKED=1"
+            );
+            file.lock().with_context(|| format!("lock {E2E_LOCK}"))?;
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("lock {E2E_LOCK}"));
+        }
+    }
+    Ok(Some(file))
+}
+
+/// Run a script's body under the sign, then report: "all passed" or the
+/// failure count. An error from the body counts as a failure. The sign
+/// turns green whatever the result, a panic too.
+pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    start_sighting();
+    let name = script_name();
+    // The sign says the user can keep working until the countdown, which
+    // comes right before the script acts: the build, the app's start and
+    // the script's setup come first. A failed build fails the script when
+    // it starts the app.
+    open_sign();
+    if manifest::needs_app(&name) {
+        let _ = bundle_debug();
+    }
+    // The Swift helpers and fixture apps too: built on first use, they
+    // compiled after the countdown and kept a hands-off user waiting.
+    prebuild_tools();
+    sign_step("preparing, you can keep working / 准备中，可以继续操作");
+    RUNNING.store(true, Ordering::SeqCst);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            check("the script ran to the end", false, format!("{e:#}"));
+        }
+        Err(panic) => {
+            fail();
+            note_failure("the script panicked");
+            finish_sighting();
+            finish_sign(Outcome::Failed);
+            std::panic::resume_unwind(panic);
+        }
+    }
+    finish_sighting();
+    if let Some(at) = *YOU_ACTED.lock().unwrap_or_else(|e| e.into_inner()) {
+        println!(
+            "note: you used the mouse or keyboard {at} s into the run; a failure may come from that"
+        );
+    }
+    let n = failed();
+    if n > 0 {
+        println!("{n} failed");
+        finish_sign(Outcome::Failed);
+        ExitCode::FAILURE
+    } else {
+        println!("all passed");
+        finish_sign(Outcome::Passed);
+        ExitCode::SUCCESS
+    }
+}

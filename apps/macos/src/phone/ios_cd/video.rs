@@ -390,10 +390,10 @@ impl CdVideoStream {
         peer_ip: &str,
         on_frame: Option<FrameCallback>,
     ) -> Result<Self, String> {
-        let mut display: DisplayServiceClient<Box<dyn ReadWrite>> = handshake
-            .connect(handle)
-            .await
-            .map_err(|e| format!("connect DisplayServiceClient failed: {e}"))?;
+        let mut display: DisplayServiceClient<Box<dyn ReadWrite>> =
+            Box::pin(handshake.connect(handle))
+                .await
+                .map_err(|e| format!("connect DisplayServiceClient failed: {e}"))?;
 
         let audio_udp = Arc::new(
             handle
@@ -435,7 +435,7 @@ impl CdVideoStream {
         // During a phone or FaceTime call iOS refuses the screen's audio
         // (CoreDeviceError 9022, "A phone or VoIP call is currently in
         // progress"); try the picture without it.
-        let audio_keys = match display.start_media_stream(audio_params).await {
+        let audio_keys = match Box::pin(display.start_media_stream(audio_params)).await {
             Ok(ans) => ans
                 .as_dictionary()
                 .map(|d| d.keys().cloned().collect())
@@ -461,8 +461,7 @@ impl CdVideoStream {
             1,
             session_uuid,
         );
-        let video_ans = display
-            .start_media_stream(video_params)
+        let video_ans = Box::pin(display.start_media_stream(video_params))
             .await
             .map_err(|e| format!("start_media_stream(video) failed: {e}"))?;
         let video_keys = video_ans
@@ -765,7 +764,7 @@ impl CdVideoStream {
         self.stop_flag.store(true, Ordering::Release);
         *self.frame_cb.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
-        if let Err(err) = self.display.stop_media_stream().await {
+        if let Err(err) = Box::pin(self.display.stop_media_stream()).await {
             log::debug!(
                 "ios_cd {}: stop_media_stream returned error during shutdown: {err}",
                 self.udid

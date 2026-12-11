@@ -19,7 +19,7 @@ use agent_screen_tests::{
     Control, Frame, Rect, Window, capture, check, digest, failed, fixture, hid, json, locked,
     on_screen, osa, out, pid_of, pixel, quit_app, reopen_installed, restore, run, running,
     sh_lenient, sleep_ms, snapshot, socket_of, start_debug_app, start_ungranted_app, stop_app,
-    stop_debug_app, tool, voided, wait_for_quiet, windows_of,
+    stop_debug_app, support_dir, tool, voided, wait_for_quiet, windows_of,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -301,14 +301,30 @@ fn permissions() -> Result<()> {
         return Ok(());
     }
     stop_debug_app();
-    let app = start_ungranted_app()?;
-    let result = permissions_of(&app);
-    quit_app("System Settings");
-    stop_app(&app);
-    sh_lenient(
-        "/usr/bin/tccutil",
-        &["reset", "All", "app.agentscreen.e2e-ungranted"],
-    );
+    let store = agent_screen_store::Store::open(&support_dir(), Some("e2e"));
+    let prev_seen = store.get::<agent_screen_store::records::PermissionsSeen>();
+    store.remove::<agent_screen_store::records::PermissionsSeen>();
+    let result = match start_ungranted_app() {
+        Ok(app) => {
+            let r = permissions_of(&app);
+            quit_app("System Settings");
+            stop_app(&app);
+            sh_lenient(
+                "/usr/bin/tccutil",
+                &["reset", "All", "app.agentscreen.e2e-ungranted"],
+            );
+            r
+        }
+        Err(err) => Err(err),
+    };
+    match prev_seen {
+        Some(record) => {
+            store.put(&record);
+        }
+        None => {
+            store.remove::<agent_screen_store::records::PermissionsSeen>();
+        }
+    }
     result
 }
 
@@ -330,7 +346,7 @@ fn permissions_of(app: &Path) -> Result<()> {
         capture("permissions-setup", [s.x, s.y, s.width, s.height])?;
     }
 
-    let control = Control::connect_to(&socket_of(None))?;
+    let control = Control::connect_to(&socket_of(Some("e2e")))?;
     let refused = control.send(
         "createDisplay",
         json!({ "sessionKey": "e2e-perm", "client": "E2E", "title": "perm" }),
@@ -347,7 +363,23 @@ fn permissions_of(app: &Path) -> Result<()> {
             .map_or("accepted", |e| e.message.as_str()),
     );
 
-    control.call("debugShow", json!({ "surface": "assist-ax" }))?;
+    let alert_ids = |proc_name: &str| -> Vec<u64> {
+        pid_of(proc_name)
+            .map(|p| windows_of(p).into_iter().map(|w| w.id).collect())
+            .unwrap_or_default()
+    };
+    let uaw_before = alert_ids("universalAccessAuthWarn");
+    let unc_before = alert_ids("UserNotificationCenter");
+    let has_new_tcc_alert = || {
+        alert_ids("universalAccessAuthWarn")
+            .into_iter()
+            .any(|id| !uaw_before.contains(&id))
+            || alert_ids("UserNotificationCenter")
+                .into_iter()
+                .any(|id| !unc_before.contains(&id))
+    };
+
+    control.call("debugShow", json!({ "surface": "grant-ax" }))?;
     let mut settings = None;
     for _ in 0..40 {
         if settings.is_some() {
@@ -371,6 +403,11 @@ fn permissions_of(app: &Path) -> Result<()> {
         helper = windows_of(pid).into_iter().find(is_helper);
     }
     sleep_ms(1500); // the pane's list loads
+    check(
+        "grant-ax opens System Settings with no separate macOS permission alert",
+        !has_new_tcc_alert(),
+        "",
+    );
     // Right edges aligned, 18 pt in; just below the window, or inside its
     // bottom-right corner when the screen has no room below.
     let placed = match (&settings, &helper) {
@@ -388,6 +425,14 @@ fn permissions_of(app: &Path) -> Result<()> {
     if let Some(s) = &settings {
         capture("permissions-helper", [s.x, s.y, s.width, s.height + 120.0])?;
     }
+
+    control.call("debugShow", json!({ "surface": "grant-screen" }))?;
+    sleep_ms(1500);
+    check(
+        "grant-screen opens System Settings with no separate macOS permission alert",
+        !has_new_tcc_alert(),
+        "",
+    );
 
     quit_app("System Settings");
     sleep_ms(1200);

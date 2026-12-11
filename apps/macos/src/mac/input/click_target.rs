@@ -1,0 +1,107 @@
+use super::RealClickHit;
+use super::routing::{Hit, hits, hits_fresh, topmost_hit_in};
+use crate::mac::cg;
+use crate::model::{Rect, WindowTarget};
+use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
+
+/// The app window at a global point, as a press there would hit it, and
+/// its frame. None for a menu, a pop-up, or a panel another process draws.
+/// The window at `at` by the window that hosts it, and the frame of what is
+/// there: the window a press at `at` goes to belongs to it. The rule for a
+/// click bound to an element's windows (`bound_click_reaches`).
+pub fn host_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
+    topmost_hit_in(&hits(), at).map(|h| (h.host, h.bounds))
+}
+
+pub fn window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
+    topmost_hit_in(&hits(), at)
+        .filter(|h| h.layer == 0 && h.target == h.host)
+        .map(|h| (h.target, h.bounds))
+}
+
+/// The window under a `real_input` drag's start or end: includes sheets and
+/// panels (levels 0..=8) by their host window (#205), plus the live receiving
+/// process (`hit.target.pid`, resolved at `at` via `Hit::at`) so protected
+/// hosted views inside an unprotected host ask for approval at submission time.
+pub fn real_drag_window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect, i32)> {
+    topmost_hit_in(&hits_fresh(), at)
+        .filter(|h| (0..=8).contains(&h.layer))
+        .map(|h| (h.host, h.bounds, h.target.pid))
+}
+
+/// If a remote view panel owned by another process draws inside `host` at `at`
+/// (e.g. a hosted file panel or popover inside an unprotected host window),
+/// return that remote process's PID using live `cg::remote_panels()`.
+pub fn remote_panel_pid_at(at: (f64, f64), host: WindowTarget) -> Option<i32> {
+    hits_fresh()
+        .into_iter()
+        .find(|h| h.host == host && h.bounds.contains(at))
+        .and_then(|h| {
+            let resolved = h.at(at);
+            (resolved.target.pid != host.pid).then_some(resolved.target.pid)
+        })
+}
+
+pub fn real_click_at(at: (f64, f64), display_windows: &[WindowTarget]) -> Option<RealClickHit> {
+    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    resolve_real_click(
+        &hits_fresh(),
+        display_windows,
+        popup_menu,
+        cg::is_remote_view_service,
+        at,
+    )
+}
+
+/// Whether `at` is still directly over `expected` (`menu` when clicking an
+/// open pop-up menu, else `window`), returning the live point-resolved
+/// receiving PID (`topmost_hit_in(&hits_fresh(), at).target.pid`) so hosted
+/// view replacements cannot bypass containment while popover arrows/borders
+/// stay aligned with `resolve_real_click`.
+pub fn real_click_hit_pid(
+    at: (f64, f64),
+    window: WindowTarget,
+    menu: Option<WindowTarget>,
+) -> Option<i32> {
+    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    let hit = topmost_hit_in(&hits_fresh(), at)?;
+    let matches = match menu {
+        Some(menu) => hit.layer == popup_menu && hit.host == menu,
+        None => (0..=8).contains(&hit.layer) && hit.host == window,
+    };
+    matches.then_some(hit.target.pid)
+}
+
+pub(super) fn resolve_real_click(
+    hits: &[Hit],
+    display_windows: &[WindowTarget],
+    popup_menu: i64,
+    is_remote: impl Fn(i32) -> bool,
+    at: (f64, f64),
+) -> Option<RealClickHit> {
+    // Resolved at the point: a popover's arrow or border is the app's, so
+    // Accessibility reads the app there and the remote view on its content.
+    let hit = topmost_hit_in(hits, at)?;
+    if (0..=8).contains(&hit.layer) && display_windows.contains(&hit.host) {
+        return Some(RealClickHit {
+            window: hit.host,
+            window_frame: hit.bounds,
+            menu: None,
+            ax_pid: hit.target.pid,
+        });
+    }
+    if hit.layer == popup_menu {
+        let owner = hits.iter().find(|w| {
+            (0..=8).contains(&w.layer)
+                && display_windows.contains(&w.host)
+                && (w.host.pid == hit.host.pid || is_remote(hit.host.pid))
+        })?;
+        return Some(RealClickHit {
+            window: owner.host,
+            window_frame: owner.bounds,
+            menu: Some((hit.host, hit.bounds)),
+            ax_pid: hit.target.pid,
+        });
+    }
+    None
+}

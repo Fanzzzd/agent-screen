@@ -59,11 +59,6 @@ impl HidMetrics {
     pub(crate) fn p95_ms(&self) -> f64 {
         percentile_slice(self.recent_ms.as_slices(), 0.95)
     }
-
-    #[allow(dead_code)] // Available for telemetry/diagnostics.
-    pub(crate) fn p50_ms(&self) -> f64 {
-        percentile_slice(self.recent_ms.as_slices(), 0.50)
-    }
 }
 
 fn percentile_slice(slices: (&[f64], &[f64]), p: f64) -> f64 {
@@ -100,12 +95,10 @@ impl CdInput {
         handshake: &mut RsdHandshake,
     ) -> Result<Self, String> {
         let uhid: UniversalHidServiceClient<Box<dyn ReadWrite>> =
-            handshake
-                .connect(handle)
+            Box::pin(handshake.connect(handle))
                 .await
                 .map_err(|e| format!("connect UniversalHidServiceClient failed: {e}"))?;
-        let indigo: IndigoHidClient<Box<dyn ReadWrite>> = handshake
-            .connect(handle)
+        let indigo: IndigoHidClient<Box<dyn ReadWrite>> = Box::pin(handshake.connect(handle))
             .await
             .map_err(|e| format!("connect IndigoHidClient failed: {e}"))?;
 
@@ -132,9 +125,7 @@ impl CdInput {
     }
 
     pub(crate) async fn connected_surface_count(&mut self) -> Result<usize, String> {
-        let surfaces = self
-            .uhid
-            .list_connected_services()
+        let surfaces = Box::pin(self.uhid.list_connected_services())
             .await
             .map_err(|e| format!("list_connected_services failed: {e}"))?;
         Ok(surfaces.len())
@@ -149,8 +140,7 @@ impl CdInput {
         y: u16,
     ) -> Result<f64, String> {
         let t0 = Instant::now();
-        self.uhid
-            .send_touchscreen(state, x, y, None)
+        Box::pin(self.uhid.send_touchscreen(state, x, y, None))
             .await
             .map_err(|e| format!("send_touchscreen failed: {e}"))?;
         let elapsed = t0.elapsed();
@@ -161,8 +151,7 @@ impl CdInput {
     /// Send a zero-contact multitouch frame (safe probe for `--no-swipe` gate runs).
     pub(crate) async fn send_empty_multitouch(&mut self) -> Result<f64, String> {
         let t0 = Instant::now();
-        self.uhid
-            .send_multitouch(&[], None)
+        Box::pin(self.uhid.send_multitouch(&[], None))
             .await
             .map_err(|e| format!("send_multitouch failed: {e}"))?;
         let elapsed = t0.elapsed();
@@ -177,12 +166,10 @@ impl CdInput {
     ) -> Result<(), String> {
         // Lift any in-progress synthetic scroll contact first so pointer and wheel never collide.
         let scroll_lifts = self.touch_scroll.on_pointer_active(true);
-        self.execute_touch_cmds(&scroll_lifts, size).await?;
+        Box::pin(self.execute_touch_cmds(&scroll_lifts, size)).await?;
 
         let (hx, hy) = hid_point(pt, size, self.orientation);
-        let _ms = self
-            .send_raw_touch(TOUCHSCREEN_STATE_CONTACT, hx, hy)
-            .await?;
+        let _ms = Box::pin(self.send_raw_touch(TOUCHSCREEN_STATE_CONTACT, hx, hy)).await?;
         self.pointer_down_pos = Some((hx, hy));
         Ok(())
     }
@@ -193,9 +180,7 @@ impl CdInput {
         size: (u32, u32),
     ) -> Result<(), String> {
         let (hx, hy) = hid_point(pt, size, self.orientation);
-        let _ms = self
-            .send_raw_touch(TOUCHSCREEN_STATE_CONTACT, hx, hy)
-            .await?;
+        let _ms = Box::pin(self.send_raw_touch(TOUCHSCREEN_STATE_CONTACT, hx, hy)).await?;
         self.pointer_down_pos = Some((hx, hy));
         Ok(())
     }
@@ -206,7 +191,7 @@ impl CdInput {
         size: (u32, u32),
     ) -> Result<(), String> {
         let (hx, hy) = hid_point(pt, size, self.orientation);
-        let res = self.send_raw_touch(TOUCHSCREEN_STATE_RELEASE, hx, hy).await;
+        let res = Box::pin(self.send_raw_touch(TOUCHSCREEN_STATE_RELEASE, hx, hy)).await;
         self.pointer_down_pos = None;
         let scroll_cmds = self.touch_scroll.on_pointer_active(false);
         debug_assert!(scroll_cmds.is_empty());
@@ -216,8 +201,7 @@ impl CdInput {
     pub(crate) async fn tap(&mut self, pt: (f64, f64), size: (u32, u32)) -> Result<(), String> {
         let (hx, hy) = hid_point(pt, size, self.orientation);
         let t0 = Instant::now();
-        self.uhid
-            .tap(hx, hy)
+        Box::pin(self.uhid.tap(hx, hy))
             .await
             .map_err(|e| format!("UniversalHidServiceClient::tap failed: {e}"))?;
         self.metrics.record(t0.elapsed());
@@ -229,9 +213,9 @@ impl CdInput {
         pt: (f64, f64),
         size: (u32, u32),
     ) -> Result<(), String> {
-        self.tap(pt, size).await?;
+        Box::pin(self.tap(pt, size)).await?;
         tokio::time::sleep(Duration::from_millis(80)).await;
-        self.tap(pt, size).await
+        Box::pin(self.tap(pt, size)).await
     }
 
     pub(crate) async fn long_press(
@@ -241,13 +225,9 @@ impl CdInput {
         duration_ms: u64,
     ) -> Result<(), String> {
         let (hx, hy) = hid_point(pt, size, self.orientation);
-        let _down_ms = self
-            .send_raw_touch(TOUCHSCREEN_STATE_CONTACT, hx, hy)
-            .await?;
+        let _down_ms = Box::pin(self.send_raw_touch(TOUCHSCREEN_STATE_CONTACT, hx, hy)).await?;
         tokio::time::sleep(Duration::from_millis(duration_ms.clamp(200, 5_000))).await;
-        let _up_ms = self
-            .send_raw_touch(TOUCHSCREEN_STATE_RELEASE, hx, hy)
-            .await?;
+        let _up_ms = Box::pin(self.send_raw_touch(TOUCHSCREEN_STATE_RELEASE, hx, hy)).await?;
         Ok(())
     }
 
@@ -264,8 +244,7 @@ impl CdInput {
         let steps = ((dur / 16).clamp(6, 120)) as u32;
         let delay_ms = (dur / u64::from(steps)).max(8);
         let t0 = Instant::now();
-        self.uhid
-            .drag(x1, y1, x2, y2, steps, delay_ms)
+        Box::pin(self.uhid.drag(x1, y1, x2, y2, steps, delay_ms))
             .await
             .map_err(|e| format!("UniversalHidServiceClient::drag failed: {e}"))?;
         self.metrics.record(t0.elapsed());
@@ -275,7 +254,7 @@ impl CdInput {
     /// iOS left-edge swipe back gesture along the model's shared edge-back path.
     pub(crate) async fn edge_back(&mut self, size: (u32, u32)) -> Result<(), String> {
         let (from, to) = ios_edge_back_path(size);
-        self.drag(from, to, size, 240).await
+        Box::pin(self.drag(from, to, size, 240)).await
     }
 
     /// Feed a Viewer wheel event through the pure [`TouchScroll`] state machine.
@@ -285,7 +264,7 @@ impl CdInput {
         now: Duration,
     ) -> Result<(), String> {
         let cmds = self.touch_scroll.on_wheel(event, now);
-        self.execute_touch_cmds(&cmds, event.screen_size).await
+        Box::pin(self.execute_touch_cmds(&cmds, event.screen_size)).await
     }
 
     /// Periodic tick lifting idle discrete-wheel contacts.
@@ -295,18 +274,18 @@ impl CdInput {
         size: (u32, u32),
     ) -> Result<(), String> {
         let cmds = self.touch_scroll.on_tick(now);
-        self.execute_touch_cmds(&cmds, size).await
+        Box::pin(self.execute_touch_cmds(&cmds, size)).await
     }
 
     /// Lift any active pointer or synthetic scroll touch (called on release / Viewer close).
     pub(crate) async fn release_active_touches(&mut self, size: (u32, u32)) -> Result<(), String> {
         let cmds = self.touch_scroll.cancel();
         let mut first_err: Option<String> = None;
-        if let Err(err) = self.execute_touch_cmds(&cmds, size).await {
+        if let Err(err) = Box::pin(self.execute_touch_cmds(&cmds, size)).await {
             first_err = Some(err);
         }
         if let Some((hx, hy)) = self.pointer_down_pos.take()
-            && let Err(err) = self.send_raw_touch(TOUCHSCREEN_STATE_RELEASE, hx, hy).await
+            && let Err(err) = Box::pin(self.send_raw_touch(TOUCHSCREEN_STATE_RELEASE, hx, hy)).await
             && first_err.is_none()
         {
             first_err = Some(err);
@@ -328,15 +307,13 @@ impl CdInput {
             match cmd {
                 TouchCmd::Down(x, y) | TouchCmd::Move(x, y) => {
                     let (hx, hy) = hid_point((x, y), size, self.orientation);
-                    let _ms = self
-                        .send_raw_touch(TOUCHSCREEN_STATE_CONTACT, hx, hy)
-                        .await?;
+                    let _ms =
+                        Box::pin(self.send_raw_touch(TOUCHSCREEN_STATE_CONTACT, hx, hy)).await?;
                 }
                 TouchCmd::Up(x, y) => {
                     let (hx, hy) = hid_point((x, y), size, self.orientation);
-                    let _ms = self
-                        .send_raw_touch(TOUCHSCREEN_STATE_RELEASE, hx, hy)
-                        .await?;
+                    let _ms =
+                        Box::pin(self.send_raw_touch(TOUCHSCREEN_STATE_RELEASE, hx, hy)).await?;
                 }
             }
         }
@@ -350,17 +327,21 @@ impl CdInput {
         usage_code: u64,
     ) -> Result<(), String> {
         let t0 = Instant::now();
-        self.indigo
-            .send_button(usage_page, usage_code, ButtonState::Down)
-            .await
-            .map_err(|e| format!("IndigoHidClient::send_button(Down) failed: {e}"))?;
+        Box::pin(
+            self.indigo
+                .send_button(usage_page, usage_code, ButtonState::Down),
+        )
+        .await
+        .map_err(|e| format!("IndigoHidClient::send_button(Down) failed: {e}"))?;
         self.metrics.record(t0.elapsed());
         tokio::time::sleep(BUTTON_HOLD_DELAY).await;
         let t1 = Instant::now();
-        self.indigo
-            .send_button(usage_page, usage_code, ButtonState::Up)
-            .await
-            .map_err(|e| format!("IndigoHidClient::send_button(Up) failed: {e}"))?;
+        Box::pin(
+            self.indigo
+                .send_button(usage_page, usage_code, ButtonState::Up),
+        )
+        .await
+        .map_err(|e| format!("IndigoHidClient::send_button(Up) failed: {e}"))?;
         self.metrics.record(t1.elapsed());
         Ok(())
     }
@@ -369,7 +350,7 @@ impl CdInput {
         if self.main_keyboard.as_ref().is_some_and(|kb| kb.is_active()) {
             return Ok(true);
         }
-        match self.uhid.create_main_keyboard().await {
+        match Box::pin(self.uhid.create_main_keyboard()).await {
             Ok(kb) => {
                 self.main_keyboard = Some(kb);
                 Ok(true)
@@ -389,19 +370,17 @@ impl CdInput {
     pub(crate) async fn press_keyboard_usage(&mut self, usage: u8) -> Result<(), String> {
         let parsed = KeyboardUsage::new(u16::from(usage))
             .map_err(|e| format!("invalid keyboard HID usage 0x{usage:02X}: {e}"))?;
-        if self.ensure_main_keyboard().await?
+        if Box::pin(self.ensure_main_keyboard()).await?
             && let Some(kb) = self.main_keyboard.as_mut()
         {
             let t0 = Instant::now();
-            self.uhid
-                .set_main_keyboard_usages(kb, [parsed])
+            Box::pin(self.uhid.set_main_keyboard_usages(kb, [parsed]))
                 .await
                 .map_err(|e| format!("mainKeyboard key down failed: {e}"))?;
             self.metrics.record(t0.elapsed());
             tokio::time::sleep(KEY_HOLD_DELAY).await;
             let t1 = Instant::now();
-            self.uhid
-                .set_main_keyboard_usages(kb, [])
+            Box::pin(self.uhid.set_main_keyboard_usages(kb, []))
                 .await
                 .map_err(|e| format!("mainKeyboard key up failed: {e}"))?;
             self.metrics.record(t1.elapsed());
@@ -409,15 +388,16 @@ impl CdInput {
         }
 
         let t0 = Instant::now();
-        self.indigo
-            .send_keyboard(u64::from(usage), ButtonState::Down)
-            .await
-            .map_err(|e| format!("IndigoHidClient::send_keyboard(Down) failed: {e}"))?;
+        Box::pin(
+            self.indigo
+                .send_keyboard(u64::from(usage), ButtonState::Down),
+        )
+        .await
+        .map_err(|e| format!("IndigoHidClient::send_keyboard(Down) failed: {e}"))?;
         self.metrics.record(t0.elapsed());
         tokio::time::sleep(KEY_HOLD_DELAY).await;
         let t1 = Instant::now();
-        self.indigo
-            .send_keyboard(u64::from(usage), ButtonState::Up)
+        Box::pin(self.indigo.send_keyboard(u64::from(usage), ButtonState::Up))
             .await
             .map_err(|e| format!("IndigoHidClient::send_keyboard(Up) failed: {e}"))?;
         self.metrics.record(t1.elapsed());
@@ -435,52 +415,53 @@ impl CdInput {
         let key_usage = KeyboardUsage::new(u16::from(key))
             .map_err(|e| format!("invalid key usage 0x{key:02X}: {e}"))?;
 
-        if self.ensure_main_keyboard().await?
+        if Box::pin(self.ensure_main_keyboard()).await?
             && let Some(kb) = self.main_keyboard.as_mut()
         {
             let t0 = Instant::now();
-            self.uhid
-                .set_main_keyboard_usages(kb, [mod_usage])
+            Box::pin(self.uhid.set_main_keyboard_usages(kb, [mod_usage]))
                 .await
                 .map_err(|e| format!("mainKeyboard modifier down failed: {e}"))?;
             self.metrics.record(t0.elapsed());
             tokio::time::sleep(Duration::from_millis(20)).await;
-            self.uhid
-                .set_main_keyboard_usages(kb, [mod_usage, key_usage])
-                .await
-                .map_err(|e| format!("mainKeyboard chord down failed: {e}"))?;
+            Box::pin(
+                self.uhid
+                    .set_main_keyboard_usages(kb, [mod_usage, key_usage]),
+            )
+            .await
+            .map_err(|e| format!("mainKeyboard chord down failed: {e}"))?;
             tokio::time::sleep(KEY_HOLD_DELAY).await;
-            self.uhid
-                .set_main_keyboard_usages(kb, [mod_usage])
+            Box::pin(self.uhid.set_main_keyboard_usages(kb, [mod_usage]))
                 .await
                 .map_err(|e| format!("mainKeyboard key up failed: {e}"))?;
             tokio::time::sleep(Duration::from_millis(20)).await;
-            self.uhid
-                .set_main_keyboard_usages(kb, [])
+            Box::pin(self.uhid.set_main_keyboard_usages(kb, []))
                 .await
                 .map_err(|e| format!("mainKeyboard modifier up failed: {e}"))?;
             return Ok(());
         }
 
-        self.indigo
-            .send_keyboard(u64::from(modifier), ButtonState::Down)
-            .await
-            .map_err(|e| format!("Indigo modifier down failed: {e}"))?;
+        Box::pin(
+            self.indigo
+                .send_keyboard(u64::from(modifier), ButtonState::Down),
+        )
+        .await
+        .map_err(|e| format!("Indigo modifier down failed: {e}"))?;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        self.indigo
-            .send_keyboard(u64::from(key), ButtonState::Down)
+        Box::pin(self.indigo.send_keyboard(u64::from(key), ButtonState::Down))
             .await
             .map_err(|e| format!("Indigo key down failed: {e}"))?;
         tokio::time::sleep(KEY_HOLD_DELAY).await;
-        self.indigo
-            .send_keyboard(u64::from(key), ButtonState::Up)
+        Box::pin(self.indigo.send_keyboard(u64::from(key), ButtonState::Up))
             .await
             .map_err(|e| format!("Indigo key up failed: {e}"))?;
         tokio::time::sleep(Duration::from_millis(20)).await;
-        self.indigo
-            .send_keyboard(u64::from(modifier), ButtonState::Up)
-            .await
-            .map_err(|e| format!("Indigo modifier up failed: {e}"))?;
+        Box::pin(
+            self.indigo
+                .send_keyboard(u64::from(modifier), ButtonState::Up),
+        )
+        .await
+        .map_err(|e| format!("Indigo modifier up failed: {e}"))?;
         Ok(())
     }
 
@@ -492,14 +473,14 @@ impl CdInput {
     ) -> Result<(), String> {
         match coredevice_key(key) {
             Some(CdKey::Button { page, usage }) => {
-                self.press_button(u64::from(page), u64::from(usage)).await
+                Box::pin(self.press_button(u64::from(page), u64::from(usage))).await
             }
-            Some(CdKey::Keyboard(usage)) => self.press_keyboard_usage(usage).await,
-            Some(CdKey::EdgeBack) => self.edge_back(size).await,
+            Some(CdKey::Keyboard(usage)) => Box::pin(self.press_keyboard_usage(usage)).await,
+            Some(CdKey::EdgeBack) => Box::pin(self.edge_back(size)).await,
             Some(CdKey::DoubleHome) => {
-                self.press_button(CONSUMER_USAGE_PAGE, USAGE_HOME).await?;
+                Box::pin(self.press_button(CONSUMER_USAGE_PAGE, USAGE_HOME)).await?;
                 tokio::time::sleep(DOUBLE_HOME_GAP).await;
-                self.press_button(CONSUMER_USAGE_PAGE, USAGE_HOME).await
+                Box::pin(self.press_button(CONSUMER_USAGE_PAGE, USAGE_HOME)).await
             }
             None => Err(format!(
                 "key '{}' is not supported on this iPhone connection (supported: home, back, power, lock, volume_up, volume_down, mute, enter, backspace, tab, escape, up, down, left, right)",
@@ -533,26 +514,25 @@ impl CdInput {
                     tokio::time::sleep(ASCII_KEY_GAP).await;
                 }
                 if shift {
-                    self.press_keyboard_chord(KEY_LEFT_SHIFT, usage).await?;
+                    Box::pin(self.press_keyboard_chord(KEY_LEFT_SHIFT, usage)).await?;
                 } else {
-                    self.press_keyboard_usage(usage).await?;
+                    Box::pin(self.press_keyboard_usage(usage)).await?;
                 }
             }
             return Ok(());
         }
 
         let mut pb: PasteboardServiceClient<Box<dyn ReadWrite>> =
-            handshake
-                .connect(handle)
+            Box::pin(handshake.connect(handle))
                 .await
                 .map_err(|e| format!("connect PasteboardServiceClient failed: {e}"))?;
 
-        pb.set_text(text, GENERAL_PASTEBOARD)
+        Box::pin(pb.set_text(text, GENERAL_PASTEBOARD))
             .await
             .map_err(|e| format!("PasteboardServiceClient::set_text failed: {e}"))?;
 
         tokio::time::sleep(PASTE_PRE_CMD_DELAY).await;
-        let paste_res = self.press_keyboard_chord(KEY_LEFT_GUI, KEY_V).await;
+        let paste_res = Box::pin(self.press_keyboard_chord(KEY_LEFT_GUI, KEY_V)).await;
         tokio::time::sleep(PASTE_POST_CMD_DELAY).await;
 
         paste_res
@@ -560,14 +540,14 @@ impl CdInput {
 
     /// Cleanly lift any active touch and deregister `mainKeyboard` before releasing the lease.
     pub(crate) async fn shutdown(&mut self, size: (u32, u32)) {
-        if let Err(err) = self.release_active_touches(size).await {
+        if let Err(err) = Box::pin(self.release_active_touches(size)).await {
             log::debug!(
                 "ios_cd {}: release_active_touches during shutdown failed: {err}",
                 self.udid
             );
         }
         if let Some(mut kb) = self.main_keyboard.take()
-            && let Err(err) = self.uhid.remove_main_keyboard(&mut kb).await
+            && let Err(err) = Box::pin(self.uhid.remove_main_keyboard(&mut kb)).await
         {
             log::debug!(
                 "ios_cd {}: remove_main_keyboard during shutdown failed: {err}",
@@ -584,11 +564,11 @@ pub(crate) async fn take_screenshot(
     handle: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
 ) -> Result<Vec<u8>, String> {
-    let mut sc: ScreenCaptureServiceClient<Box<dyn ReadWrite>> = handshake
-        .connect(handle)
-        .await
-        .map_err(|e| format!("connect ScreenCaptureServiceClient failed: {e}"))?;
-    sc.take_screenshot(None, ImageFormat::Png)
+    let mut sc: ScreenCaptureServiceClient<Box<dyn ReadWrite>> =
+        Box::pin(handshake.connect(handle))
+            .await
+            .map_err(|e| format!("connect ScreenCaptureServiceClient failed: {e}"))?;
+    Box::pin(sc.take_screenshot(None, ImageFormat::Png))
         .await
         .map_err(|e| format!("ScreenCaptureServiceClient::take_screenshot failed: {e}"))
 }

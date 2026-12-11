@@ -7,6 +7,7 @@ use super::widgets::{self, Frame};
 use super::{Blocks, Setup, mode_name};
 use crate::i18n::t;
 use crate::mac::notify;
+use crate::ui::kit::key_button;
 use crate::ui::theme::Theme;
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::settings::{self as rules, Attention, Pane};
@@ -90,7 +91,7 @@ impl Setup {
                 let rid = item.row(&pairs);
                 let base = widgets::row().top().nav(
                     SharedString::from(format!("setup-attention-{rid}")),
-                    self.jump_to(pane, rid.clone()),
+                    self.jump_to(pane, rid),
                 );
                 let (color, row) = match item {
                     Attention::Client(i) => {
@@ -141,7 +142,7 @@ impl Setup {
                             base.title(t("Side of Your Screens", "放在屏幕哪一侧"))
                                 .detail(super::park_detail(self.park, self.uc_recommended).0)
                                 .action(
-                                    widgets::key_button(
+                                    key_button(
                                         "setup-park-auto",
                                         t("Switch to Auto", "切为自动"),
                                         Some(theme.orange),
@@ -174,7 +175,7 @@ impl Setup {
 
     fn notifications_action(&self, theme: &Theme) -> AnyElement {
         let shell = self.shell.clone();
-        widgets::key_button(
+        key_button(
             "setup-attention-notifications-open",
             t("Open Settings…", "打开设置…"),
             Some(theme.orange),
@@ -237,7 +238,7 @@ impl Setup {
                 div().into_any_element()
             }
         } else {
-            widgets::key_button(
+            key_button(
                 "setup-overview-connect",
                 t("Connect", "接入"),
                 Some(theme.accent),

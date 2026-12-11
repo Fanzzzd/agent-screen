@@ -26,7 +26,7 @@ pub const DDI_TOTAL_BYTES: u64 = 18_045_645;
 /// Idle timeout before releasing the displayservice + HID lease when no Viewer/Peek holds it.
 pub const LEASE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default sliding window for [`RemountGuard`]: 10 minutes.
-pub const REMOUNT_GUARD_WINDOW: Duration = Duration::from_secs(10 * 60);
+pub const REMOUNT_GUARD_WINDOW: Duration = Duration::from_mins(10);
 /// Default allowed replacements inside [`REMOUNT_GUARD_WINDOW`] before flagging an Xcode loop.
 pub const REMOUNT_GUARD_MAX_REPLACEMENTS: usize = 1;
 

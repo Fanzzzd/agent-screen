@@ -13,7 +13,6 @@ pub(crate) enum PhoneErrorKind {
     Unsupported,
     NeedsSetup,
     Refused,
-    Gone,
     Failed,
 }
 
@@ -41,11 +40,6 @@ impl PhoneError {
 
     pub(crate) fn refused(message: impl Into<String>) -> Self {
         Self::new(PhoneErrorKind::Refused, message)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn gone(message: impl Into<String>) -> Self {
-        Self::new(PhoneErrorKind::Gone, message)
     }
 
     pub(crate) fn failed(message: impl Into<String>) -> Self {
