@@ -17,6 +17,15 @@ use std::time::{Duration, Instant};
 /// type the ANSI `]` key types `[` and `[` types `@`.
 const ANSI_KEYBOARD: i64 = 40;
 
+/// Test builds in the e2e instance with `AGENTSCREEN_TEST_FOCUS_READ=fail`
+/// take every key-window read before input for one that timed out, as on a
+/// busy app (`shared_app::focus_record_needed`).
+fn focus_read_fails_test() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("AGENTSCREEN_TEST_FOCUS_READ").as_deref() == Ok("fail")
+        && std::env::var("AGENTSCREEN_INSTANCE").as_deref() == Ok("e2e")
+}
+
 impl Worker {
     /// Make `target` the window keys go to, without raising it.
     ///
@@ -47,7 +56,9 @@ impl Worker {
         if stopped() {
             return;
         }
-        let before = crate::mac::ax::focused_window_id(target.pid);
+        let read = crate::mac::ax::read_focused_window_id(target.pid);
+        let answered = read.is_ok() && !focus_read_fails_test();
+        let before = read.ok().flatten().filter(|_| answered);
         if stopped() {
             return;
         }
@@ -75,7 +86,8 @@ impl Worker {
         }
         // Nor while the app names any window key, the target included:
         // AppKit in the app would take it for its app's activation (#273).
-        let record = agent_screen_model::shared_app::focus_record_needed(before);
+        // Nor where the read failed: the app may have a key window.
+        let record = agent_screen_model::shared_app::focus_record_needed(before, answered);
         // A window of an app in the background becomes key on a click and
         // drops that click: a new window, or any once the front app has
         // changed. Spend one where nothing is pressed, unless it had one
@@ -103,8 +115,13 @@ impl Worker {
         }
         if record {
             self.send_focus_checked(target, stopped);
-        } else {
+        } else if answered {
             self.mark_focused(target);
+        } else {
+            // Not marked: the next input reads the key window again.
+            log::debug!(
+                "input: {target:?}'s app didn't name its key window in time; no focus record"
+            );
         }
     }
 

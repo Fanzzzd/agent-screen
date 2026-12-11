@@ -592,13 +592,9 @@ fn return_front_before(
     }
 }
 
-/// Bring the user's app `front` back to the front, waiting up to 1 s.
-pub fn return_front(front: i32) {
-    return_front_unless(front, || false);
-}
-
-/// As `return_front`, but stop waiting once `stop` says so, as when the
-/// user acts: then what they did stands. Some apps, Electron ones and
+/// Bring the user's app `front` back to the front, waiting up to 1 s, but
+/// stop waiting once `stop` says so, as when the user acts: then what they
+/// did stands. Some apps, Electron ones and
 /// Dia, take AXFrontmost and stay behind; NSRunningApplication brings
 /// those.
 pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {

@@ -141,7 +141,7 @@ impl Shell {
                     .update(cx, |core, _| core.viewer_input(display, held));
             }
             Native::LauncherTyped => self.launcher_typed(cx),
-            Native::Activated { pid, previous } => self.activated(pid, previous, cx),
+            Native::Activated { pid, previous, at } => self.activated(pid, previous, at, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
             Native::UpdateReady => self.update_ready(cx),
             Native::MenuBarClick { display, x } => self.menu_bar(display, x, cx),

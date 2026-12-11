@@ -101,10 +101,13 @@ pub enum Native {
     },
     /// Sparkle downloaded an update, which waits to be installed.
     UpdateReady,
-    /// App `pid` became the front app, after `previous`.
+    /// App `pid` became the front app, after `previous`. `at` is when the
+    /// main thread ran `NSWorkspace`'s notification, so it measures the wait
+    /// for the Shell to handle it, not a stall before the notification.
     Activated {
         pid: i32,
         previous: Option<i32>,
+        at: std::time::Instant,
     },
     /// The user clicked, scrolled or typed on the Viewer's display image.
     ScreenTouched {

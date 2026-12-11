@@ -500,19 +500,26 @@ fn a_chromium_app_naming_the_users_window_while_the_agents_is_main_gets_it_back(
 fn no_focus_record_while_another_window_of_the_app_is_key() {
     // The user's window 7 is key in the background app: waking the
     // agent's window 9, or handing focus back to 7 while 9 is key.
-    assert!(!focus_record_needed(Some(7)));
+    assert!(!focus_record_needed(Some(7), true));
 }
 
 #[test]
 fn no_focus_record_to_a_window_that_is_key_already() {
     // The agent's window 9 was key before the front app changed.
-    assert!(!focus_record_needed(Some(9)));
+    assert!(!focus_record_needed(Some(9), true));
 }
 
 #[test]
 fn a_focus_record_still_goes_when_no_key_window_is_known() {
-    // The app didn't say, as a new window or a hung app.
-    assert!(focus_record_needed(None));
+    // The app said it has none, as for a new window.
+    assert!(focus_record_needed(None, true));
+}
+
+#[test]
+fn no_focus_record_when_the_key_window_read_failed() {
+    // Finder under load let the read time out: a record would make it the
+    // active app over the user's front window.
+    assert!(!focus_record_needed(None, false));
 }
 
 #[test]

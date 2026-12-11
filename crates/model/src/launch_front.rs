@@ -95,6 +95,37 @@ pub fn give_back_to(
     previous.filter(|&p| p != pid && p != own && p > 0)
 }
 
+/// How long after an app on an Agent Display made itself the front app a
+/// give-back of the front to the app before it may still start or run.
+/// Past it the user may have moved on, and the app before is stale: a
+/// busy main thread once handed it over seconds late, and it activated
+/// Finder over the window the user had clicked since.
+pub const RETURN_FRONT_WITHIN: Duration = Duration::from_millis(2_000);
+
+/// Whether a give-back of the front, from `pid`, which came to the front at
+/// `activated_at`, to `previous`, the app before it, should stop at `now`,
+/// with the window server's front process `front` (0 or less when it can't
+/// say): past `RETURN_FRONT_WITHIN`, or once an app other than these two
+/// came to the front since, as the user's click on their own window does.
+/// What they did stands. `previous` in front is the give-back's own
+/// `AXFrontmost` taking hold: an Electron app or Dia may still have to be
+/// activated as well, as `launch_front::give_back` does.
+pub fn return_front_stale<T>(activated_at: T, now: T, pid: i32, previous: i32, front: i32) -> bool
+where
+    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+{
+    now > activated_at + RETURN_FRONT_WITHIN || (front > 0 && front != pid && front != previous)
+}
+
+/// The app to give the front back to when an app on an Agent Display made
+/// itself the front app after `previous`: never `previous` when it is an
+/// agent's app too (`previous_agents`). In the benchmark Notes, which an
+/// agent had started, got the front back that way and kept the user's
+/// keys for minutes, through every click of theirs on their own window.
+pub fn return_front_to(previous: i32, previous_agents: bool) -> Option<i32> {
+    (!previous_agents).then_some(previous)
+}
+
 /// Faceless system processes that present a panel for a text field and
 /// make themselves the active app as they do. An agent's click or focus
 /// into a field of a background app makes it present one too, and it then
@@ -229,6 +260,83 @@ mod tests {
     }
 
     const PANEL: i32 = 500;
+    const STICKIES: i32 = 600;
+
+    #[test]
+    fn a_give_back_runs_while_the_app_is_still_in_front_and_fresh() {
+        let ms = Duration::from_millis;
+        assert!(!return_front_stale(
+            ms(1_000),
+            ms(1_100),
+            FINDER,
+            CURSOR,
+            FINDER
+        ));
+        assert!(!return_front_stale(
+            ms(1_000),
+            ms(3_000),
+            FINDER,
+            CURSOR,
+            FINDER
+        ));
+        // WindowServer couldn't say: the time decides.
+        assert!(!return_front_stale(
+            ms(1_000),
+            ms(1_100),
+            FINDER,
+            CURSOR,
+            -1
+        ));
+        // The give-back's AXFrontmost took hold in WindowServer while
+        // NSWorkspace still names the app: its activate fallback still runs.
+        assert!(!return_front_stale(
+            ms(1_000),
+            ms(1_300),
+            FINDER,
+            CURSOR,
+            CURSOR
+        ));
+    }
+
+    #[test]
+    fn the_front_never_goes_back_to_another_agents_app() {
+        assert_eq!(return_front_to(CURSOR, false), Some(CURSOR));
+        assert_eq!(return_front_to(FINDER, true), None);
+    }
+
+    #[test]
+    fn a_late_give_back_is_dropped() {
+        // A main-thread stall handed the activation over 13 s late.
+        let ms = Duration::from_millis;
+        assert!(return_front_stale(
+            ms(1_000),
+            ms(3_001),
+            FINDER,
+            CURSOR,
+            FINDER
+        ));
+        assert!(return_front_stale(
+            ms(1_000),
+            ms(14_000),
+            FINDER,
+            CURSOR,
+            -1
+        ));
+    }
+
+    #[test]
+    fn a_give_back_stops_once_another_app_came_to_the_front() {
+        // The user clicked Cursor's window since Finder came to the front, and
+        // the give-back was to Stickies.
+        let ms = Duration::from_millis;
+        assert!(return_front_stale(
+            ms(1_000),
+            ms(1_100),
+            FINDER,
+            STICKIES,
+            CURSOR
+        ));
+    }
 
     #[test]
     fn autofill_is_a_system_panel_and_other_apps_are_not() {

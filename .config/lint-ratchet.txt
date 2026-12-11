@@ -2515,9 +2515,9 @@
 3 unreachable_pub apps/macos/src/mac/hang.rs
 3 unreachable_pub apps/macos/src/mac/hotkey.rs
 2 unreachable_pub apps/macos/src/mac/ime/borrow.rs
-2 unreachable_pub apps/macos/src/mac/ime/handback.rs
+1 unreachable_pub apps/macos/src/mac/ime/handback.rs
 2 unreachable_pub apps/macos/src/mac/ime/idle.rs
-19 unreachable_pub apps/macos/src/mac/ime/mod.rs
+18 unreachable_pub apps/macos/src/mac/ime/mod.rs
 3 unreachable_pub apps/macos/src/mac/ime/source.rs
 17 unreachable_pub apps/macos/src/mac/input/agent_keys.rs
 5 unreachable_pub apps/macos/src/mac/input/agent_pointer.rs
