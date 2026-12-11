@@ -23,6 +23,7 @@ pub mod ime;
 pub mod input;
 pub mod key_hold;
 pub mod keychain;
+pub mod launch_front;
 pub mod menubar;
 pub mod mux;
 pub mod native;

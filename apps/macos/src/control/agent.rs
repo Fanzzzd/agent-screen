@@ -12772,6 +12772,12 @@ async fn launch_now(
     // The new window may take the app's key focus from the user's window
     // before Agent Screen sees it: note theirs now, to hand it back after.
     let mut user_window = None;
+    // A running app asked for a window may activate itself as it shows it,
+    // as Finder does: the user's front app gets the front back while the
+    // launch runs and a moment after (`mac::launch_front`).
+    let _front_guard = running
+        .filter(|_| !fresh)
+        .map(crate::mac::launch_front::guard);
     if let Some(pid) = running.filter(|_| !fresh) {
         core.update(cx, |c, _| c.forwarder(id))
             .remember_user_window(pid)
@@ -14361,8 +14367,13 @@ async fn restore_reopen_front(
         return;
     };
     let started = cascade.started;
+    // Keys typed to the app since don't count: they went to it because it
+    // came to the front. NSRunningApplication's activate from a background
+    // app is only a request: WindowServer's front process goes back first.
     let restored = off(cx, move || {
-        app::frontmost_pid() == Some(pid) && !user_acted_in(pid, started) && app::activate(front)
+        app::frontmost_pid() == Some(pid)
+            && !crate::mac::catch::user_brought_forward(pid, started)
+            && crate::mac::launch_front::give_back(pid, front, started)
     })
     .await;
     if restored {

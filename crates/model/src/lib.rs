@@ -37,6 +37,7 @@ pub mod key_window;
 pub mod keychord;
 pub mod landing;
 pub mod launch;
+pub mod launch_front;
 pub mod location;
 pub mod mcp_process;
 pub mod menu_press;
