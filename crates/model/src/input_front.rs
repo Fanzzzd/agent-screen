@@ -109,6 +109,85 @@ where
     )
 }
 
+/// How long an input stays known: past `INPUT_AFTER`, for an activation
+/// the Shell handles late.
+pub const INPUT_KEPT: Duration = Duration::from_secs(10);
+
+/// The agents' recent inputs to each app, a posted key or click or an
+/// element action, with the lists of windows there were before them, `W`.
+/// The agent may post more keys between the app's activation and the
+/// moment Agent Screen weighs it, and a window list taken after the input
+/// that opened a window already holds that window: so each input and each
+/// list stays known `INPUT_KEPT`, and an activation is weighed against the
+/// first input `INPUT_AFTER` or less before it and the list from before
+/// that input.
+#[derive(Clone, Debug)]
+pub struct Inputs<T, W> {
+    inputs: Vec<(i32, T)>,
+    lists: Vec<(i32, T, W)>,
+}
+
+impl<T, W> Default for Inputs<T, W> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, W> Inputs<T, W> {
+    pub const fn new() -> Self {
+        Self {
+            inputs: Vec::new(),
+            lists: Vec::new(),
+        }
+    }
+}
+
+impl<T, W> Inputs<T, W>
+where
+    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    W: Clone,
+{
+    /// Whether an input to `pid` at `now` needs a new list of windows
+    /// first: none was taken for it in the last `INPUT_AFTER`.
+    pub fn needs_list(&self, pid: i32, now: T) -> bool {
+        !self
+            .lists
+            .iter()
+            .any(|&(p, at, _)| p == pid && at <= now && at + INPUT_AFTER >= now)
+    }
+
+    /// The agent's input is about to reach `pid` at `now`, with `list`, the
+    /// windows there are, when `needs_list` asked for one.
+    pub fn note(&mut self, pid: i32, now: T, list: Option<W>) {
+        self.inputs.retain(|&(_, at)| at + INPUT_KEPT >= now);
+        // A kept input may need a list up to `INPUT_AFTER` older than it.
+        self.lists
+            .retain(|(_, at, _)| *at + INPUT_KEPT + INPUT_AFTER >= now);
+        if let Some(list) = list {
+            self.lists.push((pid, now, list));
+        }
+        self.inputs.push((pid, now));
+    }
+
+    /// The input an activation of `pid` at `at` may be the doing of: the
+    /// first of the agent's inputs to it `INPUT_AFTER` or less before `at`,
+    /// with the windows there were before it, the latest list taken at or
+    /// before it.
+    pub fn before(&self, pid: i32, at: T) -> Option<(T, W)> {
+        let first = self
+            .inputs
+            .iter()
+            .filter(|&&(p, i)| p == pid && i <= at && i + INPUT_AFTER >= at)
+            .map(|&(_, i)| i)
+            .min()?;
+        self.lists
+            .iter()
+            .filter(|(p, l, _)| *p == pid && *l <= first)
+            .max_by_key(|(_, l, _)| *l)
+            .map(|(_, _, w)| (first, w.clone()))
+    }
+}
+
 /// How long after a give-back ends a key of the user's to the app still
 /// counts for the app they had in front: the key monitor names the front app
 /// as macOS last reported it, and macOS reports the activation late.
@@ -161,6 +240,14 @@ where
             from,
             until: None,
         });
+    }
+
+    /// No give-back from `pid`, which came to the front at `from`: the user
+    /// or Agent Screen brought it, or no window shows the agent's input
+    /// did. The keys the user typed to it meanwhile were theirs for it.
+    pub fn cancel(&mut self, pid: i32, from: T) {
+        self.held
+            .retain(|s| !(s.pid == pid && s.from == from && s.until.is_none()));
     }
 
     /// The give-back from `pid` ended at `at`, whether `previous` came back
@@ -333,6 +420,92 @@ mod tests {
             !agents_window(None, &[USERS], existed, on_display),
             "no focused window, none new"
         );
+    }
+
+    /// Window lists: the ids of every window there was.
+    type List = &'static [u32];
+    const USERS: List = &[10];
+    const WITH_SEARCH: List = &[10, 90];
+
+    /// Note an input to `pid` at `now`, with a list when it needs one.
+    fn note(inputs: &mut Inputs<Duration, List>, pid: i32, now: u64, list: List) {
+        let list = inputs.needs_list(pid, ms(now)).then_some(list);
+        inputs.note(pid, ms(now), list);
+    }
+
+    #[test]
+    fn a_key_after_the_activation_leaves_the_input_that_brought_it() {
+        // Command-F at 1 s; Finder came to the front at 1.7 s; the agent
+        // typed on at 1.8 s, before Agent Screen weighed the activation.
+        let mut inputs = Inputs::new();
+        note(&mut inputs, FINDER, 1_000, USERS);
+        note(&mut inputs, FINDER, 1_800, WITH_SEARCH);
+        assert_eq!(inputs.before(FINDER, ms(1_700)), Some((ms(1_000), USERS)));
+        assert_eq!(
+            inputs.before(FINDER, ms(3_900)),
+            Some((ms(1_000), USERS)),
+            "the first input of the last INPUT_AFTER"
+        );
+        assert_eq!(inputs.before(FINDER, ms(999)), None, "none before it");
+        assert_eq!(inputs.before(STICKIES, ms(1_700)), None, "only that app");
+    }
+
+    #[test]
+    fn a_list_taken_after_the_window_opened_doesnt_hide_it() {
+        // The agent typed at 0 s; Command-F at 2.5 s opened the search
+        // window; a key at 3.1 s needed a new list, which holds it; Finder
+        // came to the front at 3.2 s.
+        let mut inputs = Inputs::new();
+        note(&mut inputs, FINDER, 0, USERS);
+        assert!(!inputs.needs_list(FINDER, ms(2_500)));
+        note(&mut inputs, FINDER, 2_500, WITH_SEARCH);
+        assert!(inputs.needs_list(FINDER, ms(3_100)));
+        note(&mut inputs, FINDER, 3_100, WITH_SEARCH);
+        assert_eq!(
+            inputs.before(FINDER, ms(3_200)),
+            Some((ms(2_500), USERS)),
+            "the list from before Command-F"
+        );
+        assert_eq!(
+            inputs.before(FINDER, ms(6_000)),
+            Some((ms(3_100), WITH_SEARCH)),
+            "a later activation weighs the later list"
+        );
+    }
+
+    #[test]
+    fn inputs_stay_known_input_kept_and_no_longer() {
+        let mut inputs = Inputs::new();
+        note(&mut inputs, FINDER, 0, USERS);
+        note(&mut inputs, STICKIES, 9_000, USERS);
+        assert_eq!(inputs.before(FINDER, ms(3_000)), Some((ms(0), USERS)));
+        assert_eq!(inputs.before(FINDER, ms(3_001)), None, "past INPUT_AFTER");
+        note(&mut inputs, STICKIES, 12_500, USERS);
+        assert_eq!(inputs.inputs.len(), 2, "Finder's input dropped");
+        assert_eq!(inputs.lists.len(), 3, "its list may still be read");
+        note(&mut inputs, STICKIES, 30_000, USERS);
+        assert_eq!(inputs.inputs.len(), 1);
+        assert_eq!(inputs.lists.len(), 1);
+    }
+
+    #[test]
+    fn keys_while_the_give_back_is_weighed_count_for_the_users_app() {
+        // Finder came to the front at 1.7 s after the agent's key at 1 s.
+        // The span opens as the activation is weighed: the windows' look
+        // takes up to FOCUS_SETTLES, and the user's keys meanwhile went to
+        // Finder only because it was in front.
+        let mut taken: Taken<Duration> = Taken::new();
+        taken.begin(FINDER, STICKIES, ms(1_000));
+        assert_eq!(taken.meant(FINDER, ms(1_900)), Some(STICKIES));
+        // No window shows the agent's key brought it: Finder stays, and the
+        // keys were the user's for Finder.
+        taken.cancel(FINDER, ms(1_000));
+        assert_eq!(taken.meant(FINDER, ms(1_900)), None);
+        // A give-back that ran keeps its span.
+        taken.begin(FINDER, STICKIES, ms(5_000));
+        taken.end(FINDER, ms(5_300));
+        taken.cancel(FINDER, ms(5_000));
+        assert_eq!(taken.meant(FINDER, ms(5_100)), Some(STICKIES));
     }
 
     #[test]
