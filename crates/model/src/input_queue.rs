@@ -5,7 +5,7 @@
 
 use crate::autonomy::Mode;
 use crate::model::DisplayId;
-use crate::popup_hold::{self, Held, Input};
+use crate::popup_hold::{self, Held, Input, Next};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const IDLE_MS: u64 = 30_000;
@@ -214,8 +214,15 @@ pub struct PopupHold {
     pub owner: Owner,
     /// The pop-up's window.
     pub window: u32,
-    /// The grant ends then at the latest.
+    /// The grant ends then at the latest: the cap after the click, or
+    /// after the session's last typing (`popup_hold::renewed`).
     pub until_ms: u64,
+    /// When the click that began the hold ran: the hold ends
+    /// `POPUP_HOLD_MAX_MS` after it at the latest.
+    pub began_ms: u64,
+    /// The session typed under the hold: the app may have drawn its
+    /// results in a new pop-up (`popup_hold::follows`).
+    pub typed: bool,
     /// The holding session's next loan on that display, while it runs: the
     /// hold stays through it, and what the loan did decides whether it
     /// goes on (`Queue::finish`).
@@ -1247,7 +1254,7 @@ impl Queue {
             && hold.next == Some(id)
         {
             hold.next = None;
-            hold.over |= popup_hold::after_next_input(input) == Held::Ends;
+            hold.over |= popup_hold::after_next_input(Next::Other, input, false) == Held::Ends;
         }
         self.refresh_idle(now);
         self.tick(now);
@@ -1279,6 +1286,8 @@ impl Queue {
                 owner,
                 window,
                 until_ms: until,
+                began_ms: until.saturating_sub(popup_hold::POPUP_HOLD_CAP_MS),
+                typed: false,
                 next: None,
                 over: false,
             });
@@ -1316,14 +1325,55 @@ impl Queue {
     }
 
     /// The holding session's next input on the held display, one that
-    /// took no loan, is over, and sent `input`: the hold that real click
-    /// `request` began ends or goes on by it
-    /// (`popup_hold::after_next_input`). Whether it ended.
-    pub fn next_input(&mut self, request: RequestId, input: Input, now: u64) -> bool {
-        match popup_hold::after_next_input(input) {
-            Held::Ends => self.release_popup(request, now),
-            Held::Stays => false,
+    /// took no loan, is over: it was `next`, it sent `input`, and a pop-up
+    /// of the held app was still open after it or not (`open_after`). The
+    /// hold that real click `request` began ends or goes on by it
+    /// (`popup_hold::after_next_input`). Typing that keeps it renews its
+    /// cap (`popup_hold::renewed`). Whether it ended.
+    pub fn next_input(
+        &mut self,
+        request: RequestId,
+        next: Next,
+        input: Input,
+        open_after: bool,
+        now: u64,
+    ) -> bool {
+        if self.popup_hold().map(|hold| hold.request) != Some(request) {
+            return false;
         }
+        match popup_hold::after_next_input(next, input, open_after) {
+            Held::Ends => self.release_popup(request, now),
+            Held::Stays => {
+                if input == Input::Sent
+                    && let Some(hold) = self.grant.as_mut().and_then(|g| g.popup.as_mut())
+                {
+                    hold.typed = true;
+                    hold.until_ms = popup_hold::renewed(hold.began_ms, now);
+                }
+                false
+            }
+        }
+    }
+
+    /// The pop-up the hold of real click `request` is for left the
+    /// screen, and `successor` is another pop-up of its app on the display,
+    /// if any. After typing the hold follows it, since the app may have
+    /// drawn its results for the new text there (`popup_hold::follows`);
+    /// otherwise the hold ends (`release_popup`). Whether it ended.
+    pub fn popup_gone(&mut self, request: RequestId, successor: Option<u32>, now: u64) -> bool {
+        let Some(hold) = self
+            .grant
+            .as_mut()
+            .and_then(|g| g.popup.as_mut())
+            .filter(|hold| hold.request == request && !hold.over)
+        else {
+            return false;
+        };
+        if let Some(window) = popup_hold::follows(hold.window, hold.typed, successor) {
+            hold.window = window;
+            return false;
+        }
+        self.release_popup(request, now)
     }
 
     /// The hold is over. The grant ends with it in the next `tick`, or
@@ -1669,6 +1719,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::popup_hold::{POPUP_HOLD_CAP_MS, POPUP_HOLD_MAX_MS};
 
     fn owner(session: &str, display: DisplayId) -> Owner {
         Owner {
@@ -3419,18 +3470,104 @@ mod tests {
         let (mut q, click) = held();
         let drag = add(&mut q, "b", 2, "drag", 200);
         // Refused, as a click aimed at a pop-up that moved: the hold stays.
-        assert!(!q.next_input(click, Input::Nothing, 300));
+        assert!(!q.next_input(click, Next::Other, Input::Nothing, true, 300));
         assert_eq!(q.popup_hold().map(|hold| hold.request), Some(click));
         assert_eq!(q.start(300), None);
         // Another hold's input, as a stale one: nothing.
-        assert!(!q.next_input(click + 1, Input::Sent, 350));
+        assert!(!q.next_input(click + 1, Next::Other, Input::Sent, true, 350));
         assert!(q.popup_hold().is_some());
         // It ran: the grant ends, and restores before the drag.
-        assert!(q.next_input(click, Input::Sent, 400));
+        assert!(q.next_input(click, Next::Other, Input::Sent, true, 400));
         assert!(q.grant().is_none());
         assert!(q.pending_end().unwrap().restore);
         assert_eq!(q.start(400), None);
         assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn typing_into_a_search_box_keeps_the_hold_until_a_result_is_chosen() {
+        // The real click opened the search box's pop-up at 100.
+        let (mut q, click) = held();
+        // Another session waits: nothing of it runs while the agent types.
+        let drag = add(&mut q, "b", 2, "drag", 150);
+        // Select All, then the query: the app stays in front, so its
+        // results can show.
+        assert!(!q.next_input(click, Next::Typing, Input::Sent, true, 200));
+        assert!(!q.next_input(click, Next::Typing, Input::Sent, false, 300));
+        assert_eq!(q.popup_hold().map(|hold| hold.request), Some(click));
+        assert_eq!(q.start(300), None);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+        // The cap counts from the last typing.
+        assert_eq!(q.popup_hold().unwrap().until_ms, 300 + POPUP_HOLD_CAP_MS);
+        assert!(!q.tick(20_100));
+        assert!(q.popup_hold().is_some());
+        // Down to a result, with its results still open: the hold stays.
+        assert!(!q.next_input(click, Next::MovesOn, Input::Sent, true, 400));
+        assert!(q.popup_hold().is_some());
+        // Return chose it and the results closed: the grant ends and
+        // restores before the other session's drag.
+        assert!(q.next_input(click, Next::MovesOn, Input::Sent, false, 500));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+        assert_eq!(q.start(500), None);
+        assert_eq!(q.request(drag).unwrap().status, Status::Queued);
+    }
+
+    #[test]
+    fn a_click_after_typing_ends_the_hold() {
+        let (mut q, click) = held();
+        assert!(!q.next_input(click, Next::Typing, Input::Sent, true, 200));
+        // The choice in the results.
+        assert!(q.next_input(click, Next::Other, Input::Sent, true, 300));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn typing_never_holds_past_the_absolute_bound() {
+        let (mut q, click) = held();
+        // The click began the hold at 100; typing every 15 s.
+        let mut now = 100;
+        while now + 15_000 < 100 + POPUP_HOLD_MAX_MS {
+            now += 15_000;
+            assert!(!q.next_input(click, Next::Typing, Input::Sent, true, now));
+            assert!(!q.tick(now));
+        }
+        assert_eq!(q.popup_hold().unwrap().until_ms, 100 + POPUP_HOLD_MAX_MS);
+        assert!(!q.tick(100 + POPUP_HOLD_MAX_MS - 1));
+        assert!(q.tick(100 + POPUP_HOLD_MAX_MS));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
+    }
+
+    #[test]
+    fn the_users_touch_still_ends_a_hold_the_agent_typed_into() {
+        let (mut q, click) = held();
+        assert!(!q.next_input(click, Next::Typing, Input::Sent, true, 200));
+        q.user_input();
+        assert!(q.grant().is_none());
+        assert_eq!(q.popup_hold(), None);
+    }
+
+    #[test]
+    fn after_typing_the_hold_follows_the_apps_new_results_pop_up() {
+        let (mut q, click) = held();
+        // Nothing typed yet: the pop-up closed, and the hold ends, even with
+        // another pop-up of the app open.
+        let (mut untyped, first) = held();
+        assert!(untyped.popup_gone(first, Some(78), 200));
+        assert!(untyped.grant().is_none());
+        // The query redrew the results in window 78.
+        assert!(!q.next_input(click, Next::Typing, Input::Sent, true, 200));
+        assert!(!q.popup_gone(click, Some(78), 300));
+        assert_eq!(q.popup_hold().map(|hold| hold.window), Some(78));
+        // A stale hold's look: nothing.
+        assert!(!q.popup_gone(click + 1, None, 350));
+        assert!(q.popup_hold().is_some());
+        // No pop-up of the app left: the hold ends.
+        assert!(q.popup_gone(click, None, 400));
+        assert!(q.grant().is_none());
+        assert!(q.pending_end().unwrap().restore);
     }
 
     #[test]

@@ -45,6 +45,10 @@
 //!   ends with that input: your pointer and front app come back.
 //! - B3: the card opens again with `real_input`; once it closes (SIGUSR1)
 //!   the hold ends by itself.
+//! - B4: a `real_input` click on the search box opens its results pop-up,
+//!   held. Select All and typed text keep Popups in front, so the results
+//!   for the query show; Return chooses the first result and the hold
+//!   ends: your pointer and front app come back.
 //!
 //! Run it:
 //!
@@ -677,6 +681,63 @@ fn real_steps(
     let returned = until(4000, back);
     check(
         "B3: once the pop-up closes, the hold ends by itself: your pointer and front app are back",
+        returned,
+        format!(
+            "front {} (stand-in {stand_in}), grant {}, pointer {pointer:?} -> {:?}\n{}",
+            front(),
+            grant(),
+            where_now(),
+            tail(&popups.log, 12)
+        ),
+    );
+
+    // B4. A search box whose results show only while the app is in front:
+    // the agent types before it chooses, and the keys keep the hold.
+    stage.call("debugActivity", json!({ "idleMs": 9000 }))?;
+    sleep_ms(1200);
+    let search = popups.point(client, id, "search", (100.0, 15.0))?;
+    let focused = click(client, id, search, true)?;
+    let title = popups.title(client, id);
+    let results = popups.state()["resultsWindow"].to_string();
+    check(
+        "B4: a real_input click on the search box opens its results pop-up, held",
+        !focused.is_error
+            && title.contains("results=1")
+            && focused.text().contains(&results)
+            && front() == fixture,
+        format!("{title:?} front {} / {}", front(), focused.first_text()),
+    );
+    let all = computer(client, id, json!({ "action": "key", "text": "cmd+a" }))?;
+    let typed = computer(client, id, json!({ "action": "type", "text": "atticus" }))?;
+    sleep_ms(1000);
+    let title = popups.title(client, id);
+    let (now_front, now_grant) = (front(), grant());
+    check(
+        "B4: Select All and typed text keep its app in front and the grant held, so the results for the query show",
+        !all.is_error
+            && !typed.is_error
+            && title.contains("results=1")
+            && title.contains("query=atticus")
+            && now_front == fixture
+            && now_grant == "auto",
+        format!(
+            "{title:?} front {now_front} (fixture {fixture}), grant {now_grant} / {} / {}\n{}",
+            all.first_text(),
+            typed.first_text(),
+            tail(&popups.log, 12)
+        ),
+    );
+    let chose = computer(client, id, json!({ "action": "key", "text": "Return" }))?;
+    sleep_ms(300);
+    let title = popups.title(client, id);
+    check(
+        "B4: Return chooses the first result",
+        !chose.is_error && title.contains("got=result-atticus"),
+        format!("{title:?} / {}", chose.first_text()),
+    );
+    let returned = until(4000, back);
+    check(
+        "B4: with the results closed, the hold ends: your pointer and front app are back",
         returned,
         format!(
             "front {} (stand-in {stand_in}), grant {}, pointer {pointer:?} -> {:?}\n{}",

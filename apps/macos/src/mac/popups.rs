@@ -503,3 +503,47 @@ pub fn opened_by_click(
         std::thread::sleep(Duration::from_millis(popup_hold::OPENS_LOOK_MS));
     }
 }
+
+/// The hold a real click's pop-up began, with what was on screen before
+/// that click: a pop-up the session's typing makes the app draw is one not
+/// on screen then (`popup_hold::follows`).
+struct HoldBase {
+    request: u64,
+    display: DisplayId,
+    pid: i32,
+    before: Vec<Listed>,
+}
+
+/// The latest hold's base. A new hold replaces it.
+static HOLD: Mutex<Option<HoldBase>> = Mutex::new(None);
+
+/// Real click `request` in app `pid` on `display` opened a pop-up that
+/// holds the grant; `before` is the window list from before the click.
+pub fn hold_began(request: u64, display: DisplayId, pid: i32, before: Vec<Listed>) {
+    if let Ok(mut hold) = HOLD.lock() {
+        *hold = Some(HoldBase {
+            request,
+            display,
+            pid,
+            before,
+        });
+    }
+}
+
+/// A pop-up of the held app open on its display, for the hold of real
+/// click `request`: `window`, the one the hold is for, while it is open,
+/// otherwise another the app opened since the click. None when there is
+/// none, or the hold is not this one's. Blocks on a window list.
+pub fn held_open(request: u64, window: u32) -> Option<u32> {
+    let (display, pid, before) = HOLD
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|hold| hold.request == request)
+        .map(|hold| (hold.display, hold.pid, hold.before.clone()))?;
+    if open(window) {
+        return Some(window);
+    }
+    let area = cg::display_bounds(display);
+    popup_hold::opened(&before, &cg::on_screen_listed(), pid, area).map(|found| found.window)
+}

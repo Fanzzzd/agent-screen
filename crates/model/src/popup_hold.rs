@@ -10,18 +10,26 @@
 //! the app stays in front, with the Red Glow and the Input Bar, until the
 //! session's next input on that display has run, the pop-up closes, the
 //! user touches the mouse or keyboard, or `POPUP_HOLD_CAP_MS` passes. Then
-//! it ends and restores as before.
+//! it ends and restores as before. Keys and typed text the session sends
+//! meanwhile keep it (`Next`): a search box's results show only while its
+//! app is in front, and the agent types before it chooses.
 //!
 //! On the background route nothing brings the app to the front, so such a
 //! pop-up closes as it opens, or never shows. The reply then says why, and
 //! to make the click that opens one with `real_input`.
 
 use crate::input_queue::Opened;
+use crate::keychord::KeyChord;
 use crate::model::Rect;
 use crate::open_menu::{Listed, MENU_LAYER, Menu};
 
-/// The longest a held grant keeps the agent's app in front, in ms.
+/// The longest a held grant keeps the agent's app in front, in ms, from
+/// the click that began the hold or from the session's last typing.
 pub const POPUP_HOLD_CAP_MS: u64 = 20_000;
+
+/// The longest a hold lasts from the click that began it, in ms, however
+/// long the session types.
+pub const POPUP_HOLD_MAX_MS: u64 = 60_000;
 
 /// How long a real click's pop-up gets to show before the loan ends, in
 /// ms, and how often to look.
@@ -110,11 +118,53 @@ pub fn is_next_input(method: &str) -> bool {
     )
 }
 
+/// What the holding session's next input on the held display does to the
+/// pop-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Typed text, or keys without Return, Enter, Escape or Tab: it edits
+    /// the field the click put the caret in, or moves a highlight with
+    /// the arrows. A search box's results show only while its app is in
+    /// front, so the hold goes on.
+    Typing,
+    /// Return, Enter, Escape or Tab, alone or among other keys or text: it
+    /// chooses, cancels or leaves the field. The hold goes on only while a
+    /// pop-up of the app is still open after it.
+    MovesOn,
+    /// A click, a scroll, a drag or an element action: a choice in the
+    /// pop-up, or elsewhere.
+    Other,
+}
+
+impl Next {
+    /// What control method `method` is, with its `keys` for a key and its
+    /// `text` for typed text. Keys that do not parse are `Other`: the call
+    /// is refused before it sends anything.
+    pub fn of(method: &str, keys: Option<&str>, text: Option<&str>) -> Next {
+        /// Return, keypad Enter, Tab and Escape.
+        const MOVE_ON: [u16; 4] = [36, 76, 48, 53];
+        match method {
+            "key" | "holdKey" => match keys.map(KeyChord::parse_sequence) {
+                Some(Ok(chords)) if chords.iter().any(|c| MOVE_ON.contains(&c.code)) => {
+                    Next::MovesOn
+                }
+                Some(Ok(_)) => Next::Typing,
+                _ => Next::Other,
+            },
+            "type" => match text {
+                Some(text) if text.contains(['\n', '\r', '\t']) => Next::MovesOn,
+                Some(_) => Next::Typing,
+                None => Next::Other,
+            },
+            _ => Next::Other,
+        }
+    }
+}
+
 /// What came of an input the holding session sent to the held display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
-    /// It went out, whole or in part: it chose in the pop-up, or went
-    /// elsewhere.
+    /// It went out, whole or in part.
     Sent,
     /// Nothing went out: it was refused first, as a click whose target
     /// changed, or it waits.
@@ -124,7 +174,7 @@ pub enum Input {
 /// What a hold does once its session's next input is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
-    /// It goes on, for the input the agent sends instead, until another of
+    /// It goes on, for the input the agent sends next, until another of
     /// its ends: the pop-up closes, the user touches, the cap.
     Stays,
     /// It is over: the grant ends and the user's front app comes back
@@ -134,14 +184,36 @@ pub enum Held {
 
 /// Whether a hold goes on after its session's next input on the display,
 /// which did not open a pop-up of its own (`after_click` holds for that
-/// one). An input that sent something ends it, whatever waits in the
-/// queue. One that sent nothing chose nothing: the pop-up is still what
-/// the agent acts on next.
-pub fn after_next_input(input: Input) -> Held {
-    match input {
-        Input::Sent => Held::Ends,
-        Input::Nothing => Held::Stays,
+/// one). `open_after` says whether a pop-up of the held app is still on
+/// the display once the input ran. Typing keeps the hold: the app's
+/// results show only while it is in front. Return, Enter, Escape or Tab
+/// keep it only while a pop-up is still open, as results that stay after
+/// Tab. Any other input that sent something ends it, whatever waits in
+/// the queue. One that sent nothing chose nothing: the pop-up is still
+/// what the agent acts on next.
+pub fn after_next_input(next: Next, input: Input, open_after: bool) -> Held {
+    match (input, next) {
+        (Input::Nothing, _) | (Input::Sent, Next::Typing) => Held::Stays,
+        (Input::Sent, Next::MovesOn) if open_after => Held::Stays,
+        (Input::Sent, _) => Held::Ends,
     }
+}
+
+/// When a hold that began at `began` ends at the latest, once its session
+/// typed at `now`: `POPUP_HOLD_CAP_MS` from then, and never later than
+/// `POPUP_HOLD_MAX_MS` after the click.
+pub fn renewed(began: u64, now: u64) -> u64 {
+    now.saturating_add(POPUP_HOLD_CAP_MS)
+        .min(began.saturating_add(POPUP_HOLD_MAX_MS))
+}
+
+/// The window a hold follows once its pop-up `window` left the screen:
+/// `successor`, another pop-up of the same app on the display, when the
+/// session typed since the click (`typed`), since an app may draw its
+/// results for the new text in a new window. Otherwise None, and the hold
+/// ends.
+pub fn follows(window: u32, typed: bool, successor: Option<u32>) -> Option<u32> {
+    successor.filter(|next| typed && *next != window)
 }
 
 /// What a background click's reply adds about the app's pop-ups.
@@ -558,10 +630,88 @@ mod tests {
 
     #[test]
     fn an_input_that_sent_something_ends_the_hold_and_one_that_sent_nothing_keeps_it() {
-        assert_eq!(after_next_input(Input::Sent), Held::Ends);
+        assert_eq!(after_next_input(Next::Other, Input::Sent, true), Held::Ends);
+        assert_eq!(
+            after_next_input(Next::Other, Input::Sent, false),
+            Held::Ends
+        );
         // Refused before its press, as a click whose target changed: the
         // pop-up is still what the agent acts on next.
-        assert_eq!(after_next_input(Input::Nothing), Held::Stays);
+        for next in [Next::Other, Next::Typing, Next::MovesOn] {
+            assert_eq!(after_next_input(next, Input::Nothing, false), Held::Stays);
+        }
+    }
+
+    #[test]
+    fn typing_into_the_field_keeps_the_hold_so_its_results_can_show() {
+        // A search box whose results show only while the app is in front:
+        // Select All, then the query, then a look at the results.
+        for (method, keys, text) in [
+            ("key", Some("cmd+a"), None),
+            ("type", None, Some("Atticus")),
+            ("key", Some("down down"), None),
+            ("key", Some("backspace"), None),
+            ("holdKey", Some("shift"), None),
+        ] {
+            let next = Next::of(method, keys, text);
+            assert_eq!(next, Next::Typing, "{method} {keys:?} {text:?}");
+            // Whether the app's pop-up is still open does not matter: its
+            // results may come later.
+            assert_eq!(after_next_input(next, Input::Sent, false), Held::Stays);
+            assert_eq!(after_next_input(next, Input::Sent, true), Held::Stays);
+        }
+    }
+
+    #[test]
+    fn return_escape_and_tab_end_the_hold_unless_a_pop_up_is_still_open() {
+        for (method, keys, text) in [
+            ("key", Some("Return"), None),
+            ("key", Some("enter"), None),
+            ("key", Some("kp_enter"), None),
+            ("key", Some("Escape"), None),
+            ("key", Some("shift+tab"), None),
+            ("key", Some("cmd+a Return"), None),
+            ("type", None, Some("Atticus\n")),
+            ("type", None, Some("a\tb")),
+        ] {
+            let next = Next::of(method, keys, text);
+            assert_eq!(next, Next::MovesOn, "{method} {keys:?} {text:?}");
+            // It chose a result, or closed the results: the user's front
+            // app comes back.
+            assert_eq!(after_next_input(next, Input::Sent, false), Held::Ends);
+            // The results are still open, as after Tab: the agent chooses
+            // in them next.
+            assert_eq!(after_next_input(next, Input::Sent, true), Held::Stays);
+        }
+    }
+
+    #[test]
+    fn clicks_scrolls_drags_and_element_actions_are_not_typing() {
+        for method in ["click", "mouseUp", "drag", "scroll", "elementAction"] {
+            assert_eq!(Next::of(method, None, None), Next::Other, "{method}");
+        }
+        // Keys that do not parse are refused before they send anything.
+        assert_eq!(Next::of("key", Some("cmd+nosuchkey"), None), Next::Other);
+        assert_eq!(Next::of("type", None, None), Next::Other);
+    }
+
+    #[test]
+    fn typing_renews_the_cap_up_to_an_absolute_bound() {
+        assert_eq!(renewed(1_000, 5_000), 5_000 + POPUP_HOLD_CAP_MS);
+        // Never later than the bound after the click, however long the
+        // session types.
+        assert_eq!(renewed(1_000, 50_000), 1_000 + POPUP_HOLD_MAX_MS);
+        assert_eq!(renewed(1_000, 90_000), 1_000 + POPUP_HOLD_MAX_MS);
+    }
+
+    #[test]
+    fn a_hold_follows_the_results_window_only_after_typing() {
+        // The app drew the results for the new text in a new window.
+        assert_eq!(follows(77, true, Some(78)), Some(78));
+        // Nothing typed: the pop-up closed, and with it the hold.
+        assert_eq!(follows(77, false, Some(78)), None);
+        assert_eq!(follows(77, true, None), None);
+        assert_eq!(follows(77, true, Some(77)), None);
     }
 
     #[test]

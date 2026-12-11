@@ -205,6 +205,13 @@ pub async fn handle(
                 .map(|hold| hold.request)
         })
     });
+    // What this input does to a held pop-up: typing keeps the hold
+    // (`popup_hold::Next`).
+    let next = agent_screen_model::popup_hold::Next::of(
+        method,
+        p.get("keys").and_then(Value::as_str),
+        p.get("text").and_then(Value::as_str),
+    );
     // The menus open at the agent's last call, for this input.
     let seen = shown
         .map(|id| MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default()))
@@ -317,7 +324,10 @@ pub async fn handle(
         {
             SHOWN.with(|m| m.borrow_mut().remove(&id));
         }
+        // Under a pop-up's hold, typing is meant for the field the real
+        // click focused, as a search box whose results the pop-up shows.
         if method == "type"
+            && held.is_none()
             && agent_screen_model::open_menu::typed_into_menu(&seen, &menus)
             && let Ok(object) = &mut reply
         {
@@ -335,19 +345,51 @@ pub async fn handle(
     }
     // The session's next input on the display is over: once it ran, the
     // grant its real click's pop-up held open ends, and the user's front
-    // app comes back. One that was refused, or waits, sent nothing, and
-    // the hold goes on (`Queue::next_input`). Run or cut short, it may
-    // have closed the pop-up itself.
+    // app comes back. Typing keeps it, and so do Return, Escape and Tab
+    // while a pop-up of the app is still open after them. One that was
+    // refused, or waits, sent nothing, and the hold goes on
+    // (`Queue::next_input`). Run or cut short, it may have closed the
+    // pop-up itself.
     if let Some(request) = held
         && agent_screen_model::popup_hold::is_next_input(method)
     {
+        use agent_screen_model::popup_hold::Next;
         let sent = reply.is_ok();
-        core.update(cx, |c, cx| {
-            if c.input_queue.next_input(request, sent) {
+        let window = core.read_with(cx, |c, _| {
+            c.input_queue
+                .queue
+                .popup_hold()
+                .filter(|hold| hold.request == request)
+                .map(|hold| hold.window)
+        });
+        let open_after = match window {
+            Some(window) if sent && next == Next::MovesOn => {
+                off(cx, move || {
+                    crate::mac::popups::held_open(request, window).is_some()
+                })
+                .await
+            }
+            _ => false,
+        };
+        let ended = core.update(cx, |c, cx| {
+            let ended = c.input_queue.next_input(request, next, sent, open_after);
+            if ended {
                 log::info!("input queue: the next input ran; the pop-up's hold ends");
                 cx.notify();
             }
+            ended
         });
+        if !ended
+            && sent
+            && next != Next::Other
+            && let Ok(object) = &mut reply
+        {
+            let note = match object.get("note").and_then(Value::as_str) {
+                Some(note) => format!("{note} {TYPED_UNDER_HOLD}"),
+                None => TYPED_UNDER_HOLD.to_string(),
+            };
+            object.insert("note".into(), json!(note));
+        }
     }
     if let Some((id, event)) = timeline
         && reply.is_ok()
@@ -536,6 +578,10 @@ async fn until_faded(core: &Entity<Core>, id: DisplayId, closed: Vec<u32>, cx: &
 
 /// `type`'s note when its text went to a menu open before and after it.
 const TYPED_INTO_MENU: &str = "A menu was open, and still is, so the text went to the menu, not to a field: type-ahead in an open menu moves its highlight and chooses nothing. Press Return to choose the highlighted item, or Escape to close the menu.";
+
+/// The note on keys and text sent while a real click's pop-up holds its
+/// app in front (ADR 0028).
+const TYPED_UNDER_HOLD: &str = "The app stays in front for the pop-up your real click opened, so results it shows for what you type stay open. Take a screenshot, then choose in the pop-up with a normal click. Return, Escape or Tab end the hold unless a pop-up of the app is still open after them.";
 
 /// Refuse a click or key meant for a menu that closed since the agent's
 /// last call. macOS ends an app's open menu at the user's next click or
@@ -17000,7 +17046,8 @@ async fn queued_click(
             );
             out["note"] = json!(if held {
                 format!(
-                    "{named} Agent Screen keeps its app in front, with the user's front app waiting behind it, until your next input on this display has run, the pop-up closes, the user touches the mouse or keyboard, or {} s pass. Choose in the pop-up now, in your next call, with a normal click; use real_input again only for a click that opens a further pop-up.",
+                    "{named} Agent Screen keeps its app in front, with the user's front app waiting behind it, until your next click, scroll, drag or element action on this display has run, the pop-up closes, the user touches the mouse or keyboard, or {} s pass. Choose in the pop-up now with a normal click. If the click focused a field, as a search box, type into it first with key and type: they keep the app in front and restart the {} s, so its results can show. Return, Escape and Tab end the hold unless a pop-up is still open after them. Use real_input again only for a click that opens a further pop-up.",
+                    agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000,
                     agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000
                 )
             } else {
