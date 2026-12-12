@@ -255,19 +255,30 @@ fn decide_input(
 /// Whether `pid`'s windows show the agent's input brought it to the front
 /// (`input_front::agents_window`): one on screen that is new since the
 /// input began, or its focused window on an Agent Display. Looks until
-/// `FOCUS_SETTLES` after `activated_at`. The app's focused window is read
-/// on a thread of its own: an app busy opening a window answers up to the
-/// 1 s Accessibility timeout late, and WindowServer's list of its windows
-/// doesn't wait for it (`input_front::settled`). Blocking.
+/// `FOCUS_SETTLES` after `activated_at`, and while a focused-window read
+/// is still under way, up to `FOCUS_ANSWER_LATE` longer for its answer.
+/// The app's focused window is read on a thread of its own: an app busy
+/// opening a window answers up to the 1 s Accessibility timeout late, and
+/// WindowServer's list of its windows doesn't wait for it
+/// (`input_front::settled`). Blocking.
 fn input_window(pid: i32, activated_at: Instant) -> bool {
     let Some((_, existed)) = last_input(pid, activated_at) else {
         return false;
     };
     let answers = focus_answers(pid, activated_at + FOCUS_SETTLES);
     let mut focused = None;
+    // The reader drops its end once its last read returned.
+    let mut pending = true;
     loop {
-        while let Ok(id) = answers.try_recv() {
-            focused = Some(id);
+        loop {
+            match answers.try_recv() {
+                Ok(id) => focused = Some(id),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    pending = false;
+                    break;
+                }
+            }
         }
         let windows: Vec<u32> = super::cg::on_screen_windows()
             .into_iter()
@@ -276,6 +287,7 @@ fn input_window(pid: i32, activated_at: Instant) -> bool {
             .collect();
         match input_front::settled(
             focused,
+            pending,
             &windows,
             |w| existed.contains(&w),
             super::input::on_agent_display,
@@ -290,7 +302,7 @@ fn input_window(pid: i32, activated_at: Instant) -> bool {
             }
             Some(false) => {
                 log::info!(
-                    "launch: pid {pid} came to the front after an agent's input with windows {windows:?}, focused {focused:?}, all there before and off the Agent Displays; it stays in front"
+                    "launch: pid {pid} came to the front after an agent's input with windows {windows:?}, focused {focused:?} (read pending: {pending}), all there before and off the Agent Displays; it stays in front"
                 );
                 return false;
             }
