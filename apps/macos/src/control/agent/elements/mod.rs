@@ -389,7 +389,9 @@ pub(super) async fn element_action(
     off(cx, move || crate::mac::launch_front::note_input(pid)).await;
     // A press or show_menu may open a menu, which takes the user's keys
     // while it is open (`menu_guard`).
-    crate::mac::menu_guard::after_input(pid);
+    if matches!(action.as_str(), "press" | "click" | "show_menu") {
+        crate::mac::menu_guard::after_input(pid);
+    }
     let action_note = match act(
         core,
         id,

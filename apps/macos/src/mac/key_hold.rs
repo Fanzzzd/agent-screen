@@ -50,6 +50,8 @@ enum State {
         /// app is in front again.
         owned: bool,
         asked: Option<End>,
+        /// A new hold takes it over (`start_yielding`).
+        yielding: bool,
     },
     /// Sending on keys that reach the tap after the hold, until `until`.
     Draining {
@@ -179,37 +181,59 @@ pub fn start_with(user: WindowTarget, also: Option<i32>) -> Option<Hold> {
         also,
         also.is_some(),
         Duration::from_millis(MAX_HOLD_MS),
+        false,
     )
 }
 
 /// As `start`, for an owner that ends the hold itself with `finish`, and
 /// holds input up to `limit`: a press or a full hold only asks
-/// (`Hold::status`). The guard of an agent's open menu holds the user's
-/// keys for as long as the menu takes them (`menu_guard`).
-pub(crate) fn start_owned(user: WindowTarget, limit: Duration) -> Option<Hold> {
-    begin(user, None, true, limit)
+/// (`Hold::status`). Any other hold that starts meanwhile takes it over,
+/// with what it held, and it ends (`status_of` turns None). The guard of
+/// an agent's open menu holds the user's keys for as long as the menu
+/// takes them (`menu_guard`), and must not keep a front hold or a
+/// launch's hold from running.
+pub(crate) fn start_yielding(user: WindowTarget, limit: Duration) -> Option<Hold> {
+    begin(user, None, true, limit, true)
 }
 
-fn begin(user: WindowTarget, also: Option<i32>, owned: bool, limit: Duration) -> Option<Hold> {
+fn begin(
+    user: WindowTarget,
+    also: Option<i32>,
+    owned: bool,
+    limit: Duration,
+    yielding: bool,
+) -> Option<Hold> {
     let app = user.pid;
     let tap = TAP.get_or_init(install).as_ref()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*state, State::Holding { .. }) {
-            return None;
+        let mut hold = match also {
+            Some(other) => KeyHold::new(app).also(other),
+            None => KeyHold::new(app),
+        };
+        match &mut *state {
+            State::Holding {
+                yielding: true,
+                id: old,
+                hold: old_hold,
+                ..
+            } => {
+                log::info!("key hold: hold {id} takes over yielding hold {old}");
+                hold = hold.take_over(old_hold);
+            }
+            State::Holding { .. } => return None,
+            _ => {}
         }
         *state = State::Holding {
             id,
-            hold: match also {
-                Some(other) => KeyHold::new(app).also(other),
-                None => KeyHold::new(app),
-            },
+            hold,
             started: Instant::now(),
             user,
             ending: false,
             owned,
             asked: None,
+            yielding,
         };
     }
     CGEvent::tap_enable(&tap.0, true);

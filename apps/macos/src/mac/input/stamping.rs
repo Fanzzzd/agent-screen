@@ -83,7 +83,7 @@ pub(super) fn post_now(event: &CGEvent, pid: i32, authenticate: bool) {
     // open (`menu_guard`).
     if matches!(
         kind,
-        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown
     ) {
         crate::mac::menu_guard::after_input(pid);
     }

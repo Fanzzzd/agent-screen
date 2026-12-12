@@ -196,6 +196,20 @@ impl<E> KeyHold<E> {
         }
     }
 
+    /// Take over yielding hold `old` (`menu_guard`), which ends handed
+    /// back: what it held comes first in this one, and the releases of its
+    /// presses are held with them, so nothing it held goes out while the
+    /// agent's menu it guarded may still take it.
+    #[must_use]
+    pub fn take_over(mut self, old: &mut Self) -> Self {
+        let pressed = std::mem::take(&mut old.pressed);
+        let mut held = old.release(End::HandedBack);
+        held.append(&mut self.held);
+        self.held = held;
+        self.pressed.extend(pressed);
+        self
+    }
+
     /// End the hold, if it is still open, and take what it held, in the
     /// order it came, with each event's kind, for `destination` to decide.
     pub fn release(&mut self, why: End) -> Vec<(Kind, E)> {
