@@ -8,13 +8,13 @@
 //! after it.
 
 use agent_screen_model::menu_guard::{
-    CLOSE_WAIT, End, GUARD_MAX, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Step, step, watching,
+    End, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Step, step, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::model::{Rect, WindowTarget};
+use crate::model::Rect;
 
 /// The apps the guard watches, with the agent's last input to each, and
 /// whether its thread runs.
@@ -39,17 +39,21 @@ fn own_pid() -> i32 {
 }
 
 /// The open menus of `pids` on the Agent Displays: an app's first menu
-/// window and its bounds.
-fn open_menus(pids: &[i32]) -> Vec<(i32, Rect)> {
-    let mut menus: Vec<(i32, Rect)> = Vec::new();
-    for w in super::cg::on_screen_listed() {
+/// window, its id and bounds. Leaves out the windows in `not_menus`, and
+/// forgets those that are gone.
+fn open_menus(pids: &[i32], not_menus: &mut Vec<u32>) -> Vec<(i32, u32, Rect)> {
+    let listed = super::cg::on_screen_listed();
+    not_menus.retain(|id| listed.iter().any(|w| w.window == *id));
+    let mut menus: Vec<(i32, u32, Rect)> = Vec::new();
+    for w in listed {
         if pids.contains(&w.pid)
             && w.layer == MENU_LAYER
             && w.alpha >= 0.99
-            && !menus.iter().any(|(p, _)| *p == w.pid)
+            && !not_menus.contains(&w.window)
+            && !menus.iter().any(|(p, _, _)| *p == w.pid)
             && super::input::on_agent_display_at(w.bounds)
         {
-            menus.push((w.pid, w.bounds));
+            menus.push((w.pid, w.window, w.bounds));
         }
     }
     menus
@@ -82,6 +86,7 @@ pub(crate) fn after_input(pid: i32) {
 /// An open menu the guard has seen.
 struct Open {
     pid: i32,
+    window: u32,
     since: Instant,
     bounds: Rect,
 }
@@ -98,6 +103,9 @@ struct Guard {
     input_from: u64,
     /// The front app it last couldn't hold for, logged once.
     failed: Option<i32>,
+    /// Windows at the menu level where `AXCancel` found no menu, left
+    /// alone until they go.
+    not_menus: Vec<u32>,
 }
 
 fn run() {
@@ -109,6 +117,7 @@ fn run() {
         closed_at: None,
         input_from: super::key_hold::user_input_seen(),
         failed: None,
+        not_menus: Vec::new(),
     };
     while guard.look() {
         std::thread::sleep(LOOK_EVERY);
@@ -159,14 +168,7 @@ impl Guard {
                     break;
                 }
                 Step::Close(why) => {
-                    for o in &self.open {
-                        let cancelled = super::ax::cancel_menu_at(&[o.pid], o.bounds.mid());
-                        log::info!(
-                            "menu guard: closing pid {}'s menu ({why:?}): {cancelled}",
-                            o.pid
-                        );
-                    }
-                    self.closed_at = Some(Instant::now());
+                    self.close(why);
                     break;
                 }
                 Step::Release(end) => self.release(end),
@@ -182,19 +184,22 @@ impl Guard {
     fn list(&mut self) -> bool {
         self.listed = Some(Instant::now());
         let pids: Vec<i32> = lock().apps.iter().map(|(p, _)| *p).collect();
-        let menus = open_menus(&pids);
+        let menus = open_menus(&pids, &mut self.not_menus);
         if self.open.is_empty() && !menus.is_empty() {
             self.input_from = super::key_hold::user_input_seen();
         }
-        self.open.retain(|o| menus.iter().any(|(p, _)| *p == o.pid));
-        for (pid, bounds) in menus {
+        self.open
+            .retain(|o| menus.iter().any(|(p, _, _)| *p == o.pid));
+        for (pid, window, bounds) in menus {
             if let Some(o) = self.open.iter_mut().find(|o| o.pid == pid) {
+                o.window = window;
                 o.bounds = bounds;
                 continue;
             }
             log::info!("menu guard: pid {pid}'s menu is open on an Agent Display");
             self.open.push(Open {
                 pid,
+                window,
                 since: Instant::now(),
                 bounds,
             });
@@ -212,29 +217,12 @@ impl Guard {
     }
 
     /// Hold the input of the user's front app `front`, if it may start.
+    /// The hold needs no window of theirs, as it never moves the focus.
     fn start(&mut self, front: i32) {
-        let window = super::ax::focused_window_id(front);
-        let oldest = self
-            .open
-            .iter()
-            .map(|o| o.since.elapsed())
-            .max()
-            .unwrap_or_default();
-        let limit = GUARD_MAX.saturating_sub(oldest) + CLOSE_WAIT;
-        let hold = window.and_then(|window_id| {
-            let user = WindowTarget {
-                pid: front,
-                window_id,
-            };
-            super::key_hold::start_yielding(user, limit)
-        });
-        let Some(hold) = hold else {
+        let Some(hold) = super::key_hold::start_yielding(front) else {
             if self.failed != Some(front) {
                 self.failed = Some(front);
-                log::info!(
-                    "menu guard: can't hold pid {front}'s input yet (focused window known: {}); looking again",
-                    window.is_some()
-                );
+                log::info!("menu guard: can't hold pid {front}'s input yet; looking again");
             }
             return;
         };
@@ -244,6 +232,30 @@ impl Guard {
             "menu guard: holding pid {front}'s input while {} agent menu(s) are open",
             self.open.len()
         );
+    }
+
+    /// Close the open menus, and wait for them to go. A window where
+    /// `AXCancel` finds no menu is left alone until it goes; when none of
+    /// them was a menu, the held input goes on at once.
+    fn close(&mut self, why: agent_screen_model::menu_guard::Why) {
+        let mut not_menus = Vec::new();
+        for o in &self.open {
+            let cancelled = super::ax::cancel_menu_at(&[o.pid], o.bounds.mid());
+            log::info!(
+                "menu guard: closing pid {}'s menu ({why:?}): {cancelled}",
+                o.pid
+            );
+            if !cancelled {
+                not_menus.push(o.window);
+            }
+        }
+        self.open.retain(|o| !not_menus.contains(&o.window));
+        self.not_menus.extend(not_menus);
+        if self.open.is_empty() {
+            self.release(End::NotMenu);
+        } else {
+            self.closed_at = Some(Instant::now());
+        }
     }
 
     /// End its hold, if any, and send what it held on.

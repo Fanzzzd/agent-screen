@@ -138,6 +138,11 @@ pub enum End {
     /// A menu it closed stayed past `CLOSE_WAIT`: the guard leaves its
     /// app, as holding would only keep the user's keys.
     CloseTimedOut,
+    /// No window it closed was a menu: `AXCancel` found no `AXMenu` in any,
+    /// as in a window the app draws at the menu level. The input goes on
+    /// at once, rather than after `CLOSE_WAIT`, and the guard leaves those
+    /// windows until they go.
+    NotMenu,
 }
 
 /// The guard's next step.
@@ -146,7 +151,7 @@ pub enum Step {
     /// Look again.
     Keep,
     /// Hold the input of the user's front app. Where that can't start, as
-    /// when its focused window is unknown, the guard tries again on its
+    /// when the key hold's tap is missing, the guard tries again on its
     /// next look.
     Hold(i32),
     /// Close every open menu of the agents', then wait for them to go.

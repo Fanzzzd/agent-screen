@@ -7,7 +7,14 @@
 //! a guard with no input of the user's: one guard's hold serves every
 //! open menu.
 
-use crate::key_hold::{End, Kind};
+use crate::key_hold::{Destination, End, Kind};
+use std::time::Duration;
+
+/// How long after the user's first input a yielding hold ends by itself.
+/// Its owner, the menu guard, ends it sooner, once it closed the menus
+/// (`menu_guard::CLOSE_WAIT`); this only bounds the user's keys should
+/// the guard stall.
+pub const BACKSTOP: Duration = Duration::from_millis(1000);
 
 /// What goes on when a new hold asks to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +74,26 @@ pub fn carried(asked: Option<End>, owned: bool) -> Carried {
 /// last modifier, as a tap of Shift or Command alone sends no key down.
 pub fn is_user_input(kind: Kind) -> bool {
     matches!(kind, Kind::KeyDown | Kind::MouseDown | Kind::ModifiersUp)
+}
+
+/// Where a yielding hold's input goes when it ends. A yielding hold never
+/// moves the focus: it started while the user's front app was theirs, and
+/// the user may since have moved to another of its windows, by a Space
+/// swipe or a window the app opened. Making the window key it started
+/// with would raise that one, maybe switch the Space back, and send their
+/// keys there. So the input goes to the app's focused window as it is,
+/// when the app is still in front and that window, if accessibility
+/// names one, is not on an Agent Display; a front hold takes over when
+/// an agent's window takes the focus. Otherwise its key downs are
+/// dropped.
+pub fn yielding_destination(
+    front_is_app: bool,
+    focused_on_agent_display: Option<bool>,
+) -> Destination {
+    match (front_is_app, focused_on_agent_display) {
+        (true, None | Some(false)) => Destination::Send,
+        (true, Some(true)) | (false, _) => Destination::Discard,
+    }
 }
 
 #[cfg(test)]
@@ -147,5 +174,32 @@ mod tests {
         assert_eq!(hold.see(seen(Kind::ModifiersUp), 2).0, Verdict::Hold);
         assert!(!hold.typed(), "a front hold's typed counts key downs only");
         assert!(!hold.holds_nothing());
+    }
+
+    /// The user swiped from Cursor's window W1 to its W2 on another Space
+    /// while a guard held Cursor's input. Their key goes to W2, the focused
+    /// window now: nothing names W1, so nothing raises it.
+    #[test]
+    fn a_guards_hold_sends_to_the_focused_window_without_moving_focus() {
+        assert_eq!(yielding_destination(true, Some(false)), Destination::Send);
+        // No focused window, or accessibility didn't say: the keys go
+        // where the app takes them, as without the hold.
+        assert_eq!(yielding_destination(true, None), Destination::Send);
+        assert_eq!(yielding_destination(true, Some(true)), Destination::Discard);
+        assert_eq!(yielding_destination(false, None), Destination::Discard);
+        assert_eq!(
+            yielding_destination(false, Some(false)),
+            Destination::Discard
+        );
+    }
+
+    /// The guard closes the menus at its next look and waits up to
+    /// `CLOSE_WAIT` for them to go, after its next listing at the latest:
+    /// the backstop ends the hold only after that.
+    #[test]
+    fn the_backstop_waits_for_the_guard_to_close_the_menus() {
+        use crate::menu_guard::{CLOSE_WAIT, LIST_EVERY, LOOK_EVERY};
+        assert!(BACKSTOP > LOOK_EVERY + LIST_EVERY + CLOSE_WAIT);
+        assert!(BACKSTOP <= Duration::from_millis(1500));
     }
 }

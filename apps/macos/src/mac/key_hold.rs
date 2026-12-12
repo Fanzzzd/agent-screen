@@ -8,10 +8,14 @@
 //! made key by `MAX_HOLD_MS`, the input goes out only if the app's key
 //! window is off the Agent Displays; otherwise its key downs are discarded
 //! and the rest goes out, as mouse events go to the user's screen and key
-//! ups keep the app's key state paired.
+//! ups keep the app's key state paired. The menu guard's yielding hold
+//! makes no window key: its input goes on to the app's focused window as
+//! it is, and ends `BACKSTOP` after the user's first input at the latest.
 
 use crate::model::WindowTarget;
-use agent_screen_model::hold_takeover::{self, Carried, Current, Start};
+use agent_screen_model::hold_takeover::{
+    self, BACKSTOP, Carried, Current, Start, yielding_destination,
+};
 use agent_screen_model::key_hold::{
     Destination, End, KeyHold, Kind, MAX_HOLD_MS, Seen, Verdict, destination, sent_on_discard,
 };
@@ -43,7 +47,8 @@ enum State {
         hold: KeyHold<Held>,
         started: Instant,
         /// The user's window, to make key again before anything goes out.
-        user: WindowTarget,
+        /// None for a yielding hold, which never moves the focus.
+        user: Option<WindowTarget>,
         /// A press or a full hold has asked for the end already.
         ending: bool,
         /// Its owner ends it (`start_with`): a press or a full hold only
@@ -53,6 +58,9 @@ enum State {
         asked: Option<End>,
         /// A new hold takes it over (`start_yielding`).
         yielding: bool,
+        /// A yielding hold's `BACKSTOP` timer runs, from the user's first
+        /// input.
+        backstop: bool,
     },
     /// Sending on keys that reach the tap after the hold, until `until`.
     Draining {
@@ -200,34 +208,38 @@ pub fn start(user: WindowTarget) -> Option<Hold> {
 /// front again. The time limit still ends it.
 pub fn start_with(user: WindowTarget, also: Option<i32>) -> Option<Hold> {
     begin(
-        user,
+        user.pid,
+        Some(user),
         also,
         also.is_some(),
-        Duration::from_millis(MAX_HOLD_MS),
-        false,
+        Some(Duration::from_millis(MAX_HOLD_MS)),
     )
 }
 
-/// As `start`, for an owner that ends the hold itself with `finish`, and
-/// holds input up to `limit`: a press or a full hold only asks
-/// (`Hold::status`). A hold that doesn't yield, starting meanwhile, takes
-/// it over with what it held, and it ends (`holds` turns false); another
-/// yielding one doesn't start (`hold_takeover`). The guard of agents' open
-/// menus holds the user's keys for as long as a menu takes them
-/// (`menu_guard`), and must not keep a front hold or a launch's hold from
-/// running.
-pub(crate) fn start_yielding(user: WindowTarget, limit: Duration) -> Option<Hold> {
-    begin(user, None, true, limit, true)
+/// Hold the input bound for `app`, the user's front app, for an owner
+/// that ends the hold itself with `finish`: a press or a full hold only
+/// asks (`Hold::status`). A hold that doesn't yield, starting meanwhile,
+/// takes it over with what it held, and it ends (`holds` turns false);
+/// another yielding one doesn't start (`hold_takeover`). The guard of
+/// agents' open menus holds the user's keys for as long as a menu takes
+/// them (`menu_guard`), and must not keep a front hold or a launch's hold
+/// from running. It never moves the focus, so it needs no window of the
+/// user's (`hold_takeover::yielding_destination`). Holding costs nothing
+/// until the user's first input; from then it ends `BACKSTOP` later at
+/// the latest.
+pub(crate) fn start_yielding(app: i32) -> Option<Hold> {
+    begin(app, None, None, true, None)
 }
 
+/// A yielding hold is one with no window of the user's to make key.
 fn begin(
-    user: WindowTarget,
+    app: i32,
+    user: Option<WindowTarget>,
     also: Option<i32>,
     owned: bool,
-    limit: Duration,
-    yielding: bool,
+    limit: Option<Duration>,
 ) -> Option<Hold> {
-    let app = user.pid;
+    let yielding = user.is_none();
     let tap = TAP.get_or_init(install).as_ref()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     {
@@ -274,6 +286,7 @@ fn begin(
             owned,
             asked,
             yielding,
+            backstop: false,
         };
         if let Some(why) = end_now {
             // The user pressed during the hold taken over: end this one
@@ -289,13 +302,23 @@ fn begin(
     CGEvent::tap_enable(&tap.0, true);
     log::debug!("key hold: holding keys for {app}");
     // However the launch goes, the hold ends in time.
-    let _ = std::thread::Builder::new()
+    if let Some(limit) = limit {
+        end_after(id, limit);
+    }
+    Some(Hold { id })
+}
+
+/// End hold `id` after `wait`, if it still goes on then.
+fn end_after(id: u64, wait: Duration) {
+    let spawned = std::thread::Builder::new()
         .name("key-hold-limit".into())
         .spawn(move || {
-            std::thread::sleep(limit);
+            std::thread::sleep(wait);
             finish(id, End::TimedOut);
         });
-    Some(Hold { id })
+    if spawned.is_err() {
+        log::warn!("key hold: no timer for hold {id}");
+    }
 }
 
 /// End hold `id`, if it is still the one going on: make the user's window
@@ -304,7 +327,7 @@ fn begin(
 /// until `MAX_HOLD_MS` from the hold's start, blocking meanwhile. False
 /// when the hold had ended already, or another call ended it first.
 pub fn finish(id: u64, why: End) -> bool {
-    let (user, started) = {
+    let (user, app) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *state {
             // The menu guard's hold took nothing: there is no window to
@@ -326,21 +349,34 @@ pub fn finish(id: u64, why: End) -> bool {
                 id: current,
                 user,
                 started,
+                hold,
                 ..
-            } if *current == id => (*user, *started),
+            } if *current == id => (user.map(|u| (u, *started)), hold.app()),
             _ => return false,
         }
     };
-    // Input keeps being held meanwhile.
-    let user_key = make_key(user, started + Duration::from_millis(MAX_HOLD_MS));
-    let key_on_agent_display = match user_key {
-        true => Some(false),
-        false => super::ax::focused_window_id(user.pid).and_then(|w| {
+    let focused_on_agent_display = || {
+        super::ax::focused_window_id(app).and_then(|w| {
             super::windows::find(w).map(|w| super::input::on_agent_display_at(w.bounds))
-        }),
+        })
     };
-    let front_is_app = super::input::front() == Some(user.pid);
-    let to = destination(front_is_app, user_key, key_on_agent_display);
+    // Input keeps being held meanwhile.
+    let to = match user {
+        Some((user, started)) => {
+            let user_key = make_key(user, started + Duration::from_millis(MAX_HOLD_MS));
+            let key_on_agent_display = match user_key {
+                true => Some(false),
+                false => focused_on_agent_display(),
+            };
+            let front_is_app = super::input::front() == Some(app);
+            destination(front_is_app, user_key, key_on_agent_display)
+        }
+        // A yielding hold never moves the focus.
+        None => yielding_destination(
+            super::input::front() == Some(app),
+            focused_on_agent_display(),
+        ),
+    };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(&*state, State::Holding { id: current, .. } if *current == id) {
         return false;
@@ -574,6 +610,8 @@ unsafe extern "C-unwind" fn seen(
             ending,
             owned,
             asked,
+            yielding,
+            backstop,
             ..
         } => {
             let Some(copy) = CGEvent::new_copy(Some(cg)) else {
@@ -589,6 +627,11 @@ unsafe extern "C-unwind" fn seen(
             let verdict = hold.see(seen, Held(copy)).0;
             if verdict != Verdict::Pass && hold_takeover::is_user_input(kind) {
                 USER_INPUT.fetch_add(1, Ordering::SeqCst);
+                // Bound the user's keys without the menu guard's thread.
+                if *yielding && !*backstop {
+                    *backstop = true;
+                    end_after(*id, BACKSTOP);
+                }
             }
             let why = match verdict {
                 Verdict::Pass => return event.as_ptr(),
