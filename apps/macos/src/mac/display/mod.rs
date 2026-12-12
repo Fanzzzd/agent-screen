@@ -47,6 +47,9 @@ impl Drop for VirtualDisplay {
     fn drop(&mut self) {
         super::claims::remove_display(self.id);
         let id = self.id;
+        if self.handle.is_some() {
+            crate::mac::app::forget_screen_name(id);
+        }
         // With another Agent Display staying, the displays left are a set
         // macOS may never have seen, one with no stored arrangement: it
         // would mirror them as it does a new display. Without one, they
@@ -314,6 +317,7 @@ impl VirtualDisplay {
                 return None;
             }
             super::claims::add_display(id);
+            crate::mac::app::remember_screen_name(id, name);
             Some(Self {
                 id,
                 handle: Some(handle),
