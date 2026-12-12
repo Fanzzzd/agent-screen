@@ -496,38 +496,38 @@ pub fn forget_screen_names() {
 }
 
 /// The names of this app's virtual displays, each fixed by `setName` when
-/// the display was made. Kept across display changes, which clear
-/// `SCREEN_NAMES`: every new display is one, and the next agent request
-/// asked `NSScreen` again on the main thread, 160 ms in a 10-agent run
-/// (#478).
-static MADE_NAMES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<DisplayId, String>>,
-> = std::sync::LazyLock::new(Default::default);
+/// the display was made (`wallpaper::MadeNames`). Kept across display
+/// changes, which clear `SCREEN_NAMES`: every new display is one, and the
+/// next agent request asked `NSScreen` again on the main thread, 160 ms in
+/// a 10-agent run (#478).
+static MADE_NAMES: std::sync::LazyLock<std::sync::Mutex<agent_screen_model::wallpaper::MadeNames>> =
+    std::sync::LazyLock::new(Default::default);
 
-fn made_names() -> std::sync::MutexGuard<'static, std::collections::HashMap<DisplayId, String>> {
+fn made_names() -> std::sync::MutexGuard<'static, agent_screen_model::wallpaper::MadeNames> {
     MADE_NAMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// `display` was made with `name`, the name macOS shows for its screen.
-/// Any thread.
+/// `display` was made with `name`, the name macOS shows for its screen
+/// unless another display has it too. Any thread.
 pub(crate) fn remember_screen_name(display: DisplayId, name: &str) {
-    made_names().insert(display, name.to_owned());
+    made_names().remember(display, name);
 }
 
 /// `display` is gone. Any thread.
 pub(crate) fn forget_screen_name(display: DisplayId) {
-    made_names().remove(&display);
+    made_names().forget(display);
 }
 
 /// The localized name of the screen showing `display`. Main thread only.
-/// A display this app made answers from the name it was made with. Others
+/// A display this app made answers from the name it was made with, unless
+/// a live twin shares it (`MadeNames::name`). Others
 /// are cached per `cg::display_change_stamp()` and cleared on screen
 /// parameter changes to avoid repeated `SLSCopyDisplayInfoDictionary` IPCs.
 pub fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> {
-    if let Some(name) = made_names().get(&display) {
-        return Some(name.clone());
+    if let Some(name) = made_names().name(display) {
+        return Some(name.to_owned());
     }
     let stamp = crate::mac::cg::display_change_stamp();
     if let Some(name) = SCREEN_NAMES.with(|c| {

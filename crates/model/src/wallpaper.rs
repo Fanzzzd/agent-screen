@@ -197,6 +197,40 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The names Agent Screen gave the displays it made, each fixed by
+/// `setName`, so a display's name needn't be asked of macOS on the main
+/// thread (#478). A unit-twin retry is made with the name of a display
+/// still online, and macOS may tell two screens of one name apart with a
+/// suffix, so a name two live displays share answers nothing: the caller
+/// asks macOS, as before.
+#[derive(Clone, Debug, Default)]
+pub struct MadeNames {
+    names: std::collections::HashMap<crate::model::DisplayId, String>,
+}
+
+impl MadeNames {
+    /// `display` was made with `name`.
+    pub fn remember(&mut self, display: crate::model::DisplayId, name: &str) {
+        self.names.insert(display, name.to_owned());
+    }
+
+    /// `display` is gone.
+    pub fn forget(&mut self, display: crate::model::DisplayId) {
+        self.names.remove(&display);
+    }
+
+    /// The name `display` was made with, unless another live display has
+    /// it too.
+    pub fn name(&self, display: crate::model::DisplayId) -> Option<&str> {
+        let name = self.names.get(&display)?;
+        let shared = self
+            .names
+            .iter()
+            .any(|(&other, n)| other != display && n == name);
+        (!shared).then_some(name.as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +385,27 @@ mod tests {
         // Published test vectors.
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    /// A unit-twin retry shares its twin's name while both are online:
+    /// neither answers, so macOS is asked for the real names.
+    #[test]
+    fn a_name_two_live_displays_share_answers_nothing() {
+        let mut names = MadeNames::default();
+        names.remember(10, "Agent Screen 3");
+        assert_eq!(names.name(10), Some("Agent Screen 3"));
+        names.remember(11, "Agent Screen 3");
+        assert_eq!(names.name(10), None);
+        assert_eq!(names.name(11), None);
+        // A third of that name while the retry lives answers nothing either.
+        names.forget(10);
+        names.remember(12, "Agent Screen 3");
+        assert_eq!(names.name(12), None);
+        // Once the twins are gone, the name is the display's alone again.
+        names.forget(11);
+        assert_eq!(names.name(12), Some("Agent Screen 3"));
+        names.remember(13, "Agent Screen 4");
+        assert_eq!(names.name(13), Some("Agent Screen 4"));
+        assert_eq!(names.name(99), None);
     }
 }
