@@ -17,12 +17,12 @@ use std::time::Instant;
 
 use crate::model::Rect;
 
-/// The apps the guard watches, with the agent's last input to each, and
-/// whether its thread runs.
+/// The apps the guard watches, the last agent input to each, and the
+/// one thread watching them.
 struct Guarding {
     apps: Vec<(i32, Instant)>,
     opening: Option<Prepared>,
-    running: bool,
+    worker: Option<std::thread::Thread>,
 }
 
 struct Prepared {
@@ -36,7 +36,7 @@ struct Prepared {
 static GUARDING: Mutex<Guarding> = Mutex::new(Guarding {
     apps: Vec::new(),
     opening: None,
-    running: false,
+    worker: None,
 });
 
 fn lock() -> std::sync::MutexGuard<'static, Guarding> {
@@ -47,6 +47,19 @@ fn lock() -> std::sync::MutexGuard<'static, Guarding> {
 
 fn own_pid() -> i32 {
     i32::try_from(std::process::id()).unwrap_or(-1)
+}
+
+/// Wake a known menu's guard on the first held key or press. The
+/// input tap must never wait for the guard. If it is listing a new
+/// menu or updating its watch, the usual timed look still sees the
+/// input count. An early notification stays pending until the park.
+pub(crate) fn input_held() {
+    if let Ok(guarding) = GUARDING.try_lock()
+        && guarding.opening.is_none()
+        && let Some(worker) = &guarding.worker
+    {
+        worker.unpark();
+    }
 }
 
 /// The open menus of `pids` on the Agent Displays: an app's first menu
@@ -119,14 +132,15 @@ fn watch(pid: i32, prepared: Option<Prepared>) {
         Some(entry) => entry.1 = Instant::now(),
         None => guarding.apps.push((pid, Instant::now())),
     }
-    if guarding.running {
+    if guarding.worker.is_some() {
         return;
     }
-    guarding.running = std::thread::Builder::new()
+    guarding.worker = std::thread::Builder::new()
         .name("menu-guard".into())
         .spawn(run)
-        .is_ok();
-    if !guarding.running {
+        .ok()
+        .map(|handle| handle.thread().clone());
+    if guarding.worker.is_none() {
         guarding.apps.clear();
         guarding.opening = None;
     }
@@ -176,7 +190,7 @@ fn run() {
                 guard.open.iter().all(|o| !o.dismissal.pending()),
             )
         });
-        std::thread::sleep(wait);
+        std::thread::park_timeout(wait);
     }
 }
 
@@ -300,7 +314,7 @@ impl Guard {
             && self.hold.is_none()
             && self.closed_at.is_none()
         {
-            guarding.running = false;
+            guarding.worker = None;
             return false;
         }
         true

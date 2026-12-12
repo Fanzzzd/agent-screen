@@ -645,6 +645,7 @@ unsafe extern "C-unwind" fn seen(
                 // Bound the user's keys without the menu guard's thread.
                 if *yielding && !*backstop {
                     *backstop = true;
+                    super::menu_guard::input_held();
                     end_after(*id, BACKSTOP);
                 }
             }
