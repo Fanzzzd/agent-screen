@@ -19,6 +19,7 @@
 
 use agent_screen_model::input_front::{self, AfterInput, Brought, FOCUS_SETTLES, Inputs, Taken};
 use agent_screen_model::launch_front::{self, ACTIVATE_AFTER, GIVE_BACK, Guards};
+use futures::channel::oneshot;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -87,22 +88,31 @@ pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
 /// `pid` came to the front at `at`, after `previous`, which is an agent's
 /// app when `previous_agents` says so. Within `INPUT_AFTER` of the agent's
 /// input to `pid`, give the front back on a thread of its own as
-/// `input_front::give_back_after_input` says, and say true: that input
-/// decides, not the rule for apps on an Agent Display. A launch's guard
-/// decides first. Called on the main thread.
+/// `input_front::give_back_after_input` says. The shell may show a reminder
+/// only if that decision leaves the app in front. A launch's guard or an
+/// existing give-back takes precedence and drops the sender. Never block
+/// the main thread on the window checks.
 pub(crate) fn after_input(
     pid: i32,
     previous: Option<i32>,
     previous_agents: bool,
     at: Instant,
-) -> bool {
-    let Some((since, _)) = last_input(pid, at) else {
-        return false;
-    };
+) -> Option<oneshot::Receiver<()>> {
+    let (since, _) = last_input(pid, at)?;
+    let (kept, decision) = oneshot::channel();
     if lock(&GUARDS).since(pid, at).is_none() {
-        start(pid, previous, Why::Input { previous_agents }, since, at);
+        start(
+            pid,
+            previous,
+            Why::Input {
+                previous_agents,
+                kept,
+            },
+            since,
+            at,
+        );
     }
-    true
+    Some(decision)
 }
 
 /// Give the front back from `pid`, which came to the front at `now` after
@@ -125,19 +135,20 @@ fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant
     let input = matches!(
         why,
         Why::Input {
-            previous_agents: false
+            previous_agents: false,
+            ..
         }
     );
     if input {
         lock(&TAKEN).begin(pid, before, since);
     }
     std::thread::spawn(move || {
-        let to = match why {
+        let to = match &why {
             Why::Launch => decide(pid, previous, since),
             Why::Panel => decide_panel(pid, previous, since, now),
-            Why::Input { previous_agents } => {
-                decide_input(pid, previous, previous_agents, since, now)
-            }
+            Why::Input {
+                previous_agents, ..
+            } => decide_input(pid, previous, *previous_agents, since, now),
         };
         if let Some(to) = to {
             match why {
@@ -157,15 +168,19 @@ fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant
             if input {
                 lock(&TAKEN).end(pid, Instant::now());
             }
-        } else if input {
-            lock(&TAKEN).cancel(pid, since);
+        } else if let Why::Input { kept, .. } = why {
+            if input {
+                lock(&TAKEN).cancel(pid, since);
+            }
+            if super::input::is_front(pid) {
+                kept.send(()).ok();
+            }
         }
         lock(&GIVING).retain(|&p| p != pid);
     });
 }
 
 /// What made an app's activation Agent Screen's to undo.
-#[derive(Clone, Copy)]
 enum Why {
     /// A launch of the running app (`guard`).
     Launch,
@@ -173,7 +188,10 @@ enum Why {
     Panel,
     /// The agent's input to the app just before (`note_input`), the app
     /// before it being an agent's app or not.
-    Input { previous_agents: bool },
+    Input {
+        previous_agents: bool,
+        kept: oneshot::Sender<()>,
+    },
 }
 
 /// The agent's key, click or element action is about to reach `pid`: an

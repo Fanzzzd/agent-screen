@@ -15,7 +15,8 @@
 //! Finder's search field: the key after the activation mustn't hide the
 //! Command-N that brought Field. `probe fronts` lists the apps that come to the
 //! front meanwhile; macOS reports an activation only once it happened, so
-//! Field may hold the front for a few ms, and the check allows 300.
+//! Field may hold the front for a few ms, and the check allows 300. Its
+//! activation must not open Peek over the user's next click.
 //!
 //! Then the user switches to Field three times, which keeps the front each
 //! time: with no agent input to it in the last 3 s; right after the
@@ -36,9 +37,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use agent_screen_tests::{
-    Control, McpClient, allow_on_your_screen, check, field_app, instance, json, now_ms, out,
-    put_back_autonomy, run, set_autonomy_file, sh, sh_lenient, sleep_ms, start_test_app,
-    stop_test_app, tool,
+    Control, McpClient, allow_on_your_screen, check, debug_pid, field_app, instance, json, now_ms,
+    out, put_back_autonomy, run, set_autonomy_file, sh, sh_lenient, sleep_ms, start_test_app,
+    stop_test_app, tool, windows_of,
 };
 use anyhow::{Context, Result, bail};
 
@@ -121,6 +122,18 @@ fn field_windows(client: &McpClient, id: u64) -> Result<usize> {
     }))
 }
 
+fn check_no_reminder(app: u32, before: &[agent_screen_tests::Frame]) {
+    let panels: Vec<_> = windows_of(app)
+        .into_iter()
+        .filter(|w| w.layer > 0 && !before.iter().any(|old| old.id == w.id))
+        .collect();
+    check(
+        "the agent's Command-N didn't open a reminder over the user's app",
+        panels.is_empty(),
+        format!("new panels: {panels:?}"),
+    );
+}
+
 fn test(pid: &mut Option<u64>) -> Result<()> {
     let client = McpClient::start(&[])?;
     let (field, state) = start_field()?;
@@ -156,6 +169,8 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
     // Past the launch's guard (`launch_front::TAIL`) and the agent's last
     // input (`input_front::INPUT_AFTER`): only the key below counts.
     sleep_ms(6000);
+    let app = debug_pid().context("no test app")?;
+    let before = windows_of(app);
 
     // The user types into their own app all along.
     let typing = Arc::new(AtomicBool::new(true));
@@ -193,7 +208,9 @@ fn test(pid: &mut Option<u64>) -> Result<()> {
         json!({ "display_id": id, "action": "type", "text": "x", "screenshot": false }),
     )?;
     // Field may activate itself late: watch a while longer.
-    sleep_ms(4000);
+    sleep_ms(1500);
+    check_no_reminder(app, &before);
+    sleep_ms(2500);
     let ended = now_ms();
     typing.store(false, Ordering::Relaxed);
     let person = person
