@@ -109,17 +109,13 @@ impl AsyncWriter {
 
     fn write_line(&self, line: String) {
         if self.direct.load(Ordering::Acquire) {
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(line.as_bytes());
-            let _ = stderr.flush();
+            write_direct(&line);
             return;
         }
         let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             drop(state);
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(line.as_bytes());
-            let _ = stderr.flush();
+            write_direct(&line);
             return;
         }
         while state.lines.len() >= self.queue.max_lines {
@@ -175,6 +171,20 @@ impl Drop for AsyncWriter {
 
 static LOG_WRITER: OnceLock<AsyncWriter> = OnceLock::new();
 
+/// A line written on the calling thread, during a panic or at exit. It also
+/// goes to the debug file: the last lines before a crash are the ones a
+/// debug log is for.
+fn write_direct(line: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(line.as_bytes());
+    let _ = stderr.flush();
+    if debug_switch()
+        && let Some(path) = debug_file_path()
+    {
+        DebugFile::new(path).write(line.as_bytes());
+    }
+}
+
 pub(super) fn enter_direct_mode() {
     if let Some(writer) = LOG_WRITER.get() {
         writer.enter_direct_mode();
@@ -189,12 +199,131 @@ fn log_writer() -> &'static AsyncWriter {
         unsafe {
             libc::atexit(flush_at_exit);
         }
-        AsyncWriter::spawn(std::io::stderr())
+        let file = debug_switch()
+            .then(debug_file_path)
+            .flatten()
+            .map(DebugFile::new);
+        AsyncWriter::spawn(Tee {
+            out: std::io::stderr(),
+            file,
+        })
     })
 }
 
-/// Warnings always, debug lines in debug builds, to stderr off the calling
-/// thread.
+/// `AGENTSCREEN_LOG_DEBUG=1` turns a release build's debug lines on, with
+/// the time on each line, and copies them to `app.log` beside
+/// `displays.log`: an app opened from Finder or `open` has no stderr to
+/// read. Read once at startup.
+pub(crate) const DEBUG_SWITCH: &str = "AGENTSCREEN_LOG_DEBUG";
+
+/// The debug log moves to `.old` past this size.
+const DEBUG_FILE_LIMIT: u64 = 32 << 20;
+
+pub(crate) fn debug_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var(DEBUG_SWITCH).as_deref() == Ok("1"))
+}
+
+/// `~/Library/Logs/Agent Screen/app.log`, `app-NAME.log` for a test
+/// instance.
+pub(crate) fn debug_file_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let name = match agent_screen_mcp::endpoint::instance() {
+        Some(instance) => format!("app-{instance}.log"),
+        None => "app.log".into(),
+    };
+    Some(
+        std::path::PathBuf::from(home)
+            .join("Library/Logs/Agent Screen")
+            .join(name),
+    )
+}
+
+/// An append-only file that moves to `.old` past `limit`, checked between
+/// batches so a line never splits across the two.
+struct DebugFile {
+    path: std::path::PathBuf,
+    limit: u64,
+    file: Option<std::fs::File>,
+}
+
+impl DebugFile {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self::with_limit(path, DEBUG_FILE_LIMIT)
+    }
+
+    fn with_limit(path: std::path::PathBuf, limit: u64) -> Self {
+        Self {
+            path,
+            limit,
+            file: None,
+        }
+    }
+
+    fn open(&mut self) -> Option<&mut std::fs::File> {
+        if self.file.is_none() {
+            if let Some(dir) = self.path.parent() {
+                std::fs::create_dir_all(dir).ok();
+            }
+            self.file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .ok();
+        }
+        self.file.as_mut()
+    }
+
+    fn write(&mut self, buf: &[u8]) {
+        if let Some(file) = self.open() {
+            file.write_all(buf).ok();
+        }
+    }
+
+    /// Sizes the open file, not the path: a log deleted or moved while the
+    /// app runs would otherwise grow without a limit. A missing path reopens
+    /// on the next write.
+    fn rotate_if_full(&mut self) {
+        let Some(file) = &self.file else { return };
+        if !self.path.exists() {
+            self.file = None;
+        } else if file.metadata().is_ok_and(|m| m.len() > self.limit) {
+            self.file = None;
+            std::fs::rename(&self.path, self.path.with_extension("old")).ok();
+        }
+    }
+}
+
+/// stderr, and the debug file when the switch is on.
+struct Tee<W> {
+    out: W,
+    file: Option<DebugFile>,
+}
+
+impl<W: Write> Write for Tee<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(file) = &mut self.file {
+            file.write(buf);
+        }
+        // A closed stderr must not stop the file.
+        self.out.write_all(buf).ok();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush().ok();
+        if let Some(file) = &mut self.file {
+            if let Some(f) = file.file.as_mut() {
+                f.flush().ok();
+            }
+            file.rotate_if_full();
+        }
+        Ok(())
+    }
+}
+
+/// Warnings always, debug lines in debug builds or under
+/// `AGENTSCREEN_LOG_DEBUG=1`, to stderr off the calling thread.
 pub(super) struct Logger;
 
 impl log::Log for Logger {
@@ -202,7 +331,7 @@ impl log::Log for Logger {
         Self::allows(
             metadata.level(),
             metadata.target(),
-            cfg!(debug_assertions),
+            cfg!(debug_assertions) || debug_switch(),
             mac::click_diagnostics::enabled(),
         )
     }
@@ -213,7 +342,16 @@ impl log::Log for Logger {
         static ALL: OnceLock<bool> = OnceLock::new();
         let all = *ALL.get_or_init(|| std::env::var_os("AGENTSCREEN_LOG_ALL").is_some());
         if self.enabled(record.metadata()) && (all || record.target().starts_with("AgentScreen")) {
-            let line = format!("Agent Screen {}: {}\n", record.level(), record.args());
+            let line = if debug_switch() {
+                format!(
+                    "{} Agent Screen {}: {}\n",
+                    lifecycle::now(),
+                    record.level(),
+                    record.args()
+                )
+            } else {
+                format!("Agent Screen {}: {}\n", record.level(), record.args())
+            };
             log_writer().write_line(line);
             if record.target() == lifecycle::TARGET {
                 lifecycle::critical_line(&record.args().to_string());
@@ -286,6 +424,52 @@ mod logger_tests {
         assert!(Logger::allows(Info, target, false, false));
         assert!(!Logger::allows(Debug, target, false, false));
         assert!(!Logger::allows(Info, "AgentScreen::core", false, false));
+    }
+
+    #[test]
+    fn debug_file_copies_lines_and_rotates_between_batches() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-screen-logger-{}-debug-file",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.join("app.log");
+        let mut tee = Tee {
+            out: Vec::new(),
+            file: Some(DebugFile::with_limit(path.clone(), 16)),
+        };
+        tee.write_all(b"first line here\n").unwrap();
+        tee.write_all(b"second\n").unwrap();
+        tee.flush().unwrap();
+        tee.write_all(b"third\n").unwrap();
+        tee.flush().unwrap();
+        assert_eq!(tee.out, b"first line here\nsecond\nthird\n");
+        let old = std::fs::read_to_string(path.with_extension("old")).unwrap();
+        assert_eq!(old, "first line here\nsecond\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn debug_file_reopens_after_the_log_is_deleted() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-screen-logger-{}-deleted-file",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.join("app.log");
+        let mut tee = Tee {
+            out: Vec::new(),
+            file: Some(DebugFile::with_limit(path.clone(), 1024)),
+        };
+        tee.write_all(b"before\n").unwrap();
+        tee.flush().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        tee.flush().unwrap();
+        tee.write_all(b"after\n").unwrap();
+        tee.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
