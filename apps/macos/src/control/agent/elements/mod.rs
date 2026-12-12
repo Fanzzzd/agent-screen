@@ -288,13 +288,18 @@ pub(super) async fn element_action(
     }
     // A press on a menu item takes the app's turn (ADR 0030).
     let mut menu_item = false;
+    let mut opens_menu = action == "show_menu";
     let menu_note = if action == "press" {
         let (item, target) = (ax::Sendable(element.clone()), window.target);
         let pid = target.pid;
-        let (press, path) = off(cx, move || {
+        let (press, path, menu_button) = off(cx, move || {
             let e = item.get();
-            if ax::string_attribute(e, "AXRole").as_deref() != Some("AXMenuItem") {
-                return (None, None);
+            let role = ax::string_attribute(e, "AXRole");
+            if role.as_deref() != Some("AXMenuItem") {
+                let button = role
+                    .as_deref()
+                    .is_some_and(agent_screen_model::shared_app::may_open_menu);
+                return (None, None, button);
             }
             let electron = app::is_electron(pid);
             let path = electron
@@ -318,9 +323,10 @@ pub(super) async fn element_action(
                 editing: electron && ax::editing(target),
                 real_input,
             };
-            (Some((press, app::is_vs_code_based(pid))), path)
+            (Some((press, app::is_vs_code_based(pid))), path, false)
         })
         .await;
+        opens_menu = menu_button;
         menu_item = press.is_some();
         if let (Some((press, _)), Some(path)) = (press, &path)
             && press.route() == agent_screen_model::menu_press::Route::RealClick
@@ -397,6 +403,7 @@ pub(super) async fn element_action(
         id,
         window.target,
         &action,
+        opens_menu,
         &element,
         p.string("value"),
         forwarder.clone(),

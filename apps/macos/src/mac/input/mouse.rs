@@ -6,7 +6,7 @@ use super::{Button, SSEventSetWindowLocation, activations, is_front};
 use crate::mac::click_diagnostics::Event as ClickEvent;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, click_diagnostics as diagnostics};
-use crate::model::WindowTarget;
+use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
@@ -22,6 +22,38 @@ pub(super) fn record_hit(hit: Option<Hit>) {
         layer: hit.map(|h| h.layer),
         bounds: hit.map(|h| h.bounds),
     });
+}
+
+/// AppKit and .appex menus ignore posted clicks outside their window
+/// (#207). Cancel them first, even when the click hits empty space.
+fn cancel_outside(
+    windows: &[Hit],
+    at: (f64, f64),
+    within: Rect,
+    popup_menu: i64,
+) -> Option<WindowTarget> {
+    let mut cancelled = None;
+    for m in windows {
+        if m.layer == popup_menu
+            && m.bounds.intersects(&within)
+            && !m.bounds.contains(at)
+            && crate::mac::ax::cancel_menu_at(&menu_pids_for(m, windows), m.bounds.mid())
+        {
+            cancelled = Some(m.host);
+        }
+    }
+    cancelled
+}
+
+fn opens_menu(hit: Hit, at: (f64, f64), button: Button, flags: CGEventFlags) -> bool {
+    match button {
+        Button::Right => true,
+        Button::Left => {
+            flags.contains(CGEventFlags::MaskControl)
+                || (hit.layer == 0 && crate::mac::ax::menu_button_at(hit.target.pid, at))
+        }
+        Button::Middle => false,
+    }
 }
 
 impl Worker {
@@ -73,19 +105,7 @@ impl Worker {
                     .find(|b| b.contains(at))
             {
                 let windows = self.cache.as_ref().map_or_else(hits, |(l, _)| l.clone());
-                let mut cancelled = None;
-                for m in &windows {
-                    if m.layer == popup_menu
-                        && m.bounds.intersects(&within)
-                        && !m.bounds.contains(at)
-                    {
-                        let pids = menu_pids_for(m, &windows);
-                        if crate::mac::ax::cancel_menu_at(&pids, m.bounds.mid()) {
-                            cancelled = Some(m.host);
-                        }
-                    }
-                }
-                if let Some(host) = cancelled {
+                if let Some(host) = cancel_outside(&windows, at, within, popup_menu) {
                     return Some(host);
                 }
             }
@@ -109,19 +129,11 @@ impl Worker {
             log::debug!("input: pressed the menu item at {at:?}");
             return Some(target);
         }
-        // An open pop-up menu runs a modal tracking loop in AppKit / `.appex`
-        // that ignores posted clicks outside its window (#207). Cancel it
-        // first when a click on the same display lands outside the menu.
         if hit.layer != popup_menu
             && matches!(button, Button::Left)
             && let Some(within) = within_display
         {
-            for m in &windows {
-                if m.layer == popup_menu && m.bounds.intersects(&within) && !m.bounds.contains(at) {
-                    let _ =
-                        crate::mac::ax::cancel_menu_at(&menu_pids_for(m, &windows), m.bounds.mid());
-                }
-            }
+            let _ = cancel_outside(&windows, at, within, popup_menu);
         }
         if hit.target != hit.host {
             self.pressed_panels.push(target.window_id);
@@ -150,6 +162,11 @@ impl Worker {
                 return None;
             }
             self.focus(target);
+        }
+        // AppKit can take a key before the menu's window is visible.
+        // Run the role lookup and any tap setup before the final check.
+        if !self.user_press && !is_front(target.pid) && opens_menu(hit, at, button, flags) {
+            crate::mac::menu_guard::before_menu(target.pid);
         }
         // The focus can wait 50 ms to settle, or click to wake the window:
         // an element's click checks once more with the turn held, so

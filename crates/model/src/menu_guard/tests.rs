@@ -37,6 +37,42 @@ fn a_menu_in_a_background_app_is_guarded_and_one_in_the_users_app_or_ours_is_not
     assert_eq!(guards(&finder, None, OWN), None);
 }
 
+#[test]
+fn a_key_between_the_right_click_and_the_first_menu_snapshot_closes_the_menu()
+-> Result<(), &'static str> {
+    let opening = Opening::new(FINDER, Some(CURSOR), OWN, 41).ok_or("guard Cursor")?;
+    assert!(opening.waiting(ms(8), Some(CURSOR), false));
+    // Finder is already tracking. The user's key is held before the
+    // first snapshot showing the menu, so the counter is now 42.
+    assert!(!opening.waiting(ms(110), Some(CURSOR), true));
+    let menus = [menu(FINDER, ms(0))];
+    let look = Look {
+        hold: Hold::Holding {
+            front: opening.front,
+        },
+        user_input: opening.input_from != 42,
+        ..holding(&menus)
+    };
+    assert_eq!(step(look), Step::Close(Why::UserInput));
+    Ok(())
+}
+
+#[test]
+fn an_expected_menu_never_holds_for_itself_or_past_one_window_poll() -> Result<(), &'static str> {
+    for front in [None, Some(FINDER), Some(OWN)] {
+        assert!(Opening::new(FINDER, front, OWN, 0).is_none());
+    }
+    let opening = Opening::new(FINDER, Some(CURSOR), OWN, 0).ok_or("guard Cursor")?;
+    assert!(
+        opening.waiting(ms(1), None, false),
+        "a missing front is not a switch"
+    );
+    assert!(!opening.waiting(ms(1), Some(SAFARI), false));
+    assert!(!opening.waiting(LIST_EVERY, Some(CURSOR), false));
+    assert_eq!(step(holding(&[])), Step::Release(End::MenuClosed));
+    Ok(())
+}
+
 /// The benchmark's interleaving: the agent right-clicks in Finder, the
 /// menu stays open, and the user, typing in Cursor, presses a key. The
 /// key is held, the menu closes, and only then does the key go out, to

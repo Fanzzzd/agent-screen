@@ -84,6 +84,32 @@ pub fn guards(menus: &[Menu], front: Option<i32>, own: i32) -> Option<i32> {
     front.filter(|&f| f != own && menus.iter().all(|m| m.app != f))
 }
 
+/// A right click or menu button can start tracking before the first
+/// window snapshot sees the menu. Keep the user's input count from
+/// before that action so the first such key still closes the menu.
+#[derive(Clone, Copy, Debug)]
+pub struct Opening {
+    pub front: i32,
+    pub input_from: u64,
+}
+
+impl Opening {
+    pub fn new(app: i32, front: Option<i32>, own: i32, input_from: u64) -> Option<Self> {
+        let menu = Menu {
+            app,
+            since_open: Duration::ZERO,
+        };
+        let front = guards(&[menu], front, own)?;
+        Some(Self { front, input_from })
+    }
+
+    /// A click may do nothing. With no menu in the first fresh poll
+    /// after one list interval, let the normal watch continue unheld.
+    pub fn waiting(self, waited: Duration, front: Option<i32>, open: bool) -> bool {
+        !open && front.is_none_or(|f| f == self.front) && waited < LIST_EVERY
+    }
+}
+
 /// The guard's own hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {

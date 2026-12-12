@@ -309,6 +309,21 @@ pub fn element_at(pid: i32, at: (f64, f64)) -> Option<Element> {
     element_at_in(&application(pid), at)
 }
 
+/// A quick role check for a posted click. A slow app must not delay
+/// every click for the usual accessibility timeout. Use fresh elements
+/// so these short timeouts don't affect a later action.
+pub(crate) fn menu_button_at(pid: i32, at: (f64, f64)) -> bool {
+    let budget = Budget(std::time::Instant::now() + std::time::Duration::from_millis(15));
+    let app = application(pid);
+    let Some(element) = budget.arm(&app).then(|| element_at_in(&app, at)).flatten() else {
+        return false;
+    };
+    budget.arm(&element)
+        && string_attribute(&element, "AXRole")
+            .as_deref()
+            .is_some_and(agent_screen_model::shared_app::may_open_menu)
+}
+
 /// The element at a global point of `app`, an application element.
 pub(super) fn element_at_in(app: &AXUIElement, at: (f64, f64)) -> Option<Element> {
     let mut raw: *const AXUIElement = std::ptr::null();

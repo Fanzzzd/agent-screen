@@ -8,7 +8,7 @@
 //! after it.
 
 use agent_screen_model::menu_guard::{
-    End, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Step, step, watching,
+    End, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Opening, Step, step, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
 use std::sync::Mutex;
@@ -20,11 +20,21 @@ use crate::model::Rect;
 /// whether its thread runs.
 struct Guarding {
     apps: Vec<(i32, Instant)>,
+    opening: Option<Prepared>,
     running: bool,
+}
+
+struct Prepared {
+    opening: Opening,
+    // A launch or another guard can already be holding. Its input
+    // still counts toward closing the first menu that appears.
+    hold: Option<super::key_hold::Hold>,
+    since: Instant,
 }
 
 static GUARDING: Mutex<Guarding> = Mutex::new(Guarding {
     apps: Vec::new(),
+    opening: None,
     running: false,
 });
 
@@ -63,10 +73,47 @@ fn open_menus(pids: &[i32], not_menus: &mut Vec<u32>) -> Vec<(i32, u32, Rect)> {
 /// it opens on an Agent Display, guard the user's keys from it. Returns
 /// at once; the guard runs on a thread of its own.
 pub(crate) fn after_input(pid: i32) {
+    watch(pid, None);
+}
+
+/// Right before dispatching a known menu opener, cover the gap between
+/// AppKit starting menu tracking and WindowServer listing the window.
+/// A hold already in progress stays in charge. Never wait on the OS
+/// with the watch lock held.
+pub(crate) fn before_menu(pid: i32) {
+    if pid == own_pid() {
+        return;
+    }
+    let prepared = Opening::new(
+        pid,
+        super::input::front(),
+        own_pid(),
+        super::key_hold::user_input_seen(),
+    )
+    .map(|opening| Prepared {
+        hold: super::key_hold::start_yielding(opening.front),
+        opening,
+        since: Instant::now(),
+    });
+    watch(pid, prepared);
+}
+
+fn watch(pid: i32, prepared: Option<Prepared>) {
     if pid == own_pid() {
         return;
     }
     let mut guarding = lock();
+    if let Some(next) = prepared {
+        // Two presses can precede the first snapshot. Give the later
+        // one a full interval without losing the earlier input count.
+        if let Some(first) = &mut guarding.opening
+            && next.hold.is_none()
+        {
+            first.since = next.since;
+        } else {
+            guarding.opening = Some(next);
+        }
+    }
     match guarding.apps.iter_mut().find(|(p, _)| *p == pid) {
         Some(entry) => entry.1 = Instant::now(),
         None => guarding.apps.push((pid, Instant::now())),
@@ -74,12 +121,13 @@ pub(crate) fn after_input(pid: i32) {
     if guarding.running {
         return;
     }
-    let spawned = std::thread::Builder::new()
+    guarding.running = std::thread::Builder::new()
         .name("menu-guard".into())
-        .spawn(run);
-    match spawned {
-        Ok(_) => guarding.running = true,
-        Err(_) => guarding.apps.clear(),
+        .spawn(run)
+        .is_ok();
+    if !guarding.running {
+        guarding.apps.clear();
+        guarding.opening = None;
     }
 }
 
@@ -128,8 +176,9 @@ impl Guard {
     /// One look. False when the guard has nothing left to watch, and its
     /// thread ends.
     fn look(&mut self) -> bool {
-        let due =
-            self.closed_at.is_some() || self.listed.is_none_or(|at| at.elapsed() >= LIST_EVERY);
+        let due = self.closed_at.is_some()
+            || lock().opening.is_some()
+            || self.listed.is_none_or(|at| at.elapsed() >= LIST_EVERY);
         if due && !self.list() {
             return false;
         }
@@ -182,10 +231,12 @@ impl Guard {
     /// app is left and nothing goes on, and the thread ends: decided in
     /// the lock `after_input` takes, so its input starts a new thread.
     fn list(&mut self) -> bool {
-        self.listed = Some(Instant::now());
+        let listed = Instant::now();
+        self.listed = Some(listed);
         let pids: Vec<i32> = lock().apps.iter().map(|(p, _)| *p).collect();
         let menus = open_menus(&pids, &mut self.not_menus);
-        if self.open.is_empty() && !menus.is_empty() {
+        let was_empty = self.open.is_empty();
+        if was_empty && !menus.is_empty() {
             self.input_from = super::key_hold::user_input_seen();
         }
         self.open
@@ -206,10 +257,31 @@ impl Guard {
         }
         let mut guarding = lock();
         let open = &self.open;
+        // A snapshot begun before the press can't rule out its menu.
+        // Adopt the hold, including any input that arrived before this
+        // snapshot. With no menu, step() immediately releases it.
+        if let Some(p) = guarding.opening.take_if(|p| {
+            !p.opening.waiting(
+                listed.saturating_duration_since(p.since),
+                super::input::front(),
+                !open.is_empty(),
+            )
+        }) {
+            if let Some(hold) = p.hold {
+                self.hold = Some((hold.detach(), p.opening.front));
+            }
+            if was_empty {
+                self.input_from = p.opening.input_from;
+            }
+        }
         guarding
             .apps
             .retain(|(pid, last)| watching(last.elapsed(), open.iter().any(|o| o.pid == *pid)));
-        if guarding.apps.is_empty() && self.hold.is_none() && self.closed_at.is_none() {
+        if guarding.apps.is_empty()
+            && guarding.opening.is_none()
+            && self.hold.is_none()
+            && self.closed_at.is_none()
+        {
             guarding.running = false;
             return false;
         }
