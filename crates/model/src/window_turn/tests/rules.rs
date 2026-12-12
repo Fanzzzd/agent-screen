@@ -156,6 +156,51 @@ fn rule_8_first_come_one_place_in_flight_only_and_places_last_120_s() {
     assert!(d.turns.slot(123).unwrap().waiters.is_empty());
 }
 
+#[test]
+fn expired_place_allows_a_short_visit_after_the_mover_stops() {
+    let mut d = sessions();
+    let long = || Intent::from_raw(Some("Send report"), Some(300));
+    let short = Intent::from_raw(Some("Read status"), Some(10));
+    d.turns.call_start(7, Some(123), Call::Wait, 0);
+    let token = d.turn_join_with_intent(123, 7, 30, "WeCom", 8, long(), 0);
+    assert!(d.turns.leave_call_token(123, 8, token, 1_000));
+    d.turns.call_end(7, Some(123), Call::Wait, 1_500);
+    assert!(!d.turns.active());
+
+    // The retry joins before the mover restarts. Both askers wait for the holder.
+    let retry = 1_000 + PLACE_MS + 1_000;
+    d.turns.call_start(7, Some(123), Call::Wait, retry);
+    d.turn_join_with_intent(123, 7, 30, "WeCom", 8, long(), retry);
+    d.turn_join_with_intent(123, 7, 30, "WeCom", 9, short, retry + 1_000);
+    assert_eq!(d.turn_next(123, retry + 1_000), Next::Stay);
+    d.turns.call_end(7, Some(123), Call::Wait, retry + 2_000);
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+    assert_eq!(d.turn_next(123, retry + 2_000), Next::To(9, Why::Done));
+}
+
+#[test]
+fn retry_keeps_its_place_through_the_deadline_then_joins_at_the_back() {
+    for (gap, expected) in [
+        (PLACE_MS, [(8, 0), (9, 500)]),
+        (PLACE_MS + 1, [(9, 500), (8, 1_000 + PLACE_MS + 1)]),
+    ] {
+        let mut turns = Turns::default();
+        let long = || Intent::from_raw(Some("Send report"), Some(300));
+        turns.join_with_intent(123, 7, 30, "WeCom", 8, long(), 0);
+        turns.join_with_intent(123, 7, 30, "WeCom", 9, long(), 500);
+        turns.leave_call(123, 8, 1_000);
+        turns.join_with_intent(123, 7, 30, "WeCom", 8, long(), 1_000 + gap);
+        let places: Vec<_> = turns
+            .slot(123)
+            .expect("window has waiters")
+            .waiters
+            .iter()
+            .map(|w| (w.display, w.since_ms))
+            .collect();
+        assert_eq!(places, expected);
+    }
+}
+
 // Rule 9: a visit records the session it goes back to, once.
 #[test]
 fn rule_9_a_visit_records_one_from() {

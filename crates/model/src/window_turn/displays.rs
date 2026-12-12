@@ -306,6 +306,7 @@ impl<H> Displays<H> {
             .map(|s| {
                 s.waiters
                     .iter()
+                    .filter(|w| w.keeps_place(now_ms))
                     .map(|w| w.display)
                     .filter(|&d| d == waiter || self.same_session(d, waiter))
                     .collect()

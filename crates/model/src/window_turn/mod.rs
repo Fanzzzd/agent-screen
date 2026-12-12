@@ -283,6 +283,10 @@ pub struct Waiter {
 }
 
 impl Waiter {
+    fn keeps_place(&self, now_ms: u64) -> bool {
+        self.in_flight || now_ms.saturating_sub(self.last_call_ms) <= PLACE_MS
+    }
+
     /// Whether this waiter qualifies for short-visit priority (`<= 30 s`, #412).
     pub fn is_short_visit(&self) -> bool {
         self.expect_secs
