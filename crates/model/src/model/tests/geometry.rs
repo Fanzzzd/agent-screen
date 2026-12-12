@@ -220,3 +220,35 @@ fn a_frame_request_never_reaches_past_the_display() {
         Rect::new(5000.0, 0.0, 1280.0, 800.0)
     );
 }
+
+#[test]
+fn a_failed_read_of_the_serials_is_never_kept_as_empty() {
+    let none = std::collections::BTreeSet::new();
+    let mut stored = super::SerialSizes::default();
+    stored.leased(10_002, (1200, 750), 1);
+    let mut book = super::SerialBook::default();
+    // The read fails: this lease picks from nothing and keeps nothing.
+    let first = book.lease(|| Err(()), 10_001, &none, (1200, 750), 2);
+    assert_eq!(first, 10_001);
+    assert!(!book.is_loaded());
+    // The next lease reads again and finds the size's serial.
+    let again = book.lease(|| Ok::<_, ()>(Some(stored)), 10_001, &none, (1200, 750), 3);
+    assert_eq!(again, 10_002);
+    assert!(book.is_loaded());
+    // Read once: later leases never load.
+    let later = book.lease(
+        || -> Result<_, ()> { panic!("read again") },
+        10_001,
+        &none,
+        (1200, 750),
+        4,
+    );
+    assert_eq!(later, 10_002);
+    // A record never saved is an empty one, kept.
+    let mut fresh = super::SerialBook::default();
+    assert_eq!(
+        fresh.lease(|| Ok::<_, ()>(None), 10_001, &none, (800, 600), 5),
+        10_001
+    );
+    assert!(fresh.is_loaded());
+}

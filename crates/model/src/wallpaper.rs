@@ -119,6 +119,76 @@ pub fn is_copy_of(file: &str, id: &str) -> bool {
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The picture each Agent Display was last given, or found wearing, by
+/// path. Asking macOS which picture a display shows goes to the Dock and
+/// can block for a second with ten displays, so a display already labelled
+/// with the picture it should wear is left alone: a screen change asks
+/// macOS only about displays that need another picture. A new display is
+/// labelled by its own retries once macOS has settled its screens, so the
+/// screen change it causes leaves it alone too: asked mid-change, the Dock
+/// is slowest.
+///
+/// Each `note` gets a new stamp, so a labelling that asked macOS off the
+/// main thread can tell whether the display got another picture meanwhile
+/// (`stamp`), as when the user picks one in Settings.
+#[derive(Clone, Debug, Default)]
+pub struct Labels {
+    shown: std::collections::HashMap<crate::model::DisplayId, (String, u64)>,
+    new: std::collections::HashSet<crate::model::DisplayId>,
+    notes: u64,
+}
+
+impl Labels {
+    /// Whether a screen change should label `display` with `picture`:
+    /// not while its first labelling runs, nor once it wears it.
+    pub fn due(&self, display: crate::model::DisplayId, picture: &str) -> bool {
+        !self.new.contains(&display) && !self.wears(display, picture)
+    }
+
+    /// `display` is new and its first labelling runs (`true`) or ended
+    /// (`false`), labelled or not.
+    pub fn set_new(&mut self, display: crate::model::DisplayId, new: bool) {
+        if new {
+            self.new.insert(display);
+        } else {
+            self.new.remove(&display);
+        }
+    }
+
+    /// Whether `display` already wears `picture`, so labelling it again
+    /// would only ask macOS what it knows.
+    pub fn wears(&self, display: crate::model::DisplayId, picture: &str) -> bool {
+        self.shown.get(&display).is_some_and(|(p, _)| p == picture)
+    }
+
+    /// Whether to ask macOS which picture `display` shows before setting
+    /// one: only while Agent Screen has given it none, as asking costs
+    /// what it saves when the picture is new to the display.
+    pub fn look_first(&self, display: crate::model::DisplayId) -> bool {
+        !self.shown.contains_key(&display)
+    }
+
+    /// `display` now wears `picture`: set, or found already set.
+    pub fn note(&mut self, display: crate::model::DisplayId, picture: &str) {
+        self.notes += 1;
+        self.shown.insert(display, (picture.to_owned(), self.notes));
+    }
+
+    /// Changes whenever `display` is noted with a picture or forgotten.
+    /// A labelling takes it before asking macOS and drops what it found
+    /// when the stamp has changed since: its picture may be stale.
+    pub fn stamp(&self, display: crate::model::DisplayId) -> u64 {
+        self.shown.get(&display).map_or(0, |(_, stamp)| *stamp)
+    }
+
+    /// Forget displays not in `live`, so a display that ends and an id
+    /// that comes back are asked about again.
+    pub fn keep_only(&mut self, live: &[crate::model::DisplayId]) {
+        self.shown.retain(|id, _| live.contains(id));
+        self.new.retain(|id| live.contains(id));
+    }
+}
+
 /// 64-bit FNV-1a: stable across builds and platforms, unlike `std`'s
 /// hasher.
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -193,6 +263,87 @@ mod tests {
         assert!(!is_copy_of(&name, "paper"));
         assert!(!is_copy_of("sky-notahash.png", "sky"));
         assert!(!is_copy_of("skyline-0123456789abcdef.png", "sky"));
+    }
+
+    #[test]
+    fn a_labelled_display_is_asked_about_once() {
+        let mut labels = Labels::default();
+        assert!(!labels.wears(7, "/p/indigo.png"));
+        labels.note(7, "/p/indigo.png");
+        // Every later screen change finds it labelled.
+        assert!(labels.wears(7, "/p/indigo.png"));
+        assert!(!labels.wears(8, "/p/indigo.png"));
+    }
+
+    #[test]
+    fn a_new_picture_labels_the_display_again() {
+        let mut labels = Labels::default();
+        labels.note(7, "/p/indigo.png");
+        assert!(!labels.wears(7, "/p/paper.png"));
+        labels.note(7, "/p/paper.png");
+        assert!(labels.wears(7, "/p/paper.png"));
+        assert!(!labels.wears(7, "/p/indigo.png"));
+    }
+
+    #[test]
+    fn an_ended_display_is_forgotten() {
+        let mut labels = Labels::default();
+        labels.note(7, "/p/a.png");
+        labels.note(8, "/p/a.png");
+        labels.keep_only(&[8]);
+        assert!(!labels.wears(7, "/p/a.png"));
+        assert!(labels.wears(8, "/p/a.png"));
+    }
+
+    #[test]
+    fn a_screen_change_leaves_a_new_display_to_its_own_labelling() {
+        let mut labels = Labels::default();
+        labels.set_new(9, true);
+        assert!(!labels.due(9, "/p/a.png"));
+        // Its retries gave up unlabelled: the next screen change tries.
+        labels.set_new(9, false);
+        assert!(labels.due(9, "/p/a.png"));
+        labels.note(9, "/p/a.png");
+        assert!(!labels.due(9, "/p/a.png"));
+        assert!(labels.due(9, "/p/b.png"));
+    }
+
+    #[test]
+    fn macos_is_asked_only_about_a_display_given_no_picture() {
+        let mut labels = Labels::default();
+        assert!(labels.look_first(7));
+        labels.note(7, "/p/a.png");
+        // Going to another picture sets it straight away.
+        assert!(!labels.look_first(7));
+        labels.keep_only(&[]);
+        assert!(labels.look_first(7));
+    }
+
+    #[test]
+    fn a_picture_picked_while_macos_is_asked_wins() {
+        let mut labels = Labels::default();
+        // A new display's labelling takes its stamp, then asks macOS.
+        let seen = labels.stamp(9);
+        // Meanwhile the user picks Paper in Settings, which is set.
+        labels.note(9, "/p/paper.png");
+        // The labelling finds its stamp stale and starts over.
+        assert_ne!(labels.stamp(9), seen);
+        assert!(labels.wears(9, "/p/paper.png"));
+        // Another display's picture leaves this one's stamp alone.
+        let seen = labels.stamp(9);
+        labels.note(10, "/p/paper.png");
+        assert_eq!(labels.stamp(9), seen);
+        // Noting the same picture again still counts as a change.
+        labels.note(9, "/p/paper.png");
+        assert_ne!(labels.stamp(9), seen);
+    }
+
+    #[test]
+    fn an_ended_new_display_is_forgotten() {
+        let mut labels = Labels::default();
+        labels.set_new(9, true);
+        labels.keep_only(&[]);
+        assert!(labels.due(9, "/p/a.png"));
     }
 
     #[test]

@@ -137,3 +137,53 @@ impl SerialSizes {
         Some(out)
     }
 }
+
+/// An instance's `serials` record as the app keeps it in memory: only its
+/// instance writes it, so the copy is the record once it was read. A read
+/// that failed is never kept as an empty record, which the next save
+/// would write over the stored history: the next lease reads again.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct SerialBook(Option<SerialSizes>);
+
+impl SerialBook {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Read the stored record with `load` unless it was read already.
+    /// False when it can't be read now.
+    pub fn load<E>(&mut self, load: impl FnOnce() -> Result<Option<SerialSizes>, E>) -> bool {
+        if self.0.is_none() {
+            self.0 = load().ok().map(Option::unwrap_or_default);
+        }
+        self.0.is_some()
+    }
+
+    /// The serial for a display of `size` (`SerialSizes::serial_for`),
+    /// noted as leased at `at`. `load` reads the stored record: `Ok(None)`
+    /// when none was saved, `Err` when it can't be read now; it runs only
+    /// until a read works.
+    pub fn lease<E>(
+        &mut self,
+        load: impl FnOnce() -> Result<Option<SerialSizes>, E>,
+        first: u32,
+        taken: &std::collections::BTreeSet<u32>,
+        size: (u32, u32),
+        at: u64,
+    ) -> u32 {
+        self.load(load);
+        match &mut self.0 {
+            Some(sizes) => {
+                let serial = sizes.serial_for(first, taken, size);
+                sizes.leased(serial, size, at);
+                serial
+            }
+            None => SerialSizes::default().serial_for(first, taken, size),
+        }
+    }
+
+    /// Whether the stored record was read.
+    pub fn is_loaded(&self) -> bool {
+        self.0.is_some()
+    }
+}

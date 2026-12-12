@@ -32,6 +32,29 @@ pub(super) struct Part {
     reads: OnceLock<Option<PathBuf>>,
 }
 
+/// What a read found.
+pub(super) enum Found<T> {
+    Row(T),
+    Missing,
+    /// It can't be read now.
+    Unreadable,
+}
+
+impl<T> From<Option<T>> for Found<T> {
+    fn from(row: Option<T>) -> Self {
+        row.map_or(Self::Missing, Self::Row)
+    }
+}
+
+impl<T> Found<T> {
+    pub(super) fn row(self) -> Option<T> {
+        match self {
+            Self::Row(row) => Some(row),
+            Self::Missing | Self::Unreadable => None,
+        }
+    }
+}
+
 enum Place {
     Disk { path: PathBuf, legacy: Vec<Legacy> },
     Memory,
@@ -128,19 +151,24 @@ impl Part {
     /// connection when the database is on disk, else on the writer's only
     /// when no write holds it. None when it can't be read now.
     pub(super) fn read(&self, key: &str) -> Option<String> {
+        self.read_by(key, |conn| read(conn, key)).row()
+    }
+
+    /// `read`, telling a missing record from one that can't be read now.
+    pub(super) fn read_known(&self, key: &str) -> Found<String> {
         self.read_by(key, |conn| read(conn, key))
     }
 
     /// `read`, with the row's seal.
     pub(super) fn read_sealed(&self, key: &str) -> Option<(String, Option<Vec<u8>>)> {
-        self.read_by(key, |conn| read_sealed(conn, key))
+        self.read_by(key, |conn| read_sealed(conn, key)).row()
     }
 
     fn read_by<T>(
         &self,
         key: &str,
         query: impl Fn(&Connection) -> rusqlite::Result<Option<T>>,
-    ) -> Option<T> {
+    ) -> Found<T> {
         if let Some(Some(path)) = self.reads.get() {
             let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
             if reader.is_none() {
@@ -153,13 +181,13 @@ impl Part {
             }
             if let Some(conn) = reader.as_ref() {
                 return match query(conn) {
-                    Ok(text) => text,
+                    Ok(text) => Found::from(text),
                     Err(error) => {
                         log::warn!("store: {} {key}: {error}", self.scope.as_str());
                         // Opened again next time: the file may have been
                         // set aside and made anew meanwhile.
                         *reader = None;
-                        None
+                        Found::Unreadable
                     }
                 };
             }
@@ -170,11 +198,12 @@ impl Part {
             // A write holds it; the first read waits for the first open.
             Err(TryLockError::WouldBlock) if self.reads.get().is_some() => {
                 log::warn!("store: {} {key}: busy writing", self.scope.as_str());
-                return None;
+                return Found::Unreadable;
             }
             Err(TryLockError::WouldBlock) => self.lock(),
         };
-        self.run(&mut open, key, |conn| query(conn)).flatten()
+        self.run(&mut open, key, |conn| query(conn))
+            .map_or(Found::Unreadable, Found::from)
     }
 
     fn open(&self) -> Opened {

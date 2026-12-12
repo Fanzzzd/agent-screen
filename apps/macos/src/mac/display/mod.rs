@@ -4,7 +4,7 @@
 use super::cg;
 use agent_screen_model::arrangement;
 use agent_screen_model::landing::Outcome;
-use agent_screen_model::model::SerialSizes;
+use agent_screen_model::model::{SerialBook, SerialSizes};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -91,6 +91,31 @@ pub struct Extending(bool);
 static SERIALS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// This instance's `serials` record, read on the first lease.
+static SIZES: std::sync::Mutex<SerialBook> = std::sync::Mutex::new(SerialBook::new());
+
+fn load_sizes() -> Result<Option<SerialSizes>, agent_screen_store::Unreadable> {
+    crate::state::store().try_get()
+}
+
+/// Read the `serials` record now, off the main thread, so the first lease
+/// never opens the database there.
+pub(crate) fn preload_serials() {
+    let spawned = std::thread::Builder::new()
+        .name("serials-preload".into())
+        .spawn(|| {
+            // Read before taking the lock, so a lease meanwhile never waits.
+            let read = load_sizes();
+            SIZES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .load(|| read);
+        });
+    if let Err(error) = spawned {
+        log::warn!("serials: no preload thread: {error}");
+    }
+}
+
 /// A serial held for one display (`lowest_free_serial` and `SerialSizes`
 /// say why), and the first of its instance's range.
 pub struct Serial(u32, u32);
@@ -102,10 +127,19 @@ impl Serial {
     /// `serials` record.
     pub fn lease(first: u32, size: (u32, u32)) -> Serial {
         let mut taken = SERIALS.lock().unwrap_or_else(|e| e.into_inner());
-        let serial = crate::state::store().update(|mut sizes: SerialSizes| {
-            let serial = sizes.serial_for(first, &taken, size);
-            sizes.leased(serial, size, wall());
-            (serial, Some(sizes))
+        // Only this instance writes its `serials`, so the copy in memory is
+        // the record. The main thread leases, so the save never waits
+        // here for the disk (`update_later`).
+        let at = wall();
+        let serial = SIZES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lease(load_sizes, first, &taken, size, at);
+        // Noted on the stored record, so a lease made while it couldn't be
+        // read never writes over the stored history.
+        crate::state::store().update_later(move |mut stored: SerialSizes| {
+            stored.leased(serial, size, at);
+            Some(stored)
         });
         taken.insert(serial);
         Serial(serial, first)

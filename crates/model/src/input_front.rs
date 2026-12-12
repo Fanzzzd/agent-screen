@@ -47,6 +47,43 @@ pub fn agents_window(
     windows.iter().any(|&w| !existed(w)) || focused.is_some_and(on_agent_display)
 }
 
+/// How long past `FOCUS_SETTLES` the give-back still waits for the app's
+/// answer to a focused-window read that is under way: the read runs under
+/// the 1 s Accessibility timeout. `FOCUS_SETTLES` and this stay within
+/// `launch_front::RETURN_FRONT_WITHIN`.
+pub const FOCUS_ANSWER_LATE: Duration = Duration::from_millis(1_100);
+
+/// The give-back's verdict on the app's windows `elapsed` after it came to
+/// the front: true as soon as they show the input brought it
+/// (`agents_window`), false once `FOCUS_SETTLES` passed without that, and
+/// `None` while it may still show. `focused` is the app's latest answer,
+/// `None` while it gave none: an app busy opening the window the input
+/// asked for answers late, as Finder after New Finder Window took up to a
+/// second (r19), and `WindowServer`'s list of its windows doesn't wait on
+/// it. The user typed into Finder meanwhile. While a read is still under
+/// way (`focus_pending`), the verdict waits for its answer up to
+/// `FOCUS_ANSWER_LATE` past `FOCUS_SETTLES`: an app that opened no window
+/// but whose focused window is on an Agent Display must still give the
+/// front back once it answers.
+pub fn settled(
+    focused: Option<u32>,
+    focus_pending: bool,
+    windows: &[u32],
+    existed: impl Fn(u32) -> bool,
+    on_agent_display: impl Fn(u32) -> bool,
+    elapsed: Duration,
+) -> Option<bool> {
+    if agents_window(focused, windows, existed, on_agent_display) {
+        Some(true)
+    } else if elapsed < FOCUS_SETTLES
+        || (focus_pending && elapsed < FOCUS_SETTLES + FOCUS_ANSWER_LATE)
+    {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 /// An app's activation right after the agent's input to it, as
 /// `give_back_after_input` weighs it.
 #[derive(Clone, Copy, Debug)]
@@ -324,6 +361,71 @@ mod tests {
             Some(STICKIES),
             "up to INPUT_AFTER after the input"
         );
+    }
+
+    #[test]
+    fn a_new_window_decides_before_the_busy_app_names_its_focus() {
+        // r19: Finder came to the front after New Finder Window; its new
+        // window 38040 showed in WindowServer's list while Finder, busy
+        // opening it, hadn't answered which window is focused.
+        let existed = |w: u32| w != 38_040;
+        let agents = |w: u32| w == 37_798;
+        assert_eq!(
+            settled(None, true, &[37_798, 38_040], existed, agents, ms(120)),
+            Some(true)
+        );
+        assert_eq!(
+            settled(Some(37_798), false, &[37_798], existed, agents, ms(40)),
+            Some(true),
+            "its focused window on an Agent Display decides too"
+        );
+    }
+
+    #[test]
+    fn the_verdict_waits_for_the_windows_until_focus_settles() {
+        let existed = |_: u32| true;
+        let agents = |_: u32| false;
+        assert_eq!(settled(None, false, &[7], existed, agents, ms(499)), None);
+        assert_eq!(settled(Some(7), true, &[7], existed, agents, ms(499)), None);
+        assert_eq!(
+            settled(Some(7), false, &[7], existed, agents, FOCUS_SETTLES),
+            Some(false)
+        );
+        assert_eq!(
+            settled(None, false, &[7], existed, agents, FOCUS_SETTLES),
+            Some(false),
+            "no read under way: nothing more to wait for"
+        );
+    }
+
+    #[test]
+    fn a_focus_answer_after_focus_settles_still_counts() {
+        // No new window; the app's focused window 9 is on an Agent Display,
+        // and its answer comes 900 ms after it came to the front.
+        let existed = |_: u32| true;
+        let agents = |w: u32| w == 9;
+        assert_eq!(
+            settled(None, true, &[9], existed, agents, ms(700)),
+            None,
+            "a read under way is waited for past FOCUS_SETTLES"
+        );
+        assert_eq!(
+            settled(Some(9), false, &[9], existed, agents, ms(900)),
+            Some(true)
+        );
+        assert_eq!(
+            settled(
+                None,
+                true,
+                &[9],
+                existed,
+                agents,
+                FOCUS_SETTLES + FOCUS_ANSWER_LATE
+            ),
+            Some(false),
+            "never past FOCUS_ANSWER_LATE"
+        );
+        assert!(FOCUS_SETTLES + FOCUS_ANSWER_LATE < crate::launch_front::RETURN_FRONT_WITHIN);
     }
 
     #[test]
