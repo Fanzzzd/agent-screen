@@ -315,6 +315,15 @@ fn main() {
     }
     log::set_logger(&logger::Logger).ok();
     log::set_max_level(log::LevelFilter::Debug);
+    if logger::debug_switch() {
+        log::info!(
+            "{}=1: debug lines on, also in {}",
+            logger::DEBUG_SWITCH,
+            logger::debug_file_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+    }
     if mac::click_diagnostics::enabled() {
         log::info!(target: mac::click_diagnostics::TARGET,
             "Viewer click diagnostics enabled. Metadata only; no text, titles, keys or screenshots. Stamps do not confirm that the app executed an action.");
