@@ -131,6 +131,23 @@ impl Hold {
     }
 }
 
+/// Whether hold `id` took a key down or a press of the user's, or None
+/// once it has ended.
+pub(crate) fn status_of(id: u64) -> Option<bool> {
+    match &*STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        State::Holding {
+            id: current,
+            hold,
+            asked,
+            ..
+        } if *current == id => Some(hold.typed() || asked.is_some()),
+        _ => None,
+    }
+}
+
 impl Drop for Hold {
     fn drop(&mut self) {
         // Making the user's window key waits on the app: not on the
@@ -157,6 +174,23 @@ pub fn start(user: WindowTarget) -> Option<Hold> {
 /// keys before them can reach the user's window only once their app is in
 /// front again. The time limit still ends it.
 pub fn start_with(user: WindowTarget, also: Option<i32>) -> Option<Hold> {
+    begin(
+        user,
+        also,
+        also.is_some(),
+        Duration::from_millis(MAX_HOLD_MS),
+    )
+}
+
+/// As `start`, for an owner that ends the hold itself with `finish`, and
+/// holds input up to `limit`: a press or a full hold only asks
+/// (`Hold::status`). The guard of an agent's open menu holds the user's
+/// keys for as long as the menu takes them (`menu_guard`).
+pub(crate) fn start_owned(user: WindowTarget, limit: Duration) -> Option<Hold> {
+    begin(user, None, true, limit)
+}
+
+fn begin(user: WindowTarget, also: Option<i32>, owned: bool, limit: Duration) -> Option<Hold> {
     let app = user.pid;
     let tap = TAP.get_or_init(install).as_ref()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -174,7 +208,7 @@ pub fn start_with(user: WindowTarget, also: Option<i32>) -> Option<Hold> {
             started: Instant::now(),
             user,
             ending: false,
-            owned: also.is_some(),
+            owned,
             asked: None,
         };
     }
@@ -184,7 +218,7 @@ pub fn start_with(user: WindowTarget, also: Option<i32>) -> Option<Hold> {
     let _ = std::thread::Builder::new()
         .name("key-hold-limit".into())
         .spawn(move || {
-            std::thread::sleep(Duration::from_millis(MAX_HOLD_MS));
+            std::thread::sleep(limit);
             finish(id, End::TimedOut);
         });
     Some(Hold { id })

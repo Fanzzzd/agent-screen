@@ -44,6 +44,7 @@ pub mod launch;
 pub mod launch_front;
 pub mod location;
 pub mod mcp_process;
+pub mod menu_guard;
 pub mod menu_press;
 pub mod model;
 pub mod new_window;
