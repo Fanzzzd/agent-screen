@@ -7,6 +7,7 @@
 
 use crate::arrangement::OldSide;
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The longest an answer to WindowServer's color request may take, against
@@ -198,6 +199,61 @@ pub fn refusal(online: usize, refused: &Refused, keepers: &[Keeper]) -> String {
     format!(
         "{why} {held} on the side of the user's screens that Agent Displays parked on before the user changed it, until no display there is in use. {free} {own}"
     )
+}
+
+/// The displays being made. A new display passes the budget well before
+/// macOS has it online: macOS takes 300 to 500 ms to make one, and the
+/// displays asked for meanwhile wait their turn. Counting only displays
+/// online let parallel `create_display` calls each find room for one more,
+/// and pass the budget together (#477). Each display being made holds a
+/// `Slot`, keyed by its serial, until its creation returns, made or not.
+#[derive(Clone, Debug, Default)]
+pub struct Making(Arc<Mutex<Vec<u32>>>);
+
+impl Making {
+    /// Hold a place for the display with `serial` till the slot drops.
+    pub fn reserve(&self, serial: u32) -> Slot {
+        self.held().push(serial);
+        Slot {
+            making: self.clone(),
+            serial,
+        }
+    }
+
+    /// The displays a new one is added to: the `online` ones, of which
+    /// Agent Screen's have `online_serials`, and each display being made
+    /// that isn't online yet. One already online counts once.
+    pub fn counted(&self, online: usize, online_serials: &[u32]) -> usize {
+        let pending = self
+            .held()
+            .iter()
+            .filter(|serial| !online_serials.contains(serial))
+            .count();
+        online + pending
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A display's place among those being made (`Making::reserve`). It goes
+/// when dropped: once the display is online, or its creation failed.
+#[derive(Debug)]
+pub struct Slot {
+    making: Making,
+    serial: u32,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut held = self.making.held();
+        if let Some(at) = held.iter().position(|&s| s == self.serial) {
+            held.swap_remove(at);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,5 +553,94 @@ mod tests {
             refusal(6, &Refused::default(), &[]),
             "This Mac has 6 displays online, and with another, macOS would take longer than it allows to look up their color profiles on every display change, so every app would stutter. Keep working on a display you have, or end one you no longer need with end_display."
         );
+    }
+
+    /// 45 records, no helper: 10 ms a display, so 4 displays online fit
+    /// and a fifth doesn't.
+    fn four_fit() -> ColorState {
+        ColorState {
+            records: Some(45),
+            helper_ready: false,
+        }
+    }
+
+    /// Parallel `create_display` calls each passed the budget before any
+    /// of their displays was online, and a run ended with 10 Agent Displays
+    /// plus the main screen (#477).
+    #[test]
+    fn displays_being_made_count_toward_the_budget() {
+        let state = four_fit();
+        let making = Making::default();
+        // The main screen alone: 3 Agent Displays fit beside it.
+        let slots: Vec<Slot> = (1..=3)
+            .map(|serial| {
+                assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Allow);
+                making.reserve(serial)
+            })
+            .collect();
+        assert_eq!(making.counted(1, &[]), 4);
+        assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Refuse);
+        drop(slots);
+        assert_eq!(making.counted(1, &[]), 1);
+    }
+
+    /// The limit counts every display online, the main screen included.
+    #[test]
+    fn the_main_screen_counts_toward_the_budget() {
+        let state = four_fit();
+        let making = Making::default();
+        let _first = making.reserve(1);
+        let _second = making.reserve(2);
+        // Main screen plus two being made: one more fits.
+        assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Allow);
+        // With a second user screen it doesn't.
+        assert_eq!(state.allows(making.counted(2, &[]), 0, 0), Budget::Refuse);
+    }
+
+    #[test]
+    fn a_failed_creation_releases_its_slot() {
+        let state = four_fit();
+        let making = Making::default();
+        let _held: Vec<Slot> = (1..=2).map(|serial| making.reserve(serial)).collect();
+        let failed = making.reserve(3);
+        assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Refuse);
+        // macOS made nothing; the slot goes with the attempt.
+        drop(failed);
+        assert_eq!(making.counted(1, &[]), 3);
+        assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Allow);
+    }
+
+    /// macOS lists a display before its creation returns: it counts once.
+    #[test]
+    fn a_display_online_while_being_made_counts_once() {
+        let making = Making::default();
+        let _slot = making.reserve(7);
+        assert_eq!(making.counted(1, &[]), 2);
+        assert_eq!(making.counted(2, &[7]), 2);
+        // Another instance's display, of another serial, counts on its own.
+        assert_eq!(making.counted(3, &[10_007]), 4);
+    }
+
+    #[test]
+    fn reservations_from_many_threads_all_count_and_all_release() {
+        let making = Making::default();
+        let barrier = Arc::new(std::sync::Barrier::new(10));
+        let threads: Vec<_> = (0..10u32)
+            .map(|serial| {
+                let (making, barrier) = (making.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    let slot = making.reserve(serial);
+                    barrier.wait();
+                    let seen = making.counted(1, &[]);
+                    barrier.wait();
+                    drop(slot);
+                    seen
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().ok(), Some(11));
+        }
+        assert_eq!(making.counted(1, &[]), 1);
     }
 }

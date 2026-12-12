@@ -507,9 +507,12 @@ impl Shell {
                     }
                     None => {
                         let size = (DEFAULT_SIZE.0 as u32, DEFAULT_SIZE.1 as u32);
-                        let (serial, name) = shell.core.update(cx, |core, _| core.next_name(size));
+                        // The slot counts it toward agents' budget while
+                        // it is being made (#477).
+                        let (serial, name, slot) =
+                            shell.core.update(cx, |core, _| core.next_name_held(size));
                         let others = shell.core.read(cx).virtual_ids();
-                        (Err((serial, others)), name)
+                        (Err((serial, others, slot)), name)
                     }
                 }
             }) else {
@@ -533,7 +536,7 @@ impl Shell {
                                         .await;
                                 (made, false)
                             }
-                            Err((serial, others)) => {
+                            Err((serial, others, _slot)) => {
                                 // A new display stops every window on the Mac
                                 // from drawing for a moment: start it once the
                                 // waiting tile has grown in.

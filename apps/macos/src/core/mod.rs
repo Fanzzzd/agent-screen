@@ -24,7 +24,7 @@ use crate::mac::windows;
 use crate::model::{DisplayId, Displays, WindowId};
 use crate::numbers::Numbers;
 use agent_screen_model::arrangement::OldSide;
-use agent_screen_model::budget::{ColorState, Keeper, Keeps, MadeLimit};
+use agent_screen_model::budget::{ColorState, Keeper, Keeps, MadeLimit, Making};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
@@ -188,6 +188,9 @@ pub struct Core {
     warming: bool,
     /// When agents' displays were made new, within `MADE_WINDOW`.
     made: MadeLimit,
+    /// Displays being made: they count toward the budget before macOS
+    /// lists them (#477).
+    making: Making,
     reclaim: Reclaim,
     /// The Transit Display is being made: a second return waits for it
     /// (ADR 0031).
@@ -269,6 +272,7 @@ impl Core {
             last_used: None,
             warming: false,
             made: MadeLimit::new(MADE, MADE_WINDOW),
+            making: Making::default(),
             reclaim: Reclaim::default(),
             transit_making: false,
         }
@@ -364,7 +368,15 @@ impl Core {
             records: self.reclaim.records,
             helper_ready: self.reclaim.helper == Some(colorsync::Helper::Ready),
         };
-        let online = crate::mac::cg::online().len();
+        // Displays being made count too, or parallel calls each find room
+        // for one more (#477).
+        let ids = crate::mac::cg::online();
+        let serials: Vec<u32> = ids
+            .iter()
+            .filter(|&&id| crate::mac::cg::is_agent_screen(id))
+            .map(|&id| crate::mac::cg::serial(id))
+            .collect();
+        let online = self.making.counted(ids.len(), &serials);
         // Retiring displays are ended ones that wait for the user to be idle
         // before they go: they cost the budget as much as spares (#286).
         let retiring: Vec<DisplayId> = self.retiring.iter().map(|d| d.id).collect();
