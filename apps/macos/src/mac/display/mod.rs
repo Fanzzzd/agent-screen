@@ -91,6 +91,9 @@ pub struct Extending(bool);
 static SERIALS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// This instance's `serials` record, read on the first lease.
+static SIZES: std::sync::Mutex<Option<SerialSizes>> = std::sync::Mutex::new(None);
+
 /// A serial held for one display (`lowest_free_serial` and `SerialSizes`
 /// say why), and the first of its instance's range.
 pub struct Serial(u32, u32);
@@ -102,11 +105,17 @@ impl Serial {
     /// `serials` record.
     pub fn lease(first: u32, size: (u32, u32)) -> Serial {
         let mut taken = SERIALS.lock().unwrap_or_else(|e| e.into_inner());
-        let serial = crate::state::store().update(|mut sizes: SerialSizes| {
-            let serial = sizes.serial_for(first, &taken, size);
-            sizes.leased(serial, size, wall());
-            (serial, Some(sizes))
-        });
+        // Only this instance writes its `serials`, so the copy in memory is
+        // the record. The main thread leases, so the save never waits
+        // here for the disk (`update_later`).
+        let mut sizes = SIZES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sizes = sizes.get_or_insert_with(|| crate::state::store().get().unwrap_or_default());
+        let serial = sizes.serial_for(first, &taken, size);
+        sizes.leased(serial, size, wall());
+        let saved = sizes.clone();
+        crate::state::store().update_later(move |_: SerialSizes| Some(saved));
         taken.insert(serial);
         Serial(serial, first)
     }
