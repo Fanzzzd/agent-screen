@@ -1,6 +1,6 @@
 use super::{
-    Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS, PLACE_MS,
-    Promise, Slot, Turn, Usage, Waiter, WindowId, clean_purpose,
+    Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS, Promise, Slot,
+    Turn, Usage, Waiter, WindowId, clean_purpose,
 };
 use std::collections::BTreeMap;
 
@@ -326,6 +326,9 @@ impl Turns {
         if slot.app.is_empty() {
             slot.app = app.to_string();
         }
+        // An expired place is not kept: the call joins at the back with a
+        // fresh `since_ms`, so it inherits none of its old wait (#481).
+        slot.waiters.retain(|w| !w.expired(now_ms));
         self.next_call_token += 1;
         let call_token = self.next_call_token;
         match slot.waiters.iter_mut().find(|w| w.display == waiter) {
@@ -353,7 +356,7 @@ impl Turns {
         call_token
     }
 
-    /// The waiter's call returned: its place is kept for [`PLACE_MS`].
+    /// The waiter's call returned: its place is kept for [`super::PLACE_MS`].
     pub fn leave_call(&mut self, window: WindowId, waiter: DisplayId, now_ms: u64) {
         if let Some(w) = self
             .slots
@@ -401,12 +404,11 @@ impl Turns {
         self.slots.get(&window).map(|s| s.slot_id)
     }
 
-    /// Places whose call ended more than [`PLACE_MS`] ago leave the line;
+    /// Places whose call ended more than [`super::PLACE_MS`] ago leave the line;
     /// a slot with nothing left to say goes.
     pub fn prune(&mut self, now_ms: u64) {
         for slot in self.slots.values_mut() {
-            slot.waiters
-                .retain(|w| w.in_flight || now_ms.saturating_sub(w.last_call_ms) <= PLACE_MS);
+            slot.waiters.retain(|w| !w.expired(now_ms));
         }
         let heard: Vec<WindowId> = self.events.iter().map(|e| e.w).collect();
         self.slots
