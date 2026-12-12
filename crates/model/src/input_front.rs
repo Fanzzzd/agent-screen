@@ -47,6 +47,30 @@ pub fn agents_window(
     windows.iter().any(|&w| !existed(w)) || focused.is_some_and(on_agent_display)
 }
 
+/// The give-back's verdict on the app's windows `elapsed` after it came to
+/// the front: true as soon as they show the input brought it
+/// (`agents_window`), false once `FOCUS_SETTLES` passed without that, and
+/// `None` while it may still show. `focused` is the app's latest answer,
+/// `None` while it gave none: an app busy opening the window the input
+/// asked for answers late, as Finder after New Finder Window took up to a
+/// second (r19), and `WindowServer`'s list of its windows doesn't wait on
+/// it. The user typed into Finder meanwhile.
+pub fn settled(
+    focused: Option<u32>,
+    windows: &[u32],
+    existed: impl Fn(u32) -> bool,
+    on_agent_display: impl Fn(u32) -> bool,
+    elapsed: Duration,
+) -> Option<bool> {
+    if agents_window(focused, windows, existed, on_agent_display) {
+        Some(true)
+    } else if elapsed >= FOCUS_SETTLES {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// An app's activation right after the agent's input to it, as
 /// `give_back_after_input` weighs it.
 #[derive(Clone, Copy, Debug)]
@@ -323,6 +347,36 @@ mod tests {
             give_back_after_input(&search(4_000), ms(4_100)),
             Some(STICKIES),
             "up to INPUT_AFTER after the input"
+        );
+    }
+
+    #[test]
+    fn a_new_window_decides_before_the_busy_app_names_its_focus() {
+        // r19: Finder came to the front after New Finder Window; its new
+        // window 38040 showed in WindowServer's list while Finder, busy
+        // opening it, hadn't answered which window is focused.
+        let existed = |w: u32| w != 38_040;
+        let agents = |w: u32| w == 37_798;
+        assert_eq!(
+            settled(None, &[37_798, 38_040], existed, agents, ms(120)),
+            Some(true)
+        );
+        assert_eq!(
+            settled(Some(37_798), &[37_798], existed, agents, ms(40)),
+            Some(true),
+            "its focused window on an Agent Display decides too"
+        );
+    }
+
+    #[test]
+    fn the_verdict_waits_for_the_windows_until_focus_settles() {
+        let existed = |_: u32| true;
+        let agents = |_: u32| false;
+        assert_eq!(settled(None, &[7], existed, agents, ms(499)), None);
+        assert_eq!(settled(Some(7), &[7], existed, agents, ms(499)), None);
+        assert_eq!(
+            settled(Some(7), &[7], existed, agents, FOCUS_SETTLES),
+            Some(false)
         );
     }
 
