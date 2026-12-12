@@ -347,12 +347,16 @@ pub(crate) struct Look {
     display: DisplayId,
     screen: objc2::rc::Retained<NSScreen>,
     picture: String,
+    /// `Labels::stamp` when the picture was chosen.
+    stamp: u64,
 }
 
-// SAFETY: `wears` only hands the screen to `NSWorkspace`, which is not
-// main-thread-only and reads the screen's display id from it; `finish`
-// takes the screen back to the main thread for anything else, and drops
-// it there.
+// SAFETY: objc2 marks `NSScreen` MainThreadOnly, and this overrides it.
+// It relies on AppKit behaviour Apple doesn't document: that
+// `NSWorkspace.desktopImageURLForScreen:` is safe off the main thread, and
+// that a screen which is only retained and read there (its display id)
+// stays valid. `wears` does nothing else with it; `finish` takes the
+// screen back to the main thread to set a picture, and drops it there.
 unsafe impl Send for Look {}
 
 impl Look {
@@ -402,9 +406,13 @@ fn start(
     // Asking macOS goes to the Dock and blocks for up to a second with ten
     // displays: a display labelled with this picture already is left alone,
     // and one that wears another picture Agent Screen gave it is not asked.
-    let (due, look_first) = LABELS.with(|l| {
+    let (due, look_first, stamp) = LABELS.with(|l| {
         let labels = l.borrow();
-        (due(&labels, &picture), labels.look_first(display))
+        (
+            due(&labels, &picture),
+            labels.look_first(display),
+            labels.stamp(display),
+        )
     });
     if !due {
         return Step::Done(true);
@@ -413,6 +421,7 @@ fn start(
         display,
         screen,
         picture,
+        stamp,
     };
     if look_first {
         Step::Look(look)
@@ -422,13 +431,23 @@ fn start(
 }
 
 /// Note that the screen wears its picture, or set it, as `wears` says.
-/// `setDesktopImageURL` requires the main thread.
+/// False, to start over, when the display got another picture since
+/// `start` or the choice changed: the user picked one in Settings while
+/// macOS was asked. `setDesktopImageURL` requires the main thread.
 fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
     let Look {
         display,
         screen,
         picture,
+        stamp,
     } = look;
+    let stale = LABELS.with(|l| l.borrow().stamp(display)) != stamp
+        || chosen_picture(&screen, display)
+            .is_none_or(|chosen| chosen.to_string_lossy() != picture);
+    if stale {
+        log::debug!("display {display}: picture changed while macOS was asked; starting over");
+        return false;
+    }
     if wears {
         log::debug!("display {display}: desktop picture already set");
         LABELS.with(|l| l.borrow_mut().note(display, &picture));

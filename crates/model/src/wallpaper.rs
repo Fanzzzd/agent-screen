@@ -127,10 +127,15 @@ pub fn is_copy_of(file: &str, id: &str) -> bool {
 /// labelled by its own retries once macOS has settled its screens, so the
 /// screen change it causes leaves it alone too: asked mid-change, the Dock
 /// is slowest.
+///
+/// Each `note` gets a new stamp, so a labelling that asked macOS off the
+/// main thread can tell whether the display got another picture meanwhile
+/// (`stamp`), as when the user picks one in Settings.
 #[derive(Clone, Debug, Default)]
 pub struct Labels {
-    shown: std::collections::HashMap<crate::model::DisplayId, String>,
+    shown: std::collections::HashMap<crate::model::DisplayId, (String, u64)>,
     new: std::collections::HashSet<crate::model::DisplayId>,
+    notes: u64,
 }
 
 impl Labels {
@@ -153,7 +158,7 @@ impl Labels {
     /// Whether `display` already wears `picture`, so labelling it again
     /// would only ask macOS what it knows.
     pub fn wears(&self, display: crate::model::DisplayId, picture: &str) -> bool {
-        self.shown.get(&display).is_some_and(|p| p == picture)
+        self.shown.get(&display).is_some_and(|(p, _)| p == picture)
     }
 
     /// Whether to ask macOS which picture `display` shows before setting
@@ -165,7 +170,15 @@ impl Labels {
 
     /// `display` now wears `picture`: set, or found already set.
     pub fn note(&mut self, display: crate::model::DisplayId, picture: &str) {
-        self.shown.insert(display, picture.to_owned());
+        self.notes += 1;
+        self.shown.insert(display, (picture.to_owned(), self.notes));
+    }
+
+    /// Changes whenever `display` is noted with a picture or forgotten.
+    /// A labelling takes it before asking macOS and drops what it found
+    /// when the stamp has changed since: its picture may be stale.
+    pub fn stamp(&self, display: crate::model::DisplayId) -> u64 {
+        self.shown.get(&display).map_or(0, |(_, stamp)| *stamp)
     }
 
     /// Forget displays not in `live`, so a display that ends and an id
@@ -304,6 +317,25 @@ mod tests {
         assert!(!labels.look_first(7));
         labels.keep_only(&[]);
         assert!(labels.look_first(7));
+    }
+
+    #[test]
+    fn a_picture_picked_while_macos_is_asked_wins() {
+        let mut labels = Labels::default();
+        // A new display's labelling takes its stamp, then asks macOS.
+        let seen = labels.stamp(9);
+        // Meanwhile the user picks Paper in Settings, which is set.
+        labels.note(9, "/p/paper.png");
+        // The labelling finds its stamp stale and starts over.
+        assert_ne!(labels.stamp(9), seen);
+        assert!(labels.wears(9, "/p/paper.png"));
+        // Another display's picture leaves this one's stamp alone.
+        let seen = labels.stamp(9);
+        labels.note(10, "/p/paper.png");
+        assert_eq!(labels.stamp(9), seen);
+        // Noting the same picture again still counts as a change.
+        labels.note(9, "/p/paper.png");
+        assert_ne!(labels.stamp(9), seen);
     }
 
     #[test]
