@@ -1,4 +1,5 @@
 use super::forwarder::Forwarder;
+use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
 use super::{Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
 use crate::keychord::Modifiers;
@@ -7,6 +8,12 @@ use agent_screen_model::scroll::wheel_chunks;
 use objc2_core_graphics::CGEventFlags;
 use std::thread;
 use std::time::Duration;
+
+/// A Takeover interrupted a movement or scroll. A wheel gesture may
+/// already have sent some of its ticks.
+pub(crate) struct Interrupted {
+    pub(crate) sent: bool,
+}
 
 impl Forwarder {
     // MARK: Whole gestures for Agent Sessions. Each returns once every event
@@ -61,7 +68,10 @@ impl Forwarder {
                 }
                 // A double click on Close takes the window away after the
                 // first click; the first hit is the answer.
-                let Some(down) = w.mouse_down(at, button, index, flags(m)) else {
+                let Some(down) =
+                    w.mouse_down(at, button, index, flags(m), PointerSource::Agent(&stopped))
+                else {
+                    stopped_now = stopped.load(std::sync::atomic::Ordering::Relaxed);
                     break;
                 };
                 hit.get_or_insert(down);
@@ -109,7 +119,13 @@ impl Forwarder {
             }
             w.aim = aim;
             w.closed = false;
-            let pressed = w.mouse_down(from, Button::Left, 1, flags(m));
+            let pressed = w.mouse_down(
+                from,
+                Button::Left,
+                1,
+                flags(m),
+                PointerSource::Agent(&stopped),
+            );
             w.aim = None;
             if std::mem::take(&mut w.closed) {
                 return Err(PopupClosed);
@@ -164,12 +180,20 @@ impl Forwarder {
             if down {
                 w.aim = aim;
                 w.closed = false;
-                let hit = w.mouse_down(at, Button::Left, 1, flags(m));
+                let hit = w.mouse_down(
+                    at,
+                    Button::Left,
+                    1,
+                    flags(m),
+                    PointerSource::Agent(&stopped),
+                );
                 w.aim = None;
                 if std::mem::take(&mut w.closed) {
                     return Err(PopupClosed);
                 }
-                if let Some(g) = &mut w.gesture {
+                if hit.is_some()
+                    && let Some(g) = &mut w.gesture
+                {
                     g.agent = true;
                 }
                 Ok(hit)
@@ -184,33 +208,53 @@ impl Forwarder {
     }
 
     /// The agent moves the pointer: a drag while it holds the button down.
-    pub async fn move_to(&self, to: (f64, f64)) {
+    pub(crate) async fn move_to(&self, to: (f64, f64)) -> Result<(), Interrupted> {
+        let stopped = self.stopped.clone();
         self.run(move |w| {
+            let source = PointerSource::Agent(&stopped);
+            if !source.allowed() {
+                return Err(Interrupted { sent: false });
+            }
             if w.gesture.as_ref().is_some_and(|g| g.agent) {
                 w.mouse_dragged(to, Button::Left, CGEventFlags::empty());
-            } else {
-                w.mouse_moved(to, CGEventFlags::empty());
+            } else if !w.mouse_moved(to, CGEventFlags::empty(), source) && !source.allowed() {
+                return Err(Interrupted { sent: false });
             }
+            Ok(())
         })
-        .await;
+        .await
+        .unwrap_or(Ok(()))
     }
 
     /// Wheel clicks as a wheel sends them: a few lines per event, a frame
     /// apart. Chrome scrolls at most a page for one event, so 800 clicks in
     /// one event moved a long list no further than 3 (#104).
-    pub async fn wheel(&self, at: (f64, f64), delta: (f64, f64), m: Modifiers) {
+    pub(crate) async fn wheel(
+        &self,
+        at: (f64, f64),
+        delta: (f64, f64),
+        m: Modifiers,
+    ) -> Result<(), Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
+            let source = PointerSource::Agent(&stopped);
+            let mut sent = false;
             for (i, step) in wheel_chunks(delta).into_iter().enumerate() {
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
                 if i > 0 {
                     thread::sleep(WHEEL_GAP);
                 }
-                w.scroll(at, step, false, 0, 0, flags(m));
+                if !source.allowed() {
+                    return Err(Interrupted { sent });
+                }
+                let posted = w.scroll(at, step, false, (0, 0), flags(m), source);
+                if !posted && !source.allowed() {
+                    return Err(Interrupted { sent });
+                }
+                sent |= posted;
             }
+            Ok(())
         })
-        .await;
+        .await
+        .unwrap_or(Ok(()))
     }
 }

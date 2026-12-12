@@ -184,7 +184,9 @@ impl Worker {
             }
             // Not in the middle of another display's input to the app:
             // after its turn, or on the next hand-back.
-            if !crate::mac::app_turn::take(window.pid, What::Keys) {
+            if !crate::mac::app_turn::take_while(window.pid, What::Keys, || {
+                !stopped.load(Ordering::Acquire)
+            }) {
                 self.restore.push((window, failures));
                 if !stopped.load(Ordering::Acquire) {
                     self.retry_at =
@@ -493,7 +495,7 @@ impl Worker {
         // opened since the last pick.
         let peeked = self.peek_for_keys(within);
         if let Some(p) = peeked
-            && !crate::mac::app_turn::take(p.host.pid, What::Keys)
+            && !crate::mac::app_turn::take_while(p.host.pid, What::Keys, || !stopped())
         {
             return None;
         }
@@ -507,7 +509,7 @@ impl Worker {
             return None;
         };
         if peeked.map(|p| p.host.pid) != Some(target.host.pid)
-            && !crate::mac::app_turn::take(target.host.pid, What::Keys)
+            && !crate::mac::app_turn::take_while(target.host.pid, What::Keys, || !stopped())
         {
             return None;
         }

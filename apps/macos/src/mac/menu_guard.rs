@@ -332,7 +332,7 @@ impl Guard {
             if Instant::now() >= deadline {
                 break;
             }
-            let answer = super::ax::cancel_menu_until(o.pid, o.bounds.mid(), deadline);
+            let answer = super::ax::cancel_menu_until(o.pid, o.bounds.mid(), deadline, || true);
             log::info!("menu guard: closing pid {}'s menu: {answer:?}", o.pid);
             match answer {
                 Cancel::Requested => o.dismissal.accept(),

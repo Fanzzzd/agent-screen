@@ -41,6 +41,8 @@ Sessions that each have their own window of one app still share its process. The
 
 One Agent Display at a time delivers input to a process, for one call: a `type` with its read-back, a `key` call, a click, a drag, a menu press, or a `launch_app` from its New Window press until its window is caught. Another display's call waits up to 15 s, then fails with `app_busy`, naming the holder's session, and sends nothing: "Claude Code · Book flights is typing into WeCom (9 s). Nothing was sent. Repeat the call." No call goes ahead after the wait. A display's own calls share its turn, as a launch shares it with its own wake click.
 
+A Takeover cancels an agent's wait for an App Turn. The input worker checks the stop flag during the wait and before posting a press, including after focus and accessibility calls. The Viewer's own presses still work. A button already pressed gets its matching release.
+
 Under the turn, keys whose app's key window is on another Agent Display make the target main first, as for a user's window (ADR 0001). When the key window is still the other session's, as behind its dialog, the call fails with `app_busy` naming that session.
 
 A real-input loan (ADR 0013) takes the same turn, and shares it with nobody, its own display's background input included. Accessibility actions and DevTools input from outside a display's input thread wait out a loan.

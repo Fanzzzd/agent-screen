@@ -56,8 +56,6 @@ pub(super) struct Worker {
     pub(super) last_escape_check: Option<Instant>,
     pub(super) drag_guard: Option<ViewerDragGuard>,
     pub(super) cache: Option<(Vec<Hit>, Instant)>,
-    /// Whether the press being handled is the user's, in the Viewer.
-    pub(super) user_press: bool,
     /// For a click that stands for an element's press: the element's own
     /// windows. A press whose window there, by the window its panels
     /// belong to, is another goes nowhere (`Center::of`).
@@ -107,7 +105,6 @@ impl Worker {
             last_escape_check: None,
             drag_guard: None,
             cache: None,
-            user_press: false,
             expect: None,
             check_front: false,
             aim: None,

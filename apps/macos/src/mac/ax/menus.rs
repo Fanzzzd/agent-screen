@@ -76,8 +76,11 @@ pub(super) fn item_name(item: &AXUIElement, budget: &Budget) -> Option<String> {
 /// Hit-testing a menu item's label or checkmark can return a child element
 /// rather than the `AXMenuItem` itself, and an ExtensionKit `.appex` pane's
 /// menu may answer through either the `.appex` pid or the host app's pid.
-pub fn press_menu_item_at(pids: &[i32], at: (f64, f64)) -> bool {
+pub fn press_menu_item_at(pids: &[i32], at: (f64, f64), allowed: impl Fn() -> bool) -> bool {
     for &pid in pids {
+        if !allowed() {
+            return false;
+        }
         let app = application(pid);
         unsafe { app.set_messaging_timeout(0.15) };
         let Some(mut el) = element_at_in(&app, at) else {
@@ -85,9 +88,15 @@ pub fn press_menu_item_at(pids: &[i32], at: (f64, f64)) -> bool {
         };
         // At most 2 AXParent hops (`el`, parent, grandparent).
         for _ in 0..3 {
+            if !allowed() {
+                return false;
+            }
             unsafe { el.set_messaging_timeout(0.15) };
             match menu_item_walk_step(string_attribute(&el, "AXRole").as_deref()) {
                 MenuWalkStep::Press => {
+                    if !allowed() {
+                        return false;
+                    }
                     if unsafe { el.perform_action(&CFString::from_static_str("AXPress")) }
                         == AXError::Success
                     {
@@ -110,9 +119,10 @@ pub fn press_menu_item_at(pids: &[i32], at: (f64, f64)) -> bool {
 /// Dismiss an open pop-up menu (`AXMenu`) at `at` through `AXCancel` when a
 /// background or Viewer click lands outside the menu (#207). Modal `NSMenu`
 /// tracking ignores posted mouse clicks outside its window until cancelled.
-pub fn cancel_menu_at(pids: &[i32], at: (f64, f64)) -> bool {
-    pids.iter()
-        .any(|&pid| cancel_menu_until(pid, at, Instant::now() + MENU_ATTEMPT) == Cancel::Requested)
+pub fn cancel_menu_at(pids: &[i32], at: (f64, f64), allowed: impl Fn() -> bool) -> bool {
+    pids.iter().any(|&pid| {
+        cancel_menu_until(pid, at, Instant::now() + MENU_ATTEMPT, &allowed) == Cancel::Requested
+    })
 }
 
 const MENU_ATTEMPT: Duration = Duration::from_millis(150);
@@ -129,13 +139,22 @@ pub(crate) enum Cancel {
 
 /// Share one deadline across the hit test, parent walk and cancellation.
 /// One slow window gets at most one attempt before we visit its peers.
-pub(crate) fn cancel_menu_until(pid: i32, at: (f64, f64), deadline: Instant) -> Cancel {
+pub(crate) fn cancel_menu_until(
+    pid: i32,
+    at: (f64, f64),
+    deadline: Instant,
+    allowed: impl Fn() -> bool,
+) -> Cancel {
     let budget = Budget(deadline.min(Instant::now() + MENU_ATTEMPT));
     let app = application(pid);
-    if !budget.arm(&app) {
+    if !allowed() || !budget.arm(&app) {
         return Cancel::Unconfirmed;
     }
-    let arm = |e: &AXUIElement| budget.arm(e).then_some(()).ok_or(AXError::CannotComplete);
+    let arm = |e: &AXUIElement| {
+        (allowed() && budget.arm(e))
+            .then_some(())
+            .ok_or(AXError::CannotComplete)
+    };
     cancel_walk(
         try_element_at_in(&app, at),
         |e| {

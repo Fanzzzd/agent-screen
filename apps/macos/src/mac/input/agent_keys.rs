@@ -2,7 +2,7 @@ use super::forwarder::Forwarder;
 use super::stamping::post_now;
 use super::{PopupTyped, Refused, Sent, flags, is_front, on_agent_display, typed_text};
 use crate::keychord::KeyChord;
-use crate::mac::cg;
+use crate::mac::{app_turn, cg};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use objc2_core_graphics::{CGEvent, CGEventFlags};
@@ -174,7 +174,11 @@ impl Forwarder {
             if !placed() {
                 return PopupTyped::Gone;
             }
-            if !crate::mac::app_turn::take(target.pid, What::Keys) {
+            let turn = app_turn::take_while(target.pid, What::Keys, || !is_stopped());
+            if is_stopped() {
+                return PopupTyped::Stopped(0);
+            }
+            if !turn {
                 return PopupTyped::Busy;
             }
             // Keys typed while an earlier search goes on add to it.
@@ -277,11 +281,12 @@ impl Forwarder {
                     .collect();
                 // The key goes to another process, as a pop-up's own:
                 // take its turn too, before the gap is measured.
-                if !crate::mac::app_turn::take(key_pid, What::Keys) {
-                    return PopupTyped::Busy;
-                }
+                let turn = app_turn::take_while(key_pid, What::Keys, || !is_stopped());
                 if is_stopped() {
                     return PopupTyped::Stopped(typed);
+                }
+                if !turn {
+                    return PopupTyped::Busy;
                 }
                 // The app sends every key to its key window and focused
                 // element: another one now would get the rest, as a window
@@ -366,7 +371,7 @@ impl Forwarder {
             if is_stopped() {
                 return;
             }
-            if crate::mac::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+            if app_turn::take_while(target.pid, What::Pointer, || !is_stopped()) && !is_stopped() {
                 w.wake_checked(target, bounds, &is_stopped);
             }
         });
@@ -387,7 +392,11 @@ impl Forwarder {
             if is_stopped() {
                 return;
             }
-            if crate::mac::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+            // Keep the caller's extra check outside the App Turn lock.
+            if app_turn::take_while(target.pid, What::Pointer, || {
+                !stopped.load(std::sync::atomic::Ordering::Relaxed)
+            }) && !is_stopped()
+            {
                 w.wake_checked(target, bounds, &is_stopped);
             }
         })
@@ -413,7 +422,10 @@ impl Forwarder {
             if is_stopped() {
                 return;
             }
-            if crate::mac::app_turn::take(target.pid, What::Pointer) && !is_stopped() {
+            if app_turn::take_while(target.pid, What::Pointer, || {
+                !stopped.load(std::sync::atomic::Ordering::Relaxed)
+            }) && !is_stopped()
+            {
                 w.focus_waking_checked(target, true, &is_stopped);
             }
         })
