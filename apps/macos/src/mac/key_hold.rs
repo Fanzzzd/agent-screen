@@ -14,7 +14,7 @@
 
 use crate::model::WindowTarget;
 use agent_screen_model::hold_takeover::{
-    self, BACKSTOP, Carried, Current, Start, yielding_destination,
+    self, BACKSTOP, Carried, Current, Replay, Start, yielding_destination,
 };
 use agent_screen_model::key_hold::{
     Destination, End, KeyHold, Kind, MAX_HOLD_MS, Seen, Verdict, destination, sent_on_discard,
@@ -32,8 +32,17 @@ use std::time::{Duration, Instant};
 /// Marks the keys this module sends on: "ASKH".
 pub const TAG: i64 = 0x4153_4b48;
 
-/// After a hold, keys still on their way to the tap are sent on behind
-/// the held ones for this long, so none passes ahead of them.
+/// A batch's own marker keeps a previous hold's late events from ending
+/// this drain. The prefix identifies replays to the other taps.
+pub(crate) fn replay_tag(id: u64) -> i64 {
+    (TAG << u32::BITS) | (id.cast_signed() & i64::from(u32::MAX))
+}
+
+pub(crate) fn is_replay(mark: i64) -> bool {
+    mark == TAG || mark >> u32::BITS == TAG
+}
+
+/// Backstop if the tap misses an event, as when mouse drags coalesce.
 const DRAIN: Duration = Duration::from_millis(300);
 
 struct Held(CFRetained<CGEvent>);
@@ -62,9 +71,10 @@ enum State {
         /// input.
         backstop: bool,
     },
-    /// Sending on keys that reach the tap after the hold, until `until`.
+    /// Queue fresh input only behind events still in flight.
     Draining {
         until: Instant,
+        replay: Replay,
     },
 }
 
@@ -381,28 +391,31 @@ pub fn finish(id: u64, why: End) -> bool {
     if !matches!(&*state, State::Holding { id: current, .. } if *current == id) {
         return false;
     }
-    let next = match to {
-        Destination::Send => State::Draining {
-            until: Instant::now() + DRAIN,
-        },
-        Destination::Discard => State::Idle,
-    };
     let State::Holding {
         mut hold, started, ..
-    } = std::mem::replace(&mut *state, next)
+    } = std::mem::replace(&mut *state, State::Idle)
     else {
         return false;
     };
     let held = hold.release(why);
     let why = hold.ended().unwrap_or(why);
-    send_on(held, why, started, to);
-    if to == Destination::Discard
-        && let Some(Some(tap)) = TAP.get()
-    {
+    let drain = to == Destination::Send && !held.is_empty();
+    let mark = replay_tag(id);
+    let count = held.len();
+    // The tap is waiting on the same lock. Start the drain deadline
+    // after posting, so a slow post can't consume the entire interval.
+    send_on(held, why, started, to, mark);
+    if drain {
+        *state = State::Draining {
+            until: Instant::now() + DRAIN,
+            replay: Replay::new(mark, count),
+        };
+    }
+    if !drain && let Some(Some(tap)) = TAP.get() {
         CGEvent::tap_enable(&tap.0, false);
     }
     drop(state);
-    if to == Destination::Send {
+    if drain {
         end_drain_later();
     }
     true
@@ -434,7 +447,7 @@ fn make_key(user: WindowTarget, until: Instant) -> bool {
 /// Send `held` on, in order, all of it or all but its key downs, and note
 /// what the hold did. Called with the state locked, so input the tap sees
 /// meanwhile waits and goes after.
-fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination) {
+fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination, mark: i64) {
     let sent = to == Destination::Send;
     let key_downs = held.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
     let stats = Stats {
@@ -447,7 +460,7 @@ fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination)
     };
     for (kind, Held(event)) in &held {
         if sent || sent_on_discard(*kind) {
-            CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
+            CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, mark);
             if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
                 super::real_input::user_buttons_event(event);
             }
@@ -474,7 +487,7 @@ fn end_drain_later() {
 
 fn end_drain() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(*state, State::Draining { until } if Instant::now() >= until) {
+    if matches!(*state, State::Draining { until, .. } if Instant::now() >= until) {
         *state = State::Idle;
         if let Some(Some(tap)) = TAP.get() {
             CGEvent::tap_enable(&tap.0, false);
@@ -566,8 +579,8 @@ unsafe extern "C-unwind" fn seen(
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match &mut *state {
         State::Idle => event.as_ptr(),
-        State::Draining { until } => {
-            if ours || Instant::now() >= *until {
+        State::Draining { until, replay } => {
+            if Instant::now() >= *until || !replay.defer(mark, ours) {
                 return event.as_ptr();
             }
             // Behind the held keys, which went out before it. The observer
@@ -580,7 +593,11 @@ unsafe extern "C-unwind" fn seen(
                 CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
             let timestamp = CGEvent::timestamp(Some(cg));
             super::real_input::user_event_at(kind, button_number, timestamp);
-            CGEvent::set_integer_value_field(Some(&copy), CGEventField::EventSourceUserData, TAG);
+            CGEvent::set_integer_value_field(
+                Some(&copy),
+                CGEventField::EventSourceUserData,
+                replay.queued(),
+            );
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&copy));
             std::ptr::null_mut()
         }

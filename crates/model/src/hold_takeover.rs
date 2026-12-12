@@ -99,10 +99,58 @@ pub fn yielding_destination(
     }
 }
 
+/// Live input can overtake a held batch until the tap sees the batch
+/// again. Only events from this replay count toward catching up.
+#[derive(Debug)]
+pub struct Replay {
+    mark: i64,
+    pending: usize,
+}
+
+impl Replay {
+    pub fn new(mark: i64, count: usize) -> Self {
+        Self {
+            mark,
+            pending: count,
+        }
+    }
+
+    /// Whether a new event must be posted behind input still in flight.
+    pub fn defer(&mut self, mark: i64, from_agent: bool) -> bool {
+        if mark == self.mark {
+            self.pending = self.pending.saturating_sub(1);
+            return false;
+        }
+        !from_agent && self.pending > 0
+    }
+
+    /// A fresh event joined the tail. Its return must be observed too.
+    pub fn queued(&mut self) -> i64 {
+        self.pending = self.pending.saturating_add(1);
+        self.mark
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::key_hold::{KeyHold, Seen, Verdict};
+
+    #[test]
+    fn live_keys_can_pass_as_soon_as_the_last_repost_has_returned() {
+        let mut replay = Replay::new(17, 2);
+        assert!(!replay.defer(17, true));
+        assert!(!replay.defer(16, true), "older replay");
+        assert!(replay.defer(0, false));
+        assert_eq!(replay.queued(), 17);
+        assert!(!replay.defer(17, true));
+        assert!(replay.defer(0, false), "the new tail is still in flight");
+        assert!(!replay.defer(17, true));
+        assert!(!replay.defer(0, false), "no more copying live input");
+        assert!(!replay.defer(17, true));
+        assert!(!replay.defer(0, false));
+        assert!(!Replay::new(18, 0).defer(0, false));
+    }
 
     #[test]
     fn a_front_or_launch_hold_takes_over_the_guards_hold_and_nothing_else() {
