@@ -387,6 +387,11 @@ pub(super) async fn element_action(
     // windows asks WindowServer, off the main thread.
     let pid = window.target.pid;
     off(cx, move || crate::mac::launch_front::note_input(pid)).await;
+    // A press or show_menu may open a menu, which takes the user's keys
+    // while it is open (`menu_guard`).
+    if matches!(action.as_str(), "press" | "click" | "show_menu") {
+        crate::mac::menu_guard::after_input(pid);
+    }
     let action_note = match act(
         core,
         id,

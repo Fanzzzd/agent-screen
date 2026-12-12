@@ -988,7 +988,7 @@
 3 clippy::let_underscore_must_use apps/macos/src/mac/hang.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/ime/mod.rs
 2 clippy::let_underscore_must_use apps/macos/src/mac/input/forwarder.rs
-7 clippy::let_underscore_must_use apps/macos/src/mac/key_hold.rs
+6 clippy::let_underscore_must_use apps/macos/src/mac/key_hold.rs
 5 clippy::let_underscore_must_use apps/macos/src/mac/mux.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/native/appearance.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/native/mod.rs

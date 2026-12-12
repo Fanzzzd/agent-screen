@@ -24,6 +24,7 @@ pub mod input;
 pub mod key_hold;
 pub mod keychain;
 pub(crate) mod launch_front;
+pub(crate) mod menu_guard;
 pub mod menubar;
 pub mod mux;
 pub mod native;
