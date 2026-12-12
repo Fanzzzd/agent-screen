@@ -115,7 +115,7 @@ fn a_menu_the_agent_closes_itself_ends_the_hold_with_nothing_held() {
 }
 
 #[test]
-fn a_menu_that_wont_close_lets_the_input_go_after_the_wait() {
+fn a_menu_that_wont_close_ends_the_hold_without_replaying_keys() {
     let open = [menu(FINDER, ms(2000))];
     let l = Look {
         user_input: true,
@@ -123,6 +123,42 @@ fn a_menu_that_wont_close_lets_the_input_go_after_the_wait() {
         ..holding(&open)
     };
     assert_eq!(step(l), Step::Release(End::CloseTimedOut));
+    assert_eq!(End::CloseTimedOut.hold_end(), key_hold::End::TimedOut);
+    // A fresh list showing closure wins even at the exact deadline.
+    assert_eq!(step(Look { menus: &[], ..l }), Step::Release(End::Closed));
+    assert_eq!(End::Closed.hold_end(), key_hold::End::HandedBack);
+    assert_eq!(End::NotMenu.hold_end(), key_hold::End::HandedBack);
+}
+
+#[test]
+fn the_next_key_is_guarded_after_a_temporary_stall_but_retries_are_bounded() {
+    let open = [menu(FINDER, ms(1000))];
+    let mut dismissal = Dismissal::default();
+    assert!(dismissal.pending());
+    assert!(dismissal.rearm(open[0].since_open));
+    let released = Look {
+        hold: Hold::None,
+        ..holding(&open)
+    };
+    assert_eq!(step(released), Step::Hold(CURSOR));
+    let next_key = Look {
+        user_input: true,
+        ..holding(&open)
+    };
+    assert_eq!(step(next_key), Step::Close(Why::UserInput));
+    assert!(dismissal.pending());
+    dismissal.accept();
+    assert!(!dismissal.pending());
+    assert!(!dismissal.rearm(ms(1700)));
+    assert!(!Dismissal::default().rearm(GUARD_MAX));
+}
+
+#[test]
+fn checking_for_a_closed_window_never_adds_an_extra_poll_to_the_deadline() {
+    assert_eq!(close_poll(ms(0), true), LOOK_EVERY / 2);
+    assert_eq!(close_poll(ms(0), false), LOOK_EVERY);
+    assert_eq!(close_poll(CLOSE_WAIT.saturating_sub(ms(2)), false), ms(2));
+    assert_eq!(close_poll(CLOSE_WAIT + ms(5), true), Duration::ZERO);
 }
 
 /// An agent may think for minutes with its menu open; with no input of

@@ -326,12 +326,26 @@ pub(crate) fn menu_button_at(pid: i32, at: (f64, f64)) -> bool {
 
 /// The element at a global point of `app`, an application element.
 pub(super) fn element_at_in(app: &AXUIElement, at: (f64, f64)) -> Option<Element> {
+    try_element_at_in(app, at).ok().flatten()
+}
+
+/// Keep a failed hit test distinct from a point with no element. A
+/// timeout can't establish that a menu has gone.
+pub(super) fn try_element_at_in(
+    app: &AXUIElement,
+    at: (f64, f64),
+) -> Result<Option<Element>, AXError> {
     let mut raw: *const AXUIElement = std::ptr::null();
+    // SAFETY: the out pointer is writable and remains valid through the call.
     let error =
         unsafe { app.copy_element_at_position(at.0 as f32, at.1 as f32, NonNull::from(&mut raw)) };
-    let raw = NonNull::new(raw as *mut AXUIElement)?;
-    let element = unsafe { CFRetained::from_raw(raw) };
-    (error == AXError::Success).then_some(element)
+    // SAFETY: a non-null Copy result transfers one retain to the caller.
+    let element = NonNull::new(raw.cast_mut()).map(|p| unsafe { CFRetained::from_raw(p) });
+    match error {
+        AXError::Success => Ok(element),
+        AXError::NoValue => Ok(None),
+        _ => Err(error),
+    }
 }
 
 /// What accessibility says is at a global point of app `pid`, for a real

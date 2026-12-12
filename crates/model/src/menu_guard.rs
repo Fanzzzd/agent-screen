@@ -42,9 +42,8 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(40);
 /// costlier look, except while it waits for the menus it closed to go.
 pub const LIST_EVERY: Duration = Duration::from_millis(160);
 
-/// How long the guard waits for the menus it closed to go before it
-/// sends the held input on anyway: a menu that stays would take it, but
-/// the user's keys can't wait longer.
+/// How long the guard gives all menus to close, including accessibility
+/// calls and retries. A menu still present at the deadline can take keys.
 pub const CLOSE_WAIT: Duration = Duration::from_millis(600);
 
 /// The longest the guard watches a menu, from its opening. An agent may
@@ -53,6 +52,42 @@ pub const CLOSE_WAIT: Duration = Duration::from_millis(600);
 /// only ends a guard whose agent has gone. The menu is closed then too,
 /// as the user's next key would only reach it.
 pub const GUARD_MAX: Duration = Duration::from_mins(10);
+
+/// `WindowServer` can keep the opaque window for one more frame after
+/// the app accepts cancellation. Check it sooner than an idle menu.
+pub fn close_poll(waited: Duration, accepted: bool) -> Duration {
+    let poll = if accepted { LOOK_EVERY / 2 } else { LOOK_EVERY };
+    poll.min(CLOSE_WAIT.saturating_sub(waited))
+}
+
+/// The state belongs to a specific menu window. Don't resend a
+/// successful cancellation on every poll. After a timeout, protect
+/// the next input once more in case the app has just recovered. An
+/// unresponsive window must not swallow all subsequent typing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dismissal {
+    accepted: bool,
+    retried: bool,
+}
+
+impl Dismissal {
+    pub fn pending(self) -> bool {
+        !self.accepted
+    }
+
+    pub fn accept(&mut self) {
+        self.accepted = true;
+    }
+
+    pub fn rearm(&mut self, age: Duration) -> bool {
+        if self.retried || age >= GUARD_MAX {
+            return false;
+        }
+        self.accepted = false;
+        self.retried = true;
+        true
+    }
+}
 
 /// Whether the guard still looks for a menu, `since_last` after the
 /// agent's last input to the app. Each input moves the time on, so a
@@ -161,14 +196,29 @@ pub enum End {
     FrontMoved,
     /// The guard closed the menus, and they went.
     Closed,
-    /// A menu it closed stayed past `CLOSE_WAIT`: the guard leaves its
-    /// app, as holding would only keep the user's keys.
+    /// A menu stayed past `CLOSE_WAIT`. Drop held key downs so they
+    /// cannot choose items in the agent's menu.
     CloseTimedOut,
     /// No window it closed was a menu: `AXCancel` found no `AXMenu` in any,
     /// as in a window the app draws at the menu level. The input goes on
     /// at once, rather than after `CLOSE_WAIT`, and the guard leaves those
     /// windows until they go.
     NotMenu,
+}
+
+impl End {
+    /// Both a menu that outlasts the close deadline and a guard that
+    /// stalls past the hold's own backstop must avoid replaying keys.
+    pub fn hold_end(self) -> crate::key_hold::End {
+        match self {
+            Self::CloseTimedOut => crate::key_hold::End::TimedOut,
+            Self::MenuClosed
+            | Self::UserInApp
+            | Self::FrontMoved
+            | Self::Closed
+            | Self::NotMenu => crate::key_hold::End::HandedBack,
+        }
+    }
 }
 
 /// The guard's next step.
@@ -182,8 +232,8 @@ pub enum Step {
     Hold(i32),
     /// Close every open menu of the agents', then wait for them to go.
     Close(Why),
-    /// End the hold, if any: the held input goes out. Then look again at
-    /// once, as the guard may hold for a new front app.
+    /// End the hold, if any. Look again at once, as the guard may
+    /// hold for a new front app.
     Release(End),
 }
 

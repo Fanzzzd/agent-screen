@@ -8,7 +8,8 @@
 //! after it.
 
 use agent_screen_model::menu_guard::{
-    End, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Opening, Step, step, watching,
+    CLOSE_WAIT, Dismissal, End, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Opening, Step,
+    close_poll, step, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
 use std::sync::Mutex;
@@ -137,6 +138,7 @@ struct Open {
     window: u32,
     since: Instant,
     bounds: Rect,
+    dismissal: Dismissal,
 }
 
 /// The guard's state between looks.
@@ -168,7 +170,13 @@ fn run() {
         not_menus: Vec::new(),
     };
     while guard.look() {
-        std::thread::sleep(LOOK_EVERY);
+        let wait = guard.closed_at.map_or(LOOK_EVERY, |at| {
+            close_poll(
+                at.elapsed(),
+                guard.open.iter().all(|o| !o.dismissal.pending()),
+            )
+        });
+        std::thread::sleep(wait);
     }
 }
 
@@ -217,11 +225,17 @@ impl Guard {
                     break;
                 }
                 Step::Close(why) => {
-                    self.close(why);
+                    // Include the time spent waiting on accessibility,
+                    // even for several apps or repeated attempts.
+                    self.closed_at = Some(Instant::now());
+                    log::debug!("menu guard: closing menus for {why:?}");
                     break;
                 }
                 Step::Release(end) => self.release(end),
             }
+        }
+        if let Some(started) = self.closed_at {
+            self.close_pending(started + CLOSE_WAIT);
         }
         true
     }
@@ -243,6 +257,9 @@ impl Guard {
             .retain(|o| menus.iter().any(|(p, _, _)| *p == o.pid));
         for (pid, window, bounds) in menus {
             if let Some(o) = self.open.iter_mut().find(|o| o.pid == pid) {
+                if o.window != window {
+                    o.dismissal = Dismissal::default();
+                }
                 o.window = window;
                 o.bounds = bounds;
                 continue;
@@ -253,6 +270,7 @@ impl Guard {
                 window,
                 since: Instant::now(),
                 bounds,
+                dismissal: Dismissal::default(),
             });
         }
         let mut guarding = lock();
@@ -306,44 +324,51 @@ impl Guard {
         );
     }
 
-    /// Close the open menus, and wait for them to go. A window where
-    /// `AXCancel` finds no menu is left alone until it goes; when none of
-    /// them was a menu, the held input goes on at once.
-    fn close(&mut self, why: agent_screen_model::menu_guard::Why) {
-        let mut not_menus = Vec::new();
-        for o in &self.open {
-            let cancelled = super::ax::cancel_menu_at(&[o.pid], o.bounds.mid());
-            log::info!(
-                "menu guard: closing pid {}'s menu ({why:?}): {cancelled}",
-                o.pid
-            );
-            if !cancelled {
-                not_menus.push(o.window);
+    /// Retry only unconfirmed windows still present on the next list.
+    /// An accepted `AXCancel` can take a moment to dismiss the menu.
+    fn close_pending(&mut self, deadline: Instant) {
+        use super::ax::Cancel;
+        for o in self.open.iter_mut().filter(|o| o.dismissal.pending()) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let answer = super::ax::cancel_menu_until(o.pid, o.bounds.mid(), deadline);
+            log::info!("menu guard: closing pid {}'s menu: {answer:?}", o.pid);
+            match answer {
+                Cancel::Requested => o.dismissal.accept(),
+                Cancel::NotMenu => self.not_menus.push(o.window),
+                Cancel::Unconfirmed => {}
             }
         }
-        self.open.retain(|o| !not_menus.contains(&o.window));
-        self.not_menus.extend(not_menus);
+        self.open.retain(|o| !self.not_menus.contains(&o.window));
         if self.open.is_empty() {
             self.release(End::NotMenu);
-        } else {
-            self.closed_at = Some(Instant::now());
         }
     }
 
-    /// End its hold, if any, and send what it held on.
+    /// A menu still tracking at the deadline could take a replayed key.
     fn release(&mut self, end: End) {
         if let Some((id, front)) = self.hold.take() {
-            super::key_hold::finish(id, agent_screen_model::key_hold::End::HandedBack);
+            super::key_hold::finish(id, end.hold_end());
             log::info!("menu guard: released pid {front}'s input: {end:?}");
         }
         self.closed_at = None;
         self.input_from = super::key_hold::user_input_seen();
         if end == End::CloseTimedOut {
-            // Holding for a menu that won't close only keeps the user's
-            // keys: leave its app until the agent's next input.
-            let stayed: Vec<i32> = self.open.drain(..).map(|o| o.pid).collect();
-            log::info!("menu guard: menus of {stayed:?} stayed open; no longer guarded");
-            lock().apps.retain(|(pid, _)| !stayed.contains(pid));
+            // A fresh hold can protect a later key as the app recovers.
+            // The second look in look() starts it before we sleep.
+            let mut stayed = Vec::new();
+            self.open.retain_mut(|o| {
+                let retry = o.dismissal.rearm(o.since.elapsed());
+                if !retry {
+                    stayed.push(o.pid);
+                }
+                retry
+            });
+            if !stayed.is_empty() {
+                log::info!("menu guard: menus of {stayed:?} stayed open; no longer guarded");
+                lock().apps.retain(|(pid, _)| !stayed.contains(pid));
+            }
         }
     }
 }

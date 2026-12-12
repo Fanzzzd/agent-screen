@@ -371,11 +371,11 @@ pub fn finish(id: u64, why: End) -> bool {
             let front_is_app = super::input::front() == Some(app);
             destination(front_is_app, user_key, key_on_agent_display)
         }
-        // A yielding hold never moves the focus.
-        None => yielding_destination(
-            super::input::front() == Some(app),
-            focused_on_agent_display(),
-        ),
+        // A yielding hold never moves the focus. The deadline must
+        // also work while the guard is stuck in a window lookup.
+        None => yielding_destination(why, focused_on_agent_display, || {
+            super::input::front() == Some(app)
+        }),
     };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(&*state, State::Holding { id: current, .. } if *current == id) {
@@ -458,9 +458,7 @@ fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination)
     match (why, sent) {
         (End::HandedBack, true) => log::info!("key hold: {stats:?}"),
         (_, true) => log::warn!("key hold: ended before the hand-back: {stats:?}"),
-        (_, false) => log::warn!(
-            "key hold: the user's window couldn't be made key, so the held key downs were dropped rather than sent to the agent's window: {stats:?}"
-        ),
+        (_, false) => log::warn!("key hold: no safe destination for held key downs: {stats:?}"),
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
 }

@@ -85,14 +85,17 @@ pub fn is_user_input(kind: Kind) -> bool {
 /// when the app is still in front and that window, if accessibility
 /// names one, is not on an Agent Display; a front hold takes over when
 /// an agent's window takes the focus. Otherwise its key downs are
-/// dropped.
+/// dropped. Never wait for another window lookup on a timeout. On a
+/// normal release check the front last, as the lookup can take time.
 pub fn yielding_destination(
-    front_is_app: bool,
-    focused_on_agent_display: Option<bool>,
+    why: End,
+    focused_on_agent_display: impl FnOnce() -> Option<bool>,
+    front_is_app: impl FnOnce() -> bool,
 ) -> Destination {
-    match (front_is_app, focused_on_agent_display) {
-        (true, None | Some(false)) => Destination::Send,
-        (true, Some(true)) | (false, _) => Destination::Discard,
+    if why == End::HandedBack && focused_on_agent_display() != Some(true) && front_is_app() {
+        Destination::Send
+    } else {
+        Destination::Discard
     }
 }
 
@@ -181,14 +184,54 @@ mod tests {
     /// window now: nothing names W1, so nothing raises it.
     #[test]
     fn a_guards_hold_sends_to_the_focused_window_without_moving_focus() {
-        assert_eq!(yielding_destination(true, Some(false)), Destination::Send);
+        let release = |front, agent| yielding_destination(End::HandedBack, || agent, || front);
+        assert_eq!(release(true, Some(false)), Destination::Send);
         // No focused window, or accessibility didn't say: the keys go
         // where the app takes them, as without the hold.
-        assert_eq!(yielding_destination(true, None), Destination::Send);
-        assert_eq!(yielding_destination(true, Some(true)), Destination::Discard);
-        assert_eq!(yielding_destination(false, None), Destination::Discard);
+        assert_eq!(release(true, None), Destination::Send);
+        assert_eq!(release(true, Some(true)), Destination::Discard);
+        assert_eq!(release(false, None), Destination::Discard);
+        assert_eq!(release(false, Some(false)), Destination::Discard);
+    }
+
+    #[test]
+    fn a_timeout_drops_only_key_downs_without_waiting_for_an_app() {
+        use crate::key_hold::sent_on_discard;
+        let mut queried = false;
+        let to = yielding_destination(
+            End::TimedOut,
+            || {
+                queried = true;
+                Some(false)
+            },
+            || true,
+        );
+        assert_eq!(to, Destination::Discard);
+        assert!(!queried);
+        assert!(!sent_on_discard(Kind::KeyDown));
+        for kind in [
+            Kind::KeyUp,
+            Kind::Modifiers,
+            Kind::ModifiersUp,
+            Kind::MouseDown,
+            Kind::MouseUp,
+        ] {
+            assert!(sent_on_discard(kind));
+        }
+    }
+
+    #[test]
+    fn a_front_change_during_the_focus_read_prevents_replay() {
+        let front = std::cell::Cell::new(true);
         assert_eq!(
-            yielding_destination(false, Some(false)),
+            yielding_destination(
+                End::HandedBack,
+                || {
+                    front.set(false);
+                    Some(false)
+                },
+                || front.get()
+            ),
             Destination::Discard
         );
     }
