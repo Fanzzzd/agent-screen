@@ -204,19 +204,19 @@ fn log_writer() -> &'static AsyncWriter {
 /// the time on each line, and copies them to `app.log` beside
 /// `displays.log`: an app opened from Finder or `open` has no stderr to
 /// read. Read once at startup.
-pub const DEBUG_SWITCH: &str = "AGENTSCREEN_LOG_DEBUG";
+pub(crate) const DEBUG_SWITCH: &str = "AGENTSCREEN_LOG_DEBUG";
 
 /// The debug log moves to `.old` past this size.
 const DEBUG_FILE_LIMIT: u64 = 32 << 20;
 
-pub fn debug_switch() -> bool {
+pub(crate) fn debug_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var(DEBUG_SWITCH).as_deref() == Ok("1"))
 }
 
 /// `~/Library/Logs/Agent Screen/app.log`, `app-NAME.log` for a test
 /// instance.
-pub fn debug_file_path() -> Option<std::path::PathBuf> {
+pub(crate) fn debug_file_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
     let name = match agent_screen_mcp::endpoint::instance() {
         Some(instance) => format!("app-{instance}.log"),
@@ -253,7 +253,7 @@ impl DebugFile {
     fn open(&mut self) -> Option<&mut std::fs::File> {
         if self.file.is_none() {
             if let Some(dir) = self.path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+                std::fs::create_dir_all(dir).ok();
             }
             self.file = std::fs::OpenOptions::new()
                 .create(true)
@@ -266,14 +266,14 @@ impl DebugFile {
 
     fn write(&mut self, buf: &[u8]) {
         if let Some(file) = self.open() {
-            let _ = file.write_all(buf);
+            file.write_all(buf).ok();
         }
     }
 
     fn rotate_if_full(&mut self) {
         if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > self.limit) {
             self.file = None;
-            let _ = std::fs::rename(&self.path, self.path.with_extension("old"));
+            std::fs::rename(&self.path, self.path.with_extension("old")).ok();
         }
     }
 }
@@ -290,15 +290,15 @@ impl<W: Write> Write for Tee<W> {
             file.write(buf);
         }
         // A closed stderr must not stop the file.
-        let _ = self.out.write_all(buf);
+        self.out.write_all(buf).ok();
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        let _ = self.out.flush();
+        self.out.flush().ok();
         if let Some(file) = &mut self.file {
             if let Some(f) = file.file.as_mut() {
-                let _ = f.flush();
+                f.flush().ok();
             }
             file.rotate_if_full();
         }
@@ -416,7 +416,7 @@ mod logger_tests {
             "agent-screen-logger-{}-debug-file",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         let path = dir.join("app.log");
         let mut tee = Tee {
             out: Vec::new(),
@@ -431,7 +431,7 @@ mod logger_tests {
         let old = std::fs::read_to_string(path.with_extension("old")).unwrap();
         assert_eq!(old, "first line here\nsecond\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
