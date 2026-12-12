@@ -967,7 +967,7 @@
 7 clippy::let_underscore_must_use apps/macos/src/crash.rs
 1 clippy::let_underscore_must_use apps/macos/src/i18n.rs
 6 clippy::let_underscore_must_use apps/macos/src/lifecycle.rs
-8 clippy::let_underscore_must_use apps/macos/src/logger.rs
+6 clippy::let_underscore_must_use apps/macos/src/logger.rs
 2 clippy::let_underscore_must_use apps/macos/src/mac/activity.rs
 6 clippy::let_underscore_must_use apps/macos/src/mac/aerospace/mod.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/aerospace/tests.rs

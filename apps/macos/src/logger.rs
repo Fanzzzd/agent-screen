@@ -109,17 +109,13 @@ impl AsyncWriter {
 
     fn write_line(&self, line: String) {
         if self.direct.load(Ordering::Acquire) {
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(line.as_bytes());
-            let _ = stderr.flush();
+            write_direct(&line);
             return;
         }
         let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             drop(state);
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(line.as_bytes());
-            let _ = stderr.flush();
+            write_direct(&line);
             return;
         }
         while state.lines.len() >= self.queue.max_lines {
@@ -174,6 +170,20 @@ impl Drop for AsyncWriter {
 }
 
 static LOG_WRITER: OnceLock<AsyncWriter> = OnceLock::new();
+
+/// A line written on the calling thread, during a panic or at exit. It also
+/// goes to the debug file: the last lines before a crash are the ones a
+/// debug log is for.
+fn write_direct(line: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(line.as_bytes());
+    let _ = stderr.flush();
+    if debug_switch()
+        && let Some(path) = debug_file_path()
+    {
+        DebugFile::new(path).write(line.as_bytes());
+    }
+}
 
 pub(super) fn enter_direct_mode() {
     if let Some(writer) = LOG_WRITER.get() {
@@ -270,8 +280,14 @@ impl DebugFile {
         }
     }
 
+    /// Sizes the open file, not the path: a log deleted or moved while the
+    /// app runs would otherwise grow without a limit. A missing path reopens
+    /// on the next write.
     fn rotate_if_full(&mut self) {
-        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > self.limit) {
+        let Some(file) = &self.file else { return };
+        if !self.path.exists() {
+            self.file = None;
+        } else if file.metadata().is_ok_and(|m| m.len() > self.limit) {
             self.file = None;
             std::fs::rename(&self.path, self.path.with_extension("old")).ok();
         }
@@ -431,6 +447,28 @@ mod logger_tests {
         let old = std::fs::read_to_string(path.with_extension("old")).unwrap();
         assert_eq!(old, "first line here\nsecond\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn debug_file_reopens_after_the_log_is_deleted() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-screen-logger-{}-deleted-file",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.join("app.log");
+        let mut tee = Tee {
+            out: Vec::new(),
+            file: Some(DebugFile::with_limit(path.clone(), 1024)),
+        };
+        tee.write_all(b"before\n").unwrap();
+        tee.flush().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        tee.flush().unwrap();
+        tee.write_all(b"after\n").unwrap();
+        tee.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         std::fs::remove_dir_all(&dir).ok();
     }
 

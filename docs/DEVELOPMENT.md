@@ -57,6 +57,7 @@ Development switches for the Rust app:
 - `AGENTSCREEN_KEEP_CONNECT_POLICY=1` leaves WindowServer's TV-connect policy as it is while the app makes a display (ADR 0023), so a Mac that mirrors new displays mirrors them and `unmirror` tests the unmirror.
 
 For build identities, stale MCP clients and evidence to attach to a bug, follow [Reporting bugs](REPORTING_BUGS.md). The build embeds a full source revision when git is available, dirty state, Cargo profile and target. Cargo watches the worktree gitfile, git HEAD/index/refs, tracked files and source directories. Source archives have unknown git metadata. A dirty build never counts as a verified metadata match.
+
 ## Debug log in a release build
 
 A release build logs only warnings, to stderr, which an app opened from Finder or `open` discards. `AGENTSCREEN_LOG_DEBUG=1` adds the debug lines a debug build writes, puts the local time on each line, and copies every line to `~/Library/Logs/Agent Screen/app.log` (`app-NAME.log` for a test instance). The file moves to `app.old` past 32 MB. The switch is read once at startup. To set it for an app LaunchServices opens, run this, then quit and reopen Agent Screen:
