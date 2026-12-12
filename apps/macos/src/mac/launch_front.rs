@@ -148,8 +148,9 @@ fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant
                     "launch: system panel pid {pid} came to the front after an agent's action; giving the front back to pid {to}"
                 ),
                 Why::Input { .. } => log::info!(
-                    "launch: pid {pid} made itself the front app {} ms after an agent's input to it; giving the front back to pid {to}",
-                    now.duration_since(since).as_millis()
+                    "launch: pid {pid} made itself the front app {} ms after an agent's input to it; giving the front back to pid {to}, {} ms after it came",
+                    now.duration_since(since).as_millis(),
+                    now.elapsed().as_millis()
                 ),
             }
             give_back(pid, to, since);
@@ -254,35 +255,70 @@ fn decide_input(
 /// Whether `pid`'s windows show the agent's input brought it to the front
 /// (`input_front::agents_window`): one on screen that is new since the
 /// input began, or its focused window on an Agent Display. Looks until
-/// `FOCUS_SETTLES` after `activated_at`. Blocking.
+/// `FOCUS_SETTLES` after `activated_at`. The app's focused window is read
+/// on a thread of its own: an app busy opening a window answers up to the
+/// 1 s Accessibility timeout late, and WindowServer's list of its windows
+/// doesn't wait for it (`input_front::settled`). Blocking.
 fn input_window(pid: i32, activated_at: Instant) -> bool {
     let Some((_, existed)) = last_input(pid, activated_at) else {
         return false;
     };
+    let answers = focus_answers(pid, activated_at + FOCUS_SETTLES);
     let mut focused = None;
     loop {
-        focused = super::ax::focused_window_id(pid).or(focused);
+        while let Ok(id) = answers.try_recv() {
+            focused = Some(id);
+        }
         let windows: Vec<u32> = super::cg::on_screen_windows()
             .into_iter()
             .filter(|w| w.target.pid == pid && w.layer == 0)
             .map(|w| w.target.window_id)
             .collect();
-        if input_front::agents_window(
+        match input_front::settled(
             focused,
             &windows,
             |w| existed.contains(&w),
             super::input::on_agent_display,
+            activated_at.elapsed(),
         ) {
-            return true;
+            Some(true) => {
+                log::debug!(
+                    "launch: pid {pid}'s windows {windows:?}, focused {focused:?}, show the agent's input brought it, {} ms after it came to the front",
+                    activated_at.elapsed().as_millis()
+                );
+                return true;
+            }
+            Some(false) => {
+                log::info!(
+                    "launch: pid {pid} came to the front after an agent's input with windows {windows:?}, focused {focused:?}, all there before and off the Agent Displays; it stays in front"
+                );
+                return false;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(25)),
         }
-        if activated_at.elapsed() >= FOCUS_SETTLES {
-            log::info!(
-                "launch: pid {pid} came to the front after an agent's input with windows {windows:?}, focused {focused:?}, all there before and off the Agent Displays; it stays in front"
-            );
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
     }
+}
+
+/// App `pid`'s focused window, read again and again until `until`, each
+/// answer sent as it comes. The reader stops at `until` or once nobody
+/// listens.
+fn focus_answers(pid: i32, until: Instant) -> std::sync::mpsc::Receiver<u32> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while Instant::now() < until {
+            let asked = Instant::now();
+            let id = super::ax::focused_window_id(pid);
+            let took = asked.elapsed().as_millis();
+            if took >= 200 {
+                log::debug!("launch: pid {pid} named its focused window {id:?} after {took} ms");
+            }
+            if id.is_some_and(|id| tx.send(id).is_err()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    });
+    rx
 }
 
 /// The e2e instance's stand-in for a system panel, a fixture app's bundle
