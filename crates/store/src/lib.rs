@@ -102,6 +102,10 @@ impl Health {
     }
 }
 
+/// A record `try_get` couldn't read or decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unreadable;
+
 /// The app's state, in two SQLite databases opened on first use.
 pub struct Store {
     instance: Part,
@@ -188,6 +192,19 @@ impl Store {
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
         let text = self.part(R::SCOPE).read(R::KEY)?;
         R::decode(&text)
+    }
+
+    /// The record, telling one never saved (`Ok(None)`) from one that
+    /// can't be read now or can't be decoded (`Err`), which a caller
+    /// keeping a copy in memory must not take for empty.
+    pub fn try_get<R: Record>(&self) -> Result<Option<R>, Unreadable> {
+        not_in_job();
+        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
+        match self.part(R::SCOPE).read_known(R::KEY) {
+            part::Found::Unreadable => Err(Unreadable),
+            part::Found::Missing => Ok(None),
+            part::Found::Row(text) => R::decode(&text).map(Some).ok_or(Unreadable),
+        }
     }
 
     /// Replace the record. False when it couldn't be written, or was

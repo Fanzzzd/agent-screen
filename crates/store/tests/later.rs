@@ -2,8 +2,9 @@
 //! while another process holds the write lock, and its writes land in
 //! order once the lock is free.
 
+use agent_screen_model::model::SerialSizes;
 use agent_screen_store::records::Identities;
-use agent_screen_store::{Record, Scope, Store};
+use agent_screen_store::{Record, Scope, Store, Unreadable};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -114,4 +115,34 @@ fn queued_writes_keep_their_order_with_the_callers_own() {
     assert!(store.settle(Duration::from_secs(5)));
     assert_eq!(store.get::<Log>(), Some(Log("abcd".into())));
     assert!(store.settle(Duration::ZERO));
+}
+
+/// Never-saved is `Ok(None)`; a row that doesn't decode is `Err`, so a
+/// copy in memory never takes it for empty.
+#[test]
+fn try_get_tells_a_missing_record_from_an_unreadable_one() {
+    let store = Store::open_in_memory();
+    assert_eq!(store.try_get::<SerialSizes>(), Ok(None));
+    let mut sizes = SerialSizes::default();
+    sizes.leased(1, (800, 600), 1);
+    assert!(store.put(&sizes));
+    assert_eq!(store.try_get::<SerialSizes>(), Ok(Some(sizes)));
+    assert!(store.put(&Log("not json".into())));
+    assert_eq!(store.try_get::<Garbled>(), Err(Unreadable));
+    assert_eq!(store.get::<Garbled>(), None);
+}
+
+/// The `log` row, read as a record that wants JSON.
+#[derive(Debug, PartialEq)]
+struct Garbled;
+
+impl Record for Garbled {
+    const KEY: &'static str = "log";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        text.starts_with('{').then_some(Self)
+    }
+    fn encode(&self) -> String {
+        "{}".into()
+    }
 }

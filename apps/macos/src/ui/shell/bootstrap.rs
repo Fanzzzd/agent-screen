@@ -96,6 +96,7 @@ pub fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> 
     crate::autonomy::sync_monitor(crate::autonomy::mode());
     crate::mac::cg::watch_display_changes();
     crate::mac::hang::watch();
+    crate::mac::display::preload_serials();
     native::watch_colors();
     let accent = native::accent();
     crate::ui::theme::set_accent(accent);
@@ -406,6 +407,10 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             crate::mac::recording::stop_all();
             // A Stop just before the quit is what the next launch reads.
             crate::autonomy::drain_saves();
+            // Display identities and serials queued to save.
+            if !crate::state::store().settle(Duration::from_secs(1)) {
+                log::warn!("state: queued saves still waiting at quit");
+            }
             let plans: Vec<Item> = core
                 .read(cx)
                 .displays
