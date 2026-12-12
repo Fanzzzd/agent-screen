@@ -10,15 +10,23 @@
 //!
 //! So while such a menu is open and the user's front app is another one,
 //! the user's input for their app is held (`key_hold`). At the user's
-//! first key or press, Agent Screen closes the agent's menu, as macOS
-//! would close it at the user's click, and sends the held input on to
-//! the user's app. A menu the agent closes itself, by a choice or Escape,
-//! ends the guard with nothing held.
+//! first key, modifier tap or press, Agent Screen closes the agents'
+//! open menus, as macOS would close one at the user's click, and sends
+//! the held input on to the user's app. A menu the agent closes itself,
+//! by a choice or Escape, ends the hold with nothing held.
 //!
-//! The guard's hold yields: a hold that must run, a front hold's or a
-//! launch's (#469, #110), takes it over with what it held, and the guard
-//! then closes the menu, as nothing keeps the user's keys from it any
-//! more, unless the user is in the menu's app.
+//! One guard watches every app an agent's input may have opened a menu
+//! in, and one hold of its serves them all, so two agents' menus never
+//! end each other's guard. While it can't hold, as when Agent Screen or
+//! the menu's own app is in front or another hold is going on, it keeps
+//! watching the open menus and holds again as soon as it may. The hold
+//! yields: a front hold's or a launch's (#469, #110) takes it over with
+//! what it held, and the guard holds again once that one ends. The
+//! user's input any hold takes meanwhile still closes the menus. A move
+//! of the user's front app to another app ends the hold, and the guard
+//! holds that app's input instead: an agent's app taking the front for a
+//! moment and a Space swipe of the user's look the same, and either way
+//! the menu takes the new front app's keys.
 
 use std::time::Duration;
 
@@ -26,12 +34,17 @@ use std::time::Duration;
 /// take to show.
 pub const OPENS_WITHIN: Duration = Duration::from_millis(1500);
 
-/// How often the guard looks at the menu and the held input.
+/// How often the guard looks at its hold, the front app and the user's
+/// input.
 pub const LOOK_EVERY: Duration = Duration::from_millis(40);
 
-/// How long the guard waits for the menu it closed to go before it sends
-/// the held input on anyway: a menu that stays would take it, but the
-/// user's keys can't wait longer.
+/// How often the guard lists the windows on screen for open menus, a
+/// costlier look, except while it waits for the menus it closed to go.
+pub const LIST_EVERY: Duration = Duration::from_millis(160);
+
+/// How long the guard waits for the menus it closed to go before it
+/// sends the held input on anyway: a menu that stays would take it, but
+/// the user's keys can't wait longer.
 pub const CLOSE_WAIT: Duration = Duration::from_millis(600);
 
 /// The longest the guard watches a menu, from its opening. An agent may
@@ -41,14 +54,6 @@ pub const CLOSE_WAIT: Duration = Duration::from_millis(600);
 /// as the user's next key would only reach it.
 pub const GUARD_MAX: Duration = Duration::from_mins(10);
 
-/// Whether a menu of `menu_app` on an Agent Display takes the keys of the
-/// user, whose front app is `front`: only when that is another app, not
-/// Agent Screen itself (`own`), whose Viewer sends its own keys to the
-/// display.
-pub fn guards(menu_app: i32, front: Option<i32>, own: i32) -> bool {
-    front.is_some_and(|f| f != menu_app && f != own)
-}
-
 /// Whether the guard still looks for a menu, `since_last` after the
 /// agent's last input to the app. Each input moves the time on, so a
 /// right-click soon after a left-click gets its full `OPENS_WITHIN`.
@@ -56,264 +61,135 @@ pub fn looking(since_last: Duration) -> bool {
     since_last < OPENS_WITHIN
 }
 
+/// Whether the guard still watches an app: while the agent's last input
+/// may open a menu, and while one of the app's menus is open, whether or
+/// not the guard can hold for it. `GUARD_MAX` bounds an open one.
+pub fn watching(since_last: Duration, menu_open: bool) -> bool {
+    menu_open || looking(since_last)
+}
+
+/// An agent's menu open on an Agent Display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Menu {
+    pub app: i32,
+    /// Since the guard first saw it open.
+    pub since_open: Duration,
+}
+
+/// The user's front app whose input the guard may hold while `menus` are
+/// open: any app but Agent Screen itself (`own`), whose Viewer sends its
+/// own keys to the display, and the menus' apps, where the user's input
+/// goes as they mean it to. None while it may hold none.
+pub fn guards(menus: &[Menu], front: Option<i32>, own: i32) -> Option<i32> {
+    front.filter(|&f| f != own && menus.iter().all(|m| m.app != f))
+}
+
+/// The guard's own hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// None: not started, ended, or taken over by another hold.
+    None,
+    /// Holding the input of the user's front app `front`.
+    Holding { front: i32 },
+}
+
 /// What the guard sees on one look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Look {
-    /// Its hold still goes on: not taken over by another, nor ended.
-    pub holding: bool,
-    /// The agent's menu is still open (opaque, on its display).
-    pub menu_open: bool,
-    /// The user's front app when the guard began holding, which the hold
-    /// holds the input of.
-    pub started_front: i32,
+pub struct Look<'a> {
+    /// The agents' menus open now, of the apps it watches.
+    pub menus: &'a [Menu],
     /// The user's front app now.
     pub front: Option<i32>,
-    /// The hold took a key down or a press of the user's.
+    /// Agent Screen's own pid.
+    pub own: i32,
+    pub hold: Hold,
+    /// Another hold goes on, a front hold's or a launch's, which a
+    /// yielding hold can't start beside.
+    pub other_hold: bool,
+    /// A hold, the guard's or another, took a key down, a modifier tap or
+    /// a press of the user's since the menus opened.
     pub user_input: bool,
-    /// Since the menu opened.
-    pub since_open: Duration,
-    /// Since the guard asked the menu to close, once it has.
+    /// Since the guard asked the menus to close, once it has.
     pub since_close: Option<Duration>,
 }
 
-/// Why the guard closes the agent's menu.
+/// Why the guard closes the agents' menus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// The user typed or pressed.
     UserInput,
-    /// The user went to a third app (a Space swipe, Mission Control),
-    /// whose input the hold doesn't hold, so the menu would take it.
-    FrontMoved,
-    /// `GUARD_MAX` went by.
+    /// A menu was open `GUARD_MAX`.
     Limit,
 }
 
-/// Why the guard ended.
+/// Why the guard's hold ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    /// The menu closed without the user: the agent chose or escaped.
+    /// The menus closed without the user: the agents chose or escaped.
     MenuClosed,
-    /// The user brought the menu's app to the front: their input goes
+    /// The user brought a menu's app to the front: their input goes
     /// there, as they mean it to.
     UserInApp,
-    /// The guard closed the menu, and it went.
+    /// The user's front app changed, to Agent Screen or another app: the
+    /// guard holds that app's input next, where it may.
+    FrontMoved,
+    /// The guard closed the menus, and they went.
     Closed,
-    /// The menu it closed stayed past `CLOSE_WAIT`.
+    /// A menu it closed stayed past `CLOSE_WAIT`: the guard leaves its
+    /// app, as holding would only keep the user's keys.
     CloseTimedOut,
 }
 
 /// The guard's next step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Keep holding and look again.
+    /// Look again.
     Keep,
-    /// Close the agent's menu, then keep holding until it is gone.
+    /// Hold the input of the user's front app. Where that can't start, as
+    /// when its focused window is unknown, the guard tries again on its
+    /// next look.
+    Hold(i32),
+    /// Close every open menu of the agents', then wait for them to go.
     Close(Why),
-    /// End the hold: the held input goes out.
+    /// End the hold, if any: the held input goes out. Then look again at
+    /// once, as the guard may hold for a new front app.
     Release(End),
-    /// The hold is gone, taken over by another: stop, closing the menu
-    /// first when `close`.
-    Stop { close: bool },
 }
 
-/// The step for the guard of `menu_app`'s menu after look `l`.
-pub fn step(menu_app: i32, l: Look) -> Step {
-    if !l.holding {
-        return Step::Stop {
-            close: l.menu_open && l.since_close.is_none() && l.front != Some(menu_app),
-        };
-    }
+/// The guard's step after look `l`.
+pub fn step(l: Look<'_>) -> Step {
+    let holding = matches!(l.hold, Hold::Holding { .. });
     if let Some(asked) = l.since_close {
-        return match (l.menu_open, asked >= CLOSE_WAIT) {
-            (false, _) => Step::Release(End::Closed),
-            (true, true) => Step::Release(End::CloseTimedOut),
-            (true, false) => Step::Keep,
+        return match (l.menus.is_empty(), asked >= CLOSE_WAIT) {
+            (true, _) => Step::Release(End::Closed),
+            (false, true) => Step::Release(End::CloseTimedOut),
+            (false, false) => Step::Keep,
         };
     }
-    if !l.menu_open {
-        return Step::Release(End::MenuClosed);
-    }
-    if l.front == Some(menu_app) {
-        return Step::Release(End::UserInApp);
+    if l.menus.is_empty() {
+        return if holding {
+            Step::Release(End::MenuClosed)
+        } else {
+            Step::Keep
+        };
     }
     if l.user_input {
         return Step::Close(Why::UserInput);
     }
-    if l.front.is_some_and(|f| f != l.started_front) {
-        return Step::Close(Why::FrontMoved);
-    }
-    if l.since_open >= GUARD_MAX {
+    if l.menus.iter().any(|m| m.since_open >= GUARD_MAX) {
         return Step::Close(Why::Limit);
     }
-    Step::Keep
+    match (l.hold, l.front) {
+        (Hold::Holding { .. }, None) => Step::Keep,
+        (Hold::Holding { .. }, Some(f)) if l.menus.iter().any(|m| m.app == f) => {
+            Step::Release(End::UserInApp)
+        }
+        (Hold::Holding { front }, Some(f)) if f == front => Step::Keep,
+        (Hold::Holding { .. }, Some(_)) => Step::Release(End::FrontMoved),
+        (Hold::None, _) if l.other_hold => Step::Keep,
+        (Hold::None, _) => guards(l.menus, l.front, l.own).map_or(Step::Keep, Step::Hold),
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::key_hold::{self, KeyHold, Kind, Seen};
-
-    const FINDER: i32 = 300;
-    const CURSOR: i32 = 200;
-    const OWN: i32 = 100;
-    const SAFARI: i32 = 400;
-
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
-    }
-
-    fn look(
-        menu_open: bool,
-        user_input: bool,
-        since_open: Duration,
-        since_close: Option<Duration>,
-    ) -> Look {
-        Look {
-            holding: true,
-            menu_open,
-            started_front: CURSOR,
-            front: Some(CURSOR),
-            user_input,
-            since_open,
-            since_close,
-        }
-    }
-
-    #[test]
-    fn a_menu_in_a_background_app_is_guarded_and_one_in_the_users_app_or_ours_is_not() {
-        assert!(guards(FINDER, Some(CURSOR), OWN));
-        assert!(!guards(FINDER, Some(FINDER), OWN));
-        assert!(!guards(FINDER, Some(OWN), OWN));
-        assert!(!guards(FINDER, None, OWN));
-    }
-
-    /// The benchmark's interleaving: the agent right-clicks in Finder, the
-    /// menu stays open, and the user, typing in Cursor, presses a key. The
-    /// key is held, the menu closes, and only then does the key go out,
-    /// to Cursor.
-    #[test]
-    fn the_users_key_while_an_agents_menu_is_open_closes_it_then_goes_to_their_app() {
-        assert_eq!(step(FINDER, look(true, false, ms(800), None)), Step::Keep);
-        assert_eq!(
-            step(FINDER, look(true, true, ms(900), None)),
-            Step::Close(Why::UserInput)
-        );
-        assert_eq!(
-            step(FINDER, look(true, true, ms(940), Some(ms(40)))),
-            Step::Keep
-        );
-        assert_eq!(
-            step(FINDER, look(false, true, ms(1000), Some(ms(100)))),
-            Step::Release(End::Closed)
-        );
-    }
-
-    #[test]
-    fn a_menu_the_agent_closes_itself_ends_the_guard_with_nothing_held() {
-        assert_eq!(
-            step(FINDER, look(false, false, ms(2000), None)),
-            Step::Release(End::MenuClosed)
-        );
-    }
-
-    #[test]
-    fn the_user_switching_to_the_menus_app_gets_their_input_there() {
-        let mut l = look(true, true, ms(500), None);
-        l.front = Some(FINDER);
-        assert_eq!(step(FINDER, l), Step::Release(End::UserInApp));
-    }
-
-    #[test]
-    fn a_menu_that_wont_close_lets_the_input_go_after_the_wait() {
-        assert_eq!(
-            step(FINDER, look(true, true, ms(2000), Some(CLOSE_WAIT))),
-            Step::Release(End::CloseTimedOut)
-        );
-    }
-
-    /// An agent may think for minutes with its menu open; with no input
-    /// of the user's, the menu stays open well past the old 30 s.
-    #[test]
-    fn a_menu_left_open_while_the_agent_thinks_stays_until_the_limit() {
-        assert_eq!(
-            step(FINDER, look(true, false, Duration::from_secs(120), None)),
-            Step::Keep
-        );
-        assert_eq!(
-            step(FINDER, look(true, false, GUARD_MAX, None)),
-            Step::Close(Why::Limit)
-        );
-    }
-
-    /// A Space swipe or Mission Control brings a third app to the front:
-    /// the hold holds Cursor's input, not Safari's, so the menu would take
-    /// the keys typed in Safari. The guard closes it.
-    #[test]
-    fn the_user_moving_to_a_third_app_closes_the_menu() {
-        let mut l = look(true, false, ms(3000), None);
-        l.front = Some(SAFARI);
-        assert_eq!(step(FINDER, l), Step::Close(Why::FrontMoved));
-        l.front = None;
-        assert_eq!(step(FINDER, l), Step::Keep, "an unknown front is no move");
-    }
-
-    /// A front hold or a launch's hold takes over the guard's hold. The
-    /// guard stops, and closes the menu nothing keeps the user's keys
-    /// from any more, unless the user is in the menu's app.
-    #[test]
-    fn a_hold_taken_over_stops_the_guard_and_closes_the_menu_for_the_user() {
-        let mut l = look(true, false, ms(5000), None);
-        l.holding = false;
-        assert_eq!(step(FINDER, l), Step::Stop { close: true });
-        l.front = Some(FINDER);
-        assert_eq!(step(FINDER, l), Step::Stop { close: false });
-        let mut closing = look(true, true, ms(5000), Some(ms(80)));
-        closing.holding = false;
-        assert_eq!(
-            step(FINDER, closing),
-            Step::Stop { close: false },
-            "already asked to close"
-        );
-        let mut gone = look(false, false, ms(5000), None);
-        gone.holding = false;
-        assert_eq!(step(FINDER, gone), Step::Stop { close: false });
-    }
-
-    /// The new hold takes what the guard's held first, and the release of
-    /// a key pressed during the guard is held with it, so nothing goes out
-    /// to the agent's menu in between.
-    #[test]
-    fn a_taken_over_hold_hands_its_input_to_the_new_one() {
-        let seen = |kind, code| Seen {
-            front: CURSOR,
-            kind,
-            code,
-            ours: false,
-        };
-        let mut guard = KeyHold::new(CURSOR);
-        guard.see(seen(Kind::KeyDown, 4), "a down");
-        let mut front = KeyHold::new(CURSOR).also(OWN).take_over(&mut guard);
-        assert_eq!(guard.ended(), Some(key_hold::End::HandedBack));
-        assert!(!guard.is_open());
-        assert!(front.typed());
-        front.see(seen(Kind::KeyUp, 4), "a up");
-        let held: Vec<_> = front
-            .release(key_hold::End::HandedBack)
-            .into_iter()
-            .map(|(_, e)| e)
-            .collect();
-        assert_eq!(held, ["a down", "a up"]);
-    }
-
-    /// A left-click at 0 s starts a guard; a right-click at 1.3 s whose
-    /// menu shows at 1.6 s is still looked for, as the time runs from the
-    /// last input.
-    #[test]
-    fn close_together_inputs_look_from_the_last_one() {
-        // Since the left-click at 0 s and since the right-click at 1.3 s,
-        // when the menu shows at 1.6 s.
-        assert!(!looking(ms(1600)), "from the first input it is missed");
-        assert!(looking(ms(300)));
-        assert!(!looking(OPENS_WITHIN));
-    }
-}
+mod tests;

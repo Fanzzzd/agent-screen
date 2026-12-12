@@ -330,7 +330,10 @@ pub(super) fn draining_expired(drain_id: u64) -> bool {
 }
 
 pub(super) fn is_release(kind: Kind) -> bool {
-    matches!(kind, Kind::MouseUp | Kind::KeyUp | Kind::Modifiers)
+    matches!(
+        kind,
+        Kind::MouseUp | Kind::KeyUp | Kind::Modifiers | Kind::ModifiersUp
+    )
 }
 
 /// Remove all non-release entries (both pre-expiry presses/drags and
