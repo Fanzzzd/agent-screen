@@ -20,6 +20,9 @@ pub use wallpaper::{
     BUILT_IN_PICTURES, choose_wallpaper, custom_wallpaper, forget_screen_names, label_display,
     screen_name, set_custom_wallpaper, wallpaper_choice,
 };
+pub(crate) use wallpaper::{
+    Step, finish_label, forget_labels, relabel_display, set_new_display, start_label,
+};
 
 pub fn is_running(bundle_id: &str) -> bool {
     !NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id))
