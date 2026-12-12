@@ -215,10 +215,13 @@ impl Forwarder {
             if !source.allowed() {
                 return Err(Interrupted { sent: false });
             }
-            if w.gesture.as_ref().is_some_and(|g| g.agent) {
-                w.mouse_dragged(to, Button::Left, CGEventFlags::empty());
-            } else if !w.mouse_moved(to, CGEventFlags::empty(), source) && !source.allowed() {
-                return Err(Interrupted { sent: false });
+            let sent = if w.gesture.as_ref().is_some_and(|g| g.agent) {
+                w.mouse_dragged_while(to, Button::Left, CGEventFlags::empty(), || source.allowed())
+            } else {
+                w.mouse_moved(to, CGEventFlags::empty(), source)
+            };
+            if !source.allowed() {
+                return Err(Interrupted { sent });
             }
             Ok(())
         })

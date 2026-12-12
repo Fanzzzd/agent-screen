@@ -343,10 +343,44 @@ impl Worker {
     }
 
     pub(super) fn mouse_dragged(&mut self, to: (f64, f64), button: Button, flags: CGEventFlags) {
-        let Some(g) = &mut self.gesture else { return };
-        let (from, first) = (g.at, !std::mem::replace(&mut g.moved, true));
-        g.at = to;
+        self.mouse_dragged_while(to, button, flags, || true);
+    }
+
+    /// A drag split across calls takes a new App Turn for each move.
+    /// Takeover releases at the last point we actually posted. Return
+    /// whether any part of this move went out.
+    pub(super) fn mouse_dragged_while(
+        &mut self,
+        to: (f64, f64),
+        button: Button,
+        flags: CGEventFlags,
+        allowed: impl Fn() -> bool,
+    ) -> bool {
+        let Some(g) = &self.gesture else { return false };
+        let (from, first) = (g.at, !g.moved);
         let (target, group) = (g.target, g.group);
+        if !crate::mac::app_turn::take_while(target.pid, What::Pointer, &allowed) {
+            return false;
+        }
+        let mut post = |at| {
+            if !allowed() {
+                return false;
+            }
+            let Some(event) =
+                self.mouse_event(button.dragged(), at, target, button, 1, group, flags)
+            else {
+                return false;
+            };
+            if !post_now_if(&event, target.pid, false, &allowed) {
+                return false;
+            }
+            if let Some(g) = &mut self.gesture {
+                g.at = at;
+                g.moved = true;
+            }
+            true
+        };
+        let mut sent = false;
         // AppKit starts a resize, or a drag in an app, once the pointer
         // has gone 3 to 5 points from the press, and loses a move that jumps
         // past that at once. A hand's first moves are a point or so each: so
@@ -357,13 +391,16 @@ impl Worker {
             for k in 1..(length.ceil() as i32).min(9) {
                 let t = k as f64 / length;
                 let step = (from.0 + dx * t, from.1 + dy * t);
-                self.post(button.dragged(), step, target, button, 1, group, flags);
+                if !post(step) {
+                    return sent;
+                }
+                sent = true;
                 thread::sleep(Duration::from_millis(16));
             }
             // The resize takes a moment to start: a move sent sooner is lost.
             thread::sleep(Duration::from_millis(100));
         }
-        self.post(button.dragged(), to, target, button, 1, group, flags);
+        post(to) || sent
     }
 
     pub(super) fn mouse_up(
