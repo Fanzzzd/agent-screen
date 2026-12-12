@@ -79,7 +79,7 @@ impl<H> Displays<H> {
         let queued: Vec<&'a Waiter> = slot
             .waiters
             .iter()
-            .filter(|w| w.display != slot.holder && live(w.display))
+            .filter(|w| w.display != slot.holder && live(w.display) && !w.expired(now_ms))
             .collect();
         Self::select_waiter(&queued, now_ms)
     }
@@ -300,6 +300,9 @@ impl<H> Displays<H> {
         intent: Intent,
         now_ms: u64,
     ) -> u64 {
+        if let Some(slot) = self.turns.slots.get_mut(&window) {
+            slot.waiters.retain(|w| !w.expired(now_ms));
+        }
         let ours: Vec<DisplayId> = self
             .turns
             .slot(window)
