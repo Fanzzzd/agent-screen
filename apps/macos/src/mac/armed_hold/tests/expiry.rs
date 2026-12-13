@@ -12,7 +12,12 @@ use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventType};
 use std::time::{Duration, Instant};
 
-pub(super) fn check_expired_replay_and_tap_outages() {
+#[test]
+fn replayed_mouse_down_in_borrow_drain_invalidates_focus_safe() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 9. Replayed MouseDown during Keyboard Borrow drain invalidates
     // `focus_safe`, so a subsequent expired fresh `KeyDown` is dropped
     // instead of bypassing the focus guard.
@@ -52,7 +57,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         inv_posted,
         vec![CGEventType::LeftMouseDown, CGEventType::LeftMouseUp]
     );
+}
 
+#[test]
+fn full_stale_queue_with_pending_release_prunes_stale_presses() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 10. A full stale pre-expiry queue with a pending release prunes stale
     // presses on expiry so a fresh post-expiry click is NOT crowded out.
     let mut stale_full: Vec<(Kind, Held)> = (0..agent_screen_model::key_hold::MAX_EVENTS)
@@ -81,7 +93,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
     assert_eq!(crowd_events[0].0, CGEventType::LeftMouseUp);
     assert_eq!(crowd_events[1].0, CGEventType::LeftMouseDown);
     assert_eq!(crowd_events[1].1, CGPoint::new(500.0, 260.0));
+}
 
+#[test]
+fn failed_tap_reenable_in_pre_expiry_draining_marks_drain_expired() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 11. Failed tap re-enable during pre-expiry Draining marks the drain
     // expired so an older buffered MouseDown cannot replay after live input.
     let fail_reenable_id = arm(
@@ -111,7 +130,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         vec![CGEventType::LeftMouseUp],
         "buffered MouseDown must not replay after tap re-enable failed during drain"
     );
+}
 
+#[test]
+fn queued_post_expiry_mouse_down_in_borrow_drain_invalidates_focus_safe() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 12. Queued `post_expiry_live` MouseDown in a Keyboard Borrow drain
     // invalidates `focus_safe` so a following queued `post_expiry_live`
     // KeyDown is dropped instead of posting while the click's focus change
@@ -162,7 +188,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         vec![CGEventType::LeftMouseUp, CGEventType::LeftMouseDown],
         "post_expiry_live MouseDown must invalidate focus_safe before a following queued KeyDown"
     );
+}
 
+#[test]
+fn failed_tap_reenable_while_armed_marks_drain_expired_before_deadline() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 13. Failed tap re-enable during `State::Armed` marks the `Armed ->
     // Draining` transition expired even before the clock reaches
     // `MAX_HOLD_MS`, so stale pre-expiry presses never replay after live
@@ -191,7 +224,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         vec![CGEventType::LeftMouseUp],
         "Armed tap failure must prevent stale MouseDown from replaying while still releasing MouseUp"
     );
+}
 
+#[test]
+fn post_locked_rechecks_tap_enabled_under_state_lock() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 14. During `State::Draining`, `post_locked` executes under `STATE`
     // and re-checks `tap_enabled` atomically right before posting, so a
     // tap that died just before posting aborts the pre-expiry press.
@@ -228,7 +268,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         vec![CGEventType::LeftMouseUp],
         "dead tap detected under STATE right before post must abort pre-expiry MouseDown"
     );
+}
 
+#[test]
+fn expired_keyboard_borrow_drops_post_expiry_key_down() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 15. Expired Keyboard Borrow drops `post_expiry_live` `KeyDown`
     // unconditionally (even with NO preceding `MouseDown` and initial
     // `confirmed == true`), so stale cached focus can never route keys to
@@ -269,7 +316,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         vec![CGEventType::LeftMouseUp],
         "expired Keyboard Borrow must drop post_expiry_live KeyDown unconditionally"
     );
+}
 
+#[test]
+fn live_mouse_down_never_discards_queued_key_down_in_ordinary_grant() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 16. In an ordinary (non-borrow) Input Grant, a later arriving live
     // `MouseDown` behind a buffered release must NEVER discard an earlier
     // queued `post_expiry_live` `KeyDown`: all three replay in FIFO order.
@@ -312,7 +366,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         ],
         "later live MouseDown must not discard an earlier queued post_expiry_live KeyDown"
     );
+}
 
+#[test]
+fn tap_enabled_returning_after_deadline_aborts_pre_expiry_press() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 17. A `tap_enabled()` IPC that returns `true` AFTER advancing past
     // `deadline` must still abort the pre-expiry press on the post-IPC
     // clock recheck, and `hold_budget(id)` returns `Ended` once `Idle`.
@@ -363,7 +424,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         HoldBudget::Ended,
         "hold_budget must report Ended once the hold returns to Idle"
     );
+}
 
+#[test]
+fn sticky_tap_broken_stops_dequeued_post_expiry_mouse_down_replay() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 18. Even when `handle_tap_disabled_with` succeeds in re-enabling the
     // tap during `State::Draining`, sticky `tap_broken` prevents a
     // `post_expiry_live` MouseDown ALREADY dequeued into the local drain
@@ -419,7 +487,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         ],
         "recovered tap during drain must still drop buffered post_expiry_live MouseDown in local batch"
     );
+}
 
+#[test]
+fn pruning_post_expiry_presses_on_tap_disable_decrements_pending_tail() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 19. Pruning `post_expiry_live` presses on tap disable decrements
     // `pending_tail` so after the last actual release drains, fresh presses
     // pass straight through instead of being swallowed by a stale count.
@@ -471,7 +546,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         }
     });
     assert_eq!(prune_posts, 2);
+}
 
+#[test]
+fn tap_outage_recovered_while_armed_sets_sticky_tap_broken() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 20. A tap outage that recovers while `Armed` sets sticky `tap_broken`
     // so `hold_active_with`, `hold_status_with`, and `post_while_armed_with`
     // immediately reject further key authorization AND the subsequent drain
@@ -520,7 +602,14 @@ pub(super) fn check_expired_replay_and_tap_outages() {
         vec![CGEventType::LeftMouseUp],
         "recovered tap outage while Armed must still prevent held MouseDown replay"
     );
+}
 
+#[test]
+fn hold_status_never_fabricates_grace_over_and_post_holds_state_lock() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 21. `hold_status_with` returns `(false, false, false)` (never
     // fabricating `grace_over == true`) when a tap fails with zero user
     // events or after the hold ends, AND `post_while_armed_with` holds

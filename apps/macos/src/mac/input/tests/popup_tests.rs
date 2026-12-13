@@ -39,6 +39,21 @@ fn the_typeahead_wait_outlasts_a_search() {
     assert!(start.elapsed() >= Duration::from_millis(1200));
 }
 
+fn win(pid: i32, window_id: u32) -> WindowTarget {
+    WindowTarget { pid, window_id }
+}
+
+/// A window with no hosted content, at `layer`.
+fn hit(host: WindowTarget, target: WindowTarget, bounds: Rect, layer: i64) -> Hit {
+    Hit {
+        host,
+        target,
+        bounds,
+        layer,
+        content: None,
+    }
+}
+
 #[test]
 fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display() {
     let area = Rect::new(4288.0, -800.0, 1280.0, 800.0);
@@ -57,23 +72,8 @@ fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display
     let sheet_rect = Rect::new(4500.0, -700.0, 600.0, 400.0);
     let menu_rect = Rect::new(4600.0, -600.0, 200.0, 180.0);
     let hits = vec![
-        Hit {
-            host: appex_menu,
-            target: appex_menu,
-            bounds: menu_rect,
-            layer: 101,
-            content: None,
-        },
-        Hit {
-            host: sheet,
-            target: WindowTarget {
-                pid: 300,
-                window_id: 301,
-            },
-            bounds: sheet_rect,
-            layer: 8,
-            content: None,
-        },
+        hit(appex_menu, appex_menu, menu_rect, 101),
+        hit(sheet, win(300, 301), sheet_rect, 8),
     ];
     let at_menu = (4650.0, -520.0);
     let at_sheet = (4900.0, -520.0);
@@ -96,16 +96,7 @@ fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display
         Some(sheet)
     );
     // An unrelated non-remote app's menu does not pass.
-    let stranger_hits = vec![
-        Hit {
-            host: stranger_menu,
-            target: stranger_menu,
-            bounds: menu_rect,
-            layer: 101,
-            content: None,
-        },
-        hits[1],
-    ];
+    let stranger_hits = vec![hit(stranger_menu, stranger_menu, menu_rect, 101), hits[1]];
     assert_eq!(
         resolve_drag_under(
             &stranger_hits,
@@ -138,39 +129,11 @@ fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display
     // remote-service menus add only the frontmost adjacent host window PID,
     // skipping unrelated side windows (`999`) and background windows (`888`)
     // behind the host window.
-    let behind_host = Hit {
-        host: WindowTarget {
-            pid: 888,
-            window_id: 888,
-        },
-        target: WindowTarget {
-            pid: 888,
-            window_id: 888,
-        },
-        bounds: sheet_rect,
-        layer: 0,
-        content: None,
-    };
-    let bystander = Hit {
-        host: WindowTarget {
-            pid: 999,
-            window_id: 999,
-        },
-        target: WindowTarget {
-            pid: 999,
-            window_id: 999,
-        },
-        bounds: Rect::new(4700.0, -500.0, 200.0, 200.0),
-        layer: 0,
-        content: None,
-    };
-    let native_menu = Hit {
-        host: sheet,
-        target: sheet,
-        bounds: menu_rect,
-        layer: 101,
-        content: None,
-    };
+    let behind = win(888, 888);
+    let behind_host = hit(behind, behind, sheet_rect, 0);
+    let side = win(999, 999);
+    let bystander = hit(side, side, Rect::new(4700.0, -500.0, 200.0, 200.0), 0);
+    let native_menu = hit(sheet, sheet, menu_rect, 101);
     let all_windows = vec![hits[0], bystander, hits[1], behind_host];
     assert_eq!(
         resolve_menu_pids(&native_menu, &all_windows, Some(area), |_| false),

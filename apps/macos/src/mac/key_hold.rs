@@ -30,7 +30,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Marks the keys this module sends on: "ASKH".
-pub const TAG: i64 = 0x4153_4b48;
+pub(crate) const TAG: i64 = 0x4153_4b48;
 
 /// A batch's own marker keeps a previous hold's late events from ending
 /// this drain. The prefix identifies replays to the other taps.
@@ -46,7 +46,9 @@ pub(crate) fn is_replay(mark: i64) -> bool {
 const DRAIN: Duration = Duration::from_millis(300);
 
 struct Held(CFRetained<CGEvent>);
-// A CGEvent is a CF object, used from one thread at a time here.
+// SAFETY: a CGEvent is a CoreFoundation object. Each `Held` is owned by one
+// holder at a time, and is only moved between the tap and release threads under
+// `STATE`.
 unsafe impl Send for Held {}
 
 enum State {
@@ -92,7 +94,7 @@ const MODIFIER_FLAGS: u64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_000
 
 /// What the last hold did, for `debugKeyHold`.
 #[derive(Clone, Copy, Debug)]
-pub struct Stats {
+pub(crate) struct Stats {
     pub events: usize,
     pub key_downs: usize,
     pub ms: u64,
@@ -105,19 +107,24 @@ pub struct Stats {
 
 static LAST: Mutex<Option<Stats>> = Mutex::new(None);
 
-pub fn last() -> Option<Stats> {
-    *LAST.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn last() -> Option<Stats> {
+    *LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct Tap(CFRetained<CFMachPort>);
-// A mach port is a kernel object; enabling a tap works from any thread.
+// SAFETY: a mach port is a kernel object, and enabling or disabling a tap
+// works from any thread.
 unsafe impl Send for Tap {}
+// SAFETY: see `Send`; the port is only enabled, disabled or queried through
+// thread-safe CoreGraphics calls.
 unsafe impl Sync for Tap {}
 static TAP: OnceLock<Option<Tap>> = OnceLock::new();
 
 /// What a hold holds (`Hold::status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
+pub(crate) enum Status {
     /// Still holding: `typed`, a key the user typed; `asked`, why the
     /// user's input asks it to end, for an owned hold.
     Holding { typed: bool, asked: Option<End> },
@@ -126,23 +133,26 @@ pub enum Status {
 }
 
 /// A hold in progress. Dropping it ends the hold and sends its keys on.
-pub struct Hold {
+pub(crate) struct Hold {
     id: u64,
 }
 
 impl Hold {
     /// Whether it is still holding input, not yet ended by a press, a full
     /// hold or the time limit.
-    pub fn holding(&self) -> bool {
+    pub(crate) fn holding(&self) -> bool {
         matches!(
-            &*STATE.lock().unwrap_or_else(|e| e.into_inner()),
+            &*STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
             State::Holding { id, .. } if *id == self.id
         )
     }
 
     /// What it holds, for an owner that ends it itself.
-    pub fn status(&self) -> Status {
-        match &*STATE.lock().unwrap_or_else(|e| e.into_inner()) {
+    pub(crate) fn status(&self) -> Status {
+        match &*STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             State::Holding {
                 id, hold, asked, ..
             } if *id == self.id => Status::Holding {
@@ -154,7 +164,7 @@ impl Hold {
     }
 
     /// Its id, for a caller that ends it with `finish` itself.
-    pub fn detach(self) -> u64 {
+    pub(crate) fn detach(self) -> u64 {
         let id = self.id;
         std::mem::forget(self);
         id
@@ -196,9 +206,9 @@ impl Drop for Hold {
         // Making the user's window key waits on the app: not on the
         // caller's thread, which may be the main thread.
         let id = self.id;
-        let _ = std::thread::Builder::new()
-            .name("key-hold-end".into())
-            .spawn(move || finish(id, End::Abandoned));
+        spawn_named("key-hold-end", move || {
+            finish(id, End::Abandoned);
+        });
     }
 }
 
@@ -207,7 +217,7 @@ impl Drop for Hold {
 /// or another hold is going on: input then goes as it would without one.
 /// Input still draining from an ended hold is held by the new one, behind
 /// what went out before it.
-pub fn start(user: WindowTarget) -> Option<Hold> {
+pub(crate) fn start(user: WindowTarget) -> Option<Hold> {
     start_with(user, None)
 }
 
@@ -216,7 +226,7 @@ pub fn start(user: WindowTarget) -> Option<Hold> {
 /// the caller ends the hold: a press or a full hold only asks, as the
 /// keys before them can reach the user's window only once their app is in
 /// front again. The time limit still ends it.
-pub fn start_with(user: WindowTarget, also: Option<i32>) -> Option<Hold> {
+pub(crate) fn start_with(user: WindowTarget, also: Option<i32>) -> Option<Hold> {
     begin(
         user.pid,
         Some(user),
@@ -253,7 +263,9 @@ fn begin(
     let tap = TAP.get_or_init(install).as_ref()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     {
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut hold = match also {
             Some(other) => KeyHold::new(app).also(other),
             None => KeyHold::new(app),
@@ -292,7 +304,7 @@ fn begin(
                     let held = old_hold.release(End::HandedBack);
                     let mark = replay_tag(*old);
                     send_on(
-                        held,
+                        &held,
                         End::HandedBack,
                         *old_started,
                         Destination::Discard,
@@ -356,9 +368,11 @@ fn end_after(id: u64, wait: Duration, why: End) -> bool {
 /// would reach the agent's window. Keeps trying to make the window key
 /// until `MAX_HOLD_MS` from the hold's start, blocking meanwhile. False
 /// when the hold had ended already, or another call ended it first.
-pub fn finish(id: u64, why: End) -> bool {
+pub(crate) fn finish(id: u64, why: End) -> bool {
     let (user, app) = {
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
             // The menu guard's hold took nothing: there is no window to
             // make key, nor input to send, when the front moved on.
@@ -394,9 +408,10 @@ pub fn finish(id: u64, why: End) -> bool {
     let to = match user {
         Some((user, started)) => {
             let user_key = make_key(user, started + Duration::from_millis(MAX_HOLD_MS));
-            let key_on_agent_display = match user_key {
-                true => Some(false),
-                false => focused_on_agent_display(),
+            let key_on_agent_display = if user_key {
+                Some(false)
+            } else {
+                focused_on_agent_display()
             };
             let front_is_app = super::input::front() == Some(app);
             destination(front_is_app, user_key, key_on_agent_display)
@@ -410,7 +425,9 @@ pub fn finish(id: u64, why: End) -> bool {
             || super::input::front() == Some(app),
         ),
     };
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !matches!(&*state, State::Holding { id: current, .. } if *current == id) {
         return false;
     }
@@ -427,7 +444,7 @@ pub fn finish(id: u64, why: End) -> bool {
     let count = held.len();
     // The tap is waiting on the same lock. Start the drain deadline
     // after posting, so a slow post can't consume the entire interval.
-    send_on(held, why, started, to, mark);
+    send_on(&held, why, started, to, mark);
     if drain {
         *state = State::Draining {
             until: Instant::now() + DRAIN,
@@ -470,18 +487,18 @@ fn make_key(user: WindowTarget, until: Instant) -> bool {
 /// Send `held` on, in order, all of it or all but its key downs, and note
 /// what the hold did. Called with the state locked, so input the tap sees
 /// meanwhile waits and goes after.
-fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination, mark: i64) {
+fn send_on(held: &[(Kind, Held)], why: End, started: Instant, to: Destination, mark: i64) {
     let sent = to == Destination::Send;
     let key_downs = held.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
     let stats = Stats {
         events: held.len(),
         key_downs,
-        ms: started.elapsed().as_millis() as u64,
+        ms: super::input::elapsed_ms(started),
         end: why,
         sent,
         discarded: if sent { 0 } else { key_downs },
     };
-    for (kind, Held(event)) in &held {
+    for (kind, Held(event)) in held {
         if sent || sent_on_discard(*kind) {
             CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, mark);
             if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
@@ -496,20 +513,29 @@ fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination,
         (_, true) => log::warn!("key hold: ended before the hand-back: {stats:?}"),
         (_, false) => log::warn!("key hold: no safe destination for held key downs: {stats:?}"),
     }
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+    *LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
+}
+
+/// Run `work` on a thread of its own; a thread that can't start is logged.
+fn spawn_named(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(why) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        log::warn!("key hold: could not start {name}: {why}");
+    }
 }
 
 fn end_drain_later() {
-    let _ = std::thread::Builder::new()
-        .name("key-hold-drain".into())
-        .spawn(|| {
-            std::thread::sleep(DRAIN);
-            end_drain();
-        });
+    spawn_named("key-hold-drain", || {
+        std::thread::sleep(DRAIN);
+        end_drain();
+    });
 }
 
 fn end_drain() {
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if matches!(*state, State::Draining { until, .. } if Instant::now() >= until) {
         *state = State::Idle;
         if let Some(Some(tap)) = TAP.get() {
@@ -540,6 +566,9 @@ fn install() -> Option<Tap> {
     let spawned = std::thread::Builder::new()
         .name("key-hold".into())
         .spawn(move || {
+            // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and
+            // only reads the event it is handed. The user-info pointer is null because
+            // `seen` ignores it.
             let tap = unsafe {
                 CGEvent::tap_create(
                     CGEventTapLocation::HIDEventTap,
@@ -551,19 +580,22 @@ fn install() -> Option<Tap> {
                 )
             };
             let Some(tap) = tap else {
-                let _ = ready.send(None);
+                // The installer stops waiting after a second; then nobody needs this.
+                ready.send(None).ok();
                 return;
             };
             let (Some(source), Some(run_loop)) = (
                 CFMachPort::new_run_loop_source(None, Some(&tap), 0),
                 CFRunLoop::current(),
             ) else {
-                let _ = ready.send(None);
+                ready.send(None).ok();
                 return;
             };
+            // SAFETY: `kCFRunLoopDefaultMode` is a process-lifetime CoreFoundation
+            // constant, only read here.
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
             CGEvent::tap_enable(&tap, false);
-            let _ = ready.send(Some(Tap(tap)));
+            ready.send(Some(Tap(tap))).ok();
             CFRunLoop::run();
         });
     if spawned.is_err() {
@@ -588,7 +620,9 @@ unsafe extern "C-unwind" fn seen(
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
         let holding = !matches!(
-            *STATE.lock().unwrap_or_else(|e| e.into_inner()),
+            *STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             State::Idle
         );
         if holding && let Some(Some(tap)) = TAP.get() {
@@ -596,10 +630,14 @@ unsafe extern "C-unwind" fn seen(
         }
         return event.as_ptr();
     }
+    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that
+    // stays alive and unaliased for the duration of the callback.
     let cg = unsafe { event.as_ref() };
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let ours = super::real_input::is_agent_screen_tag(mark);
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     match &mut *state {
         State::Idle => event.as_ptr(),
         State::Draining { until, replay } => {
@@ -631,8 +669,11 @@ unsafe extern "C-unwind" fn seen(
                 && !ours
                 && super::hotkey::registered()
                 && agent_screen_model::autonomy::stop_chord(
-                    CGEvent::integer_value_field(Some(cg), CGEventField::KeyboardEventKeycode)
-                        as u16,
+                    u16::try_from(CGEvent::integer_value_field(
+                        Some(cg),
+                        CGEventField::KeyboardEventKeycode,
+                    ))
+                    .unwrap_or(u16::MAX),
                     CGEvent::flags(Some(cg)).0,
                 ) =>
         {
@@ -695,9 +736,9 @@ unsafe extern "C-unwind" fn seen(
             } else if !*ending {
                 *ending = true;
                 let id = *id;
-                let _ = std::thread::Builder::new()
-                    .name("key-hold-end".into())
-                    .spawn(move || finish(id, why));
+                spawn_named("key-hold-end", move || {
+                    finish(id, why);
+                });
             }
             std::ptr::null_mut()
         }

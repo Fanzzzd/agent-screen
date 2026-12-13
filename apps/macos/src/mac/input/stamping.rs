@@ -20,11 +20,19 @@ pub(super) fn stamp_routing(
         at,
         target,
         |_| cg::routing_window_bounds(target),
-        |field, value| unsafe {
-            SSEventSetIntegerField(event, field, value);
+        |field, value| {
+            // SAFETY: `event` is a live CGEvent borrowed for this call; the field and
+            // value are plain integers, and the native side checks SkyLight's symbols.
+            unsafe {
+                SSEventSetIntegerField(event, field, value);
+            }
         },
-        |local| unsafe {
-            SSEventSetWindowLocation(event, CGPoint::new(local.0, local.1));
+        |local| {
+            // SAFETY: `event` is a live CGEvent borrowed for this call, and the point
+            // is passed by value; the native side checks SkyLight's symbols.
+            unsafe {
+                SSEventSetWindowLocation(event, CGPoint::new(local.0, local.1));
+            }
         },
     )
 }
@@ -38,8 +46,8 @@ pub(super) fn stamp_routing_using(
 ) -> (Option<Rect>, (f64, f64)) {
     let bounds = lookup(target.window_id);
     let local = diagnostics::local_point(at, bounds);
-    let window = target.window_id as i64;
-    field(40, target.pid as i64); // target pid
+    let window = i64::from(target.window_id);
+    field(40, i64::from(target.pid)); // target pid
     field(51, window); // window number
     field(91, window); // window under pointer
     field(92, window); // window under pointer that can handle it
@@ -110,6 +118,8 @@ pub(super) fn post_now_if(
         return false;
     }
     stamp_time(event);
+    // SAFETY: `event` is a live CGEvent borrowed for the call; the pid and flag are
+    // plain values, and the native side checks SkyLight's symbols and the process.
     if !unsafe { SSPostEventToPid(pid, event, authenticate) } {
         CGEvent::post_to_pid(pid, Some(event));
     }
@@ -125,6 +135,8 @@ pub(super) fn stamp_time(event: &CGEvent) {
         fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
     }
     // Nanoseconds of uptime, which AppKit reads as the event's time.
+    // SAFETY: `CLOCK_UPTIME_RAW` is a valid clock id, and the call takes no
+    // pointers; it returns 0 only if the clock id were invalid.
     let now = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
     CGEvent::set_timestamp(Some(event), now);
 }
@@ -158,7 +170,7 @@ pub(super) fn scroll_event(
     CGEvent::set_integer_value_field(
         e,
         CGEventField::ScrollWheelEventIsContinuous,
-        continuous as i64,
+        i64::from(continuous),
     );
     CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventScrollPhase, phase);
     CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventMomentumPhase, momentum);

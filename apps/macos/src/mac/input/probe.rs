@@ -131,9 +131,7 @@ impl Probe {
         {
             note_lookup(at.elapsed());
         }
-        let ms = |at: Option<std::time::Instant>| {
-            at.map_or(u64::MAX, |at| at.elapsed().as_millis() as u64)
-        };
+        let ms = |at: Option<std::time::Instant>| at.map_or(u64::MAX, super::elapsed_ms);
         // A transient failure: look again while keys may wait for it.
         if seen.focus == Focus::Unanswered {
             self.known = false;
@@ -213,7 +211,9 @@ pub(super) fn look_again_in(since: Option<Duration>) -> Duration {
 static LOOKUP_MS: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
 
 fn note_lookup(took: Duration) {
-    let mut list = LOOKUP_MS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = LOOKUP_MS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if list.len() >= 256 {
         list.remove(0);
     }
@@ -221,24 +221,29 @@ fn note_lookup(took: Duration) {
 }
 
 /// How long the latest focus lookups took, in milliseconds.
-pub fn lookup_ms() -> Vec<f64> {
-    LOOKUP_MS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub(crate) fn lookup_ms() -> Vec<f64> {
+    LOOKUP_MS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Run the lookups a display's Viewer asks for, the latest first, until
 /// its Forwarder is gone.
-pub(super) fn inspect_loop(probe: std::sync::Weak<(std::sync::Mutex<Probe>, std::sync::Condvar)>) {
+pub(super) fn inspect_loop(probe: &std::sync::Weak<(std::sync::Mutex<Probe>, std::sync::Condvar)>) {
     loop {
         let Some(shared) = probe.upgrade() else {
             return;
         };
         let (lock, changed) = &*shared;
         let waiting = {
-            let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if p.waiting.is_none() {
                 p = changed
                     .wait_timeout(p, Duration::from_secs(1))
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .0;
             }
             p.waiting.take()
@@ -250,7 +255,9 @@ pub(super) fn inspect_loop(probe: std::sync::Weak<(std::sync::Mutex<Probe>, std:
         let (focus, reported, element, frame) =
             target.map_or((Focus::Other, None, None, None), crate::mac::ax::text_focus);
         log::debug!("input: focus of {target:?} is {focus:?}, caret {reported:?}");
-        let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seen = Seen {
             focus,
             element,
@@ -264,15 +271,19 @@ pub(super) fn inspect_loop(probe: std::sync::Weak<(std::sync::Mutex<Probe>, std:
             // Keys held for the answer go on, and a composition already
             // started must not reach a password field, committed or not.
             Answered::Kept => {
-                crate::mac::native::main_async(crate::mac::viewer_input::lookup_answered)
+                crate::mac::native::main_async(crate::mac::viewer_input::lookup_answered);
             }
             Answered::Again => {
                 let since = {
-                    let p = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     p.moved_at.map(|at| at.elapsed())
                 };
                 std::thread::sleep(look_again_in(since));
-                let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut p = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // Unless a newer lookup was asked for meanwhile.
                 if p.waiting.is_none() && p.asked == ticket {
                     let again = p.ask_again();

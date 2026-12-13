@@ -1,4 +1,4 @@
-use super::buttons::{LEFT, OTHER, RIGHT};
+use super::buttons::LEFT;
 use super::{
     AFTER_RELEASE, HOVER, Holding, Outcome, PRESS_HOLD, Poster, Release, SESSION_INPUT,
     SESSION_WAIT, STEP_GAP, TAG, inputs_busy, secure_blocked, touched,
@@ -20,12 +20,152 @@ use std::time::Duration;
 /// thread has no autorelease pool of its own, so the read gets one.
 fn drag_board() -> isize {
     objc2::rc::autoreleasepool(|_| {
+        // SAFETY: `NSPasteboardNameDrag` is AppKit's constant name for the drag
+        // pasteboard, and the lookup is thread-safe; the pasteboard is retained.
         unsafe {
             objc2_app_kit::NSPasteboard::pasteboardWithName(objc2_app_kit::NSPasteboardNameDrag)
         }
         .changeCount()
     })
 }
+
+/// What a drag's moves did: why they stopped, where the pointer was, when it
+/// first reached the drop window, and how long the system's drag session
+/// took to begin.
+struct Travel {
+    stopped: Option<&'static str>,
+    at: (f64, f64),
+    over: Option<std::time::Instant>,
+    session: Option<Duration>,
+}
+
+/// The moves of one drag, from its press to just before its release.
+struct Glide<'a, F> {
+    poster: &'a Poster,
+    target_pid: i32,
+    points: &'a [(f64, f64)],
+    drop_frame: Rect,
+    /// The drag pasteboard's count before the press, for a drag between windows.
+    board: Option<isize>,
+    /// The move after which a drag between windows waits for its session.
+    wait_after: Option<usize>,
+    began: std::time::Instant,
+    pressed: Duration,
+    allowed: &'a F,
+}
+
+impl<F: Fn((f64, f64)) -> bool> Glide<'_, F> {
+    fn run(&self, release: &mut Release, from: (f64, f64)) -> Travel {
+        let mut over: Option<std::time::Instant> = None;
+        let mut session: Option<Duration> = None;
+        let mut at = from;
+        let mut stopped = None;
+        for (i, &next) in self.points.iter().enumerate() {
+            if crate::mac::app::frontmost_pid() != Some(self.target_pid) {
+                stopped = Some("the foreground app changed");
+                break;
+            }
+            if !(self.allowed)(next) {
+                stopped = Some(if touched() {
+                    "the user moved the mouse or pressed a key"
+                } else {
+                    "the approval or target geometry changed"
+                });
+                break;
+            }
+            if !self.poster.post(CGEventType::LeftMouseDragged, next) {
+                stopped = Some("a drag event could not be created");
+                break;
+            }
+            at = next;
+            release.at = at;
+            if over.is_none() && self.drop_frame.contains(at) {
+                over = Some(std::time::Instant::now());
+            }
+            thread::sleep(STEP_GAP);
+            if session.is_none()
+                && let Some(board) = self.board
+            {
+                // Past the threshold, the rest of the travel waits for the
+                // session, which may take the source a moment to start.
+                let limit = if self.wait_after == Some(i) {
+                    SESSION_WAIT
+                } else {
+                    Duration::ZERO
+                };
+                session = self.wait_for_session(board, limit);
+            }
+        }
+        Travel {
+            stopped,
+            at,
+            over,
+            session,
+        }
+    }
+
+    /// How long after the press the drag pasteboard changed, if it does
+    /// within `limit` or before the user touches anything.
+    fn wait_for_session(&self, board: isize, limit: Duration) -> Option<Duration> {
+        let waiting = std::time::Instant::now();
+        loop {
+            if drag_board() != board {
+                return Some(self.began.elapsed().saturating_sub(self.pressed));
+            }
+            if waiting.elapsed() >= limit || touched() {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// If the drag aborted, cancel any active drag session with Escape directed
+/// ONLY to `target_pid` via `CGEvent::post_to_pid` while `!touched()`,
+/// `!secure_blocked()`, and `can_escape()`. Then ALWAYS pick a verified
+/// unprotected release point, even if `touched()` fired (the user may have
+/// moved the pointer over a Protected App or pressed a key while the pointer
+/// sat over a newly protected destination). If every active display is
+/// covered by unapproved Protected Apps, deliver the release only directly to
+/// `target_pid` when unprotected, or suppress global HID release.
+fn abort_release(
+    poster: &Poster,
+    target_pid: i32,
+    release: &mut Release,
+    from: (f64, f64),
+    find_safe_release: &impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    can_escape: &impl Fn() -> bool,
+) {
+    super::press_escape(poster, target_pid, can_escape);
+    let live_at = if touched() {
+        cursor_location().unwrap_or(release.at)
+    } else {
+        release.at
+    };
+    if let Some(safe_at) = find_safe_release(live_at) {
+        if !touched() && safe_at != release.at {
+            let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
+        }
+        release.at = safe_at;
+        return;
+    }
+    if !secure_blocked() && can_escape() {
+        CGEvent::set_location(Some(&release.event), CGPoint::new(from.0, from.1));
+        CGEvent::set_integer_value_field(
+            Some(&release.event),
+            CGEventField::EventSourceUserData,
+            TAG,
+        );
+        crate::mac::ime::note_posted();
+        CGEvent::post_to_pid(target_pid, Some(&release.event));
+    }
+    release.pressed = false;
+    log::warn!(
+        "input queue: drag abort found no unprotected release point on any display; avoiding global mouse-up over protected destination"
+    );
+}
+
+const BEFORE_PRESS: &str = "nothing was pressed: before the press, the approval ended, the user used their pointer or keyboard, secure input came on, or a window moved or now covers the drag's start or end";
 
 /// Drag from `from` to `to`, global points, with the user's pointer, from
 /// `target`'s window to `drop`, framed `drop_frame`, which may be a window
@@ -40,7 +180,7 @@ fn drag_board() -> isize {
     clippy::too_many_arguments,
     reason = "real_input::drag takes target, drop, endpoints, and drag gesture callbacks explicitly"
 )]
-pub fn drag(
+pub(crate) fn drag(
     target: WindowTarget,
     drop: WindowTarget,
     drop_frame: Rect,
@@ -73,7 +213,6 @@ pub fn drag(
         checks.set((n + 1, spent + t.elapsed()));
         ok
     };
-    const BEFORE_PRESS: &str = "nothing was pressed: before the press, the approval ended, the user used their pointer or keyboard, secure input came on, or a window moved or now covers the drag's start or end";
     if !allowed(from) {
         return Outcome::Refused(BEFORE_PRESS);
     }
@@ -111,62 +250,29 @@ pub fn drag(
     let pressed = began.elapsed();
     thread::sleep(PRESS_HOLD);
     let points = agent_screen_model::real_drag::travel(from, to, drop_frame);
-    let mut over: Option<std::time::Instant> = None;
     let wait_after = between
         .then(|| agent_screen_model::real_drag::session_step(from, &points))
         .flatten();
-    let mut session: Option<Duration> = None;
-    let mut at = from;
-    let mut stopped = None;
-    for (i, &next) in points.iter().enumerate() {
-        if crate::mac::app::frontmost_pid() != Some(target.pid) {
-            stopped = Some("the foreground app changed");
-            break;
-        }
-        if !allowed(next) {
-            stopped = Some(if touched() {
-                "the user moved the mouse or pressed a key"
-            } else {
-                "the approval or target geometry changed"
-            });
-            break;
-        }
-        if !poster.post(CGEventType::LeftMouseDragged, next) {
-            stopped = Some("a drag event could not be created");
-            break;
-        }
-        at = next;
-        release.at = at;
-        if over.is_none() && drop_frame.contains(at) {
-            over = Some(std::time::Instant::now());
-        }
-        thread::sleep(STEP_GAP);
-        if session.is_none()
-            && let Some(board) = board
-        {
-            // Past the threshold, the rest of the travel waits for the
-            // session, which may take the source a moment to start.
-            let limit = if wait_after == Some(i) {
-                SESSION_WAIT
-            } else {
-                Duration::ZERO
-            };
-            let waiting = std::time::Instant::now();
-            loop {
-                if drag_board() != board {
-                    session = Some(began.elapsed().saturating_sub(pressed));
-                    break;
-                }
-                if waiting.elapsed() >= limit || touched() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
-    }
+    let glide = Glide {
+        poster: &poster,
+        target_pid: target.pid,
+        points: &points,
+        drop_frame,
+        board,
+        wait_after,
+        began,
+        pressed,
+        allowed: &allowed,
+    };
+    let Travel {
+        mut stopped,
+        at,
+        over,
+        session,
+    } = glide.run(&mut release, from);
     let travelled = began.elapsed();
     if stopped.is_none() {
-        let so_far = over.map_or(0, |t| t.elapsed().as_millis() as u64);
+        let so_far = over.map_or(0, crate::mac::input::elapsed_ms);
         let rest = agent_screen_model::real_drag::rest_before_release(so_far);
         thread::sleep(Duration::from_millis(rest));
     }
@@ -182,61 +288,14 @@ pub fn drag(
     // covered by unapproved Protected Apps, deliver the release only directly to
     // `target.pid` when unprotected, or suppress global HID release.
     if stopped.is_some() {
-        if !touched()
-            && !secure_blocked()
-            && can_escape()
-            && crate::mac::app::frontmost_pid() == Some(target.pid)
-            && crate::mac::input::server_front() == target.pid
-        {
-            let esc_down = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, true);
-            let esc_up = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, false);
-            if let (Some(esc_down), Some(esc_up)) = (esc_down, esc_up)
-                && !touched()
-                && !secure_blocked()
-                && can_escape()
-                && crate::mac::app::frontmost_pid() == Some(target.pid)
-                && crate::mac::input::server_front() == target.pid
-            {
-                for esc in [&esc_down, &esc_up] {
-                    CGEvent::set_integer_value_field(
-                        Some(esc),
-                        CGEventField::EventSourceUserData,
-                        TAG,
-                    );
-                    crate::mac::ime::note_posted();
-                    CGEvent::post_to_pid(target.pid, Some(esc));
-                }
-            }
-        }
-        let live_at = if touched() {
-            cursor_location().unwrap_or(release.at)
-        } else {
-            release.at
-        };
-        match find_safe_release(live_at) {
-            Some(safe_at) => {
-                if !touched() && safe_at != release.at {
-                    let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
-                }
-                release.at = safe_at;
-            }
-            None => {
-                if !secure_blocked() && can_escape() {
-                    CGEvent::set_location(Some(&release.event), CGPoint::new(from.0, from.1));
-                    CGEvent::set_integer_value_field(
-                        Some(&release.event),
-                        CGEventField::EventSourceUserData,
-                        TAG,
-                    );
-                    crate::mac::ime::note_posted();
-                    CGEvent::post_to_pid(target.pid, Some(&release.event));
-                }
-                release.pressed = false;
-                log::warn!(
-                    "input queue: drag abort found no unprotected release point on any display; avoiding global mouse-up over protected destination"
-                );
-            }
-        }
+        abort_release(
+            &poster,
+            target.pid,
+            &mut release,
+            from,
+            &find_safe_release,
+            &can_escape,
+        );
     }
     std::mem::drop(release);
     let released = began.elapsed();
@@ -266,6 +325,38 @@ pub fn drag(
     }
 }
 
+/// A click's press must stop: the button goes up where it is safe. The point
+/// may now be under Agent Screen's own window or a Protected App.
+fn abort_click(
+    poster: &Poster,
+    pid: i32,
+    held: &mut Release,
+    (dragged, button): (CGEventType, CGMouseButton),
+    find_safe_release: &impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    can_post_to_target: &impl Fn() -> bool,
+) {
+    let live_at = if touched() {
+        cursor_location().unwrap_or(held.at)
+    } else {
+        held.at
+    };
+    if let Some(safe_at) = find_safe_release(live_at) {
+        if !touched() && safe_at != held.at {
+            let _ = Poster::send(poster.mouse(dragged, safe_at, button, 1));
+        }
+        held.at = safe_at;
+        return;
+    }
+    if !secure_blocked() && can_post_to_target() {
+        crate::mac::ime::note_posted();
+        CGEvent::post_to_pid(pid, Some(&held.event));
+    }
+    held.pressed = false;
+    log::warn!(
+        "input queue: click abort found no safe release point on any display; avoiding a global mouse-up"
+    );
+}
+
 /// One complete click at `at`, global points, with the user's pointer
 /// (ADR 0013, "Clicks"): the window comes forward as for a drag, the
 /// pointer goes to the point, and each press is released before the next.
@@ -280,7 +371,7 @@ pub fn drag(
     clippy::too_many_arguments,
     reason = "real_input::click_at takes target, coordinates, flags, and fallback hooks explicitly"
 )]
-pub fn click_at(
+pub(crate) fn click_at(
     target: WindowTarget,
     at: (f64, f64),
     click: real_click::Click,
@@ -303,29 +394,7 @@ pub fn click_at(
         source: Some(source),
         flags,
     };
-    let (button, bit, down, up, dragged) = match click.button {
-        real_click::Button::Left => (
-            CGMouseButton::Left,
-            LEFT,
-            CGEventType::LeftMouseDown,
-            CGEventType::LeftMouseUp,
-            CGEventType::LeftMouseDragged,
-        ),
-        real_click::Button::Right => (
-            CGMouseButton::Right,
-            RIGHT,
-            CGEventType::RightMouseDown,
-            CGEventType::RightMouseUp,
-            CGEventType::RightMouseDragged,
-        ),
-        real_click::Button::Middle => (
-            CGMouseButton::Center,
-            OTHER,
-            CGEventType::OtherMouseDown,
-            CGEventType::OtherMouseUp,
-            CGEventType::OtherMouseDragged,
-        ),
-    };
+    let (button, bit, down, up, dragged) = super::direct::direct_button(click.button);
     let pid = target.pid;
     let front = || crate::mac::app::frontmost_pid() == Some(pid);
     let allowed = |at| go(at) && !touched() && !secure_blocked();
@@ -356,31 +425,14 @@ pub fn click_at(
                 "the approval or target geometry changed"
             };
             if let Some(held) = release.as_mut().filter(|held| held.pressed) {
-                // The point may now be under Agent Screen's own window or a
-                // Protected App: the button goes up where it is safe.
-                let live_at = if touched() {
-                    cursor_location().unwrap_or(held.at)
-                } else {
-                    held.at
-                };
-                match find_safe_release(live_at) {
-                    Some(safe_at) => {
-                        if !touched() && safe_at != held.at {
-                            let _ = poster.send(poster.mouse(dragged, safe_at, button, 1));
-                        }
-                        held.at = safe_at;
-                    }
-                    None => {
-                        if !secure_blocked() && can_post_to_target() {
-                            crate::mac::ime::note_posted();
-                            CGEvent::post_to_pid(pid, Some(&held.event));
-                        }
-                        held.pressed = false;
-                        log::warn!(
-                            "input queue: click abort found no safe release point on any display; avoiding a global mouse-up"
-                        );
-                    }
-                }
+                abort_click(
+                    &poster,
+                    pid,
+                    held,
+                    (dragged, button),
+                    &find_safe_release,
+                    &can_post_to_target,
+                );
             }
             drop(release.take());
             return if pressed {
@@ -411,7 +463,7 @@ pub fn click_at(
                     pressed: false,
                     button: bit,
                 });
-                if !poster.send(poster.mouse(down, at, button, state)) {
+                if !Poster::send(poster.mouse(down, at, button, state)) {
                     return if pressed {
                         Outcome::Stopped("the press could not be created")
                     } else {
@@ -483,23 +535,20 @@ pub(super) fn click(
         } else {
             at
         };
-        match (abort.find_safe_release)(live_at) {
-            Some(safe_at) => {
-                if !touched() && safe_at != at {
-                    let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
-                }
-                release.at = safe_at;
+        if let Some(safe_at) = (abort.find_safe_release)(live_at) {
+            if !touched() && safe_at != at {
+                let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
             }
-            None => {
-                if !secure_blocked() && (abort.can_post_to_target)() {
-                    crate::mac::ime::note_posted();
-                    CGEvent::post_to_pid(abort.pid, Some(&release.event));
-                }
-                release.pressed = false;
-                log::warn!(
-                    "input queue: menu click abort found no safe release point on any display; avoiding a global mouse-up"
-                );
+            release.at = safe_at;
+        } else {
+            if !secure_blocked() && (abort.can_post_to_target)() {
+                crate::mac::ime::note_posted();
+                CGEvent::post_to_pid(abort.pid, Some(&release.event));
             }
+            release.pressed = false;
+            log::warn!(
+                "input queue: menu click abort found no safe release point on any display; avoiding a global mouse-up"
+            );
         }
         drop(release);
         return Err(stopped);

@@ -13,9 +13,12 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Tap(pub(super) CFRetained<CFMachPort>);
 
-// A mach port is a kernel object; enabling a tap works from any thread.
+// SAFETY: a mach port is a kernel object, and enabling or disabling a tap
+// works from any thread.
 unsafe impl Send for Tap {}
 
+// SAFETY: see `Send`; the port is only enabled, disabled or queried through
+// thread-safe CoreGraphics calls.
 unsafe impl Sync for Tap {}
 
 /// Made at the first hold that can make it: a refused tap is tried again
@@ -25,6 +28,14 @@ pub(super) static TAP: crate::try_once::TryOnce<Tap> = crate::try_once::TryOnce:
 pub(super) fn tap_still_enabled() -> bool {
     TAP.get().is_none_or(|tap| CGEvent::tap_is_enabled(&tap.0))
 }
+
+/// One install at a time: one that answers after its caller gave up keeps its
+/// thread and run loop, and serves the next hold instead of a second tap
+/// thread starting beside it (#342).
+static INSTALLING: crate::try_once::InFlight<Tap> = crate::try_once::InFlight::new();
+
+/// Whether a failed install was already logged.
+static SAID: AtomicBool = AtomicBool::new(false);
 
 /// The tap, on a thread of its own, disabled until a hold starts.
 pub(super) fn install() -> Option<Tap> {
@@ -46,14 +57,13 @@ pub(super) fn install() -> Option<Tap> {
     ]
     .iter()
     .fold(0_u64, |mask, kind| mask | (1_u64 << kind.0));
-    // One install at a time: one that answers after its caller gave up
-    // keeps its thread and run loop, and serves the next hold instead of a
-    // second tap thread starting beside it (#342).
-    static INSTALLING: crate::try_once::InFlight<Tap> = crate::try_once::InFlight::new();
     let start = move |ready: crate::try_once::Report<Tap>| {
         std::thread::Builder::new()
             .name("armed-hold".into())
             .spawn(move || {
+                // SAFETY: `seen` has the callback signature `CGEventTapCallBack`
+                // wants and only reads the event it is handed. The user-info
+                // pointer is null because `seen` ignores it.
                 let tap = unsafe {
                     CGEvent::tap_create(
                         CGEventTapLocation::HIDEventTap,
@@ -75,6 +85,8 @@ pub(super) fn install() -> Option<Tap> {
                     ready.made(None);
                     return;
                 };
+                // SAFETY: `kCFRunLoopCommonModes` is a process-lifetime CoreFoundation
+                // constant, only read here.
                 run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
                 CGEvent::tap_enable(&tap, false);
                 ready.made(Some(Tap(tap)));
@@ -84,7 +96,6 @@ pub(super) fn install() -> Option<Tap> {
     };
     let tap = INSTALLING.get(Duration::from_secs(1), start);
     // Tried again at each hold: said once until one is made.
-    static SAID: AtomicBool = AtomicBool::new(false);
     if tap.is_none() && !SAID.swap(true, Ordering::Relaxed) {
         log::warn!("armed hold: no tap; no mode opens a grant until one can be made");
     }
@@ -188,12 +199,17 @@ pub(super) unsafe extern "C-unwind" fn seen(
         });
         if let Some(id) = failed_id {
             log::warn!("armed hold: tap stayed disabled after timeout; dropping hold {id}");
-            let _ = std::thread::Builder::new()
+            if let Err(why) = std::thread::Builder::new()
                 .name("armed-hold-failed".into())
-                .spawn(move || finish_id(id, None, false));
+                .spawn(move || finish_id(id, None, false))
+            {
+                log::warn!("armed hold: could not start the release of hold {id}: {why}");
+            }
         }
         return event.as_ptr();
     }
+    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that
+    // stays alive and unaliased for the duration of the callback.
     let cg = unsafe { event.as_ref() };
     if handle_seen_with(kind, cg, crate::mac::real_input::held_user_buttons) {
         std::ptr::null_mut()
@@ -215,11 +231,12 @@ pub(super) fn handle_seen_with(
 ) -> bool {
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let ours = crate::mac::real_input::is_agent_screen_tag(mark);
-    let chord = kind == CGEventType::KeyDown
-        && stop_chord(
-            CGEvent::integer_value_field(Some(cg), CGEventField::KeyboardEventKeycode) as u16,
-            CGEvent::flags(Some(cg)).0,
-        );
+    let keycode = u16::try_from(CGEvent::integer_value_field(
+        Some(cg),
+        CGEventField::KeyboardEventKeycode,
+    ))
+    .unwrap_or(u16::MAX);
+    let chord = kind == CGEventType::KeyDown && stop_chord(keycode, CGEvent::flags(Some(cg)).0);
     let Some(seen) = (if ours {
         Some(ArmedEvent::Ours)
     } else if chord {
@@ -239,65 +256,16 @@ pub(super) fn handle_seen_with(
         ..
     } = &mut *guard
     {
-        if *expired || Instant::now() >= *deadline {
-            *expired = true;
-            // Prune stale pre-expiry presses before checking `MAX_EVENTS` so
-            // they can never crowd out a fresh post-expiry live click/press
-            // behind a pending release.
-            held.retain(|q| is_release(q.kind) || q.post_expiry_live);
-            if *borrow && seen == ArmedEvent::Input(Kind::KeyDown) {
-                crate::mac::real_input::note_user_input();
-                drop(guard);
-                return true;
-            }
-            if *pending_tail == 0 {
-                return false;
-            }
-            // While a buffered release/tail item is still draining, queue
-            // fresh live events behind it as `post_expiry_live` so neither
-            // clicks nor keystrokes disappear or overtake a buffered release.
-            if let ArmedEvent::Input(input) = seen {
-                if (held.len() < agent_screen_model::key_hold::MAX_EVENTS || is_release(input))
-                    && let Some(copy) = CGEvent::new_copy(Some(cg))
-                {
-                    held.push(Queued::post_expiry(input, Held(copy)));
-                    *pending_tail += 1;
-                    crate::mac::real_input::note_user_input();
-                    account_held(cg);
-                    drop(guard);
-                    return true;
-                }
-                crate::mac::real_input::note_user_input();
-                drop(guard);
-                return true;
-            }
-            return false;
-        }
-        // Behind what `finish` is sending on.
-        // A release or modifier change always queues, so it can't pass a
-        // held press; when the queue is full while buffered releases remain
-        // ahead, drop fresh presses/drags rather than letting them pass out
-        // of order.
-        if let ArmedEvent::Input(input) = seen {
-            if (held.len() < agent_screen_model::key_hold::MAX_EVENTS || is_release(input))
-                && let Some(copy) = CGEvent::new_copy(Some(cg))
-            {
-                held.push(Queued::pre_expiry(input, Held(copy)));
-                if is_release(input) {
-                    *pending_tail += 1;
-                }
-                crate::mac::real_input::note_user_input();
-                account_held(cg);
-                drop(guard);
-                return true;
-            }
-            if *pending_tail > 0 || !held.is_empty() {
-                crate::mac::real_input::note_user_input();
-                drop(guard);
-                return true;
-            }
-        }
-        return false;
+        return seen_draining(
+            *borrow,
+            *deadline,
+            expired,
+            pending_tail,
+            held,
+            seen,
+            cg,
+            &mut account_held,
+        );
     }
     let State::Armed {
         id,
@@ -317,40 +285,7 @@ pub(super) fn handle_seen_with(
     if seen != ArmedEvent::StopChord
         && (*tap_failed || deadline.is_some_and(|dl| now_instant >= dl))
     {
-        // Never pass `KeyDown` straight through while Keyboard Borrow is still
-        // in `State::Armed` (focus hand-back has not yet confirmed the user's
-        // window): dropping beats routing keystrokes to the agent window.
-        if *borrow && seen == ArmedEvent::Input(Kind::KeyDown) {
-            crate::mac::real_input::note_user_input();
-            drop(guard);
-            return true;
-        }
-        // Prune stale pre-expiry presses before checking `MAX_EVENTS` so they
-        // can never crowd out fresh post-expiry live input behind a release.
-        held.retain(|q| is_release(q.kind) || q.post_expiry_live);
-        // Hard 3 s limit reached while Armed (e.g. watchdog scheduling jitter):
-        // if no buffered release/tail item is waiting in `held`, pass input
-        // straight through immediately. Otherwise queue fresh live events as
-        // `post_expiry_live` behind the buffered releases so they replay in
-        // exact FIFO order instead of overtaking or disappearing.
-        if held.is_empty() {
-            return false;
-        }
-        if let ArmedEvent::Input(input) = seen {
-            if (held.len() < agent_screen_model::key_hold::MAX_EVENTS || is_release(input))
-                && let Some(copy) = CGEvent::new_copy(Some(cg))
-            {
-                held.push(Queued::post_expiry(input, Held(copy)));
-                crate::mac::real_input::note_user_input();
-                account_held(cg);
-                drop(guard);
-                return true;
-            }
-            crate::mac::real_input::note_user_input();
-            drop(guard);
-            return true;
-        }
-        return false;
+        return seen_armed_past_limit(*borrow, held, seen, cg, &mut account_held);
     }
     let was_holding = armed.first().is_some();
     let mode = *mode;
@@ -416,4 +351,131 @@ pub(super) fn handle_seen_with(
             true
         }
     }
+}
+
+/// Queue a copy of `cg` behind what `held` already buffers, as one the user
+/// sent before (`post_expiry` false) or after the hold's limit. A release or
+/// modifier change always queues, so it can't pass a held press; other
+/// events queue only while there is room. False when nothing was queued.
+fn queue_copy(
+    held: &mut Vec<Queued>,
+    input: Kind,
+    cg: &CGEvent,
+    post_expiry: bool,
+    account_held: &mut impl FnMut(&CGEvent),
+) -> bool {
+    if held.len() >= agent_screen_model::key_hold::MAX_EVENTS && !is_release(input) {
+        return false;
+    }
+    let Some(copy) = CGEvent::new_copy(Some(cg)) else {
+        return false;
+    };
+    let event = Held(copy);
+    held.push(if post_expiry {
+        Queued::post_expiry(input, event)
+    } else {
+        Queued::pre_expiry(input, event)
+    });
+    crate::mac::real_input::note_user_input();
+    account_held(cg);
+    true
+}
+
+/// A tap event while `finish` is sending on what was held: whether it is
+/// swallowed. The user's new input queues behind what is sent.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fields of State::Draining, borrowed from the locked state"
+)]
+fn seen_draining(
+    borrow: bool,
+    deadline: Instant,
+    expired: &mut bool,
+    pending_tail: &mut usize,
+    held: &mut Vec<Queued>,
+    seen: ArmedEvent,
+    cg: &CGEvent,
+    account_held: &mut impl FnMut(&CGEvent),
+) -> bool {
+    if *expired || Instant::now() >= deadline {
+        *expired = true;
+        // Prune stale pre-expiry presses before checking `MAX_EVENTS` so
+        // they can never crowd out a fresh post-expiry live click/press
+        // behind a pending release.
+        held.retain(|q| is_release(q.kind) || q.post_expiry_live);
+        if borrow && seen == ArmedEvent::Input(Kind::KeyDown) {
+            crate::mac::real_input::note_user_input();
+            return true;
+        }
+        if *pending_tail == 0 {
+            return false;
+        }
+        // While a buffered release/tail item is still draining, queue
+        // fresh live events behind it as `post_expiry_live` so neither
+        // clicks nor keystrokes disappear or overtake a buffered release.
+        let ArmedEvent::Input(input) = seen else {
+            return false;
+        };
+        if queue_copy(held, input, cg, true, account_held) {
+            *pending_tail += 1;
+        } else {
+            crate::mac::real_input::note_user_input();
+        }
+        return true;
+    }
+    // Behind what `finish` is sending on.
+    // A release or modifier change always queues, so it can't pass a
+    // held press; when the queue is full while buffered releases remain
+    // ahead, drop fresh presses/drags rather than letting them pass out
+    // of order.
+    let ArmedEvent::Input(input) = seen else {
+        return false;
+    };
+    if queue_copy(held, input, cg, false, account_held) {
+        if is_release(input) {
+            *pending_tail += 1;
+        }
+        return true;
+    }
+    if *pending_tail > 0 || !held.is_empty() {
+        crate::mac::real_input::note_user_input();
+        return true;
+    }
+    false
+}
+
+/// A tap event while armed past the hold's limit, or with the tap failed:
+/// whether it is swallowed.
+fn seen_armed_past_limit(
+    borrow: bool,
+    held: &mut Vec<Queued>,
+    seen: ArmedEvent,
+    cg: &CGEvent,
+    account_held: &mut impl FnMut(&CGEvent),
+) -> bool {
+    // Never pass `KeyDown` straight through while Keyboard Borrow is still
+    // in `State::Armed` (focus hand-back has not yet confirmed the user's
+    // window): dropping beats routing keystrokes to the agent window.
+    if borrow && seen == ArmedEvent::Input(Kind::KeyDown) {
+        crate::mac::real_input::note_user_input();
+        return true;
+    }
+    // Prune stale pre-expiry presses before checking `MAX_EVENTS` so they
+    // can never crowd out fresh post-expiry live input behind a release.
+    held.retain(|q| is_release(q.kind) || q.post_expiry_live);
+    // Hard 3 s limit reached while Armed (e.g. watchdog scheduling jitter):
+    // if no buffered release/tail item is waiting in `held`, pass input
+    // straight through immediately. Otherwise queue fresh live events as
+    // `post_expiry_live` behind the buffered releases so they replay in
+    // exact FIFO order instead of overtaking or disappearing.
+    if held.is_empty() {
+        return false;
+    }
+    let ArmedEvent::Input(input) = seen else {
+        return false;
+    };
+    if !queue_copy(held, input, cg, true, account_held) {
+        crate::mac::real_input::note_user_input();
+    }
+    true
 }

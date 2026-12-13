@@ -2,11 +2,11 @@ use super::events::{handle, pressed_viewer};
 
 use super::release::{release_lost_press_after_disable, release_lost_press_matching};
 use super::{KEY_AT_PRESS, MENU, STATE, TAKEN_EPOCH};
-use super::{PressedButton, State};
+use super::{PressedButton, State, window_at, window_number};
 
 use crate::mac::{cg, native};
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -108,13 +108,17 @@ pub(super) static PRIVATE_GATE: std::sync::Mutex<PrivateTapGate> =
 pub(super) fn bump_private_tap() -> u64 {
     PRIVATE_GATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .bump_and_clear_held()
 }
 
 /// Taken presses the main thread hasn't handled yet. Handling one makes the
 /// Viewer key and Agent Screen the front process, so a key typed right
 /// after it waits for that, as it did while the tap ran on the main thread.
+#[expect(
+    clippy::mutex_integer,
+    reason = "the count pairs with PRIVATE_DONE's condvar, which waits on a Mutex"
+)]
 static PRIVATE_PENDING: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
 
 static PRIVATE_DONE: std::sync::Condvar = std::sync::Condvar::new();
@@ -125,10 +129,12 @@ const KEY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 /// The private press's tap, to enable it again after macOS disables it.
 struct PrivateTap(objc2_core_foundation::CFRetained<objc2_core_foundation::CFMachPort>);
 
-// A mach port is a kernel object; enabling the tap and asking whether it
-// is enabled work from any thread.
+// SAFETY: a mach port is a kernel object; enabling the tap and asking whether
+// it is enabled work from any thread.
 unsafe impl Send for PrivateTap {}
 
+// SAFETY: same as `Send`: the port is only enabled or queried, and the kernel
+// serializes that.
 unsafe impl Sync for PrivateTap {}
 
 static PRIVATE_TAP: std::sync::OnceLock<PrivateTap> = std::sync::OnceLock::new();
@@ -140,18 +146,18 @@ pub(super) fn publish_picture_and_bump(s: &State, bump: bool) {
     let picture = (s.window != 0 && !s.blocked && s.display.is_some())
         .then_some(s.content)
         .flatten()
-        .map(|content| {
-            let window = unsafe { &*(s.window as *const NSWindow) };
-            (window.windowNumber() as u32, content)
+        .and_then(|content| {
+            let window = window_at(s.window)?;
+            Some((window_number(window), content))
         });
     PRIVATE_GATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .publish(picture, bump);
 }
 
 /// Whether the private press's tap is installed and enabled.
-pub fn private_press() -> bool {
+pub(crate) fn private_press() -> bool {
     PRIVATE_TAP
         .get()
         .is_some_and(|tap| objc2_core_graphics::CGEvent::tap_is_enabled(&tap.0))
@@ -171,7 +177,7 @@ pub fn private_press() -> bool {
 /// after `real_input::watch`, so this tap runs first; it tells that observer
 /// about each press it swallows right on the tap thread so stale main-thread
 /// drops can never hide a release from `real_input`.
-pub fn install_private_press() {
+pub(crate) fn install_private_press() {
     use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopDefaultMode};
     use objc2_core_graphics::{
         CGEvent, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
@@ -204,6 +210,8 @@ pub fn install_private_press() {
     let spawned = std::thread::Builder::new()
         .name("private-press".into())
         .spawn(move || {
+            // SAFETY: `private_press_seen` matches the tap callback signature and
+            // takes no context, so the null context is never read.
             let Some(tap) = (unsafe {
                 CGEvent::tap_create(
                     CGEventTapLocation::HIDEventTap,
@@ -225,9 +233,13 @@ pub fn install_private_press() {
             let Some(run_loop) = CFRunLoop::current() else {
                 return;
             };
+            // SAFETY: `kCFRunLoopDefaultMode` is a constant CFString that CoreFoundation
+            // initializes before any code runs.
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
             CGEvent::tap_enable(&tap, true);
-            let _ = PRIVATE_TAP.set(PrivateTap(tap));
+            if PRIVATE_TAP.set(PrivateTap(tap)).is_err() {
+                log::debug!("viewer: the private press tap was already set");
+            }
             CFRunLoop::run();
         });
     if let Err(error) = spawned {
@@ -237,7 +249,7 @@ pub fn install_private_press() {
 
 /// The Give menu opened or closed: a press on the picture closes it
 /// meanwhile, and goes nowhere.
-pub fn set_menu_open(open: bool) {
+pub(crate) fn set_menu_open(open: bool) {
     MENU.with(|m| {
         let mut menu = m.get();
         menu.set_open(open);
@@ -246,7 +258,7 @@ pub fn set_menu_open(open: bool) {
 }
 
 /// Whether the Viewer was key right before the latest press on it, once.
-pub fn key_before_press() -> Option<bool> {
+pub(crate) fn key_before_press() -> Option<bool> {
     KEY_AT_PRESS.take()
 }
 
@@ -310,7 +322,7 @@ struct Taken {
     pub(super) epoch: u64,
 }
 
-// Plain values.
+// SAFETY: plain values with no pointers or thread-bound state.
 unsafe impl Send for Taken {}
 
 /// Runs on the private press's thread.
@@ -331,7 +343,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         // button down and every key waits behind a list's press (#287).
         let lost_epoch = PRIVATE_GATE
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .on_tap_disabled();
         if let Some(epoch) = lost_epoch {
             dispatch2::DispatchQueue::main()
@@ -342,6 +354,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         }
         return event.as_ptr();
     }
+    // SAFETY: the tap passes a non-null, live event that outlives this callback.
     let cg = unsafe { event.as_ref() };
     // Input Agent Screen posts for an Input Loan is not the user's.
     if CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData)
@@ -363,26 +376,28 @@ unsafe extern "C-unwind" fn private_press_seen(
     let at = (location.x, location.y);
     let epoch = if press.down {
         let snapshot = {
-            let g = PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            let g = PRIVATE_GATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             g.picture.map(|(w, c)| (w, c, g.epoch))
         };
         let Some((pic_window, pic_content, pic_epoch)) = snapshot else {
             PRIVATE_GATE
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear_button(press.slot, press.bit);
             return event.as_ptr();
         };
         if !point_on_picture(pic_window, pic_content, at) {
             PRIVATE_GATE
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear_button(press.slot, press.bit);
             return event.as_ptr();
         }
         let Some(ep) = PRIVATE_GATE
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .on_tap_down(press.slot, press.bit, pic_epoch)
         else {
             return event.as_ptr();
@@ -391,7 +406,7 @@ unsafe extern "C-unwind" fn private_press_seen(
     } else {
         let Some(ep) = PRIVATE_GATE
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .on_tap_follow(press.slot, press.bit, is_release(press.kind))
         else {
             return event.as_ptr();
@@ -432,14 +447,18 @@ pub(super) struct KeyHold;
 
 impl KeyHold {
     pub(super) fn new() -> Self {
-        *PRIVATE_PENDING.lock().unwrap() += 1;
-        KeyHold
+        *PRIVATE_PENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        Self
     }
 }
 
 impl Drop for KeyHold {
     fn drop(&mut self) {
-        let mut pending = PRIVATE_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = PRIVATE_PENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *pending = pending.saturating_sub(1);
         PRIVATE_DONE.notify_all();
     }
@@ -448,13 +467,15 @@ impl Drop for KeyHold {
 /// Hold a key on the tap's thread until the main thread has handled the
 /// presses taken before it, for at most `KEY_WAIT`.
 fn wait_for_presses() {
-    let pending = PRIVATE_PENDING.lock().unwrap();
+    let pending = PRIVATE_PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if *pending == 0 {
         return;
     }
     let (pending, waited) = PRIVATE_DONE
         .wait_timeout_while(pending, KEY_WAIT, |p| *p > 0)
-        .unwrap();
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if waited.timed_out() {
         log::debug!(
             "viewer: a key went on with {} press(es) not handled yet",
@@ -503,7 +524,7 @@ fn private_taken(taken: Taken) {
     };
     if !PRIVATE_GATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .accept_taken(taken.epoch)
     {
         return;
@@ -519,7 +540,7 @@ fn private_taken(taken: Taken) {
         }
         return;
     };
-    crate::mac::native::report_mouse(&ns);
+    native::report_mouse(&ns);
     TAKEN_EPOCH.with(|e| e.set(Some(taken.epoch)));
     let handled = handle(&ns, mtm);
     TAKEN_EPOCH.with(|e| e.set(None));
@@ -566,7 +587,7 @@ fn private_kind(
         }
         _ => return None,
     };
-    let slot = button.number as usize;
+    let slot = usize::try_from(button.number).unwrap_or(0);
     Some(PrivateKind {
         kind,
         button,
@@ -576,7 +597,16 @@ fn private_kind(
     })
 }
 
-/// The taken event as the NSEvent AppKit would have made of it for the
+/// Nanoseconds as the seconds `NSEvent` timestamps use.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "an event timestamp in ns since startup stays far below 2^53"
+)]
+fn nanos_to_secs(nanos: u64) -> f64 {
+    nanos as f64 / 1e9
+}
+
+/// The taken event as the `NSEvent` AppKit would have made of it for the
 /// Viewer's window, with that window. None once the Viewer shows no display.
 fn viewer_event(taken: &Taken) -> Option<(Retained<NSWindow>, Retained<NSEvent>)> {
     let viewer = STATE.with(|s| {
@@ -585,22 +615,22 @@ fn viewer_event(taken: &Taken) -> Option<(Retained<NSWindow>, Retained<NSEvent>)
             .filter(|s| s.window != 0 && s.display.is_some())
             .map(|s| s.window)
     })?;
-    let window: Retained<NSWindow> = unsafe { Retained::retain(viewer as *mut NSWindow) }?;
+    let window: Retained<NSWindow> = window_at(viewer)?.retain();
     let top = cg::display_bounds(cg::main_display()).height;
     let cocoa = objc2_foundation::NSPoint::new(taken.at.0, top - taken.at.1);
     let frame = window.frame();
     let at = objc2_foundation::NSPoint::new(cocoa.x - frame.origin.x, cocoa.y - frame.origin.y);
-    let flags = NSEventModifierFlags::from_bits_retain(taken.flags as usize);
+    let flags = NSEventModifierFlags::from_bits_retain(usize::try_from(taken.flags).unwrap_or(0));
     let pressure = if is_release(taken.kind) { 0.0 } else { 1.0 };
     let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         taken.kind,
         at,
         flags,
-        taken.timestamp as f64 / 1e9,
+        nanos_to_secs(taken.timestamp),
         window.windowNumber(),
         None,
         0,
-        taken.clicks as isize,
+        isize::try_from(taken.clicks).unwrap_or(1),
         pressure,
     )?;
     Some((window, event))

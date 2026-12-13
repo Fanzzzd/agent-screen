@@ -35,7 +35,7 @@ fn ordinary_hit_and_mismatched_remote_keep_their_original_target() {
     remote.bounds.width += 2.0;
     for panels in [Vec::new(), vec![remote]] {
         // An ordinary/non-XPC process is not in the remote-panel list.
-        let list = hit_list(vec![host.clone()], panels, 24, 25, 101, |_| false);
+        let list = hit_list(vec![host.clone()], &panels, 24, 25, 101, |_| false);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].target, host.target);
         assert_eq!(list[0].bounds, host.bounds);

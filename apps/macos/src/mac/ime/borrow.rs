@@ -1,11 +1,12 @@
 use super::desk::{Mac, Watch, check_setup_stop, send_keys};
 use super::handback::{
-    finish_borrow_hold, give_back, handback_confirmed_now, save_front, unconfirmed_handback_suffix,
+    SavedFront, finish_borrow_hold, give_back, handback_confirmed_now, save_front,
+    unconfirmed_handback_suffix,
 };
 use super::idle::{untapped_hid_counter, user_idle};
 use super::source::{
-    SourceSwitch, current_source_id, find_source, on_main, restore_source_if_still, secure_input,
-    switch_source_if,
+    Source, SourceSwitch, current_source_id, find_source, on_main, restore_source_if_still,
+    secure_input, switch_source_if,
 };
 use super::{BorrowOutcome, HOLDING, QUIET, Typed, stop_signal};
 use crate::keychord::KeyChord;
@@ -13,7 +14,7 @@ use crate::mac::real_input::ObserverToken;
 use crate::mac::{app, ax};
 use crate::model::WindowTarget;
 use agent_screen_model::ime::{BorrowStop, fits_one_borrow, target_focused};
-use objc2_core_foundation::CFBoolean;
+use objc2_core_foundation::{CFBoolean, CFRetained};
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -26,7 +27,10 @@ pub(super) const HOLD_UNAVAILABLE: &str = "the armed hold couldn't start, so Age
 /// Whether `count` keys may borrow the user's keyboard now: why not, else
 /// Ok. Checked before the Red Glow shows, and again by `type_keys`.
 /// `mode` is the one the borrow runs under: Ask for a Protected App.
-pub fn may_borrow(count: usize, mode: agent_screen_model::autonomy::Mode) -> Result<(), String> {
+pub(crate) fn may_borrow(
+    count: usize,
+    mode: agent_screen_model::autonomy::Mode,
+) -> Result<(), String> {
     if let Some(why) = crate::mac::activity::session_pause() {
         return Err(format!(
             "{why}, so keys can't go through the input method now"
@@ -35,8 +39,7 @@ pub fn may_borrow(count: usize, mode: agent_screen_model::autonomy::Mode) -> Res
     may_borrow_with(
         count,
         mode,
-        crate::autonomy::unrestricted(),
-        secure_input(),
+        !crate::autonomy::unrestricted() && secure_input(),
         crate::mac::real_input::armed(),
         crate::mac::real_input::watching(),
         user_idle(),
@@ -46,8 +49,7 @@ pub fn may_borrow(count: usize, mode: agent_screen_model::autonomy::Mode) -> Res
 pub(super) fn may_borrow_with(
     count: usize,
     mode: agent_screen_model::autonomy::Mode,
-    unrestricted: bool,
-    secure: bool,
+    secure_blocks: bool,
     real_input_armed: bool,
     observer_watching: bool,
     idle: f64,
@@ -59,7 +61,7 @@ pub(super) fn may_borrow_with(
         ));
     }
     // A password field has the keyboard, and keys would land in it.
-    if !unrestricted && secure {
+    if secure_blocks {
         return Err(
             "a password field on the user's screen has the keyboard (secure input is on), so keys can't go through the input method now".into(),
         );
@@ -287,10 +289,90 @@ pub(super) fn sleep_watching(
     stop_check()
 }
 
+/// What a borrow step hands `type_keys` when the borrow ends there: an
+/// outcome, or why nothing was typed.
+type Early = Result<BorrowOutcome, String>;
+
+/// What admission found before anything of the user's was touched.
+struct Admitted {
+    baseline: BorrowBaseline,
+    clock: Instant,
+    wanted: Option<Source>,
+}
+
+fn cancelled_outcome() -> BorrowOutcome {
+    BorrowOutcome {
+        typed: Typed::Cancelled(0),
+        restored: false,
+    }
+}
+
+/// Stop and the Autonomy Mode, which must hold until the keys go.
+fn still_allowed(mode: agent_screen_model::autonomy::Mode) -> Result<(), Early> {
+    if let Some(why) = stop_signal() {
+        return Err(Ok(BorrowOutcome {
+            typed: Typed::stopped(why, 0),
+            restored: true,
+        }));
+    }
+    if mode.acts() && crate::autonomy::mode() != mode {
+        return Err(Err(
+            "the user changed the Autonomy Mode before the keys went, so nothing was typed; try again".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Admit the borrow and read what it needs, before touching focus or arming
+/// a hold. `Err` ends `type_keys` with that result.
+fn admit(
+    keys: &[KeyChord],
+    source: Option<&str>,
+    mode: agent_screen_model::autonomy::Mode,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Admitted, Early> {
+    if cancelled() {
+        return Err(Ok(cancelled_outcome()));
+    }
+    let baseline = capture_baseline_and_admit(
+        crate::mac::real_input::user_input_seq,
+        untapped_hid_counter,
+        crate::mac::real_input::observer_token,
+        || may_borrow(keys.len(), mode),
+    )
+    .map_err(Err)?;
+    let clock = Instant::now();
+    if cancelled() {
+        return Err(Ok(cancelled_outcome()));
+    }
+    // Respect Stop / YOLO revocation before touching focus or arming a hold.
+    still_allowed(mode)?;
+    // Validate the requested input source before arming the hold or changing
+    // focus.
+    let wanted = match source {
+        Some(id) => match on_main(|| find_source(id)) {
+            Some(found) => Some(found),
+            None => return Err(Err(format!("no enabled input source {id}"))),
+        },
+        None => None,
+    };
+    if cancelled() {
+        return Err(Ok(cancelled_outcome()));
+    }
+    // Re-check Stop and Autonomy Mode after source lookup (which hopped to
+    // the main thread) so a mode downgrade during lookup never arms a hold.
+    still_allowed(mode)?;
+    Ok(Admitted {
+        baseline,
+        clock,
+        wanted,
+    })
+}
+
 /// Type `keys` into `target` through the input method, `source` if named,
 /// else the user's current one. Blocking. An error says why nothing was
 /// typed.
-pub fn type_keys(
+pub(crate) fn type_keys(
     target: WindowTarget,
     keys: &[KeyChord],
     source: Option<&str>,
@@ -300,10 +382,7 @@ pub fn type_keys(
 ) -> Result<BorrowOutcome, String> {
     let cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::new(cancelled);
     if cancelled() {
-        return Ok(BorrowOutcome {
-            typed: Typed::Cancelled(0),
-            restored: false,
-        });
+        return Ok(cancelled_outcome());
     }
     let _session = crate::mac::real_input::SESSION_INPUT
         .try_lock()
@@ -311,188 +390,77 @@ pub fn type_keys(
             "an operation is using the session's keyboard or pointer; try again after it ends"
                 .to_string()
         })?;
-    if cancelled() {
-        return Ok(BorrowOutcome {
-            typed: Typed::Cancelled(0),
-            restored: false,
-        });
-    }
-    let baseline = capture_baseline_and_admit(
-        crate::mac::real_input::user_input_seq,
-        untapped_hid_counter,
-        crate::mac::real_input::observer_token,
-        || may_borrow(keys.len(), mode),
-    )?;
-    let clock = Instant::now();
-    if cancelled() {
-        return Ok(BorrowOutcome {
-            typed: Typed::Cancelled(0),
-            restored: false,
-        });
-    }
-    // Respect Stop / YOLO revocation before touching focus or arming a hold.
-    if let Some(why) = stop_signal() {
-        return Ok(BorrowOutcome {
-            typed: Typed::stopped(why, 0),
-            restored: true,
-        });
-    }
-    if mode.acts() && crate::autonomy::mode() != mode {
-        return Err(
-            "the user changed the Autonomy Mode before the keys went, so nothing was typed; try again".into(),
-        );
-    }
-    // Validate the requested input source before arming the hold or changing
-    // focus.
-    let wanted = match source {
-        Some(id) => match on_main(|| find_source(id)) {
-            Some(found) => Some(found),
-            None => return Err(format!("no enabled input source {id}")),
-        },
-        None => None,
+    let admitted = match admit(keys, source, mode, &*cancelled) {
+        Ok(admitted) => admitted,
+        Err(done) => return done,
     };
-    if cancelled() {
-        return Ok(BorrowOutcome {
-            typed: Typed::Cancelled(0),
-            restored: false,
-        });
-    }
-    // Re-check Stop and Autonomy Mode after source lookup (which hopped to
-    // the main thread) so a mode downgrade during lookup never arms a hold.
-    if let Some(why) = stop_signal() {
-        return Ok(BorrowOutcome {
-            typed: Typed::stopped(why, 0),
-            restored: true,
-        });
-    }
-    if mode.acts() && crate::autonomy::mode() != mode {
-        return Err(
-            "the user changed the Autonomy Mode before the keys went, so nothing was typed; try again".into(),
-        );
-    }
     // In Auto and YOLO an armed hold is required (ADR 0025): without it the
     // borrow refuses before touching focus.
     let hold_id = start_hold_for_borrow(mode, crate::mac::armed_hold::start_borrow_id)?;
     let yolo = hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo;
-    let enforced_mode = mode.acts().then_some(mode);
-    let saved = save_front();
-    let watch = Watch {
-        yolo,
+    let mut borrow = Borrow {
+        target,
         hold_id,
-        started_token: baseline.token,
-        started_seq: baseline.seq,
-        started_untapped: baseline.untapped,
-    };
-    let setup_stop = || -> Option<SetupStop> {
-        if cancelled() {
-            return Some(SetupStop::Cancelled);
-        }
-        let mut mac = Mac {
-            clock,
-            target,
+        enforced_mode: mode.acts().then_some(mode),
+        cancelled,
+        clock: admitted.clock,
+        saved: save_front(),
+        watch: Watch {
+            yolo,
             hold_id,
-            enforced_mode,
-            cancelled: std::sync::Arc::clone(&cancelled),
-            source: None,
-        };
-        check_setup_stop(&mut mac, watch).map(SetupStop::Reason)
+            started_token: admitted.baseline.token,
+            started_seq: admitted.baseline.seq,
+            started_untapped: admitted.baseline.untapped,
+        },
+        switched_to: None,
     };
-    let release_early = |is_cancelled: bool| -> bool {
-        if is_cancelled {
-            if let Some(id) = hold_id {
-                crate::mac::armed_hold::finish_id(id, None, false);
-            }
-            return false;
+    if let Err(done) = borrow.prepare(admitted.wanted.as_ref(), wake) {
+        return done;
+    }
+    Ok(borrow.type_and_hand_back(keys))
+}
+
+/// One `type_keys` call from the hold to the hand-back: what it must give
+/// back, and how it learns that it must stop.
+struct Borrow {
+    target: WindowTarget,
+    hold_id: Option<u64>,
+    enforced_mode: Option<agent_screen_model::autonomy::Mode>,
+    cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    clock: Instant,
+    /// The user's front app and windows, to give back.
+    saved: SavedFront,
+    watch: Watch,
+    /// The input source the borrow switched to, with the one to restore.
+    switched_to: Option<(Source, String)>,
+}
+
+impl Borrow {
+    fn mac(&self, source: Option<CFRetained<CGEventSource>>) -> Mac {
+        Mac {
+            clock: self.clock,
+            target: self.target,
+            hold_id: self.hold_id,
+            enforced_mode: self.enforced_mode,
+            cancelled: std::sync::Arc::clone(&self.cancelled),
+            source,
         }
-        let confirmed = handback_confirmed_now(saved, target);
-        if let Some(id) = hold_id {
-            finish_borrow_hold(id, confirmed, saved, target)
-        } else {
-            confirmed
-        }
-    };
-    if let Some(why) = setup_stop() {
-        let confirmed = release_early(matches!(why, SetupStop::Cancelled));
-        return Ok(BorrowOutcome {
-            typed: why.into_typed(),
-            restored: confirmed,
-        });
     }
 
-    // The source first: switching in the agent's app would commit what its
-    // input method still holds from the last call.
-    let switched_to = if let Some(wanted) = &wanted {
-        match switch_source_if(wanted, &|| setup_stop().is_none()) {
-            SourceSwitch::Cancelled => {
-                let why = setup_stop().unwrap_or(SetupStop::Cancelled);
-                let confirmed = release_early(matches!(why, SetupStop::Cancelled));
-                return Ok(BorrowOutcome {
-                    typed: why.into_typed(),
-                    restored: confirmed,
-                });
-            }
-            SourceSwitch::Failed(reason) => {
-                let confirmed = release_early(false);
-                let suffix = unconfirmed_handback_suffix(confirmed);
-                return Err(format!("{reason}, so nothing was typed{suffix}"));
-            }
-            SourceSwitch::Unchanged => None,
-            SourceSwitch::Switched { before, wanted_id } => Some((before, wanted_id)),
+    fn setup_stop(&self) -> Option<SetupStop> {
+        if (self.cancelled)() {
+            return Some(SetupStop::Cancelled);
         }
-    } else {
-        None
-    };
-    let source_ref = || switched_to.as_ref().map(|(b, id)| (b, id.as_str()));
-    if let Some(why) = setup_stop() {
-        if let Some((before, wanted_id)) = source_ref() {
-            let _ = restore_source_if_still(before, wanted_id);
-        }
-        let confirmed = release_early(matches!(why, SetupStop::Cancelled));
-        return Ok(BorrowOutcome {
-            typed: why.into_typed(),
-            restored: confirmed,
-        });
+        check_setup_stop(&mut self.mac(None), self.watch).map(SetupStop::Reason)
     }
-    // The agent's app comes to the front, its window key, the pointer
-    // where it is.
-    let application = ax::application(target.pid);
-    HOLDING.store(target.pid, Ordering::Relaxed);
-    crate::mac::catch::note_ours(target.pid);
-    if ax::set_attribute_if(&application, "AXFrontmost", CFBoolean::new(true), || {
-        setup_stop().is_none()
-    })
-    .is_none()
-        && let Some(why) = setup_stop()
-    {
-        HOLDING.store(0, Ordering::Relaxed);
-        if let Some((before, wanted_id)) = source_ref() {
-            let _ = restore_source_if_still(before, wanted_id);
-        }
-        let confirmed = release_early(matches!(why, SetupStop::Cancelled));
-        return Ok(BorrowOutcome {
-            typed: why.into_typed(),
-            restored: confirmed,
-        });
-    }
-    if !ax::make_main_if(target, || setup_stop().is_none())
-        && let Some(why) = setup_stop()
-    {
-        let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-        return Ok(BorrowOutcome {
-            typed: why.into_typed(),
-            restored,
-        });
-    }
-    // Keys go to whichever app and window have keyboard focus. Wait for the
-    // app to take global focus first, run `wake()` (with live stop/hold
-    // cancellation) so windows that need a titlebar click to become key (file
-    // panels, background windows, windows returning from a prior hand-back)
-    // can become key, then require the exact target window (both PID and
-    // window) to own focus before sending any key.
-    let wake_cancelled = std::sync::Arc::clone(&cancelled);
-    let wake_stop: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+
+    /// The stop check the target's wake click runs with.
+    fn wake_stop(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        let (clock, target, hold_id) = (self.clock, self.target, self.hold_id);
+        let (enforced_mode, watch) = (self.enforced_mode, self.watch);
+        let cancelled = std::sync::Arc::clone(&self.cancelled);
         std::sync::Arc::new(move || {
-            if wake_cancelled() {
+            if cancelled() {
                 return true;
             }
             let mut mac = Mac {
@@ -500,152 +468,259 @@ pub fn type_keys(
                 target,
                 hold_id,
                 enforced_mode,
-                cancelled: std::sync::Arc::clone(&wake_cancelled),
+                cancelled: std::sync::Arc::clone(&cancelled),
                 source: None,
             };
             check_setup_stop(&mut mac, watch).is_some()
-        });
-    let asked = Instant::now();
-    match acquire_target_focus_with(
-        || ax::focused_app_pid() == Some(target.pid),
-        || wake(std::sync::Arc::clone(&wake_stop)),
-        || {
-            target_focused_with(
-                ax::focused_app_pid,
-                || ax::focused_window_id(target.pid),
-                target.pid,
-                target.window_id,
-            )
-        },
-        || {
-            if setup_stop().is_none() && ax::focused_app_pid() == Some(target.pid) {
-                let _ = ax::make_main_if(target, || setup_stop().is_none());
-            }
-        },
-        setup_stop,
-        thread::sleep,
-        || asked.elapsed(),
-    ) {
-        FocusWait::Focused => {}
-        FocusWait::Cancelled => {
-            let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-            return Ok(BorrowOutcome {
-                typed: Typed::Cancelled(0),
-                restored,
-            });
-        }
-        FocusWait::Stopped(why) => {
-            let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-            return Ok(BorrowOutcome {
-                typed: Typed::stopped(why, 0),
-                restored,
-            });
-        }
-        FocusWait::TimedOut => {
-            let holder = ax::focused_app_pid();
-            let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-            if cancelled() {
-                return Ok(BorrowOutcome {
-                    typed: Typed::Cancelled(0),
-                    restored,
-                });
-            }
-            let suffix = unconfirmed_handback_suffix(restored);
-            let why_holder = if holder == Some(target.pid) {
-                "another window of the same app keeps keyboard focus".to_string()
-            } else {
-                format!(
-                    "{} keeps it",
-                    holder
-                        .and_then(app::name)
-                        .unwrap_or_else(|| "another app".into())
-                )
-            };
-            return Err(format!(
-                "the window couldn't take keyboard focus: {why_holder}, so nothing was typed{suffix}"
-            ));
+        })
+    }
+
+    fn source_ref(&self) -> Option<(&Source, &str)> {
+        self.switched_to.as_ref().map(|(b, id)| (b, id.as_str()))
+    }
+
+    fn restore_source(&self) {
+        if let Some((before, wanted_id)) = self.source_ref() {
+            restore_source_if_still(before, wanted_id);
         }
     }
-    // A source just selected takes the app's keys only once the input
-    // method has set up there: until then, a first letter goes in raw.
-    if let Some((_, id)) = switched_to.as_ref() {
+
+    /// Give back the user's front app and windows, and the source.
+    fn give_back(&self) -> bool {
+        give_back(
+            self.saved,
+            self.target,
+            self.source_ref(),
+            self.hold_id,
+            &self.cancelled,
+        )
+    }
+
+    /// The borrow ends with `typed` after the hand-back.
+    fn ended(&self, typed: Typed) -> BorrowOutcome {
+        BorrowOutcome {
+            typed,
+            restored: self.give_back(),
+        }
+    }
+
+    /// Release the hold, and the front if it is confirmed back, before
+    /// anything of the user's moved.
+    fn release_early(&self, is_cancelled: bool) -> bool {
+        if is_cancelled {
+            if let Some(id) = self.hold_id {
+                crate::mac::armed_hold::finish_id(id, None, false);
+            }
+            return false;
+        }
+        let confirmed = handback_confirmed_now(self.saved, self.target);
+        if let Some(id) = self.hold_id {
+            finish_borrow_hold(id, confirmed, self.saved, self.target)
+        } else {
+            confirmed
+        }
+    }
+
+    /// The borrow ends at `why` before anything of the user's moved.
+    fn stopped_early(&self, why: SetupStop) -> BorrowOutcome {
+        let confirmed = self.release_early(matches!(why, SetupStop::Cancelled));
+        BorrowOutcome {
+            typed: why.into_typed(),
+            restored: confirmed,
+        }
+    }
+
+    /// Switch the source, bring the target's window forward and key, and wait
+    /// until it, and the source, have taken the keys. `Err` ends the borrow.
+    fn prepare(
+        &mut self,
+        wanted: Option<&Source>,
+        wake: impl FnOnce(std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
+    ) -> Result<(), Early> {
+        if let Some(why) = self.setup_stop() {
+            return Err(Ok(self.stopped_early(why)));
+        }
+        self.switch_source(wanted)?;
+        if let Some(why) = self.setup_stop() {
+            self.restore_source();
+            return Err(Ok(self.stopped_early(why)));
+        }
+        self.front_target()?;
+        self.wait_for_focus(wake)?;
+        self.wait_for_source()?;
+        if let Some(why) = sleep_watching(Duration::from_millis(100), || self.setup_stop()) {
+            return Err(Ok(self.ended(why.into_typed())));
+        }
+        Ok(())
+    }
+
+    /// The source first: switching in the agent's app would commit what its
+    /// input method still holds from the last call.
+    fn switch_source(&mut self, wanted: Option<&Source>) -> Result<(), Early> {
+        let Some(wanted) = wanted else {
+            return Ok(());
+        };
+        self.switched_to = match switch_source_if(wanted, &|| self.setup_stop().is_none()) {
+            SourceSwitch::Cancelled => {
+                let why = self.setup_stop().unwrap_or(SetupStop::Cancelled);
+                return Err(Ok(self.stopped_early(why)));
+            }
+            SourceSwitch::Failed(reason) => {
+                let confirmed = self.release_early(false);
+                let suffix = unconfirmed_handback_suffix(confirmed);
+                return Err(Err(format!("{reason}, so nothing was typed{suffix}")));
+            }
+            SourceSwitch::Unchanged => None,
+            SourceSwitch::Switched { before, wanted_id } => Some((before, wanted_id)),
+        };
+        Ok(())
+    }
+
+    /// The agent's app comes to the front, its window key, the pointer
+    /// where it is.
+    fn front_target(&self) -> Result<(), Early> {
+        let target = self.target;
+        let application = ax::application(target.pid);
+        HOLDING.store(target.pid, Ordering::Relaxed);
+        crate::mac::catch::note_ours(target.pid);
+        if ax::set_attribute_if(&application, "AXFrontmost", CFBoolean::new(true), || {
+            self.setup_stop().is_none()
+        })
+        .is_none()
+            && let Some(why) = self.setup_stop()
+        {
+            HOLDING.store(0, Ordering::Relaxed);
+            self.restore_source();
+            return Err(Ok(self.stopped_early(why)));
+        }
+        if !ax::make_main_if(target, || self.setup_stop().is_none())
+            && let Some(why) = self.setup_stop()
+        {
+            return Err(Ok(self.ended(why.into_typed())));
+        }
+        Ok(())
+    }
+
+    /// Keys go to whichever app and window have keyboard focus. Wait for the
+    /// app to take global focus first, run `wake()` (with live stop/hold
+    /// cancellation) so windows that need a titlebar click to become key (file
+    /// panels, background windows, windows returning from a prior hand-back)
+    /// can become key, then require the exact target window (both PID and
+    /// window) to own focus before sending any key.
+    fn wait_for_focus(
+        &self,
+        wake: impl FnOnce(std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
+    ) -> Result<(), Early> {
+        let target = self.target;
+        let wake_stop = self.wake_stop();
+        let asked = Instant::now();
+        match acquire_target_focus_with(
+            || ax::focused_app_pid() == Some(target.pid),
+            || wake(std::sync::Arc::clone(&wake_stop)),
+            || {
+                target_focused_with(
+                    ax::focused_app_pid,
+                    || ax::focused_window_id(target.pid),
+                    target.pid,
+                    target.window_id,
+                )
+            },
+            || {
+                if self.setup_stop().is_none() && ax::focused_app_pid() == Some(target.pid) {
+                    let _ = ax::make_main_if(target, || self.setup_stop().is_none());
+                }
+            },
+            || self.setup_stop(),
+            thread::sleep,
+            || asked.elapsed(),
+        ) {
+            FocusWait::Focused => Ok(()),
+            FocusWait::Cancelled => Err(Ok(self.ended(Typed::Cancelled(0)))),
+            FocusWait::Stopped(why) => Err(Ok(self.ended(Typed::stopped(why, 0)))),
+            FocusWait::TimedOut => {
+                let holder = ax::focused_app_pid();
+                let restored = self.give_back();
+                if (self.cancelled)() {
+                    return Err(Ok(BorrowOutcome {
+                        typed: Typed::Cancelled(0),
+                        restored,
+                    }));
+                }
+                let suffix = unconfirmed_handback_suffix(restored);
+                let why_holder = if holder == Some(target.pid) {
+                    "another window of the same app keeps keyboard focus".to_string()
+                } else {
+                    format!(
+                        "{} keeps it",
+                        holder
+                            .and_then(app::name)
+                            .unwrap_or_else(|| "another app".into())
+                    )
+                };
+                Err(Err(format!(
+                    "the window couldn't take keyboard focus: {why_holder}, so nothing was typed{suffix}"
+                )))
+            }
+        }
+    }
+
+    /// A source just selected takes the app's keys only once the input
+    /// method has set up there: until then, a first letter goes in raw.
+    fn wait_for_source(&self) -> Result<(), Early> {
+        let Some((_, id)) = self.switched_to.as_ref() else {
+            return Ok(());
+        };
         let asked = Instant::now();
         match wait_for_source_with(
             || current_source_id().as_deref() == Some(id.as_str()),
-            setup_stop,
+            || self.setup_stop(),
             thread::sleep,
             || asked.elapsed(),
         ) {
             SourceWait::Ready => {}
-            SourceWait::Cancelled => {
-                let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-                return Ok(BorrowOutcome {
-                    typed: Typed::Cancelled(0),
-                    restored,
-                });
-            }
-            SourceWait::Stopped(why) => {
-                let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-                return Ok(BorrowOutcome {
-                    typed: Typed::stopped(why, 0),
-                    restored,
-                });
-            }
+            SourceWait::Cancelled => return Err(Ok(self.ended(Typed::Cancelled(0)))),
+            SourceWait::Stopped(why) => return Err(Ok(self.ended(Typed::stopped(why, 0)))),
             SourceWait::TimedOut => {
-                let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-                if cancelled() {
-                    return Ok(BorrowOutcome {
+                let restored = self.give_back();
+                if (self.cancelled)() {
+                    return Err(Ok(BorrowOutcome {
                         typed: Typed::Cancelled(0),
                         restored,
-                    });
+                    }));
                 }
                 let suffix = unconfirmed_handback_suffix(restored);
-                return Err(format!(
+                return Err(Err(format!(
                     "macOS didn't switch to input source {id} within 1 s, so nothing was typed{suffix}"
-                ));
+                )));
             }
         }
-        if let Some(why) = sleep_watching(Duration::from_millis(250), setup_stop) {
-            let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-            return Ok(BorrowOutcome {
-                typed: why.into_typed(),
-                restored,
-            });
+        match sleep_watching(Duration::from_millis(250), || self.setup_stop()) {
+            Some(why) => Err(Ok(self.ended(why.into_typed()))),
+            None => Ok(()),
         }
     }
-    if let Some(why) = sleep_watching(Duration::from_millis(100), setup_stop) {
-        let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-        return Ok(BorrowOutcome {
-            typed: why.into_typed(),
-            restored,
-        });
-    }
-    let typed = send_keys(
-        &mut Mac {
-            clock,
-            target,
-            hold_id,
-            enforced_mode,
-            cancelled: std::sync::Arc::clone(&cancelled),
-            source: CGEventSource::new(CGEventSourceStateID::Private),
-        },
-        keys,
-        watch,
-    );
-    if typed == Typed::All && !cancelled() {
-        let _ = sleep_watching(Duration::from_millis(100), || {
-            cancelled().then_some(SetupStop::Cancelled)
-        });
-    }
 
-    let restored = give_back(saved, target, source_ref(), hold_id, &cancelled);
-    log::info!(
-        "typed {} of {} keys through the input method into pid {} window {} ({typed:?}); front app back to {:?} (confirmed={restored})",
-        typed.sent(keys.len()),
-        keys.len(),
-        target.pid,
-        target.window_id,
-        saved.pid
-    );
-    Ok(BorrowOutcome { typed, restored })
+    /// Send the keys, then give the user's front app and windows back.
+    fn type_and_hand_back(&self, keys: &[KeyChord]) -> BorrowOutcome {
+        let typed = send_keys(
+            &mut self.mac(CGEventSource::new(CGEventSourceStateID::Private)),
+            keys,
+            self.watch,
+        );
+        if typed == Typed::All && !(self.cancelled)() {
+            let _ = sleep_watching(Duration::from_millis(100), || {
+                (self.cancelled)().then_some(SetupStop::Cancelled)
+            });
+        }
+        let restored = self.give_back();
+        log::info!(
+            "typed {} of {} keys through the input method into pid {} window {} ({typed:?}); front app back to {:?} (confirmed={restored})",
+            typed.sent(keys.len()),
+            keys.len(),
+            self.target.pid,
+            self.target.window_id,
+            self.saved.pid
+        );
+        BorrowOutcome { typed, restored }
+    }
 }

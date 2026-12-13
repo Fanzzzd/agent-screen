@@ -143,11 +143,19 @@ pub(super) fn dropped_keys_from(dropped: &VecDeque<Held>) -> Vec<DroppedKey> {
         .collect()
 }
 
+/// Which of the Give menu's presses a release closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MenuClear {
+    Any,
+    Only(PressedButton),
+}
+
 /// All release side effects collected under `STATE.borrow_mut()` and executed
 /// only after the borrow ends.
 pub(super) struct ReleasePlan<F> {
     pub(super) had_mouse: bool,
-    pub(super) clear_menu: Option<Option<PressedButton>>,
+    /// Which of the Give menu's presses to close: `Some(None)` is any.
+    pub(super) clear_menu: Option<MenuClear>,
     pub(super) mouse_up: Option<PendingMouseUp<F>>,
     pub(super) key_ups: Vec<(u32, F, u16, u64)>,
     pub(super) flags_changed: Option<(F, u16)>,
@@ -207,7 +215,7 @@ pub(super) fn plan_release_mouse_matching<F: Clone>(
         report_input_with(s, |d, held| plan.notify = Some((d, held)));
     }
     plan.had_mouse = true;
-    plan.clear_menu = Some(only_button);
+    plan.clear_menu = Some(only_button.map_or(MenuClear::Any, MenuClear::Only));
     plan.mouse_up = at
         .zip(s.display.clone())
         .map(|(at, (display, forwarder))| PendingMouseUp {
@@ -301,8 +309,11 @@ pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
         forwarder.flags_changed(code, modifiers_now());
     }
     drop(plan.after);
-    if let Some(only_button) = plan.clear_menu {
-        clear_menu_press_matching(only_button);
+    if let Some(clear) = plan.clear_menu {
+        clear_menu_press_matching(match clear {
+            MenuClear::Any => None,
+            MenuClear::Only(button) => Some(button),
+        });
     }
 }
 
@@ -420,7 +431,10 @@ fn release_lost_press_inner(
 ) {
     let outcome = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
-            let current = PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch;
+            let current = PRIVATE_GATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .epoch;
             if current != epoch {
                 return Ok(None);
             }
@@ -435,7 +449,7 @@ fn release_lost_press_inner(
     });
     let Ok(matched) = outcome else {
         native::main_async(move || {
-            release_lost_press_inner(epoch, only_button, skip_current_epoch_press)
+            release_lost_press_inner(epoch, only_button, skip_current_epoch_press);
         });
         return;
     };

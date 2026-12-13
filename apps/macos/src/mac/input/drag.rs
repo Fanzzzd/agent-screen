@@ -12,9 +12,9 @@ pub(super) fn held(target: WindowTarget, at: (f64, f64)) -> Option<Grab> {
     let host = crate::mac::ax::host_window_target(target);
     let watch = agent_screen_model::viewer_press::press_watch_target(target, host);
     let window = crate::mac::windows::find(watch.window_id)?;
-    let display = crate::mac::cg::active_displays()
+    let display = cg::active_displays()
         .into_iter()
-        .find(|&id| crate::mac::cg::display_bounds(id).contains(at))?;
+        .find(|&id| cg::display_bounds(id).contains(at))?;
     Grab::held(watch, window.bounds, at, display)
 }
 
@@ -74,7 +74,7 @@ impl Drop for ViewerDragGuard {
     }
 }
 
-pub fn viewer_watching_window(window_id: u32) -> bool {
+pub(crate) fn viewer_watching_window(window_id: u32) -> bool {
     viewer_watching_window_at(window_id, Instant::now())
 }
 
@@ -132,12 +132,12 @@ pub(super) fn keep_on_display(press: Grab, at: (f64, f64), drag_moved: bool) {
 /// window, which refuses at the press and the release. The drag's own
 /// image, which moves with the pointer, isn't a change.
 #[derive(Default)]
-pub struct DragSight;
+pub(crate) struct DragSight;
 
 pub(super) type PanelKey = (WindowTarget, i64, Rect);
 
 /// The windows under a drag at one moment, from `DragSight::look`.
-pub struct DragScene {
+pub(crate) struct DragScene {
     pub(super) hits: Vec<Hit>,
     frames: Vec<(u32, Rect)>,
     pub(super) source: WindowTarget,
@@ -150,9 +150,15 @@ impl DragSight {
     /// and `drop` are the windows the drag starts and ends in on `area`.
     /// Always reads `cg::remote_panels()` live so a hosted view swapped behind
     /// an unmoved host window can never bypass live Protected App checks.
-    pub fn look(&self, source: WindowTarget, drop: WindowTarget, area: Rect) -> DragScene {
-        let menu = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey) as i64;
-        let status = CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey) as i64;
+    #[expect(
+        clippy::unused_self,
+        reason = "callers hold a DragSight to read scenes through; the reads keep no state"
+    )]
+    pub(crate) fn look(&self, source: WindowTarget, drop: WindowTarget, area: Rect) -> DragScene {
+        let menu = i64::from(CGWindowLevelForKey(
+            CGWindowLevelKey::MainMenuWindowLevelKey,
+        ));
+        let status = i64::from(CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey));
         // Only windows a press can reach are read in full: the menu bar
         // strips and status items, most of the list, are sorted out first.
         let on_screen = cg::on_screen_where(|_, layer, _| {
@@ -164,7 +170,9 @@ impl DragSight {
             .collect();
         let mut hits = reachable(on_screen, menu, status);
         let panels = cg::remote_panels();
-        let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+        let popup_menu = i64::from(CGWindowLevelForKey(
+            CGWindowLevelKey::PopUpMenuWindowLevelKey,
+        ));
         mark_panels(&mut hits, &panels, popup_menu);
         DragScene {
             hits,
@@ -179,7 +187,7 @@ impl DragSight {
 impl DragScene {
     /// A window's frame, None when it isn't on screen as a window a press
     /// can reach.
-    pub fn frame(&self, window_id: u32) -> Option<Rect> {
+    pub(crate) fn frame(&self, window_id: u32) -> Option<Rect> {
         self.frames
             .iter()
             .find(|(id, _)| *id == window_id)
@@ -190,9 +198,13 @@ impl DragScene {
     /// drag's own image doesn't cover it, sheets and panels (levels 0..=8)
     /// count by their host window, and a pop-up menu the drag itself opened
     /// on `area` counts as `drop` (#205).
-    pub fn under(&self, at: (f64, f64)) -> Option<WindowTarget> {
-        let dragging = CGWindowLevelForKey(CGWindowLevelKey::DraggingWindowLevelKey) as i64;
-        let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    pub(crate) fn under(&self, at: (f64, f64)) -> Option<WindowTarget> {
+        let dragging = i64::from(CGWindowLevelForKey(
+            CGWindowLevelKey::DraggingWindowLevelKey,
+        ));
+        let popup_menu = i64::from(CGWindowLevelForKey(
+            CGWindowLevelKey::PopUpMenuWindowLevelKey,
+        ));
         resolve_drag_under(
             &self.hits,
             (self.source, self.drop),
@@ -207,8 +219,10 @@ impl DragScene {
     /// `at` (resolved at the exact point via `Hit::at` so popover arrows and
     /// borders map to their host while remote-view content maps to its hosted
     /// process), so execution can reject paths or endpoints over Protected Apps.
-    pub fn raw_hit_pids(&self, at: (f64, f64)) -> Option<(i32, i32)> {
-        let dragging = CGWindowLevelForKey(CGWindowLevelKey::DraggingWindowLevelKey) as i64;
+    pub(crate) fn raw_hit_pids(&self, at: (f64, f64)) -> Option<(i32, i32)> {
+        let dragging = i64::from(CGWindowLevelForKey(
+            CGWindowLevelKey::DraggingWindowLevelKey,
+        ));
         self.hits
             .iter()
             .filter(|h| !(h.layer == dragging && h.target.pid == self.source.pid))

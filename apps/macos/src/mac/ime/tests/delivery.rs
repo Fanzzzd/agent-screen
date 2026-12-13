@@ -329,7 +329,7 @@ fn user_touch_arriving_during_observer_token_check_stops_next_key() {
         fn secure_input(&mut self) -> bool {
             false
         }
-        fn post(&mut self, _: &KeyChord, _: bool) {
+        fn post(&mut self, _: KeyChord, _: bool) {
             self.posts += 1;
         }
         fn sleep(&mut self, _: Duration) {}
@@ -418,7 +418,7 @@ fn stop_during_prepare_post_halts_before_posting_key_down() {
             self.stopped = true;
             0.0
         }
-        fn post(&mut self, _chord: &KeyChord, _down: bool) {
+        fn post(&mut self, _chord: KeyChord, _down: bool) {
             self.posted += 1;
         }
         fn sleep(&mut self, _time: Duration) {}
@@ -429,7 +429,7 @@ fn stop_during_prepare_post_halts_before_posting_key_down() {
     };
     let keys = vec![KeyChord {
         code: 0,
-        modifiers: Default::default(),
+        modifiers: crate::keychord::Modifiers::default(),
     }];
     let watch = Watch {
         yolo: false,
@@ -495,14 +495,14 @@ fn takeover_and_atomic_hold_loss_stop_before_posting_key_down() {
         fn secure_input(&mut self) -> bool {
             false
         }
-        fn post(&mut self, _chord: &KeyChord, _down: bool) {
+        fn post(&mut self, _chord: KeyChord, _down: bool) {
             self.posted += 1;
         }
         fn sleep(&mut self, _time: Duration) {}
     }
     let keys = vec![KeyChord {
         code: 0,
-        modifiers: Default::default(),
+        modifiers: crate::keychord::Modifiers::default(),
     }];
     let yolo_watch = Watch {
         yolo: true,

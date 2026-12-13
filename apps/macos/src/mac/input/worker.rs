@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Gesture {
     pub(super) target: WindowTarget,
     pub(super) group: i64,
-    /// Pressed by an agent's left_mouse_down, which holds it across calls.
+    /// Pressed by an agent's `left_mouse_down`, which holds it across calls.
     pub(super) agent: bool,
     /// Where the pointer last was in this gesture.
     pub(super) at: (f64, f64),
@@ -23,6 +23,10 @@ pub(super) struct Gesture {
     pub(super) moved: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is set by its own gesture step and read by the next"
+)]
 pub(super) struct Worker {
     pub(super) source: Option<CFRetained<CGEventSource>>,
     pub(super) focused: Option<WindowTarget>,
@@ -85,7 +89,7 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn new() -> Self {
-        Worker {
+        Self {
             source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
             focused: None,
             focused_at: 0,
@@ -111,7 +115,7 @@ impl Worker {
             closed: false,
             front_took: None,
             moved: false,
-            seed: std::process::id() as u64 ^ 0x9e37_79b9_7f4a_7c15,
+            seed: u64::from(std::process::id()) ^ 0x9e37_79b9_7f4a_7c15,
             last_key: None,
         }
     }
@@ -122,7 +126,8 @@ impl Worker {
         self.seed ^= self.seed << 13;
         self.seed ^= self.seed >> 7;
         self.seed ^= self.seed << 17;
-        (self.seed % (i32::MAX as u64 - 1)) as i64 + 1
+        let range = u64::from(i32::MAX.unsigned_abs()) - 1;
+        i64::try_from(self.seed % range).unwrap_or(0) + 1
     }
 
     #[expect(
@@ -168,9 +173,11 @@ impl Worker {
             button.cg(),
         )?;
         CGEvent::set_flags(Some(&event), flags);
+        // SAFETY: `event` is a live CGEvent owned here; the fields and values are
+        // plain integers, and the native side checks SkyLight's symbols.
         unsafe {
             SSEventSetIntegerField(&event, 1, click_state); // kCGMouseEventClickState
-            SSEventSetIntegerField(&event, 3, button.cg().0 as i64); // kCGMouseEventButtonNumber
+            SSEventSetIntegerField(&event, 3, i64::from(button.cg().0)); // kCGMouseEventButtonNumber
             SSEventSetIntegerField(&event, 7, 3); // kCGMouseEventSubtype: touch
             if group != 0 {
                 SSEventSetIntegerField(&event, 58, group); // click group: coalesces one gesture

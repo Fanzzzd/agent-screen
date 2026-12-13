@@ -25,10 +25,12 @@ pub(super) struct SavedFront {
 
 pub(super) fn save_front() -> SavedFront {
     let pid = app::frontmost_pid();
-    let theirs = pid.filter(|&p| p != std::process::id() as i32);
+    let theirs = pid.filter(|&p| p != crate::mac::input::own_pid());
     let window = theirs.and_then(ax::focused_window_id);
     let main = theirs.and_then(|p| {
         let app = ax::application(p);
+        // SAFETY: `app` is a live AX application element; the call only sets a
+        // timeout on it.
         unsafe { app.set_messaging_timeout(0.1) };
         ax::window_id(&*ax::element_attribute(&app, "AXMainWindow")?)
     });
@@ -115,7 +117,7 @@ pub(super) fn finish_borrow_hold(
 }
 
 pub(super) fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) -> bool {
-    let our_pid = std::process::id() as i32;
+    let our_pid = crate::mac::input::own_pid();
     let (front_now, focused_app_now, focused_window_now) = read_handback_focus_with(
         saved.pid,
         our_pid,
@@ -304,15 +306,78 @@ pub(super) fn give_back(
     hold_id: Option<u64>,
     cancelled: &std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> bool {
-    let our_pid = std::process::id() as i32;
-    let before_restore = app::frontmost_pid();
-    let returned_at = std::cell::Cell::new(None);
-    // Keep hand-back focus writes strictly inside the armed hold's 3 s limit
-    // (`MAX_HOLD_MS`). Once the watchdog expires the hold back to `Idle` (or
-    // tap fails), `HoldBudget::Ended` returns `None` so hand-back never invents
-    // a fresh AX/activation budget after releasing the user's input.
-    let hold_deadline = |margin_ms: u64, fallback: Duration| -> Option<Instant> {
-        let Some(id) = hold_id else {
+    let our_pid = crate::mac::input::own_pid();
+    let hand = HandBack {
+        saved,
+        target,
+        hold_id,
+        cancelled,
+        our_pid,
+        before_restore: app::frontmost_pid(),
+        returned_at: std::cell::Cell::new(None),
+        focus_reader: std::cell::RefCell::new(BoundedOp::new(Box::new(move || {
+            read_handback_focus_with(
+                saved.pid,
+                our_pid,
+                ax::focused_window_id,
+                app::frontmost_pid,
+                ax::focused_app_pid,
+            )
+        }))),
+    };
+    let confirmed = complete_handback_with(
+        saved,
+        target,
+        hold_id.is_some(),
+        |front, _, _| hand.restore_windows(front),
+        |front| hand.bring_front(front),
+        |_front, _want| hand.wait_for_focus_back(),
+        || HOLDING.store(0, Ordering::Relaxed),
+        || {
+            if let Some((before, wanted_id)) = source {
+                let _ = restore_source_if_still(before, wanted_id);
+            }
+        },
+        |_pid| hand.read_focus(),
+        |confirmed| hand.finish_hold(confirmed),
+    );
+    if !confirmed && !hand.cancelled() {
+        log::warn!(
+            "ime: hand-back couldn't confirm saved front {saved:?} for target {target:?}; held key downs dropped if armed"
+        );
+    }
+    confirmed
+}
+
+/// The front app, the focused app and the focused window, as one read.
+type FocusRead = (Option<i32>, Option<i32>, Option<u32>);
+
+/// One hand-back of the user's front app and windows, and the hold's budget
+/// it must keep inside.
+struct HandBack<'a> {
+    saved: SavedFront,
+    target: WindowTarget,
+    hold_id: Option<u64>,
+    cancelled: &'a std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    our_pid: i32,
+    /// The front app when the hand-back began.
+    before_restore: Option<i32>,
+    /// When the user's app was last confirmed back in front.
+    returned_at: std::cell::Cell<Option<Instant>>,
+    focus_reader: std::cell::RefCell<BoundedOp<FocusRead, Box<dyn FnMut() -> FocusRead + Send>>>,
+}
+
+impl HandBack<'_> {
+    fn cancelled(&self) -> bool {
+        (self.cancelled)()
+    }
+
+    /// Keep hand-back focus writes strictly inside the armed hold's 3 s limit
+    /// (`MAX_HOLD_MS`). Once the watchdog expires the hold back to `Idle` (or
+    /// tap fails), `HoldBudget::Ended` returns `None` so hand-back never
+    /// invents a fresh AX/activation budget after releasing the user's input.
+    fn hold_deadline(&self, margin_ms: u64, fallback: Duration) -> Option<Instant> {
+        let Some(id) = self.hold_id else {
             return Some(Instant::now() + fallback);
         };
         match crate::mac::armed_hold::hold_budget(id) {
@@ -323,224 +388,201 @@ pub(super) fn give_back(
             ),
             crate::mac::armed_hold::HoldBudget::Ended => None,
         }
-    };
-    let focus_reader = std::cell::RefCell::new(BoundedOp::new(move || {
-        read_handback_focus_with(
-            saved.pid,
-            our_pid,
-            ax::focused_window_id,
-            app::frontmost_pid,
-            ax::focused_app_pid,
-        )
-    }));
-    let confirmed = complete_handback_with(
-        saved,
-        target,
-        hold_id.is_some(),
-        |front, saved, target| {
-            if cancelled() {
-                return;
-            }
-            if let Some(ax_deadline) = hold_deadline(300, Duration::from_millis(400))
-                && restore_allowed(hold_id, ax_deadline)
-                && front != our_pid
-            {
-                // Non-blocking WindowServer focus restore first when we
-                // know the user's window (or non-blocking
-                // NSRunningApplication activation when the window is
-                // unknown or `give_front` didn't switch apps), registering
-                // `catch::note_ours` BEFORE checking `restore_allowed`
-                // inside `give_front_if`/`activate_if`.
-                if let Some(win) = saved
-                    .window
-                    .filter(|&w| front != target.pid || w != target.window_id)
-                {
-                    let _ = crate::mac::input::give_front_if(front, win, || {
-                        !cancelled() && restore_allowed(hold_id, ax_deadline)
-                    });
-                }
-                if !cancelled() && front != target.pid && app::frontmost_pid() != Some(front) {
-                    let _ = app::activate_if(front, || {
-                        !cancelled() && restore_allowed(hold_id, ax_deadline)
-                    });
-                }
-                if !cancelled() && restore_allowed(hold_id, ax_deadline) {
-                    let cancel_worker = std::sync::Arc::clone(cancelled);
-                    let mut restorer = BoundedOp::new(move || {
-                        restore_saved_windows(
-                            front,
-                            saved,
-                            target,
-                            ax_deadline,
-                            hold_id,
-                            &*cancel_worker,
-                        )
-                    });
-                    let _ = restorer.run_until(ax_deadline);
-                }
-            }
-            // If the hold already expired BEFORE entering OR expired DURING
-            // normal restoration above (including when `front == our_pid`
-            // deferred activation to the next step), run emergency non-blocking
-            // hand-off while the agent app still owns frontmost focus.
-            if !cancelled()
-                && hold_id.is_some()
-                && hold_deadline(300, Duration::from_millis(400))
-                    .is_none_or(|dl| !restore_allowed(hold_id, dl))
-            {
-                emergency_handback(front, saved, target, &**cancelled);
-            }
-        },
-        |front| {
-            if cancelled() {
-                return;
-            }
-            if front != target.pid || app::frontmost_pid() != Some(front) {
-                if let Some(dl) = hold_deadline(250, Duration::from_secs(1))
-                    && restore_allowed(hold_id, dl)
-                {
-                    return_front_before(front, dl, hold_id, cancelled);
-                    if app::frontmost_pid() == Some(front) {
-                        returned_at.set(Some(Instant::now()));
-                    }
-                }
-                // If hold expired before or during `return_front_before`
-                // (including when Agent Screen itself was `front`), fall
-                // through to emergency hand-off instead of stranding the agent
-                // app in front.
-                if !cancelled()
-                    && hold_id.is_some()
-                    && app::frontmost_pid() == Some(target.pid)
-                    && hold_deadline(250, Duration::from_secs(1))
-                        .is_none_or(|dl| !restore_allowed(hold_id, dl))
-                {
-                    emergency_handback(front, saved, target, &**cancelled);
-                }
-            }
-        },
-        |_front, _want| {
-            if cancelled() {
-                return;
-            }
-            let start = Instant::now();
-            let ready = wait_for_handback_with(
-                saved,
-                target,
-                || {
-                    if cancelled() {
-                        return (None, None, None);
-                    }
-                    let Some(dl) = hold_deadline(200, Duration::from_millis(500)) else {
-                        return (None, None, None);
-                    };
-                    focus_reader
-                        .borrow_mut()
-                        .run_until(dl)
-                        .unwrap_or((None, None, None))
-                },
-                || {
-                    if !cancelled()
-                        && let Some(dl) = hold_deadline(200, Duration::from_millis(500))
-                        && restore_allowed(hold_id, dl)
-                        && let Some(front) = saved.pid.filter(|&p| p != our_pid)
-                    {
-                        if let Some(win) = saved
-                            .window
-                            .filter(|&w| front != target.pid || w != target.window_id)
-                        {
-                            let _ = crate::mac::input::give_front_if(front, win, || {
-                                !cancelled() && restore_allowed(hold_id, dl)
-                            });
-                        }
-                        if !cancelled()
-                            && front != target.pid
-                            && app::frontmost_pid() != Some(front)
-                        {
-                            let _ = app::activate_if(front, || {
-                                !cancelled() && restore_allowed(hold_id, dl)
-                            });
-                        }
-                    }
-                },
-                thread::sleep,
-                || {
-                    if cancelled() {
-                        return Duration::from_millis(500);
-                    }
-                    match hold_deadline(200, Duration::from_millis(500)) {
-                        Some(dl) if Instant::now() < dl => start.elapsed(),
-                        _ => Duration::from_millis(500),
-                    }
-                },
-            );
-            // If focus was still unconfirmed when the hold expired during the
-            // final wait, attempt non-blocking emergency handback before
-            // finishing so the agent app isn't left in front.
-            if !ready
-                && !cancelled()
-                && hold_id.is_some()
-                && let Some(front) = saved.pid
-                && hold_deadline(200, Duration::from_millis(500))
-                    .is_none_or(|dl| !restore_allowed(hold_id, dl))
-            {
-                emergency_handback(front, saved, target, &**cancelled);
-            }
-        },
-        || HOLDING.store(0, Ordering::Relaxed),
-        || {
-            if let Some((before, wanted_id)) = source {
-                let _ = restore_source_if_still(before, wanted_id);
-            }
-        },
-        |_pid| {
-            if cancelled() {
-                return (None, None, None);
-            }
-            if hold_id.is_some()
-                && let Some(at) = returned_at.get()
-                && before_restore != saved.pid
-                && let Some(dl) = hold_deadline(150, REPLAY_SETTLE)
-            {
-                let left = REPLAY_SETTLE
-                    .saturating_sub(at.elapsed())
-                    .min(dl.saturating_duration_since(Instant::now()));
-                if !left.is_zero() {
-                    let _ = sleep_watching(left, || cancelled().then_some(SetupStop::Cancelled));
-                }
-            }
-            if cancelled() {
-                return (None, None, None);
-            }
-            let Some(dl) = hold_deadline(100, Duration::from_millis(500)) else {
-                if let Some(front) = saved.pid {
-                    emergency_handback(front, saved, target, &**cancelled);
-                }
-                return (None, None, None);
-            };
-            focus_reader
-                .borrow_mut()
-                .run_until(dl)
-                .unwrap_or((None, None, None))
-        },
-        |confirmed| {
-            if let Some(id) = hold_id {
-                if cancelled() {
-                    crate::mac::armed_hold::finish_id(id, None, false);
-                    false
-                } else {
-                    finish_borrow_hold(id, confirmed, saved, target)
-                }
-            } else {
-                confirmed
-            }
-        },
-    );
-    if !confirmed && !cancelled() {
-        log::warn!(
-            "ime: hand-back couldn't confirm saved front {saved:?} for target {target:?}; held key downs dropped if armed"
-        );
     }
-    confirmed
+
+    /// Whether the hold's budget, less `margin_ms`, is already spent.
+    fn hold_spent(&self, margin_ms: u64, fallback: Duration) -> bool {
+        self.hold_deadline(margin_ms, fallback)
+            .is_none_or(|dl| !restore_allowed(self.hold_id, dl))
+    }
+
+    /// Non-blocking `WindowServer` focus restore first when we know the user's
+    /// window (or non-blocking `NSRunningApplication` activation when the
+    /// window is unknown or `give_front` didn't switch apps), registering
+    /// `catch::note_ours` BEFORE checking `restore_allowed` inside
+    /// `give_front_if`/`activate_if`.
+    fn put_front_back(&self, front: i32, deadline: Instant) {
+        let (target, hold_id) = (self.target, self.hold_id);
+        if let Some(win) = self
+            .saved
+            .window
+            .filter(|&w| front != target.pid || w != target.window_id)
+        {
+            let _ = crate::mac::input::give_front_if(front, win, || {
+                !self.cancelled() && restore_allowed(hold_id, deadline)
+            });
+        }
+        if !self.cancelled() && front != target.pid && app::frontmost_pid() != Some(front) {
+            let _ = app::activate_if(front, || {
+                !self.cancelled() && restore_allowed(hold_id, deadline)
+            });
+        }
+    }
+
+    fn restore_windows(&self, front: i32) {
+        if self.cancelled() {
+            return;
+        }
+        let (saved, target, hold_id) = (self.saved, self.target, self.hold_id);
+        if let Some(ax_deadline) = self.hold_deadline(300, Duration::from_millis(400))
+            && restore_allowed(hold_id, ax_deadline)
+            && front != self.our_pid
+        {
+            self.put_front_back(front, ax_deadline);
+            if !self.cancelled() && restore_allowed(hold_id, ax_deadline) {
+                let cancel_worker = std::sync::Arc::clone(self.cancelled);
+                let mut restorer = BoundedOp::new(move || {
+                    restore_saved_windows(
+                        front,
+                        saved,
+                        target,
+                        ax_deadline,
+                        hold_id,
+                        &*cancel_worker,
+                    );
+                });
+                let _ = restorer.run_until(ax_deadline);
+            }
+        }
+        // If the hold already expired BEFORE entering OR expired DURING
+        // normal restoration above (including when `front == our_pid`
+        // deferred activation to the next step), run emergency non-blocking
+        // hand-off while the agent app still owns frontmost focus.
+        if !self.cancelled()
+            && hold_id.is_some()
+            && self.hold_spent(300, Duration::from_millis(400))
+        {
+            emergency_handback(front, saved, target, &**self.cancelled);
+        }
+    }
+
+    fn bring_front(&self, front: i32) {
+        if self.cancelled() {
+            return;
+        }
+        let (saved, target, hold_id) = (self.saved, self.target, self.hold_id);
+        if front != target.pid || app::frontmost_pid() != Some(front) {
+            if let Some(dl) = self.hold_deadline(250, Duration::from_secs(1))
+                && restore_allowed(hold_id, dl)
+            {
+                return_front_before(front, dl, hold_id, self.cancelled);
+                if app::frontmost_pid() == Some(front) {
+                    self.returned_at.set(Some(Instant::now()));
+                }
+            }
+            // If hold expired before or during `return_front_before`
+            // (including when Agent Screen itself was `front`), fall
+            // through to emergency hand-off instead of stranding the agent
+            // app in front.
+            if !self.cancelled()
+                && hold_id.is_some()
+                && app::frontmost_pid() == Some(target.pid)
+                && self.hold_spent(250, Duration::from_secs(1))
+            {
+                emergency_handback(front, saved, target, &**self.cancelled);
+            }
+        }
+    }
+
+    fn wait_for_focus_back(&self) {
+        if self.cancelled() {
+            return;
+        }
+        let (saved, target, hold_id) = (self.saved, self.target, self.hold_id);
+        let start = Instant::now();
+        let ready = wait_for_handback_with(
+            saved,
+            target,
+            || {
+                if self.cancelled() {
+                    return (None, None, None);
+                }
+                let Some(dl) = self.hold_deadline(200, Duration::from_millis(500)) else {
+                    return (None, None, None);
+                };
+                self.focus_reader
+                    .borrow_mut()
+                    .run_until(dl)
+                    .unwrap_or((None, None, None))
+            },
+            || {
+                if !self.cancelled()
+                    && let Some(dl) = self.hold_deadline(200, Duration::from_millis(500))
+                    && restore_allowed(hold_id, dl)
+                    && let Some(front) = saved.pid.filter(|&p| p != self.our_pid)
+                {
+                    self.put_front_back(front, dl);
+                }
+            },
+            thread::sleep,
+            || {
+                if self.cancelled() {
+                    return Duration::from_millis(500);
+                }
+                match self.hold_deadline(200, Duration::from_millis(500)) {
+                    Some(dl) if Instant::now() < dl => start.elapsed(),
+                    _ => Duration::from_millis(500),
+                }
+            },
+        );
+        // If focus was still unconfirmed when the hold expired during the
+        // final wait, attempt non-blocking emergency handback before
+        // finishing so the agent app isn't left in front.
+        if !ready
+            && !self.cancelled()
+            && hold_id.is_some()
+            && let Some(front) = saved.pid
+            && self.hold_spent(200, Duration::from_millis(500))
+        {
+            emergency_handback(front, saved, target, &**self.cancelled);
+        }
+    }
+
+    /// The final read of the front and the focus, after the replay settles.
+    fn read_focus(&self) -> FocusRead {
+        let (saved, target) = (self.saved, self.target);
+        if self.cancelled() {
+            return (None, None, None);
+        }
+        if self.hold_id.is_some()
+            && let Some(at) = self.returned_at.get()
+            && self.before_restore != saved.pid
+            && let Some(dl) = self.hold_deadline(150, REPLAY_SETTLE)
+        {
+            let left = REPLAY_SETTLE
+                .saturating_sub(at.elapsed())
+                .min(dl.saturating_duration_since(Instant::now()));
+            if !left.is_zero() {
+                let _ = sleep_watching(left, || self.cancelled().then_some(SetupStop::Cancelled));
+            }
+        }
+        if self.cancelled() {
+            return (None, None, None);
+        }
+        let Some(dl) = self.hold_deadline(100, Duration::from_millis(500)) else {
+            if let Some(front) = saved.pid {
+                emergency_handback(front, saved, target, &**self.cancelled);
+            }
+            return (None, None, None);
+        };
+        self.focus_reader
+            .borrow_mut()
+            .run_until(dl)
+            .unwrap_or((None, None, None))
+    }
+
+    fn finish_hold(&self, confirmed: bool) -> bool {
+        if let Some(id) = self.hold_id {
+            if self.cancelled() {
+                crate::mac::armed_hold::finish_id(id, None, false);
+                false
+            } else {
+                finish_borrow_hold(id, confirmed, self.saved, self.target)
+            }
+        } else {
+            confirmed
+        }
+    }
 }
 
 /// Bring the user's app `front` back to the front strictly before `deadline`
@@ -595,9 +637,9 @@ fn return_front_before(
 /// Bring the user's app `front` back to the front, waiting up to 1 s, but
 /// stop waiting once `stop` says so, as when the user acts: then what they
 /// did stands. Some apps, Electron ones and
-/// Dia, take AXFrontmost and stay behind; NSRunningApplication brings
+/// Dia, take `AXFrontmost` and stay behind; `NSRunningApplication` brings
 /// those.
-pub fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
+pub(crate) fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
     if stop() {
         return;
     }

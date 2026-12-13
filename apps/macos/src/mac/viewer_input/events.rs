@@ -5,10 +5,13 @@ use super::ime_bridge::{
 use super::private_tap::{KeyHold, PRIVATE_GATE, event_button, is_release, menu_takes};
 use super::release::release_lost_press_matching;
 use super::secure_found;
-use super::{Down, Through, drop_list_hold, given_up, note_route, report_input, set_pressed};
+use super::{
+    Down, State, Through, drop_list_hold, given_up, note_route, report_input, set_pressed,
+};
 use super::{INJECTING, KEY_AT_PRESS, MARKED, REPLAYING, ROUTED, STATE, TAKE_KEY};
+use super::{window_at, window_number};
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
-use crate::mac::input::Button;
+use crate::mac::input::{Button, Forwarder};
 use crate::mac::native::Native;
 use crate::mac::{cg, click_diagnostics as diagnostics, menubar_height, native};
 use agent_screen_model::viewer_keys;
@@ -23,7 +26,7 @@ pub(super) fn flags(event: &NSEvent) -> CGEventFlags {
     CGEventFlags(event.modifierFlags().0 as u64)
 }
 
-/// NSEventPhase to CGScrollPhase.
+/// `NSEventPhase` to `CGScrollPhase`.
 fn scroll_phase(phase: NSEventPhase) -> i64 {
     if phase.contains(NSEventPhase::Began) {
         1
@@ -40,7 +43,7 @@ fn scroll_phase(phase: NSEventPhase) -> i64 {
     }
 }
 
-/// NSEventPhase to CGMomentumScrollPhase.
+/// `NSEventPhase` to `CGMomentumScrollPhase`.
 fn momentum_phase(phase: NSEventPhase) -> i64 {
     if phase.contains(NSEventPhase::Began) {
         1
@@ -123,7 +126,7 @@ pub(super) fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
             && let Some(window) = event.window(mtm)
             && STATE.with(|s| {
                 s.try_borrow()
-                    .is_ok_and(|s| s.window == &*window as *const NSWindow as usize)
+                    .is_ok_and(|s| s.window == &raw const *window as usize)
             })
         {
             KEY_AT_PRESS.set(Some(window.isKeyWindow()));
@@ -178,7 +181,10 @@ pub(super) fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     // unrelated local mouse-up never cancels a live Viewer drag or menu press.
     if is_release(event.r#type()) {
         if !handled {
-            let epoch = PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch;
+            let epoch = PRIVATE_GATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .epoch;
             release_lost_press_matching(epoch, event_button(event));
         } else {
             drop_list_hold();
@@ -186,7 +192,7 @@ pub(super) fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     }
     // Outside the state: the input method calls back into the Viewer.
     match after {
-        Some(After::Through(key)) => through_input_method(key),
+        Some(After::Through(key)) => through_input_method(&key),
         Some(After::Sees(window, event)) => input_method_sees(&window, &event),
         None => {}
     }
@@ -224,11 +230,10 @@ pub(super) struct AfterList {
 /// Viewer becomes key first (ADR 0008).
 fn take_keyboard_after_list(after: &AfterList) {
     let window = STATE.with(|s| s.try_borrow().map(|s| s.window).unwrap_or(0));
-    if window == 0 {
+    let Some(window) = window_at(window) else {
         return;
-    }
-    let window = unsafe { &*(window as *const NSWindow) };
-    if window.windowNumber() as u32 != after.viewer {
+    };
+    if window_number(window) != after.viewer {
         return;
     }
     if after.take_key {
@@ -256,7 +261,7 @@ pub(super) fn pressed_viewer(event: &NSEvent, mtm: MainThreadMarker) -> Option<R
     let at = event.locationInWindow();
     let on_picture = STATE.with(|s| {
         s.try_borrow().is_ok_and(|s| {
-            s.window == &*window as *const NSWindow as usize
+            s.window == &raw const *window as usize
                 && !s.blocked
                 && s.display.is_some()
                 && s.content.is_some_and(|content| {
@@ -275,6 +280,29 @@ enum After {
     Sees(Retained<NSWindow>, Retained<NSEvent>),
 }
 
+/// The Viewer an event is for: its window, what it shows, and where the
+/// events go.
+struct Viewer {
+    window: Retained<NSWindow>,
+    content: [f64; 4],
+    display: u32,
+    forwarder: Forwarder,
+}
+
+impl Viewer {
+    /// The point of `event` on the shown display, in its global points.
+    fn remote(&self, event: &NSEvent, clamp: bool, s: &State) -> Option<(f64, f64)> {
+        remote(
+            event,
+            &self.window,
+            self.content,
+            self.display,
+            clamp,
+            s.frame_pixels,
+        )
+    }
+}
+
 fn handle_in(
     event: &NSEvent,
     mtm: MainThreadMarker,
@@ -286,11 +314,17 @@ fn handle_in(
         let Some(window) = event.window(mtm) else {
             return false;
         };
-        if s.window == 0 || &*window as *const NSWindow as usize != s.window || s.blocked {
+        if s.window == 0 || &raw const *window as usize != s.window || s.blocked {
             return false;
         }
         let (Some((display, forwarder)), Some(content)) = (s.display.clone(), s.content) else {
             return false;
+        };
+        let view = Viewer {
+            window,
+            content,
+            display,
+            forwarder,
         };
         let kind = event.r#type();
         // Key events wait behind held ones, in order.
@@ -309,236 +343,267 @@ fn handle_in(
         match kind {
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
-            | NSEventType::OtherMouseDown => {
-                let Some(pressed) = event_button(event) else {
-                    return false;
-                };
-                let click = Click::begin();
-                let Some(at) = diagnostics::within(click, Phase::Down, || {
-                    remote(event, &window, content, display, false, s.frame_pixels)
-                }) else {
-                    return false;
-                };
-                // A test's press never takes the user's keyboard. A press
-                // on a list takes it once the release is delivered.
-                s.front_after_release = None;
-                let injected = INJECTING.with(Cell::get);
-                if list_press {
-                    log::debug!(
-                        "viewer: a press on a list at {at:?} takes the front after its release"
-                    );
-                    s.front_after_release = Some(AfterList {
-                        viewer: window.windowNumber() as u32,
-                        take_key: !injected || TAKE_KEY.with(Cell::get),
-                        front: !injected,
-                        _keys: KeyHold::new(),
-                    });
-                } else if !injected {
-                    crate::mac::input::note_viewer_press(window.windowNumber() as u32);
-                }
-                // The menu bar strip: only a click that opens a menu takes
-                // the display over, which the shell decides.
-                if pressed.button == Button::Left
-                    && at.1 - cg::display_bounds(display).y < menubar_height(display)
-                {
-                    native::send(Native::MenuBarClick {
-                        display,
-                        x: event.locationInWindow().x,
-                    });
-                    // No release follows here to end a list's key hold.
-                    s.front_after_release = None;
-                    return true;
-                }
-                // A click commits a composition, where the keys went, before
-                // the focus moves.
-                if MARKED.with(|m| m.borrow().is_some())
-                    && let Some(text) = take_for_commit()
-                {
-                    forwarder.text(text, cg::display_bounds(display));
-                }
-                // The user's first input takes the display over from its agent.
-                native::send(Native::ScreenTouched { display });
-                crate::mac::catch::agent_acted(display);
-                // The focus may move: a new wait may begin.
-                s.gave_up = false;
-                set_pressed(&mut s, Some(pressed));
-                s.last_remote = Some(at);
-                s.click = click;
-                forwarder.mouse_down(
-                    at,
-                    pressed.button,
-                    event.clickCount() as i64,
-                    flags(event),
-                    click,
-                );
-                true
-            }
+            | NSEventType::OtherMouseDown => mouse_down(&mut s, event, &view, list_press),
             NSEventType::LeftMouseDragged
             | NSEventType::RightMouseDragged
-            | NSEventType::OtherMouseDragged => {
-                let Some(pressed) = s.pressed else {
-                    return false;
-                };
-                if event_button(event) != Some(pressed) {
-                    return false;
-                }
-                if let Some(at) = remote(event, &window, content, display, true, s.frame_pixels) {
-                    s.last_remote = Some(at);
-                    forwarder.mouse_dragged(at, pressed.button, flags(event));
-                }
-                true
-            }
+            | NSEventType::OtherMouseDragged => mouse_dragged(&mut s, event, &view),
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
-                let Some(pressed) = s.pressed else {
-                    return false;
-                };
-                if event_button(event) != Some(pressed) {
-                    return false;
-                }
-                set_pressed(&mut s, None);
-                let last_remote = s.last_remote.take();
-                let click = s.click.take();
-                if let Some(at) = diagnostics::within(click, Phase::Up, || {
-                    remote(event, &window, content, display, true, s.frame_pixels)
-                })
-                .or(last_remote)
-                {
-                    forwarder.mouse_up(
-                        at,
-                        pressed.button,
-                        event.clickCount() as i64,
-                        flags(event),
-                        click,
-                    );
-                }
-                if let Some(after) = s.front_after_release.take() {
-                    // Once the release is delivered. Keys wait meanwhile,
-                    // at most `KEY_WAIT` each, and the hold ends however
-                    // the job ends, dropped with it included.
-                    forwarder.after(move || {
-                        dispatch2::DispatchQueue::main().exec_async(move || {
-                            take_keyboard_after_list(&after);
-                            drop(after);
-                        });
-                    });
-                }
-                // The click may have focused a field: once it lands.
-                inspect_for_input_method(&forwarder, display);
-                true
+                mouse_up(&mut s, event, &view)
             }
-            NSEventType::MouseMoved => {
-                if s.pressed.is_none()
-                    && let Some(at) =
-                        remote(event, &window, content, display, false, s.frame_pixels)
-                {
-                    forwarder.mouse_moved(at, flags(event));
-                    // AppKit gets the motion too, but the user is at the
-                    // display all the same.
-                    report_input(&mut s);
-                }
-                false
-            }
-            NSEventType::ScrollWheel => {
-                let Some(at) = remote(event, &window, content, display, false, s.frame_pixels)
-                else {
-                    return false;
-                };
-                // Fingers resting on the trackpad send MayBegin and empty
-                // events: only a scroll that moves something takes over.
-                let moved = event.scrollingDeltaX() != 0.0 || event.scrollingDeltaY() != 0.0;
-                if moved && !event.phase().contains(NSEventPhase::MayBegin) {
-                    native::send(Native::ScreenTouched { display });
-                    crate::mac::catch::agent_acted(display);
-                }
-                forwarder.scroll(
-                    at,
-                    (event.scrollingDeltaX(), event.scrollingDeltaY()),
-                    event.hasPreciseScrollingDeltas(),
-                    scroll_phase(event.phase()),
-                    momentum_phase(event.momentumPhase()),
-                    flags(event),
-                );
-                true
-            }
-            NSEventType::KeyDown => {
-                let code = event.keyCode();
-                native::send(Native::ScreenTouched { display });
-                crate::mac::catch::agent_acted(display);
-                let press = press_of(event);
-                let source = source_now();
-                // As last looked up, never waited for.
-                let secrecy = routing_secrecy(&forwarder);
-                let bounds = cg::display_bounds(display);
-                // A lookup is on its way, or this asks for one.
-                if source == Source::InputMethod && secrecy == Secrecy::Unknown {
-                    forwarder.inspect_unless_pending(bounds);
-                }
-                if viewer_keys::holds(source, secrecy, press, given_up(&s)) {
-                    ROUTED.with(|r| r.set(Some("held")));
-                    hold(&mut s, event);
-                    return true;
-                }
-                let route = viewer_keys::route(source, secrecy, press);
-                if route == Route::InputMethod {
-                    s.downs.remove(&code);
-                    *after = Some(After::Through(Through {
-                        event: objc2::Message::retain(event),
-                        window,
-                        display,
-                        forwarder,
-                    }));
-                    return true;
-                }
-                note_route(code, "raw");
-                forwarder.key(code, true, flags(event), bounds);
-                // Command shortcuts often never report their release, so
-                // send it now and skip the real one if it comes.
-                if flags(event).contains(CGEventFlags::MaskCommand) {
-                    forwarder.key(code, false, flags(event), bounds);
-                    s.downs.insert(code, Down::UpSent);
-                } else {
-                    s.downs.insert(code, Down::Raw);
-                }
-                if source == Source::InputMethod && viewer_keys::moves_focus(press) {
-                    forwarder.inspect(bounds, true);
-                    s.gave_up = false;
-                }
-                true
-            }
-            NSEventType::KeyUp => {
-                let code = event.keyCode();
-                // As its press went; one the Viewer never saw goes out.
-                match s.downs.remove(&code) {
-                    Some(Down::Kept) | Some(Down::UpSent) => {}
-                    Some(Down::Raw) | None => {
-                        forwarder.key(code, false, flags(event), cg::display_bounds(display));
-                    }
-                }
-                true
-            }
-            NSEventType::FlagsChanged => {
-                let source = source_now();
-                let secrecy = routing_secrecy(&forwarder);
-                // Shift switches the input method's mode: while the focus
-                // is unknown, it waits with the keys, so the input method
-                // sees it once the focus is known to be no password field.
-                if viewer_keys::holds_modifier(source, secrecy, event.keyCode(), given_up(&s)) {
-                    forwarder.inspect_unless_pending(cg::display_bounds(display));
-                    hold(&mut s, event);
-                    return true;
-                }
-                forwarder.flags_changed(event.keyCode(), flags(event));
-                // An input method switches modes on Shift alone: it sees
-                // the modifiers too, after the state's borrow.
-                if !INJECTING.with(|i| i.get())
-                    && source == Source::InputMethod
-                    && secrecy == Secrecy::Open
-                {
-                    *after = Some(After::Sees(window, objc2::Message::retain(event)));
-                }
-                true
-            }
+            NSEventType::MouseMoved => mouse_moved(&mut s, event, &view),
+            NSEventType::ScrollWheel => scrolled(&s, event, &view),
+            NSEventType::KeyDown => key_down(&mut s, event, view, after),
+            NSEventType::KeyUp => key_up(&mut s, event, &view),
+            NSEventType::FlagsChanged => flags_changed(&mut s, event, view, after),
             _ => false,
         }
     })
+}
+
+/// A press on the picture. False when it isn't one for the display.
+fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -> bool {
+    let Viewer {
+        window,
+        display,
+        forwarder,
+        ..
+    } = view;
+    let display = *display;
+    let Some(pressed) = event_button(event) else {
+        return false;
+    };
+    let click = Click::begin();
+    let Some(at) = diagnostics::within(click, Phase::Down, || view.remote(event, false, s)) else {
+        return false;
+    };
+    // A test's press never takes the user's keyboard. A press
+    // on a list takes it once the release is delivered.
+    s.front_after_release = None;
+    let injected = INJECTING.with(Cell::get);
+    if list_press {
+        log::debug!("viewer: a press on a list at {at:?} takes the front after its release");
+        s.front_after_release = Some(AfterList {
+            viewer: window_number(window),
+            take_key: !injected || TAKE_KEY.with(Cell::get),
+            front: !injected,
+            _keys: KeyHold::new(),
+        });
+    } else if !injected {
+        crate::mac::input::note_viewer_press(window_number(window));
+    }
+    // The menu bar strip: only a click that opens a menu takes
+    // the display over, which the shell decides.
+    if pressed.button == Button::Left
+        && at.1 - cg::display_bounds(display).y < menubar_height(display)
+    {
+        native::send(Native::MenuBarClick {
+            display,
+            x: event.locationInWindow().x,
+        });
+        // No release follows here to end a list's key hold.
+        s.front_after_release = None;
+        return true;
+    }
+    // A click commits a composition, where the keys went, before
+    // the focus moves.
+    if MARKED.with(|m| m.borrow().is_some())
+        && let Some(text) = take_for_commit()
+    {
+        forwarder.text(text, cg::display_bounds(display));
+    }
+    // The user's first input takes the display over from its agent.
+    native::send(Native::ScreenTouched { display });
+    crate::mac::catch::agent_acted(display);
+    // The focus may move: a new wait may begin.
+    s.gave_up = false;
+    set_pressed(s, Some(pressed));
+    s.last_remote = Some(at);
+    s.click = click;
+    forwarder.mouse_down(
+        at,
+        pressed.button,
+        event.clickCount() as i64,
+        flags(event),
+        click,
+    );
+    true
+}
+
+/// A drag of the pressed button.
+fn mouse_dragged(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
+    let Some(pressed) = s.pressed else {
+        return false;
+    };
+    if event_button(event) != Some(pressed) {
+        return false;
+    }
+    if let Some(at) = view.remote(event, true, s) {
+        s.last_remote = Some(at);
+        view.forwarder
+            .mouse_dragged(at, pressed.button, flags(event));
+    }
+    true
+}
+
+/// The release of the pressed button.
+fn mouse_up(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
+    let Some(pressed) = s.pressed else {
+        return false;
+    };
+    if event_button(event) != Some(pressed) {
+        return false;
+    }
+    set_pressed(s, None);
+    let last_remote = s.last_remote.take();
+    let click = s.click.take();
+    if let Some(at) =
+        diagnostics::within(click, Phase::Up, || view.remote(event, true, s)).or(last_remote)
+    {
+        view.forwarder.mouse_up(
+            at,
+            pressed.button,
+            event.clickCount() as i64,
+            flags(event),
+            click,
+        );
+    }
+    if let Some(after) = s.front_after_release.take() {
+        // Once the release is delivered. Keys wait meanwhile,
+        // at most `KEY_WAIT` each, and the hold ends however
+        // the job ends, dropped with it included.
+        view.forwarder.after(move || {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                take_keyboard_after_list(&after);
+                drop(after);
+            });
+        });
+    }
+    // The click may have focused a field: once it lands.
+    inspect_for_input_method(&view.forwarder, view.display);
+    true
+}
+
+/// Motion over the picture, which AppKit gets too.
+fn mouse_moved(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
+    if s.pressed.is_none()
+        && let Some(at) = view.remote(event, false, s)
+    {
+        view.forwarder.mouse_moved(at, flags(event));
+        // AppKit gets the motion too, but the user is at the
+        // display all the same.
+        report_input(s);
+    }
+    false
+}
+
+fn scrolled(s: &State, event: &NSEvent, view: &Viewer) -> bool {
+    let Some(at) = view.remote(event, false, s) else {
+        return false;
+    };
+    // Fingers resting on the trackpad send MayBegin and empty
+    // events: only a scroll that moves something takes over.
+    let moved = event.scrollingDeltaX() != 0.0 || event.scrollingDeltaY() != 0.0;
+    if moved && !event.phase().contains(NSEventPhase::MayBegin) {
+        native::send(Native::ScreenTouched {
+            display: view.display,
+        });
+        crate::mac::catch::agent_acted(view.display);
+    }
+    view.forwarder.scroll(
+        at,
+        (event.scrollingDeltaX(), event.scrollingDeltaY()),
+        event.hasPreciseScrollingDeltas(),
+        scroll_phase(event.phase()),
+        momentum_phase(event.momentumPhase()),
+        flags(event),
+    );
+    true
+}
+
+/// A key press: held, sent to the target, or through the input context.
+fn key_down(s: &mut State, event: &NSEvent, view: Viewer, after: &mut Option<After>) -> bool {
+    let code = event.keyCode();
+    let Viewer {
+        window,
+        display,
+        forwarder,
+        ..
+    } = view;
+    native::send(Native::ScreenTouched { display });
+    crate::mac::catch::agent_acted(display);
+    let press = press_of(event);
+    let source = source_now();
+    // As last looked up, never waited for.
+    let secrecy = routing_secrecy(&forwarder);
+    let bounds = cg::display_bounds(display);
+    // A lookup is on its way, or this asks for one.
+    if source == Source::InputMethod && secrecy == Secrecy::Unknown {
+        forwarder.inspect_unless_pending(bounds);
+    }
+    if viewer_keys::holds(source, secrecy, press, given_up(s)) {
+        ROUTED.with(|r| r.set(Some("held")));
+        hold(s, event);
+        return true;
+    }
+    let route = viewer_keys::route(source, secrecy, press);
+    if route == Route::InputMethod {
+        s.downs.remove(&code);
+        *after = Some(After::Through(Through {
+            event: objc2::Message::retain(event),
+            window,
+            display,
+            forwarder,
+        }));
+        return true;
+    }
+    note_route(code, "raw");
+    forwarder.key(code, true, flags(event), bounds);
+    // Command shortcuts often never report their release, so
+    // send it now and skip the real one if it comes.
+    if flags(event).contains(CGEventFlags::MaskCommand) {
+        forwarder.key(code, false, flags(event), bounds);
+        s.downs.insert(code, Down::UpSent);
+    } else {
+        s.downs.insert(code, Down::Raw);
+    }
+    if source == Source::InputMethod && viewer_keys::moves_focus(press) {
+        forwarder.inspect(bounds, true);
+        s.gave_up = false;
+    }
+    true
+}
+
+fn key_up(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
+    let code = event.keyCode();
+    // As its press went; one the Viewer never saw goes out.
+    match s.downs.remove(&code) {
+        Some(Down::Kept | Down::UpSent) => {}
+        Some(Down::Raw) | None => {
+            view.forwarder
+                .key(code, false, flags(event), cg::display_bounds(view.display));
+        }
+    }
+    true
+}
+
+/// A modifier change.
+fn flags_changed(s: &mut State, event: &NSEvent, view: Viewer, after: &mut Option<After>) -> bool {
+    let source = source_now();
+    let secrecy = routing_secrecy(&view.forwarder);
+    // Shift switches the input method's mode: while the focus
+    // is unknown, it waits with the keys, so the input method
+    // sees it once the focus is known to be no password field.
+    if viewer_keys::holds_modifier(source, secrecy, event.keyCode(), given_up(s)) {
+        view.forwarder
+            .inspect_unless_pending(cg::display_bounds(view.display));
+        hold(s, event);
+        return true;
+    }
+    view.forwarder.flags_changed(event.keyCode(), flags(event));
+    // An input method switches modes on Shift alone: it sees
+    // the modifiers too, after the state's borrow.
+    if !INJECTING.with(Cell::get) && source == Source::InputMethod && secrecy == Secrecy::Open {
+        *after = Some(After::Sees(view.window, objc2::Message::retain(event)));
+    }
+    true
 }

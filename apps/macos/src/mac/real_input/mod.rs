@@ -11,27 +11,27 @@ mod gestures;
 mod menu;
 mod observer;
 mod restore;
-pub use menu::pick_menu_item;
-pub use observer::{
+pub(crate) use menu::pick_menu_item;
+pub(crate) use observer::{
     ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
     note_user_input, note_user_touch, observer_enabled, observer_tapped_idle, observer_token,
     recover_observer, user_event_at, user_input_seq, watch, watching,
 };
 
-pub use buttons::{
+pub(crate) use buttons::{
     clear_held_user_buttons, held_user_buttons, replayed_user_buttons, user_button_down,
     user_buttons_event,
 };
 #[cfg(test)]
-pub use observer::{noted_here, observer_user_idle, user_event};
+pub(crate) use observer::{noted_here, observer_user_idle, user_event};
 
 #[cfg(test)]
-pub use buttons::user_buttons;
-pub use direct::{
+pub(crate) use buttons::user_buttons;
+pub(crate) use direct::{
     direct_click, direct_drag, direct_hold_key, direct_key, direct_move, direct_scroll, direct_type,
 };
-pub use gestures::{click_at, drag};
-pub use restore::{
+pub(crate) use gestures::{click_at, drag};
+pub(crate) use restore::{
     Saved, come_forward, cursor_location, debug_forward, restore, restore_by_mode, save,
     still_front,
 };
@@ -52,10 +52,10 @@ use std::time::Duration;
 
 /// Keyboard Borrow and a real-input loan use the same session input and
 /// cannot overlap, even if their target processes differ.
-pub static SESSION_INPUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static SESSION_INPUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// "ASQ!" in the event's source user data.
-pub const TAG: i64 = 0x4153_5121;
+pub(crate) const TAG: i64 = 0x4153_5121;
 
 /// Whether `EventSourceUserData` marks an event Agent Screen itself posted
 /// or replayed (`real_input::TAG`, `key_hold::TAG`, or `armed_hold::TAG`).
@@ -85,33 +85,37 @@ unsafe extern "C" {
 
 /// Watch for the user's own input from now on, or stop. Either clears a
 /// touch from an earlier grant.
-pub fn arm(on: bool) {
-    let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn arm(on: bool) {
+    let _guard = POINTER_OWNERSHIP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     TOUCHED.store(false, Ordering::SeqCst);
     ARMED.store(on, Ordering::SeqCst);
 }
 
-pub fn armed() -> bool {
+pub(crate) fn armed() -> bool {
     ARMED.load(Ordering::SeqCst)
 }
 
 /// The user touched the mouse or keyboard while armed.
-pub fn touched() -> bool {
+pub(crate) fn touched() -> bool {
     TOUCHED.load(Ordering::SeqCst) || !watching()
 }
 
 /// Whether the executor may move or detach the pointer now: during a grant it
 /// watches, while a loan presses, or while a YOLO loan holds the mouse
 /// detached.
-pub fn in_use() -> bool {
+pub(crate) fn in_use() -> bool {
     armed() || HOLDING.load(Ordering::SeqCst) != 0 || DETACHED.load(Ordering::SeqCst)
 }
 
 /// Run `f` while pointer ownership cannot transition into an Input Loan
 /// (armed grant, holding loan, or detached YOLO mouse). Returns `None` if an
 /// Input Loan already owns the pointer.
-pub fn with_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
-    let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let _guard = POINTER_OWNERSHIP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if in_use() {
         return None;
     }
@@ -121,7 +125,7 @@ pub fn with_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
 /// Non-blocking counterpart to `with_cursor_guard_turn` for the HID event tap:
 /// returns `None` immediately on lock contention or while an Input Loan owns
 /// the pointer.
-pub fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
+pub(crate) fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
     let _guard = POINTER_OWNERSHIP.try_lock().ok()?;
     if in_use() {
         return None;
@@ -129,12 +133,12 @@ pub fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
     Some(f())
 }
 
-pub fn holding(pid: i32) -> bool {
+pub(crate) fn holding(pid: i32) -> bool {
     pid != 0 && HOLDING.load(Ordering::SeqCst) == pid
 }
 
 /// An event this module posted.
-pub fn is_ours(event: &NSEvent) -> bool {
+pub(crate) fn is_ours(event: &NSEvent) -> bool {
     event.CGEvent().is_some_and(|e| {
         CGEvent::integer_value_field(Some(&e), CGEventField::EventSourceUserData) == TAG
     })
@@ -143,8 +147,12 @@ pub fn is_ours(event: &NSEvent) -> bool {
 /// Detach the mouse from the cursor for a YOLO loan, so the user's hand
 /// can't bend a drag's path, or attach it again (ADR 0025). Whether
 /// WindowServer took it.
-pub fn associate_mouse(connected: bool) -> bool {
-    let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn associate_mouse(connected: bool) -> bool {
+    let _guard = POINTER_OWNERSHIP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: a plain bool in; the call only attaches or detaches the cursor from
+    // the mouse, under `POINTER_OWNERSHIP`.
     let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 };
     if ok {
         DETACHED.store(!connected, Ordering::SeqCst);
@@ -155,7 +163,7 @@ pub fn associate_mouse(connected: bool) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
+pub(crate) enum Outcome {
     Done,
     /// Nothing was pressed.
     Refused(&'static str),
@@ -164,7 +172,7 @@ pub enum Outcome {
 }
 
 struct Poster {
-    source: Option<objc2_core_foundation::CFRetained<CGEventSource>>,
+    source: Option<CFRetained<CGEventSource>>,
     flags: CGEventFlags,
 }
 
@@ -209,10 +217,10 @@ impl Poster {
     }
 
     fn post(&self, kind: CGEventType, at: (f64, f64)) -> bool {
-        self.send(self.event(kind, at))
+        Self::send(self.event(kind, at))
     }
 
-    fn send(&self, event: Option<CFRetained<CGEvent>>) -> bool {
+    fn send(event: Option<CFRetained<CGEvent>>) -> bool {
         let Some(event) = event else {
             return false;
         };
@@ -230,7 +238,7 @@ struct Release {
     event: CFRetained<CGEvent>,
     at: (f64, f64),
     pressed: bool,
-    /// The button's bit in USER_DOWN.
+    /// The button's bit in `USER_DOWN`.
     button: u8,
 }
 
@@ -251,15 +259,19 @@ struct Holding;
 
 impl Holding {
     fn new(pid: i32) -> Self {
-        let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = POINTER_OWNERSHIP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         HOLDING.store(pid, Ordering::SeqCst);
-        Holding
+        Self
     }
 }
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        let _guard = POINTER_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = POINTER_OWNERSHIP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         HOLDING.store(0, Ordering::SeqCst);
     }
 }
@@ -274,9 +286,12 @@ fn inputs_busy() -> Option<&'static str> {
         return Some("secure input is on, as for a password field");
     }
     let held = user_button_down()
-        || (0..3).any(|button| unsafe {
-            CGEventSourceButtonState(CGEventSourceStateID::CombinedSessionState, button)
+        || (0..3).any(|button| {
+            // SAFETY: plain enum and integer arguments; the call only reads the
+            // session's button state.
+            unsafe { CGEventSourceButtonState(CGEventSourceStateID::CombinedSessionState, button) }
         })
+        // SAFETY: a plain enum argument; the call only reads the session's modifier flags.
         || unsafe { CGEventSourceFlagsState(CGEventSourceStateID::CombinedSessionState) }.0
             & (CGEventFlags::MaskShift
                 | CGEventFlags::MaskControl
@@ -309,8 +324,51 @@ const AFTER_RELEASE: Duration = Duration::from_millis(40);
 const SESSION_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragPhase {
+pub(crate) enum DragPhase {
     Start,
     Step,
     Release,
+}
+
+/// Send Escape to the drag's source app `src_pid` to end its drag session,
+/// only while it is still the user's untouched front app and `can_escape`
+/// allows it, as checked before and again after the events are made.
+fn press_escape(poster: &Poster, src_pid: i32, can_escape: &impl Fn() -> bool) {
+    let may_press = || {
+        !touched()
+            && !secure_blocked()
+            && can_escape()
+            && crate::mac::app::frontmost_pid() == Some(src_pid)
+            && crate::mac::input::server_front() == src_pid
+    };
+    if !may_press() {
+        return;
+    }
+    let esc_down = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, true);
+    let esc_up = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, false);
+    if let (Some(esc_down), Some(esc_up)) = (esc_down, esc_up)
+        && may_press()
+    {
+        for esc in [&esc_down, &esc_up] {
+            CGEvent::set_integer_value_field(Some(esc), CGEventField::EventSourceUserData, TAG);
+            crate::mac::ime::note_posted();
+            CGEvent::post_to_pid(src_pid, Some(esc));
+        }
+    }
+}
+
+/// How many steps cover `distance` at one per `per_step` points, from `min`
+/// to `max`.
+fn step_count(distance: f64, per_step: f64, min: u32, max: u32) -> u32 {
+    let raw = (distance / per_step).ceil();
+    if raw.is_nan() {
+        return min;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to min..=max, both of which fit, just before the cast"
+    )]
+    let steps = raw.clamp(f64::from(min), f64::from(max)) as u32;
+    steps
 }

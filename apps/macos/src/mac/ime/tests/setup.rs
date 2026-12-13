@@ -59,14 +59,14 @@ fn baseline_captured_before_admit_catches_mid_admission_touch_and_outage() {
 #[test]
 fn may_borrow_refuses_without_observer_in_every_mode() {
     for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
-        let err = may_borrow_with(10, mode, false, false, false, false, 10.0).unwrap_err();
+        let err = may_borrow_with(10, mode, false, false, false, 10.0).unwrap_err();
         assert_eq!(err, OBSERVER_UNAVAILABLE, "mode {mode:?}");
     }
     // With observer live, YOLO bypasses quiet; Ask/Auto enforce QUIET.
-    assert!(may_borrow_with(10, Mode::Yolo, false, false, false, true, 0.0).is_ok());
-    assert!(may_borrow_with(10, Mode::Ask, false, false, false, true, 0.5).is_err());
-    assert!(may_borrow_with(10, Mode::Auto, false, false, false, true, 0.5).is_err());
-    assert!(may_borrow_with(10, Mode::Ask, false, false, false, true, 2.5).is_ok());
+    assert!(may_borrow_with(10, Mode::Yolo, false, false, true, 0.0).is_ok());
+    assert!(may_borrow_with(10, Mode::Ask, false, false, true, 0.5).is_err());
+    assert!(may_borrow_with(10, Mode::Auto, false, false, true, 0.5).is_err());
+    assert!(may_borrow_with(10, Mode::Ask, false, false, true, 2.5).is_ok());
 }
 
 #[test]

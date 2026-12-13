@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn start_refuses_while_draining_and_drain_never_clobbers_replacement_hold() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_test_state();
     let id1 = arm(
         Mode::Yolo,
@@ -64,7 +66,9 @@ fn start_refuses_while_draining_and_drain_never_clobbers_replacement_hold() {
 
 #[test]
 fn timeout_finish_marks_hold_inactive_and_finish_id_ignores_newer_holds() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_test_state();
     let id1 = arm(Mode::Yolo, Armed::new(), Vec::new());
     assert!(hold_active_with(id1, || true));
@@ -86,7 +90,9 @@ fn timeout_finish_marks_hold_inactive_and_finish_id_ignores_newer_holds() {
 
 #[test]
 fn replayed_click_drops_subsequent_key_downs_only_for_checked_borrow_not_ordinary_grants() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_test_state();
     let id = arm(
         Mode::Auto,
@@ -153,7 +159,9 @@ fn replayed_click_drops_subsequent_key_downs_only_for_checked_borrow_not_ordinar
 
 #[test]
 fn checked_drain_never_posts_a_key_whose_ax_check_crosses_max_hold_ms() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_test_state();
     let mut armed = Armed::new();
     assert_eq!(
@@ -269,8 +277,10 @@ fn checked_drain_never_posts_a_key_whose_ax_check_crosses_max_hold_ms() {
 }
 
 #[test]
-fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
-    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+fn armed_hold_past_deadline_stops_swallowing_and_expires_cleanly() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_test_state();
     // 1. Armed hold past its deadline stops swallowing immediately.
     let armed_id = arm(Mode::Auto, Armed::new(), Vec::new());
@@ -283,7 +293,14 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
     // `expire_at_limit_with` ends Armed holds cleanly.
     assert!(expire_at_limit_with(armed_id, |_| {}));
     assert!(matches!(*state(), State::Idle));
+}
 
+#[test]
+fn expiry_mid_drain_drops_stale_mouse_down_and_replays_fresh_one_after_release() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 2. While draining: local batch has KeyDown + MouseDown; during the
     // KeyDown check, the watchdog expires draining (`expire_at_limit_with`
     // handles Draining directly without missing Armed->Draining). Once
@@ -334,7 +351,14 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
         "expired drain must drop stale buffered MouseDown, emit buffered release first, and replay fresh post-expiry MouseDown in order"
     );
     assert!(matches!(*state(), State::Idle));
+}
 
+#[test]
+fn expiry_without_pending_release_passes_live_input_through() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 3. When expiry happens with NO pending MouseUp and NO post in flight,
     // live input passes straight through immediately.
     let mut armed_free = Armed::new();
@@ -364,7 +388,14 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
         free_posted.push(CGEvent::r#type(Some(ev)));
     });
     assert!(free_posted.is_empty());
+}
 
+#[test]
+fn expiry_with_tail_release_queues_live_input_in_fifo_order() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 4. When expiry happens while a buffered tail release remains,
     // concurrent live MouseUp and MouseDown queue behind that tail item in
     // exact FIFO order.
@@ -414,7 +445,14 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
         ]
     );
     assert!(matches!(*state(), State::Idle));
+}
 
+#[test]
+fn expired_keyboard_borrow_armed_hold_drops_fresh_key_down() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 5. Keyboard Borrow `State::Armed` past deadline drops fresh `KeyDown`
     // even with no pending releases so keystrokes never reach an unconfirmed
     // agent window while AX hand-back is still in flight.
@@ -433,7 +471,14 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
     );
     assert!(expire_at_limit_with(borrow_id, |_| {}));
     assert!(matches!(*state(), State::Idle));
+}
 
+#[test]
+fn tap_disable_while_draining_reenables_only_while_releases_remain() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 6. Tap disable during `State::Draining` re-enables the tap while
     // buffered releases remain (`pending_tail > 0`) so live presses cannot
     // overtake them, and leaves the tap off once the last release has
@@ -481,7 +526,14 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
         !reenabled_after_last_release,
         "tap disable after the last buffered release posted must not re-enable the tap"
     );
+}
 
+#[test]
+fn full_pre_expiry_queue_swallows_fresh_mouse_down() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 7. Full pre-expiry drain queue with `pending_tail > 0` must NOT let a
     // fresh MouseDown pass ahead of buffered releases.
     let full_id = arm(
@@ -520,7 +572,14 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
         full_swallowed,
         "full pre-expiry drain queue must swallow fresh MouseDown rather than letting it overtake buffered releases"
     );
+}
 
+#[test]
+fn post_expiry_mouse_down_in_armed_replays_at_its_own_location() {
+    let _serial = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_test_state();
     // 8. Post-expiry fresh MouseDown arriving in Armed behind a buffered
     // MouseUp queues as `post_expiry_live` and replays after MouseUp at its
     // own live coordinates (never relocated to the old saved `pointer`).
@@ -551,6 +610,4 @@ fn draining_and_armed_holds_stop_buffering_past_deadline_in_fifo_order() {
     assert_eq!(tail_events[0].1, CGPoint::new(10.0, 20.0));
     assert_eq!(tail_events[1].0, CGEventType::LeftMouseDown);
     assert_eq!(tail_events[1].1, CGPoint::new(420.0, 310.0));
-
-    super::expiry::check_expired_replay_and_tap_outages();
 }

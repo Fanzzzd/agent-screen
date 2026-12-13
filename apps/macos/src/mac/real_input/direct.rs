@@ -30,7 +30,7 @@ impl Drop for ReleaseKey {
     }
 }
 
-fn direct_button(
+pub(super) fn direct_button(
     button: real_click::Button,
 ) -> (CGMouseButton, u8, CGEventType, CGEventType, CGEventType) {
     match button {
@@ -61,7 +61,7 @@ fn direct_button(
 /// Direct click at global point `at` on a physical User Display without
 /// requiring a single target window to come forward first (so system dialogs,
 /// menu bar items, Dock icons and normal windows all receive the click).
-pub fn direct_click(
+pub(crate) fn direct_click(
     at: (f64, f64),
     click: real_click::Click,
     flags: CGEventFlags,
@@ -123,7 +123,7 @@ pub fn direct_click(
                     pressed: false,
                     button: bit,
                 });
-                if !poster.send(poster.mouse(down, at, button, state)) {
+                if !Poster::send(poster.mouse(down, at, button, state)) {
                     return if pressed {
                         Outcome::Stopped("the press could not be created")
                     } else {
@@ -144,7 +144,7 @@ pub fn direct_click(
 }
 
 /// Direct pointer move to global point `at` on a physical User Display.
-pub fn direct_move(at: (f64, f64), flags: CGEventFlags, go: impl Fn() -> bool) -> Outcome {
+pub(crate) fn direct_move(at: (f64, f64), flags: CGEventFlags, go: impl Fn() -> bool) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
     };
@@ -177,7 +177,7 @@ pub fn direct_move(at: (f64, f64), flags: CGEventFlags, go: impl Fn() -> bool) -
     clippy::too_many_arguments,
     reason = "direct_drag takes endpoints, button, modifier flags, and per-phase cancellation hooks"
 )]
-pub fn direct_drag(
+pub(crate) fn direct_drag(
     from: (f64, f64),
     to: (f64, f64),
     button: real_click::Button,
@@ -223,16 +223,16 @@ pub fn direct_drag(
         pressed: false,
         button: bit,
     };
-    if !poster.send(poster.mouse(down, from, cg_button, 1)) {
+    if !Poster::send(poster.mouse(down, from, cg_button, 1)) {
         return Outcome::Refused("the press could not be created");
     }
     release.pressed = true;
     thread::sleep(PRESS_HOLD);
     let dist = (to.0 - from.0).hypot(to.1 - from.1);
-    let steps = ((dist / 8.0).ceil() as usize).clamp(4, 120);
+    let steps = super::step_count(dist, 8.0, 4, 120);
     let mut stopped = None;
     for i in 1..=steps {
-        let t = i as f64 / steps as f64;
+        let t = f64::from(i) / f64::from(steps);
         let next = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
         let phase = if i == steps {
             DragPhase::Release
@@ -247,7 +247,7 @@ pub fn direct_drag(
             });
             break;
         }
-        if !poster.send(poster.mouse(dragged, next, cg_button, 1)) {
+        if !Poster::send(poster.mouse(dragged, next, cg_button, 1)) {
             stopped = Some("a drag event could not be created");
             break;
         }
@@ -262,58 +262,31 @@ pub fn direct_drag(
         });
     }
     if stopped.is_some() {
-        if let Some(src_pid) = source_pid
-            && !touched()
-            && !secure_blocked()
-            && can_escape()
-            && crate::mac::app::frontmost_pid() == Some(src_pid)
-            && crate::mac::input::server_front() == src_pid
-        {
-            let esc_down = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, true);
-            let esc_up = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, false);
-            if let (Some(esc_down), Some(esc_up)) = (esc_down, esc_up)
-                && !touched()
-                && !secure_blocked()
-                && can_escape()
-                && crate::mac::app::frontmost_pid() == Some(src_pid)
-                && crate::mac::input::server_front() == src_pid
-            {
-                for esc in [&esc_down, &esc_up] {
-                    CGEvent::set_integer_value_field(
-                        Some(esc),
-                        CGEventField::EventSourceUserData,
-                        TAG,
-                    );
-                    crate::mac::ime::note_posted();
-                    CGEvent::post_to_pid(src_pid, Some(esc));
-                }
-            }
+        if let Some(src_pid) = source_pid {
+            super::press_escape(&poster, src_pid, &can_escape);
         }
         let live_at = if touched() {
             cursor_location().unwrap_or(release.at)
         } else {
             release.at
         };
-        match find_safe_release(live_at) {
-            Some(safe_at) => {
-                if !touched() && safe_at != release.at {
-                    let _ = poster.send(poster.mouse(dragged, safe_at, cg_button, 1));
-                }
-                if verify_safe_release(safe_at) {
-                    release.at = safe_at;
-                } else {
-                    release.pressed = false;
-                    log::warn!(
-                        "input queue: direct drag abort target became unsafe before release; suppressing mouse-up"
-                    );
-                }
+        if let Some(safe_at) = find_safe_release(live_at) {
+            if !touched() && safe_at != release.at {
+                let _ = Poster::send(poster.mouse(dragged, safe_at, cg_button, 1));
             }
-            None => {
+            if verify_safe_release(safe_at) {
+                release.at = safe_at;
+            } else {
                 release.pressed = false;
                 log::warn!(
-                    "input queue: direct drag abort found no unprotected off-destination release point on any display; suppressing mouse-up"
+                    "input queue: direct drag abort target became unsafe before release; suppressing mouse-up"
                 );
             }
+        } else {
+            release.pressed = false;
+            log::warn!(
+                "input queue: direct drag abort found no unprotected off-destination release point on any display; suppressing mouse-up"
+            );
         }
     }
     drop(release);
@@ -325,7 +298,7 @@ pub fn direct_drag(
 }
 
 /// Direct scroll at global point `at` on a physical User Display.
-pub fn direct_scroll(
+pub(crate) fn direct_scroll(
     at: (f64, f64),
     delta: (f64, f64),
     flags: CGEventFlags,
@@ -354,7 +327,15 @@ pub fn direct_scroll(
     if !(go() && !touched() && !secure_blocked()) {
         return Outcome::Refused("the approval ended before the scroll");
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to ±120 just before the cast"
+    )]
     let dy = delta.1.round().clamp(-120.0, 120.0) as i32;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped to ±120 just before the cast"
+    )]
     let dx = delta.0.round().clamp(-120.0, 120.0) as i32;
     let Some(event) =
         CGEvent::new_scroll_wheel_event2(Some(&source), CGScrollEventUnit::Line, 2, dy, dx, 0)
@@ -372,7 +353,7 @@ pub fn direct_scroll(
 
 /// Direct Unicode text typing into whatever currently has focus on the
 /// user's screen.
-pub fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
+pub(crate) fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
     };
@@ -415,12 +396,14 @@ pub fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
             };
             CGEvent::set_flags(Some(&event), CGEventFlags::empty());
             if special.is_none() {
+                // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code
+                // units, which CoreGraphics copies into the event before returning.
                 unsafe {
                     CGEvent::keyboard_set_unicode_string(
                         Some(&event),
                         units.len() as _,
                         units.as_ptr(),
-                    )
+                    );
                 };
             }
             CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, TAG);
@@ -436,7 +419,7 @@ pub fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
 
 /// Direct key chord sequence into whatever currently has focus on the user's
 /// screen.
-pub fn direct_key(chords: &[crate::keychord::KeyChord], go: impl Fn() -> bool) -> Outcome {
+pub(crate) fn direct_key(chords: &[crate::keychord::KeyChord], go: impl Fn() -> bool) -> Outcome {
     let Ok(_session) = SESSION_INPUT.try_lock() else {
         return Outcome::Refused("another operation holds the session's keyboard or pointer");
     };
@@ -498,7 +481,7 @@ pub fn direct_key(chords: &[crate::keychord::KeyChord], go: impl Fn() -> bool) -
 
 /// Hold one key chord for `duration_ms` on the user's screen, releasing it
 /// early if the user touches input or the approval ends.
-pub fn direct_hold_key(
+pub(crate) fn direct_hold_key(
     chord: crate::keychord::KeyChord,
     duration_ms: u64,
     go: impl Fn() -> bool,

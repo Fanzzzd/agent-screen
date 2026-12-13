@@ -9,6 +9,32 @@ use agent_screen_model::ime::handback_confirmed;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// A hand-back with the hold armed, whose last read finds `focus`: whether it
+/// was confirmed, and what the hold's finish was told.
+fn handback_reading(
+    saved: SavedFront,
+    target: WindowTarget,
+    focus: (Option<i32>, Option<i32>, Option<u32>),
+) -> (bool, Option<bool>) {
+    let mut told = None;
+    let ok = complete_handback_with(
+        saved,
+        target,
+        true,
+        |_, _, _| {},
+        |_| {},
+        |_, _| {},
+        || {},
+        || {},
+        |_| focus,
+        |confirmed| {
+            told = Some(confirmed);
+            confirmed
+        },
+    );
+    (ok, told)
+}
+
 #[test]
 fn handback_confirms_window_and_global_focus_and_drops_keys_otherwise() {
     let target = WindowTarget {
@@ -51,98 +77,50 @@ fn handback_confirms_window_and_global_focus_and_drops_keys_otherwise() {
     // Case 2: same PID, agent window 20 stayed focused -> confirmed = false
     // so `armed_hold::finish_id` drops held key downs instead of replaying
     // into the agent's window.
-    let mut finish_arg = None;
-    let ok = complete_handback_with(
-        saved,
-        target,
-        true,
-        |_, _, _| {},
-        |_| {},
-        |_, _| {},
-        || {},
-        || {},
-        |_| (Some(500), Some(500), Some(20)),
-        |confirmed| {
-            finish_arg = Some(confirmed);
-            confirmed
-        },
-    );
+    let (ok, told) = handback_reading(saved, target, (Some(500), Some(500), Some(20)));
     assert!(!ok);
-    assert_eq!(finish_arg, Some(false));
+    assert_eq!(told, Some(false));
 
     // Case 3: Spotlight / non-activating panel (pid 999) owns global
     // keyboard focus while saved app (pid 100) still reads frontmost and
     // focused window 1 -> must NOT confirm replay.
-    let mut finish_arg = None;
-    let ok = complete_handback_with(
+    let (ok, told) = handback_reading(
         SavedFront {
             pid: Some(100),
             window: Some(1),
             main: Some(1),
         },
         target,
-        true,
-        |_, _, _| {},
-        |_| {},
-        |_, _| {},
-        || {},
-        || {},
-        |_| (Some(100), Some(999), Some(1)),
-        |confirmed| {
-            finish_arg = Some(confirmed);
-            confirmed
-        },
+        (Some(100), Some(999), Some(1)),
     );
     assert!(!ok);
-    assert_eq!(finish_arg, Some(false));
+    assert_eq!(told, Some(false));
 
     // Case 4: same PID, saved window unknown -> confirmed = false.
-    let mut finish_arg = None;
-    let ok = complete_handback_with(
+    let (ok, told) = handback_reading(
         SavedFront {
             pid: Some(500),
             window: None,
             main: None,
         },
         target,
-        true,
-        |_, _, _| {},
-        |_| {},
-        |_, _| {},
-        || {},
-        || {},
-        |_| (Some(500), Some(500), Some(20)),
-        |confirmed| {
-            finish_arg = Some(confirmed);
-            confirmed
-        },
+        (Some(500), Some(500), Some(20)),
     );
     assert!(!ok);
-    assert_eq!(finish_arg, Some(false));
+    assert_eq!(told, Some(false));
 
     // Case 5: different PID, front app failed to return -> confirmed = false.
-    let mut finish_arg = None;
-    let ok = complete_handback_with(
+    let (ok, told) = handback_reading(
         SavedFront {
             pid: Some(100),
             window: Some(1),
             main: Some(1),
         },
         target,
-        true,
-        |_, _, _| {},
-        |_| {},
-        |_, _| {},
-        || {},
-        || {},
-        |_| (Some(500), Some(500), Some(20)),
-        |confirmed| {
-            finish_arg = Some(confirmed);
-            confirmed
-        },
+        (Some(500), Some(500), Some(20)),
     );
     assert!(!ok);
-    assert_eq!(finish_arg, Some(false));
+    assert_eq!(told, Some(false));
 
     // Case 6: initial confirmation succeeded, then mid-drain focus loss
     // caused `finish_hold` to drop keys and return false -> overall false.

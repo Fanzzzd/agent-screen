@@ -61,13 +61,12 @@ impl<T: Send + 'static, F: FnMut() -> T + Send + 'static> BoundedOp<T, F> {
             self.worker = None;
             return None;
         };
-        match resp_rx.recv_timeout(remaining) {
-            Ok(out) => Some(out),
-            Err(_) => {
-                self.timed_out = true;
-                self.worker = None;
-                None
-            }
+        if let Ok(out) = resp_rx.recv_timeout(remaining) {
+            Some(out)
+        } else {
+            self.timed_out = true;
+            self.worker = None;
+            None
         }
     }
 }

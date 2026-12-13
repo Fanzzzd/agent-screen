@@ -18,14 +18,14 @@ mod probe;
 mod routing;
 mod stamping;
 mod worker;
-pub use click_target::{
+pub(crate) use click_target::{
     host_at, real_click_at, real_click_hit_pid, real_drag_window_at, remote_panel_pid_at, window_at,
 };
 pub(crate) use drag::ViewerDragGuard;
-pub use drag::{DragScene, DragSight, viewer_watching_window};
-pub use forwarder::Forwarder;
-pub use probe::lookup_ms;
-pub use routing::{
+pub(crate) use drag::{DragScene, DragSight, viewer_watching_window};
+pub(crate) use forwarder::Forwarder;
+pub(crate) use probe::lookup_ms;
+pub(crate) use routing::{
     aimed_press_reaches, click_check_at, foreign_window_at, on_list, press_hit_at, reachable_listed,
 };
 
@@ -51,56 +51,56 @@ unsafe extern "C" {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Button {
+pub(crate) enum Button {
     Left,
     Right,
     Middle,
 }
 
 impl Button {
-    pub fn parse(name: &str) -> Option<Button> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
-            "left" => Some(Button::Left),
-            "right" => Some(Button::Right),
-            "middle" => Some(Button::Middle),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "middle" => Some(Self::Middle),
             _ => None,
         }
     }
 
     fn cg(self) -> CGMouseButton {
         match self {
-            Button::Left => CGMouseButton::Left,
-            Button::Right => CGMouseButton::Right,
-            Button::Middle => CGMouseButton::Center,
+            Self::Left => CGMouseButton::Left,
+            Self::Right => CGMouseButton::Right,
+            Self::Middle => CGMouseButton::Center,
         }
     }
 
     fn down(self) -> CGEventType {
         match self {
-            Button::Left => CGEventType::LeftMouseDown,
-            Button::Right => CGEventType::RightMouseDown,
-            Button::Middle => CGEventType::OtherMouseDown,
+            Self::Left => CGEventType::LeftMouseDown,
+            Self::Right => CGEventType::RightMouseDown,
+            Self::Middle => CGEventType::OtherMouseDown,
         }
     }
 
     fn up(self) -> CGEventType {
         match self {
-            Button::Left => CGEventType::LeftMouseUp,
-            Button::Right => CGEventType::RightMouseUp,
-            Button::Middle => CGEventType::OtherMouseUp,
+            Self::Left => CGEventType::LeftMouseUp,
+            Self::Right => CGEventType::RightMouseUp,
+            Self::Middle => CGEventType::OtherMouseUp,
         }
     }
 
     fn dragged(self) -> CGEventType {
         match self {
-            Button::Left => CGEventType::LeftMouseDragged,
-            Button::Right => CGEventType::RightMouseDragged,
-            Button::Middle => CGEventType::OtherMouseDragged,
+            Self::Left => CGEventType::LeftMouseDragged,
+            Self::Right => CGEventType::RightMouseDragged,
+            Self::Middle => CGEventType::OtherMouseDragged,
         }
     }
 }
 
-pub fn flags(m: Modifiers) -> CGEventFlags {
+pub(crate) fn flags(m: Modifiers) -> CGEventFlags {
     let mut flags = CGEventFlags::empty();
     if m.control {
         flags |= CGEventFlags::MaskControl;
@@ -122,7 +122,7 @@ pub fn flags(m: Modifiers) -> CGEventFlags {
 
 /// How much of an agent's drag or text went out.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Sent {
+pub(crate) enum Sent {
     All,
     /// The user took the display over partway through a drag, which let
     /// go here.
@@ -142,17 +142,17 @@ pub enum Sent {
 /// Keys refused because the app's focused window, which every key posted
 /// to the app reaches, is off the Agent Displays (#120).
 #[derive(Clone, Debug, PartialEq)]
-pub struct Refused {
+pub(crate) struct Refused {
     pub app: String,
     /// The focused window's title, when Accessibility names the window.
     pub window: Option<String>,
 }
 
-pub use agent_screen_model::typing::typed_text;
+pub(crate) use agent_screen_model::typing::typed_text;
 
 /// What came of `Forwarder::click_in`.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Clicked {
+pub(crate) struct Clicked {
     /// The window clicked; None when nothing was sent.
     pub hit: Option<WindowTarget>,
     /// A takeover stopped clicks still to go.
@@ -171,14 +171,14 @@ pub struct Clicked {
 
 impl Clicked {
     /// How the click ended (`click_end`), once a takeover is ruled out.
-    pub fn end(&self) -> ClickEnd {
+    pub(crate) fn end(&self) -> ClickEnd {
         click_end(self.hit.is_some(), self.front_took.is_some(), self.moved)
     }
 }
 
 /// How far typing a closed pop-up button's item title went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PopupTyped {
+pub(crate) enum PopupTyped {
     /// Every character went out.
     Typed,
     /// The user took over after this many characters.
@@ -206,13 +206,13 @@ pub enum PopupTyped {
 
 /// Whether window `id` is on one of Agent Screen's displays: an agent's,
 /// never the user's to hand focus back to.
-pub fn on_agent_display(id: u32) -> bool {
+pub(crate) fn on_agent_display(id: u32) -> bool {
     super::windows::find(id).is_some_and(|w| on_agent_display_at(w.bounds))
 }
 
 /// Whether a window with global `bounds` is on one of Agent Screen's
 /// displays.
-pub fn on_agent_display_at(bounds: Rect) -> bool {
+pub(crate) fn on_agent_display_at(bounds: Rect) -> bool {
     super::cg::active_displays()
         .into_iter()
         .filter(|&d| super::cg::is_agent_screen(d))
@@ -221,7 +221,7 @@ pub fn on_agent_display_at(bounds: Rect) -> bool {
 
 /// A press aimed at a pop-up found it gone: nothing was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PopupClosed;
+pub(crate) struct PopupClosed;
 
 /// Test hook (`debugPressDelay`): how long a click aimed at a pop-up
 /// waits on the input thread before its first press, in milliseconds, so a
@@ -229,7 +229,7 @@ pub struct PopupClosed;
 /// press. 0 is none.
 static PRESS_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub fn set_press_delay_for_tests(ms: u64) {
+pub(crate) fn set_press_delay_for_tests(ms: u64) {
     PRESS_DELAY_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -237,7 +237,7 @@ pub fn set_press_delay_for_tests(ms: u64) {
 /// directly (levels 0..=8, sheets and hosted panels included) or an open
 /// pop-up menu (level 101) owned by an app on that display (#205).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RealClickHit {
+pub(crate) struct RealClickHit {
     pub window: WindowTarget,
     pub window_frame: Rect,
     pub menu: Option<(WindowTarget, Rect)>,
@@ -248,13 +248,13 @@ pub struct RealClickHit {
 /// focused window, as Accessibility names it, is on an Agent Display.
 /// Without a known focused window the keys may reach one of the user's,
 /// as one on another Space or minimized, which the window list misses.
-pub fn keys_stay_on_agent_displays(pid: i32) -> bool {
+pub(crate) fn keys_stay_on_agent_displays(pid: i32) -> bool {
     super::ax::focused_window_id(pid).is_some_and(on_agent_display)
 }
 
 /// A key chord through the public API, for apps that need no focus
 /// handshake: a running app's New Window shortcut.
-pub fn post_key_to_pid(pid: i32, chord: KeyChord) {
+pub(crate) fn post_key_to_pid(pid: i32, chord: KeyChord) {
     for down in [true, false] {
         if let Some(event) = CGEvent::new_keyboard_event(None, chord.code, down) {
             CGEvent::set_flags(Some(&event), flags(chord.modifiers));
@@ -271,9 +271,24 @@ static ACTIVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// The front app's pid, 0 for none.
 static FRONT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-pub fn note_activation(front: Option<i32>) {
+/// This process's pid as the `i32` that AppKit, Accessibility and SkyLight use.
+pub(crate) fn own_pid() -> i32 {
+    i32::try_from(std::process::id()).unwrap_or(-1)
+}
+
+/// Milliseconds in `d`, saturating at `u64::MAX`.
+pub(crate) fn millis_u64(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Milliseconds since `since`, saturating at `u64::MAX`.
+pub(crate) fn elapsed_ms(since: std::time::Instant) -> u64 {
+    millis_u64(since.elapsed())
+}
+
+pub(crate) fn note_activation(front: Option<i32>) {
     // Already noted at the user's press in the Viewer.
-    let own = std::process::id() as i32;
+    let own = own_pid();
     if front == Some(own) && FRONT.load(std::sync::atomic::Ordering::Relaxed) == own {
         return;
     }
@@ -295,19 +310,25 @@ pub fn note_activation(front: Option<i32>) {
 /// by then (`viewer_input::pressed_viewer`): AppKit takes this for an
 /// activation by a click, and without a key window it would wait for the
 /// press, which the Viewer's monitor keeps, to make one.
-pub fn note_viewer_press(viewer: u32) {
-    let own = std::process::id() as i32;
+pub(crate) fn note_viewer_press(viewer: u32) {
+    let own = own_pid();
     if front() != Some(own) {
         note_activation(Some(own));
     }
+    // SAFETY: takes no arguments; the native side only reads WindowServer's
+    // front process.
     let server = unsafe { SSFrontPid() };
+    // SAFETY: a plain window number in; the native side checks SkyLight's
+    // symbols and the window before acting on it.
     if server != own && !unsafe { SSMakeSelfFront(viewer) } {
         log::warn!("input: WindowServer's front process stays {server}");
     }
 }
 
 /// WindowServer's front process, -1 if it can't say.
-pub fn server_front() -> i32 {
+pub(crate) fn server_front() -> i32 {
+    // SAFETY: takes no arguments; the native side only reads WindowServer's
+    // front process.
     unsafe { SSFrontPid() }
 }
 
@@ -315,23 +336,27 @@ pub fn server_front() -> i32 {
 /// number `window`, key already, as the key window: the front hold's start.
 /// Nothing counts Agent Screen as the front app yet: the hold does once
 /// `server_front` confirms it.
-pub fn take_front(window: u32) -> bool {
+pub(crate) fn take_front(window: u32) -> bool {
+    // SAFETY: a plain window number in; the native side checks SkyLight's
+    // symbols and the window before acting on it.
     unsafe { SSMakeSelfFront(window) }
 }
 
 /// Make `pid` WindowServer's front process with its window `window` key,
 /// as the user's click on that window would: the front hold's hand-back.
-pub fn give_front(pid: i32, window: u32) -> bool {
+pub(crate) fn give_front(pid: i32, window: u32) -> bool {
     give_front_if(pid, window, || true)
 }
 
 /// Like `give_front`, calling `catch::note_ours` BEFORE checking `allowed()`
 /// so mutex contention never delays `SSSetFrontProcess` past a hold budget.
-pub fn give_front_if(pid: i32, window: u32, allowed: impl FnOnce() -> bool) -> bool {
+pub(crate) fn give_front_if(pid: i32, window: u32, allowed: impl FnOnce() -> bool) -> bool {
     super::catch::note_ours(pid);
     if !allowed() {
         return false;
     }
+    // SAFETY: plain integers in; the native side checks SkyLight's symbols and
+    // the process before acting on them.
     unsafe { SSSetFrontProcess(pid, window) }
 }
 
@@ -344,16 +369,16 @@ pub(crate) fn make_key_window(pid: i32, window: u32) -> bool {
     unsafe { SSMakeKeyWindow(pid, window) }
 }
 
-pub fn is_front(pid: i32) -> bool {
+pub(crate) fn is_front(pid: i32) -> bool {
     FRONT.load(std::sync::atomic::Ordering::Relaxed) == pid
 }
 
 /// The front app as the last activation named it, without asking.
-pub fn front() -> Option<i32> {
+pub(crate) fn front() -> Option<i32> {
     Some(FRONT.load(std::sync::atomic::Ordering::Relaxed)).filter(|&pid| pid != 0)
 }
 
 /// How many app activations macOS has reported so far.
-pub fn activations() -> u64 {
+pub(crate) fn activations() -> u64 {
     ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
