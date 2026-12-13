@@ -121,20 +121,6 @@ pub struct Want {
     pub s: Option<u64>,
 }
 
-/// What a `place_window` call waiting in line for a window answers when
-/// its `timeout_seconds` runs out (ADR 0030). The timeout is a hard limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AtTimeout {
-    /// The window is on the caller's display, with no move running.
-    Arrived,
-    /// The mover is moving the window to the caller's display right now:
-    /// `window_pending`, saying it is about to arrive.
-    Arriving,
-    /// Still in line, including while the window moves to another display:
-    /// `window_pending`.
-    InLine,
-}
-
 /// What the holder says it needs of a window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Turn {

@@ -1,6 +1,6 @@
 use super::{
-    AtTimeout, Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS,
-    Promise, Slot, Turn, Usage, Waiter, WindowId, clean_purpose,
+    Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS, Promise, Slot,
+    Turn, Usage, Waiter, WindowId, clean_purpose,
 };
 use std::collections::BTreeMap;
 
@@ -400,13 +400,19 @@ impl Turns {
             .map(|w| w.call_token)
     }
 
-    /// What display `waiter`'s call for `window` answers at its timeout.
-    pub fn at_timeout(&self, window: WindowId, waiter: DisplayId) -> AtTimeout {
-        match self.slot(window) {
-            Some(s) if s.holder == waiter && !s.moving => AtTimeout::Arrived,
-            Some(s) if s.moving && s.moving_to == Some(waiter) => AtTimeout::Arriving,
-            _ => AtTimeout::InLine,
-        }
+    /// Whether display `waiter`'s call for `window`, at its timeout, says
+    /// the window is arriving (ADR 0030): the mover is moving it to
+    /// `waiter`, or it landed there during the call's last check. Either
+    /// way the call answers `window_pending` and applies no frame; the
+    /// repeat by `window_id` does. The timeout is a hard limit.
+    pub fn arriving(&self, window: WindowId, waiter: DisplayId) -> bool {
+        self.slot(window).is_some_and(|s| {
+            if s.moving {
+                s.moving_to == Some(waiter)
+            } else {
+                s.holder == waiter
+            }
+        })
     }
 
     pub fn slot_id(&self, window: WindowId) -> Option<u64> {

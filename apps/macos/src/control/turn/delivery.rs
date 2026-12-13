@@ -4,7 +4,7 @@ use super::{
 };
 use crate::model::WindowTarget;
 use agent_screen_model::held::Held;
-use agent_screen_model::window_turn::{AtTimeout, Next, Turn, Why};
+use agent_screen_model::window_turn::{Next, Turn, Why};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -163,6 +163,7 @@ pub(in crate::control) async fn take_turn(
             )));
         }
         if looked.elapsed() >= Duration::from_secs(2) {
+            looked = Instant::now();
             let gone = off(cx, move || windows::find(w).is_none()).await;
             if !same_live(cx) {
                 break Err(crate::control::agent::ended_during_lifetime(
@@ -175,13 +176,6 @@ pub(in crate::control) async fn take_turn(
                     "the {app} window closed while you waited for it"
                 )));
             }
-            // The mover could have started or finished during the lookup:
-            // check again, but past the deadline decide now from fresh
-            // state, never via the protection fallback.
-            looked = Instant::now();
-            if Instant::now() < until {
-                continue;
-            }
         }
         if Instant::now() >= until {
             if !same_live(cx) {
@@ -189,18 +183,11 @@ pub(in crate::control) async fn take_turn(
                     core, id, initial, cx,
                 ));
             }
-            let answer = core.update(cx, |c, _| {
-                let current = request_seq.is_none_or(|seq| c.is_current_window_request(id, seq));
+            let message = core.update(cx, |c, _| {
                 let now = c.elapsed_ms();
-                timeout_answer(&mut c.displays, current, &app, w, id, now)
+                timeout_message(&mut c.displays, &app, w, id, now)
             });
-            break match answer {
-                Deadline::Replaced => Err(replaced_err()),
-                Deadline::Arrived => Ok(Map::from_iter([("takenFrom".into(), json!(held.label))])),
-                Deadline::Pending(message) => {
-                    Err(ControlError::with_code("window_pending", message))
-                }
-            };
+            break Err(ControlError::with_code("window_pending", message));
         }
         cx.background_executor().timer(TICK).await;
     };
@@ -220,56 +207,31 @@ pub(in crate::control) async fn take_turn(
     outcome
 }
 
-/// What a call for a window answers at its queue timeout.
-#[derive(Debug, PartialEq, Eq)]
-enum Deadline {
-    /// A newer request from the same display replaced this call, so its
-    /// frame must not be applied over the newer call's.
-    Replaced,
-    /// The window is here; the reply's turn news is left unread for
-    /// `turn::attach`.
-    Arrived,
-    /// The `window_pending` text, with the turn news it read for this
-    /// session, any window's.
-    Pending(String),
-}
-
-/// What display `id`'s call for window `w` answers at its queue timeout.
-/// `current` says the call is still the display's latest request.
-fn timeout_answer<T>(
+/// The `window_pending` text display `id`'s call for window `w` answers at
+/// its queue timeout, a hard limit. A window moving to the display, or
+/// landed there during the call's last check, is arriving: the call
+/// applies no frame, and the repeat by `window_id` does. The text carries
+/// the turn news it reads for this session, any window's.
+fn timeout_message<T>(
     displays: &mut agent_screen_model::model::Displays<T>,
-    current: bool,
     app: &str,
     w: u32,
     id: DisplayId,
     now_ms: u64,
-) -> Deadline {
-    if !current {
-        return Deadline::Replaced;
-    }
-    let at = displays.turns.at_timeout(w, id);
-    if at == AtTimeout::Arrived {
-        return Deadline::Arrived;
-    }
-    let entries = displays.turn_entries(id, Some(w), now_ms);
-    Deadline::Pending(pending_message(app, w, at, &entries))
-}
-
-/// The `window_pending` text at the queue timeout, with the turn news
-/// `turn_entries` just consumed for this session, any window's.
-fn pending_message(app: &str, w: u32, at: AtTimeout, entries: &[window_turn::Entry]) -> String {
-    let mut message = if at == AtTimeout::Arriving {
+) -> String {
+    let mut message = if displays.turns.arriving(w, id) {
         format!(
-            "the {app} window (window_id {w}) is being moved to your display now. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
+            "the {app} window (window_id {w}) is moving to your display or has just arrived. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
         )
     } else {
         format!(
             "the {app} window is with another agent session, which is using it. It moves to you when that session is done with it, marks it free, or has not used it for 30 s. Repeat place_window, or do other work first. Nobody asks the user, so don't ask them to quit the app"
         )
     };
+    let entries = displays.turn_entries(id, Some(w), now_ms);
     if !entries.is_empty() {
         message.push('\n');
-        message.push_str(&window_turn::line(entries));
+        message.push_str(&window_turn::line(&entries));
     }
     message
 }
@@ -575,46 +537,25 @@ mod tests {
         window_id: 456,
     };
 
-    /// The handoff lands during the call's last lookup: the success reply
-    /// reads no news, so `turn::attach` gets WeCom's and Notes' news once.
-    #[test]
-    fn an_arrival_at_the_timeout_leaves_the_news_for_the_reply() {
-        let mut d = holder_and_asker();
-        let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        assert!(d.turn_moved_if(123, 8, Why::Done, None, 40, moved.move_token, None));
-        d.finish_transfer(&moved);
-        assert_eq!(
-            timeout_answer(&mut d, true, "WeCom", 123, 8, 50),
-            Deadline::Arrived
-        );
-        let heard = |d: &mut Displays<()>| {
-            d.turn_entries(8, Some(123), 60)
-                .into_iter()
-                .filter(|e| e.ev.is_some())
-                .map(|e| e.w)
-                .collect::<Vec<_>>()
-        };
-        let mut first = heard(&mut d);
-        first.sort_unstable();
-        assert_eq!(first, vec![123, 456]);
-        assert!(heard(&mut d).is_empty());
+    /// The repeat call's window_id, read from the arriving answer.
+    fn repeat_id(message: &str) -> i64 {
+        message
+            .split("call place_window again with window_id ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .expect(message)
     }
 
     /// Display 8 asked for WeCom by app name and timed out while it was
-    /// arriving: the answer names the window, says to repeat the call, and
-    /// carries Notes' unread news.
+    /// moving there: the answer names the window, says to repeat the call
+    /// by window_id, and carries Notes' unread news once.
     #[test]
     fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
         let mut d = holder_and_asker();
         d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        let Deadline::Pending(message) = timeout_answer(&mut d, true, "WeCom", 123, 8, 40) else {
-            panic!("not pending");
-        };
-        assert!(message.contains("window_id 123"), "{message}");
-        assert!(
-            message.contains("call place_window again with window_id 123"),
-            "{message}"
-        );
+        let message = timeout_message(&mut d, "WeCom", 123, 8, 40);
+        assert_eq!(repeat_id(&message), 123, "{message}");
         assert!(
             message.contains("(display_id, x, y, width, height)"),
             "{message}"
@@ -627,59 +568,32 @@ mod tests {
         );
     }
 
-    /// Display 8 asked for WeCom by app name and timed out while it was
-    /// arriving. Once the handoff lands, the repeat with the answer's
-    /// window_id takes just its new frame; a repeat by app name would not.
+    /// WeCom lands on display 8 during the call's last check: the call
+    /// still answers window_pending, so it applies no frame, and the
+    /// repeat by the answer's window_id frames the window in place.
+    /// A repeat by app name would not.
     #[test]
-    fn a_repeat_by_the_answers_window_id_frames_the_arrived_window() {
+    fn a_window_landed_at_the_timeout_is_framed_by_the_repeat_by_id() {
         use agent_screen_model::placement::frame_in_place;
         let mut d = holder_and_asker();
         let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        let Deadline::Pending(message) = timeout_answer(&mut d, true, "WeCom", 123, 8, 40) else {
-            panic!("not pending");
-        };
-        let id: i64 = message
-            .split("call place_window again with window_id ")
-            .nth(1)
-            .and_then(|rest| rest.split(' ').next())
-            .and_then(|n| n.parse().ok())
-            .expect(&message);
-        assert!(d.turn_moved_if(123, 8, Why::Done, None, 50, moved.move_token, None));
+        assert!(d.turn_moved_if(123, 8, Why::Done, None, 40, moved.move_token, None));
         d.finish_transfer(&moved);
-        assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::Arrived);
-        // WeCom is now on display 8 beside a window of its own.
+        let message = timeout_message(&mut d, "WeCom", 123, 8, 50);
+        assert!(message.contains("has just arrived"), "{message}");
+        let id = repeat_id(&message);
+        // WeCom is on display 8 beside a window of its own.
         let here = [789, 123];
         assert_eq!(frame_in_place(Some(id), here), Some(123));
         assert_eq!(frame_in_place(None, here), None);
     }
 
-    /// Two calls from display 8 ask for WeCom with different frames; the
-    /// second replaces the first. The handoff lands during the first call's
-    /// last lookup: it answers replaced and leaves the news unread, and
-    /// only the second call's frame is applied.
+    /// Still in line at the timeout: the usual window_pending, no window_id.
     #[test]
-    fn a_replaced_call_at_the_timeout_applies_no_frame() {
+    fn a_call_in_line_at_the_timeout_gets_the_usual_answer() {
         let mut d = holder_and_asker();
-        let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        assert!(d.turn_moved_if(123, 8, Why::Done, None, 40, moved.move_token, None));
-        d.finish_transfer(&moved);
-        let calls = [
-            (false, (0.0, 0.0, 400.0, 300.0)),
-            (true, (50.0, 50.0, 900.0, 600.0)),
-        ];
-        let mut applied = Vec::new();
-        for (current, frame) in calls {
-            match timeout_answer(&mut d, current, "WeCom", 123, 8, 50) {
-                Deadline::Arrived => applied.push(frame),
-                Deadline::Replaced => assert!(!current),
-                Deadline::Pending(m) => panic!("{m}"),
-            }
-        }
-        assert_eq!(applied, vec![(50.0, 50.0, 900.0, 600.0)]);
-        assert!(
-            d.turn_entries(8, Some(123), 60)
-                .iter()
-                .any(|e| e.ev.is_some())
-        );
+        let message = timeout_message(&mut d, "WeCom", 123, 8, 40);
+        assert!(message.contains("with another agent session"), "{message}");
+        assert!(!message.contains("window_id"), "{message}");
     }
 }

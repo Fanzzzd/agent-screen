@@ -306,28 +306,29 @@ fn ending_destination_during_inflight_short_visit_preserves_return_priority() {
 }
 
 #[test]
-fn at_the_timeout_a_call_is_in_line_until_the_move_to_it_starts() {
+fn at_the_timeout_a_window_moving_to_the_call_or_landed_is_arriving() {
     let mut d = sessions();
     d.turn_join(123, 7, 30, "WeCom", 8, 0);
-    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::InLine);
+    assert!(!d.turns.arriving(123, 8));
     // A move to another display leaves display 8 in line.
     let other = d.turn_transfer(7, 9, wecom(), "WeCom", 100).unwrap();
-    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::InLine);
+    assert!(!d.turns.arriving(123, 8));
     let tok = other.move_token.unwrap();
     d.undo_transfer(other);
     d.turns.stop_moving(123, tok);
     assert!(!d.turns.slot(123).unwrap().moving);
     // The move to display 8 runs: the window is arriving.
     let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 200).unwrap();
-    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::Arriving);
-    assert_eq!(d.turns.at_timeout(123, 9), AtTimeout::InLine);
+    assert!(d.turns.arriving(123, 8));
+    assert!(!d.turns.arriving(123, 9));
     // It rolls back: in line again.
     let tok = moved.move_token.unwrap();
     d.undo_transfer(moved);
     d.turns.stop_moving(123, tok);
-    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::InLine);
-    // It lands: arrived.
+    assert!(!d.turns.arriving(123, 8));
+    // It lands during the call's last check: still arriving, not a success.
     let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 300).unwrap();
     assert!(d.turn_moved_if(123, 8, Why::Done, None, 400, moved.move_token, None));
-    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::Arrived);
+    assert!(d.turns.arriving(123, 8));
+    assert!(!d.turns.arriving(123, 7));
 }
