@@ -360,12 +360,14 @@ ${newest ? `    <lastBuildDate>${rssDate(newest)}</lastBuildDate>\n` : ""}${item
 }
 
 // Drops every /blog/ <url> and adds the blog's own before </urlset>. An empty blog adds none.
+// New entries take the sitemap's line ending (CRLF when it has any), so a CRLF file stays CRLF.
 export function updateSitemap(xml, posts) {
-  const kept = xml.replace(/\n?[ \t]*<url>\s*<loc>https:\/\/agentscreen\.app\/blog\/[\s\S]*?<\/url>/g, "");
+  const kept = xml.replace(/(?:\r?\n)?[ \t]*<url>\s*<loc>https:\/\/agentscreen\.app\/blog\/[\s\S]*?<\/url>/g, "");
   if (!posts.length) return kept;
+  const eol = xml.includes("\r\n") ? "\r\n" : "\n";
   const newest = posts.reduce((max, p) => (p.updated > max ? p.updated : max), "");
   const urls = [{ loc: BLOG, lastmod: newest }, ...posts.map((p) => ({ loc: p.url, lastmod: p.updated }))]
-    .map((u) => `  <url>\n    <loc>${u.loc}</loc>\n    <lastmod>${u.lastmod}</lastmod>\n  </url>\n`)
+    .map((u) => `  <url>${eol}    <loc>${u.loc}</loc>${eol}    <lastmod>${u.lastmod}</lastmod>${eol}  </url>${eol}`)
     .join("");
   if (!kept.includes("</urlset>")) throw new Error("sitemap.xml has no </urlset>");
   return kept.replace("</urlset>", () => `${urls}</urlset>`);
