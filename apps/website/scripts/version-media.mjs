@@ -26,31 +26,54 @@ export function withVersion(query, version) {
   return `?${out.join(sep)}`;
 }
 
-// Versions one URL when the whole of it is an asset URL; anything else comes back unchanged.
-function versionUrl(url, versionOf) {
+// Versions one URL when the whole of it, past any surrounding whitespace, is an asset URL;
+// anything else comes back unchanged.
+function versionUrl(value, versionOf) {
+  const [, before, url, after] = /^(\s*)([\s\S]*?)(\s*)$/.exec(value);
   const m = ASSET_URL.exec(url);
-  if (!m) return url;
+  if (!m) return value;
   const [, origin, path, query, fragment = ""] = m;
-  return `${origin}${path}${withVersion(query, versionOf(path))}${fragment}`;
+  return `${before}${origin}${path}${withVersion(query, versionOf(path))}${fragment}${after}`;
 }
 
-// CSS url(...) references, quoted or bare, in a style attribute or a <style> block.
+// CSS url(...) references, quoted or bare, in a style attribute or a <style> block. Comments and
+// strings are skipped, so content: "url(/media/x.webp)" stays as it was.
 function versionCss(css, versionOf) {
   return css.replace(
-    /(url\(\s*)(["']?)([^"')\s]+)(\2\s*\))/gi,
-    (_, open, quote, url, close) => `${open}${quote}${versionUrl(url, versionOf)}${close}`,
+    /\/\*[\s\S]*?\*\/|(?<![\w-])(url\(\s*)(?:"([^"]*)"|'([^']*)'|([^"'()\s]+))(\s*\))|"(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'/gi,
+    (whole, open, dq, sq, bare, close) => {
+      if (!open) return whole;
+      const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
+      return `${open}${quote}${versionUrl(dq ?? sq ?? bare, versionOf)}${quote}${close}`;
+    },
   );
 }
 
-// srcset: comma-separated candidates, each a URL and an optional descriptor such as 2x or 640w.
+// srcset, parsed as the HTML spec does: each candidate is a URL (a run without whitespace,
+// whose trailing commas end the candidate) and then descriptors up to the next comma. So a
+// comma inside a URL's query, as in ?crop=1,2, stays part of the URL.
 function versionSrcset(value, versionOf) {
-  return value.replace(/(^|,)(\s*)([^\s,]+)/g, (_, comma, space, url) => `${comma}${space}${versionUrl(url, versionOf)}`);
+  let out = "";
+  let rest = value;
+  while (rest) {
+    const [token, lead, raw] = /^([\s,]*)(\S*)/.exec(rest);
+    const trail = /,*$/.exec(raw)[0];
+    const url = raw.slice(0, raw.length - trail.length);
+    rest = rest.slice(token.length);
+    let descriptors = "";
+    if (!trail) {
+      descriptors = /^[^,]*/.exec(rest)[0];
+      rest = rest.slice(descriptors.length);
+    }
+    out += `${lead}${url ? versionUrl(url, versionOf) : ""}${trail}${descriptors}`;
+  }
+  return out;
 }
 
 // Every attribute of one start tag. A value is rewritten only when it is a whole asset URL,
 // so content="Caching /styles.css" stays as it was.
 function versionTag(tag, versionOf) {
-  return tag.replace(/(\s[^\s"'<>\/=]+\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g, (whole, lead, dq, sq, bare) => {
+  return tag.replace(/(\s[^\s"'<>\/=]+\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/g, (whole, lead, dq, sq, bare) => {
     const value = dq ?? sq ?? bare;
     const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
     const name = lead.trim().slice(0, -1).trim().toLowerCase();

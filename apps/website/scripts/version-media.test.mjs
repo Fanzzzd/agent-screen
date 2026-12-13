@@ -21,8 +21,22 @@ test("asset references in attributes, srcset, CSS url() and JSON-LD URLs get a v
     ["<style>.a { background: url(/media/a.webp) }</style>", "<style>.a { background: url(/media/a.webp?v=abc) }</style>"],
     ['<script type="application/ld+json">{"image": "https://agentscreen.app/og.png?v=old"}</script>', '<script type="application/ld+json">{"image": "https://agentscreen.app/og.png?v=abc"}</script>'],
     ['<a href="/media/a.mp4?t=1&amp;v=old#x">', '<a href="/media/a.mp4?t=1&amp;v=abc#x">'],
+    ['<link href=" /styles.css?v=old ">', '<link href=" /styles.css?v=abc ">'],
+    ['<img srcset="/media/a.webp?crop=1,2 1x,/media/b.webp, /media/c.webp 2x">', '<img srcset="/media/a.webp?crop=1,2&v=abc 1x,/media/b.webp?v=abc, /media/c.webp?v=abc 2x">'],
+    ['<style>.b { background: url( "/media/a.webp" ) }</style>', '<style>.b { background: url( "/media/a.webp?v=abc" ) }</style>'],
   ];
-  for (const [input, want] of cases) assert.equal(versionUrls(input, v), want, input);
+  for (const [input, want] of cases) {
+    assert.equal(versionUrls(input, v), want, input);
+    assert.equal(versionUrls(want, v), want, `second run of ${input}`);
+  }
+});
+
+test("CSS strings and comments that look like url() stay as they were", () => {
+  const html = [
+    '<style>.a { content: "url(/media/none.webp)" } /* url(/media/none.webp) */</style>',
+    `<p style="content: 'url(/media/none.webp)'">x</p>`,
+  ].join("\n");
+  assert.equal(versionUrls(html, (path) => assert.fail(`read ${path}`)), html);
 });
 
 test("text, headings, metadata text and JSON-LD text that name an asset stay as they were", () => {
