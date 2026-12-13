@@ -5,7 +5,7 @@ use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, sel};
 use objc2_app_kit::{
     NSAnimationContext, NSApplication, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSEventType, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use std::cell::RefCell;
@@ -26,6 +26,15 @@ thread_local! {
 /// system shadow. The window takes them only over its content.
 pub fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
     window.setHasShadow(false);
+    // GPUI makes a window with no title bar titled, its content under the
+    // hidden title bar. On macOS 26 a titled window's frame draws a 1-pt
+    // highlight along its top edge, over the clear margin above the card:
+    // a line across the whole window. Borderless, the frame draws nothing.
+    // The new frame takes first responder from GPUI's view, which then
+    // gets no keys: give it back.
+    let responder = window.firstResponder();
+    window.setStyleMask(window.styleMask() & !NSWindowStyleMask::Titled);
+    window.makeFirstResponder(responder.as_deref());
     let first = MARGINS.with(|m| {
         let mut m = m.borrow_mut();
         m.push((window.retain(), margin));
@@ -368,7 +377,7 @@ thread_local! {
 /// the main screen's bottom-left corner, ignoring the mouse. Ordered in;
 /// its window number. Main thread.
 pub fn front_anchor() -> Option<u32> {
-    use objc2_app_kit::{NSBackingStoreType, NSWindowStyleMask};
+    use objc2_app_kit::NSBackingStoreType;
     let mtm = MainThreadMarker::new()?;
     ANCHOR.with(|anchor| {
         let mut anchor = anchor.borrow_mut();
