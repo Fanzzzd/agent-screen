@@ -19,50 +19,45 @@ impl Shell {
         if crate::mac::real_input::holding(pid) {
             return;
         }
-        let in_transit = self
-            .core
-            .read(cx)
-            .displays
-            .transit
-            .windows()
-            .any(|w| w.target.pid == pid);
-        if in_transit {
-            // On the user's gesture its windows on the Transit Display come
-            // home, and no reminder points at where they were (ADR 0031).
-            cx.spawn(async move |this, cx| {
+        let own = std::process::id() as i32;
+        let instance = crate::mac::devtools::is_agents(pid);
+        let displays = &self.core.read(cx).displays;
+        let started = |p: i32| displays.virtual_displays().any(|d| d.started.contains(&p));
+        let agents = instance || started(pid);
+        let previous_agents =
+            previous.is_some_and(|p| started(p) || crate::mac::devtools::is_agents(p));
+        let in_transit = displays.transit.windows().any(|w| w.target.pid == pid);
+
+        // A Finder activation from the agent's Command-N used to both
+        // give the front back and drop Peek over the user's next click.
+        // Use the same decision for the reminder, even for a running app.
+        let decision = if instance {
+            None
+        } else {
+            crate::mac::launch_front::after_input(pid, previous, previous_agents, at)
+        };
+        let after_input = decision.is_some();
+        cx.spawn(async move |this, cx| {
+            // The user's gesture still returns Transit windows immediately.
+            if in_transit {
                 let front = cx
                     .background_executor()
                     .spawn(async move { crate::mac::catch::activation_front(pid) })
                     .await;
-                let _ = this.update(cx, |shell, cx| {
-                    if shell.transit_activated(pid, front, cx).is_empty() {
-                        shell.remind_where(pid, false, cx).detach();
-                    }
-                });
-            })
-            .detach();
-        } else {
-            self.remind_where(pid, false, cx).detach();
-        }
-        let own = std::process::id() as i32;
-        let instance = crate::mac::devtools::is_agents(pid);
-        let started = |p: i32| {
-            self.core
-                .read(cx)
-                .displays
-                .virtual_displays()
-                .any(|d| d.started.contains(&p))
-        };
-        // Right after the agent's input to it, that input decides
-        // (`launch_front::after_input`, #466).
-        if !instance
-            && crate::mac::launch_front::after_input(
-                pid,
-                previous,
-                previous.is_some_and(|p| started(p) || crate::mac::devtools::is_agents(p)),
-                at,
-            )
-        {
+                let sent = this.update(cx, |shell, cx| shell.transit_activated(pid, front, cx));
+                if !sent.is_ok_and(|windows| windows.is_empty()) {
+                    return;
+                }
+            }
+            if let Some(kept) = decision
+                && kept.await.is_err()
+            {
+                return;
+            }
+            let _ = this.update(cx, |shell, cx| shell.remind_where(pid, false, cx).detach());
+        })
+        .detach();
+        if after_input {
             return;
         }
         // Over Agent Screen, as after a Viewer click (#41), only the agents'
@@ -73,16 +68,14 @@ impl Shell {
         else {
             return;
         };
-        let agents = instance || started(pid);
         if !agents || crate::mac::ime::holding(pid) {
             return;
         }
         // Never to another agent's app: the front would only move from one
         // agent's app to the next (`launch_front::return_front_to`).
-        let Some(previous) = agent_screen_model::launch_front::return_front_to(
-            previous,
-            started(previous) || crate::mac::devtools::is_agents(previous),
-        ) else {
+        let Some(previous) =
+            agent_screen_model::launch_front::return_front_to(previous, previous_agents)
+        else {
             log::info!(
                 "pid {pid}, an app on an Agent Display, came to the front after pid {previous}, an agent's app too; no give-back"
             );
