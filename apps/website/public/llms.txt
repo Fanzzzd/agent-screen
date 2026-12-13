@@ -22,6 +22,9 @@
 - [Autonomy Modes](https://agentscreen.app/autonomy/): Ask, Auto, and YOLO; what stays with the user in every mode; the red glow and the Control-Option-Command-Period Stop chord; Allow agents on your screens and No restrictions; the keychain-sealed setting.
 - [AI agent virtual display architecture](https://agentscreen.app/virtual-display/): CGVirtualDisplay, SkyLight background input (ADR 0001), window ownership (ADR 0007), window recovery, Window Turn and App Turn (ADR 0030), display parking (ADR 0026, ADR 0034), the SQLite store (ADR 0035), the Autonomy seal (ADR 0036), and ColorSync cleanup (ADR 0009).
 
+<!-- blog:start -->
+<!-- blog:end -->
+
 ## Install
 
 ```sh

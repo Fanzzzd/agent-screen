@@ -1,6 +1,7 @@
-// Builds the blog from apps/website/blog/<slug>.md (or .html) into public/:
+// Builds the blog from apps/website/blog/<slug>.html, HTML fragments with front matter, into public/:
 // public/blog/<slug>/index.html, public/blog/index.html, public/blog/rss.xml,
-// the /blog/ URLs in public/sitemap.xml and the "## Blog" section of public/llms.txt.
+// the /blog/ URLs in public/sitemap.xml and the lines between the blog markers in public/llms.txt.
+// Every file it writes under public/blog/ carries MARK; it never overwrites or deletes a file without it.
 // `node scripts/blog.mjs` writes them; `--check` changes nothing and exits 1 when one is stale.
 // `--src <dir>` and `--public <dir>` point it elsewhere (the tests use them).
 import { createHash } from "node:crypto";
@@ -62,170 +63,16 @@ export function parseFrontMatter(text, file = "post") {
   return { data, body: src.slice(m[0].length) };
 }
 
-function slugify(text) {
-  return (
-    text
-      .toLowerCase()
-      .replace(/<[^>]*>/g, "")
-      .replace(/&[a-z]+;/g, "")
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "") || "section"
-  );
-}
-
-// The index of the bracket that closes the one at `open`, counting nested pairs; -1 when none does.
-function closing(text, open, left, right) {
-  let depth = 0;
-  for (let i = open; i < text.length; i++) {
-    if (text[i] === left) depth++;
-    else if (text[i] === right && --depth === 0) return i;
-  }
-  return -1;
-}
-
-function emphasis(html) {
-  return html
-    .replace(/\*\*(?=\S)([^*]*\S)\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^\w*])\*(?=\S)([^*]*\S)\*(?!\w)/g, "$1<em>$2</em>");
-}
-
-// Code spans, images, links, **bold** and *italic*. Everything else is escaped text.
-// A link's target may hold balanced parentheses and is never formatted.
-export function inline(text) {
-  const kept = [];
-  const codes = [];
-  const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
-  const plain = (t) => t.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)] ?? "");
-  const links = (raw) => {
-    let out = "";
-    let i = 0;
-    while (i < raw.length) {
-      const image = raw.startsWith("![", i);
-      const open = image ? i + 1 : i;
-      if (raw[open] === "[") {
-        const close = closing(raw, open, "[", "]");
-        const end = close > 0 && raw[close + 1] === "(" ? closing(raw, close + 1, "(", ")") : -1;
-        const target = end > 0 ? raw.slice(close + 2, end).trim() : "";
-        if (target && !/\s/.test(target)) {
-          const label = raw.slice(open + 1, close);
-          out += keep(
-            image
-              ? `<img src="${esc(target)}" alt="${esc(plain(label))}" loading="lazy" decoding="async">`
-              : `<a href="${esc(target)}">${emphasis(esc(links(label)))}</a>`,
-          );
-          i = end + 1;
-          continue;
-        }
-      }
-      out += raw[i++];
-    }
-    return out;
-  };
-  let s = text.replace(/`([^`]+)`/g, (_, code) => {
-    codes[kept.length] = code;
-    return keep(`<code>${esc(code)}</code>`);
-  });
-  s = emphasis(esc(links(s)));
-  // A link label may hold a code span or an image, so restore until none is left.
-  while (/\u0000\d+\u0000/.test(s)) s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
-  return s;
-}
-
-// A small Markdown subset: ## to #### headings, paragraphs, - and 1. lists, > quotes,
-// ``` fences, --- rules, and raw HTML blocks (a line that starts with a tag, up to a blank line).
-export function markdownToHtml(md, file = "post", ids = new Set()) {
-  const lines = md.replace(/\r\n?/g, "\n").split("\n");
-  const out = [];
-  const startsBlock = (line) =>
-    /^(```|#{1,6}\s|>|[-*]\s+|\d+\.\s+|<\/?[A-Za-z!])/.test(line) || /^(-{3,}|\*{3,})\s*$/.test(line);
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-    const fence = /^```\s*([\w+-]*)\s*$/.exec(line);
-    if (fence) {
-      const start = i;
-      const code = [];
-      i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) code.push(lines[i++]);
-      if (i >= lines.length) throw new Error(`${file}: the code fence on line ${start + 1} never closes`);
-      i++;
-      const lang = fence[1] ? ` class="language-${esc(fence[1])}"` : "";
-      out.push(`<div class="code"><pre><code${lang}>${esc(code.join("\n"))}</code></pre></div>`);
-      continue;
-    }
-    if (/^#\s/.test(line)) {
-      throw new Error(`${file}: line ${i + 1} is a # heading; the title is the page's only h1, so start at ##`);
-    }
-    const heading = /^(#{2,4})\s+(.+?)(?:\s+#+)?\s*$/.exec(line);
-    if (heading) {
-      const level = heading[1].length;
-      const html = inline(heading[2]);
-      const base = slugify(html);
-      let id = base;
-      for (let n = 2; ids.has(id); n++) id = `${base}-${n}`;
-      ids.add(id);
-      out.push(`<h${level} id="${id}">${html}</h${level}>`);
-      i++;
-      continue;
-    }
-    if (/^(-{3,}|\*{3,})\s*$/.test(line)) {
-      out.push("<hr>");
-      i++;
-      continue;
-    }
-    if (/^<\/?[A-Za-z!]/.test(line)) {
-      const block = [];
-      while (i < lines.length && lines[i].trim()) block.push(lines[i++]);
-      out.push(block.join("\n"));
-      continue;
-    }
-    if (/^>/.test(line)) {
-      const quote = [];
-      while (i < lines.length && /^>/.test(lines[i])) quote.push(lines[i++].replace(/^>\s?/, ""));
-      out.push(`<blockquote>\n${markdownToHtml(quote.join("\n"), file, ids)}\n</blockquote>`);
-      continue;
-    }
-    const list = /^([-*]|\d+\.)\s+/.exec(line);
-    if (list) {
-      const ordered = /\d/.test(list[1]);
-      const marker = ordered ? /^\d+\.\s+/ : /^[-*]\s+/;
-      const start = ordered ? Number.parseInt(list[1], 10) : 1;
-      const items = [];
-      while (i < lines.length) {
-        // A blank line between items keeps one list, so 1. 2. 3. with gaps still counts on.
-        if (!lines[i].trim() && items.length && i + 1 < lines.length && marker.test(lines[i + 1])) i++;
-        if (marker.test(lines[i])) items.push(lines[i++].replace(marker, ""));
-        else if (/^\s+\S/.test(lines[i]) && items.length) items[items.length - 1] += ` ${lines[i++].trim()}`;
-        else break;
-      }
-      const tag = ordered ? "ol" : "ul";
-      const open = ordered && start !== 1 ? `<ol start="${start}">` : `<${tag}>`;
-      out.push(`${open}\n${items.map((item) => `<li>${inline(item)}</li>`).join("\n")}\n</${tag}>`);
-      continue;
-    }
-    const para = [];
-    while (i < lines.length && lines[i].trim() && (para.length === 0 || !startsBlock(lines[i]))) {
-      para.push(lines[i++].trim());
-    }
-    out.push(`<p>${inline(para.join(" "))}</p>`);
-  }
-  return out.join("\n");
-}
-
-// Reads every <slug>.md and <slug>.html in `srcDir`, newest first. Drafts (draft: true) stay out.
+// Reads every <slug>.html in `srcDir`, newest first. Drafts (draft: true) stay out.
 export function loadPosts(srcDir) {
   if (!existsSync(srcDir)) throw new Error(`${srcDir}: no such folder of posts`);
   const posts = [];
   for (const name of readdirSync(srcDir).sort()) {
-    const ext = /\.(md|html)$/.exec(name)?.[1];
-    if (!ext) continue;
-    const slug = name.slice(0, -ext.length - 1);
     const file = join(srcDir, name);
-    if (!SLUG.test(slug)) throw new Error(`${file}: the file name must be a slug like my-first-post.${ext}`);
+    if (name.endsWith(".md")) throw new Error(`${file}: posts are HTML fragments; rename it to .html and write HTML`);
+    if (!name.endsWith(".html")) continue;
+    const slug = name.slice(0, -".html".length);
+    if (!SLUG.test(slug)) throw new Error(`${file}: the file name must be a slug like my-first-post.html`);
     const { data, body } = parseFrontMatter(readFileSync(file, "utf8"), file);
     if ("draft" in data && typeof data.draft !== "boolean") {
       throw new Error(`${file}: draft must be true or false, not ${JSON.stringify(data.draft)}`);
@@ -252,7 +99,7 @@ export function loadPosts(srcDir) {
     }
     if (updated < data.published) throw new Error(`${file}: updated ${updated} is before published ${data.published}`);
     if (posts.some((p) => p.slug === slug)) throw new Error(`${file}: another post already uses the slug ${slug}`);
-    const html = ext === "md" ? markdownToHtml(body, file) : body.trim();
+    const html = body.trim();
     posts.push({
       slug,
       title: data.title,
@@ -494,6 +341,7 @@ export function renderRss(posts) {
     </item>`,
   );
   return `<?xml version="1.0" encoding="UTF-8"?>
+${MARK} from apps/website/blog/. Edit the posts there, then run node apps/website/scripts/blog.mjs. -->
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/elements/1.1/">
   <channel>
     <title>Agent Screen blog</title>
@@ -518,23 +366,31 @@ export function updateSitemap(xml, posts) {
   return kept.replace("</urlset>", () => `${urls}</urlset>`);
 }
 
-// Replaces the "## Blog" section of llms.txt, placed before "## Install". An empty blog has none.
-// The file keeps its own line endings: CRLF in, CRLF out.
-export function updateLlms(text, posts) {
-  const crlf = /\r\n/.test(text);
-  const out = updateLlmsLf(text.replace(/\r?\n/g, "\n"), posts);
-  return crlf ? out.replace(/\n/g, "\r\n") : out;
-}
+export const LLMS_START = "<!-- blog:start -->";
+export const LLMS_END = "<!-- blog:end -->";
 
-function updateLlmsLf(text, posts) {
-  // A section ends at the next "## " heading or at the end of the file; every copy goes.
-  const kept = text.replace(/^## Blog\n[\s\S]*?(?=^## |(?![\s\S]))/gm, "");
-  if (!posts.length) return kept;
-  const section = `## Blog\n\n- [Blog index](${BLOG}) and [RSS feed](${BLOG}rss.xml)\n${posts
-    .map((p) => `- [${p.title.replace(/[\\[\]]/g, "\\$&")}](${p.url}): ${p.description}`)
-    .join("\n")}\n\n`;
-  if (!kept.includes("\n## Install\n")) throw new Error("llms.txt has no ## Install section to put ## Blog before");
-  return kept.replace("\n## Install\n", () => `\n${section}## Install\n`);
+// Rewrites the lines between the two marker lines of llms.txt, and nothing else.
+// Each marker must be there exactly once, start before end. The file keeps its own line endings.
+export function updateLlms(text, posts) {
+  const eol = /\r\n/.test(text) ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  const at = (marker) => lines.flatMap((line, i) => (line === marker ? [i] : []));
+  const [start, end] = [at(LLMS_START), at(LLMS_END)];
+  if (start.length !== 1 || end.length !== 1 || start[0] > end[0]) {
+    throw new Error(`llms.txt needs one ${LLMS_START} line and, after it, one ${LLMS_END} line`);
+  }
+  const label = (title) => title.replace(/[\\[\]]/g, "\\$&");
+  const section = posts.length
+    ? [
+        "",
+        "## Blog",
+        "",
+        `- [Blog index](${BLOG}) and [RSS feed](${BLOG}rss.xml)`,
+        ...posts.map((p) => `- [${label(p.title)}](${p.url}): ${p.description}`),
+        "",
+      ]
+    : [];
+  return [...lines.slice(0, start[0] + 1), ...section, ...lines.slice(end[0])].join(eol);
 }
 
 // Every file the blog owns under `pubDir`: path relative to it -> content, or null to delete.
@@ -561,6 +417,16 @@ export function build(srcDir, pubDir) {
   files.set("blog/rss.xml", renderRss(posts));
   files.set("sitemap.xml", updateSitemap(readFileSync(join(pubDir, "sitemap.xml"), "utf8"), posts));
   files.set("llms.txt", updateLlms(readFileSync(join(pubDir, "llms.txt"), "utf8"), posts));
+  // A file at a path the blog writes must carry MARK, or it is someone else's and stays.
+  const foreign = [];
+  for (const rel of files.keys()) {
+    if (!rel.startsWith("blog/")) continue;
+    const path = join(pubDir, rel);
+    if (existsSync(path) && !readFileSync(path, "utf8").includes(MARK)) foreign.push(rel);
+  }
+  if (foreign.length) {
+    throw new Error(`${foreign.join(", ")}: not written by blog.mjs (no "${MARK}" line), so it is not overwritten. Move or trash it.`);
+  }
   // Every other file under public/blog/, a removed post's page included, is an orphan.
   // The generator never deletes one: it names them and fails, and the author trashes them.
   const orphans = [];

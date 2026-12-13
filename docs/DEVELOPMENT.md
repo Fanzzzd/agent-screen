@@ -855,19 +855,17 @@ The preview generator parses the production Rust control points and stroke const
 
 ## Add a blog post
 
-Posts live in `apps/website/blog/`, one file per post, named `<slug>.md` or `<slug>.html`. The slug is lowercase letters, digits and hyphens, and the post is served at `https://agentscreen.app/blog/<slug>/`. Each file starts with front matter:
+Posts live in `apps/website/blog/`, one HTML fragment per post, named `<slug>.html`. The slug is lowercase letters, digits and hyphens, and the post is served at `https://agentscreen.app/blog/<slug>/`. Each file starts with front matter, then the body as HTML, which goes into the page as written:
 
-```md
+```html
 ---
 title: How agents share one Mac app
 description: One or two sentences for the index, search results, link cards and the feed.
 published: 2026-12-20
 updated: 2026-12-22
 ---
-
-## First section
-
-Text, `code`, [links](/mcp-clients/), **bold**, *italic*, lists, > quotes and ``` fences.
+<h2 id="turns">Turns</h2>
+<p>Text with <code>code</code> and a <a href="/mcp-clients/">link</a>.</p>
 ```
 
 | Field         | Required | Meaning                                                            |
@@ -876,11 +874,11 @@ Text, `code`, [links](/mcp-clients/), **bold**, *italic*, lists, > quotes and ``
 | `description` | yes      | The lede, the meta and OG description, the feed item's description |
 | `published`   | yes      | `YYYY-MM-DD`; the index and the feed sort by it, newest first      |
 | `updated`     | no       | `YYYY-MM-DD`, defaults to `published`; the sitemap's `lastmod`     |
-| `draft`       | no       | `true` keeps the post out of every generated file                  |
+| `draft`       | no       | `true` or `false`; `true` keeps the post out of every output       |
 
-The author is Fanzzzd on every post. A title or description with a control character fails the build, since the feed is XML. A `.md` post uses a small Markdown subset: `##` to `####` headings (the title is the only h1), paragraphs, `-` and `1.` lists, `>` quotes, fenced code, `---` rules, and raw HTML blocks (a line that starts with a tag, up to the next blank line). A `.html` post is an HTML fragment used as is. `draft` must be `true` or `false`.
+The author is Fanzzzd on every post. The title is the page's only h1, so start the body's headings at h2. A title or description with a control character fails the build, since the feed is XML. A `.md` file in `apps/website/blog/` fails the build: there is no Markdown.
 
-Put a post's images in `apps/website/public/media/blog/` and link them as `/media/blog/<file>`. `version-media.mjs` adds `?v=` hashes only to files directly in `/media/`, so files in `/media/blog/` are revalidated on each visit, as before; use a new file name when an image changes.
+Put a post's images in `apps/website/public/media/blog/` and link them as `/media/blog/<file>`. `version-media.mjs` adds `?v=` hashes only to files directly in `/media/`, so files in `/media/blog/` are revalidated on each visit, as before; use a new file name when an image changes. `version-media.mjs` also versions this site's asset paths it finds in a body's text, such as `/styles.css"` in code; escape the quote as `&quot;` in code samples.
 
 Then run the generator and commit what it writes:
 
@@ -889,7 +887,9 @@ node apps/website/scripts/blog.mjs           # or: pnpm --dir apps/website run b
 node apps/website/scripts/blog.mjs --check   # what CI and deploy run; exits 1 when an output is stale
 ```
 
-It writes `apps/website/public/blog/<slug>/index.html` (BlogPosting and BreadcrumbList JSON-LD, canonical, OG tags, visible Published and Updated dates), `public/blog/index.html`, `public/blog/rss.xml` (a summary feed: each item has the title, link, guid, pubDate and the front matter description, no post HTML), the `/blog/` URLs in `public/sitemap.xml` and the `## Blog` section of `public/llms.txt`. It never deletes anything. A file in `public/blog/` it did not write, such as the page of a post you removed, fails both the build and `--check`, named, until you trash it. A `--src` folder that does not exist is an error. While the blog has no post, `/blog/` is `noindex` and stays out of the sitemap and `llms.txt`. The Worker redirects `/blog` and `/blog/<slug>` to the slash form with a 301 and serves the feed as `application/rss+xml; charset=utf-8`. `website.yml` runs the check and `node --test apps/website/scripts/blog.test.mjs`, and `cargo test -p agent-screen-mcp --lib published_lists` checks that each post's `dateModified` and Updated date match its sitemap `lastmod`. The tests build the fixtures in `apps/website/scripts/fixtures/blog/` into a temporary folder; they never reach the site.
+It writes `apps/website/public/blog/<slug>/index.html` (BlogPosting and BreadcrumbList JSON-LD, canonical, OG tags, visible Published and Updated dates), `public/blog/index.html`, `public/blog/rss.xml` (a summary feed: each item has the title, link, guid, pubDate and the front matter description, no post HTML), the `/blog/` URLs in `public/sitemap.xml`, and in `public/llms.txt` the lines between `<!-- blog:start -->` and `<!-- blog:end -->`. Each marker line must be there exactly once, or the build fails; the generator changes nothing else in `llms.txt`.
+
+Every file it writes under `public/blog/` starts with a `<!-- Generated by scripts/blog.mjs` comment. It never overwrites a file without that comment and never deletes anything: a file without the comment at a path it writes, or any file in `public/blog/` it did not write (such as the page of a post you removed), fails both the build and `--check`, named, until you move or trash it. A `--src` folder that does not exist is an error. While the blog has no post, `/blog/` is `noindex` and stays out of the sitemap and `llms.txt`. The Worker redirects `/blog` and `/blog/<slug>` to the slash form with a 301 and serves the feed as `application/rss+xml; charset=utf-8`. `website.yml` runs the check and `node --test apps/website/scripts/blog.test.mjs`, and `cargo test -p agent-screen-mcp --lib published_lists` checks that each post's `dateModified` and Updated date match its sitemap `lastmod`. The tests build the fixtures in `apps/website/scripts/fixtures/blog/` into a temporary folder; they never reach the site.
 
 ## Release
 
