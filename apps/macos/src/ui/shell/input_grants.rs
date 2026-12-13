@@ -54,17 +54,17 @@ impl Shell {
             .get_or_insert_with(activity::Waiting::start);
         self.mode_opening = true;
         cx.spawn(async move |this, cx| {
-            // The tap's live check runs here, off the main thread: a grant
-            // opens only while the observer keeps the token it checked.
-            let (hands, observed) = cx
+            let hands = cx
                 .background_executor()
-                .spawn(async { (activity::hands(), real_input::observer_token()) })
+                .spawn(async { activity::hands() })
                 .await;
             let decision = autonomy::decide(mode, Crossing::RealInput, Subject::default(), &hands);
             let saved = match decision {
+                // The tap's live check runs last, off the main thread: a
+                // grant opens only while it still vouches for the observer.
                 Decision::Go => Some(
                     cx.background_executor()
-                        .spawn(async { real_input::save() })
+                        .spawn(async { (real_input::save(), real_input::observer_token()) })
                         .await,
                 ),
                 _ => None,
@@ -72,7 +72,7 @@ impl Shell {
             let _ = this.update(cx, |shell, cx| {
                 shell.mode_opening = false;
                 let sample_ms = agent_screen_model::user_activity::WAITING_SAMPLE_MS;
-                let Some(saved) = saved else {
+                let Some((saved, observed)) = saved else {
                     let wait = match decision {
                         Decision::WaitHands(busy) => Some(ModeWait::Hands(busy)),
                         _ => None,
@@ -109,7 +109,7 @@ impl Shell {
                 }
                 // The observer may have gone during those reads, or its
                 // tap was off in WindowServer: no glow, no real input.
-                if observed.is_none() || real_input::current_observer_token() != observed {
+                if observed.is_none() || real_input::vouched_observer_token() != observed {
                     shell.mode_blocked(Blocker::Observer, cx);
                     return;
                 }

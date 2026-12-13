@@ -235,44 +235,46 @@ pub fn user_input_seq() -> u64 {
 /// Makes a WindowServer call: never on the main thread. Each answer is kept
 /// for `vouched_token`.
 pub fn observer_token() -> Option<ObserverToken> {
+    let seq = CHECK_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let at_us = now_us();
     let token = observer_token_with(&OBSERVER, || {
         tap_port().is_some_and(|tap| CGEvent::tap_is_enabled(&tap))
     });
-    *HEALTH
+    HEALTH
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        token.map(|token| tap_health::Check { token, at_us });
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record(seq, token.map(|token| tap_health::Check { token, at_us }));
     token
 }
 
-/// The observer's token as its own state has it, with no WindowServer call.
-/// Equal to a live `observer_token()` read earlier, it proves no disable or
-/// recovery the tap's thread has seen came between.
-pub(crate) fn current_observer_token() -> Option<ObserverToken> {
-    OBSERVER.token()
-}
+/// The latest live check of the tap, made off the main thread.
+static HEALTH: std::sync::Mutex<tap_health::Health<ObserverToken>> =
+    std::sync::Mutex::new(tap_health::Health::new());
 
-/// The last live check of the tap, made off the main thread.
-static HEALTH: std::sync::Mutex<Option<tap_health::Check<ObserverToken>>> =
-    std::sync::Mutex::new(None);
+/// Numbers the live checks as they begin.
+static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The observer's current token when a recent live check vouches for it,
+/// The observer's current token when the latest live check vouches for it,
 /// without a WindowServer call, so the main thread may ask.
-fn vouched_token() -> Option<ObserverToken> {
-    vouched_token_with(&OBSERVER, &HEALTH, now_us())
+pub(crate) fn vouched_observer_token() -> Option<ObserverToken> {
+    vouched_check(&OBSERVER, &HEALTH, now_us()).map(|c| c.token)
 }
 
-pub(super) fn vouched_token_with(
+/// The latest live check, when it vouches for the observer's current token.
+pub(super) fn vouched_check(
     state: &ObserverState,
-    health: &std::sync::Mutex<Option<tap_health::Check<ObserverToken>>>,
+    health: &std::sync::Mutex<tap_health::Health<ObserverToken>>,
     now_us: u64,
-) -> Option<ObserverToken> {
+) -> Option<tap_health::Check<ObserverToken>> {
     let current = state.token()?;
-    let check = *health
+    let check = health
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    tap_health::vouches(check.as_ref(), &current, now_us).then_some(current)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .check()
+        .copied();
+    tap_health::vouches(check.as_ref(), &current, now_us)
+        .then_some(check)
+        .flatten()
 }
 
 /// Ask WindowServer about the tap every `CHECK_EVERY_MS` on a thread of
@@ -316,11 +318,16 @@ pub(crate) fn observer_user_idle() -> Option<f64> {
 
 /// Idle seconds for all tapped input types while the observer is watching and
 /// a live check from the last `MAX_AGE_US` vouches for its tap, unaffected
-/// by Agent Screen posts; None when the observer is not watching, disabled,
-/// or unchecked. Makes no WindowServer call, so the main thread may ask.
-pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
-    vouched_token()?;
-    OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+/// by Agent Screen posts, and the check's age in seconds; None when the
+/// observer is not watching, disabled, or unchecked. Makes no WindowServer
+/// call, so the main thread may ask. The check vouches only for input up to
+/// its start: `tap_health::idle_since_check` judges what came after.
+pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<(f64, f64)> {
+    let now = now_us();
+    let check = vouched_check(&OBSERVER, &HEALTH, now)?;
+    let tapped = OBSERVER.tapped_idle_at(raw_hid_secs, now)?;
+    let age = std::time::Duration::from_micros(now.saturating_sub(check.at_us));
+    Some((tapped, age.as_secs_f64()))
 }
 
 /// Lock-free variant of `observer_tapped_idle` (no `CGEventTapIsEnabled` IPC)

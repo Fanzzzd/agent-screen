@@ -22,9 +22,9 @@ pub use buttons::{
     clear_held_user_buttons, held_user_buttons, replayed_user_buttons, user_button_down,
     user_buttons_event,
 };
-pub(crate) use observer::{current_observer_token, observer_user_idle};
 #[cfg(test)]
 pub use observer::{noted_here, user_event};
+pub(crate) use observer::{observer_user_idle, vouched_observer_token};
 
 #[cfg(test)]
 pub use buttons::user_buttons;
