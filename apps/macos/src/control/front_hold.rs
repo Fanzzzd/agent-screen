@@ -15,6 +15,7 @@
 //! The rules are in `agent_screen_model::front_hold`.
 
 use super::off;
+use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::key_hold;
 use crate::model::{DisplayId, WindowTarget};
@@ -30,7 +31,7 @@ const TICK: Duration = Duration::from_millis(20);
 
 /// The user pressed the button for display `display` in Agent Screen's
 /// window number `window`, which is key.
-pub fn press(core: Entity<Core>, display: DisplayId, window: u32, cx: &mut App) {
+pub(crate) fn press(core: Entity<Core>, display: DisplayId, window: u32, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         let end = hold(&core, display, None, window, Initiator::User, cx).await;
         log::info!("front hold for display {display}: {end:?}");
@@ -42,7 +43,7 @@ pub fn press(core: Entity<Core>, display: DisplayId, window: u32, cx: &mut App) 
 /// Auto with the hands At Rest, in YOLO once the request is queued
 /// (ADR 0025). Agent Screen takes the front with `native::front_anchor`,
 /// verified against `expected_app` and re-checked for Protected App status.
-pub fn by_mode(
+pub(crate) fn by_mode(
     core: Entity<Core>,
     display: DisplayId,
     expected_app: i32,
@@ -80,32 +81,104 @@ pub fn by_mode(
     .detach();
 }
 
-/// Run display `display`'s waiting actions, holding the front if their app
-/// has it. None when nothing waits, or a hold goes on already.
-pub async fn hold(
+/// What the user's typing meanwhile says to a hold.
+fn keys_input(keys: Option<&key_hold::Hold>) -> Keys {
+    match keys.map(key_hold::Hold::status) {
+        None => Keys::Quiet,
+        Some(key_hold::Status::Ended) => Keys::Ended,
+        Some(key_hold::Status::Holding {
+            asked: Some(agent_screen_model::key_hold::End::Pressed),
+            ..
+        }) => Keys::Pressed,
+        // Full: the user typed that much.
+        Some(
+            key_hold::Status::Holding { asked: Some(_), .. }
+            | key_hold::Status::Holding { typed: true, .. },
+        ) => Keys::Typed,
+        Some(key_hold::Status::Holding { .. }) => Keys::Quiet,
+    }
+}
+
+/// The hold's ticks, until it ends.
+async fn run_hold(
     core: &Entity<Core>,
-    display: DisplayId,
-    expected_app: Option<i32>,
-    window: u32,
+    (display, app, own): (DisplayId, i32, i32),
+    (started, initiator): (Instant, Initiator),
+    keys: Option<&key_hold::Hold>,
+    mut phase: Phase,
+    cx: &mut AsyncApp,
+) -> End {
+    loop {
+        let input = keys_input(keys);
+        let own_front = crate::mac::input::server_front() == own;
+        // Not while the display is in a Takeover: they wait for its end.
+        let pending = core.read_with(cx, |c, _| {
+            let live = c.displays.get(display).is_some_and(|d| !d.takeover);
+            if live {
+                c.input_queue.pending_on(display, app)
+            } else {
+                0
+            }
+        });
+        let elapsed = cast::millis(started.elapsed());
+        match front_hold::next(
+            phase,
+            elapsed,
+            own_front,
+            pending,
+            input,
+            initiator.yields(),
+        ) {
+            Next::Wait => {}
+            Next::Run => {
+                phase = Phase::Running;
+                // Only now, with WindowServer's word: the waiting actions
+                // start once Agent Screen counts as the front app.
+                if crate::mac::input::front() != Some(own) {
+                    crate::mac::input::note_activation(Some(own));
+                }
+            }
+            Next::End(end) => return end,
+        }
+        cx.background_executor().timer(TICK).await;
+    }
+}
+
+/// The user's keys typed meanwhile wait for their window. With none, they go
+/// to Agent Screen's window the user pressed in, as after any click there.
+/// Busy (nothing runs) when another key hold goes on.
+fn keys_for(
+    user: Option<WindowTarget>,
+    app: i32,
+    own: i32,
+) -> Result<Option<key_hold::Hold>, KeyHoldBusy> {
+    let Some(user) = user else {
+        log::info!(
+            "front hold: pid {app} has no window of the user's focused; the actions run and Agent Screen keeps the front"
+        );
+        return Ok(None);
+    };
+    let Some(keys) = key_hold::start_with(user, Some(own)) else {
+        log::info!("front hold: another key hold goes on; nothing runs");
+        return Err(KeyHoldBusy);
+    };
+    Ok(Some(keys))
+}
+
+/// Another key hold goes on.
+struct KeyHoldBusy;
+
+/// Where the front goes after the hold: the app's focused window, unless it
+/// is the agent's or accessibility can't name it (`front_hold::back`). None
+/// when nothing runs.
+async fn back_target(
+    app: i32,
+    own: i32,
+    start: Start,
     initiator: Initiator,
     cx: &mut AsyncApp,
-) -> Option<End> {
-    let own = std::process::id() as i32;
-    let app = core.read_with(cx, |c, _| c.input_queue.waits_on(display))?;
-    if expected_app.is_some_and(|want| want != app) {
-        log::info!(
-            "front hold: display {display} now waits on pid {app}, not approved pid {expected_app:?}; nothing runs"
-        );
-        return None;
-    }
+) -> Option<Back> {
     let by_mode = matches!(initiator, Initiator::Mode(_));
-    let start = front_hold::start(crate::mac::input::front(), own, app);
-    if start == Start::NotNeeded {
-        log::info!("front hold: pid {app} isn't in front; its actions run by themselves");
-        return None;
-    }
-    // Where the front goes after: the app's focused window, unless it is
-    // the agent's or accessibility can't name it (`front_hold::back`).
     // For mode-initiated holds, re-verify `app` and the live front process
     // before touching AX or taking front, so a newly foregrounded Protected
     // App can never be displaced.
@@ -124,34 +197,46 @@ pub async fn hold(
         );
         return None;
     }
-    let Some(back) = back else {
+    if back.is_none() {
         log::info!("front hold: pid {app} has no window of the user's focused; nothing runs");
+    }
+    back
+}
+
+/// Run display `display`'s waiting actions, holding the front if their app
+/// has it. None when nothing waits, or a hold goes on already.
+pub(crate) async fn hold(
+    core: &Entity<Core>,
+    display: DisplayId,
+    expected_app: Option<i32>,
+    window: u32,
+    initiator: Initiator,
+    cx: &mut AsyncApp,
+) -> Option<End> {
+    let own = cast::own_pid();
+    let app = core.read_with(cx, |c, _| c.input_queue.waits_on(display))?;
+    if expected_app.is_some_and(|want| want != app) {
+        log::info!(
+            "front hold: display {display} now waits on pid {app}, not approved pid {expected_app:?}; nothing runs"
+        );
         return None;
-    };
+    }
+    let by_mode = matches!(initiator, Initiator::Mode(_));
+    let start = front_hold::start(crate::mac::input::front(), own, app);
+    if start == Start::NotNeeded {
+        log::info!("front hold: pid {app} isn't in front; its actions run by themselves");
+        return None;
+    }
+    let back = back_target(app, own, start, initiator, cx).await?;
     let user = match back {
         Back::User(window_id) => Some(WindowTarget {
             pid: app,
             window_id,
         }),
-        Back::Stay => {
-            log::info!(
-                "front hold: pid {app} has no window of the user's focused; the actions run and Agent Screen keeps the front"
-            );
-            None
-        }
+        Back::Stay => None,
     };
-    // The user's keys typed meanwhile wait for their window. With none,
-    // they go to Agent Screen's window the user pressed in, as after any
-    // click there.
-    let keys = match user {
-        Some(user) => match key_hold::start_with(user, Some(own)) {
-            Some(keys) => Some(keys),
-            None => {
-                log::info!("front hold: another key hold goes on; nothing runs");
-                return None;
-            }
-        },
-        None => None,
+    let Ok(keys) = keys_for(user, app, own) else {
+        return None;
     };
     if !core.update(cx, |c, _| c.input_queue.start_hold(display, app)) {
         drop(keys);
@@ -176,58 +261,20 @@ pub async fn hold(
         return None;
     }
     let started = Instant::now();
-    let mut phase = Phase::Taking;
+    let phase = Phase::Taking;
     if start == Start::Take {
         let taken = crate::mac::input::take_front(window);
         log::info!("front hold: Agent Screen asks for the front from pid {app}: {taken}");
     }
-    let end = loop {
-        let input = match keys.as_ref().map(|k| k.status()) {
-            None => Keys::Quiet,
-            Some(key_hold::Status::Ended) => Keys::Ended,
-            Some(key_hold::Status::Holding {
-                asked: Some(agent_screen_model::key_hold::End::Pressed),
-                ..
-            }) => Keys::Pressed,
-            // Full: the user typed that much.
-            Some(
-                key_hold::Status::Holding { asked: Some(_), .. }
-                | key_hold::Status::Holding { typed: true, .. },
-            ) => Keys::Typed,
-            Some(key_hold::Status::Holding { .. }) => Keys::Quiet,
-        };
-        let own_front = crate::mac::input::server_front() == own;
-        // Not while the display is in a Takeover: they wait for its end.
-        let pending = core.read_with(cx, |c, _| {
-            let live = c.displays.get(display).is_some_and(|d| !d.takeover);
-            if live {
-                c.input_queue.pending_on(display, app)
-            } else {
-                0
-            }
-        });
-        let elapsed = started.elapsed().as_millis() as u64;
-        match front_hold::next(
-            phase,
-            elapsed,
-            own_front,
-            pending,
-            input,
-            initiator.yields(),
-        ) {
-            Next::Wait => {}
-            Next::Run => {
-                phase = Phase::Running;
-                // Only now, with WindowServer's word: the waiting actions
-                // start once Agent Screen counts as the front app.
-                if crate::mac::input::front() != Some(own) {
-                    crate::mac::input::note_activation(Some(own));
-                }
-            }
-            Next::End(end) => break end,
-        }
-        cx.background_executor().timer(TICK).await;
-    };
+    let end = run_hold(
+        core,
+        (display, app, own),
+        (started, initiator),
+        keys.as_ref(),
+        phase,
+        cx,
+    )
+    .await;
     // Nothing more starts; what is sending finishes first.
     core.update(cx, |c, _| c.input_queue.end_hold());
     let ending = Instant::now();
@@ -309,7 +356,7 @@ impl Drop for Clear {
 /// Give app `app` the front back, with the user's window `user` key, and
 /// say whether both hold. Everything here counts against `GIVE_BACK_MS`,
 /// from its first line: the front first, as `give_front` makes `user` key
-/// with it, then, only if it didn't, an AXMain write on a thread of its
+/// with it, then, only if it didn't, an `AXMain` write on a thread of its
 /// own, since that write can wait on the app and the input gate. A late
 /// write lands on the user's own window.
 fn give_back(app: i32, user: WindowTarget) -> bool {

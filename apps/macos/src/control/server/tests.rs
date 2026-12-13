@@ -10,7 +10,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 /// macOS as a test describes it: every pid has `parent`, runs
-/// AgentScreen with `arguments`, and has pid version `version`.
+/// `AgentScreen` with `arguments`, and has pid version `version`.
 #[derive(Default)]
 struct Fake {
     parent: Mutex<Option<i32>>,
@@ -43,7 +43,7 @@ impl Processes for FakeProcesses {
 fn orphan(arguments: &[&str]) -> Arc<Fake> {
     let fake = Arc::new(Fake::default());
     *fake.parent.lock().unwrap() = Some(1);
-    *fake.arguments.lock().unwrap() = arguments.iter().map(|s| s.to_string()).collect();
+    *fake.arguments.lock().unwrap() = arguments.iter().map(ToString::to_string).collect();
     fake
 }
 
@@ -77,7 +77,7 @@ fn hello(connection: &str) -> Vec<u8> {
             pid: 4321,
             connection: Some(connection.into()),
             cwd: "/w/proj".into(),
-            env: Default::default(),
+            env: std::collections::BTreeMap::default(),
         },
         parent_pid: 4320,
         build: None,
@@ -209,7 +209,7 @@ fn a_connection_the_host_opens_after_its_pipe_ended_serves_nothing() {
         let AppLink::InProcess(open) = in_process(shared.clone(), closed) else {
             panic!("not in process");
         };
-        let _ = close.send(true);
+        close.send(true).ok();
         // A call still running opens a connection and sends at once:
         // the line and the close are both there when it is read. The
         // host may also end the connection before the line goes, and
@@ -241,8 +241,18 @@ fn a_connection_the_host_opens_after_its_pipe_ended_serves_nothing() {
 
 #[test]
 fn a_session_adopts_only_apps_whose_pid_still_has_the_same_process() {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the ledger takes an identity lookup that may find nothing"
+    )]
+    fn identify(pid: i64) -> Option<Identity> {
+        Some(Identity {
+            start_us: if pid == 100 { 1 } else { 2 },
+            executable: "/Applications/App.app/Contents/MacOS/App".into(),
+        })
+    }
     let dir = std::env::temp_dir().join(format!("as-server-ledger-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     // An earlier version's ledger file, which the store imports.
     let file = dir.join("ledger-test.json");
@@ -258,12 +268,6 @@ fn a_session_adopts_only_apps_whose_pid_still_has_the_same_process() {
         .to_string(),
     )
     .unwrap();
-    fn identify(pid: i64) -> Option<Identity> {
-        Some(Identity {
-            start_us: if pid == 100 { 1 } else { 2 },
-            executable: "/Applications/App.app/Contents/MacOS/App".into(),
-        })
-    }
     let store = agent_screen_store::Store::open(&dir, Some("test"));
     let ledger = Ledger::persistent_with(Box::leak(Box::new(store)), identify, None);
     runtime().block_on(async {
@@ -279,7 +283,7 @@ fn a_session_adopts_only_apps_whose_pid_still_has_the_same_process() {
         );
         assert_eq!(params["adopt"], json!([100]));
     });
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 async fn until(what: impl Fn() -> bool) -> bool {
@@ -296,7 +300,7 @@ async fn until(what: impl Fn() -> bool) -> bool {
 #[test]
 fn the_sweep_ends_only_an_mcp_peer_launchd_adopted_and_still_the_same_process() {
     runtime().block_on(async {
-        let me = std::process::id() as i32;
+        let me = cast::own_pid();
         let fake = orphan(&["AgentScreen", "mcp", "--v1"]);
         // The test process's own pid version, as its socket reports it.
         *fake.version.lock().unwrap() = crate::mac::app::pid_version(me);
@@ -364,12 +368,14 @@ fn another_users_connection_is_refused() {
     runtime().block_on(async {
         let fake = Arc::new(Fake::default());
         let (events, _rx) = mpsc::unbounded();
+        // SAFETY: `getuid` takes no arguments, reads no memory and cannot fail.
+        let other_uid = unsafe { libc::getuid() } + 1;
         let shared = Arc::new(Shared {
-            uid: unsafe { libc::getuid() } + 1,
+            uid: other_uid,
             ..Shared::new(events, Arc::default(), Box::new(FakeProcesses(fake)))
         });
         let (mut lines, mut writer) = connect(&shared);
-        let _ = writer.write_all(&hello("conn-u")).await;
+        writer.write_all(&hello("conn-u")).await.ok();
         assert_eq!(next(&mut lines).await, None);
         assert!(shared.peers.lock().unwrap().is_empty());
     });

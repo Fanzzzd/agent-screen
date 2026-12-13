@@ -23,13 +23,13 @@ mod actions_keys;
 mod actions_pointer;
 mod focus_guard;
 
-pub use actions_keys::{key, type_text};
-pub use actions_pointer::{click, click_unverified, set_press_check};
+pub(crate) use actions_keys::{key, type_text};
+pub(crate) use actions_pointer::{click, click_unverified, set_press_check};
 
 /// The agent's window, in an app that is the user's front app with
 /// another window focused.
 #[derive(Clone, Copy, Debug)]
-pub struct Beside {
+pub(crate) struct Beside {
     pub target: WindowTarget,
     /// The window that has focus, the user's.
     pub focused: u32,
@@ -37,31 +37,30 @@ pub struct Beside {
 
 /// The state of `target`'s app, and its focused window when it is the
 /// front app.
-pub async fn front(target: WindowTarget, cx: &AsyncApp) -> (Front, Option<u32>) {
+pub(crate) async fn front(target: WindowTarget, cx: &AsyncApp) -> (Front, Option<u32>) {
     let pid = target.pid;
     if crate::mac::input::front() != Some(pid) {
         return (Front::No, None);
     }
     let window = target.window_id;
-    let focused = match beside::focus_forced_unknown() {
-        true => None,
-        false => {
-            off(cx, move || {
-                ax::focused_window_id(pid).map(|focused| Focused {
-                    window: focused,
-                    on_target_display: focused != window && beside::on_display_of(window, focused),
-                    user_window: beside::user_window(pid),
-                })
+    let focused = if beside::focus_forced_unknown() {
+        None
+    } else {
+        off(cx, move || {
+            ax::focused_window_id(pid).map(|focused| Focused {
+                window: focused,
+                on_target_display: focused != window && beside::on_display_of(window, focused),
+                user_window: beside::user_window(pid),
             })
-            .await
-        }
+        })
+        .await
     };
     (Front::of(true, focused, window), focused.map(|f| f.window))
 }
 
 /// Test hook (`debugFocusUnknown`): the front app's focused window reads
 /// as unknown, as when the app doesn't answer in time.
-pub fn force_focus_unknown(on: bool) {
+pub(crate) fn force_focus_unknown(on: bool) {
     beside::force_focus_unknown(on);
 }
 
@@ -112,7 +111,7 @@ fn blocked(target: WindowTarget, why: String) -> ControlError {
 const ROUTES: &str = "Beside the user's window, type puts text into the field your last click picked, through accessibility; Return confirms or presses what your last click picked, Escape cancels it, BackSpace and cmd+a edit the picked field, and Tab and shift+Tab move focus to the next or previous element of your page and pick it. Other keys have no route there that can't reach the user's window: use act_on_element, or wait until the user switches to another app. Agent Screen won't switch it for them.";
 
 /// Keys that can't go in beside the user's window.
-pub fn refusal(b: Beside, what: &str) -> ControlError {
+pub(crate) fn refusal(b: Beside, what: &str) -> ControlError {
     let n = names(b);
     blocked(
         b.target,
@@ -126,7 +125,7 @@ pub fn refusal(b: Beside, what: &str) -> ControlError {
 }
 
 /// Keys when accessibility didn't say which window has focus.
-pub fn unknown_focus(target: WindowTarget, app: &str) -> ControlError {
+pub(crate) fn unknown_focus(target: WindowTarget, app: &str) -> ControlError {
     blocked(
         target,
         format!(
@@ -152,7 +151,7 @@ thread_local! {
 
 /// A click posted at `point` in `window`: what keys beside the user's
 /// window would go to later.
-pub fn note_click(id: DisplayId, window: WindowTarget, point: (f64, f64)) {
+pub(crate) fn note_click(id: DisplayId, window: WindowTarget, point: (f64, f64)) {
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
@@ -168,7 +167,7 @@ pub fn note_click(id: DisplayId, window: WindowTarget, point: (f64, f64)) {
 
 /// Posted keys may have moved focus away from what the last click picked,
 /// as Tab does.
-pub fn forget(id: DisplayId) {
+pub(crate) fn forget(id: DisplayId) {
     PICKED.with(|p| p.borrow_mut().remove(&id));
 }
 
@@ -252,7 +251,7 @@ fn unverified(target: WindowTarget, what: &str) -> String {
 
 /// Whether `pid` has a window on the user's screens, where they may be
 /// working (`Front::shared`).
-pub async fn user_window(pid: i32, cx: &AsyncApp) -> bool {
+pub(crate) async fn user_window(pid: i32, cx: &AsyncApp) -> bool {
     off(cx, move || beside::user_window(pid)).await
 }
 
@@ -293,12 +292,12 @@ async fn shared(target: WindowTarget, cx: &AsyncApp) -> Option<Shared> {
     }
 }
 
-/// act_on_element's press or click on an item of the app's own menu bar
+/// `act_on_element`'s press or click on an item of the app's own menu bar
 /// while the user may be working in another of its windows (#110): the
 /// command acts on the app's key window, the user's, so it is refused.
-/// An Electron app's item pressed with real_input goes through the Input
+/// An Electron app's item pressed with `real_input` goes through the Input
 /// Queue before this.
-pub async fn menu_bar_refusal(
+pub(crate) async fn menu_bar_refusal(
     target: WindowTarget,
     action: &str,
     element: &ax::Sendable,
@@ -321,23 +320,22 @@ pub async fn menu_bar_refusal(
         app,
         key_window,
     } = shared(target, cx).await?;
-    let electron = match crate::mac::app::is_electron(pid) {
-        true => {
-            " For this Electron app, press it with real_input true: once the user allows it, Agent Screen brings your window forward and clicks the item."
-        }
-        false => "",
+    let electron = if crate::mac::app::is_electron(pid) {
+        " For this Electron app, press it with real_input true: once the user allows it, Agent Screen brings your window forward and clicks the item."
+    } else {
+        ""
     };
     Some(ControlError::failed(format!(
         "{lead}, so {action} was not sent: \"{title}\" is an item of {app}'s menu bar, and a menu command acts on {app}'s key window, {key_window}, not on your window. Nothing ran.{electron} Otherwise use the controls in your window, or wait until the user switches to another app."
     )))
 }
 
-/// act_on_element's `action` on `element` in `target`'s window, when the
-/// user may be working in another window of its app (#110): show_menu is
+/// `act_on_element`'s `action` on `element` in `target`'s window, when the
+/// user may be working in another window of its app (#110): `show_menu` is
 /// refused, as the menu opens in the user's front app and takes their
 /// keyboard, and so is a press or click on a control that opens a menu.
 /// None where the action may go ahead.
-pub async fn element_refusal(
+pub(crate) async fn element_refusal(
     target: WindowTarget,
     action: &str,
     element: &ax::Sendable,
@@ -366,7 +364,7 @@ pub async fn element_refusal(
 /// A posted press, drag or click on `at` that would reach a window of the
 /// user's front app other than its focused one, or one whose focused
 /// window is unknown, takes the user's focus (#110): refused.
-pub async fn posted_press_allowed(
+pub(crate) async fn posted_press_allowed(
     at: (f64, f64),
     what: &str,
     cx: &AsyncApp,
@@ -408,7 +406,7 @@ pub async fn posted_press_allowed(
 /// go out, after the wait for another display's input, the user's window
 /// of `target`'s app had focus (`mac::shared_app::posts_to`). The caller
 /// queues it.
-pub fn took_focus(target: WindowTarget) -> ControlError {
+pub(crate) fn took_focus(target: WindowTarget) -> ControlError {
     let app = windows::find(target.window_id).map_or_else(|| "the app".into(), |w| w.app);
     blocked(
         target,
@@ -422,18 +420,18 @@ pub fn took_focus(target: WindowTarget) -> ControlError {
 /// first was held back, as the user's window of the app took focus or the
 /// element's window left the point. Final, so it is never sent again and
 /// never pressed more times than asked.
-pub fn partial_click(count: i64) -> ControlError {
+pub(crate) fn partial_click(count: i64) -> ControlError {
     ControlError::failed(format!(
         "only part of the {count}-press click went in: after the first press, the user's window of the app took focus or the element's window left the point, so the rest was held back. It will not be sent again. Take a screenshot to see what the first press did before you act again"
     ))
 }
 
-/// act_on_element's press on an element that lists no AXPress, in a window
+/// `act_on_element`'s press on an element that lists no `AXPress`, in a window
 /// of the user's front app whose other window may have focus (#219). An
 /// accessibility press there would do nothing, as in Dia, and a posted
 /// click could take the user's focus. Nothing was sent: the caller queues
 /// it as a click at the element's center.
-pub async fn unlisted_press(target: WindowTarget, cx: &AsyncApp) -> ControlError {
+pub(crate) async fn unlisted_press(target: WindowTarget, cx: &AsyncApp) -> ControlError {
     let none = "the element lists no accessibility press, as a page element in Dia doesn't, so an accessibility press would do nothing";
     match front(target, cx).await {
         (Front::OtherFocused, Some(focused)) => {

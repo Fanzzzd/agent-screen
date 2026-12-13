@@ -21,6 +21,7 @@ use agent_screen_mcp::pipe::FirstLine;
 use futures::channel::{mpsc, oneshot};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,9 +29,11 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
+pub(crate) mod cast;
+
 /// A request the app refused or could not serve.
 #[derive(Debug, Clone)]
-pub struct ControlError {
+pub(crate) struct ControlError {
     pub code: &'static str,
     pub message: String,
     /// For `front_blocked`: the app whose front state refused the action,
@@ -46,7 +49,7 @@ impl ControlError {
     /// Serialized on the wire as `"code": "ended", "currentRun": true`.
     const ENDED_CURRENT_SESSION: &'static str = "ended_current_session";
 
-    pub fn with_code(code: &'static str, m: impl Into<String>) -> Self {
+    pub(crate) fn with_code(code: &'static str, m: impl Into<String>) -> Self {
         Self {
             code,
             message: m.into(),
@@ -55,7 +58,7 @@ impl ControlError {
         }
     }
 
-    pub fn input_pending(m: impl Into<String>, queue: Option<Vec<Value>>) -> Self {
+    pub(crate) fn input_pending(m: impl Into<String>, queue: Option<Vec<Value>>) -> Self {
         Self {
             code: "input_pending",
             message: m.into(),
@@ -64,18 +67,18 @@ impl ControlError {
         }
     }
 
-    pub fn invalid(m: impl Into<String>) -> Self {
+    pub(crate) fn invalid(m: impl Into<String>) -> Self {
         Self::with_code("invalid", m)
     }
-    pub fn not_found(m: impl Into<String>) -> Self {
+    pub(crate) fn not_found(m: impl Into<String>) -> Self {
         Self::with_code("not_found", m)
     }
     /// The window the call names is the display's and still open, but
     /// shows nowhere: minimized, of a hidden app, or on another Space.
-    pub fn off_screen(m: impl Into<String>) -> Self {
+    pub(crate) fn off_screen(m: impl Into<String>) -> Self {
         Self::with_code("off_screen", m)
     }
-    pub fn ended_for(m: impl Into<String>, current_session: bool) -> Self {
+    pub(crate) fn ended_for(m: impl Into<String>, current_session: bool) -> Self {
         Self::with_code(
             if current_session {
                 Self::ENDED_CURRENT_SESSION
@@ -88,25 +91,25 @@ impl ControlError {
     /// Refused only because the user's window of the target app has
     /// focus, before anything was sent: `front_queue` queues the action.
     /// Never sent to an agent with this code.
-    pub fn front_blocked(m: impl Into<String>) -> Self {
+    pub(crate) fn front_blocked(m: impl Into<String>) -> Self {
         Self::with_code("front_blocked", m)
     }
-    pub fn takeover(m: impl Into<String>) -> Self {
+    pub(crate) fn takeover(m: impl Into<String>) -> Self {
         Self::with_code("takeover", m)
     }
     /// Another display's App Turn at the app kept the input out, and
     /// nothing was sent (ADR 0030).
-    pub fn app_busy(m: impl Into<String>) -> Self {
+    pub(crate) fn app_busy(m: impl Into<String>) -> Self {
         Self::with_code("app_busy", m)
     }
-    pub fn failed(m: impl Into<String>) -> Self {
+    pub(crate) fn failed(m: impl Into<String>) -> Self {
         Self::with_code("failed", m)
     }
 }
 
-pub type Reply = Result<Map<String, Value>, ControlError>;
+pub(crate) type Reply = Result<Map<String, Value>, ControlError>;
 
-pub enum Event {
+pub(crate) enum Event {
     Request {
         connection: u64,
         method: String,
@@ -118,11 +121,13 @@ pub enum Event {
     },
 }
 
-pub fn socket_path() -> PathBuf {
+pub(crate) fn socket_path() -> PathBuf {
     let path = agent_screen_mcp::endpoint::socket_path();
-    if let Some(base) = path.parent() {
-        let _ = std::fs::create_dir_all(base);
-        let _ = std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700));
+    if let Some(base) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(base)
+            .and_then(|()| std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)))
+    {
+        log::warn!("control: couldn't prepare {}: {e}", base.display());
     }
     path
 }
@@ -198,7 +203,7 @@ impl Shared {
             peers: Mutex::default(),
             ledger,
             processes,
-            app: std::process::id() as i32,
+            app: cast::own_pid(),
             // SAFETY: getuid has no preconditions.
             uid: unsafe { libc::getuid() },
         }
@@ -218,7 +223,7 @@ static LEDGER: std::sync::OnceLock<(Arc<Ledger>, Mutex<Vec<agent_screen_mcp::led
 /// still theirs (`Displays::live_apps`), so after a restart no display
 /// adopts an app the user took back or one of a display that had ended
 /// (ADR 0021). Writes only when they changed.
-pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
+pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
     let Some((ledger, seen)) = LEDGER.get() else {
         return;
     };
@@ -228,7 +233,7 @@ pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
         .live_ledger_entries()
         .into_iter()
         .map(|(id, kind, session, apps)| agent_screen_mcp::ledger::Live {
-            display: id as u64,
+            display: u64::from(id),
             kind,
             session,
             apps: apps.into_iter().map(i64::from).collect(),
@@ -246,7 +251,9 @@ pub fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
                 .collect(),
         })
         .collect();
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if *seen != live {
         ledger.sync(&live);
         *seen = live;
@@ -266,20 +273,22 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Start listening. Events arrive on the returned receiver.
-pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
+pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     let path = socket_path();
     // A live socket belongs to another running Agent Screen; replacing it
     // would cut that one off from every agent.
     if std::os::unix::net::UnixStream::connect(&path).is_ok() {
         anyhow::bail!("another Agent Screen is listening on {}", path.display());
     }
-    let _ = std::fs::remove_file(&path);
+    // A stale socket file may or may not exist; `bind` reports a real problem.
+    std::fs::remove_file(&path).ok();
     let std_listener = std::os::unix::net::UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     std_listener.set_nonblocking(true)?;
     let (events, rx) = mpsc::unbounded();
     let ledger = Arc::new(Ledger::persistent(crate::state::store()));
-    let _ = LEDGER.set((ledger.clone(), Mutex::default()));
+    // A second start keeps the first ledger.
+    LEDGER.set((ledger.clone(), Mutex::default())).ok();
     let shared = Arc::new(Shared::new(events, ledger, Box::new(Mac)));
     std::thread::Builder::new()
         .name("agent-screen-control".into())
@@ -321,17 +330,19 @@ pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     Ok(rx)
 }
 
+/// The connected MCP processes; a panic elsewhere never poisons the map.
+fn lock_peers(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u64, Peer>> {
+    shared
+        .peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// End the MCP processes on the socket whose client exited, and log each
 /// (ADR 0021). A process whose parent still runs is never touched, nor a
 /// pid macOS gave to another process since it connected.
 fn sweep_orphans(shared: &Shared) {
-    let peers: Vec<(u64, Peer)> = shared
-        .peers
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(&c, &p)| (c, p))
-        .collect();
+    let peers: Vec<(u64, Peer)> = lock_peers(shared).iter().map(|(&c, &p)| (c, p)).collect();
     let ps = &shared.processes;
     for (connection, peer) in peers {
         let pid = peer.pid;
@@ -363,14 +374,14 @@ fn sweep_orphans(shared: &Shared) {
         crate::lifecycle::line(&format!(
             "ended orphaned MCP process {pid} on connection {connection}: its client exited (signal sent: {sent})"
         ));
-        shared.peers.lock().unwrap().remove(&connection);
+        lock_peers(shared).remove(&connection);
     }
 }
 
 /// Note `peer` as an MCP process on `connection`, then sweep.
 fn identified(shared: &Shared, connection: u64, peer: Option<Peer>) {
     if let Some(peer) = peer {
-        shared.peers.lock().unwrap().insert(connection, peer);
+        lock_peers(shared).insert(connection, peer);
         sweep_orphans(shared);
     }
 }
@@ -393,7 +404,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for UntilEnd<R> {
         if let std::task::Poll::Ready(result) = &polled
             && (result.is_err() || (buf.filled().len() == before && buf.remaining() > 0))
         {
-            let _ = self.close.send(true);
+            // No receiver left means the pipe is already closed.
+            self.close.send(true).ok();
         }
         polled
     }
@@ -404,11 +416,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for UntilEnd<R> {
 async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Shared>) {
     // The socket's mode already keeps other users out; check the peer too.
     let credentials = stream.peer_cred().ok();
-    if credentials.as_ref().map(|c| c.uid()) != Some(shared.uid) {
+    if credentials.as_ref().map(tokio::net::unix::UCred::uid) != Some(shared.uid) {
         log::warn!("control: refused connection {connection} from another user");
         return;
     }
-    use std::os::fd::AsRawFd;
     let peer = credentials.and_then(|c| c.pid()).map(|pid| Peer {
         pid,
         version: crate::mac::app::peer_pid_version(stream.as_raw_fd()),
@@ -440,10 +451,13 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
                 // The client's app is a Protected App while the pipe lives
                 // (ADR 0025).
                 let parent = i32::try_from(hello.parent_pid).unwrap_or(0);
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::autonomy::client_connected(connection, parent)
+                if let Err(e) = tokio::task::spawn_blocking(move || {
+                    crate::autonomy::client_connected(connection, parent);
                 })
-                .await;
+                .await
+                {
+                    log::warn!("control: registering connection {connection} failed: {e}");
+                }
                 if writer
                     .write_all(&agent_screen_mcp::pipe::accept_line())
                     .await
@@ -465,17 +479,18 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
                     {
                         log::info!("control: pipe on connection {connection} ended: {error}");
                     }
-                    let _ = close.send(true);
+                    close.send(true).ok();
                 }
                 crate::autonomy::client_closed(connection);
             }
             FirstLine::Refused(reply) => {
-                let _ = writer.write_all(&reply).await;
+                // The refused peer may already be gone.
+                writer.write_all(&reply).await.ok();
             }
             FirstLine::V1 => {
                 identified(&shared, connection, peer);
                 let ended = || {
-                    shared.peers.lock().unwrap().remove(&connection);
+                    lock_peers(&shared).remove(&connection);
                 };
                 serve(
                     reader,
@@ -490,7 +505,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
             }
         }
     }
-    shared.peers.lock().unwrap().remove(&connection);
+    lock_peers(&shared).remove(&connection);
 }
 
 /// The MCP host's way into the app: each call opens a v1 connection to this
@@ -614,7 +629,8 @@ async fn serve<R, W>(
             reply["result"]["sharedSpaces"] = json!(crate::mac::spaces::shared());
             let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
             bytes.push(b'\n');
-            let _ = lines.send(bytes);
+            // The writer ends first when the connection drops.
+            lines.send(bytes).ok();
             continue;
         }
         let params = match request.get("params") {
@@ -660,17 +676,20 @@ async fn serve<R, W>(
             };
             let mut bytes = serde_json::to_vec(&message).unwrap_or_default();
             bytes.push(b'\n');
-            let _ = lines.send(bytes);
+            // The writer ends first when the connection drops.
+            lines.send(bytes).ok();
         });
     }
     ended();
-    let _ = events.unbounded_send(Event::Closed { connection });
+    // The app side is gone at shutdown.
+    events.unbounded_send(Event::Closed { connection }).ok();
     drop(lines);
     if closed.is_some_and(|c| *c.borrow()) {
         // Its MCP host is gone: nobody reads the replies still pending.
         write_task.abort();
     }
-    let _ = write_task.await;
+    // An aborted writer reports itself cancelled.
+    write_task.await.ok();
 }
 
 #[cfg(test)]

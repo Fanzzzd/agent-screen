@@ -1,5 +1,6 @@
 //! Pointer routing and held input on a display.
 
+pub(super) mod click;
 pub(super) mod drag_route;
 pub(super) mod keyboard;
 pub(super) mod keyboard_borrow;
@@ -17,6 +18,7 @@ use super::user_display::{
 };
 use super::{Args, reply};
 use crate::control::off;
+use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::keychord::KeyChord;
@@ -48,7 +50,7 @@ pub(in crate::control) async fn replay(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let acted = p.int("displayId").map(|id| id as DisplayId);
+    let acted = p.int("displayId").map(cast::display_id);
     let refresh = || {
         if let Some(id) = acted {
             crate::mac::catch::agent_acted(id);
@@ -156,7 +158,11 @@ pub(super) fn foreign_point_error(
         c.displays
             .held_by_at(id, target, Some(owner_display), now_ms)
             .map(|h| h.label)
-            .or_else(|| c.displays.get(owner_display).map(|d| d.label()))
+            .or_else(|| {
+                c.displays
+                    .get(owner_display)
+                    .map(agent_screen_model::model::Display::label)
+            })
     });
     ControlError::failed(held::foreign_top_window_message(
         id,
@@ -239,8 +245,8 @@ pub(super) async fn drag_to(grab: Grab, to: (f64, f64), cx: &mut AsyncApp) -> bo
         .await
 }
 
-/// A drag an agent holds on a display across calls, from left_mouse_down
-/// to left_mouse_up, in a web page.
+/// A drag an agent holds on a display across calls, from `left_mouse_down`
+/// to `left_mouse_up`, in a web page.
 pub(super) enum Hold {
     /// Through the app's DevTools pipe.
     Pipe(devtools::Drag),
@@ -257,7 +263,7 @@ pub(super) fn forget_grab(id: DisplayId) {
     GRAB.with(|g| g.borrow_mut().remove(&id));
 }
 
-pub fn release_hold(id: DisplayId) {
+pub(crate) fn release_hold(id: DisplayId) {
     forget_grab(id);
     if let Some(Hold::Pipe(drag)) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
         std::thread::spawn(move || drag.cancel());
@@ -316,7 +322,10 @@ pub(super) fn global(
     if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
         return Err(ControlError::invalid(format!(
             "({}, {}) is outside the {}×{} screenshot",
-            x as i64, y as i64, w as i64, h as i64
+            cast::px(x),
+            cast::px(y),
+            cast::px(w),
+            cast::px(h)
         )));
     }
     let bounds: Rect = cg::display_bounds(id);
@@ -552,8 +561,8 @@ pub(super) async fn scroll(
                 p,
                 format!(
                     "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
-                    delta.0.round() as i64,
-                    delta.1.round() as i64,
+                    cast::px(delta.0),
+                    cast::px(delta.1),
                     modifier_bits(modifiers)
                 ),
                 format!("Scroll at ({x}, {y}) on the user's screen"),

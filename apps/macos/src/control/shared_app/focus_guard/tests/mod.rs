@@ -42,14 +42,10 @@ fn sample(window: Option<u32>, acted_before: bool, acted_during_read: bool) -> F
 }
 
 #[test]
-fn classify_focus_distinguishes_kept_user_switch_stolen_and_unknown() {
+fn classify_focus_keeps_the_user_window_and_follows_a_switch() {
     let user_std = WindowPlacement::UserDisplay {
         standard: Some(true),
     };
-    let user_dialog = WindowPlacement::UserDisplay {
-        standard: Some(false),
-    };
-    let user_unknown_subrole = WindowPlacement::UserDisplay { standard: None };
     assert_eq!(
         classify_focus(
             USER,
@@ -88,6 +84,14 @@ fn classify_focus_distinguishes_kept_user_switch_stolen_and_unknown() {
         ),
         FocusStatus::UserSwitched(USER_OTHER)
     );
+}
+
+#[test]
+fn classify_focus_is_unknown_for_new_windows_after_input() {
+    let user_std = WindowPlacement::UserDisplay {
+        standard: Some(true),
+    };
+    let user_unknown_subrole = WindowPlacement::UserDisplay { standard: None };
     // User acted before read and a brand-new standard window appeared on their display ->
     // Unknown (ambiguous between user's Cmd+N and a delayed agent-opened standard window
     // coinciding with earlier typing/clicking; never adopts silently and never raises stale USER).
@@ -155,6 +159,16 @@ fn classify_focus_distinguishes_kept_user_switch_stolen_and_unknown() {
         ),
         FocusStatus::Stolen(NEW_DIALOG)
     );
+}
+
+#[test]
+fn classify_focus_calls_dialogs_and_agent_windows_stolen() {
+    let user_std = WindowPlacement::UserDisplay {
+        standard: Some(true),
+    };
+    let user_dialog = WindowPlacement::UserDisplay {
+        standard: Some(false),
+    };
     // Brand-new modal dialog/sheet on User Display even if user acted -> Stolen.
     assert_eq!(
         classify_focus(

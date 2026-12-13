@@ -3,6 +3,7 @@
 use super::super::{Args, Params};
 use super::{global, takeover};
 use crate::control::off;
+use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{cg, windows};
@@ -62,7 +63,7 @@ impl Aimed {
 pub(in crate::control::agent) fn aimed_popup(p: &Args<'_>) -> Option<Aimed> {
     let aim = p.0.get(AIMED_POPUP)?;
     Some(Aimed {
-        window: aim.get("window")?.as_u64()? as u32,
+        window: u32::try_from(aim.get("window")?.as_u64()?).ok()?,
         at: (aim.get("x")?.as_f64()?, aim.get("y")?.as_f64()?),
     })
 }
@@ -115,7 +116,7 @@ pub(in crate::control::agent) fn popup_closed(id: DisplayId, p: &Args<'_>) -> Co
         _ => ("click", p.number("x"), p.number("y")),
     };
     let at = match (x, y) {
-        (Some(x), Some(y)) => format!(" at ({}, {})", x as i64, y as i64),
+        (Some(x), Some(y)) => format!(" at ({}, {})", cast::px(x), cast::px(y)),
         _ => " under the pointer".into(),
     };
     ControlError::failed(format!(

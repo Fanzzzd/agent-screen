@@ -14,6 +14,213 @@ struct ResolvedFocus {
     ambiguous_switch: bool,
 }
 
+/// The windows a focus check tells apart.
+struct Scene<'a> {
+    agent_target: u32,
+    agent_host: Option<u32>,
+    user_windows_before: &'a [u32],
+}
+
+impl Scene<'_> {
+    fn is_agents(&self, window: u32) -> bool {
+        window == self.agent_target || self.agent_host == Some(window)
+    }
+}
+
+/// What a focus check reads, and the thefts it remembers across passes.
+struct Probes<'a> {
+    known_stolen: &'a mut Vec<u32>,
+    known_ambiguous_new: &'a mut Vec<u32>,
+    sample_focus: &'a mut dyn FnMut() -> FocusedSample,
+    placement: &'a mut dyn FnMut(u32) -> WindowPlacement,
+}
+
+/// Where a focus resolution stands between two reads.
+struct Resolving {
+    active_user: u32,
+    switched: Option<u32>,
+    ambiguous_switch: bool,
+    sample: FocusedSample,
+}
+
+/// What one pass of a focus resolution came to.
+enum Pass {
+    Done(ResolvedFocus),
+    Again,
+}
+
+impl Resolving {
+    fn done(&self, status: FocusStatus, ambiguous_switch: bool) -> ResolvedFocus {
+        ResolvedFocus {
+            status,
+            switched_user_window: self.switched,
+            ambiguous_switch,
+        }
+    }
+
+    /// Focus is on a window that is neither the user's current one nor a
+    /// known theft: classify it by where it opened and what the user did.
+    fn new_window(&mut self, w: u32, scene: &Scene<'_>, probes: &mut Probes<'_>) -> Pass {
+        let in_before = scene.user_windows_before.contains(&w);
+        let placement = (probes.placement)(w);
+        let sample = &self.sample;
+        let activity = if sample.acted_during_read {
+            UserActivity::ActedDuringRead
+        } else if sample.acted_before {
+            UserActivity::ActedBefore
+        } else {
+            UserActivity::IdleThroughout
+        };
+        let looked_up = classify_focus(
+            self.active_user,
+            scene.agent_target,
+            scene.agent_host,
+            Some(w),
+            in_before,
+            placement,
+            activity,
+        );
+        if !in_before
+            && matches!(looked_up, FocusStatus::Stolen(_))
+            && !probes.known_stolen.contains(&w)
+        {
+            // Persist every newly discovered agent-opened theft so
+            // a second theft or bounce (X -> Y -> X) cannot erase X.
+            probes.known_stolen.push(w);
+        }
+        if !in_before
+            && matches!(looked_up, FocusStatus::Unknown)
+            && !probes.known_ambiguous_new.contains(&w)
+        {
+            probes.known_ambiguous_new.push(w);
+        }
+        if matches!(looked_up, FocusStatus::Unknown)
+            || ((sample.acted_before || sample.acted_since_prev)
+                && !matches!(looked_up, FocusStatus::UserSwitched(_)))
+        {
+            self.ambiguous_switch = true;
+        }
+        let after = (probes.sample_focus)();
+        if after.acted_during_read {
+            // User input overlapped the confirmation read (whether
+            // it reported `w` or a different window): never commit
+            // `UserSwitched(w)` or clear ambiguity on an
+            // overlapping confirmation read; re-sample instead.
+            self.ambiguous_switch = true;
+            self.sample = after;
+            return Pass::Again;
+        }
+        let settled_on_w = after.window == Some(w)
+            && !(in_before
+                && matches!(looked_up, FocusStatus::Unknown)
+                && self.sample.acted_during_read);
+        if settled_on_w {
+            let ambiguous = self.ambiguous_switch
+                || ((after.acted_before || after.acted_since_prev)
+                    && !matches!(looked_up, FocusStatus::UserSwitched(_)));
+            return Pass::Done(self.done(
+                looked_up,
+                ambiguous && !matches!(looked_up, FocusStatus::UserSwitched(_)),
+            ));
+        }
+        if after.acted_since_prev {
+            // User input landed while checking `w`'s placement (or
+            // since the prior read started) and focus has already
+            // left `w`: never commit `w` as `active_user` or clear
+            // ambiguity, or a subsequent theft could raise an
+            // abandoned window.
+            self.ambiguous_switch = true;
+        } else if let FocusStatus::UserSwitched(new_user) = looked_up {
+            // Focus changed while checking `w`'s placement with no
+            // user input between reads: remember the confirmed
+            // user switch so any subsequent theft restores `w`.
+            self.active_user = new_user;
+            self.switched = Some(new_user);
+            self.ambiguous_switch = false;
+        }
+        self.sample = after;
+        Pass::Again
+    }
+
+    /// Two passes did not settle: what the last read says.
+    fn last_read(&self, scene: &Scene<'_>, known_stolen: &[u32]) -> ResolvedFocus {
+        let sample = &self.sample;
+        let final_status = match sample.window {
+            None => FocusStatus::Unknown,
+            Some(w) if w == self.active_user && !sample.acted_during_read => FocusStatus::Kept,
+            Some(w)
+                if (scene.is_agents(w) || known_stolen.contains(&w))
+                    && !sample.acted_during_read =>
+            {
+                FocusStatus::Stolen(w)
+            }
+            Some(_) => FocusStatus::Unknown,
+        };
+        self.done(
+            final_status,
+            self.ambiguous_switch
+                || ((sample.acted_before || sample.acted_since_prev)
+                    && matches!(final_status, FocusStatus::Stolen(_))),
+        )
+    }
+}
+
+/// Reads focus up to twice, and says whose window has it.
+fn resolve_focus(scene: &Scene<'_>, active_user: u32, probes: &mut Probes<'_>) -> ResolvedFocus {
+    let mut state = Resolving {
+        active_user,
+        switched: None,
+        ambiguous_switch: false,
+        sample: (probes.sample_focus)(),
+    };
+    for _ in 0..2 {
+        match state.sample.window {
+            None => return state.done(FocusStatus::Unknown, state.ambiguous_switch),
+            Some(w) if w == state.active_user => {
+                if state.sample.acted_during_read {
+                    // A read starting on `active_user` can overlap a user
+                    // switch to B and an async theft before the next read:
+                    // mark ambiguous and re-sample so a subsequent agent
+                    // sample never raises stale `active_user` over B.
+                    state.ambiguous_switch = true;
+                    state.sample = (probes.sample_focus)();
+                    continue;
+                }
+                return state.done(FocusStatus::Kept, false);
+            }
+            Some(w) if scene.is_agents(w) || probes.known_stolen.contains(&w) => {
+                if state.sample.acted_during_read {
+                    // A user key/click landed while `read_focused()` was
+                    // walking AX parents: focus may have switched to a user
+                    // window before the read returned, so mark ambiguous
+                    // and re-sample before authorizing a restoration write.
+                    state.ambiguous_switch = true;
+                    state.sample = (probes.sample_focus)();
+                    continue;
+                }
+                return state.done(
+                    FocusStatus::Stolen(w),
+                    state.ambiguous_switch
+                        || state.sample.acted_before
+                        || state.sample.acted_since_prev,
+                );
+            }
+            Some(w) if probes.known_ambiguous_new.contains(&w) => {
+                // A new window previously observed overlapping user input
+                // never loses its ambiguity history across later checks:
+                // we cannot tell whether the agent or the user opened it.
+                return state.done(FocusStatus::Unknown, true);
+            }
+            Some(w) => {
+                if let Pass::Done(resolved) = state.new_window(w, scene, probes) {
+                    return resolved;
+                }
+            }
+        }
+    }
+    state.last_read(scene, probes.known_stolen)
+}
+
 /// Inspect focus, re-check inside `make_main_if` (AFTER host window resolution
 /// and App Turn wait), re-read focus after EVERY slow placement lookup or
 /// read-time user input (including on the known-agent branch so a user switch
@@ -75,182 +282,19 @@ pub(super) fn check_and_restore_with_history(
     mut make_main_if: impl FnMut(u32, &mut dyn FnMut() -> bool),
     mut confirm_restored: impl FnMut(u32) -> bool,
 ) -> Result<Option<u32>, FocusOutcome> {
-    let resolve_focus = |active_user_init: u32,
-                         known_stolen: &mut Vec<u32>,
-                         known_ambiguous_new: &mut Vec<u32>,
-                         sample_focus: &mut dyn FnMut() -> FocusedSample,
-                         placement_fn: &mut dyn FnMut(u32) -> WindowPlacement|
-     -> ResolvedFocus {
-        let mut active_user = active_user_init;
-        let mut switched: Option<u32> = None;
-        let mut ambiguous_switch = false;
-        let mut sample = sample_focus();
-        for _ in 0..2 {
-            match sample.window {
-                None => {
-                    return ResolvedFocus {
-                        status: FocusStatus::Unknown,
-                        switched_user_window: switched,
-                        ambiguous_switch,
-                    };
-                }
-                Some(w) if w == active_user => {
-                    if sample.acted_during_read {
-                        // A read starting on `active_user` can overlap a user
-                        // switch to B and an async theft before the next read:
-                        // mark ambiguous and re-sample so a subsequent agent
-                        // sample never raises stale `active_user` over B.
-                        ambiguous_switch = true;
-                        sample = sample_focus();
-                        continue;
-                    }
-                    return ResolvedFocus {
-                        status: FocusStatus::Kept,
-                        switched_user_window: switched,
-                        ambiguous_switch: false,
-                    };
-                }
-                Some(w)
-                    if w == agent_target || agent_host == Some(w) || known_stolen.contains(&w) =>
-                {
-                    if sample.acted_during_read {
-                        // A user key/click landed while `read_focused()` was
-                        // walking AX parents: focus may have switched to a user
-                        // window before the read returned, so mark ambiguous
-                        // and re-sample before authorizing a restoration write.
-                        ambiguous_switch = true;
-                        sample = sample_focus();
-                        continue;
-                    }
-                    return ResolvedFocus {
-                        status: FocusStatus::Stolen(w),
-                        switched_user_window: switched,
-                        ambiguous_switch: ambiguous_switch
-                            || sample.acted_before
-                            || sample.acted_since_prev,
-                    };
-                }
-                Some(w) if known_ambiguous_new.contains(&w) => {
-                    // A new window previously observed overlapping user input
-                    // never loses its ambiguity history across later checks:
-                    // we cannot tell whether the agent or the user opened it.
-                    return ResolvedFocus {
-                        status: FocusStatus::Unknown,
-                        switched_user_window: switched,
-                        ambiguous_switch: true,
-                    };
-                }
-                Some(w) => {
-                    let in_before = user_windows_before.contains(&w);
-                    let placement = placement_fn(w);
-                    let activity = if sample.acted_during_read {
-                        UserActivity::ActedDuringRead
-                    } else if sample.acted_before {
-                        UserActivity::ActedBefore
-                    } else {
-                        UserActivity::IdleThroughout
-                    };
-                    let looked_up = classify_focus(
-                        active_user,
-                        agent_target,
-                        agent_host,
-                        Some(w),
-                        in_before,
-                        placement,
-                        activity,
-                    );
-                    if !in_before
-                        && matches!(looked_up, FocusStatus::Stolen(_))
-                        && !known_stolen.contains(&w)
-                    {
-                        // Persist every newly discovered agent-opened theft so
-                        // a second theft or bounce (X -> Y -> X) cannot erase X.
-                        known_stolen.push(w);
-                    }
-                    if !in_before
-                        && matches!(looked_up, FocusStatus::Unknown)
-                        && !known_ambiguous_new.contains(&w)
-                    {
-                        known_ambiguous_new.push(w);
-                    }
-                    if matches!(looked_up, FocusStatus::Unknown)
-                        || ((sample.acted_before || sample.acted_since_prev)
-                            && !matches!(looked_up, FocusStatus::UserSwitched(_)))
-                    {
-                        ambiguous_switch = true;
-                    }
-                    let after = sample_focus();
-                    if after.acted_during_read {
-                        // User input overlapped the confirmation read (whether
-                        // it reported `w` or a different window): never commit
-                        // `UserSwitched(w)` or clear ambiguity on an
-                        // overlapping confirmation read; re-sample instead.
-                        ambiguous_switch = true;
-                        sample = after;
-                        continue;
-                    }
-                    let settled_on_w = after.window == Some(w)
-                        && !(in_before
-                            && matches!(looked_up, FocusStatus::Unknown)
-                            && sample.acted_during_read);
-                    if settled_on_w {
-                        let ambiguous = ambiguous_switch
-                            || ((after.acted_before || after.acted_since_prev)
-                                && !matches!(looked_up, FocusStatus::UserSwitched(_)));
-                        return ResolvedFocus {
-                            status: looked_up,
-                            switched_user_window: switched,
-                            ambiguous_switch: ambiguous
-                                && !matches!(looked_up, FocusStatus::UserSwitched(_)),
-                        };
-                    }
-                    if after.acted_since_prev {
-                        // User input landed while checking `w`'s placement (or
-                        // since the prior read started) and focus has already
-                        // left `w`: never commit `w` as `active_user` or clear
-                        // ambiguity, or a subsequent theft could raise an
-                        // abandoned window.
-                        ambiguous_switch = true;
-                    } else if let FocusStatus::UserSwitched(new_user) = looked_up {
-                        // Focus changed while checking `w`'s placement with no
-                        // user input between reads: remember the confirmed
-                        // user switch so any subsequent theft restores `w`.
-                        active_user = new_user;
-                        switched = Some(new_user);
-                        ambiguous_switch = false;
-                    }
-                    sample = after;
-                }
-            }
-        }
-        let final_status = match sample.window {
-            None => FocusStatus::Unknown,
-            Some(w) if w == active_user && !sample.acted_during_read => FocusStatus::Kept,
-            Some(w)
-                if (w == agent_target || agent_host == Some(w) || known_stolen.contains(&w))
-                    && !sample.acted_during_read =>
-            {
-                FocusStatus::Stolen(w)
-            }
-            Some(_) => FocusStatus::Unknown,
-        };
-        ResolvedFocus {
-            status: final_status,
-            switched_user_window: switched,
-            ambiguous_switch: ambiguous_switch
-                || ((sample.acted_before || sample.acted_since_prev)
-                    && matches!(final_status, FocusStatus::Stolen(_))),
-        }
+    let scene = Scene {
+        agent_target,
+        agent_host,
+        user_windows_before,
     };
-
-    let mut restore_target = user_focused;
-    let initial = resolve_focus(
-        restore_target,
-        known_stolen_new,
+    let mut probes = Probes {
+        known_stolen: known_stolen_new,
         known_ambiguous_new,
-        &mut sample_focus,
-        &mut window_placement,
-    );
+        sample_focus: &mut sample_focus,
+        placement: &mut window_placement,
+    };
+    let mut restore_target = user_focused;
+    let initial = resolve_focus(&scene, restore_target, &mut probes);
     if let Some(new_user) = initial.switched_user_window {
         restore_target = new_user;
     }
@@ -278,8 +322,9 @@ pub(super) fn check_and_restore_with_history(
             now
         }
     };
-    if !user_windows_before.contains(&pending_took) && !known_stolen_new.contains(&pending_took) {
-        known_stolen_new.push(pending_took);
+    if !user_windows_before.contains(&pending_took) && !probes.known_stolen.contains(&pending_took)
+    {
+        probes.known_stolen.push(pending_took);
     }
 
     // Up to 2 attempts: if the user switched from A -> B before a second theft
@@ -289,13 +334,7 @@ pub(super) fn check_and_restore_with_history(
         let mut resolved: Option<ResolvedFocus> = None;
         let mut retargeted = false;
         let mut allowed = || {
-            let res = resolve_focus(
-                restore_target,
-                known_stolen_new,
-                known_ambiguous_new,
-                &mut sample_focus,
-                &mut window_placement,
-            );
+            let res = resolve_focus(&scene, restore_target, &mut probes);
             resolved = Some(res);
             if res.ambiguous_switch {
                 return false;
@@ -339,8 +378,8 @@ pub(super) fn check_and_restore_with_history(
             }
             FocusStatus::Stolen(now) => {
                 pending_took = now;
-                if !user_windows_before.contains(&now) && !known_stolen_new.contains(&now) {
-                    known_stolen_new.push(now);
+                if !user_windows_before.contains(&now) && !probes.known_stolen.contains(&now) {
+                    probes.known_stolen.push(now);
                 }
                 if retargeted && attempt == 0 {
                     continue;

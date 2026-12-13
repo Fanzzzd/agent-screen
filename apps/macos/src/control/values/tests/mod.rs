@@ -29,7 +29,7 @@ struct Fake {
 
 impl Fake {
     fn new(role: &'static str) -> Self {
-        Fake {
+        Self {
             role: Some(role),
             set: Set::Sent,
             confirm: Confirm::Done,
@@ -65,36 +65,33 @@ impl Fake {
     }
 }
 
-impl ValueAccess for Fake {
-    async fn role(&mut self) -> Option<String> {
+impl Fake {
+    fn role_now(&mut self) -> Option<String> {
         self.step("role");
         self.role.map(Into::into)
     }
-    fn stopped(&self) -> bool {
-        self.stopped
-    }
-    async fn popup_facts(&mut self) -> PopupFacts {
+    fn popup_facts_now(&mut self) -> PopupFacts {
         self.step("facts");
         self.facts.clone()
     }
-    async fn choose_in_page(&mut self, _: &str, _: &str) -> PageChoice {
+    fn choose_in_page_now(&mut self) -> PageChoice {
         self.step("pipe");
         if self.stopped {
             return PageChoice::Stopped;
         }
         self.page.clone()
     }
-    async fn type_popup(&mut self, keys: &str) -> Typed {
+    fn type_popup_now(&mut self, keys: &str) -> Typed {
         self.step("type");
         self.keys = Some(keys.into());
         self.typed.take().unwrap_or(Typed::All)
     }
-    async fn set(&mut self, _: &str) -> Set {
+    fn set_now(&mut self) -> Set {
         self.step("set");
         let set = self.set;
         unless_stopped(|| self.stopped, || set).unwrap_or(Set::Stopped)
     }
-    async fn read(&mut self) -> Option<String> {
+    fn read_now(&mut self) -> Option<String> {
         self.step("read");
         self.clock += self.read_cost;
         let next = self.reads.pop_front().flatten();
@@ -104,8 +101,17 @@ impl ValueAccess for Fake {
         }
         next.map(Into::into)
     }
-    async fn read_until(&mut self, deadline: Duration) -> crate::mac::ax::StringRead {
-        use crate::mac::ax::StringRead;
+    fn confirm_now(&mut self) -> Confirm {
+        self.step("confirm");
+        let confirm = self.confirm;
+        unless_stopped(|| self.stopped, || confirm).unwrap_or(Confirm::Stopped)
+    }
+    fn pause_now(&mut self, duration: Duration) {
+        self.step("pause");
+        self.clock += duration;
+        self.pauses.push(duration);
+    }
+    fn read_until_now(&mut self, deadline: Duration) -> StringRead {
         self.step("read");
         // Simulate scheduling delay BEFORE the worker computes remaining budget.
         self.clock += self.hop_delay;
@@ -141,15 +147,39 @@ impl ValueAccess for Fake {
             None => StringRead::NoValue,
         }
     }
-    async fn confirm(&mut self) -> Confirm {
-        self.step("confirm");
-        let confirm = self.confirm;
-        unless_stopped(|| self.stopped, || confirm).unwrap_or(Confirm::Stopped)
+}
+
+impl ValueAccess for Fake {
+    fn role(&mut self) -> impl Future<Output = Option<String>> {
+        std::future::ready(self.role_now())
     }
-    async fn pause(&mut self, duration: Duration) {
-        self.step("pause");
-        self.clock += duration;
-        self.pauses.push(duration);
+    fn stopped(&self) -> bool {
+        self.stopped
+    }
+    fn popup_facts(&mut self) -> impl Future<Output = PopupFacts> {
+        std::future::ready(self.popup_facts_now())
+    }
+    fn choose_in_page(&mut self, _: &str, _: &str) -> impl Future<Output = PageChoice> {
+        std::future::ready(self.choose_in_page_now())
+    }
+    fn type_popup(&mut self, keys: &str) -> impl Future<Output = Typed> {
+        std::future::ready(self.type_popup_now(keys))
+    }
+    fn set(&mut self, _: &str) -> impl Future<Output = Set> {
+        std::future::ready(self.set_now())
+    }
+    fn read(&mut self) -> impl Future<Output = Option<String>> {
+        std::future::ready(self.read_now())
+    }
+    fn read_until(&mut self, deadline: Duration) -> impl Future<Output = StringRead> {
+        std::future::ready(self.read_until_now(deadline))
+    }
+    fn confirm(&mut self) -> impl Future<Output = Confirm> {
+        std::future::ready(self.confirm_now())
+    }
+    fn pause(&mut self, duration: Duration) -> impl Future<Output = ()> {
+        self.pause_now(duration);
+        std::future::ready(())
     }
     fn now(&self) -> Duration {
         self.clock

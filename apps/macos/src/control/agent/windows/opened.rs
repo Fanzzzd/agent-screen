@@ -52,7 +52,9 @@ fn read_windows(acted: Instant, cx: &AsyncApp) -> (Readings, gpui::Task<()>) {
             // deadline isn't taken as seen before it.
             let read = Instant::now();
             let next = {
-                let mut scan = seen.lock().unwrap_or_else(|e| e.into_inner());
+                let mut scan = seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 scan.observe(read, shown);
                 scan.next_reading(read)
             };
@@ -75,8 +77,61 @@ pub(in crate::control::agent) fn same_action(id: DisplayId, acted: Instant) -> b
     })
 }
 
+/// The apps the user took back and the windows they may have opened or
+/// took back: not the agent's to adopt.
+fn user_owned(
+    c: &mut Core,
+    id: DisplayId,
+) -> (
+    std::collections::BTreeSet<i32>,
+    std::collections::HashSet<u32>,
+) {
+    sync_user_made(c, id);
+    let Some(d) = c.displays.get(id) else {
+        return (
+            std::collections::BTreeSet::default(),
+            std::collections::HashSet::default(),
+        );
+    };
+    let undecided: std::collections::HashSet<u32> = c
+        .kept_catches
+        .iter()
+        .filter(|(display, _)| *display == id)
+        .flat_map(|(_, k)| k.undecided())
+        .collect();
+    (
+        d.released.clone(),
+        d.user_made
+            .iter()
+            .chain(&d.returned)
+            .copied()
+            .chain(undecided)
+            .collect::<std::collections::HashSet<u32>>(),
+    )
+}
+
+fn log_late_window(
+    id: DisplayId,
+    shown: &std::collections::HashSet<u32>,
+    before: &std::collections::HashSet<u32>,
+    scan: &new_window::LateScan,
+    (read, acted): (Instant, Instant),
+) {
+    if !log::log_enabled!(log::Level::Debug) {
+        return;
+    }
+    let mut new: Vec<u32> = shown.difference(before).copied().collect();
+    new.sort_unstable();
+    let in_time: Vec<u32> = new.iter().copied().filter(|w| scan.may_adopt(*w)).collect();
+    log::debug!(
+        "late window: display {id} looked {} ms after its action: new on screen {new:?}, seen within {} ms {in_time:?}",
+        read.duration_since(acted).as_millis(),
+        new_window::ACTION_WINDOW.as_millis()
+    );
+}
+
 /// Windows the latest action opened in an app that has windows on the
-/// display, such as TextEdit's new document after New Document, open where
+/// display, such as `TextEdit`'s new document after New Document, open where
 /// the app chooses: the user's screen. Bring them to the display. Windows on
 /// any Agent Display, the user's apps and older windows stay where they are.
 pub(in crate::control::agent) async fn adopt_opened(
@@ -107,22 +162,16 @@ pub(in crate::control::agent) async fn adopt_opened(
         let mut b = b.borrow_mut();
         let a = b.get_mut(&id).filter(|a| a.scan.acted() == acted)?;
         a.scan.observe(read, shown.iter().copied());
-        a.scan
-            .absorb(&a.readings.lock().unwrap_or_else(|e| e.into_inner()));
+        a.scan.absorb(
+            &a.readings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         Some(a.scan.clone())
     }) else {
         return;
     };
-    if log::log_enabled!(log::Level::Debug) {
-        let mut new: Vec<u32> = shown.difference(&before).copied().collect();
-        new.sort_unstable();
-        let in_time: Vec<u32> = new.iter().copied().filter(|w| scan.may_adopt(*w)).collect();
-        log::debug!(
-            "late window: display {id} looked {} ms after its action: new on screen {new:?}, seen within {} ms {in_time:?}",
-            read.duration_since(acted).as_millis(),
-            new_window::ACTION_WINDOW.as_millis()
-        );
-    }
+    log_late_window(id, &shown, &before, &scan, (read, acted));
     let agent_areas: Vec<Rect> = core.read_with(cx, |c, _| {
         c.displays
             .virtual_displays()
@@ -132,28 +181,7 @@ pub(in crate::control::agent) async fn adopt_opened(
     });
     // The catches' rule: a window the user may have opened stays with
     // them, as does any window of an app they took back.
-    let theirs = core.update(cx, |c, _| {
-        sync_user_made(c, id);
-        let Some(d) = c.displays.get(id) else {
-            return (Default::default(), Default::default());
-        };
-        let undecided: std::collections::HashSet<u32> = c
-            .kept_catches
-            .iter()
-            .filter(|(display, _)| *display == id)
-            .flat_map(|(_, k)| k.undecided())
-            .collect();
-        (
-            d.released.clone(),
-            d.user_made
-                .iter()
-                .chain(&d.returned)
-                .copied()
-                .chain(undecided)
-                .collect::<std::collections::HashSet<u32>>(),
-        )
-    });
-    let (released, kept_out) = theirs;
+    let (released, kept_out) = core.update(cx, |c, _| user_owned(c, id));
     let opened = cx
         .background_executor()
         .spawn(async move {
@@ -177,7 +205,7 @@ pub(in crate::control::agent) async fn adopt_opened(
                 // The user's presses from the action on count, not only
                 // those of the last 3 s: the last look comes after them.
                 .partition::<Vec<_>, _>(|w| {
-                    agent_screen_model::new_window::adopts(
+                    new_window::adopts(
                         acted,
                         look,
                         &crate::mac::catch::opener_presses(w.pid),
@@ -190,7 +218,7 @@ pub(in crate::control::agent) async fn adopt_opened(
     // agent on its next screenshot.
     if !left.is_empty() {
         core.update(cx, |c, _| {
-            c.left_alone.extend(left.iter().map(|w| (id, w.window_id)))
+            c.left_alone.extend(left.iter().map(|w| (id, w.window_id)));
         });
     }
     // Decided for this action: its later looks pass them by. A newer
@@ -217,7 +245,7 @@ pub(in crate::control::agent) async fn adopt_opened(
         if !same_action(id, acted) {
             return;
         }
-        if !agent_screen_model::new_window::adopts(acted, look, &presses) {
+        if !new_window::adopts(acted, look, &presses) {
             core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
             continue;
         }

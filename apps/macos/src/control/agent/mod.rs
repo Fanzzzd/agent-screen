@@ -24,6 +24,7 @@ use self::input::popups::{
 use self::user_display::is_user_display;
 use self::windows::opened::forget_action;
 use crate::control::off;
+use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::model::DisplayId;
@@ -37,17 +38,18 @@ pub(super) use displays::lifetime::{display, ended_during_lifetime, ended_during
 pub(super) use elements::own_windows;
 pub(crate) use input::keyboard_borrow::sync_glow;
 pub(super) use input::popups::AIMED_POPUP;
-pub use input::release_hold;
+pub(crate) use input::release_hold;
 pub(super) use input::{replay, target};
+pub(super) use queue::front_drive::{Drive, Step};
 pub(super) use queue::resolve_queue_intent;
-pub use windows::place_lifecycle::place;
+pub(crate) use windows::place_lifecycle::place;
 pub(crate) use windows::place_lifecycle::place_and_hold;
 pub(crate) use windows::reopen::{
-    ReopenHandoverGuard, begin_reopen_handover, forget_reopened, forget_reopened_for_pid,
-    keep_reopened_with_user, note_reopen_pid_activated, note_reopen_user_input,
-    reopened_can_return, reopened_token, reopened_user_took_for,
+    begin_reopen_handover, forget_reopened, forget_reopened_for_pid, keep_reopened_with_user,
+    note_reopen_pid_activated, note_reopen_user_input, reopened_can_return, reopened_token,
+    reopened_user_took_for,
 };
-pub use windows::strays::catch_again;
+pub(crate) use windows::strays::catch_again;
 
 type Params = Map<String, Value>;
 
@@ -78,13 +80,13 @@ impl Drop for CallGuard {
         {
             g.push((
                 std::mem::take(&mut self.key),
-                self.started_at.elapsed().as_millis() as u64,
+                cast::millis(self.started_at.elapsed()),
             ));
         }
     }
 }
 
-pub async fn handle(
+pub(crate) async fn handle(
     core: Entity<Core>,
     connection: u64,
     method: &str,
@@ -93,24 +95,8 @@ pub async fn handle(
 ) -> Reply {
     // Agent Screen's own, never a caller's to set.
     p.remove(AIMED_POPUP);
-    // A phone's handle goes to the phone (ADR 0033): none of what follows
-    // for Mac windows, menus and pop-ups applies to it.
-    if !method.starts_with("debug")
-        && !matches!(method, "createDisplay" | "useDisplay")
-        && let Some(id) = Args(&p).int("displayId")
-        && let Some(phone) = crate::control::phone::phone_for(&core, id as DisplayId, cx)
-    {
-        return crate::control::phone::on_display(
-            &core,
-            connection,
-            method,
-            id as DisplayId,
-            &phone,
-            &Args(&p),
-            cx,
-        )
-        .await
-        .and_then(reply);
+    if let Some(done) = on_phone(&core, connection, method, &p, cx).await {
+        return done;
     }
     // A click, drag, scroll, element action or launch focuses the agent's
     // window too: hand key focus back to the user's window in a shared app
@@ -121,30 +107,12 @@ pub async fn handle(
     )
     .then(|| Args(&p).int("displayId"))
     .flatten()
-    .map(|id| id as DisplayId);
+    .map(cast::display_id);
     let timeline = recorded(method, &p);
-    let shown = Args(&p).int("displayId").map(|id| id as DisplayId);
+    let shown = Args(&p).int("displayId").map(cast::display_id);
     let user_disp = shown.is_some_and(|id| is_user_display(&core, id, cx));
     let call_guard = (!method.starts_with("debug"))
-        .then(|| {
-            let named_key = Args(&p).string("sessionKey").filter(|s| !s.is_empty());
-            core.update(cx, |c, cx| {
-                c.drain_dropped_calls();
-                let now_ms = c.elapsed_ms();
-                let (key, rebound) =
-                    c.begin_session_call(connection, named_key.as_deref(), shown, now_ms);
-                if rebound {
-                    cx.notify();
-                }
-                let key = key?;
-                Some(CallGuard {
-                    dropped: c.dropped_calls.clone(),
-                    started_at: c.started_at_instant(),
-                    key,
-                    finished: false,
-                })
-            })
-        })
+        .then(|| begin_session_call(&core, connection, &p, shown, cx))
         .flatten();
     // Window Turn (ADR 0030) and structured negotiation (#412): the state,
     // purpose, promise, and expected duration the call carries.
@@ -152,7 +120,7 @@ pub async fn handle(
     let purpose = crate::control::turn::purpose_arg(&p)?;
     let promise = crate::control::turn::promise_arg(&p, turn)?;
     let _expect_secs = crate::control::turn::expect_seconds_arg(&p)?;
-    let turn_window = Args(&p).int("windowId").map(|w| w as u32);
+    let turn_window = Args(&p).int("windowId").map(cast::id32);
     let agent_call = !method.starts_with("debug") && !user_disp;
     let only_turn = method == "setDisposition" && !p.contains_key("disposition");
     // A call that names a window away on a visit fails at once.
@@ -174,32 +142,8 @@ pub async fn handle(
     // included, so the window never stays busy.
     let call_turn = turn_call
         .map(|(id, call)| crate::control::turn::CallTurn::start(&core, id, turn_window, call, cx));
-    if !user_disp
-        && matches!(method, "click" | "mouseDown" | "key" | "type")
-        && let Some(id) = shown
-    {
-        // A menu the last input closed, as Return choosing its item, may
-        // still be fading out, and a click then gets lost.
-        finish_menu_close(&core, id, method, cx).await?;
-    }
-    // The pop-up a click, a press or a drag's press is aimed at goes with
-    // the call to whichever route takes it, and into the Input Queue with
-    // one that waits there: each checks again, as it presses, that the
-    // pop-up is what it hits (#348, `aimed_at`).
-    if !user_disp
-        && matches!(method, "click" | "mouseDown" | "drag")
-        && let Some(id) = shown
-        && let Some(aim) = popup_still_open(&core, id, method, &p, cx).await?
-    {
-        p.insert(AIMED_POPUP.into(), aim.to_json());
-    }
-    // A pop-up an earlier click opened may close by this input: the
-    // watches of those clicks end here (ADR 0028).
-    if let Some(id) = shown
-        && (agent_screen_model::popup_hold::is_next_input(method)
-            || matches!(method, "mouseDown" | "move"))
-    {
-        crate::mac::popups::acted(id);
+    if let Some(id) = shown {
+        before_input(&core, id, method, user_disp, &mut p, cx).await?;
     }
     // The pop-up that holds the session's grant open on this display, for
     // this input to end (ADR 0028).
@@ -235,51 +179,25 @@ pub async fn handle(
         r.get("windowId")
             .or_else(|| r.get("window")?.get("windowId"))
             .and_then(Value::as_u64)
-            .map(|w| w as u32)
+            .and_then(|w| u32::try_from(w).ok())
             .filter(|_| method == "placeWindow")
     });
-    // The turn, purpose, and yield promise take effect as the call ends: for
-    // the window it names, or every window on the display for computer's calls.
-    // `inputQueue` carries `purpose` for its queue request, not Window Turns.
-    if method != "inputQueue"
-        && (turn.is_some() || purpose.is_some())
-        && let Some(id) = shown
-    {
-        let every = turn_window.is_none()
-            && (crate::control::turn::reply_scope(method, None).is_none()
-                || method == "setDisposition");
-        if turn_window.is_some() || every {
-            crate::control::turn::apply_turn(&core, id, turn_window, turn, purpose, promise, cx)
-                .await;
-        }
-    }
-    // A call that names a window without reading or acting on it, as
-    // place_window or launch_app, counts as use of it (ADR 0030).
-    if agent_call
-        && turn_call.is_none()
-        && let Some(id) = shown
-        && let Some(w) = turn_window.or_else(|| {
-            reply
-                .as_ref()
-                .ok()
-                .and_then(|r| r.get("window")?.get("windowId")?.as_u64())
-                .map(|w| w as u32)
-        })
-    {
-        core.update(cx, |c, _| {
-            let now = c.elapsed_ms();
-            c.displays.turns.touch(id, w, now);
-        });
-    }
-    if agent_call && let Some(id) = shown {
-        crate::control::turn::attach(
-            &core,
-            id,
-            crate::control::turn::reply_scope(method, turn_window),
-            &mut reply,
-            cx,
-        );
-    }
+    note_turn_after(
+        &core,
+        TurnAfter {
+            method,
+            shown,
+            agent_call,
+            turn,
+            purpose,
+            promise,
+            turn_window,
+            turn_call: turn_call.is_some(),
+        },
+        &mut reply,
+        cx,
+    )
+    .await;
     // The menus the agent's next input may be meant for.
     if !user_disp && let Some(id) = shown {
         update_menus(id, method, seen, held.is_some(), &mut reply, cx).await;
@@ -294,43 +212,7 @@ pub async fn handle(
     if let Some(request) = held
         && agent_screen_model::popup_hold::is_next_input(method)
     {
-        use agent_screen_model::popup_hold::Next;
-        let sent = reply.is_ok();
-        let window = core.read_with(cx, |c, _| {
-            c.input_queue
-                .queue
-                .popup_hold()
-                .filter(|hold| hold.request == request)
-                .map(|hold| hold.window)
-        });
-        let open_after = match window {
-            Some(window) if sent && next == Next::MovesOn => {
-                off(cx, move || {
-                    crate::mac::popups::held_open(request, window).is_some()
-                })
-                .await
-            }
-            _ => false,
-        };
-        let ended = core.update(cx, |c, cx| {
-            let ended = c.input_queue.next_input(request, next, sent, open_after);
-            if ended {
-                log::info!("input queue: the next input ran; the pop-up's hold ends");
-                cx.notify();
-            }
-            ended
-        });
-        if !ended
-            && sent
-            && next != Next::Other
-            && let Ok(object) = &mut reply
-        {
-            let note = match object.get("note").and_then(Value::as_str) {
-                Some(note) => format!("{note} {TYPED_UNDER_HOLD}"),
-                None => TYPED_UNDER_HOLD.to_string(),
-            };
-            object.insert("note".into(), json!(note));
-        }
+        end_popup_hold(&core, request, next, &mut reply, cx).await;
     }
     if let Some((id, event)) = timeline
         && reply.is_ok()
@@ -346,10 +228,219 @@ pub async fn handle(
     reply
 }
 
+/// Notes a call in the session it names, and rebinds the connection to it.
+fn begin_session_call(
+    core: &Entity<Core>,
+    connection: u64,
+    p: &Params,
+    shown: Option<DisplayId>,
+    cx: &mut AsyncApp,
+) -> Option<CallGuard> {
+    let named_key = Args(p).string("sessionKey").filter(|s| !s.is_empty());
+    core.update(cx, |c, cx| {
+        c.drain_dropped_calls();
+        let now_ms = c.elapsed_ms();
+        let (key, rebound) = c.begin_session_call(connection, named_key.as_deref(), shown, now_ms);
+        if rebound {
+            cx.notify();
+        }
+        let key = key?;
+        Some(CallGuard {
+            dropped: c.dropped_calls.clone(),
+            started_at: c.started_at_instant(),
+            key,
+            finished: false,
+        })
+    })
+}
+
+/// The session's next input on the display is over: once it ran, the
+/// grant its real click's pop-up held open ends, and the user's front
+/// app comes back. Typing keeps it, and so do Return, Escape and Tab
+/// while a pop-up of the app is still open after them. One that was
+/// refused, or waits, sent nothing, and the hold goes on
+/// (`Queue::next_input`). Run or cut short, it may have closed the
+/// pop-up itself.
+async fn end_popup_hold(
+    core: &Entity<Core>,
+    request: u64,
+    next: agent_screen_model::popup_hold::Next,
+    reply: &mut Reply,
+    cx: &mut AsyncApp,
+) {
+    use agent_screen_model::popup_hold::Next;
+    let sent = reply.is_ok();
+    let window = core.read_with(cx, |c, _| {
+        c.input_queue
+            .queue
+            .popup_hold()
+            .filter(|hold| hold.request == request)
+            .map(|hold| hold.window)
+    });
+    let open_after = match window {
+        Some(window) if sent && next == Next::MovesOn => {
+            off(cx, move || {
+                crate::mac::popups::held_open(request, window).is_some()
+            })
+            .await
+        }
+        _ => false,
+    };
+    let ended = core.update(cx, |c, cx| {
+        let ended = c.input_queue.next_input(request, next, sent, open_after);
+        if ended {
+            log::info!("input queue: the next input ran; the pop-up's hold ends");
+            cx.notify();
+        }
+        ended
+    });
+    if !ended
+        && sent
+        && next != Next::Other
+        && let Ok(object) = reply
+    {
+        let note = match object.get("note").and_then(Value::as_str) {
+            Some(note) => format!("{note} {TYPED_UNDER_HOLD}"),
+            None => TYPED_UNDER_HOLD.to_string(),
+        };
+        object.insert("note".into(), json!(note));
+    }
+}
+
+/// What a call said about its window turn, and what it did, for
+/// `note_turn_after`.
+struct TurnAfter<'a> {
+    method: &'a str,
+    shown: Option<DisplayId>,
+    agent_call: bool,
+    turn: Option<agent_screen_model::window_turn::Turn>,
+    purpose: Option<String>,
+    promise: agent_screen_model::window_turn::Promise,
+    turn_window: Option<u32>,
+    turn_call: bool,
+}
+
+/// The turn, purpose and yield promise take effect as the call ends: for
+/// the window it names, or every window on the display for computer's
+/// calls. Then the turns the display's windows are in go into the reply.
+async fn note_turn_after(
+    core: &Entity<Core>,
+    after: TurnAfter<'_>,
+    reply: &mut Reply,
+    cx: &mut AsyncApp,
+) {
+    let TurnAfter {
+        method,
+        shown,
+        agent_call,
+        turn,
+        purpose,
+        promise,
+        turn_window,
+        turn_call,
+    } = after;
+    // `inputQueue` carries `purpose` for its queue request, not Window Turns.
+    if method != "inputQueue"
+        && (turn.is_some() || purpose.is_some())
+        && let Some(id) = shown
+    {
+        let every = turn_window.is_none()
+            && (crate::control::turn::reply_scope(method, None).is_none()
+                || method == "setDisposition");
+        if turn_window.is_some() || every {
+            crate::control::turn::apply_turn(core, id, turn_window, turn, purpose, promise, cx)
+                .await;
+        }
+    }
+    // A call that names a window without reading or acting on it, as
+    // place_window or launch_app, counts as use of it (ADR 0030).
+    if agent_call
+        && !turn_call
+        && let Some(id) = shown
+        && let Some(w) = turn_window.or_else(|| {
+            reply
+                .as_ref()
+                .ok()
+                .and_then(|r| r.get("window")?.get("windowId")?.as_u64())
+                .and_then(|w| u32::try_from(w).ok())
+        })
+    {
+        core.update(cx, |c, _| {
+            let now = c.elapsed_ms();
+            c.displays.turns.touch(id, w, now);
+        });
+    }
+    if agent_call && let Some(id) = shown {
+        crate::control::turn::attach(
+            core,
+            id,
+            crate::control::turn::reply_scope(method, turn_window),
+            reply,
+            cx,
+        );
+    }
+}
+
+/// What an input needs settled before it runs on the display it names: a
+/// closing menu, the pop-up it is aimed at, the pop-up watches it ends.
+async fn before_input(
+    core: &Entity<Core>,
+    id: DisplayId,
+    method: &str,
+    user_disp: bool,
+    p: &mut Params,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    if !user_disp && matches!(method, "click" | "mouseDown" | "key" | "type") {
+        // A menu the last input closed, as Return choosing its item, may
+        // still be fading out, and a click then gets lost.
+        finish_menu_close(core, id, method, cx).await?;
+    }
+    // The pop-up a click, a press or a drag's press is aimed at goes with
+    // the call to whichever route takes it, and into the Input Queue with
+    // one that waits there: each checks again, as it presses, that the
+    // pop-up is what it hits (#348, `aimed_at`).
+    if !user_disp
+        && matches!(method, "click" | "mouseDown" | "drag")
+        && let Some(aim) = popup_still_open(core, id, method, p, cx).await?
+    {
+        p.insert(AIMED_POPUP.into(), aim.to_json());
+    }
+    // A pop-up an earlier click opened may close by this input: the
+    // watches of those clicks end here (ADR 0028).
+    if agent_screen_model::popup_hold::is_next_input(method)
+        || matches!(method, "mouseDown" | "move")
+    {
+        crate::mac::popups::acted(id);
+    }
+    Ok(())
+}
+
+/// A phone's handle goes to the phone (ADR 0033): none of what follows for
+/// Mac windows, menus and pop-ups applies to it.
+async fn on_phone(
+    core: &Entity<Core>,
+    connection: u64,
+    method: &str,
+    p: &Params,
+    cx: &mut AsyncApp,
+) -> Option<Reply> {
+    if method.starts_with("debug") || matches!(method, "createDisplay" | "useDisplay") {
+        return None;
+    }
+    let id = cast::display_id(Args(p).int("displayId")?);
+    let phone = crate::control::phone::phone_for(core, id, cx)?;
+    Some(
+        crate::control::phone::on_display(core, connection, method, id, &phone, &Args(p), cx)
+            .await
+            .and_then(reply),
+    )
+}
+
 /// The timeline line an agent action adds to a recording of its display:
 /// the action and its arguments, in screenshot pixels as the agent gave them.
 fn recorded(method: &str, p: &Params) -> Option<(DisplayId, Value)> {
-    let id = Args(p).int("displayId")? as DisplayId;
+    let id = cast::display_id(Args(p).int("displayId")?);
     if !crate::mac::recording::is_recording(id) {
         return None;
     }
@@ -376,7 +467,7 @@ fn recorded(method: &str, p: &Params) -> Option<(DisplayId, Value)> {
     if !kept {
         return None;
     }
-    let mut event = serde_json::Map::new();
+    let mut event = Map::new();
     event.insert("action".into(), json!(method));
     for (key, value) in p {
         if key != "displayId" && key != "sessionKey" && !value.is_null() {
@@ -512,10 +603,13 @@ pub(super) fn usable(
 
 /// A method's result as a reply; `return reply(...)` leaves a method early.
 fn reply(value: Value) -> Reply {
-    Ok(match value {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    })
+    match value {
+        Value::Object(map) => Ok(map),
+        Value::Null => Ok(Map::new()),
+        other => Err(ControlError::failed(format!(
+            "a method answered {other}, which is not an object"
+        ))),
+    }
 }
 
 /// Display `id` ended, or closed: its latest action goes with it, which
@@ -524,7 +618,7 @@ fn reply(value: Value) -> Reply {
 /// Spare, and the next session's display of its size has its id: it takes
 /// over neither, so it adopts no window the earlier session's action
 /// opened and drags none of its windows.
-pub fn forget_display(id: DisplayId) {
+pub(crate) fn forget_display(id: DisplayId) {
     forget_action(id);
     forget_grab(id);
 }
@@ -541,7 +635,7 @@ impl Args<'_> {
     }
     pub(super) fn int(&self, key: &str) -> Option<i64> {
         let value = self.0.get(key)?;
-        value.as_i64().or_else(|| value.as_f64().map(|f| f as i64))
+        value.as_i64().or_else(|| value.as_f64().map(cast::px))
     }
     pub(super) fn bool(&self, key: &str) -> Option<bool> {
         self.0.get(key)?.as_bool()

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 /// Windows of the agent's apps left on the user's screen because both the
 /// user and the agent had just acted, or neither, not reported before.
-/// `placeable` says whether place_window takes it: it does for apps the
+/// `placeable` says whether `place_window` takes it: it does for apps the
 /// agent started; others need a handover.
 fn undecided_strays(c: &mut Core, id: DisplayId) -> Vec<Value> {
     sync_user_made(c, id);
@@ -107,7 +107,7 @@ pub(in crate::control::agent) fn still_agents(
 
 /// Catch on display `to` the later windows of apps `pids`, which an ended
 /// display of the session started and handed to `to` (ADR 0016).
-pub fn catch_again(core: Entity<Core>, to: DisplayId, pids: Vec<i32>, cx: &mut App) {
+pub(crate) fn catch_again(core: Entity<Core>, to: DisplayId, pids: Vec<i32>, cx: &mut App) {
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(to, mtm));
     cx.spawn(async move |cx: &mut AsyncApp| {
         for pid in pids {
@@ -141,7 +141,7 @@ pub(in crate::control::agent) fn keep_catch(
     });
 }
 
-/// Windows of the apps launch_app started for this display that sit on no
+/// Windows of the apps `launch_app` started for this display that sit on no
 /// Agent Display and no display's records, such as one that opened on the
 /// user's screen before its catch was ready.
 pub(in crate::control::agent) async fn strays(
@@ -233,7 +233,7 @@ impl AppIds {
     }
 }
 
-/// Whether `w` is the window an agent named for place_window: by id, or
+/// Whether `w` is the window an agent named for `place_window`: by id, or
 /// by its app's owner name, name or bundle id (#133).
 pub(in crate::control::agent) fn is_named(
     w: &windows::Window,
@@ -242,7 +242,7 @@ pub(in crate::control::agent) fn is_named(
     ids: &mut AppIds,
 ) -> bool {
     match (wanted, named) {
-        (Some(wanted), _) => w.target.window_id as i64 == wanted,
+        (Some(wanted), _) => i64::from(w.target.window_id) == wanted,
         (None, Some(named)) => {
             named.is_owner(&w.app) || {
                 let (name, bundle_id) = ids.of(w.target.pid);
@@ -261,9 +261,9 @@ pub(in crate::control::agent) struct Holders(
 );
 
 impl Holders {
-    pub(in crate::control::agent) fn of(core: &Core, asking: DisplayId) -> Holders {
+    pub(in crate::control::agent) fn of(core: &Core, asking: DisplayId) -> Self {
         let session = core.displays.get(asking).and_then(|d| d.session());
-        Holders(
+        Self(
             core.displays
                 .list
                 .iter()

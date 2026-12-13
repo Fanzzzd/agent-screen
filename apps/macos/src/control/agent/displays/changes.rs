@@ -2,6 +2,7 @@
 
 use super::super::user_display::is_user_display;
 use super::super::windows::opened::{adopt_opened, last_look, latest_action, same_action};
+use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::windows;
 use crate::model::{DEFAULT_SIZE, DisplayId};
@@ -80,7 +81,7 @@ pub(in crate::control::agent) async fn settle_display(
 /// ScreenCaptureKit only delivers a frame when something changed.
 /// The small stream that counts a display's changes, at the size it runs.
 fn change_pixels(size: (f64, f64)) -> (u32, u32) {
-    (416, (416.0 * size.1 / size.0) as u32)
+    (416, cast::px_u32(416.0 * size.1 / size.0))
 }
 
 /// Before an action: have the display's changes counted, so the stream is
@@ -105,11 +106,11 @@ pub(in crate::control::agent) fn watch_for_changes(
     let at = Instant::now();
     ACTION_BASE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id, at);
     AGENT_COUNT_AT
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id, at);
     // Safety valve if an action is sent without a follow-up `wait_until_still`
     // (for example, direct control-socket `click`): stop CPU luma scanning
@@ -120,17 +121,17 @@ pub(in crate::control::agent) fn watch_for_changes(
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let still_same = AGENT_COUNT_AT
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(&id)
                 .copied()
                 == Some(at);
             match safety_timer_step(still_same, count_holds(id)) {
                 SafetyTimerStep::Superseded => break,
-                SafetyTimerStep::KeepWaiting => continue,
+                SafetyTimerStep::KeepWaiting => {}
                 SafetyTimerStep::StopCounting => {
                     AGENT_COUNT_AT
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&id);
                     crate::control::ui_bridge::stream_want(id, "agent", 0, (0, 0), cx);
                     break;
@@ -153,7 +154,9 @@ pub(in crate::control) struct ChangeCountHold {
 
 impl Drop for ChangeCountHold {
     fn drop(&mut self) {
-        let mut map = AGENT_COUNT_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = AGENT_COUNT_HOLDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = map.get(&self.id).copied().unwrap_or(1).saturating_sub(1);
         if next == 0 {
             map.remove(&self.id);
@@ -164,7 +167,9 @@ impl Drop for ChangeCountHold {
 }
 
 pub(in crate::control) fn hold_change_counting(id: DisplayId) -> ChangeCountHold {
-    let mut map = AGENT_COUNT_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = AGENT_COUNT_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     *map.entry(id).or_default() += 1;
     ChangeCountHold { id }
 }
@@ -172,7 +177,7 @@ pub(in crate::control) fn hold_change_counting(id: DisplayId) -> ChangeCountHold
 pub(in crate::control::agent) fn count_holds(id: DisplayId) -> usize {
     AGENT_COUNT_HOLDS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&id)
         .copied()
         .unwrap_or(0)
@@ -207,13 +212,15 @@ fn keep_counting(id: DisplayId, cx: &mut AsyncApp) {
     let wanted = Instant::now();
     AGENT_ACTIVE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id, wanted);
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor()
             .timer(Duration::from_secs(30))
             .await;
-        let mut active = AGENT_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = AGENT_ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active.get(&id).copied() == Some(wanted) {
             active.remove(&id);
             drop(active);
@@ -244,7 +251,7 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
     // the display has been still for 120 ms.
     let since = ACTION_BASE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&id)
         .filter(|at| at.elapsed() < Duration::from_secs(5))
         .unwrap_or(start);
@@ -278,7 +285,7 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
     if count_holds(id) == 0 {
         AGENT_COUNT_AT
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         crate::control::ui_bridge::stream_want(id, "agent", 0, (0, 0), cx);
     }

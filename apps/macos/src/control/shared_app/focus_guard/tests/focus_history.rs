@@ -4,7 +4,7 @@ use super::{
 };
 
 #[test]
-fn later_focus_checks_preserve_guard_history() {
+fn refresh_keeps_the_guards_history() {
     // 7. Refreshing an existing guard (`FocusGuard::refresh`) preserves the
     // existing `activity_since` baseline, `user_windows_before` snapshot,
     // `current_user_window`, and theft/ambiguity history across a trailing
@@ -54,7 +54,10 @@ fn later_focus_checks_preserve_guard_history() {
         super::super::resolve_capture_live((None, false), None, 10),
         (10, true)
     );
+}
 
+#[test]
+fn unlisted_new_window_after_input_is_ambiguous() {
     // 8. New `Unlisted` (or `standard: None`) window X (77) opened after
     // earlier user input (`ActedBefore`, `acted_during_read = false`) and
     // classified `Unknown`, followed by agent window (99) on confirmation
@@ -113,7 +116,10 @@ fn later_focus_checks_preserve_guard_history() {
         assert!(raised.is_empty());
         assert!(ambiguous_u.contains(&77));
     }
+}
 
+#[test]
+fn input_while_checking_placement_keeps_b_uncommitted() {
     // 9. Calm read of existing B (20), then user input lands while checking
     // B's placement and focus leaves B for agent window (99)
     // (`acted_since_prev = true`, `acted_during_read = false`): must NOT
@@ -157,7 +163,10 @@ fn later_focus_checks_preserve_guard_history() {
     );
     assert_eq!(out_p, Err(FocusOutcome::Unknown { user_window: 10 }));
     assert!(raised.is_empty());
+}
 
+#[test]
+fn input_while_waiting_on_make_main_if_refuses_restoration() {
     // 10. Calm initial theft (99), then user input lands while waiting on
     // `make_main_if` before `allowed()` reads (99) again
     // (`acted_since_prev = true`): must refuse restoration (`Unknown`).
@@ -200,7 +209,10 @@ fn later_focus_checks_preserve_guard_history() {
     );
     assert_eq!(out_w, Err(FocusOutcome::Unknown { user_window: 10 }));
     assert!(raised.is_empty());
+}
 
+#[test]
+fn input_while_waiting_on_a_new_dialog_keeps_ambiguity() {
     // 11. Calm initial theft (99), then user input lands while waiting on
     // `make_main_if` before `allowed()` reads a newly discovered agent
     // dialog (88) twice (`sample.acted_since_prev = true`,
@@ -257,7 +269,10 @@ fn later_focus_checks_preserve_guard_history() {
     );
     assert_eq!(out_nd, Err(FocusOutcome::Unknown { user_window: 10 }));
     assert!(raised.is_empty());
+}
 
+#[test]
+fn post_watch_sample_carries_input_from_the_guard() {
     // 12. Post-watch first sample carries `acted_since_prev = true` from
     // the guard's persisted `last_read_started`: if user switched A -> B
     // during the watch and a delayed theft landed on AGENT (99) before the
@@ -285,7 +300,10 @@ fn later_focus_checks_preserve_guard_history() {
     );
     assert_eq!(out_pw, Err(FocusOutcome::Unknown { user_window: 10 }));
     assert!(raised.is_empty());
+}
 
+#[test]
+fn post_watch_check_restores_b_over_a_delayed_window() {
     // 13. Post-watch check after Check 1 calmly accepted A -> B (advancing
     // `activity_since` to Check 1's confirmation read): a delayed
     // agent-opened standard window X (77) arriving with ZERO further input
@@ -329,7 +347,10 @@ fn later_focus_checks_preserve_guard_history() {
         })
     );
     assert_eq!(raised, vec![20]);
+}
 
+#[test]
+fn capture_baseline_stays_after_input_for_new_standard_windows() {
     // 14. Immutable capture baseline + Unknown for brand-new standard windows
     // after ANY user input since capture:
     // (a) After a user switch A -> B (with or without a Cmd+N before retry,
@@ -368,7 +389,10 @@ fn later_focus_checks_preserve_guard_history() {
     assert_eq!(out_14, Err(FocusOutcome::Unknown { user_window: 20 }));
     assert!(raised.is_empty());
     assert!(ambiguous_14.contains(&77));
+}
 
+#[test]
+fn kept_check_with_input_does_not_advance_the_read_start() {
     // 15. Intervening `Kept` check with `acted_since_prev: true` must NOT
     // advance `last_read_started`, AND a subsequent known-agent check with
     // `acted_before: true` (even if `acted_since_prev: false`) must NOT

@@ -31,7 +31,7 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// place_window for `window`, which another live session has (rules 8,
+/// `place_window` for `window`, which another live session has (rules 8,
 /// 10): a place in line, kept while the call waits. The window comes when
 /// the holder is done with it, marks it free or stops using it, and the
 /// mover takes it here; until then, `window_pending` at `timeout`.
@@ -114,24 +114,16 @@ pub(in crate::control) async fn take_turn(
         })
     };
     let outcome = loop {
-        let (arrived, live, known, protected, moving_to_us, superseded) =
-            core.read_with(cx, |c, _| {
-                let slot = c.displays.turns.slot(w);
-                let live = initial
-                    .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
-                let protected = c.autonomy.protected(bundle.as_deref());
-                let moving_to_us = slot.is_some_and(|s| s.moving && s.moving_to == Some(id));
-                let superseded =
-                    request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq));
-                (
-                    slot.is_some_and(|s| s.holder == id && !s.moving),
-                    live,
-                    slot.is_some(),
-                    protected,
-                    moving_to_us,
-                    superseded,
-                )
-            });
+        let Standing {
+            arrived,
+            live,
+            known,
+            protected,
+            moving_to_us,
+            superseded,
+        } = core.read_with(cx, |c, _| {
+            Standing::read(c, id, w, initial, bundle.as_deref(), request_seq)
+        });
         if !live {
             break Err(crate::control::agent::ended_during_lifetime(
                 core, id, initial, cx,
@@ -164,40 +156,122 @@ pub(in crate::control) async fn take_turn(
         }
         if looked.elapsed() >= Duration::from_secs(2) {
             looked = Instant::now();
-            let gone = off(cx, move || windows::find(w).is_none()).await;
-            if !same_live(cx) {
-                break Err(crate::control::agent::ended_during_lifetime(
-                    core, id, initial, cx,
-                ));
-            }
-            if gone {
-                core.update(cx, |c, _| c.displays.turns.forget(w));
-                break Err(ControlError::not_found(format!(
-                    "the {app} window closed while you waited for it"
-                )));
+            if let Some(error) = lost_window(core, id, initial, w, &app, cx).await {
+                break Err(error);
             }
         }
         if Instant::now() >= until {
-            if !same_live(cx) {
-                break Err(crate::control::agent::ended_during_lifetime(
-                    core, id, initial, cx,
-                ));
-            }
-            let entries = core.update(cx, |c, _| {
-                let now = c.elapsed_ms();
-                c.displays.turn_entries(id, Some(w), now)
+            break Err(if same_live(cx) {
+                pending_error(core, id, w, &app, cx)
+            } else {
+                crate::control::agent::ended_during_lifetime(core, id, initial, cx)
             });
-            let mut message = format!(
-                "the {app} window is with another agent session, which is using it. It moves to you when that session is done with it, marks it free, or has not used it for 30 s. Repeat place_window, or do other work first. Nobody asks the user, so don't ask them to quit the app"
-            );
-            if !entries.is_empty() {
-                message.push('\n');
-                message.push_str(&window_turn::line(&entries));
-            }
-            break Err(ControlError::with_code("window_pending", message));
         }
         cx.background_executor().timer(TICK).await;
     };
+    leave_line(core, id, initial, (w, wait_token), cx);
+    outcome
+}
+
+/// The error of a wait whose display ended or whose window closed, found
+/// by looking at the window itself.
+async fn lost_window(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    w: u32,
+    app: &str,
+    cx: &mut AsyncApp,
+) -> Option<ControlError> {
+    let gone = off(cx, move || windows::find(w).is_none()).await;
+    let live = core.read_with(cx, |c, _| {
+        initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+    });
+    if !live {
+        return Some(crate::control::agent::ended_during_lifetime(
+            core, id, initial, cx,
+        ));
+    }
+    if !gone {
+        return None;
+    }
+    core.update(cx, |c, _| c.displays.turns.forget(w));
+    Some(ControlError::not_found(format!(
+        "the {app} window closed while you waited for it"
+    )))
+}
+
+/// Where a waiting display stands in line for window `w`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one fact the wait loop reads about the window in one step"
+)]
+struct Standing {
+    /// The display holds the window and none is moving it.
+    arrived: bool,
+    /// The display is the one that started the wait, and still live.
+    live: bool,
+    /// Some session still has the window.
+    known: bool,
+    protected: bool,
+    moving_to_us: bool,
+    /// The agent asked for another window since.
+    superseded: bool,
+}
+
+impl Standing {
+    fn read(
+        c: &Core,
+        id: DisplayId,
+        w: u32,
+        initial: Option<(crate::model::DisplayKind, u64)>,
+        bundle: Option<&str>,
+        request_seq: Option<u64>,
+    ) -> Self {
+        let slot = c.displays.turns.slot(w);
+        Self {
+            arrived: slot.is_some_and(|s| s.holder == id && !s.moving),
+            live: initial
+                .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)),
+            known: slot.is_some(),
+            protected: c.autonomy.protected(bundle),
+            moving_to_us: slot.is_some_and(|s| s.moving && s.moving_to == Some(id)),
+            superseded: request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)),
+        }
+    }
+}
+
+/// The answer of a wait that ran out: the window is still with another
+/// session.
+fn pending_error(
+    core: &Entity<Core>,
+    id: DisplayId,
+    w: u32,
+    app: &str,
+    cx: &mut AsyncApp,
+) -> ControlError {
+    let entries = core.update(cx, |c, _| {
+        let now = c.elapsed_ms();
+        c.displays.turn_entries(id, Some(w), now)
+    });
+    let mut message = format!(
+        "the {app} window is with another agent session, which is using it. It moves to you when that session is done with it, marks it free, or has not used it for 30 s. Repeat place_window, or do other work first. Nobody asks the user, so don't ask them to quit the app"
+    );
+    if !entries.is_empty() {
+        message.push('\n');
+        message.push_str(&window_turn::line(&entries));
+    }
+    ControlError::with_code("window_pending", message)
+}
+
+/// The wait is over: its place in line goes, and what it kept.
+fn leave_line(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    (w, wait_token): (u32, u64),
+    cx: &mut AsyncApp,
+) {
     core.update(cx, |c, cx| {
         if initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt)) {
             let now = c.elapsed_ms();
@@ -211,7 +285,6 @@ pub(in crate::control) async fn take_turn(
         FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)));
         WAIT_SEQ.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
     }
-    outcome
 }
 
 /// The user's words name the window (rule 17): it moves now, in any state,
@@ -449,7 +522,10 @@ async fn move_window(
     let (target, app, label) = core
         .read_with(cx, |c, _| {
             let slot = c.displays.turns.slot(window)?;
-            let label = c.displays.get(from).map(|d| d.label())?;
+            let label = c
+                .displays
+                .get(from)
+                .map(agent_screen_model::model::Display::label)?;
             Some((
                 WindowTarget {
                     pid: slot.pid,

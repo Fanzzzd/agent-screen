@@ -4,6 +4,7 @@ use super::Args;
 use super::access::{LOOK_LIMIT, chat_control, look_at, resume_control};
 use super::displays::lifetime::display;
 use crate::control::server::ControlError;
+use crate::control::server::cast;
 use crate::core::Core;
 use crate::model::{ControlAsk, EndReason, Wait};
 use agent_screen_model::request::{Answer, HelpAsked, Kind, Resolution, Woken};
@@ -149,14 +150,14 @@ pub(super) async fn reset_permissions(
     }
 }
 
-pub(super) fn agent_ready(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
+pub(super) fn agent_ready(p: &Args<'_>, cx: &mut AsyncApp) -> Value {
     // Stored and logged in English; `shell::shown_client` says it
     // in the UI's language.
     let client = p
         .string("client")
         .unwrap_or_else(|| crate::control::ui_bridge::UNNAMED_CLIENT.into());
     crate::control::ui_bridge::agent_ready(client, cx);
-    Ok(json!({}))
+    json!({})
 }
 
 pub(super) async fn request_help(
@@ -259,7 +260,7 @@ pub(super) fn request_control(
             .int("signalId")
             .and_then(|n| u64::try_from(n).ok())
             .ok_or_else(|| ControlError::invalid("signalId is required with resume"))?;
-        return resume_control(core, id, signal, why, cx);
+        return Ok(resume_control(core, id, signal, why, cx));
     }
     let reason = p
         .string("reason")
@@ -323,8 +324,9 @@ pub(super) async fn wait_for_control(
         // while it looks, a hand-back or a Keep, is the answer.
         Wait::Later(rx) => {
             let mut rx = rx.fuse();
-            let answered =
-                |woken: Result<Woken, _>| woken.unwrap_or(Woken::of(None, Resolution::Ended));
+            let answered = |woken: Result<Woken, _>| {
+                woken.unwrap_or_else(|_| Woken::of(None, Resolution::Ended))
+            };
             loop {
                 let step = core.read_with(cx, |c, _| {
                     c.displays
@@ -337,7 +339,7 @@ pub(super) async fn wait_for_control(
                         futures::pin_mut!(sleep);
                         futures::select_biased! {
                             woken = rx => break answered(woken),
-                            _ = sleep => {}
+                            () = sleep => {}
                         }
                     }
                     Step::Look(found) => {
@@ -349,7 +351,7 @@ pub(super) async fn wait_for_control(
                         let shot = futures::select_biased! {
                             woken = rx => break answered(woken),
                             shot = look => shot,
-                            _ = limit => None,
+                            () = limit => None,
                         };
                         // Told only if it still stands: the user
                         // may have come back meanwhile.
@@ -394,7 +396,7 @@ pub(super) async fn wait_for_control(
     // hand-back, as after a passkey that ended in seconds.
     let idle = core
         .read_with(cx, |c, _| c.displays.get(id).is_some_and(|d| d.takeover))
-        .then(|| crate::mac::ime::user_idle().floor() as u64);
+        .then(|| cast::float_to_u64(crate::mac::ime::user_idle().floor()));
     let mut out = woken.to_json(closed);
     if let Some(reason) = ended {
         let kind = core.read_with(cx, |c, _| {

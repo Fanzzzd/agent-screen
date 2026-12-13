@@ -67,7 +67,7 @@ fn insert_sim_write(
             if read_cost > budget {
                 return StringRead::Unavailable;
             }
-            match reads.get(i).or(reads.last()).copied().flatten() {
+            match reads.get(i).or_else(|| reads.last()).copied().flatten() {
                 Some(s) => StringRead::Text(s.into()),
                 None => StringRead::NoValue,
             }
@@ -214,7 +214,7 @@ fn inserted_text_that_never_shows_fails_within_budget() {
 }
 
 #[test]
-fn insert_none_only_succeeds_when_never_readable() {
+fn insert_none_applies_to_unreadable_and_empty_but_not_a_vanished_value() {
     // Truly unreadable element (before = None, read = None) -> Applied.
     assert_eq!(
         insert_sim(None, "b", false, &[None], Duration::ZERO, usize::MAX, None).0,
@@ -250,6 +250,10 @@ fn insert_none_only_succeeds_when_never_readable() {
         .0,
         InsertOutcome::ChangedOther
     );
+}
+
+#[test]
+fn an_uncertain_write_is_not_applied_without_readback() {
     // Uncertain write (`write_confirmed = false`): secure, empty, and
     // unreadable (`None`) MUST NOT return Applied!
     assert_eq!(
@@ -294,6 +298,10 @@ fn insert_none_only_succeeds_when_never_readable() {
         .0,
         InsertOutcome::WriteUncertain
     );
+}
+
+#[test]
+fn an_uncertain_write_needs_its_text_to_show() {
     // Uncertain write whose readback positively confirms the inserted text -> Applied!
     assert_eq!(
         insert_sim_write(
@@ -354,6 +362,10 @@ fn insert_none_only_succeeds_when_never_readable() {
         .0,
         InsertOutcome::WriteUncertain
     );
+}
+
+#[test]
+fn a_confirmed_blank_or_existing_insert_needs_more_occurrences() {
     // Confirmed whitespace-only insert with unreadable `before` cannot prove
     // an occurrence increase on `NoValue` or arbitrary matching text.
     assert_eq!(
@@ -425,6 +437,10 @@ fn insert_none_only_succeeds_when_never_readable() {
         .0,
         InsertOutcome::Applied
     );
+}
+
+#[test]
+fn an_unavailable_baseline_is_never_applied() {
     // Baseline read timeout (`StringRead::Unavailable`) must NEVER treat
     // preexisting text or `NoValue` on readback as `Applied`.
     let clock = std::cell::Cell::new(Duration::ZERO);
@@ -453,6 +469,10 @@ fn insert_none_only_succeeds_when_never_readable() {
         || false,
     );
     assert_eq!(out_unavail_novalue, InsertOutcome::ChangedOther);
+}
+
+#[test]
+fn a_replaced_selection_must_match_the_expected_text() {
     // Replacing selected `"old abc"` with `"abc"` preserves the occurrence
     // count (1 -> 1) yet matches the exact selected-range replacement.
     let clock = std::cell::Cell::new(Duration::ZERO);
@@ -529,6 +549,10 @@ fn insert_none_only_succeeds_when_never_readable() {
         || false,
     );
     assert_eq!(out_caret_match, InsertOutcome::Applied);
+}
+
+#[test]
+fn an_identity_replacement_applies_or_stays_uncertain() {
     // Replacing selected `"abc"` `(0, 3)` with identical `"abc"`:
     // confirmed write reports `Applied` (never `Unchanged` advising retype),
     // uncertain write reports `WriteUncertain` (never `Unchanged` or `Applied`).
@@ -558,6 +582,10 @@ fn insert_none_only_succeeds_when_never_readable() {
         || false,
     );
     assert_eq!(out_identity_uncertain, InsertOutcome::WriteUncertain);
+}
+
+#[test]
+fn an_exhausted_budget_times_out_and_a_password_fails_with_guidance() {
     // Budget exhausted before any read runs (even when `before` is None)
     // must return TimedOut, NEVER Unchanged recommending retyping.
     let out_no_read = inserted(
