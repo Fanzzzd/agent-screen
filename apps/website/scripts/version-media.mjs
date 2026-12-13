@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 // A tag with its quoted attributes, and one attribute in it: name, then an optional quoted or bare value.
 const TAG = /<[A-Za-z][^\s/>]*(?:[^>"']|"[^"]*"|'[^']*')*>/g;
-const ATTRIBUTE = /(\s+)([^\s"'>/=]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+const ATTRIBUTE = /(\s+)([^\s"'>/=]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+)))?/g;
 // Attributes that hold one URL, and the srcset family that holds a list of them.
 const URL_ATTRIBUTES = /^(src|href|poster|content|data-[\w-]+)$/i;
 const SRCSET_ATTRIBUTES = /^(srcset|imagesrcset)$/i;
@@ -30,11 +30,27 @@ export function rewriteAttributes(html, rewrite) {
   });
 }
 
-// Maps each URL of a srcset value through fn and keeps the descriptors (1x, 640w) and spacing.
+// Maps each URL of a srcset value through fn and keeps the descriptors (1x, 640w), commas and spacing.
+// As the HTML standard reads it: a URL runs to the next whitespace, a comma at its end ends the
+// candidate, and otherwise its descriptors run to the next comma. Commas inside a URL stay in it.
 export function mapSrcset(value, fn) {
-  return value.replace(/(^|,)(\s*)([^\s,][^\s]*?)(,*)(?=\s|$|,)/g, (all, lead, space, url, commas) =>
-    `${lead}${space}${fn(url)}${commas}`,
-  );
+  let out = "";
+  let i = 0;
+  while (i < value.length) {
+    const gap = /^[\s,]*/.exec(value.slice(i))[0];
+    out += gap;
+    i += gap.length;
+    if (i >= value.length) break;
+    const run = /^\S+/.exec(value.slice(i))[0];
+    i += run.length;
+    const commas = /,*$/.exec(run)[0];
+    out += fn(run.slice(0, run.length - commas.length)) + commas;
+    if (commas) continue;
+    const descriptors = /^[^,]*/.exec(value.slice(i))[0];
+    out += descriptors;
+    i += descriptors.length;
+  }
+  return out;
 }
 
 // The URL with ?v= set when it names a versioned asset on this site, as a path or as https://agentscreen.app/...

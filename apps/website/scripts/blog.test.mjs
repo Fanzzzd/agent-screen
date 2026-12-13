@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  absolutize,
   build,
   inline,
   loadPosts,
@@ -18,7 +17,7 @@ import {
   writtenDate,
 } from "./blog.mjs";
 import { updateLlmsTxt } from "./set-release-version.mjs";
-import { versionUrls } from "./version-media.mjs";
+import { mapSrcset, versionUrls } from "./version-media.mjs";
 import worker from "../src/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -159,7 +158,7 @@ test("the index lists posts newest first and dates itself by the newest update",
   assert.ok(index.includes('Updated <time datetime="2026-02-01">Feb 1, 2026</time>'));
 });
 
-test("the feed has one item per post with link, guid, pubDate and content", () => {
+test("the feed has one summary item per post: title, link, guid, pubDate and description", () => {
   const { files } = build(FIXTURES, tempPublic());
   const rss = files.get("blog/rss.xml");
   assert.ok(rss.startsWith('<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"'));
@@ -170,7 +169,9 @@ test("the feed has one item per post with link, guid, pubDate and content", () =
   assert.ok(items[0].includes(`<guid isPermaLink="true">${url}</guid>`));
   assert.ok(items[0].includes("<pubDate>Sun, 01 Feb 2026 00:00:00 GMT</pubDate>"));
   assert.ok(items[0].includes("<description>A second test fixture, written as HTML. It ends with ]]&gt; on purpose.</description>"));
-  assert.ok(items[0].includes("<![CDATA[<p>HTML fragment body with ]]]]><![CDATA[> inside.</p>]]>"));
+  assert.ok(items[0].includes("<title>Placeholder newer post</title>"));
+  // A summary feed: no post HTML.
+  assert.ok(!rss.includes("CDATA") && !rss.includes("content:encoded") && !rss.includes("fragment body"));
   assert.ok(rss.includes("<lastBuildDate>Sun, 01 Feb 2026 00:00:00 GMT</lastBuildDate>"));
   const xmllint = spawnSync("xmllint", ["--noout", "-"], { input: rss });
   if (!xmllint.error) assert.equal(xmllint.status, 0, String(xmllint.stderr));
@@ -291,16 +292,8 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   assert.equal(llms.split("## Blog\n").length, 2);
   assert.ok(llms.includes("- [Costs $& more ## not a heading](https://agentscreen.app/blog/new-post/): Uses $1 and ## Install too"));
   const rss = readFileSync(join(pub, "blog/rss.xml"), "utf8");
-  assert.ok(!rss.includes("\u0000"));
-  assert.ok(rss.includes('<img src="https://agentscreen.app/og.png?v=') || rss.includes('<img src="https://agentscreen.app/og.png"'));
-  assert.ok(rss.includes('href="https://agentscreen.app/blog/new-post/other/"'));
-  assert.ok(rss.includes('href="https://e.com/"'));
-  assert.ok(rss.includes('href="https://agentscreen.app/blog/new-post/#x"'));
-  assert.ok(rss.includes('href = "https://agentscreen.app/blog/new-post/#setup"'));
-  assert.ok(rss.includes('src="https://agentscreen.app/og.png"'));
-  assert.ok(rss.includes('href="https://agentscreen.app/blog/new-post/rel/"'));
-  // The fenced example stays as written in the feed.
-  assert.ok(rss.includes("&lt;link href=&quot;/styles.css&quot;&gt;"));
+  assert.ok(rss.includes("<title>Costs $&amp; more ## not a heading</title>"));
+  assert.ok(!rss.includes("<p>") && !rss.includes("&lt;p&gt;"));
   const xmllint = spawnSync("xmllint", ["--noout", "-"], { input: rss });
   if (!xmllint.error) assert.equal(xmllint.status, 0, String(xmllint.stderr));
   // Another site's /media/ URL and a path in code keep no ?v=.
@@ -343,20 +336,30 @@ test("versionUrls versions this site's assets in attributes, srcset and JSON-LD,
   assert.equal(versionUrls(once, () => "H"), once);
 });
 
-test("absolutize resolves real URL attributes only, decoding entities once", () => {
-  const base = "https://agentscreen.app/blog/p/";
-  assert.equal(
-    absolutize(
-      '<img src="/og.png" alt="Example with href=/start" srcset="a.webp 1x, /b.webp 2x"> <a href="https://example.org/O&#39;Brien">r</a> <a href=\'guide/\'>g</a> <code>&lt;a href=&quot;/x&quot;&gt;</code>',
-      base,
-    ),
-    '<img src="https://agentscreen.app/og.png" alt="Example with href=/start" srcset="https://agentscreen.app/blog/p/a.webp 1x, https://agentscreen.app/b.webp 2x"> ' +
-      '<a href="https://example.org/O&#39;Brien">r</a> <a href="https://agentscreen.app/blog/p/guide/">g</a> <code>&lt;a href=&quot;/x&quot;&gt;</code>',
-  );
+test("inline keeps alt text and apostrophes in links as written", () => {
   assert.equal(
     inline("![Example with href=/start](/og.png) [read](https://example.org/O'Brien)"),
     '<img src="/og.png" alt="Example with href=/start" loading="lazy" decoding="async"> <a href="https://example.org/O&#39;Brien">read</a>',
   );
+});
+
+test("mapSrcset reads candidates as the HTML standard does", () => {
+  const mark = (url) => `[${url}]`;
+  assert.equal(mapSrcset("/media/a.webp, /media/b.webp 2x", mark), "[/media/a.webp], [/media/b.webp] 2x");
+  assert.equal(mapSrcset(" /a.webp?x=1,2 1x,/b.webp 640w", mark), " [/a.webp?x=1,2] 1x,[/b.webp] 640w");
+  assert.equal(mapSrcset("data:image/png;base64,AAA 1x, /c.webp", mark), "[data:image/png;base64,AAA] 1x, [/c.webp]");
+});
+
+test("an unquoted URL with a query keeps its whole value", () => {
+  assert.equal(versionUrls("<img src=/og.png?v=old&w=2 alt=x>", () => "H"), '<img src="/og.png?v=H&w=2" alt=x>');
+});
+
+test("a title or description with an XML-forbidden character fails with the file named", () => {
+  const dir = mkdtempSync(join(tmpdir(), "blog-ctrl-"));
+  writeFileSync(join(dir, "ansi.md"), "---\ntitle: Colors \u001b[31mred\ndescription: d\npublished: 2026-02-03\n---\nx\n");
+  assert.throws(() => loadPosts(dir), /ansi\.md: title holds a control character/);
+  writeFileSync(join(dir, "ansi.md"), "---\ntitle: T\ndescription: bell \u0007\npublished: 2026-02-03\n---\nx\n");
+  assert.throws(() => loadPosts(dir), /ansi\.md: description holds a control character/);
 });
 
 test("same-day posts sort by slug the same way in every locale", () => {

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, rmdirSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { mapSrcset, rewriteAttributes, versionUrls } from "./version-media.mjs";
+import { versionUrls } from "./version-media.mjs";
 
 const SITE = "https://agentscreen.app";
 const BLOG = `${SITE}/blog/`;
@@ -226,6 +226,12 @@ export function loadPosts(srcDir) {
     if (data.draft === true) continue;
     for (const key of ["title", "description", "published"]) {
       if (typeof data[key] !== "string" || !data[key]) throw new Error(`${file}: front matter needs ${key}`);
+    }
+    // The feed is XML 1.0, which has no place for these characters.
+    for (const key of ["title", "description"]) {
+      if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|\p{Cs}/u.test(data[key])) {
+        throw new Error(`${file}: ${key} holds a control character, which RSS (XML 1.0) cannot carry`);
+      }
     }
     const updated = data.updated || data.published;
     for (const [key, value] of [
@@ -467,38 +473,6 @@ ${posts
 }
 
 // Feed readers get absolute src and href, resolved against the post's URL.
-export function decodeEntities(text) {
-  const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
-  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (all, ref) => {
-    if (ref[0] === "#") {
-      const code = ref[1].toLowerCase() === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
-      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : all;
-    }
-    return named[ref.toLowerCase()] ?? all;
-  });
-}
-
-// Feed readers get absolute src, href, poster and srcset URLs, resolved against the post's URL.
-// Only real attributes change: alt text and escaped code stay as written.
-export function absolutize(html, base) {
-  const resolve = (raw) => {
-    try {
-      return esc(new URL(decodeEntities(raw).trim(), base).href);
-    } catch {
-      return raw;
-    }
-  };
-  return rewriteAttributes(html, (name, value) => {
-    if (/^(src|href|poster)$/i.test(name)) return resolve(value);
-    if (/^srcset$/i.test(name)) return mapSrcset(value, resolve);
-    return null;
-  });
-}
-
-function cdata(html) {
-  return `<![CDATA[${html.replace(/]]>/g, "]]]]><![CDATA[>")}]]>`;
-}
-
 export function renderRss(posts) {
   const newest = posts.reduce((max, p) => (p.updated > max ? p.updated : max), "");
   const items = posts.map(
@@ -509,11 +483,10 @@ export function renderRss(posts) {
       <pubDate>${rssDate(p.published)}</pubDate>
       <dc:creator>Fanzzzd</dc:creator>
       <description>${esc(p.description)}</description>
-      <content:encoded>${cdata(absolutize(p.html, p.url))}</content:encoded>
     </item>`,
   );
   return `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/elements/1.1/">
   <channel>
     <title>Agent Screen blog</title>
     <link>${BLOG}</link>

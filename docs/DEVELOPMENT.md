@@ -873,12 +873,12 @@ Text, `code`, [links](/mcp-clients/), **bold**, *italic*, lists, > quotes and ``
 | Field         | Required | Meaning                                                            |
 | ------------- | -------- | ------------------------------------------------------------------ |
 | `title`       | yes      | The h1, the page title and the feed item's title                   |
-| `description` | yes      | The lede under the title, the meta and OG description, the feed's  |
+| `description` | yes      | The lede, the meta and OG description, the feed item's description |
 | `published`   | yes      | `YYYY-MM-DD`; the index and the feed sort by it, newest first      |
 | `updated`     | no       | `YYYY-MM-DD`, defaults to `published`; the sitemap's `lastmod`     |
 | `draft`       | no       | `true` keeps the post out of every generated file                  |
 
-The author is Fanzzzd on every post. A `.md` post uses a small Markdown subset: `##` to `####` headings (the title is the only h1), paragraphs, `-` and `1.` lists, `>` quotes, fenced code, `---` rules, and raw HTML blocks (a line that starts with a tag, up to the next blank line). A `.html` post is an HTML fragment used as is. Put images in `apps/website/public/media/` and link them as `/media/<file>`; the generator adds their `?v=` hash.
+The author is Fanzzzd on every post. A title or description with a control character fails the build, since the feed is XML. A `.md` post uses a small Markdown subset: `##` to `####` headings (the title is the only h1), paragraphs, `-` and `1.` lists, `>` quotes, fenced code, `---` rules, and raw HTML blocks (a line that starts with a tag, up to the next blank line). A `.html` post is an HTML fragment used as is. Put images in `apps/website/public/media/` and link them as `/media/<file>`; the generator adds their `?v=` hash.
 
 Then run the generator and commit what it writes:
 
@@ -887,7 +887,7 @@ node apps/website/scripts/blog.mjs           # or: pnpm --dir apps/website run b
 node apps/website/scripts/blog.mjs --check   # what CI and deploy run; exits 1 when an output is stale
 ```
 
-It writes `apps/website/public/blog/<slug>/index.html` (BlogPosting and BreadcrumbList JSON-LD, canonical, OG tags, visible Published and Updated dates), `public/blog/index.html`, `public/blog/rss.xml`, the `/blog/` URLs in `public/sitemap.xml` and the `## Blog` section of `public/llms.txt`. It deletes the page of a post whose source is gone. While the blog has no post, `/blog/` is `noindex` and stays out of the sitemap and `llms.txt`. The Worker redirects `/blog` and `/blog/<slug>` to the slash form with a 301 and serves the feed as `application/rss+xml; charset=utf-8`. `website.yml` runs the check and `node --test apps/website/scripts/blog.test.mjs`, and `cargo test -p agent-screen-mcp --lib published_lists` checks that each post's `dateModified` and Updated date match its sitemap `lastmod`. The tests build the fixtures in `apps/website/scripts/fixtures/blog/` into a temporary folder; they never reach the site.
+It writes `apps/website/public/blog/<slug>/index.html` (BlogPosting and BreadcrumbList JSON-LD, canonical, OG tags, visible Published and Updated dates), `public/blog/index.html`, `public/blog/rss.xml` (a summary feed: each item has the title, link, guid, pubDate and the front matter description, no post HTML), the `/blog/` URLs in `public/sitemap.xml` and the `## Blog` section of `public/llms.txt`. It deletes the page of a post whose source is gone. While the blog has no post, `/blog/` is `noindex` and stays out of the sitemap and `llms.txt`. The Worker redirects `/blog` and `/blog/<slug>` to the slash form with a 301 and serves the feed as `application/rss+xml; charset=utf-8`. `website.yml` runs the check and `node --test apps/website/scripts/blog.test.mjs`, and `cargo test -p agent-screen-mcp --lib published_lists` checks that each post's `dateModified` and Updated date match its sitemap `lastmod`. The tests build the fixtures in `apps/website/scripts/fixtures/blog/` into a temporary folder; they never reach the site.
 
 ## Release
 
