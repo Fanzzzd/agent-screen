@@ -503,22 +503,25 @@ impl Shell {
                 match spare {
                     Some((handle, name, resize)) => {
                         let others = shell.core.read(cx).virtual_ids();
-                        (Ok((handle, resize, others)), name)
+                        (Ok((handle, resize, others)), name, None)
                     }
                     None => {
                         let size = (DEFAULT_SIZE.0 as u32, DEFAULT_SIZE.1 as u32);
                         // The slot counts it toward agents' budget while
-                        // it is being made (#477).
+                        // it is being made (#477), and stays on the main
+                        // thread until `adopt` lists the display: dropped
+                        // off it, between the budget's two reads, the
+                        // display would count zero times.
                         let (serial, name, slot) =
                             shell.core.update(cx, |core, _| core.next_name_held(size));
                         let others = shell.core.read(cx).virtual_ids();
-                        (Err((serial, others, slot)), name)
+                        (Err((serial, others)), name, Some(slot))
                     }
                 }
             }) else {
                 return;
             };
-            let (plan, name) = choice;
+            let (plan, name, slot) = choice;
             let executor = cx.background_executor().clone();
             let made = cx
                 .background_executor()
@@ -536,7 +539,7 @@ impl Shell {
                                         .await;
                                 (made, false)
                             }
-                            Err((serial, others, _slot)) => {
+                            Err((serial, others)) => {
                                 // A new display stops every window on the Mac
                                 // from drawing for a moment: start it once the
                                 // waiting tile has grown in.
@@ -596,6 +599,8 @@ impl Shell {
                     shell.open_viewer(id, By::App, cx)
                 });
             });
+            // `adopt` has listed the display, or it was never made.
+            drop(slot);
         })
         .detach();
     }
