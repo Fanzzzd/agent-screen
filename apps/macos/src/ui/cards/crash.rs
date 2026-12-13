@@ -15,16 +15,16 @@ use gpui::{
 };
 
 /// The card's height: fixed, so the panel can be placed before it paints.
-pub fn height() -> f32 {
+pub(crate) fn height() -> f32 {
     PADDING * 2. + TITLE + BUTTONS + GAP
 }
 
-pub struct CrashCard {
+pub(crate) struct CrashCard {
     shell: WeakEntity<Shell>,
 }
 
 impl CrashCard {
-    pub fn new(shell: WeakEntity<Shell>) -> Self {
+    pub(crate) fn new(shell: WeakEntity<Shell>) -> Self {
         Self { shell }
     }
 }
@@ -75,14 +75,14 @@ impl CrashCard {
                         card_button("crash-report", t("Report…", "报告…"), Tone::Accent, &theme)
                             .flex_1()
                             .on_click(move |_, _, cx| {
-                                tell(&report, cx, |shell, cx| shell.report_crash(cx))
+                                tell(&report, cx, Shell::report_crash);
                             }),
                     )
                     .child(
                         card_button("crash-dismiss", t("Dismiss", "忽略"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&dismiss, cx, |shell, cx| shell.dismiss_crash(cx))
+                                tell(&dismiss, cx, Shell::dismiss_crash);
                             }),
                     ),
             )

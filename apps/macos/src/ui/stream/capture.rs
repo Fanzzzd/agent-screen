@@ -27,7 +27,7 @@ impl Wake {
 
     fn send(&self) {
         if !self.pending.swap(true, Ordering::AcqRel) {
-            let _ = self.sender.unbounded_send(self.id);
+            self.sender.unbounded_send(self.id).ok();
         }
     }
 }
@@ -66,7 +66,7 @@ pub(super) fn start(
             }
         },
         move |serial| {
-            let _ = broken.unbounded_send((id, serial));
+            broken.unbounded_send((id, serial)).ok();
         },
     );
     log::debug!(

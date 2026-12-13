@@ -31,14 +31,10 @@ impl Displays {
         let canvas = self.map_view(s, theme, cx);
         let arrange_line = self.arrange_line();
         let hidden = hidden_line(&s.inventory);
-        let diagnoses: Vec<(bool, bool, String)> = s
-            .diagnoses
-            .iter()
-            .filter_map(|d| {
-                let ok = matches!(d, Diagnosis::OnUser { .. });
-                line(d, &s.inventory).map(|l| (d.needs_fix(), ok, l))
-            })
-            .collect();
+        let diagnoses = s.diagnoses.iter().filter_map(|d| {
+            let ok = matches!(d, Diagnosis::OnUser { .. });
+            line(d, &s.inventory).map(|l| (d.needs_fix(), ok, l))
+        });
         let buttons = self.buttons(park);
         let offer = self.park_offer(park);
         let (park_text, park_warn) = park_detail(park.0, park.1);
@@ -81,11 +77,11 @@ impl Displays {
                     )),
             )
             .child(section(t("Universal Control", "通用控制"), theme))
-            .children(diagnoses.into_iter().map(|(fix, ok, text)| {
+            .children(diagnoses.map(|(fix, ok, text)| {
                 let icon = if fix {
                     ("icons/alert.svg", theme.orange)
                 } else if ok {
-                    ("icons/check.svg", gpui::rgb(0x34c759).into())
+                    ("icons/check.svg", gpui::rgb(0x0034_c759).into())
                 } else {
                     ("icons/display.svg", theme.secondary)
                 };
@@ -128,7 +124,7 @@ impl Displays {
                     LineLook::Plain => (None, theme.secondary, theme.secondary),
                     LineLook::Ok => (
                         Some("icons/check.svg"),
-                        gpui::rgb(0x34c759).into(),
+                        gpui::rgb(0x0034_c759).into(),
                         theme.label,
                     ),
                     LineLook::Warn => (Some("icons/alert.svg"), theme.orange, theme.label),
@@ -177,16 +173,18 @@ impl Displays {
                 button(id, label, tone, theme)
                     .px(px(14.))
                     .on_click(move |_, _, cx| {
-                        let _ = entity.update(cx, |d, cx| match id {
-                            "displays-apply" => d.apply(false, cx),
-                            "displays-reset" => d.reset(cx),
-                            "displays-main" => {
-                                if let Some(selected) = d.selected {
-                                    d.set_main(selected, cx);
+                        entity
+                            .update(cx, |d, cx| match id {
+                                "displays-apply" => d.apply(false, cx),
+                                "displays-reset" => d.reset(cx),
+                                "displays-main" => {
+                                    if let Some(selected) = d.selected {
+                                        d.set_main(selected, cx);
+                                    }
                                 }
-                            }
-                            _ => {}
-                        });
+                                _ => {}
+                            })
+                            .ok();
                     })
             }))
     }
@@ -216,10 +214,10 @@ impl Displays {
                     .on_click(move |_, _, cx| match id {
                         "displays-open" | "displays-fix-open" => open_settings(),
                         "displays-how" => {
-                            let _ = entity.update(cx, |d, cx| d.set_fix(true, cx));
+                            entity.update(cx, |d, cx| d.set_fix(true, cx)).ok();
                         }
                         "displays-fix-done" => {
-                            let _ = entity.update(cx, |d, cx| d.set_fix(false, cx));
+                            entity.update(cx, |d, cx| d.set_fix(false, cx)).ok();
                         }
                         // As a click on the side selector (#351). A preview's
                         // made-up data moves nothing.
@@ -348,8 +346,9 @@ fn status_icon((path, color): (&'static str, gpui::Hsla), top: f32) -> impl Into
 
 /// Open System Settings > Displays on the user's screen. Only a click
 /// does; no script presses it.
-pub fn open_settings() {
-    let _ = std::process::Command::new("/usr/bin/open")
+pub(super) fn open_settings() {
+    std::process::Command::new("/usr/bin/open")
         .arg("x-apple.systempreferences:com.apple.Displays-Settings.extension")
-        .spawn();
+        .spawn()
+        .ok();
 }

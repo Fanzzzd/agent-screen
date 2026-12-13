@@ -17,31 +17,31 @@ use gpui::{
 };
 
 /// The card's height: fixed, so the panel can be placed before it paints.
-pub fn height() -> f32 {
+pub(crate) fn height() -> f32 {
     PADDING * 2. + TITLE + REASON + BUTTONS + GAP * 2.
 }
 
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shown {
+pub(crate) struct Shown {
     pub version: String,
     /// Restart to Update was pressed while agents use this many displays.
     pub warn: Option<usize>,
 }
 
-pub struct UpdateCard {
+pub(crate) struct UpdateCard {
     shell: WeakEntity<Shell>,
     pub shown: Option<Shown>,
 }
 
 impl UpdateCard {
-    pub fn new(shell: WeakEntity<Shell>) -> Self {
+    pub(crate) fn new(shell: WeakEntity<Shell>) -> Self {
         Self { shell, shown: None }
     }
 }
 
 /// The one line Restart to Update shows while agents use `n` displays.
-pub fn warning(n: usize) -> String {
+pub(crate) fn warning(n: usize) -> String {
     if n == 1 {
         t(
             "Restarting ends the display an agent is using.",
@@ -135,14 +135,14 @@ impl UpdateCard {
                         )
                         .flex_1()
                         .on_click(move |_, _, cx| {
-                            tell(&restart, cx, |shell, cx| shell.update_restart(cx))
+                            tell(&restart, cx, Shell::update_restart);
                         }),
                     )
                     .child(
                         card_button("update-later", t("Later", "稍后"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&later, cx, |shell, cx| shell.update_later(cx))
+                                tell(&later, cx, Shell::update_later);
                             }),
                     ),
             )

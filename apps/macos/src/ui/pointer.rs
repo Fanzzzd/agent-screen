@@ -9,6 +9,7 @@
 //! Existing glide, lean, press, ripple and display-shared motion are reused.
 
 use crate::model::{AgentPointer, DisplayId, Rect};
+use crate::ui::theme::{ceil_count, count_f32, to_f32};
 use agent_screen_model::pointer_geometry as geometry;
 use gpui::{
     App, Bounds, ContentMask, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled, Window,
@@ -145,51 +146,71 @@ struct Frame {
     changing: bool,
 }
 
+/// The arrow's size `p` of the way through a click's press: in to 84%
+/// over the first third, then a small overshoot back.
+fn press_scale(p: f32) -> f32 {
+    if p < 0.3 {
+        1.0 - 0.16 * (p / 0.3)
+    } else {
+        let q = (p - 0.3) / 0.7;
+        0.84 + 0.16 * q + 0.05 * (PI * q).sin()
+    }
+}
+
+/// How far the arrow nods `cycle` into its sway: down, held, then back.
+fn nod_at(cycle: f32) -> f32 {
+    if (2.9..3.45).contains(&cycle) {
+        to_f32(ease_in_out(f64::from((cycle - 2.9) / 0.55)))
+    } else if (3.45..3.95).contains(&cycle) {
+        1.0
+    } else if (3.95..4.55).contains(&cycle) {
+        1.0 - to_f32(ease_in_out(f64::from((cycle - 3.95) / 0.6)))
+    } else {
+        0.0
+    }
+}
+
 fn advance(display: DisplayId, pointer: Option<AgentPointer>) -> Option<Frame> {
     GLIDES.with(|glides| {
         let mut glides = glides.borrow_mut();
         let now = Instant::now();
-        let glide = match pointer {
-            Some(pointer) => {
-                let target = (pointer.x, pointer.y);
-                let glide = glides.entry(display).or_insert(Glide {
-                    seq: pointer.seq,
-                    from: target,
-                    to: target,
-                    start: now.checked_sub(Duration::from_mins(1)).unwrap_or(now),
-                    duration: Duration::from_secs_f64(GLIDE_MIN),
-                    bow: 1.0,
-                    click: false,
-                    shown: true,
-                    fade_from: 0.0,
-                    fade_start: now,
-                    lean: 0.0,
-                    lean_rate: 0.0,
-                    stepped: now,
-                });
-                glide.fade(true, now);
-                if glide.seq != pointer.seq {
-                    let moving = glide.progress(now) < 1.0;
-                    let here = glide.at(ease_out(glide.progress(now)));
-                    glide.seq = pointer.seq;
-                    glide.from = here;
-                    glide.to = target;
-                    glide.start = now;
-                    glide.duration = glide_time(here, target);
-                    if moving {
-                        glide.duration = glide.duration.mul_f64(CATCH_UP);
-                    }
-                    glide.bow = -glide.bow;
-                    glide.click = pointer.click;
+        let glide = if let Some(pointer) = pointer {
+            let target = (pointer.x, pointer.y);
+            let glide = glides.entry(display).or_insert_with(|| Glide {
+                seq: pointer.seq,
+                from: target,
+                to: target,
+                start: now.checked_sub(Duration::from_mins(1)).unwrap_or(now),
+                duration: Duration::from_secs_f64(GLIDE_MIN),
+                bow: 1.0,
+                click: false,
+                shown: true,
+                fade_from: 0.0,
+                fade_start: now,
+                lean: 0.0,
+                lean_rate: 0.0,
+                stepped: now,
+            });
+            glide.fade(true, now);
+            if glide.seq != pointer.seq {
+                let moving = glide.progress(now) < 1.0;
+                let here = glide.at(ease_out(glide.progress(now)));
+                glide.seq = pointer.seq;
+                glide.from = here;
+                glide.to = target;
+                glide.start = now;
+                glide.duration = glide_time(here, target);
+                if moving {
+                    glide.duration = glide.duration.mul_f64(CATCH_UP);
                 }
-                glide
+                glide.bow = -glide.bow;
+                glide.click = pointer.click;
             }
-            // Gone: fade out where it last was.
-            None => {
-                let glide = glides.get_mut(&display)?;
-                glide.fade(false, now);
-                glide
-            }
+            glide
+        } else {
+            let glide = glides.get_mut(&display)?;
+            glide.fade(false, now);
+            glide
         };
         let opacity = glide.opacity(now);
         let fading = now - glide.fade_start < FADE;
@@ -207,12 +228,12 @@ fn advance(display: DisplayId, pointer: Option<AgentPointer>) -> Option<Frame> {
             (0.0, 0.0)
         };
         let speed = vx.hypot(vy);
-        let pace = (speed / LEAN_SPEED).min(1.0) as f32;
+        let pace = to_f32((speed / LEAN_SPEED).min(1.0));
         // The tail swings toward where the arrow came from: the turn is
         // the sine of the angle between the arrow's axis and the trail.
         let target = if speed > 1.0 {
             let axis = AXIS.1.atan2(AXIS.0);
-            let trail = (-vy as f32).atan2(-vx as f32);
+            let trail = to_f32(-vy).atan2(to_f32(-vx));
             LEAN * (trail - axis).sin() * pace
         } else {
             0.0
@@ -221,8 +242,8 @@ fn advance(display: DisplayId, pointer: Option<AgentPointer>) -> Option<Frame> {
         glide.stepped = now;
         let omega = 2.0 * PI * SPRING_HZ;
         // Semi-implicit Euler in small steps keeps the spring stable.
-        let steps = (dt / 0.004).ceil().max(1.0) as usize;
-        let h = dt / steps as f32;
+        let steps = ceil_count((dt / 0.004).max(1.0));
+        let h = dt / count_f32(steps);
         for _ in 0..steps {
             let accel = omega * omega * (target - glide.lean)
                 - 2.0 * SPRING_DAMPING * omega * glide.lean_rate;
@@ -237,14 +258,7 @@ fn advance(display: DisplayId, pointer: Option<AgentPointer>) -> Option<Frame> {
         let since = now.saturating_duration_since(arrived);
         let landed = t >= 1.0;
         let press = if landed && glide.click && since < PRESS {
-            let p = since.as_secs_f32() / PRESS.as_secs_f32();
-            // In to 84% over the first third, then a small overshoot back.
-            if p < 0.3 {
-                1.0 - 0.16 * (p / 0.3)
-            } else {
-                let q = (p - 0.3) / 0.7;
-                0.84 + 0.16 * q + 0.05 * (PI * q).sin()
-            }
+            press_scale(since.as_secs_f32() / PRESS.as_secs_f32())
         } else {
             1.0
         };
@@ -258,17 +272,9 @@ fn advance(display: DisplayId, pointer: Option<AgentPointer>) -> Option<Frame> {
             let ramp = (since.as_secs_f32() / 0.6).min(1.0)
                 * (1.0 - ((since.as_secs_f32() - 4.0) / 1.0).clamp(0.0, 1.0));
             let cycle = phase % 5.2;
-            let nod = if (2.9..3.45).contains(&cycle) {
-                ease_in_out(((cycle - 2.9) / 0.55) as f64) as f32
-            } else if (3.45..3.95).contains(&cycle) {
-                1.0
-            } else if (3.95..4.55).contains(&cycle) {
-                1.0 - ease_in_out(((cycle - 3.95) / 0.6) as f64) as f32
-            } else {
-                0.0
-            };
-            at.0 += ((phase * 0.35).cos() * 1.1 + nod * 0.9) as f64 * ramp as f64;
-            at.1 += ((phase * 0.48).sin() * 0.45 - nod * 0.35) as f64 * ramp as f64;
+            let nod = nod_at(cycle);
+            at.0 += f64::from((phase * 0.35).cos() * 1.1 + nod * 0.9) * f64::from(ramp);
+            at.1 += f64::from((phase * 0.48).sin() * 0.45 - nod * 0.35) * f64::from(ramp);
             lean += ((phase * 0.42).sin() * 0.03 + nod * 0.22) * ramp;
         }
         Some(Frame {
@@ -283,31 +289,33 @@ fn advance(display: DisplayId, pointer: Option<AgentPointer>) -> Option<Frame> {
     })
 }
 
-/// A recorded pointer sampled at AVPlayer media time. It has no live
-/// DisplayId, wall clock, shared animation state or input side effects.
-pub fn playback_layer(
+/// A recorded pointer sampled at `AVPlayer` media time. It has no live
+/// `DisplayId`, wall clock, shared animation state or input side effects.
+pub(crate) fn playback_layer(
     sample: Option<agent_screen_model::recording_playback::Sample>,
     video: agent_screen_model::recording_playback::Size,
     accent: Hsla,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+        move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
             let Some(sample) = sample else { return };
             let viewport = agent_screen_model::recording_playback::Size {
-                width: f32::from(bounds.size.width) as f64,
-                height: f32::from(bounds.size.height) as f64,
+                width: f64::from(f32::from(bounds.size.width)),
+                height: f64::from(f32::from(bounds.size.height)),
             };
             let Some((x, y)) =
                 agent_screen_model::recording_playback::project(sample, video, viewport)
             else {
                 return;
             };
-            let scale = ((viewport.width / video.width).min(viewport.height / video.height) * 1.6)
-                .clamp(0.55, 1.0) as f32;
+            let scale = to_f32(
+                ((viewport.width / video.width).min(viewport.height / video.height) * 1.6)
+                    .clamp(0.55, 1.0),
+            );
             let tip = point(
-                bounds.origin.x + px(x as f32),
-                bounds.origin.y + px(y as f32),
+                bounds.origin.x + px(to_f32(x)),
+                bounds.origin.y + px(to_f32(y)),
             );
             let frame = Frame {
                 at: (x, y),
@@ -316,8 +324,8 @@ pub fn playback_layer(
                 press: sample
                     .click_age
                     .filter(|age| *age < 0.26)
-                    .map_or(1.0, |age| 1.0 - 0.16 * (PI * age as f32 / 0.26).sin()),
-                ripple: sample.click_age.map(|age| (age / 0.48) as f32),
+                    .map_or(1.0, |age| 1.0 - 0.16 * (PI * to_f32(age) / 0.26).sin()),
+                ripple: sample.click_age.map(|age| to_f32(age / 0.48)),
                 opacity: 1.0,
                 changing: false,
             };
@@ -333,12 +341,12 @@ pub fn playback_layer(
     .size_full()
 }
 
-pub fn forget(display: DisplayId) {
+pub(crate) fn forget(display: DisplayId) {
     GLIDES.with(|g| g.borrow_mut().remove(&display));
 }
 
 /// A layer the size of the display image that draws the pointer.
-pub fn layer(
+pub(crate) fn layer(
     display: DisplayId,
     pointer: Option<AgentPointer>,
     size: (f64, f64),
@@ -346,16 +354,16 @@ pub fn layer(
 ) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+        move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
             let Some(frame) = advance(display, pointer) else {
                 return;
             };
             // The same aspect-fit geometry is tested without WindowServer.
             let container = Rect::new(
-                f32::from(bounds.origin.x) as f64,
-                f32::from(bounds.origin.y) as f64,
-                f32::from(bounds.size.width) as f64,
-                f32::from(bounds.size.height) as f64,
+                f64::from(f32::from(bounds.origin.x)),
+                f64::from(f32::from(bounds.origin.y)),
+                f64::from(f32::from(bounds.size.width)),
+                f64::from(f32::from(bounds.size.height)),
             );
             let Some(fitted) = geometry::fit_image(container, size) else {
                 return;
@@ -364,13 +372,13 @@ pub fn layer(
                 return;
             };
             let at = geometry::image_point(fitted, size, frame.at);
-            let tip = point(px(at.0 as f32), px(at.1 as f32));
+            let tip = point(px(to_f32(at.0)), px(to_f32(at.1)));
             // Keep the existing Viewer/thumbnail size policy.
-            let scale = (fitted.width / size.0 * 1.6).clamp(0.55, 1.0) as f32;
+            let scale = to_f32((fitted.width / size.0 * 1.6).clamp(0.55, 1.0));
             let mask = ContentMask {
                 bounds: Bounds::new(
-                    point(px(clip.x as f32), px(clip.y as f32)),
-                    gpui::size(px(clip.width as f32), px(clip.height as f32)),
+                    point(px(to_f32(clip.x)), px(to_f32(clip.y))),
+                    gpui::size(px(to_f32(clip.width)), px(to_f32(clip.height))),
                 ),
             };
             window.with_content_mask(Some(mask), |window| {
@@ -391,7 +399,7 @@ pub fn layer(
 }
 
 /// Motion follows the original geometry's axis, with no new clock or state.
-const AXIS: (f32, f32) = (geometry::AXIS.0 as f32, geometry::AXIS.1 as f32);
+const AXIS: (f32, f32) = (to_f32(geometry::AXIS.0), to_f32(geometry::AXIS.1));
 
 fn outline(builder: &mut PathBuilder, map: &impl Fn(geometry::Vertex) -> Point<Pixels>) {
     builder.move_to(map(geometry::TIP));
@@ -404,20 +412,20 @@ fn outline(builder: &mut PathBuilder, map: &impl Fn(geometry::Vertex) -> Point<P
 fn draw_arrow(window: &mut Window, tip: Point<Pixels>, scale: f32, frame: &Frame, accent: Hsla) {
     let opacity = frame.opacity;
     let transform = geometry::Transform {
-        hotspot: (f32::from(tip.x) as f64, f32::from(tip.y) as f64),
-        size: geometry::DESIGN_SIZE * (scale * frame.press) as f64,
-        stretch: frame.stretch as f64,
-        lean: frame.lean as f64,
+        hotspot: (f64::from(f32::from(tip.x)), f64::from(f32::from(tip.y))),
+        size: geometry::DESIGN_SIZE * f64::from(scale * frame.press),
+        stretch: f64::from(frame.stretch),
+        lean: f64::from(frame.lean),
     };
     let map = |p: geometry::Vertex, dy: f32| {
         let p = transform.map(p);
-        point(px(p.0 as f32), px(p.1 as f32 + dy))
+        point(px(to_f32(p.0)), px(to_f32(p.1) + dy))
     };
     let (inner, outer) = geometry::stroke_widths(transform.size);
     // Strokes are applied after stretching the curve, keeping their screen
     // width uniform around its cap, concave neck and rounded heel.
     let stroke = |window: &mut Window, width: f64, dy: f32, color: Hsla| {
-        let mut path = PathBuilder::stroke(px(width as f32));
+        let mut path = PathBuilder::stroke(px(to_f32(width)));
         outline(&mut path, &|p| map(p, dy));
         if let Ok(path) = path.build() {
             window.paint_path(path, color);
@@ -426,7 +434,7 @@ fn draw_arrow(window: &mut Window, tip: Point<Pixels>, scale: f32, frame: &Frame
     for (extra, alpha) in [(7.0, 0.035), (4.0, 0.06), (1.8, 0.10)] {
         stroke(
             window,
-            outer + extra * scale as f64,
+            outer + extra * f64::from(scale),
             2.4 * scale,
             gpui::black().opacity(alpha * opacity),
         );
@@ -434,7 +442,7 @@ fn draw_arrow(window: &mut Window, tip: Point<Pixels>, scale: f32, frame: &Frame
     for (extra, alpha) in [(5.0, 0.05), (2.5, 0.08)] {
         stroke(
             window,
-            outer + extra * scale as f64,
+            outer + extra * f64::from(scale),
             0.0,
             accent.opacity(alpha * opacity),
         );

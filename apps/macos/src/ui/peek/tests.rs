@@ -6,7 +6,7 @@ use super::*;
 fn empty_peek_gives_room_for_both_add_tiles() {
     let (width, _, tile) = Peek::size(0, &[], 1424.0);
     assert_eq!(tile, TILE_WIDTH);
-    assert_eq!(width, (PADDING * 2. + WIDE_ADD) as f64);
+    assert_eq!(width, f64::from(PADDING * 2. + WIDE_ADD));
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn many_displays_shrink_their_tiles_to_fit() {
     let (width, height, tile) = Peek::size(7, &[], 1424.0);
     assert!((MIN_TILE..TILE_WIDTH).contains(&tile));
     assert!(width <= 1424.0 + 0.5);
-    assert!(height < (PADDING * 2. + THUMB_HEIGHT + LABEL_HEIGHT) as f64);
+    assert!(height < f64::from(PADDING * 2. + THUMB_HEIGHT + LABEL_HEIGHT));
 }
 
 #[test]

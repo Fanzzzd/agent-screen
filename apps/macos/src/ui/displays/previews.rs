@@ -8,7 +8,7 @@ use agent_screen_model::model::{DisplayId, Rect};
 use agent_screen_model::uc::{self, End, Link};
 
 /// The made-up surfaces `debugShow` opens.
-pub const PREVIEWS: [&str; 8] = [
+pub(crate) const PREVIEWS: [&str; 8] = [
     "displays-ok",
     "displays-multi",
     "displays-closet-link",
@@ -19,23 +19,29 @@ pub const PREVIEWS: [&str; 8] = [
     "displays-fix",
 ];
 
+/// A made-up display UUID, from its id.
+fn uuid(id: DisplayId) -> String {
+    format!("00000000-0000-0000-0000-{id:012X}")
+}
+
+/// One made-up display.
+fn online(id: DisplayId, class: Class, bounds: Rect, name: &str) -> Online {
+    Online {
+        id,
+        uuid: uuid(id),
+        name: name.into(),
+        bounds,
+        active: true,
+        main: false,
+        builtin: false,
+        mirror_of: None,
+        class,
+    }
+}
+
 /// The made-up data each preview surface shows, through the same
 /// inventory and diagnosis the real read uses. Synthetic UUIDs.
 pub(super) fn made_up(surface: &str) -> Option<Snapshot> {
-    fn online(id: DisplayId, class: Class, bounds: Rect, name: &str) -> Online {
-        Online {
-            id,
-            uuid: format!("00000000-0000-0000-0000-{id:012X}"),
-            name: name.into(),
-            bounds,
-            active: true,
-            main: false,
-            builtin: false,
-            mirror_of: None,
-            class,
-        }
-    }
-    let uuid = |id: DisplayId| format!("00000000-0000-0000-0000-{id:012X}");
     let peer = "11111111-2222-3333-4444-555555555555".to_string();
     let end = |device: &str, display: String| End {
         device: device.into(),
@@ -55,7 +61,7 @@ pub(super) fn made_up(surface: &str) -> Option<Snapshot> {
             displays.push(online(
                 10 + i,
                 Class::Ours,
-                Rect::new(x + 1280. * i as f64, -800., 1280., 800.),
+                Rect::new(x + 1280. * f64::from(i), -800., 1280., 800.),
                 "",
             ));
         }

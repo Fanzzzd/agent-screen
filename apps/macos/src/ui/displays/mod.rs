@@ -46,11 +46,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub use self::previews::PREVIEWS;
-pub use self::snapshot::snapshot_json;
+pub(crate) use self::previews::PREVIEWS;
+pub(crate) use self::snapshot::snapshot_json;
 
-pub const WIDTH: f32 = 640.;
-pub const HEIGHT: f32 = 548.;
+pub(crate) const WIDTH: f32 = 640.;
+pub(crate) const HEIGHT: f32 = 548.;
 /// After a display change, wait this long for the burst to settle, then
 /// read once more later: change callbacks have lagged by 4 s.
 const SETTLE: Duration = Duration::from_millis(300);
@@ -64,7 +64,7 @@ enum Applied {
     Failed(String),
 }
 
-pub struct Displays {
+pub(crate) struct Displays {
     shell: WeakEntity<Shell>,
     snapshot: Option<Snapshot>,
     /// The made-up surface shown instead of a real read, if any.
@@ -95,13 +95,13 @@ pub struct Displays {
 }
 
 impl Displays {
-    pub fn new(
+    pub(crate) fn new(
         shell: WeakEntity<Shell>,
         preview: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe_window_activation(window, |this: &mut Displays, window, cx| {
+        cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active() {
                 this.refresh(cx);
             }
@@ -126,11 +126,11 @@ impl Displays {
                     }
                     seen = now;
                 }
-                if this.update(cx, |d, cx| d.refresh(cx)).is_err() {
+                if this.update(cx, Self::refresh).is_err() {
                     return;
                 }
                 cx.background_executor().timer(LATE).await;
-                if this.update(cx, |d, cx| d.refresh(cx)).is_err() {
+                if this.update(cx, Self::refresh).is_err() {
                     return;
                 }
             }
@@ -158,7 +158,7 @@ impl Displays {
     }
 
     /// Show a made-up surface, or the real displays.
-    pub fn show(&mut self, preview: Option<&'static str>, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, preview: Option<&'static str>, cx: &mut Context<Self>) {
         let switched = preview != self.preview;
         self.preview = preview;
         self.fix = preview == Some("displays-fix");
@@ -195,7 +195,7 @@ impl Displays {
 
     /// Read the displays and the stored link off the main thread. A
     /// preview keeps its made-up data.
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.preview.is_some() {
             return;
         }
@@ -207,16 +207,16 @@ impl Displays {
                 .background_executor()
                 .spawn(async move { crate::mac::uc::snapshot(&names) })
                 .await;
-            let _ = this.update(cx, |d, cx| {
+            this.update(cx, |d, cx| {
                 if d.generation == generation {
                     // A repaired link shows its confirmation, not the card.
-                    if !snapshot.diagnoses.iter().any(|x| x.needs_fix()) {
+                    if !snapshot.diagnoses.iter().any(Diagnosis::needs_fix) {
                         d.fix = false;
                     }
                     // Auto follows what this read found at once.
                     let recommended = crate::park_side::recommended_in(&snapshot.diagnoses);
                     tell(&d.shell, cx, move |shell, cx| {
-                        shell.uc_read(recommended, cx)
+                        shell.uc_read(recommended, cx);
                     });
                     // A drag under way keeps its draft; the read lands after.
                     if d.grab.is_none() {
@@ -227,7 +227,8 @@ impl Displays {
                     d.reads += 1;
                     cx.notify();
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -238,7 +239,7 @@ impl Displays {
     }
 
     /// The shell's side setting and Universal Control's side changed.
-    pub fn set_park(&mut self, park: (ParkSetting, Option<Side>), cx: &mut Context<Self>) {
+    pub(crate) fn set_park(&mut self, park: (ParkSetting, Option<Side>), cx: &mut Context<Self>) {
         if self.park_real != park {
             self.park_real = park;
             cx.notify();

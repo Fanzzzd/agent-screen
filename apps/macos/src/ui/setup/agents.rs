@@ -16,10 +16,11 @@ use gpui::{
 };
 
 /// docs/clients.md: each client's config.
-pub fn open_client_guide() {
-    let _ = std::process::Command::new("/usr/bin/open")
+pub(super) fn open_client_guide() {
+    std::process::Command::new("/usr/bin/open")
         .arg("https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md")
-        .spawn();
+        .spawn()
+        .ok();
 }
 
 /// A client's state in words and its color.
@@ -203,8 +204,8 @@ impl Setup {
                 theme,
                 move |cx| {
                     tell(&shell, cx, move |shell, cx| {
-                        shell.connect_client(Some(id), cx)
-                    })
+                        shell.connect_client(Some(id), cx);
+                    });
                 },
             ),
             Pill::Invalid => widgets::small_button(
@@ -225,11 +226,11 @@ impl Setup {
                     move |cx| {
                         tell(&shell, cx, move |shell, cx| {
                             if on {
-                                shell.disconnect_client(id, cx)
+                                shell.disconnect_client(id, cx);
                             } else {
-                                shell.connect_client(Some(id), cx)
+                                shell.connect_client(Some(id), cx);
                             }
-                        })
+                        });
                     },
                 )
             }
@@ -384,7 +385,7 @@ impl Setup {
                     },
                     (!copied).then_some(theme.accent),
                     theme,
-                    move |cx| tell(&shell, cx, |shell, cx| shell.copy_test_prompt(cx)),
+                    move |cx| tell(&shell, cx, super::super::shell::Shell::copy_test_prompt),
                 )
                 .into_any_element(),
             ),

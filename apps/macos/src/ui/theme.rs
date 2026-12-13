@@ -14,7 +14,47 @@ use std::cell::Cell;
 /// whole window, at its own corner radius and a frame behind the card, so
 /// a card that draws its own border showed two outlines. Every floating
 /// card draws one outline, its border, and one shadow, this one.
-pub const PANEL_MARGIN: [f64; 4] = [8., 28., 40., 28.];
+pub(crate) const PANEL_MARGIN: [f64; 4] = [8., 28., 40., 28.];
+
+/// A screen measurement in GPUI's `f32`. Screen geometry is far inside
+/// `f32` range, so narrowing loses nothing a pixel could show.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "screen geometry is bounded and GPUI draws in f32"
+)]
+pub(crate) const fn to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+/// A small count (rows, steps, tiles) as `f32`; counts past `u16::MAX`
+/// saturate, far beyond anything laid out.
+pub(crate) fn count_f32(count: usize) -> f32 {
+    f32::from(u16::try_from(count).unwrap_or(u16::MAX))
+}
+
+/// A count as `f64`; counts past `u32::MAX` saturate.
+pub(crate) fn count_f64(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// A measure rounded up to a whole count, at least zero.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to zero or more and bounded by screen geometry"
+)]
+pub(crate) fn ceil_count(value: f32) -> usize {
+    value.max(0.).ceil() as usize
+}
+
+/// A pixel offset rounded to a whole number.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "screen coordinates are far inside i64 range"
+)]
+pub(crate) fn round_i64(value: f64) -> i64 {
+    value.round() as i64
+}
 const PANEL_SHADOW: [(f32, f32, f32); 2] = [
     // Opacity, drop, blur: a tight contact shadow and a soft wide one.
     (0.12, 1., 2.5),
@@ -22,7 +62,7 @@ const PANEL_SHADOW: [(f32, f32, f32); 2] = [
 ];
 
 /// A floating card's shadow, as Peek's.
-pub fn panel_shadow() -> Vec<BoxShadow> {
+pub(crate) fn panel_shadow() -> Vec<BoxShadow> {
     PANEL_SHADOW
         .iter()
         .map(|&(opacity, drop, blur)| BoxShadow {
@@ -38,8 +78,8 @@ pub fn panel_shadow() -> Vec<BoxShadow> {
 /// A window's root for a floating card with corners of `radius`: the card
 /// fills the window less `PANEL_MARGIN`, with its shadow behind it. The
 /// card keeps its own border, the one outline.
-pub fn shadowed(radius: f32, card: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(m as f32));
+pub(crate) fn shadowed(radius: f32, card: impl IntoElement) -> Div {
+    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(to_f32(m)));
     let place = |d: Div| d.absolute().top(top).left(left).bottom(bottom).right(right);
     div()
         .size_full()
@@ -50,8 +90,8 @@ pub fn shadowed(radius: f32, card: impl IntoElement) -> Div {
 
 /// The window's root around content that draws its own shadow: the content
 /// fills the window less `PANEL_MARGIN`.
-pub fn in_margin(content: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(m as f32));
+pub(crate) fn in_margin(content: impl IntoElement) -> Div {
+    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(to_f32(m)));
     div().size_full().relative().child(
         div()
             .absolute()
@@ -64,7 +104,7 @@ pub fn in_margin(content: impl IntoElement) -> Div {
 }
 
 #[derive(Clone, Copy)]
-pub struct Theme {
+pub(crate) struct Theme {
     /// The card behind the Viewer and Peek.
     pub card: Hsla,
     pub card_border: Hsla,
@@ -98,55 +138,55 @@ pub struct Theme {
 }
 
 /// The palettes, built from hex values.
-pub fn palette(dark: bool) -> Theme {
+pub(crate) fn palette(dark: bool) -> Theme {
     if dark {
         Theme {
-            card: rgb(0x1e1e20).into(),
-            card_border: rgba(0xffffff26).into(),
-            asking_card: rgb(0x282219).into(),
-            asking_border: rgba(0xff9f0ab3).into(),
-            hairline: rgba(0xffffff14).into(),
-            label: rgb(0xf5f5f7).into(),
-            secondary: rgb(0x98989d).into(),
-            control: rgba(0xffffff1f).into(),
-            control_hover: rgba(0xffffff33).into(),
-            accent: rgb(0x0a84ff).into(),
-            orange: rgb(0xff9f0a).into(),
-            red: rgb(0xff453a).into(),
-            green: rgb(0x30d158).into(),
-            sidebar: rgba(0xffffff09).into(),
-            sidebar_selected: rgba(0xffffff1c).into(),
-            screen_empty: rgba(0x00000059).into(),
-            menu_strip: rgb(0x323236).into(),
-            segment: rgba(0xffffff38).into(),
-            scrim: rgba(0x00000073).into(),
-            sheet: rgba(0x2c2c2ef8).into(),
+            card: rgb(0x001e_1e20).into(),
+            card_border: rgba(0xffff_ff26).into(),
+            asking_card: rgb(0x0028_2219).into(),
+            asking_border: rgba(0xff9f_0ab3).into(),
+            hairline: rgba(0xffff_ff14).into(),
+            label: rgb(0x00f5_f5f7).into(),
+            secondary: rgb(0x0098_989d).into(),
+            control: rgba(0xffff_ff1f).into(),
+            control_hover: rgba(0xffff_ff33).into(),
+            accent: rgb(0x000a_84ff).into(),
+            orange: rgb(0x00ff_9f0a).into(),
+            red: rgb(0x00ff_453a).into(),
+            green: rgb(0x0030_d158).into(),
+            sidebar: rgba(0xffff_ff09).into(),
+            sidebar_selected: rgba(0xffff_ff1c).into(),
+            screen_empty: rgba(0x0000_0059).into(),
+            menu_strip: rgb(0x0032_3236).into(),
+            segment: rgba(0xffff_ff38).into(),
+            scrim: rgba(0x0000_0073).into(),
+            sheet: rgba(0x2c2c_2ef8).into(),
         }
     } else {
         Theme {
-            card: rgb(0xf6f6f8).into(),
-            card_border: rgba(0x0000001f).into(),
-            asking_card: rgb(0xfffaf0).into(),
-            asking_border: rgba(0xff950099).into(),
-            hairline: rgba(0x00000012).into(),
-            label: rgb(0x1d1d1f).into(),
-            secondary: rgb(0x6e6e73).into(),
-            control: rgba(0x0000000f).into(),
-            control_hover: rgba(0x0000001f).into(),
-            accent: rgb(0x007aff).into(),
-            orange: rgb(0xff9500).into(),
-            red: rgb(0xff3b30).into(),
+            card: rgb(0x00f6_f6f8).into(),
+            card_border: rgba(0x0000_001f).into(),
+            asking_card: rgb(0x00ff_faf0).into(),
+            asking_border: rgba(0xff95_0099).into(),
+            hairline: rgba(0x0000_0012).into(),
+            label: rgb(0x001d_1d1f).into(),
+            secondary: rgb(0x006e_6e73).into(),
+            control: rgba(0x0000_000f).into(),
+            control_hover: rgba(0x0000_001f).into(),
+            accent: rgb(0x0000_7aff).into(),
+            orange: rgb(0x00ff_9500).into(),
+            red: rgb(0x00ff_3b30).into(),
             // Darker than dark mode's: #30d158 on the light card reads at 2:1.
-            green: rgb(0x1f9d45).into(),
-            sidebar: rgba(0x00000008).into(),
-            sidebar_selected: rgba(0x00000013).into(),
+            green: rgb(0x001f_9d45).into(),
+            sidebar: rgba(0x0000_0008).into(),
+            sidebar_selected: rgba(0x0000_0013).into(),
             // Darker than the + tile, so an empty screen never reads as one,
             // and dark enough for the white "Waiting for picture…".
-            screen_empty: rgba(0x0000008c).into(),
-            menu_strip: rgb(0xe8e8ed).into(),
-            segment: rgb(0xffffff).into(),
-            scrim: rgba(0x00000059).into(),
-            sheet: rgba(0xfbfbfdf8).into(),
+            screen_empty: rgba(0x0000_008c).into(),
+            menu_strip: rgb(0x00e8_e8ed).into(),
+            segment: rgb(0x00ff_ffff).into(),
+            scrim: rgba(0x0000_0059).into(),
+            sheet: rgba(0xfbfb_fdf8).into(),
         }
     }
 }
@@ -157,12 +197,12 @@ thread_local! {
 }
 
 /// Follow the user's accent color, given as sRGB for light and dark.
-pub fn set_accent(accent: Option<([f32; 3], [f32; 3])>) {
+pub(crate) fn set_accent(accent: Option<([f32; 3], [f32; 3])>) {
     let hsla = |[r, g, b]: [f32; 3]| Hsla::from(gpui::Rgba { r, g, b, a: 1.0 });
     ACCENT.with(|a| a.set(accent.map(|(light, dark)| (hsla(light), hsla(dark)))));
 }
 
-pub fn theme(window: &Window) -> Theme {
+pub(crate) fn theme(window: &Window) -> Theme {
     let dark = matches!(
         window.appearance(),
         WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -175,7 +215,7 @@ pub fn theme(window: &Window) -> Theme {
 }
 
 /// Icons, compiled in.
-pub struct Assets;
+pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
@@ -219,7 +259,7 @@ impl AssetSource for Assets {
 /// Mirroring's frame carries the glass's own black corners, which reach
 /// 52 px on a 428 px wide frame with their soft edge; 0.122 covers them.
 /// The other streams are rectangular and get a phone's rounding.
-pub fn phone_screen_ratio(platform: agent_screen_model::phone::PhonePlatform) -> f32 {
+pub(crate) fn phone_screen_ratio(platform: agent_screen_model::phone::PhonePlatform) -> f32 {
     use agent_screen_model::phone::PhonePlatform;
     match platform {
         PhonePlatform::Android => 0.09,
@@ -234,7 +274,7 @@ pub fn phone_screen_ratio(platform: agent_screen_model::phone::PhonePlatform) ->
 /// in the Viewer's first frames springing open from the menu bar, gets
 /// the smaller bound, never a panic: `f32::clamp` with that upper bound
 /// under 4 quit the app (#378).
-pub fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
+pub(crate) fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
     let short = f32::from(bounds.size.width)
         .min(f32::from(bounds.size.height))
         .max(0.0);
@@ -242,10 +282,10 @@ pub fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
 }
 
 /// Rounds the corners of a live surface using a fixed radius.
-pub fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
+pub(crate) fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+        move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
             paint_corners(window, bounds, radius, color);
         },
     )
@@ -257,14 +297,14 @@ pub fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
 
 /// Paints `color` outside a quarter circle of radius `r` at each corner of
 /// `bounds`, so a rectangular surface under it reads as a rounded one.
-pub fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
+pub(crate) fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
     let (l, t) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let (rr, b) = (
         l + f32::from(bounds.size.width),
         t + f32::from(bounds.size.height),
     );
     // Large radii (a phone's glass) need more segments to stay smooth.
-    let steps = ((r / 2.0).ceil() as usize).clamp(12, 32);
+    let steps = ceil_count(r / 2.0).clamp(12, 32);
     // Each corner: the corner point and the center of its arc, plus
     // the quarter of the circle that faces the corner.
     let corners = [
@@ -277,7 +317,7 @@ pub fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color:
         let mut path = PathBuilder::fill();
         path.move_to(point(px(corner.0), px(corner.1)));
         for step in 0..=steps {
-            let angle = (start + step as f32 * 90.0 / steps as f32).to_radians();
+            let angle = (start + count_f32(step) * 90.0 / count_f32(steps)).to_radians();
             path.line_to(point(
                 px(center.0 + r * angle.cos()),
                 px(center.1 + r * angle.sin()),

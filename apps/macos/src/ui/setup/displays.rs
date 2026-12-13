@@ -27,7 +27,7 @@ fn side_name(side: Side) -> &'static str {
 /// What the side setting does now, in one line, and whether it warns:
 /// the user's own pick is the side a Mac linked by Universal Control is
 /// on.
-pub fn park_detail(park: ParkSetting, recommended: Option<Side>) -> (String, bool) {
+pub(crate) fn park_detail(park: ParkSetting, recommended: Option<Side>) -> (String, bool) {
     let side = side_name(park.side);
     match (park.mode, recommended) {
         (ParkMode::Auto, Some(_)) => {
@@ -70,7 +70,7 @@ pub fn park_detail(park: ParkSetting, recommended: Option<Side>) -> (String, boo
 
 /// The Auto / Left / Right selector, in Settings and the Displays window.
 /// `live` false shows it and moves nothing, for a made-up preview.
-pub fn park_segments(
+pub(crate) fn park_segments(
     prefix: &'static str,
     park: ParkSetting,
     shell: &WeakEntity<Shell>,
@@ -96,7 +96,7 @@ pub fn park_segments(
             if live {
                 tell(&shell, cx, move |shell, cx| {
                     shell.choose_park(choice, cx);
-                })
+                });
             }
         },
     )
@@ -112,7 +112,7 @@ impl Setup {
             widgets::section(
                 t("Arrangement", "排布"),
                 None,
-                vec![self.side_row(theme), self.screens_row(theme)],
+                vec![self.side_row(theme), Self::screens_row(theme)],
                 None,
                 Frame::default(),
                 theme,
@@ -171,7 +171,7 @@ impl Setup {
 
     /// Opens the Displays window: the user's own screens and where
     /// Universal Control links another Mac.
-    fn screens_row(&self, theme: &Theme) -> AnyElement {
+    fn screens_row(theme: &Theme) -> AnyElement {
         widgets::row()
             .title(t("Your Screens", "你的屏幕"))
             .detail(t(
@@ -329,8 +329,8 @@ impl Setup {
             .keyboard(
                 move |cx| {
                     tell(&shell, cx, move |shell, cx| {
-                        shell.pick_wallpaper(choice, cx)
-                    })
+                        shell.pick_wallpaper(choice, cx);
+                    });
                 },
                 theme,
             )
@@ -359,7 +359,7 @@ impl Setup {
                 label,
                 fix.then_some(theme.orange),
                 theme,
-                move |cx| tell(&shell, cx, |shell, cx| shell.set_up_colorsync(cx)),
+                move |cx| tell(&shell, cx, Shell::set_up_colorsync),
             )
             .into_any_element()
         }
