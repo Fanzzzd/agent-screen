@@ -211,8 +211,12 @@ impl VirtualDisplay {
                 .take()
                 .unwrap_or_else(|| Serial::lease(first, (width, height)));
             let number = lease.get();
+            // Held before the display comes online, so no instance's
+            // ColorSync reclaim runs until its identity is saved (#489).
+            let hold = crate::mac::colorsync::hold(lease.slot());
             let mut display =
                 Self::create_once(name, width, height, number).ok_or(NotMade::MacRefused)?;
+            crate::mac::colorsync::remember(number, lease.slot(), display.id, hold);
             display.serial = Some(lease);
             crate::lifecycle::note("created", display.id, &format!("serial={number}"));
             twinned.push(display);
@@ -254,11 +258,6 @@ impl VirtualDisplay {
         }
         // Still twinned: capture refuses it, rather than show the other.
         twinned.pop().ok_or(NotMade::MacRefused)
-    }
-
-    /// Its serial, and the serial's place in its instance's range, from 1.
-    pub fn serial(&self) -> Option<(u32, u32)> {
-        self.serial.as_ref().map(|s| (s.get(), s.slot()))
     }
 
     /// Run at `width` × `height` points from now on: one display change,

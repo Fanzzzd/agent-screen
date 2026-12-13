@@ -1,6 +1,5 @@
 use super::spares::{SPARE_LIFE, SPARES};
 use super::{Core, DisplayHandle, Spare, SpareSnapshot, label_soon};
-use crate::mac::colorsync;
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::input::Forwarder;
 use crate::mac::windows;
@@ -92,9 +91,6 @@ impl Core {
             log::warn!("display {id}: refusing to adopt an unverified position");
             crate::lifecycle::note("released", id, "unsafe at adoption");
             return None;
-        }
-        if let Some((serial, slot)) = handle.serial() {
-            colorsync::remember(serial, slot, id);
         }
         if let Some(owner) = &owner {
             self.input_queue.register(id, owner);

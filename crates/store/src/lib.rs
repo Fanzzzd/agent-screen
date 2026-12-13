@@ -45,6 +45,19 @@ use std::path::Path;
 use later::Later;
 use part::{Part, read, read_sealed, write};
 
+/// `machine.sqlite3.identities.lock`: shared by each identity not saved
+/// yet, exclusive around a ColorSync reclaim.
+const IDENTITIES_LOCK: &str = "identities";
+
+/// A `flock` on the machine's identities lock (`Store::hold_identity`,
+/// `Store::reclaim_identities`), let go when it drops. Empty for a store
+/// in memory.
+#[derive(Debug)]
+#[must_use = "the lock is let go when this drops"]
+pub struct IdentityLock {
+    _file: Option<std::fs::File>,
+}
+
 /// Which database a record lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -423,10 +436,52 @@ impl Store {
             .push(Box::new(move || self.update(|record| ((), job(record)))));
     }
 
+    /// `update_later`, keeping `hold` until the write is committed, or
+    /// dropped when the store can't be used: an `IdentityLock` from
+    /// `hold_identity` holds reclaim back until the identity is saved.
+    pub fn update_later_holding<R: Record + Default + 'static, H: Send + 'static>(
+        &'static self,
+        hold: H,
+        job: impl FnOnce(R) -> Option<R> + Send + 'static,
+    ) {
+        not_in_job();
+        self.later.push(Box::new(move || {
+            self.update(|record| ((), job(record)));
+            drop(hold);
+        }));
+    }
+
     /// Wait until every write `update_later` queued so far is done, at
     /// most `within`. False when some still wait.
     pub fn settle(&self, within: std::time::Duration) -> bool {
         self.later.settle(within)
+    }
+
+    /// Hold every instance's ColorSync reclaim back until the hold drops
+    /// (ADR 0009): taken before a display whose identity reclaim keeps
+    /// comes online, and dropped once that identity is in `identities`.
+    /// Waits up to `within` for a reclaim that runs now. None when it
+    /// can't be had.
+    pub fn hold_identity(&self, within: std::time::Duration) -> Option<IdentityLock> {
+        self.identity_lock(part::Lock::Shared, within)
+    }
+
+    /// Wait up to `within` until no instance holds an identity it hasn't
+    /// saved, then keep any from taking a hold until this drops: a
+    /// ColorSync reclaim reads `identities` and runs the helper under it.
+    /// None when a hold outlasts `within`.
+    pub fn reclaim_identities(&self, within: std::time::Duration) -> Option<IdentityLock> {
+        self.identity_lock(part::Lock::Exclusive, within)
+    }
+
+    fn identity_lock(&self, lock: part::Lock, within: std::time::Duration) -> Option<IdentityLock> {
+        match self.machine.side_lock(IDENTITIES_LOCK, lock, within) {
+            Ok(file) => Some(IdentityLock { _file: file }),
+            Err(error) => {
+                log::warn!("store: no {lock:?} identities lock: {error:?}");
+                None
+            }
+        }
     }
 
     /// Every record in both databases, and their health. Opens a database

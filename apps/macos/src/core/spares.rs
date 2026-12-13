@@ -1,7 +1,6 @@
 use super::{Core, ParkScope, Spare, SpareSnapshot};
 #[cfg(debug_assertions)]
 use crate::mac::ax;
-use crate::mac::colorsync;
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::windows;
 use crate::model::DisplayId;
@@ -374,9 +373,6 @@ impl Core {
                     return;
                 };
                 crate::lifecycle::note("kept", handle.id, "spare made while idle");
-                if let Some((serial, slot)) = handle.serial() {
-                    colorsync::remember(serial, slot, handle.id);
-                }
                 core.spares.push(Spare {
                     handle,
                     name,

@@ -19,11 +19,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Serial slots whose identities reclaim keeps, per instance: a record
-/// macOS makes anew has all 39 names. Each display size keeps one of the
-/// first `SIZE_SLOTS` (8, `model::SerialSizes`); the rest go to displays
-/// held at once past those.
-pub const KEPT_SLOTS: u32 = 16;
+use agent_screen_model::identities::{HOLD_WAIT, RECLAIM_WAIT, RUN_LIMIT, kept as kept_slot};
+use agent_screen_store::IdentityLock;
 
 #[link(name = "ColorSync", kind = "framework")]
 unsafe extern "C" {
@@ -212,10 +209,6 @@ pub fn remove(prompt: &str) -> Result<(), String> {
     as_administrator(&script, prompt)
 }
 
-/// A run takes a second or two; one that hangs is killed, so the next can
-/// start.
-const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// `command`'s output, or an error once it has run for `limit`.
 fn output_within(
     command: &mut Command,
@@ -251,10 +244,20 @@ pub struct Report {
 
 /// Run the helper. Blocking, up to a few seconds.
 pub fn reclaim() -> Result<Report, String> {
-    // An identity `remember` queued and not yet saved would be dropped.
-    if !crate::state::store().settle(SETTLE_LIMIT) {
-        return Err("identities are still being saved; reclaim waits".into());
+    let store = crate::state::store();
+    // An identity `remember` queued and not yet saved would be dropped,
+    // this instance's or another's (#489): each holds the identities lock
+    // until its identity is saved, and a display's hold comes before the
+    // display. Under the lock no display with a kept serial comes online,
+    // so one gone by the helper's run had its identity saved before the
+    // read below.
+    let waiting = "identities are still being saved; reclaim waits";
+    if !store.settle(RECLAIM_WAIT) {
+        return Err(waiting.into());
     }
+    let Some(_reclaiming) = store.reclaim_identities(RECLAIM_WAIT) else {
+        return Err(waiting.into());
+    };
     let mut args = vec![
         "-n".to_string(),
         INSTALLED.to_string(),
@@ -311,21 +314,38 @@ fn identities() -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// Hold every instance's reclaim back until `display`'s identity is
+/// saved: call it before a display with a serial in `slot` comes online,
+/// and give the hold to `remember`. None for a slot reclaim doesn't keep,
+/// or when the lock can't be had.
+pub fn hold(slot: u32) -> Option<IdentityLock> {
+    if !kept_slot(slot) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let hold = crate::state::store().hold_identity(HOLD_WAIT);
+    let waited = started.elapsed();
+    if waited > std::time::Duration::from_millis(200) {
+        log::info!("colorsync: a new display waited {waited:?} for a reclaim");
+    }
+    hold
+}
+
 /// Remember display `display`'s identity under its serial, if its slot is
-/// one reclaim keeps.
-pub fn remember(serial: u32, slot: u32, display: u32) {
-    if slot > KEPT_SLOTS {
+/// one reclaim keeps. `hold`, from `hold`, goes once it is saved.
+pub fn remember(serial: u32, slot: u32, display: u32, hold: Option<IdentityLock>) {
+    if !kept_slot(slot) {
         return;
     }
     let Some(uuid) = uuid_of(display) else { return };
-    // Every instance writes this record: the user's and a test one adopting
+    // Every instance writes this record: the user's and a test one making
     // displays at once would each write back what it read, and one serial's
     // identity would be lost, so the next reclaim unregisters it (#288).
     // The store holds the write lock from the read to the write. It runs
-    // on the store's thread: adopting a display runs on the main thread,
-    // and the write may wait seconds for another instance's lock or the
-    // disk. `reclaim` settles it before it reads.
-    crate::state::store().update_later(move |Identities(mut all)| {
+    // on the store's thread: the write may wait seconds for another
+    // instance's lock or the disk, and no caller waits with it. The hold
+    // keeps every instance's reclaim back until it is done.
+    crate::state::store().update_later_holding(hold, move |Identities(mut all)| {
         if all.get(&serial.to_string()) == Some(&uuid) {
             return None;
         }
@@ -333,9 +353,6 @@ pub fn remember(serial: u32, slot: u32, display: u32) {
         Some(Identities(all))
     });
 }
-
-/// How long reclaim waits for identities `remember` queued.
-const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The identities reclaim keeps.
 fn kept() -> BTreeSet<String> {
