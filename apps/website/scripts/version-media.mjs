@@ -8,7 +8,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 // An asset path counts only when the URL ends right after it or goes on with a query or fragment,
 // so /styles.css never matches /styles.css.map. The query stops before any #fragment, which stays as it was.
-const ASSET_URL = /(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)(?=$|["'?#\s>])(\?[^"'\s>#]*)?/g;
+// It counts only at the start of an attribute value or right after https://agentscreen.app, so another
+// site's /media/ URL and a path written as text (a blog post's code) stay as they are.
+const ASSET_URL = /(?<=(?:=\s*["']|["']https:\/\/agentscreen\.app))(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)(?=$|["'?#\s>])(\?[^"'\s>#]*)?/g;
 
 // Sets v= in the query, in place when it is there, appended otherwise, and keeps every other parameter.
 export function withVersion(query, version) {

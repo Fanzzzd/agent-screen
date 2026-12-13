@@ -72,24 +72,59 @@ function slugify(text) {
   );
 }
 
+// The index of the bracket that closes the one at `open`, counting nested pairs; -1 when none does.
+function closing(text, open, left, right) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === left) depth++;
+    else if (text[i] === right && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function emphasis(html) {
+  return html
+    .replace(/\*\*(?=\S)([^*]*\S)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^\w*])\*(?=\S)([^*]*\S)\*(?!\w)/g, "$1<em>$2</em>");
+}
+
 // Code spans, images, links, **bold** and *italic*. Everything else is escaped text.
+// A link's target may hold balanced parentheses and is never formatted.
 export function inline(text) {
   const kept = [];
   const codes = [];
   const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
+  const plain = (t) => t.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)] ?? "");
+  const links = (raw) => {
+    let out = "";
+    let i = 0;
+    while (i < raw.length) {
+      const image = raw.startsWith("![", i);
+      const open = image ? i + 1 : i;
+      if (raw[open] === "[") {
+        const close = closing(raw, open, "[", "]");
+        const end = close > 0 && raw[close + 1] === "(" ? closing(raw, close + 1, "(", ")") : -1;
+        const target = end > 0 ? raw.slice(close + 2, end).trim() : "";
+        if (target && !/\s/.test(target)) {
+          const label = raw.slice(open + 1, close);
+          out += keep(
+            image
+              ? `<img src="${esc(target)}" alt="${esc(plain(label))}" loading="lazy" decoding="async">`
+              : `<a href="${esc(target)}">${emphasis(esc(links(label)))}</a>`,
+          );
+          i = end + 1;
+          continue;
+        }
+      }
+      out += raw[i++];
+    }
+    return out;
+  };
   let s = text.replace(/`([^`]+)`/g, (_, code) => {
-    codes[kept.length] = esc(code);
+    codes[kept.length] = code;
     return keep(`<code>${esc(code)}</code>`);
   });
-  s = esc(s);
-  // An image's alt is plain text: a code span in it keeps only its text.
-  const plain = (t) => t.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)] ?? "");
-  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, src) =>
-    keep(`<img src="${src}" alt="${plain(alt)}" loading="lazy" decoding="async">`),
-  );
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => `<a href="${href}">${label}</a>`);
-  s = s.replace(/\*\*(?=\S)([^*]*\S)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/(^|[^\w*])\*(?=\S)([^*]*\S)\*(?!\w)/g, "$1<em>$2</em>");
+  s = emphasis(esc(links(s)));
   // A link label may hold a code span or an image, so restore until none is left.
   while (/\u0000\d+\u0000/.test(s)) s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
   return s;
@@ -97,10 +132,9 @@ export function inline(text) {
 
 // A small Markdown subset: ## to #### headings, paragraphs, - and 1. lists, > quotes,
 // ``` fences, --- rules, and raw HTML blocks (a line that starts with a tag, up to a blank line).
-export function markdownToHtml(md, file = "post") {
+export function markdownToHtml(md, file = "post", ids = new Set()) {
   const lines = md.replace(/\r\n?/g, "\n").split("\n");
   const out = [];
-  const ids = new Set();
   const startsBlock = (line) =>
     /^(```|#{1,6}\s|>|[-*]\s+|\d+\.\s+|<\/?[A-Za-z!])/.test(line) || /^(-{3,}|\*{3,})\s*$/.test(line);
   let i = 0;
@@ -151,7 +185,7 @@ export function markdownToHtml(md, file = "post") {
     if (/^>/.test(line)) {
       const quote = [];
       while (i < lines.length && /^>/.test(lines[i])) quote.push(lines[i++].replace(/^>\s?/, ""));
-      out.push(`<blockquote>\n${markdownToHtml(quote.join("\n"), file)}\n</blockquote>`);
+      out.push(`<blockquote>\n${markdownToHtml(quote.join("\n"), file, ids)}\n</blockquote>`);
       continue;
     }
     const list = /^([-*]|\d+\.)\s+/.exec(line);
@@ -432,13 +466,17 @@ ${posts
 
 // Feed readers get absolute src and href, resolved against the post's URL.
 export function absolutize(html, base) {
-  return html.replace(/(\s(?:src|href)=")([^"]*)"/g, (all, attr, value) => {
-    try {
-      return `${attr}${new URL(value.replace(/&amp;/g, "&"), base).href.replace(/&/g, "&amp;")}"`;
-    } catch {
-      return all;
-    }
-  });
+  return html.replace(
+    /(\s(?:src|href|poster)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
+    (all, attr, double, single, bare) => {
+      const value = (double ?? single ?? bare).replace(/&amp;/g, "&");
+      try {
+        return `${attr}"${esc(new URL(value, base).href)}"`;
+      } catch {
+        return all;
+      }
+    },
+  );
 }
 
 function cdata(html) {

@@ -41,14 +41,15 @@ export function updateIndexHtml(html, version) {
   return next;
 }
 
+// Only the first release line changes: the lede. Later text, such as a blog post's title, stays.
 export function updateLlmsTxt(text, version, date) {
   return text
     .replace(
-      /(Current release:\s*)[^\s(]+(\s*\(\d{4}-\d{2}-\d{2}\))?/g,
+      /(Current release:\s*)[^\s(]+(\s*\(\d{4}-\d{2}-\d{2}\))?/,
       date ? `$1${version} (${date})` : `$1${version}$2`,
     )
     .replace(
-      /(This file describes release\s+)[^\s(]+(\s*\(\d{4}-\d{2}-\d{2}\))?/g,
+      /(This file describes release\s+)[^\s(]+(\s*\(\d{4}-\d{2}-\d{2}\))?/,
       date ? `$1${version} (${date})` : `$1${version}$2`,
     );
 }

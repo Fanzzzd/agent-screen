@@ -16,6 +16,7 @@ import {
   updateSitemap,
   writtenDate,
 } from "./blog.mjs";
+import { updateLlmsTxt } from "./set-release-version.mjs";
 import worker from "../src/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -51,6 +52,12 @@ test("inline escapes text and keeps code spans literal", () => {
   assert.equal(inline("a <b> & `<c>` **d** *e*"), "a &lt;b&gt; &amp; <code>&lt;c&gt;</code> <strong>d</strong> <em>e</em>");
   assert.equal(inline("[x](https://e.com/?a=1&b=2)"), '<a href="https://e.com/?a=1&amp;b=2">x</a>');
   assert.equal(inline("2 * 3 * 4"), "2 * 3 * 4");
+  assert.equal(inline("[docs](/search?key=*wild*)"), '<a href="/search?key=*wild*">docs</a>');
+  assert.equal(
+    inline("[wiki](https://en.wikipedia.org/wiki/Foo_(bar)) **[b](/x)**"),
+    '<a href="https://en.wikipedia.org/wiki/Foo_(bar)">wiki</a> <strong><a href="/x">b</a></strong>',
+  );
+  assert.equal(inline("[*a*](/y) [not a link] (x)"), '<a href="/y"><em>a</em></a> [not a link] (x)');
   assert.equal(
     inline("![Output of `ls`](/og.png) and [`x` ![i](/a.png)](/b)"),
     '<img src="/og.png" alt="Output of ls" loading="lazy" decoding="async"> and ' +
@@ -77,6 +84,10 @@ test("markdownToHtml builds headings with unique ids, lists, quotes, fences and 
   assert.equal(
     markdownToHtml("## Part\n\n## Part 2\n\n## Part"),
     '<h2 id="part">Part</h2>\n<h2 id="part-2">Part 2</h2>\n<h2 id="part-3">Part</h2>',
+  );
+  assert.equal(
+    markdownToHtml("## Install\n\n> ## Install"),
+    '<h2 id="install">Install</h2>\n<blockquote>\n<h2 id="install-2">Install</h2>\n</blockquote>',
   );
   assert.throws(() => markdownToHtml("# Title"), /start at ##/);
   assert.throws(() => markdownToHtml("```\nopen"), /never closes/);
@@ -251,11 +262,11 @@ function trickyBlog() {
   const src = mkdtempSync(join(tmpdir(), "blog-tricky-"));
   writeFileSync(
     join(src, "new-post.md"),
-    '---\ntitle: "Costs $& more ## not a heading"\ndescription: "Uses $1 and ## Install too"\npublished: 2026-03-01\n---\n![Output of `ls`](/og.png)\n\n[rel](other/) [abs](https://e.com/) [frag](#x)\n',
+    '---\ntitle: "Costs $& more ## not a heading"\ndescription: "Uses $1 and ## Install too"\npublished: 2026-03-01\n---\n![Output of `ls`](/og.png)\n\n[rel](other/) [abs](https://e.com/) [frag](#x) [ext](https://e.com/media/photo.png)\n\n```\n<link href="/styles.css">\n```\n\n<p><a href = "#setup">s</a> <img src=\'/og.png\' alt=""> <a href=rel/>r</a></p>\n',
   );
   writeFileSync(
     join(src, "old-post.md"),
-    "---\ntitle: Old\ndescription: Old post, updated last.\npublished: 2026-01-01\nupdated: 2026-03-03\n---\nBody.\n",
+    "---\ntitle: \"Current release: 0.1.52\"\ndescription: Old post, updated last.\npublished: 2026-01-01\nupdated: 2026-03-03\n---\nBody.\n",
   );
   return src;
 }
@@ -283,6 +294,20 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   assert.ok(rss.includes('href="https://agentscreen.app/blog/new-post/other/"'));
   assert.ok(rss.includes('href="https://e.com/"'));
   assert.ok(rss.includes('href="https://agentscreen.app/blog/new-post/#x"'));
+  assert.ok(rss.includes('href = "https://agentscreen.app/blog/new-post/#setup"'));
+  assert.ok(rss.includes('src="https://agentscreen.app/og.png"'));
+  assert.ok(rss.includes('href="https://agentscreen.app/blog/new-post/rel/"'));
   const xmllint = spawnSync("xmllint", ["--noout", "-"], { input: rss });
   if (!xmllint.error) assert.equal(xmllint.status, 0, String(xmllint.stderr));
+  // Another site's /media/ URL and a path in code keep no ?v=.
+  const page = readFileSync(join(pub, "blog/new-post/index.html"), "utf8");
+  assert.ok(page.includes('href="https://e.com/media/photo.png"'));
+  assert.ok(page.includes("&lt;link href=&quot;/styles.css&quot;&gt;"));
+  assert.match(page, /<img src="\/og\.png\?v=[0-9a-f]{10}"/);
+  // A release after the first post leaves the blog's llms.txt lines alone, so --check still passes.
+  writeFileSync(join(pub, "llms.txt"), updateLlmsTxt(readFileSync(join(pub, "llms.txt"), "utf8"), "9.9.9", "2026-12-31"));
+  const released = readFileSync(join(pub, "llms.txt"), "utf8");
+  assert.ok(released.includes("Current release: 9.9.9 (2026-12-31)"));
+  assert.ok(released.includes("- [Current release: 0.1.52](https://agentscreen.app/blog/old-post/)"));
+  assert.equal(run("--check").status, 0, String(run("--check").stderr));
 });
