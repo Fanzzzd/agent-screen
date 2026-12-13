@@ -311,13 +311,16 @@ fn input_window(pid: i32, activated_at: Instant) -> bool {
     }
 }
 
-/// App `pid`'s focused window, read again and again until `until`, each
-/// answer sent as it comes. The reader stops at `until` or once nobody
-/// listens.
+/// App `pid`'s focused window, read at least once and then again and again
+/// until `until`, each answer sent as it comes
+/// (`input_front::read_focus_again`). The reader stops at `until` or once
+/// nobody listens.
 fn focus_answers(pid: i32, until: Instant) -> std::sync::mpsc::Receiver<u32> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        while Instant::now() < until {
+        let mut reads = 0;
+        while input_front::read_focus_again(reads, Instant::now(), until) {
+            reads += 1;
             let asked = Instant::now();
             let id = super::ax::focused_window_id(pid);
             let took = asked.elapsed().as_millis();
