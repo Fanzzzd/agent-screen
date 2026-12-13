@@ -204,6 +204,7 @@ cargo test -p agent-screen-model input_queue::coordinator # actual Input Queue c
 cargo test -p agent-screen-mcp --test input_queue_protocol # queue/drag MCP statuses and no fallback after input_pending; mock socket only
 cargo test -p agent-screen-mcp --test pipe # the pipe's hello carries the client's session to an MCP host, and the pipe ends with its parent; no app
 cargo test -p agent-screen-mcp --test clients # the pipe driven as Claude Code, Codex, Gemini CLI and bare clients: each gets its own session by the rules in docs/clients.md, and each MCP version from 2024-11-05 to 2026-07-28 its own wire shape; no app
+cargo test -p agent-screen-mcp --lib published_lists # the website, llms.txt, llms-full.txt, README.md and docs/clients.md name every tool in definitions() and every client in install::CLIENTS, state their counts, and the sitemap's lastmod matches each page's dateModified
 cargo test -p agent-screen-mcp --lib install # the client registry: every client's config in a temporary home, JSONC, YAML and TOML edits, skills, the mcp status | install | uninstall output; never your own configs
 cargo test -p agent-screen --bin AgentScreen control::server # the app's socket side with macOS faked: a pipe gets a host whose connections close with it, adoption skips a reused pid, the orphan sweep ends only an MCP peer launchd adopted that is still the same process, and another user is refused; no app
 cargo test -p agent-screen-model input_queue # lifecycle, FIFO, withdrawal, approval generations and expiry
@@ -213,6 +214,8 @@ cargo test -p agent-screen-model numbers # full versus partial reads preserve st
 cargo test -p agent-screen-model watch # wait_for_change: conditions, counting appearances by content, timeout default and cap, poll gap
 cargo test -p agent-screen-model screen_edge # the Input Grant edge's outline: smoothed corners, notch, panels with measured shapes, and the outline against points of Apple's bezel art (crates/model/testdata)
 ```
+
+The pages list the MCP tools and clients by hand, and `published_lists` fails CI when they drift from the code. When you add, rename or remove a tool or client, update `apps/website/public/mcp-clients/index.html` (the `#tools` cards and their counts, or the per-client sections), `llms.txt`, `llms-full.txt`, `virtual-display/index.html`, `README.md` and `docs/clients.md`; set `dateModified` and the Updated date on each changed page and its `lastmod` in `sitemap.xml`. The test's message names each file and line that disagrees.
 
 `mcp install` and Settings' Connect write the real clients' configs in your home folder. To try a change by hand, run the CLI with a temporary home, which keeps every config path inside it: `env -i HOME=$(mktemp -d) PATH=/usr/bin:/bin target/debug/AgentScreen mcp install --client cursor,goose`. No e2e script runs either.
 
