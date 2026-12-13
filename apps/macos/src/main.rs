@@ -85,7 +85,7 @@ fn colorsync(command: Option<&str>) {
         Some("setup") => colorsync::set_up(prompt).map(|()| "set up".to_string()),
         Some("remove") => colorsync::remove(prompt).map(|()| "removed".to_string()),
         Some("reclaim") if colorsync::helper() == Helper::Ready => {
-            colorsync::reclaim().map(|report| report.line)
+            colorsync::reclaim(false).map(|report| report.line)
         }
         Some("reclaim") => Err("set the helper up first: AgentScreen colorsync setup".into()),
         Some(other) => Err(format!("unknown command {other}")),

@@ -126,16 +126,6 @@ impl Part {
             .then_some(done)
     }
 
-    /// Whether every process reads what this part writes: a file, open,
-    /// never memory, neither a store made in memory nor a file that fell
-    /// back to it (`Health::Volatile`).
-    pub(super) fn shared(&self) -> bool {
-        let mut open = self.lock();
-        let opened = open.get_or_insert_with(|| self.open());
-        matches!(self.place, Place::Disk { .. })
-            && matches!(opened.health, Health::Ok | Health::Recovered)
-    }
-
     /// `with`, on the connection `open` guards.
     fn run<T>(
         &self,
@@ -223,7 +213,7 @@ impl Part {
         };
         // Shared with every other opener, so none opens the file while a
         // process sets it aside; dropped before `recover` takes it alone.
-        let opened = match file_lock(path, RECOVER, Lock::Shared, RECOVER_WAIT) {
+        let opened = match file_lock(path, Lock::Shared) {
             Err(LockError::Busy) => Err(Failure::Other(
                 "another process is still recovering it".into(),
             )),
@@ -252,21 +242,6 @@ impl Part {
                 };
                 volatile(legacy, Health::Volatile, import)
             }
-        }
-    }
-
-    /// A `flock` on `<name>.<what>.lock` beside the database, held until
-    /// it drops; waits up to `wait`. None in memory, where no other
-    /// process can see it.
-    pub(super) fn side_lock(
-        &self,
-        what: &str,
-        lock: Lock,
-        wait: Duration,
-    ) -> Result<Option<std::fs::File>, LockError> {
-        match &self.place {
-            Place::Memory => Ok(None),
-            Place::Disk { path, .. } => file_lock(path, what, lock, wait).map(Some),
         }
     }
 
@@ -307,7 +282,7 @@ impl Part {
             (None, Some(path)) => {
                 // Shared with openers, never beside a recovery. The lock
                 // file is made only beside a database that exists.
-                let _lock = file_lock(path, RECOVER, Lock::Shared, RECOVER_WAIT).ok();
+                let _lock = file_lock(path, Lock::Shared).ok();
                 (
                     Health::Ok,
                     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(
@@ -357,7 +332,7 @@ impl From<rusqlite::Error> for Failure {
 /// database is checked again first, and one another process made anew
 /// meanwhile is used as it is, with its `-wal` and `-shm`.
 fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
-    let Ok(_lock) = file_lock(path, RECOVER, Lock::Exclusive, RECOVER_WAIT) else {
+    let Ok(_lock) = file_lock(path, Lock::Exclusive) else {
         log::warn!(
             "store: another process is still recovering {}; in memory for this launch",
             path.display()
@@ -407,40 +382,30 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Lock {
-    /// Any number of holders at once: openers of the database, or
-    /// identities not saved yet.
+enum Lock {
+    /// Opening the database: any number of processes at once.
     Shared,
-    /// One holder, and no shared one: a recovery, or a ColorSync reclaim.
+    /// Setting it aside and making it anew: one process, and no opener.
     Exclusive,
 }
 
 #[derive(Debug)]
-pub(super) enum LockError {
+enum LockError {
     /// The lock file couldn't be made, such as in a state folder that
     /// isn't one.
     Open,
-    /// Another process held it past the wait.
+    /// Another process held it past `RECOVER_WAIT`.
     Busy,
 }
 
-/// The lock file beside a database that recovery takes alone.
-const RECOVER: &str = "recover";
-
-/// A `flock` on `<name>.<what>.lock` beside `path`, held until the file
-/// drops, waiting up to `wait` for it. On `<name>.recover.lock`: shared
-/// around an ordinary open, exclusive around recovery, so no process opens
-/// the database, or makes its `-wal` and `-shm` again, while another sets
-/// it aside.
-fn file_lock(
-    path: &Path,
-    what: &str,
-    lock: Lock,
-    wait: Duration,
-) -> Result<std::fs::File, LockError> {
+/// A `flock` on `<name>.recover.lock` beside `path`, held until the file
+/// drops: shared around an ordinary open, exclusive around recovery, so no
+/// process opens the database, or makes its `-wal` and `-shm` again,
+/// while another sets it aside.
+fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut name = path.file_name().ok_or(LockError::Open)?.to_os_string();
-    name.push(format!(".{what}.lock"));
+    name.push(".recover.lock");
     if let Some(dir) = path.parent() {
         let _ = make_private_dir(dir);
     }
@@ -452,7 +417,7 @@ fn file_lock(
         .mode(0o600)
         .open(path.with_file_name(name))
         .map_err(|_| LockError::Open)?;
-    let deadline = Instant::now() + wait;
+    let deadline = Instant::now() + RECOVER_WAIT;
     loop {
         let tried = match lock {
             Lock::Shared => file.try_lock_shared(),
@@ -476,7 +441,7 @@ const READ_BUSY: Duration = Duration::from_millis(100);
 /// A connection for reads to the database at `path`, open already: never
 /// made here, and asked to write nothing.
 fn open_reader(path: &Path) -> Result<Connection, Failure> {
-    let _lock = match file_lock(path, RECOVER, Lock::Shared, RECOVER_WAIT) {
+    let _lock = match file_lock(path, Lock::Shared) {
         Err(LockError::Busy) => {
             return Err(Failure::Other(
                 "another process is still recovering it".into(),

@@ -1,6 +1,7 @@
 use super::{Core, ParkScope, Spare, SpareSnapshot};
 #[cfg(debug_assertions)]
 use crate::mac::ax;
+use crate::mac::colorsync;
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::windows;
 use crate::model::DisplayId;
@@ -373,6 +374,9 @@ impl Core {
                     return;
                 };
                 crate::lifecycle::note("kept", handle.id, "spare made while idle");
+                if let Some((serial, slot)) = handle.serial() {
+                    colorsync::remember(serial, slot, handle.id);
+                }
                 core.spares.push(Spare {
                     handle,
                     name,
@@ -461,18 +465,13 @@ pub async fn make_display(
             height,
             serial,
             others,
-            agent_screen_model::identities::HOLD_WAIT,
         ))
         .await;
     match made {
         Ok(made) => Ok(Some((made, name))),
         // A display landed on the user's screen, or would.
-        Err(display::Unmade::Refused(why)) => Err(why),
-        Err(display::Unmade::ColorSyncBusy) => Err(
-            "another Agent Screen's ColorSync cleanup is still running; try again in a minute"
-                .into(),
-        ),
-        Err(display::Unmade::Quietly) => Ok(None),
+        Err(Some(why)) => Err(why),
+        Err(None) => Ok(None),
     }
 }
 

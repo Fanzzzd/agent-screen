@@ -184,9 +184,6 @@ impl VirtualDisplay {
     /// mirrored it with the user's display, which runs at its size
     /// meanwhile (#220). Where that isn't allowed or doesn't hold, it goes
     /// at once, its twins with it, and no other is made.
-    ///
-    /// `hold` (`colorsync::hold`) keeps every instance's ColorSync reclaim
-    /// back until each display's identity is saved (#489).
     pub fn create(
         name: &str,
         width: u32,
@@ -194,7 +191,6 @@ impl VirtualDisplay {
         serial: Serial,
         others: &[u32],
         before: &[arrangement::Screen],
-        hold: &agent_screen_store::IdentityLock,
     ) -> Result<Self, NotMade> {
         // No mirror to flash the user's screen: WindowServer extends onto
         // a new display with no stored arrangement until this returns.
@@ -217,7 +213,6 @@ impl VirtualDisplay {
             let number = lease.get();
             let mut display =
                 Self::create_once(name, width, height, number).ok_or(NotMade::MacRefused)?;
-            crate::mac::colorsync::remember(number, lease.slot(), display.id, hold);
             display.serial = Some(lease);
             crate::lifecycle::note("created", display.id, &format!("serial={number}"));
             twinned.push(display);
@@ -259,6 +254,11 @@ impl VirtualDisplay {
         }
         // Still twinned: capture refuses it, rather than show the other.
         twinned.pop().ok_or(NotMade::MacRefused)
+    }
+
+    /// Its serial, and the serial's place in its instance's range, from 1.
+    pub fn serial(&self) -> Option<(u32, u32)> {
+        self.serial.as_ref().map(|s| (s.get(), s.slot()))
     }
 
     /// Run at `width` × `height` points from now on: one display change,
@@ -455,27 +455,8 @@ pub async fn create_parked(
     height: u32,
     serial: Serial,
     others: Vec<u32>,
-    hold_wait: std::time::Duration,
-) -> Result<VirtualDisplay, Unmade> {
-    create_parked_inner(name, width, height, serial, others, false, hold_wait).await
-}
-
-/// Why `create_parked` made no display.
-#[derive(Debug)]
-pub enum Unmade {
-    /// Nothing to tell: macOS refused it, or a spare's Mac locked.
-    Quietly,
-    /// New displays are paused, or this one landed on the user's screen.
-    Refused(String),
-    /// Another instance's ColorSync cleanup kept its lock past
-    /// `HOLD_WAIT`, so the display's identity couldn't be held (#489).
-    ColorSyncBusy,
-}
-
-impl From<Option<String>> for Unmade {
-    fn from(why: Option<String>) -> Self {
-        why.map_or(Unmade::Quietly, Unmade::Refused)
-    }
+) -> Result<VirtualDisplay, Option<String>> {
+    create_parked_inner(name, width, height, serial, others, false).await
 }
 
 /// Like [`create_parked`], for background warm spares: aborts cleanly on the
@@ -487,9 +468,8 @@ pub async fn create_spare_parked(
     height: u32,
     serial: Serial,
     others: Vec<u32>,
-) -> Result<VirtualDisplay, Unmade> {
-    let wait = agent_screen_model::identities::SPARE_HOLD_WAIT;
-    create_parked_inner(name, width, height, serial, others, true, wait).await
+) -> Result<VirtualDisplay, Option<String>> {
+    create_parked_inner(name, width, height, serial, others, true).await
 }
 
 async fn create_parked_inner(
@@ -499,30 +479,7 @@ async fn create_parked_inner(
     serial: Serial,
     others: Vec<u32>,
     require_unlocked: bool,
-    hold_wait: std::time::Duration,
-) -> Result<VirtualDisplay, Unmade> {
-    // Held before the job goes to the display worker: it may wait for a
-    // reclaim that runs now, and the worker parks and moves the other
-    // displays meanwhile. The checks and snapshots below come after it.
-    let (held, hold) = futures::channel::oneshot::channel();
-    let spawned = std::thread::Builder::new()
-        .name("identity-hold".into())
-        .spawn(move || {
-            let _ = held.send(crate::mac::colorsync::hold(hold_wait));
-        });
-    let hold = match spawned {
-        Ok(_) => hold.await.ok().flatten(),
-        Err(_) => None,
-    };
-    let Some(hold) = hold else {
-        log::warn!("not making {name}: a ColorSync cleanup holds the identities lock");
-        // A spare tries again at the next tidy, unheard.
-        return Err(if require_unlocked {
-            Unmade::Quietly
-        } else {
-            Unmade::ColorSyncBusy
-        });
-    };
+) -> Result<VirtualDisplay, Option<String>> {
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
     configure(move || {
@@ -538,15 +495,7 @@ async fn create_parked_inner(
         snapshot_users(&before_screens);
         let online = cg::online().len();
         let previous_fillers = filler_ids();
-        let made = VirtualDisplay::create(
-            &name,
-            width,
-            height,
-            serial,
-            &others,
-            &before_screens,
-            &hold,
-        );
+        let made = VirtualDisplay::create(&name, width, height, serial, &others, &before_screens);
         let parked = made.and_then(|made| park_owned(made, others, &before, &before_screens, true));
         match &parked {
             Ok(_) => record(Outcome::Parked),
@@ -577,11 +526,9 @@ async fn create_parked_inner(
                 crate::lifecycle::note("released", filler.id, "filler from failed creation");
             }
         }
-        drop(hold);
         parked.map_err(|not_made| refusal_after(&not_made))
     })
     .await
-    .map_err(Unmade::from)
 }
 
 /// Reuse a spare without publishing it while a larger mode overlaps the

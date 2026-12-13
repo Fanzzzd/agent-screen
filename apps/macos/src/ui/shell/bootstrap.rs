@@ -411,12 +411,6 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             if !crate::state::store().settle(Duration::from_secs(1)) {
                 log::warn!("state: queued saves still waiting at quit");
             }
-            // A display identity's hold goes with the process: wait for
-            // it to be saved first, up to one write's wait for another
-            // process's lock (#489).
-            if !crate::state::store().settle_holds(Duration::from_secs(6)) {
-                log::warn!("state: a display identity is still unsaved at quit");
-            }
             let plans: Vec<Item> = core
                 .read(cx)
                 .displays
