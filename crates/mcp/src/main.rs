@@ -2,27 +2,29 @@
 //! as `AgentScreen mcp`; `--v1` serves the tools in this process instead,
 //! as MCP processes before the pipe did.
 
+use std::io::Write;
+
 fn main() -> anyhow::Result<()> {
+    let mut out = std::io::stdout();
     match std::env::args().nth(1).as_deref() {
         Some("diagnostics") => {
-            print!(
-                "{}",
-                agent_screen_mcp::diagnostics::cli(
-                    &std::env::args().skip(2).collect::<Vec<_>>(),
-                    env!("CARGO_PKG_VERSION"),
-                )?
-            );
+            let report = agent_screen_mcp::diagnostics::cli(
+                &std::env::args().skip(2).collect::<Vec<_>>(),
+                env!("CARGO_PKG_VERSION"),
+            )?;
+            write!(out, "{report}")?;
             Ok(())
         }
         Some("--version" | "-V") => {
-            println!(
+            writeln!(
+                out,
                 "{}",
                 agent_screen_mcp::diagnostics::version(env!("CARGO_PKG_VERSION"))
-            );
+            )?;
             Ok(())
         }
         Some("--help" | "-h") => {
-            print!("{}", agent_screen_mcp::diagnostics::CLI_USAGE);
+            write!(out, "{}", agent_screen_mcp::diagnostics::CLI_USAGE)?;
             Ok(())
         }
         None => agent_screen_mcp::run(env!("CARGO_PKG_VERSION")),

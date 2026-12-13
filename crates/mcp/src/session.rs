@@ -13,7 +13,7 @@
 //!    them, inherits the variable and must not join Claude Code's session.
 //! 3. The connection: the pipe's own id, the same for every call over one
 //!    pipe and never another pipe's. A client with no hint, such as Cursor,
-//!    Gemini CLI, OpenCode, Zed, VS Code or Claude Desktop, gets one session
+//!    Gemini CLI, `OpenCode`, Zed, VS Code or Claude Desktop, gets one session
 //!    per process it starts.
 
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ pub struct ClientEnv {
 }
 
 /// The variables a client sets for its stdio servers that name the session.
-pub const SESSION_ENV: &[&str] = &["CLAUDE_CODE_SESSION_ID", "CLAUDE_PROJECT_DIR"];
+pub(crate) const SESSION_ENV: &[&str] = &["CLAUDE_CODE_SESSION_ID", "CLAUDE_PROJECT_DIR"];
 
 /// The `clientInfo.name` Claude Code gives.
 const CLAUDE_CODE: &str = "claude-code";
@@ -85,7 +85,7 @@ impl ClientEnv {
 }
 
 /// A new pipe's id: its pid and 128 random bits.
-pub fn new_connection_id() -> String {
+pub(crate) fn new_connection_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     // Each RandomState has its own random keys from the OS.
     let random = |salt: u64| {
@@ -109,7 +109,11 @@ pub fn new_connection_id() -> String {
 /// The session a tool call belongs to, by the precedence in this module's
 /// documentation. `client_name` is the client's `clientInfo.name`, from
 /// `initialize` or the call's own `_meta`.
-pub fn identify(env: &ClientEnv, meta: &Map<String, Value>, client_name: Option<&str>) -> Session {
+pub(crate) fn identify(
+    env: &ClientEnv,
+    meta: &Map<String, Value>,
+    client_name: Option<&str>,
+) -> Session {
     if let Some(turn) = codex_turn(meta)
         && let Some(session_id) = turn
             .get("session_id")
@@ -316,7 +320,10 @@ impl NotesSeen {
     /// Whether `session` should be shown app `bundle`'s note `text` now,
     /// marking it shown.
     pub fn first(&self, session: &str, bundle: &str, text: &str) -> bool {
-        let mut seen = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut seen = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if seen.len() >= NOTES_SEEN_SESSIONS && !seen.contains_key(session) {
             seen.clear();
         }

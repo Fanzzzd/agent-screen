@@ -6,7 +6,10 @@ use crate::control::{Control, Object};
 use serde_json::{Value, json};
 
 fn args(value: Value) -> Object {
-    value.as_object().unwrap().clone()
+    let Value::Object(object) = value else {
+        panic!("a tool's arguments are a JSON object: {value}");
+    };
+    object
 }
 
 /// A fake app that answers the scripted methods in order, and `{}` to
@@ -66,9 +69,9 @@ fn scripted(
             Box::new(host_writes) as crate::endpoint::Writer,
         )
     }));
-    (Control::new(link, Default::default()), called)
+    (Control::new(link, std::sync::Arc::default()), called)
 }
 
-fn shot() -> Result<Value, &'static str> {
-    Ok(json!({ "data": "AAAA", "mimeType": "image/png" }))
+fn shot() -> Value {
+    json!({ "data": "AAAA", "mimeType": "image/png" })
 }

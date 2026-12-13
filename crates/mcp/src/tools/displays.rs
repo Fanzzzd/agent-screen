@@ -1,6 +1,7 @@
 use super::args::{Args, parse_expect_seconds, parse_purpose};
 use super::{Output, image};
 use crate::control::{Control, ControlError, Object};
+use crate::push::PushFmt;
 use crate::session::Session;
 use serde_json::{Value, json};
 
@@ -162,7 +163,7 @@ pub(super) async fn use_display(
         .unwrap_or_default();
     let mut out = json!({
         "display_id": reply.get("displayId"),
-        "display_kind": reply.get("displayKind").unwrap_or(&json!("user")),
+        "display_kind": reply.get("displayKind").cloned().unwrap_or_else(|| json!("user")),
         "name": reply.get("name"),
         "is_main": reply.get("isMain"),
         "width": reply.get("width"),
@@ -180,7 +181,7 @@ pub(super) async fn use_display(
     Ok(Output::Object(out))
 }
 
-/// use_display with phone (ADR 0033): the phone's display handle, the
+/// `use_display` with phone (ADR 0033): the phone's display handle, the
 /// connected phones and a first screenshot.
 async fn use_phone(
     a: &Args<'_>,
@@ -243,7 +244,7 @@ async fn use_phone(
         .unwrap_or_default();
     let mut out = json!({
         "display_id": reply.get("displayId"),
-        "display_kind": reply.get("displayKind").unwrap_or(&json!("phone")),
+        "display_kind": reply.get("displayKind").cloned().unwrap_or_else(|| json!("phone")),
         "phone_id": reply.get("phoneId"),
         "name": reply.get("name"),
         "platform": reply.get("platform"),
@@ -316,7 +317,7 @@ pub(super) fn end_reply_output(reply: &Object) -> Value {
     }
 }
 
-/// What end_display tells the agent, from the display's windows as it
+/// What `end_display` tells the agent, from the display's windows as it
 /// ended: which went back to the user and which wait for their review.
 pub(super) fn end_output(list: &Object) -> Value {
     let windows = list
@@ -350,7 +351,7 @@ pub(super) fn end_output(list: &Object) -> Value {
         );
         if unset > 0 {
             let them = if unset == 1 { "it" } else { "them" };
-            note.push_str(&format!(
+            note.push_fmt(format_args!(
                 " {unset} had no disposition, so the user decides {them} without your verdict."
             ));
         }
@@ -362,7 +363,7 @@ pub(super) fn end_output(list: &Object) -> Value {
     json!({ "ended": true, "review": review, "returned": returned, "note": note })
 }
 
-/// create_display's note after the app quit and took the session's
+/// `create_display`'s note after the app quit and took the session's
 /// display with it.
 /// `new: true` answered by an app older than ADR 0016, which ignores it
 /// and reuses the session's display: say so, rather than hand the agent
@@ -381,7 +382,10 @@ pub(super) fn needs_newer_app(new: bool, reply: &Object) -> Option<ControlError>
 const RESTARTED: &str = "Agent Screen quit since your last call and restarted; your earlier display ended with it, and macOS moved its windows to the user's screen. Windows of apps you launched there are strays now: list_windows with strays: true, then place_window.";
 
 /// What a call naming a display that ended when the app quit gets back.
-pub fn ended_with_app(id: i64, kind: agent_screen_model::model::DisplayKind) -> ControlError {
+pub(crate) fn ended_with_app(
+    id: i64,
+    kind: agent_screen_model::model::DisplayKind,
+) -> ControlError {
     ControlError::new(
         "ended",
         agent_screen_model::ended::app_quit_message(id, kind),

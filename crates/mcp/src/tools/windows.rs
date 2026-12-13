@@ -2,6 +2,7 @@ use super::Output;
 use super::args::{Args, parse_expect_seconds, parse_purpose, parse_turn_promise};
 use super::queue::add_app_note;
 use crate::control::{Control, ControlError, Object};
+use crate::push::PushFmt;
 use crate::session::Session;
 use serde_json::{Value, json};
 
@@ -81,7 +82,7 @@ pub(super) async fn launch_app(
         )
         .await?;
     if let Some(pid) = reply.get("pid").and_then(Value::as_i64) {
-        control.ledger().started_app(display as u64, pid);
+        control.ledger().started_app(display.cast_unsigned(), pid);
     }
     let mut out = launch_output(&Value::Object(reply.clone()));
     add_app_note(&mut out, &reply, session, control);
@@ -481,7 +482,7 @@ pub(super) fn strayed_note(result: &serde_json::Map<String, Value>) -> String {
         } else {
             "If you need it, call place_window with that id: Agent Screen moves it or asks the user for it, as the user's Autonomy Mode allows."
         };
-        note.push_str(&format!(
+        note.push_fmt(format_args!(
             " A new {app} window, {id}, opened on the user's screen and stayed there: the user was using the app too, or it opened long after your last action. {next}"
         ));
     }

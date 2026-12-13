@@ -9,8 +9,10 @@ pub mod host;
 pub mod install;
 pub mod ledger;
 pub mod line;
+mod lock;
 pub mod pipe;
 pub mod process;
+mod push;
 pub mod report;
 mod session;
 mod tools;
@@ -48,6 +50,6 @@ pub fn run_v1() -> anyhow::Result<()> {
         tokio::io::stdout(),
         host::Client::this_process(),
         AppLink::Socket,
-        Default::default(),
+        std::sync::Arc::default(),
     ))
 }

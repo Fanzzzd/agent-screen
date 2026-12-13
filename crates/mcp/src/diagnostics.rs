@@ -56,7 +56,7 @@ impl BuildIdentity {
 }
 
 /// The version this build calls itself: a Nightly build's, which
-/// release.sh passes as AGENTSCREEN_VERSION at build time and stamps into
+/// release.sh passes as `AGENTSCREEN_VERSION` at build time and stamps into
 /// the bundle (ADR 0012), else the crate's `package_version`.
 pub fn release_version(package_version: &str) -> String {
     match env!("AGENTSCREEN_STAMPED_VERSION") {
@@ -100,7 +100,7 @@ fn process_identity(package_version: &str) -> ProcessIdentity {
 }
 
 /// The app answers from its own compiled constants, without consulting a file
-/// at current_exe or a checkout. Called before any session/display routing.
+/// at `current_exe` or a checkout. Called before any session/display routing.
 pub fn app_identity(package_version: &str) -> Value {
     json!({
         "report_schema_version": REPORT_SCHEMA_VERSION,
@@ -112,10 +112,9 @@ pub fn app_identity(package_version: &str) -> Value {
 /// no session, display, OS input, filesystem or GUI dependencies.
 pub fn control_reply(id: Value, method: &str, package_version: &str) -> Option<Value> {
     (method == "getDiagnostics").then(|| {
-        json!({
-            "id": id,
-            "result": app_identity(package_version)
-        })
+        let mut reply = json!({ "result": app_identity(package_version) });
+        reply["id"] = id;
+        reply
     })
 }
 
@@ -159,7 +158,7 @@ pub struct AppReport {
 
 impl AppReport {
     fn without(status: AppStatus) -> Self {
-        AppReport {
+        Self {
             status,
             identity: None,
             ended_displays: Vec::new(),
@@ -261,7 +260,7 @@ impl Report {
     }
 }
 
-/// Opens only a short-lived diagnostics connection. Never calls Control::open,
+/// Opens only a short-lived diagnostics connection. Never calls `Control::open`,
 /// greets/registers a session, starts the app, or closes a session's connection.
 pub async fn collect(collector: Collector, package_version: &str) -> Report {
     collect_with(collector, package_version, endpoint::connect(), TIMEOUT).await
@@ -456,9 +455,7 @@ mod tests {
             let (client, mut server) = tokio::io::duplex(8192);
             tokio::spawn(async move {
                 let mut request = [0; 1024];
-                tokio::io::AsyncReadExt::read(&mut server, &mut request)
-                    .await
-                    .unwrap();
+                AsyncReadExt::read(&mut server, &mut request).await.unwrap();
                 server.write_all(bytes).await.unwrap();
             });
             test_collect(Collector::Cli, async { Ok(ends(client)) }, TIMEOUT).await
@@ -503,7 +500,7 @@ mod tests {
             let (read, mut write) = tokio::io::split(server);
             let mut request = String::new();
             BufReader::new(read).read_line(&mut request).await.unwrap();
-            let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
             assert_eq!(
                 request,
                 serde_json::json!({"id": 1, "method": "getDiagnostics", "params": {}})
@@ -646,7 +643,7 @@ mod tests {
 
     fn ends<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
         stream: S,
-    ) -> (crate::endpoint::Reader, crate::endpoint::Writer) {
+    ) -> (Reader, Writer) {
         let (r, w) = tokio::io::split(stream);
         (Box::new(r), Box::new(w))
     }

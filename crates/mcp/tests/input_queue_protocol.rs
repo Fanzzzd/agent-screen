@@ -12,7 +12,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new(name: &str) -> Self {
         let path = PathBuf::from("/tmp").join(format!("as-{name}-{}", std::process::id()));
-        std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir(&path).expect("create the fixture home directory");
         Self(path)
     }
     fn listener(&self) -> tokio::net::UnixListener {
@@ -20,8 +20,9 @@ impl Fixture {
         let base = self.0.join("Library/Application Support/Agent Screen");
         #[cfg(not(target_os = "macos"))]
         let base = self.0.join("agent-screen");
-        std::fs::create_dir_all(&base).unwrap();
-        tokio::net::UnixListener::bind(base.join("control-queue.sock")).unwrap()
+        std::fs::create_dir_all(&base).expect("create the app socket directory");
+        tokio::net::UnixListener::bind(base.join("control-queue.sock"))
+            .expect("bind the fake app socket")
     }
     fn child(&self) -> Client {
         Client(
@@ -34,87 +35,91 @@ impl Fixture {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .unwrap(),
+                .expect("start agent-screen-mcp"),
         )
     }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        std::fs::remove_dir_all(&self.0).ok();
     }
 }
 struct Client(Child);
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.0.kill().ok();
+        self.0.wait().ok();
     }
+}
+
+/// The app's side: answers the control methods the queue tests call, and
+/// returns every call it got besides the greeting.
+async fn serve_queue(listener: tokio::net::UnixListener) -> Vec<Value> {
+    let (stream, _) = listener.accept().await.expect("accept the pipe");
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut calls = Vec::new();
+    while let Some(line) = lines.next_line().await.expect("read a request line") {
+        let request: Value = serde_json::from_str(&line).expect("the host writes JSON lines");
+        let method = request["method"].as_str().expect("a request has a method");
+        if method != "agentReady" {
+            calls.push(request.clone());
+        }
+        let result = match method {
+            "agentReady" => json!({}),
+            "inputQueue" => {
+                let action = request["params"]["action"].as_str().expect("an action");
+                let state = match action {
+                    "request" => "queued",
+                    "wait" => "approved",
+                    "withdraw" => "stopped",
+                    _ => "none",
+                };
+                json!({"executorAvailable":true,"grantActive":action=="wait","requests":[{"requestId":42,"state":state}],"note":"Approval does not execute the action."})
+            }
+            "drag" if request["params"]["realInput"] == true => {
+                let reply = json!({"id":request["id"],"error":{"code":"input_pending","message":"requestId 42; no drag sent; waiting for user approval"}});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write the reply");
+                continue;
+            }
+            "drag" => json!({"route":"accessibility"}),
+            "click" if request["params"]["realInput"] == true => {
+                let reply = json!({"id":request["id"],"error":{"code":"input_pending","message":"The click at (10, 20) waits for the user to allow their pointer. No click was sent, not on the background route either."}});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write the reply");
+                continue;
+            }
+            "screenshot" => json!({"width":800,"height":600,"data":"","mimeType":"image/png"}),
+            _ => {
+                // Keep the isolated listener alive even for a regression,
+                // so no failed mock request can launch the installed app.
+                let reply = json!({"id":request["id"],"error":{"code":"failed","message":"unexpected mock control call"}});
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write the reply");
+                continue;
+            }
+        };
+        let reply = json!({"id":request["id"],"result":result});
+        write
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .expect("write the reply");
+    }
+    calls
 }
 
 #[tokio::test]
 async fn queue_status_and_drag_failure_never_imply_execution() {
     let fixture = Fixture::new("queue");
     let listener = fixture.listener();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let mut lines = BufReader::new(read).lines();
-        let mut calls = Vec::new();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            let request: Value = serde_json::from_str(&line).unwrap();
-            let method = request["method"].as_str().unwrap();
-            if method != "agentReady" {
-                calls.push(request.clone());
-            }
-            let result = match method {
-                "agentReady" => json!({}),
-                "inputQueue" => {
-                    let action = request["params"]["action"].as_str().unwrap();
-                    let state = match action {
-                        "request" => "queued",
-                        "wait" => "approved",
-                        "withdraw" => "stopped",
-                        _ => "none",
-                    };
-                    json!({"executorAvailable":true,"grantActive":action=="wait","requests":[{"requestId":42,"state":state}],"note":"Approval does not execute the action."})
-                }
-                "drag" if request["params"]["realInput"] == true => {
-                    let reply = json!({"id":request["id"],"error":{"code":"input_pending","message":"requestId 42; no drag sent; waiting for user approval"}});
-                    write
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .unwrap();
-                    continue;
-                }
-                "drag" => json!({"route":"accessibility"}),
-                "click" if request["params"]["realInput"] == true => {
-                    let reply = json!({"id":request["id"],"error":{"code":"input_pending","message":"The click at (10, 20) waits for the user to allow their pointer. No click was sent, not on the background route either."}});
-                    write
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .unwrap();
-                    continue;
-                }
-                "screenshot" => json!({"width":800,"height":600,"data":"","mimeType":"image/png"}),
-                _ => {
-                    // Keep the isolated listener alive even for a regression,
-                    // so no failed mock request can launch the installed app.
-                    let reply = json!({"id":request["id"],"error":{"code":"failed","message":"unexpected mock control call"}});
-                    write
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .unwrap();
-                    continue;
-                }
-            };
-            let reply = json!({"id":request["id"],"result":result});
-            write
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-        }
-        calls
-    });
+    let server = tokio::spawn(serve_queue(listener));
     let mut client = fixture.child();
     tokio::task::spawn_blocking(move || {
         let mut input = client.0.stdin.take().unwrap();
@@ -122,7 +127,7 @@ async fn queue_status_and_drag_failure_never_imply_execution() {
         let mut exchange = |request: Value| -> Value {
             writeln!(input,"{request}").unwrap();
             if request.get("id").is_none() { return Value::Null; }
-            let mut line=String::new(); output.read_line(&mut line).unwrap(); serde_json::from_str(&line).unwrap()
+            let mut line=String::new(); output.read_line(&mut line).unwrap(); serde_json::from_str(&line).expect("the host writes JSON lines")
         };
         exchange(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"queue-test","version":"1"}}}));
         exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
@@ -191,21 +196,24 @@ async fn queue_status_and_drag_failure_never_imply_execution() {
     assert_eq!(calls[7]["params"]["count"], 2);
 }
 
-/// A menu press that waits for a real click and comes back input_pending
-/// reports it and stops: no window state, no second press. real_input on
+/// A menu press that waits for a real click and comes back `input_pending`
+/// reports it and stops: no window state, no second press. `real_input` on
 /// any other action is refused before it reaches the app.
 #[tokio::test]
 async fn a_pending_menu_press_is_reported_without_a_fallback() {
     let fixture = Fixture::new("menu");
     let listener = fixture.listener();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, _) = listener.accept().await.expect("accept the pipe");
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
         let mut calls = Vec::new();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            let request: Value = serde_json::from_str(&line).unwrap();
-            let method = request["method"].as_str().unwrap().to_string();
+        while let Some(line) = lines.next_line().await.expect("read a request line") {
+            let request: Value = serde_json::from_str(&line).expect("the host writes JSON lines");
+            let method = request["method"]
+                .as_str()
+                .expect("a request has a method")
+                .to_string();
             if method != "agentReady" {
                 calls.push(request.clone());
             }
@@ -219,7 +227,7 @@ async fn a_pending_menu_press_is_reported_without_a_fallback() {
             write
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
-                .unwrap();
+                .expect("write the reply");
         }
         calls
     });
@@ -234,7 +242,7 @@ async fn a_pending_menu_press_is_reported_without_a_fallback() {
             }
             let mut line = String::new();
             output.read_line(&mut line).unwrap();
-            serde_json::from_str(&line).unwrap()
+            serde_json::from_str(&line).expect("the host writes JSON lines")
         };
         exchange(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"menu-test","version":"1"}}}));
         exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));

@@ -49,12 +49,12 @@ async fn mock(
                 .iter()
                 .find(|(prefix, _, _)| path.starts_with(prefix))
                 .map(|(_, s, b)| (*s, b.to_string()))
-                .unwrap_or((404, "{}".into()));
+                .unwrap_or_else(|| (404, "{}".into()));
             let reply = format!(
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = stream.write_all(reply.as_bytes()).await;
+            stream.write_all(reply.as_bytes()).await.ok();
         }
     });
     (format!("http://{address}"), seen)
@@ -192,7 +192,7 @@ fn fake_app(
             Box::new(host_writes) as crate::endpoint::Writer,
         )
     }));
-    (Control::new(link, Default::default()), requests)
+    (Control::new(link, std::sync::Arc::default()), requests)
 }
 
 fn session() -> Session {
@@ -246,8 +246,10 @@ fn never() -> crate::tools::Cancelled {
 }
 
 fn releases(tag: &str, items: Value) -> Vec<(&'static str, u16, Value)> {
+    let mut found = json!({});
+    found["items"] = items;
     vec![
-        ("/search/issues", 200, json!({ "items": items })),
+        ("/search/issues", 200, found),
         (
             "/repos/Fanzzzd/agent-screen/releases/latest",
             200,
@@ -494,6 +496,7 @@ async fn a_cancelled_call_stops_waiting_for_github() {
         while let Ok((stream, _)) = listener.accept().await {
             held.push(stream);
         }
+        drop(held);
     });
     let (control, requests) = fake_app(context(true, true), "waiting");
     let started = std::time::Instant::now();

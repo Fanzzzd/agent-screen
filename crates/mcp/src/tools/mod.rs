@@ -9,9 +9,9 @@ mod schema;
 mod takeover;
 mod windows;
 
-pub use displays::ended_with_app;
+pub(crate) use displays::ended_with_app;
 pub(crate) use queue::report_issue;
-pub use schema::{definitions, read_only};
+pub(crate) use schema::{definitions, read_only};
 
 use self::args::{Args, parse_purpose, parse_turn_promise};
 use crate::control::{Control, ControlError, Object};
@@ -21,13 +21,13 @@ use serde_json::{Value, json};
 /// What a tool returns: content blocks, or one JSON object that is sent as
 /// both text and `structuredContent`, or such an object with a screenshot
 /// after it.
-pub enum Output {
+pub(crate) enum Output {
     Content(Vec<Value>),
     Object(Value),
     ObjectWithImage(Value, Value),
 }
 
-pub fn text(value: impl Into<String>) -> Value {
+pub(crate) fn text(value: impl Into<String>) -> Value {
     json!({ "type": "text", "text": value.into() })
 }
 
@@ -36,9 +36,9 @@ fn image(data: &Value, mime_type: &Value) -> Value {
 }
 
 /// Resolves when the client cancels the call.
-pub type Cancelled = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+pub(crate) type Cancelled = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
-pub async fn run(
+pub(crate) async fn run(
     name: &str,
     args: &Object,
     session: &Session,
@@ -83,7 +83,7 @@ pub async fn run(
             if at_step_end {
                 params["atStepEnd"] = json!(true);
             }
-            let _ = control.call("setDisposition", params).await;
+            control.call("setDisposition", params).await.ok();
         }
     }
     outcome
@@ -92,7 +92,7 @@ pub async fn run(
 /// A tool's answer with the `turns` its replies carried (ADR 0030): a
 /// `turns` key on an object, a `turns: [...]` line in a text answer or an
 /// error, and the fixed notes that go with `ev`.
-pub fn with_turns(
+pub(crate) fn with_turns(
     outcome: Result<Output, ControlError>,
     turns: &crate::control::Turns,
 ) -> Result<Output, ControlError> {

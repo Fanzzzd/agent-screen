@@ -26,9 +26,9 @@ fn durations_past_their_limit_fail_with_it() {
     let held = args(json!(12));
     assert!(duration(&Args(&held), "hold_key", 10.0).is_err());
     let fine = args(json!(2.5));
-    assert_eq!(duration(&Args(&fine), "wait", 30.0).unwrap(), 2.5);
+    assert!((duration(&Args(&fine), "wait", 30.0).unwrap() - 2.5).abs() < f64::EPSILON);
     let none = Object::new();
-    assert_eq!(duration(&Args(&none), "wait", 30.0).unwrap(), 1.0);
+    assert!((duration(&Args(&none), "wait", 30.0).unwrap() - 1.0).abs() < f64::EPSILON);
 }
 
 fn state(before: Option<&str>, tree: &str) -> WindowState {
@@ -285,7 +285,10 @@ fn turns_ride_on_every_kind_of_answer_once() {
         panic!("error")
     };
     assert!(error.message.contains("\nturns: ["));
-    let none = with_turns(Ok(Output::Object(json!({}))), &Default::default());
+    let none = with_turns(
+        Ok(Output::Object(json!({}))),
+        &crate::control::Turns::default(),
+    );
     assert!(matches!(none, Ok(Output::Object(o)) if o.get("turns").is_none()));
 }
 
@@ -307,8 +310,8 @@ fn argument_errors_name_the_field() {
 fn click_args(extra: Value) -> Object {
     let mut args =
         object(json!({ "display_id": 7, "action": "left_click", "coordinate": [10, 10] }));
-    for (k, v) in extra.as_object().unwrap() {
-        args.insert(k.clone(), v.clone());
+    if let Value::Object(extra) = extra {
+        args.extend(extra);
     }
     args
 }
@@ -460,11 +463,11 @@ async fn a_closed_window_action_keeps_list_and_note_when_screenshot_fails() {
     assert!(said.contains("Do not repeat"), "{said}");
 }
 
-/// as-ee5: a malformed window_id on a tool that ignores it must not
+/// as-ee5: a malformed `window_id` on a tool that ignores it must not
 /// discard the outcome of a tool that already ran.
 #[tokio::test]
 async fn a_bad_window_id_after_the_tool_ran_keeps_its_outcome() {
-    let (control, _) = scripted(vec![("screenshot", shot())]);
+    let (control, _) = scripted(vec![("screenshot", Ok(shot()))]);
     let args =
         object(json!({ "display_id": 7, "action": "screenshot", "turn": "use", "window_id": "x" }));
     let out = run(
@@ -525,7 +528,7 @@ async fn use_display_and_act_on_element_forward_intent_fields() {
             Box::new(host_writes) as crate::endpoint::Writer,
         )
     }));
-    let control = Control::new(link, Default::default());
+    let control = Control::new(link, std::sync::Arc::default());
     let session = Session {
         key: "s1".into(),
         client: "Codex".into(),

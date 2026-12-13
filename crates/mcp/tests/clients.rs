@@ -32,7 +32,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn start(fixture: &Fixture, env: &[(&str, &str)]) -> Pipe {
+    fn start(fixture: &Fixture, env: &[(&str, &str)]) -> Self {
         let mut child = fixture
             .command(env!("CARGO_BIN_EXE_agent-screen-mcp"), INSTANCE)
             .envs(env.iter().copied())
@@ -40,9 +40,9 @@ impl Pipe {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
+            .expect("start agent-screen-mcp");
+        let input = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
         let (tx, lines) = channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -51,7 +51,7 @@ impl Pipe {
                 }
             }
         });
-        Pipe {
+        Self {
             child,
             input,
             lines,
@@ -66,8 +66,8 @@ impl Pipe {
         env: &[(&str, &str)],
         name: &str,
         version: &str,
-    ) -> (Pipe, Value) {
-        let mut pipe = Pipe::start(fixture, env);
+    ) -> (Self, Value) {
+        let mut pipe = Self::start(fixture, env);
         let init = pipe.request(
             "initialize",
             json!({ "protocolVersion": version, "capabilities": {}, "clientInfo": { "name": name, "version": "1" } }),
@@ -77,14 +77,14 @@ impl Pipe {
             "{}",
             json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
         )
-        .unwrap();
+        .expect("write to the pipe's stdin");
         (pipe, init)
     }
 
     /// A client on protocol 2026-07-28: no initialize, its version and
     /// identity in every request's `_meta`.
-    fn stateless(fixture: &Fixture, env: &[(&str, &str)], name: &str) -> Pipe {
-        let mut pipe = Pipe::start(fixture, env);
+    fn stateless(fixture: &Fixture, env: &[(&str, &str)], name: &str) -> Self {
+        let mut pipe = Self::start(fixture, env);
         pipe.stateless = Some(json!({
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
@@ -96,7 +96,7 @@ impl Pipe {
     fn request(&mut self, method: &str, mut params: Value) -> Value {
         if let Some(meta) = &self.stateless {
             let own = params["_meta"].as_object().cloned().unwrap_or_default();
-            let mut merged = meta.as_object().unwrap().clone();
+            let mut merged = meta.as_object().expect("_meta is an object").clone();
             merged.extend(own);
             params["_meta"] = Value::Object(merged);
         }
@@ -107,13 +107,13 @@ impl Pipe {
             "{}",
             json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
         )
-        .unwrap();
+        .expect("write to the pipe's stdin");
         loop {
             let line = self
                 .lines
                 .recv_timeout(Duration::from_secs(10))
                 .expect("expected reply before timeout");
-            let reply: Value = serde_json::from_str(&line).unwrap();
+            let reply: Value = serde_json::from_str(&line).expect("the pipe writes JSON lines");
             if reply["id"] == id {
                 return reply;
             }
@@ -126,7 +126,7 @@ impl Pipe {
             .as_array()
             .expect("tools/list reply missing tools array")
             .iter()
-            .map(|t| t["name"].as_str().unwrap().to_string())
+            .map(|t| t["name"].as_str().expect("a tool has a name").to_string())
             .collect();
         (names, listed)
     }
@@ -142,8 +142,8 @@ impl Pipe {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill().ok();
+        self.child.wait().ok();
     }
 }
 
@@ -158,13 +158,16 @@ fn start_app(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Mutex<
     let app_requests = requests.clone();
     runtime.spawn(async move {
         loop {
-            let (stream, _) = listener.accept().await.unwrap();
+            let (stream, _) = listener.accept().await.expect("accept the pipe");
             let app_requests = app_requests.clone();
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut reader = tokio::io::BufReader::new(reader);
                 let mut first = String::new();
-                reader.read_line(&mut first).await.unwrap();
+                reader
+                    .read_line(&mut first)
+                    .await
+                    .expect("read the hello line");
                 #[expect(
                     clippy::panic,
                     reason = "integration test harness fails fast on invalid handshake"
@@ -172,15 +175,20 @@ fn start_app(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Mutex<
                 let FirstLine::Pipe(hello) = pipe::first_line(&first) else {
                     panic!("not a hello: {first}");
                 };
-                writer.write_all(&pipe::accept_line()).await.unwrap();
-                let _ = host::serve(
+                writer
+                    .write_all(&pipe::accept_line())
+                    .await
+                    .expect("answer the hello");
+                // The pipe closing ends the host; there is nothing to report.
+                host::serve(
                     reader,
                     writer,
                     Client::piped(hello),
                     fake_app(app_requests),
-                    Default::default(),
+                    Arc::default(),
                 )
-                .await;
+                .await
+                .ok();
             });
         }
     });
@@ -191,11 +199,16 @@ fn start_app(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Mutex<
 fn last_session(requests: &Mutex<Vec<Value>>) -> String {
     requests
         .lock()
-        .unwrap()
+        .expect("the request log lock is not poisoned")
         .iter()
         .rev()
         .find(|r| r["method"] == "createDisplay")
-        .map(|r| r["params"]["sessionKey"].as_str().unwrap().to_string())
+        .map(|r| {
+            r["params"]["sessionKey"]
+                .as_str()
+                .expect("a session key")
+                .to_string()
+        })
         .expect("a createDisplay")
 }
 

@@ -136,7 +136,7 @@ mod tests {
         assert_eq!(parse_web_port(r#"{"port":51234,"pid":99}"#), Some(51234));
         assert_eq!(parse_web_port(r#"{"port":0}"#), None);
         assert_eq!(parse_web_port(r#"{"port":70000}"#), None);
-        assert_eq!(parse_web_port(r#"{}"#), None);
+        assert_eq!(parse_web_port(r"{}"), None);
         assert_eq!(parse_web_port("not json"), None);
     }
 }

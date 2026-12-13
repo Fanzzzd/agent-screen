@@ -159,7 +159,7 @@ fn with_shot(out: Value, shot: Option<Value>) -> Output {
     }
 }
 
-/// What request_control with resume did: the Takeover ended, or why not.
+/// What `request_control` with resume did: the Takeover ended, or why not.
 pub(super) fn resumed_output(reply: &Object) -> Value {
     match (
         reply.get("resumed").and_then(Value::as_bool),
@@ -202,7 +202,7 @@ pub(super) fn resumed_output(reply: &Object) -> Value {
                 "note": format!("The user touched the display {ago:.0} s ago, so they may still be at it; the Takeover goes on. Call wait_for_control, and check again when it says they may be done.")
             })
         }
-        (_, Some("notInTakeover")) | (_, None) => {
+        (_, Some("notInTakeover") | None) => {
             json!({ "control": "agent", "resumed": false, "note": "You had control already; nothing changed." })
         }
         // A refusal a newer app gives: the Takeover goes on.
@@ -215,7 +215,7 @@ pub(super) fn resumed_output(reply: &Object) -> Value {
     }
 }
 
-/// What request_control on the user's word did: the app answers with who
+/// What `request_control` on the user's word did: the app answers with who
 /// has control now and whether that changed.
 pub(super) fn chat_control_output(reply: &Object, to: &str) -> Value {
     let changed = reply.get("changed") == Some(&Value::Bool(true));

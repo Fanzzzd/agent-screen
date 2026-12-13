@@ -15,6 +15,7 @@
 
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
+use crate::lock::LockExt;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, oneshot};
 
-pub type Object = Map<String, Value>;
+pub(crate) type Object = Map<String, Value>;
 
 /// A request the Agent Screen app refused or could not serve.
 #[derive(Debug, Clone)]
@@ -93,8 +94,8 @@ pub enum AppLink {
 impl AppLink {
     async fn connect(&self, start: bool) -> Result<(Reader, Writer), ControlError> {
         match self {
-            AppLink::InProcess(open) => Ok(open()),
-            AppLink::Socket => match endpoint::connect().await {
+            Self::InProcess(open) => Ok(open()),
+            Self::Socket => match endpoint::connect().await {
                 Ok(ends) => Ok(ends),
                 // The app isn't running: start it, as the user would, and
                 // wait for its socket.
@@ -130,7 +131,7 @@ pub struct Control {
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
     /// The last element tree each window sent, by display, window and read scope, for
-    /// act_on_element's changes and wait_for_change, and whether its read
+    /// `act_on_element`'s changes and `wait_for_change`, and whether its read
     /// stopped at the element budget.
     trees: std::sync::Mutex<HashMap<TreeKey, (String, bool)>>,
     /// The App Notes each session was shown (ADR 0037).
@@ -153,7 +154,7 @@ tokio::task_local! {
 /// The `turns` entries a tool call's replies carried, one per window, and
 /// their notes.
 #[derive(Default, Debug, Clone, PartialEq)]
-pub struct Turns {
+pub(crate) struct Turns {
     pub entries: Vec<Value>,
     pub notes: Vec<String>,
 }
@@ -162,7 +163,7 @@ impl Turns {
     /// Add a reply's entries: a later one for the same window replaces an
     /// earlier one, keeping the earlier `ev` and `why`, which the app
     /// sends once.
-    pub fn add(&mut self, entries: &[Value], note: Option<&str>) {
+    pub(crate) fn add(&mut self, entries: &[Value], note: Option<&str>) {
         for entry in entries {
             let w = entry.get("w");
             match self.entries.iter_mut().find(|e| e.get("w") == w) {
@@ -194,11 +195,11 @@ impl Turns {
             return;
         };
         let note = reply.get("turnsNote").and_then(Value::as_str);
-        let _ = TURNS.try_with(|t| t.borrow_mut().add(entries, note));
+        TURNS.try_with(|t| t.borrow_mut().add(entries, note)).ok();
     }
 
     /// The `turns: [...]` line, with the notes after it.
-    pub fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let mut line = format!("turns: {}", Value::Array(self.entries.clone()));
         for note in &self.notes {
             line.push(' ');
@@ -247,8 +248,7 @@ impl Control {
         truncated: bool,
     ) -> Option<String> {
         self.trees
-            .lock()
-            .unwrap()
+            .locked()
             .insert((display, window, scope), (tree, truncated))
             .map(|(tree, _)| tree)
     }
@@ -261,11 +261,7 @@ impl Control {
         window: i64,
         scope: agent_screen_model::tree::Scope,
     ) -> Option<(String, bool)> {
-        self.trees
-            .lock()
-            .unwrap()
-            .get(&(display, window, scope))
-            .cloned()
+        self.trees.locked().get(&(display, window, scope)).cloned()
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Object, ControlError> {
@@ -299,7 +295,7 @@ impl Control {
             // Under the lock `receive` drains with at its end: a call that
             // comes after the drain hears the connection closed, instead of
             // waiting for an answer that never comes.
-            let mut pending = connection.pending.lock().unwrap();
+            let mut pending = connection.pending.locked();
             if !connection.open.load(Ordering::Relaxed) {
                 return Err(closed("the connection closed"));
             }
@@ -309,7 +305,7 @@ impl Control {
             .map_err(|e| ControlError::new("failed", e.to_string()))?;
         line.push(b'\n');
         if let Err(error) = connection.writer.lock().await.write_all(&line).await {
-            connection.pending.lock().unwrap().remove(&id);
+            connection.pending.locked().remove(&id);
             return Err(closed(&error.to_string()));
         }
         let reply = rx
@@ -327,7 +323,7 @@ impl Control {
     /// restarts later hears it too. In-process hosts run inside the app
     /// itself and need no polling task.
     pub async fn greet(self: &Arc<Self>, method: &str, params: Value) {
-        if self.greeting.lock().unwrap().is_none() && matches!(self.link, AppLink::Socket) {
+        if self.greeting.locked().is_none() && matches!(self.link, AppLink::Socket) {
             let control = Arc::downgrade(self);
             tokio::spawn(async move {
                 loop {
@@ -347,7 +343,7 @@ impl Control {
                 }
             });
         }
-        *self.greeting.lock().unwrap() = Some((method.into(), params));
+        *self.greeting.locked() = Some((method.into(), params));
         let slot = self.connection.lock().await;
         if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
             self.send_greeting(connection).await;
@@ -360,7 +356,7 @@ impl Control {
     /// Write the greeting without waiting for its reply, which `receive`
     /// drops for want of a pending entry.
     async fn send_greeting(&self, connection: &Connection) {
-        let Some((method, params)) = self.greeting.lock().unwrap().clone() else {
+        let Some((method, params)) = self.greeting.locked().clone() else {
             return;
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -370,7 +366,7 @@ impl Control {
             return;
         };
         line.push(b'\n');
-        let _ = connection.writer.lock().await.write_all(&line).await;
+        connection.writer.lock().await.write_all(&line).await.ok();
     }
 
     async fn open_running(&self) -> Option<Arc<Connection>> {
@@ -396,7 +392,7 @@ impl Control {
 }
 
 fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
-    let pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Default::default();
+    let pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
     let open = Arc::new(AtomicBool::new(true));
     tokio::spawn(receive(
         BufReader::new(reader),
@@ -426,7 +422,7 @@ async fn start_app(first: std::io::Error) -> Result<(Reader, Writer), ControlErr
     let bundle = std::env::current_exe().ok().and_then(|exe| {
         exe.ancestors()
             .find(|p| p.extension().is_some_and(|e| e == "app"))
-            .map(|p| p.to_path_buf())
+            .map(std::path::Path::to_path_buf)
     });
     let mut open = std::process::Command::new("/usr/bin/open");
     open.arg("-g");
@@ -467,7 +463,7 @@ async fn receive(
         let Some(id) = reply.get("id").and_then(Value::as_u64) else {
             continue;
         };
-        let Some(settle) = pending.lock().unwrap().remove(&id) else {
+        let Some(settle) = pending.locked().remove(&id) else {
             continue;
         };
         let outcome = match (reply.get("result"), reply.get("error")) {
@@ -491,12 +487,14 @@ async fn receive(
             (Some(Value::Object(result)), None) => Ok(result.clone()),
             _ => Ok(Object::new()),
         };
-        let _ = settle.send(outcome);
+        settle.send(outcome).ok();
     }
-    let mut pending = pending.lock().unwrap();
+    let mut pending = pending.locked();
     open.store(false, Ordering::Relaxed);
     for (_, settle) in pending.drain() {
-        let _ = settle.send(Err(closed("The Agent Screen app closed the connection.")));
+        settle
+            .send(Err(closed("The Agent Screen app closed the connection.")))
+            .ok();
     }
 }
 

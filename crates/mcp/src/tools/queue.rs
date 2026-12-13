@@ -53,7 +53,7 @@ pub(super) async fn input_queue(a: &Args<'_>, control: &Control) -> Result<Outpu
         return Err(ControlError::invalid("request_id must be positive"));
     }
     // The app checks the same rule, before anything changes.
-    agent_screen_model::input_queue::Action::parse(&action, request_id.map(|id| id as u64))
+    agent_screen_model::input_queue::Action::parse(&action, request_id.map(i64::cast_unsigned))
         .map_err(ControlError::invalid)?;
     let operation = a.string("operation")?;
     let reason = a.string("reason")?;
@@ -137,7 +137,7 @@ pub(super) fn add_app_note(out: &mut Value, reply: &Object, session: &Session, c
     }
 }
 
-/// An App Note as get_window_state's first text block.
+/// An App Note as `get_window_state`'s first text block.
 pub(super) fn note_text(note: &Value) -> String {
     let source = match note["source"].as_str() {
         Some("builtIn") => "built in",

@@ -11,20 +11,20 @@ const OLD: &str = "/Volumes/Agent Screen/Agent Screen.app/Contents/MacOS/AgentSc
 struct Home(Env);
 
 impl Home {
-    fn new(name: &str) -> Home {
+    fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "agent-screen-install-{name}-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
-        Home(Env::for_home(dir))
+        Self(Env::for_home(dir))
     }
 }
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0.home);
+        std::fs::remove_dir_all(&self.0.home).ok();
     }
 }
 
@@ -207,6 +207,7 @@ fn a_broken_config_is_never_written() {
 
 #[test]
 fn the_expected_entry_for_each_json_client() {
+    use serde_json::json;
     let home = Home::new("entries");
     let env = &home.0;
     let entry = |id: &str, pointer: &str| {
@@ -219,7 +220,6 @@ fn the_expected_entry_for_each_json_client() {
             .cloned()
             .unwrap()
     };
-    use serde_json::json;
     assert_eq!(
         entry("claude-code", "/mcpServers/agent-screen"),
         json!({"type": "stdio", "command": EXE, "args": ["mcp"]})
@@ -455,7 +455,7 @@ fn the_cli_reports_installs_and_refuses_unknown_clients() {
     let env = &home.0;
     let exe = Path::new(EXE);
     let run = |cmd: &str, args: &[&str]| {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
         cli::run(cmd, &args, exe, env).unwrap()
     };
     assert!(
@@ -530,7 +530,7 @@ fn json_output_survives_a_path_that_isnt_utf8() {
     let env = home.0.clone().with_var("CODEX_HOME", &odd);
     let exe = Path::new(EXE);
     let run = |cmd: &str, args: &[&str]| {
-        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
         cli::run(cmd, &args, exe, &env).unwrap()
     };
     // APFS refuses such a name, so the write fails; the report still comes.

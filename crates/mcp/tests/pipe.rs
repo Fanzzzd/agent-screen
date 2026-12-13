@@ -40,10 +40,10 @@ async fn the_app_identifies_the_session_from_the_pipes_environment() {
             writer,
             Client::piped(hello),
             fake_app(app_requests),
-            Default::default(),
+            Arc::default(),
         )
         .await
-        .unwrap();
+        .expect("the host served until the client closed");
         seen
     });
 
@@ -101,7 +101,9 @@ async fn the_app_identifies_the_session_from_the_pipes_environment() {
     assert_eq!(created["result"]["structuredContent"]["display_id"], 7);
 
     // The session is the client's, not the process the host runs in.
-    let requests = requests.lock().unwrap();
+    let requests = requests
+        .lock()
+        .expect("the request log lock is not poisoned");
     let create = requests
         .iter()
         .find(|r| r["method"] == "createDisplay")
@@ -135,7 +137,7 @@ fn killing_the_parent_ends_the_pipe_while_stdin_stays_open() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .unwrap();
+        .expect("start agent-screen-mcp");
     let mut stdin = shell.stdin.take().unwrap();
     let mut first = String::new();
     std::io::BufReader::new(shell.stdout.take().unwrap())
@@ -148,10 +150,14 @@ fn killing_the_parent_ends_the_pipe_while_stdin_stays_open() {
     // saw a parent, which then waits on stdin alone. A fixed 500 ms wait
     // lost that race right after a rebuild. A pipe that has connected to
     // the app is past that line.
-    let listener = std::os::unix::net::UnixListener::bind(fixture.socket("pipe-parent")).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(fixture.socket("pipe-parent"))
+        .expect("bind the fake app socket");
     let (accepted, connection) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = accepted.send(listener.accept().map(|(stream, _)| stream));
+        // The test stopped waiting: nobody needs the connection.
+        accepted
+            .send(listener.accept().map(|(stream, _)| stream))
+            .ok();
     });
     writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})).unwrap();
     let _app = connection
@@ -172,5 +178,10 @@ fn killing_the_parent_ends_the_pipe_while_stdin_stays_open() {
         unsafe { libc::kill(pipe, libc::SIGKILL) };
     }
     assert!(ended, "the pipe outlived its parent by 5 s");
-    println!("the pipe ended {:?} after its parent", start.elapsed());
+    writeln!(
+        std::io::stderr(),
+        "the pipe ended {:?} after its parent",
+        start.elapsed()
+    )
+    .ok();
 }

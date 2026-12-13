@@ -18,7 +18,7 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir(&path).expect("create the fixture home directory");
         Self(path)
     }
 
@@ -27,8 +27,9 @@ impl Fixture {
         let base = self.0.join("Library/Application Support/Agent Screen");
         #[cfg(not(target_os = "macos"))]
         let base = self.0.join("agent-screen");
-        std::fs::create_dir_all(&base).unwrap();
-        tokio::net::UnixListener::bind(base.join("control-steps.sock")).unwrap()
+        std::fs::create_dir_all(&base).expect("create the app socket directory");
+        tokio::net::UnixListener::bind(base.join("control-steps.sock"))
+            .expect("bind the fake app socket")
     }
 
     fn child(&self) -> Client {
@@ -42,14 +43,14 @@ impl Fixture {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .unwrap(),
+                .expect("start agent-screen-mcp"),
         )
     }
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        std::fs::remove_dir_all(&self.0).ok();
     }
 }
 
@@ -57,8 +58,8 @@ struct Client(Child);
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.0.kill().ok();
+        self.0.wait().ok();
     }
 }
 
@@ -424,7 +425,7 @@ async fn a_cancelled_wait_for_change_stops_the_apps_wait() {
     );
 }
 
-/// Every timeout_seconds is a number: a fractional wait reaches the app
+/// Every `timeout_seconds` is a number: a fractional wait reaches the app
 /// as given, where these waits once refused it as not an integer.
 #[tokio::test]
 async fn waits_take_fractional_timeouts() {
@@ -485,7 +486,7 @@ async fn waits_take_fractional_timeouts() {
     assert_eq!(server.await.unwrap(), [json!(1.5)]);
 }
 
-/// computer with screenshot: false and get_window_state with image: false
+/// computer with screenshot: false and `get_window_state` with image: false
 /// leave the picture out and say so, and the action still settles first.
 #[tokio::test]
 async fn images_can_be_left_out() {
@@ -523,7 +524,9 @@ async fn images_can_be_left_out() {
             if method != "agentReady" {
                 calls.push(format!(
                     "{method}:{}",
-                    p.get("image").or(p.get("news")).unwrap_or(&Value::Null)
+                    p.get("image")
+                        .or_else(|| p.get("news"))
+                        .unwrap_or(&Value::Null)
                 ));
             }
             let reply = json!({"id": request["id"], "result": result});

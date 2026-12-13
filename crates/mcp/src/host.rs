@@ -15,6 +15,7 @@ use rmcp::model::{
 use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -116,31 +117,17 @@ impl ServerHandler for Host {
                 .peer_info()
                 .map(|info| info.client_info.name.clone());
             self.announce(name.as_deref());
-            let _ = context.peer.notify_tool_list_changed().await;
+            // Best effort: a client that already left has nobody to refresh.
+            context.peer.notify_tool_list_changed().await.ok();
         }
     }
 
-    async fn list_tools(
+    fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        // From initialize, or from the request's own _meta for a client on
-        // protocol 2026-07-28, which sends no initialize.
-        let name = context.client_info().map(|info| info.name);
-        self.announce(name.as_deref());
-        let tools: ListToolsResult = from_json(json!({ "tools": tools::definitions() }));
-        let list = ListToolsResult::with_all_items(tools.tools);
-        // Protocol 2026-07-28 requires resultType on every result, which rmcp
-        // strips for older clients, and ttlMs and cacheScope on lists, which
-        // it doesn't: an older client gets the list as its version defines it.
-        if !speaks_2026(&context) {
-            return Ok(list);
-        }
-        // The list is fixed for a build, the same for every user.
-        Ok(list
-            .with_ttl_ms(3_600_000)
-            .with_cache_scope(CacheScope::Public))
+    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        std::future::ready(Ok(self.tool_list(&context)))
     }
 
     async fn call_tool(
@@ -186,9 +173,9 @@ impl ServerHandler for Host {
         let ct = context.ct.clone();
         let cancelled: tools::Cancelled = Box::pin(async move { ct.cancelled().await });
         let run = tools::run(&request.name, &args, &session, &self.control, cancelled);
-        let run = control::TURNS.scope(Default::default(), async move {
+        let run = control::TURNS.scope(std::cell::RefCell::default(), async move {
             let outcome = run.await;
-            (outcome, control::TURNS.with(|t| t.take()))
+            (outcome, control::TURNS.with(std::cell::RefCell::take))
         });
         let (outcome, turns) = control::SESSION_KEY.scope(session.key.clone(), run).await;
         let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
@@ -242,11 +229,30 @@ impl Host {
             None => json!({ "status": "none", "control_protocol_version": 1 }),
         }
     }
+
+    /// The tool list, for the client in `context`.
+    fn tool_list(&self, context: &RequestContext<RoleServer>) -> ListToolsResult {
+        // From initialize, or from the request's own _meta for a client on
+        // protocol 2026-07-28, which sends no initialize.
+        let name = context.client_info().map(|info| info.name);
+        self.announce(name.as_deref());
+        let tools: ListToolsResult = from_json(json!({ "tools": tools::definitions() }));
+        let list = ListToolsResult::with_all_items(tools.tools);
+        // Protocol 2026-07-28 requires resultType on every result, which rmcp
+        // strips for older clients, and ttlMs and cacheScope on lists, which
+        // it doesn't: an older client gets the list as its version defines it.
+        if !speaks_2026(context) {
+            return list;
+        }
+        // The list is fixed for a build, the same for every user.
+        list.with_ttl_ms(3_600_000)
+            .with_cache_scope(CacheScope::Public)
+    }
 }
 
 /// Rewrite an error naming a display that ended when the app quit.
 ///
-/// The restarted app doesn't know a prior run's display ("not_found", or
+/// The restarted app doesn't know a prior run's display ("`not_found`", or
 /// "locked" before it looks), whereas `"ended"` means the current running app
 /// explicitly knows the display lived and ended in this run (e.g. detached by
 /// the user through another pipe) and already gave its authoritative reason.
@@ -260,7 +266,7 @@ fn map_ended_with_app(
     if let Some(id) = display
         && error.code != "unavailable"
         && !(error.code == "ended" && error.current_run)
-        && let Some(kind) = ledger.ended_with_app(id as u64, session_key)
+        && let Some(kind) = ledger.ended_with_app(id.cast_unsigned(), session_key)
     {
         tools::ended_with_app(id, kind)
     } else {

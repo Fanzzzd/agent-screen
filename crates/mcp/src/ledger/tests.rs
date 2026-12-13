@@ -8,7 +8,7 @@ fn identify(pid: i64) -> Option<Identity> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let start_us = match pid {
         666 => NEXT.fetch_add(1, Ordering::Relaxed),
-        p if p > 0 => p as u64,
+        p if p > 0 => p.cast_unsigned(),
         _ => return None,
     };
     Some(Identity {
@@ -254,7 +254,7 @@ fn a_pid_another_process_has_now_is_never_adopted() {
 #[test]
 fn the_ledger_json_of_an_earlier_version_is_read_once() {
     let dir = std::env::temp_dir().join(format!("as-ledger-legacy-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("ledger-t.json"),
@@ -268,13 +268,13 @@ fn the_ledger_json_of_an_earlier_version_is_read_once() {
     // This run wrote its own, with none: the file is not read again.
     let second = Ledger::persistent_with(store, identify, None);
     assert_eq!(second.ended_with_app(3, "s"), None);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn a_ledger_json_from_before_the_mac_booted_is_dropped_on_import() {
     let dir = std::env::temp_dir().join(format!("as-ledger-preboot-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("ledger-t.json");
     std::fs::write(
@@ -298,7 +298,7 @@ fn a_ledger_json_from_before_the_mac_booted_is_dropped_on_import() {
     drop(first);
 
     // The same file written after the boot is this boot's last run.
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         &file,
@@ -308,7 +308,7 @@ fn a_ledger_json_from_before_the_mac_booted_is_dropped_on_import() {
     let store: &'static Store = Box::leak(Box::new(Store::open(&dir, Some("t"))));
     let current = Ledger::persistent_with(store, identify, Some(boot));
     assert_eq!(current.ended_with_app(3, "s"), Some(DisplayKind::Virtual));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

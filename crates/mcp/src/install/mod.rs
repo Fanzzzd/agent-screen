@@ -120,7 +120,7 @@ fn antigravity_config(env: &Env) -> PathBuf {
     }
 }
 
-/// OpenCode reads opencode.jsonc when it is there, else opencode.json.
+/// `OpenCode` reads opencode.jsonc when it is there, else opencode.json.
 fn opencode_config(env: &Env) -> PathBuf {
     let dir = env.config_home().join("opencode");
     let jsonc = dir.join("opencode.jsonc");
@@ -324,7 +324,7 @@ pub fn client(id: &str) -> Option<&'static Client> {
 pub fn client_for_info(info: &str) -> Option<&'static Client> {
     let squashed: String = info
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+        .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let has = |word: &str| squashed.contains(word);
@@ -367,7 +367,7 @@ pub fn client_for_info(info: &str) -> Option<&'static Client> {
 pub enum Snippet {
     /// A JSON config with `mcpServers`, as most clients take.
     Json,
-    /// OpenCode's JSON.
+    /// `OpenCode`'s JSON.
     OpenCode,
     /// Codex's TOML.
     Toml,
@@ -420,10 +420,10 @@ pub enum State {
 impl State {
     pub fn key(&self) -> &'static str {
         match self {
-            State::Connected => "connected",
-            State::StalePath(_) => "stale",
-            State::NotConnected => "not_connected",
-            State::InvalidConfig(_) => "invalid",
+            Self::Connected => "connected",
+            Self::StalePath(_) => "stale",
+            Self::NotConnected => "not_connected",
+            Self::InvalidConfig(_) => "invalid",
         }
     }
 }
@@ -503,7 +503,8 @@ fn edit(
         }
         match fs::write(&config, before.as_deref(), &after)? {
             fs::Written::Done => return Ok(true),
-            fs::Written::Changed => continue,
+            // Changed under us: read it again.
+            fs::Written::Changed => {}
         }
     }
     Err(format!(

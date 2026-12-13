@@ -47,7 +47,7 @@ pub(super) fn user_instruction(purpose: &str) -> Value {
 }
 
 /// The `turn` a call carries for its window, described in full on
-/// set_disposition (ADR 0030).
+/// `set_disposition` (ADR 0030).
 pub(super) fn turn(scope: &str) -> Value {
     json!({ "type": "string", "enum": ["use", "free", "done"], "description": format!("Your state for {scope} once the call ends: use, free or done. See set_disposition.") })
 }
@@ -69,5 +69,8 @@ pub(super) fn at_step_end_schema() -> Value {
 }
 
 pub(super) fn object(properties: Value, required: &[&str]) -> Value {
-    json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+    let mut schema =
+        json!({ "type": "object", "required": required, "additionalProperties": false });
+    schema["properties"] = properties;
+    schema
 }

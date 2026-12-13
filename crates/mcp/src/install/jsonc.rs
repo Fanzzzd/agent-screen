@@ -1,4 +1,4 @@
-//! JSON with comments and trailing commas, as VS Code, Zed, OpenCode and
+//! JSON with comments and trailing commas, as VS Code, Zed, `OpenCode` and
 //! Antigravity read it, edited in place: an edit changes only the bytes of
 //! the members it touches, so the user's comments, key order and
 //! formatting stay. Plain JSON is the same language without the extras.
@@ -47,7 +47,7 @@ impl Node {
     pub fn to_value(&self) -> Value {
         match &self.kind {
             Kind::Scalar(v) => v.clone(),
-            Kind::Array(items) => Value::Array(items.iter().map(Node::to_value).collect()),
+            Kind::Array(items) => Value::Array(items.iter().map(Self::to_value).collect()),
             Kind::Object(members) => Value::Object(
                 members
                     .iter()
@@ -267,7 +267,7 @@ impl Parser<'_> {
 #[derive(Clone, Debug)]
 pub enum Out {
     Json(Value),
-    Object(Vec<(String, Out)>),
+    Object(Vec<(String, Self)>),
 }
 
 /// How the file indents: the first indented line's leading whitespace,
