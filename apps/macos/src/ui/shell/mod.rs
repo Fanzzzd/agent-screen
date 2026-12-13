@@ -124,7 +124,7 @@ pub fn current() -> Option<WeakEntity<Shell>> {
     CURRENT.with(|c| c.borrow().as_ref().map(Entity::downgrade))
 }
 
-// `ui/viewer.rs` and `ui/device_card.rs` still reach the hint through here.
+// `ui/viewer` and `ui/device_card` still reach the hint through here.
 pub(crate) use crate::ui::kit::{HINT_DELAY, hint};
 
 /// Hints over thumbnails wait longer, so scanning the tiles shows none.

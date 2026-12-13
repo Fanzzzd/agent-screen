@@ -94,6 +94,10 @@ pub struct PhoneCaps {
     pub wheel: WheelMode,
     pub element_tree: bool,
     pub unlock_hint: bool,
+    /// The route connects inside `capture()` rather than before it, so an
+    /// unavailable phone still takes `use_display` and display operations
+    /// and the capture reports what the user must do (ADR 0037).
+    pub prepares_on_capture: bool,
 }
 
 /// WebDriverAgent key execution target for `IosWda` and `IosWdaEndpoint`.
@@ -330,6 +334,7 @@ pub fn base_caps(route: PhoneRoute) -> PhoneCaps {
             wheel: WheelMode::Swipe,
             element_tree: true,
             unlock_hint: false,
+            prepares_on_capture: false,
         },
         PhoneRoute::IosCoreDevice => PhoneCaps {
             keys: KeySet::from_map(coredevice_key),
@@ -337,6 +342,7 @@ pub fn base_caps(route: PhoneRoute) -> PhoneCaps {
             wheel: WheelMode::Live,
             element_tree: false,
             unlock_hint: true,
+            prepares_on_capture: true,
         },
         PhoneRoute::IosWda | PhoneRoute::IosWdaEndpoint => PhoneCaps {
             keys: KeySet::from_map(wda_key),
@@ -346,6 +352,7 @@ pub fn base_caps(route: PhoneRoute) -> PhoneCaps {
             wheel: WheelMode::Swipe,
             element_tree: true,
             unlock_hint: true,
+            prepares_on_capture: false,
         },
         PhoneRoute::IosUsbPending => PhoneCaps {
             keys: KeySet::EMPTY,
@@ -355,6 +362,7 @@ pub fn base_caps(route: PhoneRoute) -> PhoneCaps {
             wheel: WheelMode::Swipe,
             element_tree: false,
             unlock_hint: true,
+            prepares_on_capture: false,
         },
         PhoneRoute::IphoneMirroring => PhoneCaps {
             keys: KeySet::from_map(mirroring_key),
@@ -362,6 +370,7 @@ pub fn base_caps(route: PhoneRoute) -> PhoneCaps {
             wheel: WheelMode::Live,
             element_tree: false,
             unlock_hint: false,
+            prepares_on_capture: false,
         },
         PhoneRoute::IosSimulator => PhoneCaps {
             keys: KeySet::from_map(simulator_key),
@@ -369,6 +378,7 @@ pub fn base_caps(route: PhoneRoute) -> PhoneCaps {
             wheel: WheelMode::Live,
             element_tree: false,
             unlock_hint: false,
+            prepares_on_capture: false,
         },
         PhoneRoute::Synthetic => PhoneCaps {
             keys: KeySet::ALL,
@@ -378,6 +388,7 @@ pub fn base_caps(route: PhoneRoute) -> PhoneCaps {
             wheel: WheelMode::Swipe,
             element_tree: true,
             unlock_hint: false,
+            prepares_on_capture: false,
         },
     }
 }
@@ -704,5 +715,16 @@ mod tests {
         // Degenerate tiny screen stays inside bounds.
         let ((sx, _), (ex, _)) = ios_edge_back_path((20, 40));
         assert!(sx <= ex && sx <= 2.0);
+    }
+
+    #[test]
+    fn only_coredevice_prepares_inside_capture() {
+        for route in PhoneRoute::ALL {
+            assert_eq!(
+                base_caps(route).prepares_on_capture,
+                route == PhoneRoute::IosCoreDevice,
+                "{route:?}"
+            );
+        }
     }
 }
