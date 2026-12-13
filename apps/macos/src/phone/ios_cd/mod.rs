@@ -18,15 +18,11 @@ pub(crate) mod video;
 use crate::phone::driver::{Changed, PhoneDriver, PhoneError};
 use crate::phone::setup::{SetupAction, SetupPlan, plan_for_coredevice_stage};
 use crate::phone::window_input::ScrollPhase;
-use crate::phone::{
-    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, ios_mirroring,
-};
+use crate::phone::{ActionOutput, DirectInput, PhoneAction, PhoneShot, ios_mirroring};
 use agent_screen_model::ios_coredevice::{
     CdFailure, CdStage, InstalledDdi, missing_required_services,
 };
-use agent_screen_model::phone::{
-    PhoneId, PhoneInfo, PhoneKey, PhoneRoute, ScrollDirection, scroll_to_swipe,
-};
+use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, base_caps};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::touch_scroll::{WheelEvent, WheelPhase};
@@ -448,7 +444,7 @@ impl PhoneDriver for IosCoreDeviceDriver {
         ))
     }
 
-    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+    fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
         if info.route == PhoneRoute::IosUsbPending {
             return Err(PhoneError::needs_setup(
                 "Unlock your iPhone and tap Trust This Computer to connect.",
@@ -458,56 +454,24 @@ impl PhoneDriver for IosCoreDeviceDriver {
         let handle = session::get_or_create(&udid);
         let size = effective_size(info, &handle);
 
-        let res: Result<(), String> = match req.kind {
-            ActionKind::Tap => {
-                let pt = req
-                    .coordinate
-                    .ok_or_else(|| PhoneError::failed("tap requires a coordinate"))?;
-                session::rt().block_on(handle.tap(pt, size))
+        let res: Result<(), String> = match action {
+            PhoneAction::Tap(pt) => session::rt().block_on(handle.tap(*pt, size)),
+            PhoneAction::DoubleTap(pt) => session::rt().block_on(handle.double_tap(*pt, size)),
+            PhoneAction::LongPress { at, duration_ms } => {
+                session::rt().block_on(handle.long_press(*at, size, duration_ms.unwrap_or(650)))
             }
-            ActionKind::DoubleTap => {
-                let pt = req
-                    .coordinate
-                    .ok_or_else(|| PhoneError::failed("double_tap requires a coordinate"))?;
-                session::rt().block_on(handle.double_tap(pt, size))
-            }
-            ActionKind::LongPress => {
-                let pt = req
-                    .coordinate
-                    .ok_or_else(|| PhoneError::failed("long_press requires a coordinate"))?;
-                let ms = req.duration_ms.unwrap_or(650);
-                session::rt().block_on(handle.long_press(pt, size, ms))
-            }
-            ActionKind::Swipe => {
-                let from = req
-                    .start_coordinate
-                    .ok_or_else(|| PhoneError::failed("swipe requires start_coordinate"))?;
-                let to = req
-                    .coordinate
-                    .ok_or_else(|| PhoneError::failed("swipe requires coordinate"))?;
-                let ms = req.duration_ms.unwrap_or(280);
+            PhoneAction::Swipe {
+                from,
+                to,
+                duration_ms,
+            } => session::rt().block_on(handle.drag(*from, *to, size, duration_ms.unwrap_or(280))),
+            PhoneAction::Scroll(scroll) => {
+                let (from, to, ms) = scroll.to_swipe(3, size);
                 session::rt().block_on(handle.drag(from, to, size, ms))
             }
-            ActionKind::Scroll => {
-                let dir = req.scroll_direction.unwrap_or(ScrollDirection::Down);
-                let amount = req.scroll_amount.unwrap_or(3);
-                let (from, to, ms) = scroll_to_swipe(req.coordinate, dir, amount, size);
-                session::rt().block_on(handle.drag(from, to, size, ms))
-            }
-            ActionKind::Type => {
-                let text = req.text.clone().unwrap_or_default();
-                session::rt().block_on(handle.type_text(text))
-            }
-            ActionKind::Key => {
-                let raw = req
-                    .key
-                    .as_deref()
-                    .ok_or_else(|| PhoneError::failed("key action requires a key name"))?;
-                let key = PhoneKey::parse(raw)
-                    .ok_or_else(|| PhoneError::unsupported(format!("unknown phone key '{raw}'")))?;
-                session::rt().block_on(handle.press_key(key, size))
-            }
-            ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => {
+            PhoneAction::Type(text) => session::rt().block_on(handle.type_text(text.clone())),
+            PhoneAction::Key(key) => session::rt().block_on(handle.press_key(*key, size)),
+            PhoneAction::LaunchApp(_) | PhoneAction::OpenUrl(_) | PhoneAction::ListApps => {
                 return Err(PhoneError::unsupported(
                     "App listing and bundle launch are not wired on CoreDevice USB yet; tap the app icon on screen.",
                 ));

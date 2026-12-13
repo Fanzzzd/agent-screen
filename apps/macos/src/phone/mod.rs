@@ -37,7 +37,8 @@ pub use viewer_input::{
     release_direct_press,
 };
 
-use agent_screen_model::phone::{PhoneInfo, ScrollDirection};
+use agent_screen_model::phone::PhoneInfo;
+pub use agent_screen_model::phone_action::{ActionKind, ActionRequest, PhoneAction};
 use agent_screen_model::phone_tree::PhoneTree;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -90,35 +91,6 @@ pub struct PhoneShot {
     pub png: Vec<u8>,
     pub width: u32,
     pub height: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActionKind {
-    Tap,
-    DoubleTap,
-    LongPress,
-    Swipe,
-    Scroll,
-    Type,
-    Key,
-    LaunchApp,
-    OpenUrl,
-    ListApps,
-}
-
-#[derive(Clone, Debug)]
-pub struct ActionRequest {
-    pub kind: ActionKind,
-    pub coordinate: Option<(f64, f64)>,
-    pub start_coordinate: Option<(f64, f64)>,
-    pub duration_ms: Option<u64>,
-    pub scroll_direction: Option<ScrollDirection>,
-    pub scroll_amount: Option<u32>,
-    pub text: Option<String>,
-    pub key: Option<String>,
-    pub app: Option<String>,
-    pub url: Option<String>,
-    pub screenshot: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -6,8 +6,8 @@
 //! and input lands in a few milliseconds instead of an `adb shell input`
 //! process per event.
 
-use super::{ActionKind, ActionRequest, DirectInput, WarnThrottle, android};
-use agent_screen_model::phone::{PhoneInfo, PhoneKey, is_app_bundle_exe_path, scroll_to_swipe};
+use super::{DirectInput, PhoneAction, WarnThrottle, android};
+use agent_screen_model::phone::{PhoneInfo, is_app_bundle_exe_path};
 use agent_screen_model::scrcpy::{
     self as proto, CODEC_H264, DEVICE_NAME_LEN, HEADER_LEN, Header, KeyAction, Position,
     TouchAction,
@@ -629,21 +629,21 @@ pub enum PerformOutcome {
     /// The session failed after the phone got part of the action. Running it
     /// again through `adb` would repeat that part.
     PartialFailure(String),
-    /// The request lacks a parameter. No route can run it.
+    /// The action's text cannot be sent. No route can run it.
     Invalid(String),
 }
 
 /// Run `req` through the live session of `info`.
-pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> PerformOutcome {
+pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> PerformOutcome {
     match control(&info.serial) {
-        Some(control) => perform_on(control.as_ref(), info.screen_size, req),
+        Some(control) => perform_on(control.as_ref(), info.screen_size, action),
         None => PerformOutcome::Unavailable,
     }
 }
 
-fn perform_on(wire: &impl Wire, source: (u32, u32), req: &ActionRequest) -> PerformOutcome {
+fn perform_on(wire: &impl Wire, source: (u32, u32), action: &PhoneAction) -> PerformOutcome {
     let source = orient_source(source, wire.video_size());
-    let gesture = match Gesture::of(req, source) {
+    let gesture = match Gesture::of(action, source) {
         Ok(Some(gesture)) => gesture,
         Ok(None) => return PerformOutcome::Unavailable,
         Err(e) => return PerformOutcome::Invalid(e),
@@ -687,52 +687,39 @@ enum Gesture<'a> {
 }
 
 impl<'a> Gesture<'a> {
-    /// `Ok(None)` when the action needs `adb`, `Err` when the request lacks
-    /// a parameter.
-    fn of(req: &'a ActionRequest, source: (u32, u32)) -> Result<Option<Self>, String> {
-        let at = |what: &str| {
-            req.coordinate
-                .ok_or_else(|| format!("coordinate is required for {what}"))
-        };
-        Ok(Some(match req.kind {
-            ActionKind::Tap => Self::Tap(at("tap")?),
-            ActionKind::DoubleTap => Self::DoubleTap(at("double_tap")?),
-            ActionKind::LongPress => {
-                let hold = req.duration_ms.unwrap_or(700).clamp(300, 5000);
-                Self::LongPress(at("long_press")?, Duration::from_millis(hold))
+    /// `Ok(None)` when the action needs `adb`, `Err` when its text cannot be
+    /// sent.
+    fn of(action: &'a PhoneAction, source: (u32, u32)) -> Result<Option<Self>, String> {
+        Ok(Some(match action {
+            PhoneAction::Tap(at) => Self::Tap(*at),
+            PhoneAction::DoubleTap(at) => Self::DoubleTap(*at),
+            PhoneAction::LongPress { at, duration_ms } => {
+                let hold = duration_ms.unwrap_or(700).clamp(300, 5000);
+                Self::LongPress(*at, Duration::from_millis(hold))
             }
-            ActionKind::Swipe => {
-                let from = req
-                    .start_coordinate
-                    .ok_or("start_coordinate is required for swipe")?;
-                Self::Swipe {
-                    from,
-                    to: at("swipe")?,
-                    duration_ms: req.duration_ms.unwrap_or(300).clamp(50, 5000),
-                }
-            }
-            ActionKind::Scroll => {
-                let dir = req
-                    .scroll_direction
-                    .ok_or("scroll_direction is required for scroll")?;
-                let amount = req.scroll_amount.unwrap_or(5);
-                let (from, to, duration_ms) = scroll_to_swipe(req.coordinate, dir, amount, source);
+            PhoneAction::Swipe {
+                from,
+                to,
+                duration_ms,
+            } => Self::Swipe {
+                from: *from,
+                to: *to,
+                duration_ms: duration_ms.unwrap_or(300).clamp(50, 5000),
+            },
+            PhoneAction::Scroll(scroll) => {
+                let (from, to, duration_ms) = scroll.to_swipe(5, source);
                 Self::Swipe {
                     from,
                     to,
                     duration_ms,
                 }
             }
-            ActionKind::Key => {
-                let key = req.key.as_deref().ok_or("key is required for key")?;
-                // `adb` names what is wrong with a key Android has no code for.
-                match PhoneKey::parse(key).and_then(|k| k.android_keycode()) {
-                    Some(code) => Self::Key(code),
-                    None => return Ok(None),
-                }
-            }
-            ActionKind::Type => {
-                let text = req.text.as_deref().ok_or("text is required for type")?;
+            // `adb` names what is wrong with a key Android has no code for.
+            PhoneAction::Key(key) => match key.android_keycode() {
+                Some(code) => Self::Key(code),
+                None => return Ok(None),
+            },
+            PhoneAction::Type(text) => {
                 if text.is_empty() || proto::injectable_text(text) {
                     Self::Text(text)
                 } else {
@@ -742,7 +729,9 @@ impl<'a> Gesture<'a> {
                     Self::ClipboardPaste(text)
                 }
             }
-            ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => return Ok(None),
+            PhoneAction::LaunchApp(_) | PhoneAction::OpenUrl(_) | PhoneAction::ListApps => {
+                return Ok(None);
+            }
         }))
     }
 
@@ -1471,6 +1460,8 @@ fn random_scid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_screen_model::phone::{PhoneKey, ScrollDirection};
+    use agent_screen_model::phone_action::{Scroll, scroll_to_swipe};
 
     #[test]
     fn wheel_follows_the_fingers() {
@@ -1540,142 +1531,99 @@ mod tests {
         }
     }
 
-    fn request(kind: ActionKind) -> ActionRequest {
-        ActionRequest {
-            kind,
-            coordinate: None,
-            start_coordinate: None,
-            duration_ms: None,
-            scroll_direction: None,
-            scroll_amount: None,
-            text: None,
-            key: None,
-            app: None,
-            url: None,
-            screenshot: false,
-        }
+    fn scroll(at: Option<(f64, f64)>, direction: ScrollDirection, amount: u32) -> PhoneAction {
+        PhoneAction::Scroll(Scroll {
+            at,
+            direction,
+            amount: Some(amount),
+        })
     }
 
-    /// One complete request of each kind the live session runs, with the
+    /// One complete action of each kind the live session runs, with the
     /// number of messages it takes.
-    fn complete_requests() -> Vec<(ActionRequest, usize)> {
-        use agent_screen_model::phone::ScrollDirection;
-        let at = Some((540.0, 1200.0));
+    fn complete_actions() -> Vec<(PhoneAction, usize)> {
+        let at = (540.0, 1200.0);
         let swipe_messages =
             |ms| proto::swipe_points((0.0, 0.0), (1.0, 1.0), ms, SWIPE_STEP_MS).len() + 1;
-        let scroll_ms = scroll_to_swipe(at, ScrollDirection::Down, 1, SCREEN).2;
+        let scroll_ms = scroll_to_swipe(Some(at), ScrollDirection::Down, 1, SCREEN).2;
         vec![
+            (PhoneAction::Tap(at), 2),
+            (PhoneAction::DoubleTap(at), 4),
             (
-                ActionRequest {
-                    coordinate: at,
-                    ..request(ActionKind::Tap)
-                },
-                2,
-            ),
-            (
-                ActionRequest {
-                    coordinate: at,
-                    ..request(ActionKind::DoubleTap)
-                },
-                4,
-            ),
-            (
-                ActionRequest {
-                    coordinate: at,
+                PhoneAction::LongPress {
+                    at,
                     duration_ms: Some(300),
-                    ..request(ActionKind::LongPress)
                 },
                 2,
             ),
             (
-                ActionRequest {
-                    start_coordinate: Some((540.0, 1800.0)),
-                    coordinate: at,
+                PhoneAction::Swipe {
+                    from: (540.0, 1800.0),
+                    to: at,
                     duration_ms: Some(50),
-                    ..request(ActionKind::Swipe)
                 },
                 swipe_messages(50),
             ),
             (
-                ActionRequest {
-                    coordinate: at,
-                    scroll_direction: Some(ScrollDirection::Down),
-                    scroll_amount: Some(1),
-                    ..request(ActionKind::Scroll)
-                },
+                scroll(Some(at), ScrollDirection::Down, 1),
                 swipe_messages(scroll_ms),
             ),
-            (
-                ActionRequest {
-                    key: Some("home".into()),
-                    ..request(ActionKind::Key)
-                },
-                2,
-            ),
-            (
-                ActionRequest {
-                    text: Some("x".repeat(650)),
-                    ..request(ActionKind::Type)
-                },
-                3,
-            ),
+            (PhoneAction::Key(PhoneKey::Home), 2),
+            (PhoneAction::Type("x".repeat(650)), 3),
         ]
     }
 
     #[test]
     fn an_action_whose_messages_all_go_out_is_done() {
-        for (req, messages) in complete_requests() {
+        for (action, messages) in complete_actions() {
             let wire = TestWire::failing_at(0);
             assert_eq!(
-                perform_on(&wire, SCREEN, &req),
+                perform_on(&wire, SCREEN, &action),
                 PerformOutcome::Done,
                 "{:?}",
-                req.kind
+                action.kind()
             );
-            assert_eq!(wire.sent(), messages, "{:?}", req.kind);
+            assert_eq!(wire.sent(), messages, "{:?}", action.kind());
         }
     }
 
     #[test]
     fn a_failure_on_the_first_message_leaves_the_action_to_adb() {
-        for (req, _) in complete_requests() {
+        for (action, _) in complete_actions() {
             let wire = TestWire::failing_at(1);
             assert!(
                 matches!(
-                    perform_on(&wire, SCREEN, &req),
+                    perform_on(&wire, SCREEN, &action),
                     PerformOutcome::FailedBeforeSend(_)
                 ),
                 "{:?}",
-                req.kind
+                action.kind()
             );
-            assert_eq!(wire.sent(), 0, "{:?}", req.kind);
+            assert_eq!(wire.sent(), 0, "{:?}", action.kind());
         }
     }
 
     #[test]
     fn a_failure_after_the_first_message_is_partial() {
-        for (req, messages) in complete_requests() {
+        for (action, messages) in complete_actions() {
             for fail_at in [2, messages] {
                 let wire = TestWire::failing_at(fail_at);
                 assert!(
                     matches!(
-                        perform_on(&wire, SCREEN, &req),
+                        perform_on(&wire, SCREEN, &action),
                         PerformOutcome::PartialFailure(_)
                     ),
                     "{:?} failing at message {fail_at}",
-                    req.kind
+                    action.kind()
                 );
-                assert_eq!(wire.sent(), fail_at - 1, "{:?}", req.kind);
+                assert_eq!(wire.sent(), fail_at - 1, "{:?}", action.kind());
             }
         }
     }
 
     #[test]
     fn text_over_one_message_fails_partway_between_chunks() {
-        let req = ActionRequest {
-            text: Some("x".repeat(301)),
-            ..request(ActionKind::Type)
-        };
+        let req = PhoneAction::Type("x".repeat(301));
         let wire = TestWire::failing_at(2);
         assert!(matches!(
             perform_on(&wire, SCREEN, &req),
@@ -1688,92 +1636,34 @@ mod tests {
     }
 
     #[test]
-    fn a_request_missing_a_parameter_is_invalid_and_sends_nothing() {
-        use agent_screen_model::phone::ScrollDirection;
-        let cases = [
-            (request(ActionKind::Tap), "coordinate is required for tap"),
-            (
-                request(ActionKind::DoubleTap),
-                "coordinate is required for double_tap",
-            ),
-            (
-                request(ActionKind::LongPress),
-                "coordinate is required for long_press",
-            ),
-            (
-                ActionRequest {
-                    coordinate: Some((1.0, 1.0)),
-                    ..request(ActionKind::Swipe)
-                },
-                "start_coordinate is required for swipe",
-            ),
-            (
-                ActionRequest {
-                    start_coordinate: Some((1.0, 1.0)),
-                    ..request(ActionKind::Swipe)
-                },
-                "coordinate is required for swipe",
-            ),
-            (
-                ActionRequest {
-                    scroll_amount: Some(3),
-                    ..request(ActionKind::Scroll)
-                },
-                "scroll_direction is required for scroll",
-            ),
-            (request(ActionKind::Key), "key is required for key"),
-            (request(ActionKind::Type), "text is required for type"),
-        ];
-        for (req, why) in cases {
-            let wire = TestWire::failing_at(0);
-            assert_eq!(
-                perform_on(&wire, SCREEN, &req),
-                PerformOutcome::Invalid(why.into())
-            );
-            assert_eq!(wire.attempts.get(), 0, "{why}");
-        }
-        // Scroll takes the screen's middle when it has no coordinate.
-        let scroll = ActionRequest {
-            scroll_direction: Some(ScrollDirection::Up),
-            scroll_amount: Some(1),
-            ..request(ActionKind::Scroll)
-        };
-        assert_eq!(
-            perform_on(&TestWire::failing_at(0), SCREEN, &scroll),
-            PerformOutcome::Done
-        );
+    fn scroll_without_a_coordinate_takes_the_screen_middle() {
+        let wire = TestWire::failing_at(0);
+        let action = scroll(None, ScrollDirection::Up, 1);
+        assert_eq!(perform_on(&wire, SCREEN, &action), PerformOutcome::Done);
     }
 
     #[test]
     fn actions_only_adb_runs_are_unavailable() {
         let cases = [
-            request(ActionKind::LaunchApp),
-            request(ActionKind::OpenUrl),
-            request(ActionKind::ListApps),
-            ActionRequest {
-                key: Some("no_such_key".into()),
-                ..request(ActionKind::Key)
-            },
+            PhoneAction::LaunchApp("com.a".into()),
+            PhoneAction::OpenUrl("https://a".into()),
+            PhoneAction::ListApps,
         ];
-        for req in cases {
+        for action in cases {
             let wire = TestWire::failing_at(0);
             assert_eq!(
-                perform_on(&wire, SCREEN, &req),
+                perform_on(&wire, SCREEN, &action),
                 PerformOutcome::Unavailable,
-                "{:?}",
-                req.kind
+                "{action:?}"
             );
-            assert_eq!(wire.attempts.get(), 0, "{:?}", req.kind);
+            assert_eq!(wire.attempts.get(), 0, "{action:?}");
         }
     }
 
     #[test]
     fn unicode_text_uses_scrcpy_clipboard_paste() {
         let wire = TestWire::failing_at(0);
-        let req = ActionRequest {
-            text: Some("你好，世界".into()),
-            ..request(ActionKind::Type)
-        };
+        let req = PhoneAction::Type("你好，世界".into());
         assert_eq!(perform_on(&wire, SCREEN, &req), PerformOutcome::Done);
         assert_eq!(
             *wire.sent.borrow(),
@@ -1784,10 +1674,7 @@ mod tests {
             )]
         );
 
-        let bad = ActionRequest {
-            text: Some("bad\u{0000}nul".into()),
-            ..request(ActionKind::Type)
-        };
+        let bad = PhoneAction::Type("bad\u{0000}nul".into());
         assert!(matches!(
             perform_on(&TestWire::failing_at(0), SCREEN, &bad),
             PerformOutcome::Invalid(_)
@@ -1796,10 +1683,9 @@ mod tests {
 
     #[test]
     fn a_finger_left_down_lifts_when_the_wire_still_takes_messages() {
-        let long_press = ActionRequest {
-            coordinate: Some((540.0, 1200.0)),
+        let long_press = PhoneAction::LongPress {
+            at: (540.0, 1200.0),
             duration_ms: Some(300),
-            ..request(ActionKind::LongPress)
         };
         // The lift fails once and the session lives: one more lift goes out.
         let wire = TestWire {
@@ -1822,10 +1708,7 @@ mod tests {
         assert_eq!(wire.sent(), 1);
 
         // Between a double tap's taps no finger is down: nothing to lift.
-        let double_tap = ActionRequest {
-            coordinate: Some((540.0, 1200.0)),
-            ..request(ActionKind::DoubleTap)
-        };
+        let double_tap = PhoneAction::DoubleTap((540.0, 1200.0));
         let wire = TestWire {
             ends: false,
             ..TestWire::failing_at(3)
@@ -1920,15 +1803,9 @@ mod tests {
 
     #[test]
     fn landscape_scroll_centers_on_video_frame() {
-        use agent_screen_model::phone::ScrollDirection;
-
         // Portrait `wm size` (1080x2400) while phone is rotated landscape (1080x488).
         let wire = TestWire::with_video((1080, 488));
-        let req = ActionRequest {
-            scroll_direction: Some(ScrollDirection::Down),
-            scroll_amount: Some(5),
-            ..request(ActionKind::Scroll)
-        };
+        let req = scroll(None, ScrollDirection::Down, 5);
         assert_eq!(perform_on(&wire, (1080, 2400), &req), PerformOutcome::Done);
         let msgs = wire.sent.borrow();
         assert!(msgs.len() >= 2);
@@ -1988,10 +1865,7 @@ mod tests {
             },
         )
         .unwrap();
-        let tap = ActionRequest {
-            coordinate: Some((540.0, 1200.0)),
-            ..request(ActionKind::Tap)
-        };
+        let tap = PhoneAction::Tap((540.0, 1200.0));
         assert_eq!(perform_on(&wire, SCREEN, &tap), PerformOutcome::Done);
 
         let msgs = wire.sent.borrow();

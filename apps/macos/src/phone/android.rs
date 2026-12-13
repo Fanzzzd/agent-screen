@@ -3,12 +3,11 @@
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::scrcpy::PerformOutcome;
 use super::setup::{SetupAction, SetupPlan, plan_for_android};
-use super::{ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, WarnThrottle, frame};
+use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, WarnThrottle, frame};
 use agent_screen_model::phone::{
-    AdbSource, AndroidLaunch, PhoneId, PhoneInfo, PhoneKey, PhonePlatform, adb_ascii_chunks,
+    AdbSource, AndroidLaunch, PhoneId, PhoneInfo, PhonePlatform, adb_ascii_chunks,
     adb_resolution_warning, adb_server_version_mismatch_line, android_id, android_launch_target,
-    is_adb_transport_error, is_app_bundle_exe_path, scroll_to_swipe, select_adb_candidate,
-    sh_single_quote,
+    is_adb_transport_error, is_app_bundle_exe_path, select_adb_candidate, sh_single_quote,
 };
 use agent_screen_model::phone_caps::{
     PhoneCaps, PointerMode, WheelMode, android_keycode, base_caps,
@@ -849,15 +848,15 @@ pub fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
 
 /// Execute an action on an Android device without taking the post-action
 /// screenshot (owned by `hub::perform`).
-fn perform_action(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
+fn perform_action(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
     let serial = &info.serial;
     let mut note = None;
     let mut apps = None;
 
     // A live scrcpy session (the Viewer, Peek or the card shows the phone)
     // injects in milliseconds; `adb shell input` stays the fallback.
-    settle(super::scrcpy::perform(info, req), serial, || {
-        perform_adb(info, req, &mut note, &mut apps)
+    settle(super::scrcpy::perform(info, action), serial, || {
+        perform_adb(info, action, &mut note, &mut apps)
     })?;
 
     Ok(ActionOutput {
@@ -931,8 +930,8 @@ impl PhoneDriver for AndroidDriver {
         ui_tree(&info.serial).map_err(PhoneError::failed)
     }
 
-    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
-        perform_action(info, req).map_err(PhoneError::failed)
+    fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
+        perform_action(info, action).map_err(PhoneError::failed)
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
@@ -975,60 +974,45 @@ fn settle(
     }
 }
 
-/// `req` through `adb shell` commands, one process per input event.
+/// `action` through `adb shell` commands, one process per input event.
 fn perform_adb(
     info: &PhoneInfo,
-    req: &ActionRequest,
+    action: &PhoneAction,
     note: &mut Option<String>,
     apps: &mut Option<Vec<String>>,
 ) -> Result<(), String> {
     let serial = &info.serial;
-    match req.kind {
-        ActionKind::Tap => {
-            let (x, y) = req.coordinate.ok_or("coordinate is required for tap")?;
-            let (xs, ys) = (x.round().to_string(), y.round().to_string());
+    let px = |(x, y): (f64, f64)| (x.round().to_string(), y.round().to_string());
+    let swipe = |from, to, dur: u64| {
+        let ((x1, y1), (x2, y2)) = (px(from), px(to));
+        let dur = dur.to_string();
+        run_adb_checked(
+            serial,
+            &["shell", "input", "swipe", &x1, &y1, &x2, &y2, &dur],
+            CMD_TIMEOUT,
+        )
+        .map(drop)
+    };
+    match action {
+        PhoneAction::Tap(at) => {
+            let (xs, ys) = px(*at);
             run_adb_checked(serial, &["shell", "input", "tap", &xs, &ys], CMD_TIMEOUT)?;
         }
-        ActionKind::DoubleTap => {
-            let (x, y) = req
-                .coordinate
-                .ok_or("coordinate is required for double_tap")?;
-            let (xs, ys) = (x.round().to_string(), y.round().to_string());
+        PhoneAction::DoubleTap(at) => {
+            let (xs, ys) = px(*at);
             run_adb_checked(serial, &["shell", "input", "tap", &xs, &ys], CMD_TIMEOUT)?;
             std::thread::sleep(Duration::from_millis(60));
             run_adb_checked(serial, &["shell", "input", "tap", &xs, &ys], CMD_TIMEOUT)?;
         }
-        ActionKind::LongPress => {
-            let (x, y) = req
-                .coordinate
-                .ok_or("coordinate is required for long_press")?;
-            let dur = req.duration_ms.unwrap_or(700).clamp(300, 5000).to_string();
-            let (xs, ys) = (x.round().to_string(), y.round().to_string());
-            run_adb_checked(
-                serial,
-                &["shell", "input", "swipe", &xs, &ys, &xs, &ys, &dur],
-                CMD_TIMEOUT,
-            )?;
+        PhoneAction::LongPress { at, duration_ms } => {
+            swipe(*at, *at, duration_ms.unwrap_or(700).clamp(300, 5000))?;
         }
-        ActionKind::Swipe => {
-            let (x1, y1) = req
-                .start_coordinate
-                .ok_or("start_coordinate is required for swipe")?;
-            let (x2, y2) = req.coordinate.ok_or("coordinate is required for swipe")?;
-            let dur = req.duration_ms.unwrap_or(300).clamp(50, 5000).to_string();
-            let (x1s, y1s) = (x1.round().to_string(), y1.round().to_string());
-            let (x2s, y2s) = (x2.round().to_string(), y2.round().to_string());
-            run_adb_checked(
-                serial,
-                &["shell", "input", "swipe", &x1s, &y1s, &x2s, &y2s, &dur],
-                CMD_TIMEOUT,
-            )?;
-        }
-        ActionKind::Scroll => {
-            let dir = req
-                .scroll_direction
-                .ok_or("scroll_direction is required for scroll")?;
-            let amount = req.scroll_amount.unwrap_or(5);
+        PhoneAction::Swipe {
+            from,
+            to,
+            duration_ms,
+        } => swipe(*from, *to, duration_ms.unwrap_or(300).clamp(50, 5000))?,
+        PhoneAction::Scroll(scroll) => {
             let screen = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
                 info.screen_size
             } else {
@@ -1042,31 +1026,17 @@ fn perform_adb(
                     }
                 }
             };
-            let ((x1, y1), (x2, y2), dur) = scroll_to_swipe(req.coordinate, dir, amount, screen);
-            let (x1s, y1s) = (x1.round().to_string(), y1.round().to_string());
-            let (x2s, y2s) = (x2.round().to_string(), y2.round().to_string());
-            let durs = dur.to_string();
-            run_adb_checked(
-                serial,
-                &["shell", "input", "swipe", &x1s, &y1s, &x2s, &y2s, &durs],
-                CMD_TIMEOUT,
-            )?;
+            let (from, to, dur) = scroll.to_swipe(5, screen);
+            swipe(from, to, dur)?;
         }
-        ActionKind::Type => {
-            let text = req.text.as_deref().ok_or("text is required for type")?;
-            *note = type_text(serial, text)?;
-        }
-        ActionKind::Key => {
-            let key_str = req.key.as_deref().ok_or("key is required for key")?;
-            let key = PhoneKey::parse(key_str)
-                .ok_or_else(|| format!("unsupported phone key: {key_str}"))?;
-            let code = android_keycode(key)
-                .ok_or_else(|| format!("key {key_str} has no Android keycode"))?
+        PhoneAction::Type(text) => *note = type_text(serial, text)?,
+        PhoneAction::Key(key) => {
+            let code = android_keycode(*key)
+                .ok_or_else(|| format!("key {} has no Android keycode", key.as_str()))?
                 .to_string();
             run_adb_checked(serial, &["shell", "input", "keyevent", &code], CMD_TIMEOUT)?;
         }
-        ActionKind::LaunchApp => {
-            let app = req.app.as_deref().ok_or("app is required for launch_app")?;
+        PhoneAction::LaunchApp(app) => {
             // `adb shell` hands its joined arguments to the phone's `sh`, so the
             // target is validated and quoted before it gets there.
             match android_launch_target(app)? {
@@ -1096,8 +1066,7 @@ fn perform_adb(
                 }
             }
         }
-        ActionKind::OpenUrl => {
-            let url = req.url.as_deref().ok_or("url is required for open_url")?;
+        PhoneAction::OpenUrl(url) => {
             let quoted = shell_arg(url)?;
             run_adb_checked(
                 serial,
@@ -1113,7 +1082,7 @@ fn perform_adb(
                 CMD_TIMEOUT,
             )?;
         }
-        ActionKind::ListApps => {
+        PhoneAction::ListApps => {
             let out = run_adb_checked(
                 serial,
                 &["shell", "pm", "list", "packages", "-3"],

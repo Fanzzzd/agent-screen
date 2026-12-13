@@ -6,14 +6,11 @@
 
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan, plan_for_mirroring};
-use super::{
-    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, exec, viewer_input,
-    window_input,
-};
+use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, exec, viewer_input, window_input};
 use crate::mac::{screenshot, windows};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::phone::{
-    PhoneId, PhoneInfo, PhoneKey, PhonePlatform, PhoneRoute, iphone_mirroring_id,
+    PhoneId, PhoneInfo, PhonePlatform, PhoneRoute, iphone_mirroring_id,
 };
 use agent_screen_model::phone_caps::{
     MirrorKey, PhoneCaps, base_caps, ios_edge_back_path, mirroring_key,
@@ -280,7 +277,7 @@ pub fn ui_tree() -> Result<PhoneTree, String> {
     )
 }
 
-pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
+pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
     let win = require_window()?;
     let target: WindowTarget = win.target;
     let bounds = win.bounds;
@@ -296,55 +293,40 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
     };
     let mut note = None;
 
-    match req.kind {
-        ActionKind::Tap => {
-            let c = req.coordinate.ok_or("coordinate is required for tap")?;
-            let pt = window_input::phone_to_window_point(c, screen, content);
-            window_input::tap(target, bounds, pt)?;
+    let to_window = |p| window_input::phone_to_window_point(p, screen, content);
+    match action {
+        PhoneAction::Tap(at) => window_input::tap(target, bounds, to_window(*at))?,
+        PhoneAction::DoubleTap(at) => window_input::double_tap(target, bounds, to_window(*at))?,
+        PhoneAction::LongPress { at, duration_ms } => {
+            let hold = duration_ms.unwrap_or(700);
+            window_input::long_press(target, bounds, to_window(*at), hold)?;
         }
-        ActionKind::DoubleTap => {
-            let c = req
-                .coordinate
-                .ok_or("coordinate is required for double_tap")?;
-            let pt = window_input::phone_to_window_point(c, screen, content);
-            window_input::double_tap(target, bounds, pt)?;
+        PhoneAction::Swipe {
+            from,
+            to,
+            duration_ms,
+        } => {
+            let (p1, p2) = (to_window(*from), to_window(*to));
+            window_input::swipe(target, bounds, p1, p2, duration_ms.unwrap_or(300))?;
         }
-        ActionKind::LongPress => {
-            let c = req
-                .coordinate
-                .ok_or("coordinate is required for long_press")?;
-            let pt = window_input::phone_to_window_point(c, screen, content);
-            window_input::long_press(target, bounds, pt, req.duration_ms.unwrap_or(700))?;
-        }
-        ActionKind::Swipe => {
-            let c1 = req
-                .start_coordinate
-                .ok_or("start_coordinate is required for swipe")?;
-            let c2 = req.coordinate.ok_or("coordinate is required for swipe")?;
-            let p1 = window_input::phone_to_window_point(c1, screen, content);
-            let p2 = window_input::phone_to_window_point(c2, screen, content);
-            window_input::swipe(target, bounds, p1, p2, req.duration_ms.unwrap_or(300))?;
-        }
-        ActionKind::Scroll => {
-            let dir = req
-                .scroll_direction
-                .ok_or("scroll_direction is required for scroll")?;
-            let center = req
-                .coordinate
+        PhoneAction::Scroll(scroll) => {
+            let center = scroll
+                .at
                 .unwrap_or((screen.0 as f64 * 0.5, screen.1 as f64 * 0.5));
-            let at = window_input::phone_to_window_point(center, screen, content);
             // Continuous phased scroll-wheel events scroll lists and switch
             // pages cleanly without ever grabbing Home Screen icons.
-            window_input::scroll_burst(target, bounds, at, dir, req.scroll_amount.unwrap_or(5))?;
+            let amount = scroll.amount.unwrap_or(5);
+            window_input::scroll_burst(
+                target,
+                bounds,
+                to_window(center),
+                scroll.direction,
+                amount,
+            )?;
         }
-        ActionKind::Type => {
-            let text = req.text.as_deref().ok_or("text is required for type")?;
-            window_input::type_text(target, bounds, text)?;
-        }
-        ActionKind::Key => {
-            let key_str = req.key.as_deref().ok_or("key is required for key")?;
-            let key = PhoneKey::parse(key_str)
-                .ok_or_else(|| format!("unsupported phone key: {key_str}"))?;
+        PhoneAction::Type(text) => window_input::type_text(target, bounds, text)?,
+        PhoneAction::Key(key) => {
+            let key = *key;
             // macOS iPhone Mirroring View menu items (⌘1 Home, ⌘2 App Switcher,
             // ⌘3 Spotlight): trigger via AXPress first so they work reliably in
             // the background across all macOS languages, falling back to key_chord.
@@ -364,9 +346,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                 }
                 Some(MirrorKey::EdgeBack) => {
                     let (start, end) = ios_edge_back_path(screen);
-                    let p1 = window_input::phone_to_window_point(start, screen, content);
-                    let p2 = window_input::phone_to_window_point(end, screen, content);
-                    window_input::swipe(target, bounds, p1, p2, 240)?;
+                    window_input::swipe(target, bounds, to_window(start), to_window(end), 240)?;
                     note = Some("Performed iOS edge-back swipe.".into());
                 }
                 None => {
@@ -377,7 +357,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                 }
             }
         }
-        ActionKind::LaunchApp | ActionKind::OpenUrl | ActionKind::ListApps => {
+        PhoneAction::LaunchApp(_) | PhoneAction::OpenUrl(_) | PhoneAction::ListApps => {
             return Err(
                 "iPhone Mirroring does not expose app management APIs; use Spotlight (key: menu) or tap the app icon on screen, or use USB WebDriverAgent."
                     .to_string(),
@@ -433,8 +413,8 @@ impl PhoneDriver for IosMirroringDriver {
         ui_tree().map_err(PhoneError::unsupported)
     }
 
-    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
-        perform(info, req).map_err(PhoneError::failed)
+    fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
+        perform(info, action).map_err(PhoneError::failed)
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {

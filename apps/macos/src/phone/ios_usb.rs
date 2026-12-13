@@ -14,10 +14,10 @@
 
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan, plan_for_ios_wda};
-use super::{ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, frame};
+use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, frame};
 use agent_screen_model::phone::{
-    PhoneId, PhoneInfo, PhoneKey, PhonePlatform, PhoneRoute, allow_shared_wda_port, ios_usb_id,
-    is_leftover_tunnel, parse_tunnel_ledger, scroll_to_swipe, wda_type_timeout,
+    PhoneId, PhoneInfo, PhonePlatform, PhoneRoute, allow_shared_wda_port, ios_usb_id,
+    is_leftover_tunnel, parse_tunnel_ledger, wda_type_timeout,
 };
 use agent_screen_model::phone_caps::{PhoneCaps, WdaKey, base_caps, ios_edge_back_path, wda_key};
 use agent_screen_model::phone_tree::{PhoneTree, parse_ios_xml};
@@ -3092,34 +3092,28 @@ async fn perform_action_once(
     port: u16,
     sid: &str,
     info: &PhoneInfo,
-    req: &ActionRequest,
+    action: &PhoneAction,
 ) -> Result<(Option<String>, Option<Vec<String>>), WdaHttpError> {
     let serial = &info.serial;
-    match req.kind {
-        ActionKind::Tap => {
+    match action {
+        PhoneAction::Tap((px, py)) => {
             let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
-            let (px, py) = req
-                .coordinate
-                .ok_or_else(|| WdaHttpError::other("tap requires coordinate"))?;
             wda_tap(provider, pool, port, sid, px / sx, py / sy, HTTP_TIMEOUT)
                 .await
                 .map(|()| (None, None))
         }
-        ActionKind::DoubleTap => {
+        PhoneAction::DoubleTap((px, py)) => {
             let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
-            let (px, py) = req
-                .coordinate
-                .ok_or_else(|| WdaHttpError::other("double_tap requires coordinate"))?;
             wda_double_tap(provider, pool, port, sid, px / sx, py / sy, HTTP_TIMEOUT)
                 .await
                 .map(|()| (None, None))
         }
-        ActionKind::LongPress => {
+        PhoneAction::LongPress {
+            at: (px, py),
+            duration_ms,
+        } => {
             let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
-            let (px, py) = req
-                .coordinate
-                .ok_or_else(|| WdaHttpError::other("long_press requires coordinate"))?;
-            let duration_ms = req.duration_ms.unwrap_or(600).clamp(150, 5000);
+            let duration_ms = duration_ms.unwrap_or(600).clamp(150, 5000);
             let timeout = HTTP_TIMEOUT.max(Duration::from_millis(duration_ms.saturating_add(5000)));
             wda_touch_and_hold(
                 provider,
@@ -3134,15 +3128,13 @@ async fn perform_action_once(
             .await
             .map(|()| (None, None))
         }
-        ActionKind::Swipe => {
+        PhoneAction::Swipe {
+            from: (sx1, sy1),
+            to: (sx2, sy2),
+            duration_ms,
+        } => {
             let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
-            let (sx1, sy1) = req
-                .start_coordinate
-                .ok_or_else(|| WdaHttpError::other("swipe requires start_coordinate"))?;
-            let (sx2, sy2) = req
-                .coordinate
-                .ok_or_else(|| WdaHttpError::other("swipe requires coordinate"))?;
-            let duration_ms = req.duration_ms.unwrap_or(300).clamp(50, 5000);
+            let duration_ms = duration_ms.unwrap_or(300).clamp(50, 5000);
             let timeout = HTTP_TIMEOUT.max(Duration::from_millis(duration_ms.saturating_add(5000)));
             wda_swipe(
                 provider,
@@ -3157,13 +3149,9 @@ async fn perform_action_once(
             .await
             .map(|()| (None, None))
         }
-        ActionKind::Scroll => {
+        PhoneAction::Scroll(scroll) => {
             let (sx, sy) = wda_scale(serial, route, provider, pool, port).await?;
-            let dir = req
-                .scroll_direction
-                .ok_or_else(|| WdaHttpError::other("scroll requires scroll_direction"))?;
-            let amount = req.scroll_amount.unwrap_or(3);
-            let (start, end, ms) = scroll_to_swipe(req.coordinate, dir, amount, info.screen_size);
+            let (start, end, ms) = scroll.to_swipe(3, info.screen_size);
             let timeout = HTTP_TIMEOUT.max(Duration::from_millis(ms.saturating_add(5000)));
             wda_swipe(
                 provider,
@@ -3178,11 +3166,7 @@ async fn perform_action_once(
             .await
             .map(|()| (None, None))
         }
-        ActionKind::Type => {
-            let text = req
-                .text
-                .as_deref()
-                .ok_or_else(|| WdaHttpError::other("type requires text"))?;
+        PhoneAction::Type(text) => {
             if text.is_empty() {
                 return Ok((None, None));
             }
@@ -3191,13 +3175,8 @@ async fn perform_action_once(
                 .await
                 .map(|()| (None, None))
         }
-        ActionKind::Key => {
-            let raw = req
-                .key
-                .as_deref()
-                .ok_or_else(|| WdaHttpError::other("key requires text"))?;
-            let key = PhoneKey::parse(raw)
-                .ok_or_else(|| WdaHttpError::other(format!("unsupported phone key: {raw}")))?;
+        PhoneAction::Key(key) => {
+            let key = *key;
             match wda_key(key) {
                 Some(WdaKey::Button(btn)) => {
                     wda_press_button(provider, pool, port, sid, btn, HTTP_TIMEOUT)
@@ -3242,40 +3221,28 @@ async fn perform_action_once(
                 ))),
             }
         }
-        ActionKind::LaunchApp => {
-            let bundle = req
-                .app
-                .as_deref()
-                .ok_or_else(|| WdaHttpError::other("launch_app requires app bundle ID"))?;
-            raw_wda_json_pooled(
-                provider,
-                pool,
-                port,
-                "POST",
-                &format!("/session/{sid}/wda/apps/launch"),
-                Some(&json!({ "bundleId": bundle })),
-                HTTP_TIMEOUT,
-            )
-            .await
-            .map(|_| (Some(format!("launched {bundle}")), None))
-        }
-        ActionKind::OpenUrl => {
-            let url = req
-                .url
-                .as_deref()
-                .ok_or_else(|| WdaHttpError::other("open_url requires url"))?;
-            raw_wda_post_pooled(
-                provider,
-                pool,
-                port,
-                &format!("/session/{sid}/url"),
-                Some(&json!({ "url": url })),
-                HTTP_TIMEOUT,
-            )
-            .await
-            .map(|()| (Some(format!("opened {url}")), None))
-        }
-        ActionKind::ListApps => Ok((None, None)),
+        PhoneAction::LaunchApp(bundle) => raw_wda_json_pooled(
+            provider,
+            pool,
+            port,
+            "POST",
+            &format!("/session/{sid}/wda/apps/launch"),
+            Some(&json!({ "bundleId": bundle })),
+            HTTP_TIMEOUT,
+        )
+        .await
+        .map(|_| (Some(format!("launched {bundle}")), None)),
+        PhoneAction::OpenUrl(url) => raw_wda_post_pooled(
+            provider,
+            pool,
+            port,
+            &format!("/session/{sid}/url"),
+            Some(&json!({ "url": url })),
+            HTTP_TIMEOUT,
+        )
+        .await
+        .map(|()| (Some(format!("opened {url}")), None)),
+        PhoneAction::ListApps => Ok((None, None)),
     }
 }
 
@@ -3284,19 +3251,16 @@ async fn perform_action_once(
 fn perform_action(
     target: &WdaTarget,
     info: &PhoneInfo,
-    req: &ActionRequest,
+    action: &PhoneAction,
 ) -> Result<ActionOutput, String> {
     let serial = target.serial();
     let route = resolve_wda_route(target);
 
-    let (note, apps) = if req.kind == ActionKind::Type {
-        let text = req.text.as_deref().ok_or("type requires text")?;
-        if text.is_empty() {
-            (None, None)
-        } else {
-            perform_via_wda(serial, route, info, req)?
-        }
-    } else if req.kind == ActionKind::ListApps {
+    let (note, apps) = if let PhoneAction::Type(text) = action
+        && text.is_empty()
+    {
+        (None, None)
+    } else if *action == PhoneAction::ListApps {
         rt().block_on(async {
             if matches!(route, WdaRoute::Usbmux { .. }) {
                 let (provider, _) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
@@ -3327,7 +3291,7 @@ fn perform_action(
             }
         })?
     } else {
-        perform_via_wda(serial, route, info, req)?
+        perform_via_wda(serial, route, info, action)?
     };
 
     Ok(ActionOutput {
@@ -3340,7 +3304,7 @@ fn perform_action(
 /// Execute an action on a USB or remote TCP iPhone via WebDriverAgent (with
 /// post-action screenshot delegated to `hub::perform`).
 #[cfg(test)]
-pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
+pub fn perform(info: &PhoneInfo, req: &super::ActionRequest) -> Result<ActionOutput, String> {
     super::hub::perform(info, req).map_err(Into::into)
 }
 
@@ -3407,11 +3371,11 @@ impl PhoneDriver for IosWdaDriver {
         ui_tree_target(&target).map_err(PhoneError::failed)
     }
 
-    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+    fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
         let target = WdaTarget::from_info(info).ok_or_else(|| {
             PhoneError::unsupported("WDA actions are only available on WDA-routed iPhones")
         })?;
-        perform_action(&target, info, req).map_err(PhoneError::failed)
+        perform_action(&target, info, action).map_err(PhoneError::failed)
     }
 
     fn live_input(&self, _info: &PhoneInfo, _input: DirectInput) -> Result<(), PhoneError> {
@@ -3442,7 +3406,7 @@ fn perform_via_wda(
     serial: &str,
     route: WdaRoute,
     info: &PhoneInfo,
-    req: &ActionRequest,
+    action: &PhoneAction,
 ) -> Result<(Option<String>, Option<Vec<String>>), String> {
     rt().block_on(async {
         let (provider, ports) = resolve_provider(serial, route, HTTP_TIMEOUT).await?;
@@ -3462,7 +3426,7 @@ fn perform_via_wda(
                 ports.http,
                 &sid,
                 info,
-                req,
+                action,
             )
             .await
             {
@@ -3474,7 +3438,7 @@ fn perform_via_wda(
                     if err.is_stale_session() && attempt == 0 {
                         log::warn!(
                             "ios_usb {serial}: WDA action {:?} failed with stale session {sid} ({err}); recreating session and retrying once",
-                            req.kind
+                            action.kind()
                         );
                         attempt += 1;
                         clear_session(serial, route);
@@ -3675,6 +3639,7 @@ pub fn mjpeg_route_is_valid(serial: &str, route: WdaRoute) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phone::{ActionKind, ActionRequest};
     use agent_screen_model::phone::ScrollDirection;
     use idevice::services::wda::WdaClient;
     use std::io::{Read, Write};
@@ -3731,19 +3696,7 @@ mod tests {
     }
 
     fn empty_req(kind: ActionKind) -> ActionRequest {
-        ActionRequest {
-            kind,
-            coordinate: None,
-            start_coordinate: None,
-            duration_ms: None,
-            scroll_direction: None,
-            scroll_amount: None,
-            text: None,
-            key: None,
-            app: None,
-            url: None,
-            screenshot: false,
-        }
+        ActionRequest::new(kind)
     }
 
     fn read_http_request_with_headers(conn: &mut StdTcpStream) -> (String, String, Vec<u8>) {

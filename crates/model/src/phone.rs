@@ -1972,51 +1972,6 @@ pub fn viewer_wda_swipe_duration_ms(held_ms: u32) -> u32 {
     held_ms.clamp(60, 150)
 }
 
-/// Translate a high-level scroll intent (`direction`, `amount` 1..=10) into a
-/// crisp touch flick `((x1, y1), (x2, y2), duration_ms)` in screenshot pixels
-/// (`80..=160 ms` so native iOS/Android scroll physics handles deceleration).
-///
-/// Scrolling *down* reveals lower content, so the finger moves *up* (`y2 < y1`).
-pub fn scroll_to_swipe(
-    origin: Option<(f64, f64)>,
-    direction: ScrollDirection,
-    amount: u32,
-    screen_size: (u32, u32),
-) -> ((f64, f64), (f64, f64), u64) {
-    let w = screen_size.0.max(1) as f64;
-    let h = screen_size.1.max(1) as f64;
-    let (cx, cy) = origin.unwrap_or((w * 0.5, h * 0.5));
-    let clamped = amount.clamp(1, 10);
-    let factor = (clamped as f64) / 5.0; // 0.2 .. 2.0
-    let span_y = (h * 0.25 * factor).clamp(h * 0.10, h * 0.72);
-    let span_x = (w * 0.28 * factor).clamp(w * 0.12, w * 0.76);
-    let mx = (w * 0.05).max(8.0);
-    let my = (h * 0.08).max(16.0);
-    let clamp_x = |x: f64| x.clamp(mx, (w - mx).max(mx));
-    let clamp_y = |y: f64| y.clamp(my, (h - my).max(my));
-
-    let ((x1, y1), (x2, y2)) = match direction {
-        ScrollDirection::Down => (
-            (clamp_x(cx), clamp_y(cy + span_y * 0.5)),
-            (clamp_x(cx), clamp_y(cy - span_y * 0.5)),
-        ),
-        ScrollDirection::Up => (
-            (clamp_x(cx), clamp_y(cy - span_y * 0.5)),
-            (clamp_x(cx), clamp_y(cy + span_y * 0.5)),
-        ),
-        ScrollDirection::Right => (
-            (clamp_x(cx + span_x * 0.5), clamp_y(cy)),
-            (clamp_x(cx - span_x * 0.5), clamp_y(cy)),
-        ),
-        ScrollDirection::Left => (
-            (clamp_x(cx - span_x * 0.5), clamp_y(cy)),
-            (clamp_x(cx + span_x * 0.5), clamp_y(cy)),
-        ),
-    };
-    let duration = (80 + ((clamped - 1) as u64) * 9).clamp(80, 160);
-    ((x1.round(), y1.round()), (x2.round(), y2.round()), duration)
-}
-
 /// Compute the WebDriverAgent pixel-to-point scale factor (`px / pt`).
 ///
 /// Prefers WDA's explicit `/wda/screen` `scale` when valid (`1.0..=4.0`).
@@ -3055,30 +3010,6 @@ mod tests {
         assert_eq!(viewer_wda_swipe_duration_ms(110), 110);
         assert_eq!(viewer_wda_swipe_duration_ms(150), 150);
         assert_eq!(viewer_wda_swipe_duration_ms(1450), 150);
-
-        let ((dx1, dy1), (dx2, dy2), d_min) =
-            scroll_to_swipe(None, ScrollDirection::Down, 1, (1179, 2556));
-        assert_eq!(dx1, dx2);
-        assert!(dy2 < dy1, "scroll down moves finger up");
-        assert_eq!(d_min, 80);
-
-        let ((ux1, uy1), (ux2, uy2), d_max) =
-            scroll_to_swipe(None, ScrollDirection::Up, 99, (1179, 2556));
-        assert_eq!(ux1, ux2);
-        assert!(uy2 > uy1, "scroll up moves finger down");
-        assert_eq!(d_max, 160);
-
-        let ((rx1, ry1), (rx2, ry2), d_right) =
-            scroll_to_swipe(None, ScrollDirection::Right, 3, (1179, 2556));
-        assert_eq!(ry1, ry2);
-        assert!(rx2 < rx1, "scroll right moves finger left");
-        assert!((80..=160).contains(&d_right), "got {d_right}ms");
-
-        let ((lx1, ly1), (lx2, ly2), d_left) =
-            scroll_to_swipe(None, ScrollDirection::Left, 3, (1179, 2556));
-        assert_eq!(ly1, ly2);
-        assert!(lx2 > lx1, "scroll left moves finger right");
-        assert!((80..=160).contains(&d_left), "got {d_left}ms");
     }
 
     #[test]
@@ -3580,17 +3511,6 @@ mod tests {
                 duration_ms: 260
             }
         );
-    }
-
-    #[test]
-    fn scroll_direction_maps_to_natural_finger_swipe() {
-        let ((x1, y1), (x2, y2), _) = scroll_to_swipe(None, ScrollDirection::Down, 5, (1080, 2400));
-        assert_eq!(x1, x2);
-        assert!(y2 < y1, "scroll down moves finger up");
-
-        let ((x1, y1), (x2, y2), _) = scroll_to_swipe(None, ScrollDirection::Up, 5, (1080, 2400));
-        assert_eq!(x1, x2);
-        assert!(y2 > y1, "scroll up moves finger down");
     }
 
     #[test]

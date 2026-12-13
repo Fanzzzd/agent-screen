@@ -7,7 +7,7 @@
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan};
 use super::{
-    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, android, ios_cd,
+    ActionOutput, ActionRequest, DirectInput, PhoneAction, PhoneShot, android, ios_cd,
     ios_mirroring, ios_sim, ios_usb, remote, synthetic, viewer_input, wda,
 };
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
@@ -139,12 +139,14 @@ pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
 }
 
 /// Perform an action on `info` and capture the single post-action screenshot
-/// when `req.screenshot` is true. Blocking: call off the main thread.
+/// when `req.screenshot` is true. `req` is parsed here, once, into the
+/// [`PhoneAction`] every driver encodes. Blocking: call off the main thread.
 pub(crate) fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+    let action = PhoneAction::parse(req).map_err(PhoneError::failed)?;
     let drv = driver(info.route);
-    let mut out = drv.perform(info, req)?;
+    let mut out = drv.perform(info, &action)?;
     if req.screenshot && out.shot.is_none() {
-        if !matches!(req.kind, ActionKind::ListApps) && info.route != PhoneRoute::Synthetic {
+        if action != PhoneAction::ListApps && info.route != PhoneRoute::Synthetic {
             std::thread::sleep(Duration::from_millis(120));
         }
         match drv.capture(info) {

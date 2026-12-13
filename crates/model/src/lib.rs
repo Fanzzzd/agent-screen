@@ -54,6 +54,7 @@ pub mod new_window;
 pub mod numbers;
 pub mod open_menu;
 pub mod passthrough;
+pub mod phone_action;
 pub mod phone_caps;
 pub mod physical_display;
 pub mod placement;

@@ -521,19 +521,7 @@ pub(super) async fn use_phone(
 }
 
 fn request(kind: ActionKind) -> ActionRequest {
-    ActionRequest {
-        kind,
-        coordinate: None,
-        start_coordinate: None,
-        duration_ms: None,
-        scroll_direction: None,
-        scroll_amount: None,
-        text: None,
-        key: None,
-        app: None,
-        url: None,
-        screenshot: false,
-    }
+    ActionRequest::new(kind)
 }
 
 fn at(p: &Args<'_>, x: &str, y: &str) -> Result<(f64, f64), ControlError> {

@@ -153,30 +153,13 @@ impl Shell {
     pub fn phone_gesture(&mut self, id: PhoneId, gesture: ViewerGesture, cx: &mut Context<Self>) {
         let req = match gesture {
             ViewerGesture::Tap { x, y } => ActionRequest {
-                kind: ActionKind::Tap,
                 coordinate: Some((x, y)),
-                start_coordinate: None,
-                duration_ms: None,
-                scroll_direction: None,
-                scroll_amount: None,
-                text: None,
-                key: None,
-                app: None,
-                url: None,
-                screenshot: false,
+                ..ActionRequest::new(ActionKind::Tap)
             },
             ViewerGesture::LongPress { x, y, duration_ms } => ActionRequest {
-                kind: ActionKind::LongPress,
                 coordinate: Some((x, y)),
-                start_coordinate: None,
                 duration_ms: Some(duration_ms),
-                scroll_direction: None,
-                scroll_amount: None,
-                text: None,
-                key: None,
-                app: None,
-                url: None,
-                screenshot: false,
+                ..ActionRequest::new(ActionKind::LongPress)
             },
             ViewerGesture::Swipe {
                 x1,
@@ -185,17 +168,10 @@ impl Shell {
                 y2,
                 duration_ms,
             } => ActionRequest {
-                kind: ActionKind::Swipe,
                 coordinate: Some((x2, y2)),
                 start_coordinate: Some((x1, y1)),
                 duration_ms: Some(duration_ms),
-                scroll_direction: None,
-                scroll_amount: None,
-                text: None,
-                key: None,
-                app: None,
-                url: None,
-                screenshot: false,
+                ..ActionRequest::new(ActionKind::Swipe)
             },
         };
         self.run_phone_viewer_action(id, req, cx);
@@ -205,17 +181,8 @@ impl Shell {
         self.run_phone_viewer_action(
             id,
             ActionRequest {
-                kind: ActionKind::Key,
-                coordinate: None,
-                start_coordinate: None,
-                duration_ms: None,
-                scroll_direction: None,
-                scroll_amount: None,
-                text: None,
                 key: Some(key.as_str().to_string()),
-                app: None,
-                url: None,
-                screenshot: false,
+                ..ActionRequest::new(ActionKind::Key)
             },
             cx,
         );
@@ -225,17 +192,8 @@ impl Shell {
         self.run_phone_viewer_action(
             id,
             ActionRequest {
-                kind: ActionKind::Type,
-                coordinate: None,
-                start_coordinate: None,
-                duration_ms: None,
-                scroll_direction: None,
-                scroll_amount: None,
                 text: Some(text),
-                key: None,
-                app: None,
-                url: None,
-                screenshot: false,
+                ..ActionRequest::new(ActionKind::Type)
             },
             cx,
         );

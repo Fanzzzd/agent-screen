@@ -8,14 +8,13 @@
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan, plan_for_simulator};
 use super::{
-    ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, frame, viewer_input,
-    window_input, xcode,
+    ActionOutput, DirectInput, PhoneAction, PhoneShot, frame, viewer_input, window_input, xcode,
 };
 use crate::mac::windows;
 use crate::model::Rect;
 use agent_screen_model::phone::{
-    BootedSimulator, PhoneId, PhoneInfo, PhoneKey, PhonePlatform, PhoneRoute,
-    SimulatorWindowLookup, ios_sim_id, lookup_simulator_window_for_device, scroll_to_swipe,
+    BootedSimulator, PhoneId, PhoneInfo, PhonePlatform, PhoneRoute, SimulatorWindowLookup,
+    ios_sim_id, lookup_simulator_window_for_device,
 };
 use agent_screen_model::phone_caps::{
     PhoneCaps, SimKey, base_caps, ios_edge_back_path, simulator_key,
@@ -314,21 +313,19 @@ pub fn ui_tree(_udid: &str) -> Result<PhoneTree, String> {
     )
 }
 
-pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, String> {
+pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
     let udid = &info.serial;
     let mut note = None;
     let mut apps = None;
 
-    match req.kind {
-        ActionKind::LaunchApp => {
-            let app = req.app.as_deref().ok_or("app bundle ID is required")?;
+    match action {
+        PhoneAction::LaunchApp(app) => {
             run_simctl(&["launch", udid, app])?;
         }
-        ActionKind::OpenUrl => {
-            let url = req.url.as_deref().ok_or("url is required")?;
+        PhoneAction::OpenUrl(url) => {
             run_simctl(&["openurl", udid, url])?;
         }
-        ActionKind::ListApps => {
+        PhoneAction::ListApps => {
             let out = run_simctl(&["listapps", udid])?;
             // Parse top-level bundle IDs from simctl's OpenStep plist output.
             let mut found = Vec::new();
@@ -362,68 +359,31 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
             )?;
             let content = sim_content_rect(&win);
             let screen = info.screen_size;
-            match req.kind {
-                ActionKind::Tap => {
-                    let c = req.coordinate.ok_or("coordinate is required for tap")?;
-                    let pt = window_input::phone_to_window_point(c, screen, content);
-                    window_input::tap(win.target, win.bounds, pt)?;
+            let to_window = |p| window_input::phone_to_window_point(p, screen, content);
+            let swipe = |from, to, ms| {
+                window_input::swipe(win.target, win.bounds, to_window(from), to_window(to), ms)
+            };
+            match action {
+                PhoneAction::Tap(at) => window_input::tap(win.target, win.bounds, to_window(*at))?,
+                PhoneAction::DoubleTap(at) => {
+                    window_input::double_tap(win.target, win.bounds, to_window(*at))?;
                 }
-                ActionKind::DoubleTap => {
-                    let c = req
-                        .coordinate
-                        .ok_or("coordinate is required for double_tap")?;
-                    let pt = window_input::phone_to_window_point(c, screen, content);
-                    window_input::double_tap(win.target, win.bounds, pt)?;
+                PhoneAction::LongPress { at, duration_ms } => {
+                    let hold = duration_ms.unwrap_or(700);
+                    window_input::long_press(win.target, win.bounds, to_window(*at), hold)?;
                 }
-                ActionKind::LongPress => {
-                    let c = req
-                        .coordinate
-                        .ok_or("coordinate is required for long_press")?;
-                    let pt = window_input::phone_to_window_point(c, screen, content);
-                    window_input::long_press(
-                        win.target,
-                        win.bounds,
-                        pt,
-                        req.duration_ms.unwrap_or(700),
-                    )?;
+                PhoneAction::Swipe {
+                    from,
+                    to,
+                    duration_ms,
+                } => swipe(*from, *to, duration_ms.unwrap_or(300))?,
+                PhoneAction::Scroll(scroll) => {
+                    let (from, to, dur) = scroll.to_swipe(5, screen);
+                    swipe(from, to, dur)?;
                 }
-                ActionKind::Swipe => {
-                    let c1 = req
-                        .start_coordinate
-                        .ok_or("start_coordinate is required for swipe")?;
-                    let c2 = req.coordinate.ok_or("coordinate is required for swipe")?;
-                    let p1 = window_input::phone_to_window_point(c1, screen, content);
-                    let p2 = window_input::phone_to_window_point(c2, screen, content);
-                    window_input::swipe(
-                        win.target,
-                        win.bounds,
-                        p1,
-                        p2,
-                        req.duration_ms.unwrap_or(300),
-                    )?;
-                }
-                ActionKind::Scroll => {
-                    let dir = req
-                        .scroll_direction
-                        .ok_or("scroll_direction is required for scroll")?;
-                    let ((x1, y1), (x2, y2), dur) = scroll_to_swipe(
-                        req.coordinate,
-                        dir,
-                        req.scroll_amount.unwrap_or(5),
-                        screen,
-                    );
-                    let p1 = window_input::phone_to_window_point((x1, y1), screen, content);
-                    let p2 = window_input::phone_to_window_point((x2, y2), screen, content);
-                    window_input::swipe(win.target, win.bounds, p1, p2, dur)?;
-                }
-                ActionKind::Type => {
-                    let text = req.text.as_deref().ok_or("text is required for type")?;
-                    window_input::type_text(win.target, win.bounds, text)?;
-                }
-                ActionKind::Key => {
-                    let key_str = req.key.as_deref().ok_or("key is required for key")?;
-                    let key = PhoneKey::parse(key_str)
-                        .ok_or_else(|| format!("unsupported phone key: {key_str}"))?;
+                PhoneAction::Type(text) => window_input::type_text(win.target, win.bounds, text)?,
+                PhoneAction::Key(key) => {
+                    let key = *key;
                     match simulator_key(key) {
                         Some(SimKey::Chord {
                             keycode,
@@ -446,9 +406,7 @@ pub fn perform(info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, St
                         }
                         Some(SimKey::EdgeBack) => {
                             let (start, end) = ios_edge_back_path(screen);
-                            let p1 = window_input::phone_to_window_point(start, screen, content);
-                            let p2 = window_input::phone_to_window_point(end, screen, content);
-                            window_input::swipe(win.target, win.bounds, p1, p2, 240)?;
+                            swipe(start, end, 240)?;
                             note = Some("Performed iOS edge-back swipe.".into());
                         }
                         None => {
@@ -511,8 +469,8 @@ impl PhoneDriver for IosSimDriver {
         ui_tree(&info.serial).map_err(PhoneError::unsupported)
     }
 
-    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
-        perform(info, req).map_err(PhoneError::failed)
+    fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
+        perform(info, action).map_err(PhoneError::failed)
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {

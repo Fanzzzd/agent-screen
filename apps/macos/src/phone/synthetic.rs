@@ -6,7 +6,7 @@
 
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan, plan_for_route};
-use super::{ActionKind, ActionOutput, ActionRequest, DirectInput, PhoneShot, frame, window_input};
+use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, frame, window_input};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, base_caps};
 use agent_screen_model::phone_tree::{PhoneNode, PhoneTree};
@@ -178,7 +178,7 @@ impl PhoneDriver for SyntheticDriver {
         })
     }
 
-    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError> {
+    fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
         let (window, fail) = test_phone_setup(&info.id);
         if let Some(window) = window {
             window_input::guard(window).map_err(PhoneError::refused)?;
@@ -191,14 +191,17 @@ impl PhoneDriver for SyntheticDriver {
             g.last_actions
                 .entry(info.id.clone())
                 .or_default()
-                .push(format!("{:?}", req.kind));
-            if let Some(key) = req.key.clone() {
-                g.last_keys.entry(info.id.clone()).or_default().push(key);
+                .push(format!("{:?}", action.kind()));
+            if let PhoneAction::Key(key) = action {
+                g.last_keys
+                    .entry(info.id.clone())
+                    .or_default()
+                    .push(key.as_str().into());
             }
         }
         Ok(ActionOutput {
             note: Some("executed on synthetic test phone".into()),
-            apps: (req.kind == ActionKind::ListApps).then(|| vec!["com.example.demo".into()]),
+            apps: (*action == PhoneAction::ListApps).then(|| vec!["com.example.demo".into()]),
             shot: None,
         })
     }

@@ -755,17 +755,10 @@ fn dispatch_scroll_for_worker(
             return Ok(());
         };
         let req = ActionRequest {
-            kind: ActionKind::Scroll,
             coordinate: Some((x, y)),
-            start_coordinate: None,
-            duration_ms: None,
             scroll_direction: Some(dir),
             scroll_amount: Some(amount),
-            text: None,
-            key: None,
-            app: None,
-            url: None,
-            screenshot: false,
+            ..ActionRequest::new(ActionKind::Scroll)
         };
         return hub::perform(info, &req).map(|_| ()).map_err(Into::into);
     }
@@ -964,17 +957,9 @@ fn viewer_input_worker(phone_id: &str) -> Result<Arc<ViewerInputWorker>, String>
                         on_done,
                     } => {
                         let req = ActionRequest {
-                            kind: ActionKind::Type,
-                            coordinate: None,
-                            start_coordinate: None,
-                            duration_ms: None,
-                            scroll_direction: None,
-                            scroll_amount: None,
                             text: Some(text),
-                            key: None,
-                            app: None,
-                            url: None,
                             screenshot,
+                            ..ActionRequest::new(ActionKind::Type)
                         };
                         let mut res = Err(String::new());
                         window_input::as_user(|| {

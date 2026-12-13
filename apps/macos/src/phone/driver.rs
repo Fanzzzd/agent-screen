@@ -1,7 +1,7 @@
 //! Internal seam shared by every phone backend adapter (ADR 0037).
 
 use super::setup::{SetupAction, SetupPlan};
-use super::{ActionOutput, ActionRequest, DirectInput, PhoneShot};
+use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use agent_screen_model::phone_caps::PhoneCaps;
 use agent_screen_model::phone_tree::PhoneTree;
@@ -92,7 +92,7 @@ pub(crate) trait PhoneDriver: Send + Sync + 'static {
     /// Blocking accessibility tree capture.
     fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError>;
     /// Blocking agent/viewer action execution. Post-action screenshots are taken once in `hub::perform`.
-    fn perform(&self, info: &PhoneInfo, req: &ActionRequest) -> Result<ActionOutput, PhoneError>;
+    fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError>;
     /// Viewer pointer and wheel events. Never blocks on the device for `Live` routes.
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError>;
     /// The agent detached or the Viewer closed: lift presses, drop leases.
