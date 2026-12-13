@@ -38,7 +38,7 @@ pub(super) const MADE_WINDOW: Duration = Duration::from_mins(10);
 
 impl Core {
     /// Ids of unused spare displays kept for reuse.
-    pub fn spare_ids(&self) -> Vec<DisplayId> {
+    pub(crate) fn spare_ids(&self) -> Vec<DisplayId> {
         self.spares.iter().map(|s| s.handle.id).collect()
     }
 
@@ -74,7 +74,7 @@ impl Core {
     /// are now, for the display worker's plan. The window query on unused
     /// displays runs only after a change of side: before one, nothing of
     /// ours sits on the other side.
-    pub fn park_scope(&self) -> ParkScope {
+    pub(crate) fn park_scope(&self) -> ParkScope {
         self.note_in_use();
         ParkScope {
             unused: self.side_switched.then(|| {
@@ -99,14 +99,14 @@ impl Core {
     /// Only the window counts on unused displays come from the last probe,
     /// and one from before the change keeps the whole old side
     /// (`OldSide::unprobed`).
-    pub fn old_side(&self) -> OldSide {
+    pub(crate) fn old_side(&self) -> OldSide {
         self.note_in_use();
         display::old_side(&self.virtual_ids())
     }
 
     /// Count the windows on the unused displays, off the UI thread, for
     /// `old_side` and the display worker's plan.
-    pub fn probe_strays(scope: &ParkScope) {
+    pub(crate) fn probe_strays(scope: &ParkScope) {
         let Some(unused) = &scope.unused else {
             return;
         };
@@ -122,7 +122,7 @@ impl Core {
     /// Gather online displays, window counts, physical occupancy and twin
     /// status off the UI thread for `take_spare_with` and `remove_with`
     /// (L3, L4), and count the old side's stray windows (`probe_strays`).
-    pub fn probe_spares(ids: &[DisplayId], scope: &ParkScope) -> SpareSnapshot {
+    pub(crate) fn probe_spares(ids: &[DisplayId], scope: &ParkScope) -> SpareSnapshot {
         let online = crate::mac::cg::active_displays();
         let (counts, physically_occupied) = windows::counts_and_physical(ids);
         let untwinned = ids
@@ -145,7 +145,7 @@ impl Core {
     /// so a new session never inherits another window; offline or twinned
     /// spares are released instead. Uses an off-thread `SpareSnapshot` (L3),
     /// and asks the old side now: a spare frozen since the probe stays.
-    pub fn take_spare_with(
+    pub(crate) fn take_spare_with(
         &mut self,
         size: (f64, f64),
         snap: &SpareSnapshot,
@@ -187,7 +187,7 @@ impl Core {
 
     /// Whether an agent may have a new display now; otherwise how long
     /// until it may.
-    pub fn may_make(&mut self) -> Result<(), Duration> {
+    pub(crate) fn may_make(&mut self) -> Result<(), Duration> {
         // Test builds may raise it, as the fleet script does for its twelve.
         let limit = if cfg!(debug_assertions) {
             std::env::var("AGENTSCREEN_NEW_DISPLAYS")
@@ -200,7 +200,7 @@ impl Core {
     }
 
     /// An agent's display was made new.
-    pub fn count_made(&mut self) {
+    pub(crate) fn count_made(&mut self) {
         self.made.record(Instant::now());
     }
 
@@ -234,12 +234,7 @@ impl Core {
                 .background_executor()
                 .spawn(async move {
                     if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
-                        return (
-                            Vec::new(),
-                            std::collections::HashMap::new(),
-                            std::collections::HashSet::new(),
-                            false,
-                        );
+                        return (Vec::new(), HashMap::new(), HashSet::new(), false);
                     }
                     evacuate_spare_windows(&spare_ids);
                     let online = crate::mac::cg::active_displays();
@@ -249,7 +244,7 @@ impl Core {
                     (online, counts, physical, ready)
                 })
                 .await;
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 // An app may have started or the screen may have locked while
                 // the windows were probed: leave virtual displays untouched
                 // until awake and unlocked (#123, #423).
@@ -332,13 +327,14 @@ impl Core {
                 {
                     core.make_spare(cx);
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
 
     /// Whether a spare display is being made, which changes the displays.
-    pub fn making_spare(&self) -> bool {
+    pub(crate) fn making_spare(&self) -> bool {
         self.warming
     }
 
@@ -346,7 +342,8 @@ impl Core {
     fn make_spare(&mut self, cx: &mut Context<Self>) {
         self.warming = true;
         let size = crate::model::DEFAULT_SIZE;
-        let (serial, name, slot) = self.next_name_held((size.0 as u32, size.1 as u32));
+        let (serial, name, slot) =
+            self.next_name_held((super::whole_px(size.0), super::whole_px(size.1)));
         let others = self.virtual_ids();
         cx.spawn(async move |this, cx| {
             let _slot = slot;
@@ -359,8 +356,8 @@ impl Core {
                     }
                     display::create_spare_parked(
                         spare_name,
-                        size.0 as u32,
-                        size.1 as u32,
+                        super::whole_px(size.0),
+                        super::whole_px(size.1),
                         serial,
                         others,
                     )
@@ -368,7 +365,7 @@ impl Core {
                     .ok()
                 })
                 .await;
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 core.warming = false;
                 let Some(handle) = made else {
                     return;
@@ -384,25 +381,26 @@ impl Core {
                     since: Instant::now(),
                 });
                 core.reclaim_soon(cx);
-            });
+            })
+            .ok();
         })
         .detach();
     }
 
     /// `next_name`, with a slot that counts the display toward the budget
     /// while it is being made.
-    pub fn next_name_held(
+    pub(crate) fn next_name_held(
         &mut self,
         size: (u32, u32),
     ) -> (display::Serial, String, agent_screen_model::budget::Slot) {
-        let (serial, name) = self.next_name(size);
+        let (serial, name) = Self::next_name(size);
         let slot = self.making.reserve(serial.get());
         (serial, name, slot)
     }
 
     /// The serial and name for the next display, of `size` in points. A
     /// test instance's displays must not pass for the user's.
-    fn next_name(&mut self, size: (u32, u32)) -> (display::Serial, String) {
+    fn next_name(size: (u32, u32)) -> (display::Serial, String) {
         let instance = agent_screen_mcp::endpoint::instance();
         let first = if instance.is_some() { 10_001 } else { 1 };
         let serial = display::Serial::lease(first, size);
@@ -419,12 +417,12 @@ impl Core {
 /// macOS nothing, else a new one, which every app on the Mac reconfigures
 /// for, so only within the display budget. Err with why when a new one is
 /// refused; Ok(None) when macOS couldn't make one.
-pub async fn make_display(
+pub(crate) async fn make_display(
     core: &Entity<Core>,
     size: (f64, f64),
     cx: &mut AsyncApp,
 ) -> Result<Option<(VirtualDisplay, String)>, String> {
-    let (width, height) = (size.0 as u32, size.1 as u32);
+    let (width, height) = (super::whole_px(size.0), super::whole_px(size.1));
     let (spare_ids, scope) = core.read_with(cx, |c, _| (c.spare_ids(), c.park_scope()));
     let snap = cx
         .background_executor()
@@ -432,15 +430,13 @@ pub async fn make_display(
         .await;
     if let Some((handle, name, resize)) = core.update(cx, |c, _| c.take_spare_with(size, &snap)) {
         let others = core.read_with(cx, |c, _| c.virtual_ids());
-        if let Some(handle) =
-            crate::mac::display::reuse_parked(handle, width, height, resize, others).await
-        {
+        if let Some(handle) = display::reuse_parked(handle, width, height, resize, others).await {
             return Ok(Some((handle, name)));
         }
     }
     // A new display landed on the user's screen, or parking kept failing:
     // another try would change the user's screen again.
-    if let Some(why) = crate::mac::display::creation_refusal() {
+    if let Some(why) = display::creation_refusal() {
         return Err(why);
     }
     core.update(cx, |c, _| c.budget_allows())?;
@@ -459,7 +455,7 @@ pub async fn make_display(
     let others = core.read_with(cx, |c, _| c.virtual_ids());
     let made = cx
         .background_executor()
-        .spawn(crate::mac::display::create_parked(
+        .spawn(display::create_parked(
             name.clone(),
             width,
             height,
@@ -476,7 +472,7 @@ pub async fn make_display(
 }
 
 /// How long the user must be away before displays change: `IDLE`, or
-/// AGENTSCREEN_IDLE_SECS in a test build.
+/// `AGENTSCREEN_IDLE_SECS` in a test build.
 fn idle() -> Duration {
     if cfg!(debug_assertions)
         && let Some(secs) = std::env::var("AGENTSCREEN_IDLE_SECS")
@@ -488,7 +484,7 @@ fn idle() -> Duration {
     IDLE
 }
 
-/// `TIDY_EVERY`, or AGENTSCREEN_TIDY_SECS in a test build of the isolated
+/// `TIDY_EVERY`, or `AGENTSCREEN_TIDY_SECS` in a test build of the isolated
 /// e2e instance.
 fn tidy_every() -> Duration {
     if cfg!(debug_assertions)
@@ -503,11 +499,11 @@ fn tidy_every() -> Duration {
 }
 
 /// Releases and the ready spare wait for the user to be idle (`tidy`).
-pub fn watch_idle(core: Entity<Core>, cx: &mut App) {
+pub(crate) fn watch_idle(core: Entity<Core>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
             cx.background_executor().timer(tidy_every()).await;
-            core.update(cx, |core, cx| core.tidy(cx));
+            core.update(cx, Core::tidy);
         }
     })
     .detach();

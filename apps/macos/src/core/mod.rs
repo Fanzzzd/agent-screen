@@ -10,9 +10,9 @@ mod repark;
 mod spares;
 
 pub(crate) use lifecycle::{WakeTx, wake_channel};
-pub use repark::{park_fillers, watch_uc};
+pub(crate) use repark::{park_fillers, watch_uc};
 pub(crate) use spares::evacuate_window_to_user;
-pub use spares::{make_display, watch_idle};
+pub(crate) use spares::{make_display, watch_idle};
 
 #[cfg(test)]
 mod tests;
@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 /// Off-thread snapshot of online displays, window counts, and unit-twin status
 /// for `take_spare_with` and `remove_with` (L3).
-pub struct SpareSnapshot {
+pub(crate) struct SpareSnapshot {
     pub online: Vec<DisplayId>,
     pub counts: HashMap<DisplayId, usize>,
     pub physically_occupied: HashSet<DisplayId>,
@@ -47,13 +47,13 @@ pub struct SpareSnapshot {
 /// The unused displays whose windows `Core::probe_strays` counts off the UI
 /// thread for the old side: spares and ended displays. None before any
 /// change of side, when nothing of ours sits on the other side.
-pub struct ParkScope {
+pub(crate) struct ParkScope {
     unused: Option<Vec<DisplayId>>,
 }
 
 /// An ended display kept connected for the next one of its size. Nothing
 /// shows it: it isn't an Agent Display until it's taken.
-pub struct Spare {
+pub(crate) struct Spare {
     handle: VirtualDisplay,
     name: String,
     size: (f64, f64),
@@ -63,12 +63,12 @@ pub struct Spare {
 /// Backing handle for an entry in `Core::displays`: either a virtual
 /// display created by Agent Screen or a physical User Display attached
 /// through `use_display`.
-pub enum DisplayHandle {
+pub(crate) enum DisplayHandle {
     Virtual(VirtualDisplay),
     User,
 }
 
-pub struct Core {
+pub(crate) struct Core {
     pub displays: Displays<DisplayHandle>,
     /// Connected physical and simulated phones (Android ADB, iPhone USB/WDA,
     /// iPhone Mirroring, iOS Simulator).
@@ -145,8 +145,8 @@ pub struct Core {
     /// Apps an Agent Session is launching. Two launches of one app at once
     /// can't tell their new windows apart, so they take turns.
     pub launching: HashSet<std::path::PathBuf>,
-    /// Catches on apps launch_app started, kept while their display lives:
-    /// a window such an app opens later, as TextEdit does for a second
+    /// Catches on apps `launch_app` started, kept while their display lives:
+    /// a window such an app opens later, as `TextEdit` does for a second
     /// `open`, goes to the agent's display instead of the user's screen.
     pub kept_catches: Vec<(DisplayId, crate::mac::catch::Catch)>,
     /// For apps the user took back: returns their new windows that open on
@@ -215,7 +215,7 @@ const RECLAIM_DELAY: Duration = Duration::from_secs(3);
 const RECLAIM_EVERY: Duration = Duration::from_mins(30);
 
 impl Core {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let park = crate::park_side::load();
         display::set_side(park.side);
         let mut displays = Displays::default();
@@ -226,7 +226,7 @@ impl Core {
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         let mut phones = Phones::default();
         load_dismissed_phones_into(&mut phones);
-        Core {
+        Self {
             displays,
             phones,
             phone_trees: HashMap::new(),
@@ -251,14 +251,14 @@ impl Core {
             closed_order: std::collections::VecDeque::new(),
             sessions: HashMap::new(),
             tucked: HashSet::new(),
-            repark_state: Default::default(),
+            repark_state: agent_screen_model::arrangement::ReparkState::default(),
             reparks: Backoff::default(),
             remodes: Backoff::default(),
             retry_set: (false, false),
             launching: HashSet::new(),
             kept_catches: Vec::new(),
             returning: Vec::new(),
-            pending_returns: Default::default(),
+            pending_returns: agent_screen_model::returns::Returns::default(),
             watching: HashSet::new(),
             told: HashSet::new(),
             left_alone: Vec::new(),
@@ -269,7 +269,7 @@ impl Core {
             uc_recommended: None,
             uc_reading: (false, false),
             started_at: Instant::now(),
-            dropped_calls: Default::default(),
+            dropped_calls: std::sync::Arc::default(),
             last_used: None,
             warming: false,
             made: MadeLimit::new(MADE, MADE_WINDOW),
@@ -279,15 +279,15 @@ impl Core {
         }
     }
 
-    pub fn elapsed_ms(&self) -> u64 {
-        self.started_at.elapsed().as_millis() as u64
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    pub fn started_at_instant(&self) -> Instant {
+    pub(crate) fn started_at_instant(&self) -> Instant {
         self.started_at
     }
 
-    pub fn drain_dropped_calls(&mut self) {
+    pub(crate) fn drain_dropped_calls(&mut self) {
         if let Ok(mut guard) = self.dropped_calls.lock() {
             for (key, at_ms) in guard.drain(..) {
                 self.displays.sessions.note_call_end(&key, at_ms);
@@ -296,7 +296,7 @@ impl Core {
     }
 
     /// Run the ColorSync helper soon. Without it, count the records.
-    pub fn reclaim_soon(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reclaim_soon(&mut self, cx: &mut Context<Self>) {
         if self.reclaim.running {
             self.reclaim.again = true;
             return;
@@ -307,10 +307,11 @@ impl Core {
         self.reclaim.due = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RECLAIM_DELAY).await;
-            let _ = this.update(cx, |core, _| {
+            this.update(cx, |core, _| {
                 core.reclaim.due = false;
                 core.reclaim.running = true;
-            });
+            })
+            .ok();
             let (helper, result) = cx
                 .background_executor()
                 .spawn(async move {
@@ -325,7 +326,7 @@ impl Core {
                     (helper, result)
                 })
                 .await;
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 core.reclaim.running = false;
                 core.reclaim.helper = Some(helper);
                 match result {
@@ -349,13 +350,14 @@ impl Core {
                     core.reclaim_soon(cx);
                 }
                 cx.notify();
-            });
+            })
+            .ok();
         })
         .detach();
     }
 
     /// The helper's state from the last run, if one ran.
-    pub fn colorsync_helper(&self) -> Option<colorsync::Helper> {
+    pub(crate) fn colorsync_helper(&self) -> Option<colorsync::Helper> {
         self.reclaim.helper
     }
 
@@ -363,7 +365,7 @@ impl Core {
     /// time (ADR 0009). Releases spares when that is what it takes.
     /// A display frozen on the old side stays (ADR 0026): the freeze is
     /// asked here, as the displays go, never taken from an earlier probe.
-    pub fn budget_allows(&mut self) -> Result<(), String> {
+    pub(crate) fn budget_allows(&mut self) -> Result<(), String> {
         let old = self.old_side();
         let state = ColorState {
             records: self.reclaim.records,
@@ -428,7 +430,7 @@ impl Core {
 
     /// Ids of every virtual display of this app, spares included: they
     /// take room where displays park. Physical User Displays are excluded.
-    pub fn virtual_ids(&self) -> Vec<DisplayId> {
+    pub(crate) fn virtual_ids(&self) -> Vec<DisplayId> {
         self.displays
             .parkable_ids()
             .into_iter()
@@ -441,7 +443,7 @@ impl Core {
     /// The screens changed: give each virtual display its desktop picture where it
     /// has none yet. One labelled with its picture already is skipped
     /// without asking macOS (`wallpaper::Labels`).
-    pub fn relabel(&self) {
+    pub(crate) fn relabel(&self) {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
@@ -452,7 +454,7 @@ impl Core {
     }
 
     /// Merge freshly discovered phones without dropping live session/Takeover state.
-    pub fn sync_phones(
+    pub(crate) fn sync_phones(
         &mut self,
         discovered: Vec<PhoneInfo>,
         cx: &mut Context<Self>,
@@ -484,7 +486,7 @@ impl Core {
             .collect();
         for req_id in stale {
             if let Some(tx) = self.phone_access_waiters.remove(&req_id) {
-                let _ = tx.send(false);
+                tx.send(false).ok();
             }
         }
         cx.notify();
@@ -494,12 +496,12 @@ impl Core {
 
 /// Run the ColorSync helper 10 s after launch and every 30 minutes
 /// (ADR 0009). Display changes run it too.
-pub fn watch_colorsync(core: Entity<Core>, cx: &mut App) {
+pub(crate) fn watch_colorsync(core: Entity<Core>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut wait = Duration::from_secs(10);
         loop {
             cx.background_executor().timer(wait).await;
-            core.update(cx, |core, cx| core.reclaim_soon(cx));
+            core.update(cx, Core::reclaim_soon);
             wait = RECLAIM_EVERY;
         }
     })
@@ -508,7 +510,7 @@ pub fn watch_colorsync(core: Entity<Core>, cx: &mut App) {
 
 /// Once a second while this app has displays, move the system's alerts and
 /// prompts that landed on one to the user's main display.
-pub fn watch_alerts(core: Entity<Core>, cx: &mut App) {
+pub(crate) fn watch_alerts(core: Entity<Core>, cx: &mut App) {
     use futures::StreamExt;
     let (tx, mut rx): (WakeTx, _) = wake_channel();
     cx.observe(&core, move |_, _| {
@@ -575,6 +577,17 @@ pub fn watch_alerts(core: Entity<Core>, cx: &mut App) {
 /// How often the closet is looked at while no Agent Display is open.
 const CLOSET_LOOK: Duration = Duration::from_secs(5);
 
+/// A length in points as whole pixels. Display sizes are positive and far
+/// below `u32::MAX`, and `as` saturates anything else.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "display sizes in points are positive and far below u32::MAX; `as` saturates the rest"
+)]
+pub(crate) fn whole_px(points: f64) -> u32 {
+    points as u32
+}
+
 fn log_sent_home(moved: Vec<String>) {
     for alert in moved {
         log::info!(
@@ -601,7 +614,7 @@ fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
                 .await;
-            let labelling = std::time::Instant::now();
+            let labelling = Instant::now();
             let step = this.update(cx, |core, _| {
                 core.displays.get(id)?;
                 let mtm = objc2::MainThreadMarker::new()?;

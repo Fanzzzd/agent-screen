@@ -14,13 +14,13 @@ use gpui::{AsyncApp, Entity};
 use std::time::Duration;
 
 /// The setting, off without one.
-pub fn load() -> bool {
+pub(crate) fn load() -> bool {
     crate::state::store()
         .get::<Setting>()
         .is_some_and(|setting| setting.on)
 }
 
-pub fn save(on: bool) {
+pub(crate) fn save(on: bool) {
     if !crate::state::store().put(&Setting { on }) {
         log::warn!("transit: couldn't save the setting");
     }
@@ -30,7 +30,7 @@ pub fn save(on: bool) {
 /// spare, else a new one the display budget allows. None sends the window
 /// home, as when the user turned the setting off meanwhile. Each Some
 /// keeps the display until `arrived`.
-pub async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<DisplayId> {
+pub(crate) async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<DisplayId> {
     // One display: a return while another makes it waits for that one.
     loop {
         let (reuse, making) = core.update(cx, |c, _| {
@@ -90,7 +90,7 @@ pub async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<DisplayId> {
 }
 
 /// How a window `send` moved fared.
-pub enum Sent {
+pub(crate) enum Sent {
     /// It waits on the Transit Display.
     Waits,
     /// It reached the display as the user turned the setting off: it goes
@@ -101,7 +101,7 @@ pub enum Sent {
 }
 
 /// The returns `open` let through have arrived or gone home.
-pub fn arrived(core: &Entity<Core>, cx: &mut AsyncApp) {
+pub(crate) fn arrived(core: &Entity<Core>, cx: &mut AsyncApp) {
     core.update(cx, |c, cx| {
         c.displays.transit.end_arrival();
         c.sweep_ended(cx);
@@ -112,7 +112,7 @@ pub fn arrived(core: &Entity<Core>, cx: &mut AsyncApp) {
 /// Display `to`, keeping `home`, where it returns later (rule 5). It counts
 /// as waiting there only once it arrived with the setting still on, so
 /// turning the setting off meanwhile never misses it (rule 10).
-pub async fn send(
+pub(crate) async fn send(
     core: &Entity<Core>,
     to: DisplayId,
     target: WindowTarget,
@@ -208,32 +208,35 @@ static LAST_VIEWER_INPUT: std::sync::Mutex<Option<std::time::Instant>> =
 
 /// Whether the Transit Display has seen user Viewer input within
 /// `VIEWER_IN_USE_MS`, readable off-thread inside a move lane (#414).
-pub fn viewer_in_use_now() -> bool {
+pub(crate) fn viewer_in_use_now() -> bool {
     LAST_VIEWER_INPUT
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some_and(|at| {
             at.elapsed().as_millis() < u128::from(agent_screen_model::transit::VIEWER_IN_USE_MS)
         })
 }
 
 /// Clear mirrored Viewer input when the Transit Display closes (#414).
-pub fn clear_viewer_input() {
-    *LAST_VIEWER_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+pub(crate) fn clear_viewer_input() {
+    *LAST_VIEWER_INPUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// The user's input on display `id` in the Viewer: a window on the Transit
 /// Display is In Use for a while after it (rule 6).
-pub fn viewer_input(core: &mut Core, id: DisplayId) {
+pub(crate) fn viewer_input(core: &mut Core, id: DisplayId) {
     if core.displays.transit.display == Some(id) {
-        *LAST_VIEWER_INPUT.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(std::time::Instant::now());
+        *LAST_VIEWER_INPUT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
         let now = core.elapsed_ms();
         core.displays.transit.viewer_input(now);
     }
 }
 
 /// The Transit Display's label in Peek and the menu bar, with its count.
-pub fn label(count: usize) -> String {
+pub(crate) fn label(count: usize) -> String {
     tf!("Transit ({count})", "中转区（{count}）")
 }

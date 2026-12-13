@@ -35,7 +35,7 @@ fn read(path: &PathBuf) -> Option<serde_json::Value> {
 
 fn write(path: &PathBuf, value: &serde_json::Value) {
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir).ok();
     }
     if let Err(error) = std::fs::write(path, value.to_string()) {
         log::warn!("crash: {}: {error}", path.display());
@@ -44,7 +44,7 @@ fn write(path: &PathBuf, value: &serde_json::Value) {
 
 /// In the panic hook, before anything that can fail: the record of this
 /// panic, with `backtrace` as `Backtrace` prints it.
-pub fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str) {
+pub(crate) fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str) {
     let payload = info.payload();
     let message = payload
         .downcast_ref::<&str>()
@@ -72,18 +72,22 @@ pub fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str) {
     );
     let path = record_path();
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir).ok();
     }
-    let _ = std::fs::write(path, record.to_json().to_string());
+    std::fs::write(path, record.to_json().to_string()).ok();
 }
 
 /// A panic off the main thread the app lived through: it didn't quit, so
 /// the crash it offers, if any, is the one from before.
-pub fn lived_on() {
-    match PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+pub(crate) fn lived_on() {
+    match PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
         Some(earlier) => write(&record_path(), &earlier.to_json()),
         None => {
-            let _ = std::fs::remove_file(record_path());
+            std::fs::remove_file(record_path()).ok();
         }
     }
 }
@@ -109,7 +113,7 @@ fn boot_session() -> String {
         libc::sysctlbyname(
             name.as_ptr(),
             buf.as_mut_ptr().cast(),
-            &mut size,
+            &raw mut size,
             std::ptr::null_mut(),
             0,
         )
@@ -255,7 +259,7 @@ fn catch_sigterm() {
 /// and this launch's marker. A process that crashed past the panic hook
 /// lingers while macOS writes its crash report, so a marker's process that
 /// still runs gets up to 5 s to go.
-pub fn at_launch() {
+pub(crate) fn at_launch() {
     let own = std::process::id();
     let record = read(&record_path()).and_then(|v| Record::from_json(&v));
     let boot = boot_session();
@@ -282,7 +286,7 @@ pub fn at_launch() {
     let launch = model::at_launch(record, marker.as_ref(), own, alive, now_ms());
     if launch.drop_record {
         log::info!("crash: the card showed the last crash at an earlier launch; dropped");
-        let _ = std::fs::remove_file(record_path());
+        std::fs::remove_file(record_path()).ok();
     }
     if let Some(record) = &launch.show {
         log::info!(
@@ -304,17 +308,24 @@ pub fn at_launch() {
         .to_json(),
     );
     catch_sigterm();
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = launch.show;
+    *PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = launch.show;
 }
 
 /// The crash the card offers.
-pub fn pending() -> Option<Record> {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub(crate) fn pending() -> Option<Record> {
+    PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// The card showed the crash: a launch after this one drops it.
-pub fn mark_shown() {
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn mark_shown() {
+    let mut pending = PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(record) = pending.as_mut().filter(|r| !r.shown) {
         record.shown = true;
         write(&record_path(), &record.to_json());
@@ -322,27 +333,30 @@ pub fn mark_shown() {
 }
 
 /// Report… or Dismiss: the record goes.
-pub fn resolve() {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let _ = std::fs::remove_file(record_path());
+pub(crate) fn resolve() {
+    PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    std::fs::remove_file(record_path()).ok();
 }
 
 /// A clean quit: the next launch finds no marker. Another launch's marker
 /// stays.
-pub fn clean_quit() {
+pub(crate) fn clean_quit() {
     let path = marker_path();
     let own = read(&path)
         .and_then(|v| Marker::from_json(&v))
         .is_some_and(|m| m.pid == std::process::id());
     if own {
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).ok();
     }
 }
 
 /// The crash as the Bug Report Card's report: version, diagnostics and
 /// the record, redacted as `report_issue` redacts. Runs `id` and `scutil`
 /// (`reports::who`), so call it off the main thread.
-pub fn filing(record: &Record, aerospace: bool) -> agent_screen_model::report::Filing {
+pub(crate) fn filing(record: &Record, aerospace: bool) -> agent_screen_model::report::Filing {
     use agent_screen_model::report::{self as report_model, Facts, Filing, Redactor};
     let build = agent_screen_mcp::diagnostics::build_identity(env!("CARGO_PKG_VERSION"));
     // The running build's revision says nothing of an older crashed one.

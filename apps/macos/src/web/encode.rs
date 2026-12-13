@@ -27,6 +27,7 @@ pub(super) enum Source {
 /// Encode `source` as a JPEG on a blocking worker, never on the main thread.
 pub(super) async fn encode_off_main(source: Source) -> Result<Vec<u8>, String> {
     tokio::task::spawn_blocking(move || {
+        // SAFETY: pthread_main_np has no preconditions.
         if unsafe { pthread_main_np() } == 1 {
             MAIN_THREAD_ENCODES.fetch_add(1, Ordering::Relaxed);
             debug_assert!(false, "web preview encoded on main thread");
@@ -37,7 +38,7 @@ pub(super) async fn encode_off_main(source: Source) -> Result<Vec<u8>, String> {
             }
             Source::Display { display, pixels } => screenshot::display(
                 display,
-                (pixels.0 as f64, pixels.1 as f64),
+                (f64::from(pixels.0), f64::from(pixels.1)),
                 Format::Jpeg,
                 None,
             )?,

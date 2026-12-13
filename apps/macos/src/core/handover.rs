@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 impl Core {
     /// The user's windows go home as the agent stops using display `id`
-    /// (#161), one at a time, as window_access return sends them, each
+    /// (#161), one at a time, as `window_access` return sends them, each
     /// given back right before its move. With the Transit Display's setting
     /// on, they wait there instead (ADR 0031). Only a window still on the
     /// display moves: one that already left, as one its app put back on the
@@ -181,7 +181,11 @@ impl Core {
                     .and_then(|r| r.home.as_ref());
                 dest(true, ReturnCause::SessionStopped, home, true) == Dest::Transit
             });
-        let from_label = self.displays.get(id).map(|d| d.label()).unwrap_or_default();
+        let from_label = self
+            .displays
+            .get(id)
+            .map(agent_screen_model::model::Display::label)
+            .unwrap_or_default();
         // After this update: sending a window home updates Core too.
         cx.spawn(async move |this, cx| {
             let Some(core) = this.upgrade() else {
@@ -238,24 +242,24 @@ impl Core {
                 {
                     match crate::transit::send(&core, to, target, home, &from_label, cx).await {
                         crate::transit::Sent::Waits => {
-                            let _ = this.update(cx, |core, _| {
+                            this.update(cx, |core, _| {
                                 core.end_returning_handover(id, from_lifetime, window);
-                            });
+                            }).ok();
                             log::info!("display {id}: window {window} waits on the Transit Display as the display ended");
                             continue;
                         }
                         crate::transit::Sent::Home(back) => {
                             let Some(task) = super::hooks::send_home(target, to, Some(*back), cx)
                             else {
-                                let _ = this.update(cx, |core, _| {
+                                this.update(cx, |core, _| {
                                     core.end_returning_handover(id, from_lifetime, window);
-                                });
+                                }).ok();
                                 return;
                             };
                             let home = task.await;
-                            let _ = this.update(cx, |core, _| {
+                            this.update(cx, |core, _| {
                                 core.end_returning_handover(id, from_lifetime, window);
-                            });
+                            }).ok();
                             log::info!("display {id}: window {window} went home from the Transit Display as its setting went off: {home}");
                             continue;
                         }
@@ -264,15 +268,15 @@ impl Core {
                 }
                 let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), cx)
                 else {
-                    let _ = this.update(cx, |core, _| {
+                    this.update(cx, |core, _| {
                         core.end_returning_handover(id, from_lifetime, window);
-                    });
+                    }).ok();
                     return;
                 };
                 let left = task.await;
-                let _ = this.update(cx, |core, _| {
+                this.update(cx, |core, _| {
                     core.end_returning_handover(id, from_lifetime, window);
-                });
+                }).ok();
                 if left {
                     log::info!("display {id}: window {window} went back to the user as the display ended");
                 } else {
@@ -282,12 +286,12 @@ impl Core {
             if transit.is_some() {
                 crate::transit::arrived(&core, cx);
             }
-            let _ = this.update(cx, |core, cx| core.sweep_ended(cx));
+            this.update(cx, Self::sweep_ended).ok();
         })
         .detach();
     }
 
-    pub fn begin_returning_handover(
+    pub(crate) fn begin_returning_handover(
         &mut self,
         display: DisplayId,
         lifetime: u64,
@@ -299,7 +303,12 @@ impl Core {
             .or_insert(0) += 1;
     }
 
-    pub fn end_returning_handover(&mut self, display: DisplayId, lifetime: u64, window: WindowId) {
+    pub(crate) fn end_returning_handover(
+        &mut self,
+        display: DisplayId,
+        lifetime: u64,
+        window: WindowId,
+    ) {
         if let Some(count) = self
             .returning_handovers
             .get_mut(&(display, lifetime, window))
@@ -313,7 +322,7 @@ impl Core {
         }
     }
 
-    pub fn is_returning_handover(
+    pub(crate) fn is_returning_handover(
         &self,
         display: DisplayId,
         lifetime: u64,
@@ -326,7 +335,7 @@ impl Core {
     /// Claim the active Window Request / Auto-wait / Window Turn slot on `id`,
     /// atomically replacing any earlier card or Auto wait on that display so
     /// two actionable requests never coexist (#414).
-    pub fn begin_window_request(&mut self, id: DisplayId) -> u64 {
+    pub(crate) fn begin_window_request(&mut self, id: DisplayId) -> u64 {
         self.next_window_request_seq += 1;
         let seq = self.next_window_request_seq;
         self.window_request_seq.insert(id, seq);
@@ -342,7 +351,7 @@ impl Core {
 
     /// Atomic mirror of `window_request_seq[id]` for off-thread move-lane
     /// validation so a superseded request cannot perform native placement (#414).
-    pub fn window_request_atomic(
+    pub(crate) fn window_request_atomic(
         &mut self,
         id: DisplayId,
     ) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
@@ -354,7 +363,7 @@ impl Core {
     }
 
     /// Whether `seq` is still the latest Window Request / Auto-wait owner on `id`.
-    pub fn is_current_window_request(&self, id: DisplayId, seq: u64) -> bool {
+    pub(crate) fn is_current_window_request(&self, id: DisplayId, seq: u64) -> bool {
         self.window_request_seq.get(&id) == Some(&seq)
     }
 
@@ -362,7 +371,7 @@ impl Core {
     /// on display `id`. When `expected_seq` is `Some`, fails with `None` if a
     /// newer Window Request or wait superseded `expected_seq`; otherwise claims
     /// a new sequence token (#414).
-    pub fn wait_for_window(
+    pub(crate) fn wait_for_window(
         &mut self,
         id: DisplayId,
         window: agent_screen_model::request::NamedWindow,
@@ -387,7 +396,7 @@ impl Core {
     }
 
     /// The wait `serial` on display `id` ended.
-    pub fn end_window_wait(&mut self, id: DisplayId, serial: u64, cx: &mut Context<Self>) {
+    pub(crate) fn end_window_wait(&mut self, id: DisplayId, serial: u64, cx: &mut Context<Self>) {
         if self
             .window_waits
             .get(&id)
@@ -402,16 +411,16 @@ impl Core {
     /// moving the window (#414). Returns `true` only if that exact wait was
     /// still present and unanswered, so a `Keep`/`HandOver` answer or wait
     /// replacement that landed earlier is still observed by the caller.
-    pub fn take_unanswered_window_wait(
+    pub(crate) fn take_unanswered_window_wait(
         &mut self,
         id: DisplayId,
         serial: u64,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self
+        if self
             .window_waits
             .get(&id)
-            .is_some_and(|w| w.serial == serial)
+            .is_none_or(|w| w.serial != serial)
         {
             return false;
         }
@@ -424,7 +433,7 @@ impl Core {
     /// `Some`, refuses a stale button click from a replaced wait (#414).
     /// Marks `Keep` synchronously so Auto cannot take the window during an
     /// in-flight activity read.
-    pub fn answer_window_wait(
+    pub(crate) fn answer_window_wait(
         &mut self,
         id: DisplayId,
         expected_serial: Option<u64>,
@@ -453,7 +462,7 @@ impl Core {
     /// The user answers display `id`'s request of `kind`, from the card, a
     /// notification or the conversation. The model decides what ends; this
     /// applies what it needs from the platform.
-    pub fn answer(
+    pub(crate) fn answer(
         &mut self,
         id: DisplayId,
         kind: Kind,

@@ -6,13 +6,13 @@
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-pub struct TryOnce<T> {
+pub(crate) struct TryOnce<T> {
     made: OnceLock<T>,
     making: Mutex<()>,
 }
 
 impl<T> TryOnce<T> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             made: OnceLock::new(),
             making: Mutex::new(()),
@@ -20,22 +20,25 @@ impl<T> TryOnce<T> {
     }
 
     /// The made value, if one is.
-    pub fn get(&self) -> Option<&T> {
+    pub(crate) fn get(&self) -> Option<&T> {
         self.made.get()
     }
 
     /// The made value, making it with `make` if none is yet. A `make` that
     /// gives nothing leaves nothing kept.
-    pub fn get_or_try(&self, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+    pub(crate) fn get_or_try(&self, make: impl FnOnce() -> Option<T>) -> Option<&T> {
         if let Some(made) = self.made.get() {
             return Some(made);
         }
-        let _making = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        let _making = self
+            .making
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(made) = self.made.get() {
             return Some(made);
         }
         let made = make()?;
-        let _ = self.made.set(made);
+        self.made.set(made).ok();
         self.made.get()
     }
 }
@@ -45,7 +48,7 @@ impl<T> TryOnce<T> {
 /// up to its timeout; an attempt still running then stays in flight, and
 /// what it makes waits for the next caller instead of a second attempt
 /// starting beside it. A failed attempt lets the next caller start one.
-pub struct InFlight<T> {
+pub(crate) struct InFlight<T> {
     slot: Mutex<Slot<T>>,
     done: Condvar,
 }
@@ -57,12 +60,16 @@ enum Slot<T> {
 }
 
 /// The running attempt's way to hand back what it made.
-pub struct Report<T: 'static>(&'static InFlight<T>);
+pub(crate) struct Report<T: 'static>(&'static InFlight<T>);
 
 impl<T> Report<T> {
     /// The attempt is over: `made` waits for a caller, or nothing did.
-    pub fn made(self, made: Option<T>) {
-        let mut slot = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn made(self, made: Option<T>) {
+        let mut slot = self
+            .0
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = match made {
             Some(made) => Slot::Made(made),
             None => Slot::Idle,
@@ -72,7 +79,7 @@ impl<T> Report<T> {
 }
 
 impl<T> InFlight<T> {
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             slot: Mutex::new(Slot::Idle),
             done: Condvar::new(),
@@ -82,28 +89,37 @@ impl<T> InFlight<T> {
     /// What an attempt made, starting one with `start` if none runs.
     /// `start` hands the `Report` to the attempt's thread, and is false if
     /// it couldn't start it. Waits up to `timeout` for the attempt.
-    pub fn get(
+    pub(crate) fn get(
         &'static self,
         timeout: Duration,
         start: impl FnOnce(Report<T>) -> bool,
     ) -> Option<T> {
-        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*slot, Slot::Idle) {
             *slot = Slot::Running;
             drop(slot);
             if !start(Report(self)) {
-                let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slot = self
+                    .slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if matches!(*slot, Slot::Running) {
                     *slot = Slot::Idle;
                 }
                 return None;
             }
-            slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         let (mut slot, _) = self
             .done
             .wait_timeout_while(slot, timeout, |s| matches!(s, Slot::Running))
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match std::mem::replace(&mut *slot, Slot::Idle) {
             Slot::Made(made) => Some(made),
             Slot::Running => {
@@ -147,7 +163,7 @@ mod tests {
         let slow = move |report: Report<u32>| {
             runs.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || {
-                let _ = gate.recv();
+                gate.recv().ok();
                 report.made(Some(7));
             });
             true
@@ -201,7 +217,7 @@ mod tests {
                 scope.spawn(|| {
                     once.get_or_try(|| {
                         tries.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        std::thread::sleep(Duration::from_millis(5));
                         Some(1)
                     })
                 });

@@ -11,7 +11,7 @@ use agent_screen_store::{FileSealer, Sealer, Store};
 use std::sync::OnceLock;
 
 /// This instance's store.
-pub fn store() -> &'static Store {
+pub(crate) fn store() -> &'static Store {
     static STORE: OnceLock<Store> = OnceLock::new();
     STORE.get_or_init(|| {
         let dir = agent_screen_mcp::endpoint::state_dir();
@@ -22,7 +22,7 @@ pub fn store() -> &'static Store {
 
 /// Which sealer keeps this instance's seal key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SealerKind {
+pub(crate) enum SealerKind {
     /// `seal.key` in the state folder: debug and unsigned builds.
     File,
     /// The login keychain: a release signed by a team.
@@ -30,10 +30,10 @@ pub enum SealerKind {
 }
 
 impl SealerKind {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
-            SealerKind::File => "file",
-            SealerKind::Keychain => "keychain",
+            Self::File => "file",
+            Self::Keychain => "keychain",
         }
     }
 }
@@ -43,12 +43,12 @@ impl SealerKind {
 /// team signed, keeps its key in a file and never calls Security.framework;
 /// a signed release keeps it in the login keychain, and rejects a file
 /// key's seals.
-pub fn sealer() -> &'static dyn Sealer {
+pub(crate) fn sealer() -> &'static dyn Sealer {
     static SEALER: OnceLock<Box<dyn Sealer>> = OnceLock::new();
     SEALER.get_or_init(make_sealer).as_ref()
 }
 
-pub fn sealer_kind() -> SealerKind {
+pub(crate) fn sealer_kind() -> SealerKind {
     if signing_team().is_some() {
         SealerKind::Keychain
     } else {
@@ -59,10 +59,10 @@ pub fn sealer_kind() -> SealerKind {
 /// The team that signed this release, which its keychain item must name;
 /// None in a debug build, which never asks Security.framework.
 fn signing_team() -> Option<&'static str> {
+    static TEAM: OnceLock<Option<String>> = OnceLock::new();
     if cfg!(debug_assertions) {
         return None;
     }
-    static TEAM: OnceLock<Option<String>> = OnceLock::new();
     TEAM.get_or_init(crate::mac::keychain::team_id).as_deref()
 }
 
@@ -92,11 +92,11 @@ fn make_sealer() -> Box<dyn Sealer> {
 /// `AgentScreen state dump [--instance <name>]`: every record of the
 /// instance's and the Mac's databases, with their health, as JSON. Reads
 /// only: a database that isn't there stays so.
-pub fn dump_command(args: &[String]) -> i32 {
+pub(crate) fn dump_command(args: &[String]) -> i32 {
     let instance = match dump_instance(args, agent_screen_mcp::endpoint::instance()) {
         Ok(instance) => instance,
         Err(message) => {
-            eprintln!("{message}");
+            cli_err!("{message}\n");
             return 2;
         }
     };
@@ -104,11 +104,11 @@ pub fn dump_command(args: &[String]) -> i32 {
     let dump = Store::open(&dir, instance.as_deref()).dump();
     match serde_json::to_string_pretty(&dump.to_json()) {
         Ok(text) => {
-            println!("{text}");
+            cli_out!("{text}\n");
             0
         }
         Err(error) => {
-            eprintln!("{error}");
+            cli_err!("{error}\n");
             1
         }
     }
@@ -146,7 +146,7 @@ mod tests {
     use super::dump_instance;
 
     fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+        list.iter().map(ToString::to_string).collect()
     }
 
     #[test]
