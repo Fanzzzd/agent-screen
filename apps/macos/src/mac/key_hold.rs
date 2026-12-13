@@ -11,23 +11,34 @@
 //! ups keep the app's key state paired. The menu guard's yielding hold
 //! makes no window key: its input goes on to the app's focused window as
 //! it is, and ends `BACKSTOP` after the user's first input at the latest.
+//!
+//! For a while after an agent's input to an app in the background, the tap
+//! also looks for that app coming to the front (`activation_hold`): from
+//! then, the user's input for it, or for the app they had in front, is
+//! held until `launch_front`'s give-back ends, then sent on.
+
+mod activation;
+mod tap;
 
 use crate::model::WindowTarget;
+use activation::start_on_activation;
+pub(crate) use activation::{arm, give_back_ended};
+use agent_screen_model::activation_hold;
 use agent_screen_model::hold_takeover::{
     self, BACKSTOP, CARRIED_END_AFTER, Carried, Current, Replay, Start, yielding_destination,
 };
 use agent_screen_model::key_hold::{
     Destination, End, KeyHold, Kind, MAX_HOLD_MS, Seen, Verdict, destination, sent_on_discard,
 };
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
+use objc2_core_foundation::{CFMachPort, CFRetained};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField, CGEventTapLocation, CGEventTapProxy, CGEventType,
 };
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tap::{install, install_annotated, kind_of};
 
 /// Marks the keys this module sends on: "ASKH".
 pub const TAG: i64 = 0x4153_4b48;
@@ -70,6 +81,11 @@ enum State {
         /// A yielding hold's `BACKSTOP` timer runs, from the user's first
         /// input.
         backstop: bool,
+        /// The app that came to the front after an agent's input to it,
+        /// for a hold the tap started (`activation_hold`). Its events are
+        /// told apart by WindowServer's front process, which macOS
+        /// reports to the app late.
+        came: Option<i32>,
     },
     /// Queue fresh input only behind events still in flight.
     Draining {
@@ -79,6 +95,7 @@ enum State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Idle);
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// How many key downs, presses and modifier taps of the user's any hold
@@ -114,6 +131,11 @@ struct Tap(CFRetained<CFMachPort>);
 unsafe impl Send for Tap {}
 unsafe impl Sync for Tap {}
 static TAP: OnceLock<Option<Tap>> = OnceLock::new();
+/// A second tap, after WindowServer named each event's target process,
+/// for the holds of `activation`: an app's coming to the front shows
+/// there before `server_front` says so, and a key down the HID tap saw
+/// bound for the user's app could still reach the app that came.
+static ANNOTATED: OnceLock<Option<Tap>> = OnceLock::new();
 
 /// What a hold holds (`Hold::status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,6 +339,7 @@ fn begin(
             asked,
             yielding,
             backstop: false,
+            came: None,
         };
         if let Some(why) = end_now {
             // The user pressed during the hold taken over: end this one
@@ -357,7 +380,7 @@ fn end_after(id: u64, wait: Duration, why: End) -> bool {
 /// until `MAX_HOLD_MS` from the hold's start, blocking meanwhile. False
 /// when the hold had ended already, or another call ended it first.
 pub fn finish(id: u64, why: End) -> bool {
-    let (user, app) = {
+    let (user, app, came) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         match &mut *state {
             // The menu guard's hold took nothing: there is no window to
@@ -370,9 +393,7 @@ pub fn finish(id: u64, why: End) -> bool {
             } if *current == id && hold.holds_nothing() => {
                 hold.release(why);
                 *state = State::Idle;
-                if let Some(Some(tap)) = TAP.get() {
-                    CGEvent::tap_enable(&tap.0, false);
-                }
+                settle_tap(&state);
                 return true;
             }
             State::Holding {
@@ -380,19 +401,31 @@ pub fn finish(id: u64, why: End) -> bool {
                 user,
                 started,
                 hold,
+                came,
                 ..
-            } if *current == id => (user.map(|u| (u, *started)), hold.app()),
+            } if *current == id => (user.map(|u| (u, *started)), hold.app(), *came),
             _ => return false,
         }
     };
-    let focused_on_agent_display = || {
-        super::ax::focused_window_id(app).and_then(|w| {
+    let focused_on_agent_display_of = |pid: i32| {
+        super::ax::focused_window_id(pid).and_then(|w| {
             super::windows::find(w).map(|w| super::input::on_agent_display_at(w.bounds))
         })
     };
+    let focused_on_agent_display = || focused_on_agent_display_of(app);
     // Input keeps being held meanwhile.
-    let to = match user {
-        Some((user, started)) => {
+    let to = match (came, user) {
+        // The give-back made the user's window key, or the app stays in
+        // front: no window to make key here.
+        (Some(came), _) => {
+            let front = super::input::server_front();
+            let to = activation_hold::destination(front, came, focused_on_agent_display_of(front));
+            log::info!(
+                "key hold: hold {id} for pid {came}'s coming to the front ends ({why:?}) with pid {front} in front; input {to:?}"
+            );
+            to
+        }
+        (None, Some((user, started))) => {
             let user_key = make_key(user, started + Duration::from_millis(MAX_HOLD_MS));
             let key_on_agent_display = match user_key {
                 true => Some(false),
@@ -403,7 +436,7 @@ pub fn finish(id: u64, why: End) -> bool {
         }
         // A yielding hold never moves the focus. The deadline must
         // also work while the guard is stuck in a window lookup.
-        None => yielding_destination(
+        (None, None) => yielding_destination(
             why,
             super::menu_guard::menu_listed(),
             focused_on_agent_display,
@@ -433,10 +466,13 @@ pub fn finish(id: u64, why: End) -> bool {
             until: Instant::now() + DRAIN,
             replay: Replay::new(mark, count),
         };
+        // An app's coming to the front was held by the annotated tap: the
+        // HID tap queues fresh input behind the replay.
+        if let Some(Some(tap)) = TAP.get() {
+            CGEvent::tap_enable(&tap.0, true);
+        }
     }
-    if !drain && let Some(Some(tap)) = TAP.get() {
-        CGEvent::tap_enable(&tap.0, false);
-    }
+    settle_tap(&state);
     drop(state);
     if drain {
         end_drain_later();
@@ -512,117 +548,138 @@ fn end_drain() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if matches!(*state, State::Draining { until, .. } if Instant::now() >= until) {
         *state = State::Idle;
-        if let Some(Some(tap)) = TAP.get() {
-            CGEvent::tap_enable(&tap.0, false);
-        }
+        settle_tap(&state);
     }
 }
 
-/// The tap, on a thread of its own, disabled until a hold starts.
-fn install() -> Option<Tap> {
-    let mask = [
-        CGEventType::KeyDown,
-        CGEventType::KeyUp,
-        CGEventType::FlagsChanged,
-        CGEventType::LeftMouseDown,
-        CGEventType::LeftMouseUp,
-        CGEventType::LeftMouseDragged,
-        CGEventType::RightMouseDown,
-        CGEventType::RightMouseUp,
-        CGEventType::RightMouseDragged,
-        CGEventType::OtherMouseDown,
-        CGEventType::OtherMouseUp,
-        CGEventType::OtherMouseDragged,
-    ]
-    .iter()
-    .fold(0_u64, |mask, kind| mask | (1_u64 << kind.0));
-    let (ready, made) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("key-hold".into())
-        .spawn(move || {
-            let tap = unsafe {
-                CGEvent::tap_create(
-                    CGEventTapLocation::HIDEventTap,
-                    CGEventTapPlacement::HeadInsertEventTap,
-                    CGEventTapOptions::Default,
-                    mask,
-                    Some(seen),
-                    std::ptr::null_mut(),
-                )
-            };
-            let Some(tap) = tap else {
-                let _ = ready.send(None);
-                return;
-            };
-            let (Some(source), Some(run_loop)) = (
-                CFMachPort::new_run_loop_source(None, Some(&tap), 0),
-                CFRunLoop::current(),
-            ) else {
-                let _ = ready.send(None);
-                return;
-            };
-            run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
-            CGEvent::tap_enable(&tap, false);
-            let _ = ready.send(Some(Tap(tap)));
-            CFRunLoop::run();
-        });
-    if spawned.is_err() {
-        return None;
+/// Turn the tap off unless a hold or a drain goes on, or an app is armed
+/// (`activation_hold`): an idle tap still costs every event a trip
+/// through it.
+fn settle_tap(state: &State) {
+    let came = matches!(state, State::Holding { came: Some(_), .. });
+    let hid = !matches!(state, State::Idle) && !came;
+    if !hid && let Some(Some(tap)) = TAP.get() {
+        CGEvent::tap_enable(&tap.0, false);
     }
-    let tap = made.recv_timeout(Duration::from_secs(1)).ok().flatten();
-    if tap.is_none() {
-        log::warn!("key hold: no tap; keys typed during a launch go as they are");
+    let annotated = came || lock(&activation::WATCH).live(Instant::now());
+    if !annotated && let Some(Some(tap)) = ANNOTATED.get() {
+        CGEvent::tap_enable(&tap.0, false);
     }
-    tap
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Runs on the tap's thread.
+/// Turn a tap macOS turned off back on, if it still has a hold to mind:
+/// the annotated tap an app's coming to the front, the HID one the rest.
+fn reenable(annotated: bool) {
+    let state = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let came = matches!(*state, State::Holding { came: Some(_), .. });
+    let (on, tap) = if annotated {
+        (
+            came || lock(&activation::WATCH).live(Instant::now()),
+            &ANNOTATED,
+        )
+    } else {
+        (!matches!(*state, State::Idle) && !came, &TAP)
+    };
+    if on && let Some(Some(tap)) = tap.get() {
+        CGEvent::tap_enable(&tap.0, true);
+    }
+}
+
+/// A key up whose key down reached `app`, the user's app, follows it there
+/// now, so no key stays down in it.
+fn send_release(release: &CGEvent, id: u64, app: i32) {
+    CGEvent::set_integer_value_field(
+        Some(release),
+        CGEventField::EventSourceUserData,
+        replay_tag(id),
+    );
+    CGEvent::post_to_pid(app, Some(release));
+}
+
+/// Send the user's fresh event `cg` behind the held keys, which went out
+/// before it, tagged as `replay`'s. False when it can't be copied: it then goes
+/// as it is. The observer ignores the replay tag so delayed replays never
+/// count as fresh input: this records the event first.
+fn queue_behind(cg: &CGEvent, kind: CGEventType, replay: &mut Replay) -> bool {
+    let Some(copy) = CGEvent::new_copy(Some(cg)) else {
+        return false;
+    };
+    let button_number =
+        CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
+    let timestamp = CGEvent::timestamp(Some(cg));
+    super::real_input::user_event_at(kind, button_number, timestamp);
+    CGEvent::set_integer_value_field(
+        Some(&copy),
+        CGEventField::EventSourceUserData,
+        replay.queued(),
+    );
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&copy));
+    true
+}
+
+/// Whether Agent Screen sent the event: a replay or a loan's, by its tag.
+/// The annotated tap sees the agents' input posted to an app's process
+/// too, which carries no tag: Agent Screen is its source.
+fn is_ours(cg: &CGEvent, mark: i64, annotated: bool) -> bool {
+    super::real_input::is_agent_screen_tag(mark)
+        || (annotated
+            && CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUnixProcessID)
+                == i64::from(std::process::id()))
+}
+
 unsafe extern "C-unwind" fn seen(
     _proxy: CGEventTapProxy,
     kind: CGEventType,
     event: NonNull<CGEvent>,
-    _context: *mut std::ffi::c_void,
+    context: *mut std::ffi::c_void,
 ) -> *mut CGEvent {
+    let annotated = !context.is_null();
     if matches!(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        let holding = !matches!(
-            *STATE.lock().unwrap_or_else(|e| e.into_inner()),
-            State::Idle
-        );
-        if holding && let Some(Some(tap)) = TAP.get() {
-            CGEvent::tap_enable(&tap.0, true);
-        }
+        reenable(annotated);
         return event.as_ptr();
     }
     let cg = unsafe { event.as_ref() };
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
-    let ours = super::real_input::is_agent_screen_tag(mark);
+    let ours = is_ours(cg, mark, annotated);
+    // Where WindowServer sends the event, read after it decided.
+    let target = || {
+        i32::try_from(CGEvent::integer_value_field(
+            Some(cg),
+            CGEventField::EventTargetUnixProcessID,
+        ))
+        .unwrap_or(0)
+    };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if annotated && matches!(*state, State::Idle) && !ours {
+        start_on_activation(&mut state, kind_of(kind, cg).0, target());
+    }
+    // Each tap minds its own holds: the annotated one an app's coming to
+    // the front, the HID one the rest.
+    let came = matches!(*state, State::Holding { came: Some(_), .. });
+    if annotated != came {
+        return event.as_ptr();
+    }
     match &mut *state {
         State::Idle => event.as_ptr(),
         State::Draining { until, replay } => {
             if Instant::now() >= *until || !replay.defer(mark, ours) {
                 return event.as_ptr();
             }
-            // Behind the held keys, which went out before it. The observer
-            // ignores our replay tag so delayed replays never count as fresh
-            // input; record this fresh user event now before re-tagging it.
-            let Some(copy) = CGEvent::new_copy(Some(cg)) else {
-                return event.as_ptr();
-            };
-            let button_number =
-                CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
-            let timestamp = CGEvent::timestamp(Some(cg));
-            super::real_input::user_event_at(kind, button_number, timestamp);
-            CGEvent::set_integer_value_field(
-                Some(&copy),
-                CGEventField::EventSourceUserData,
-                replay.queued(),
-            );
-            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&copy));
-            std::ptr::null_mut()
+            if queue_behind(cg, kind, replay) {
+                std::ptr::null_mut()
+            } else {
+                event.as_ptr()
+            }
         }
         // The Stop chord while the mode acts: this tap would keep it from
         // the hot key, so it stops here, as in the armed hold.
@@ -650,19 +707,32 @@ unsafe extern "C-unwind" fn seen(
             asked,
             yielding,
             backstop,
+            came,
             ..
         } => {
             let Some(copy) = CGEvent::new_copy(Some(cg)) else {
                 return event.as_ptr();
             };
             let (kind, code) = kind_of(kind, cg);
+            // macOS reports an app's coming to the front late: WindowServer
+            // says where the event goes.
+            let front = match came {
+                Some(_) => target(),
+                None => super::input::front().unwrap_or(0),
+            };
             let seen = Seen {
-                front: super::input::front().unwrap_or(0),
+                front,
                 kind,
                 code,
                 ours,
             };
-            let verdict = hold.see(seen, Held(copy)).0;
+            let (verdict, back) = hold.see(seen, Held(copy));
+            if verdict == Verdict::ToApp {
+                if let Some(Held(release)) = back {
+                    send_release(&release, *id, hold.app());
+                }
+                return std::ptr::null_mut();
+            }
             if verdict != Verdict::Pass && hold_takeover::is_user_input(kind) {
                 USER_INPUT.fetch_add(1, Ordering::SeqCst);
                 // Bound the user's keys without the menu guard's thread.
@@ -674,7 +744,7 @@ unsafe extern "C-unwind" fn seen(
                 }
             }
             let why = match verdict {
-                Verdict::Pass => return event.as_ptr(),
+                Verdict::Pass | Verdict::ToApp => return event.as_ptr(),
                 Verdict::Hold if kind != Kind::MouseDown => {
                     super::real_input::note_user_input();
                     return std::ptr::null_mut();
@@ -701,32 +771,5 @@ unsafe extern "C-unwind" fn seen(
             }
             std::ptr::null_mut()
         }
-    }
-}
-
-/// What the hold sees of a tapped event: its kind, and its key code or
-/// mouse button.
-fn kind_of(kind: CGEventType, cg: &CGEvent) -> (Kind, i64) {
-    let field = |f| CGEvent::integer_value_field(Some(cg), f);
-    match kind {
-        CGEventType::KeyDown => (Kind::KeyDown, field(CGEventField::KeyboardEventKeycode)),
-        CGEventType::KeyUp => (Kind::KeyUp, field(CGEventField::KeyboardEventKeycode)),
-        CGEventType::FlagsChanged if CGEvent::flags(Some(cg)).0 & MODIFIER_FLAGS == 0 => {
-            (Kind::ModifiersUp, field(CGEventField::KeyboardEventKeycode))
-        }
-        CGEventType::FlagsChanged => (Kind::Modifiers, field(CGEventField::KeyboardEventKeycode)),
-        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
-            (Kind::MouseDown, field(CGEventField::MouseEventButtonNumber))
-        }
-        CGEventType::LeftMouseUp | CGEventType::RightMouseUp | CGEventType::OtherMouseUp => {
-            (Kind::MouseUp, field(CGEventField::MouseEventButtonNumber))
-        }
-        CGEventType::LeftMouseDragged
-        | CGEventType::RightMouseDragged
-        | CGEventType::OtherMouseDragged => (
-            Kind::MouseDragged,
-            field(CGEventField::MouseEventButtonNumber),
-        ),
-        _ => (Kind::Other, 0),
     }
 }

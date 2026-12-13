@@ -150,6 +150,8 @@ fn start(pid: i32, previous: Option<i32>, mut why: Why, since: Instant, now: Ins
         if let Some(kept) = kept {
             wait_for_give_back(pid, kept);
         }
+        // No give-back: the user's input held for it goes on now.
+        std::thread::spawn(move || super::key_hold::give_back_ended(pid));
         return;
     };
     {
@@ -216,6 +218,9 @@ fn start(pid: i32, previous: Option<i32>, mut why: Why, since: Instant, now: Ins
             }
             GiveBackEnd::Kept
         };
+        // The user's input held while `pid` stood in front goes on, to the
+        // window the give-back made key, or to `pid` if it stays.
+        super::key_hold::give_back_ended(pid);
         let waiting = {
             let mut giving = lock(&GIVING);
             let at = giving.iter().position(|(p, _)| *p == pid);
@@ -245,7 +250,9 @@ enum Why {
 }
 
 /// The agent's key, click or element action is about to reach `pid`: an
-/// activation of `pid` in the next `INPUT_AFTER` may be that input's doing.
+/// activation of `pid` in the next `INPUT_AFTER` may be that input's doing,
+/// and the user's input meanwhile waits for its give-back
+/// (`key_hold::arm`).
 /// Lists the windows there are first when the last list is `INPUT_AFTER`
 /// old, so a window the input opens shows as new. The list asks
 /// WindowServer: call it off the main thread.
@@ -256,6 +263,16 @@ pub(crate) fn note_input(pid: i32) {
     let needs = lock(&INPUTS).needs_list(pid, now);
     let list = needs.then(|| Arc::new(super::cg::all_ids()));
     lock(&INPUTS).note(pid, now, list);
+    // Should the input bring `pid` to the front, the user's keys wait for
+    // the give-back instead of reaching it. The agents' browser instance
+    // has a give-back of its own, which doesn't end the hold. So has a
+    // launch of `pid`: it starts once macOS reports the activation, which
+    // can come after the hold's time limit, and the hold must not outlast
+    // or race it.
+    let launching = lock(&GUARDS).since(pid, now).is_some();
+    if !launching && !super::devtools::is_agents(pid) {
+        super::key_hold::arm(pid);
+    }
 }
 
 /// The agent's input an activation of `pid` at `at` may be the doing of,

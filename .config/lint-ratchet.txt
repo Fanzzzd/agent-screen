@@ -988,7 +988,7 @@
 3 clippy::let_underscore_must_use apps/macos/src/mac/hang.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/ime/mod.rs
 2 clippy::let_underscore_must_use apps/macos/src/mac/input/forwarder.rs
-6 clippy::let_underscore_must_use apps/macos/src/mac/key_hold.rs
+3 clippy::let_underscore_must_use apps/macos/src/mac/key_hold.rs
 5 clippy::let_underscore_must_use apps/macos/src/mac/mux.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/native/appearance.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/native/mod.rs
@@ -1650,7 +1650,7 @@
 11 clippy::redundant_closure_for_method_calls apps/macos/src/mac/input/forwarder.rs
 7 clippy::redundant_closure_for_method_calls apps/macos/src/mac/input/probe.rs
 2 clippy::redundant_closure_for_method_calls apps/macos/src/mac/input/routing.rs
-10 clippy::redundant_closure_for_method_calls apps/macos/src/mac/key_hold.rs
+9 clippy::redundant_closure_for_method_calls apps/macos/src/mac/key_hold.rs
 1 clippy::redundant_closure_for_method_calls apps/macos/src/mac/keychain.rs
 2 clippy::redundant_closure_for_method_calls apps/macos/src/mac/menubar.rs
 3 clippy::redundant_closure_for_method_calls apps/macos/src/mac/native/mod.rs
@@ -2149,7 +2149,7 @@
 1 clippy::undocumented_unsafe_blocks apps/macos/src/mac/input/mouse.rs
 4 clippy::undocumented_unsafe_blocks apps/macos/src/mac/input/stamping.rs
 1 clippy::undocumented_unsafe_blocks apps/macos/src/mac/input/worker.rs
-6 clippy::undocumented_unsafe_blocks apps/macos/src/mac/key_hold.rs
+4 clippy::undocumented_unsafe_blocks apps/macos/src/mac/key_hold.rs
 49 clippy::undocumented_unsafe_blocks apps/macos/src/mac/keychain.rs
 17 clippy::undocumented_unsafe_blocks apps/macos/src/mac/mux.rs
 3 clippy::undocumented_unsafe_blocks apps/macos/src/mac/native/appearance.rs
@@ -2396,7 +2396,7 @@
 8 clippy::use_self crates/model/src/input_queue/coordinator/mod.rs
 1 clippy::use_self crates/model/src/input_queue/mod.rs
 14 clippy::use_self crates/model/src/inventory.rs
-5 clippy::use_self crates/model/src/key_hold.rs
+4 clippy::use_self crates/model/src/key_hold.rs
 2 clippy::use_self crates/model/src/key_window.rs
 9 clippy::use_self crates/model/src/keychord.rs
 5 clippy::use_self crates/model/src/landing/mod.rs

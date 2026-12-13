@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod activation_hold;
 pub mod agent_browser;
 pub mod alerts;
 pub mod app_notes;
