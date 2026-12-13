@@ -2,7 +2,7 @@
 // The Worker lets browsers keep versioned /media/ files, /styles.css and /analytics.js for a year, so run this after any of them changes.
 // `node scripts/version-media.mjs --check` changes nothing and exits 1 if a version is stale.
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -114,4 +114,5 @@ function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+// Through a symlinked path (/tmp is /private/tmp) too: Node loads the module by its real path.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) main();

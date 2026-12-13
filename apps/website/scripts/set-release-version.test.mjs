@@ -45,6 +45,14 @@ test("updateLlmsTxt updates both llms.txt and llms-full.txt release lines", () =
   );
 });
 
+test("updateLlmsTxt changes only the intro before the first heading", () => {
+  const text = "> Current release: 0.1.50 (2026-12-08).\n\n## Blog\n\n- [Current release: 0.1.50](u): This file describes release 0.1.50 (2026-12-08).\n";
+  assert.equal(
+    updateLlmsTxt(text, "0.1.51", "2026-12-10"),
+    text.replace("> Current release: 0.1.50 (2026-12-08).", "> Current release: 0.1.51 (2026-12-10)."),
+  );
+});
+
 test("updateSitemap dates only the named pages", () => {
   const input = [
     "<url>\n    <loc>https://agentscreen.app/</loc>\n    <lastmod>2026-12-10</lastmod>\n  </url>",
@@ -146,4 +154,18 @@ test("applyReleaseVersion writes nothing when the changed page has no dateModifi
   assert.throws(() => applyReleaseVersion(pathToFileURL(`${site}/`), "0.1.53", "2026-12-14"), /dateModified/);
   assert.match(readFileSync(join(site, "src/index.js"), "utf8"), /0\.1\.50/);
   assert.match(readFileSync(join(site, "public/sitemap.xml"), "utf8"), /2026-12-10/);
+});
+
+test("set-release-version.mjs runs its main through a symlinked path", async () => {
+  const { mkdtempSync, symlinkSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "release-link-"));
+  symlinkSync(fileURLToPath(new URL("./set-release-version.mjs", import.meta.url)), join(dir, "set-release-version.mjs"));
+  // With no version, main prints its usage and fails; before, a symlinked path skipped main and exited 0.
+  const res = spawnSync(process.execPath, [join(dir, "set-release-version.mjs")]);
+  assert.equal(res.status, 1);
+  assert.match(String(res.stderr), /Usage:/);
 });

@@ -9,7 +9,7 @@
 //
 // Called by release.yml after a GitHub Release + DMG finishes publishing so
 // /download never points at an unpublished DMG, and runnable locally as well.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -41,8 +41,13 @@ export function updateIndexHtml(html, version) {
   return next;
 }
 
+// Only the intro, the text before the first "## " heading, carries the release.
+// Later text, such as a blog post's title or description, stays as written.
 export function updateLlmsTxt(text, version, date) {
-  return text
+  const at = text.search(/^## /m);
+  const intro = at < 0 ? text : text.slice(0, at);
+  const rest = at < 0 ? "" : text.slice(at);
+  const next = intro
     .replace(
       /(Current release:\s*)[^\s(]+(\s*\(\d{4}-\d{2}-\d{2}\))?/g,
       date ? `$1${version} (${date})` : `$1${version}$2`,
@@ -51,6 +56,7 @@ export function updateLlmsTxt(text, version, date) {
       /(This file describes release\s+)[^\s(]+(\s*\(\d{4}-\d{2}-\d{2}\))?/g,
       date ? `$1${version} (${date})` : `$1${version}$2`,
     );
+  return next + rest;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -165,4 +171,5 @@ function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+// Through a symlinked path (/tmp is /private/tmp) too: Node loads the module by its real path.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) main();

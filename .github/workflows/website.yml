@@ -51,12 +51,14 @@ jobs:
       - run: pnpm install --frozen-lockfile --filter website...
       - name: Check media versions, download version and SKILL.md
         run: node apps/website/scripts/version-media.mjs --check
+      - name: Check the blog's generated pages, feed, sitemap and llms.txt
+        run: node apps/website/scripts/blog.mjs --check
       - name: Check Worker and analytics syntax
         run: |
           node --check apps/website/src/index.js
           node --check apps/website/public/analytics.js
       - name: Test website scripts
-        run: node --test apps/website/scripts/set-release-version.test.mjs
+        run: node --test apps/website/scripts/set-release-version.test.mjs apps/website/scripts/blog.test.mjs
       - name: Dry-run Wrangler bundle
         run: pnpm --dir apps/website exec wrangler deploy --dry-run
 
@@ -118,6 +120,26 @@ jobs:
           if [[ "$dl_ok" != "1" ]]; then
             echo "::error::/download did not redirect to AgentScreen-${latest}.dmg"
             echo "$dl_headers"
+            exit 1
+          fi
+
+          # /blog/ serves 200, /blog redirects 301 to it, and the feed is RSS.
+          # Retry briefly while the new Worker version propagates.
+          blog_ok=0
+          for attempt in 1 2 3 4 5 6; do
+            status_blog="$(curl -sS -o /dev/null -w '%{http_code}' https://agentscreen.app/blog/)"
+            blog_redirect="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' https://agentscreen.app/blog)"
+            rss_answer="$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' https://agentscreen.app/blog/rss.xml)"
+            if [[ "$status_blog" == "200" && "$blog_redirect" == "301 https://agentscreen.app/blog/" ]] \
+              && [[ "$rss_answer" == "200 application/rss+xml; charset=utf-8" ]]; then
+              blog_ok=1
+              break
+            fi
+            echo "Waiting for the blog routes (attempt $attempt)..."
+            sleep 5
+          done
+          if [[ "$blog_ok" != "1" ]]; then
+            echo "::error::blog routes: /blog/ $status_blog, /blog $blog_redirect, /blog/rss.xml $rss_answer"
             exit 1
           fi
 
