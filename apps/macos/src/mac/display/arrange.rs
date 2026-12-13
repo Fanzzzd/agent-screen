@@ -1,7 +1,4 @@
-use super::unmirror::{
-    CGBeginDisplayConfiguration, CGCancelDisplayConfiguration, CGCompleteDisplayConfiguration,
-    CGConfigureDisplayOrigin, FOR_SESSION, PERMANENTLY,
-};
+use super::config::{Config, FOR_SESSION, PERMANENTLY};
 use super::{SERIALS, VirtualDisplay, knob};
 use crate::mac::cg;
 use agent_screen_model::arrangement;
@@ -20,19 +17,19 @@ pub(super) const MAX_FILLERS: usize = 2;
 /// Whether `id` is one of this instance's displays, Spares included: an
 /// Agent Screen display whose serial this app holds. Serial ranges differ
 /// per instance.
-pub fn is_ours(id: u32) -> bool {
+pub(crate) fn is_ours(id: u32) -> bool {
     cg::is_agent_screen(id)
         && SERIALS
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&cg::serial(id))
 }
 
 /// Ids of the kept twins.
-pub fn filler_ids() -> Vec<u32> {
+pub(crate) fn filler_ids() -> Vec<u32> {
     FILLERS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|d| d.id)
         .collect()
@@ -50,12 +47,14 @@ pub(super) fn twins_ours(id: u32) -> bool {
 /// pair with one in use. One frozen on the old side stays: it takes part in
 /// the arrangement, and a busy display may hang on it (ADR 0026).
 /// `virtual_ids` are this instance's displays.
-pub fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
+pub(crate) fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
     if filler_ids().is_empty() {
         return;
     }
     let old = old_side(virtual_ids);
-    let mut fillers = FILLERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fillers = FILLERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
         .into_iter()
         .partition(|f| twins_ours(f.id) && !old.frozen(f.id));
@@ -72,8 +71,10 @@ pub fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
 
 /// Release the kept twins, once Agent Screen has no other display, but
 /// those `old` keeps on the old side (`OldSide::stays`). Whether one went.
-pub fn release_fillers(old: &arrangement::OldSide) -> bool {
-    let mut fillers = FILLERS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn release_fillers(old: &arrangement::OldSide) -> bool {
+    let mut fillers = FILLERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
         .into_iter()
         .partition(|f| old.stays(f.id));
@@ -95,7 +96,7 @@ pub fn release_fillers(old: &arrangement::OldSide) -> bool {
 /// user's displays (`arrangement::attached`). A display
 /// WindowServer has only just added ignores the configuration, so callers
 /// try again.
-pub fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
+pub(crate) fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
     if knob("AGENTSCREEN_NO_PARK").is_some() {
         return true;
     }
@@ -103,7 +104,7 @@ pub fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
 }
 
 /// Where every display is now, to put back with `tuck_away_restoring`.
-pub fn origins() -> Vec<(u32, (f64, f64))> {
+pub(crate) fn origins() -> Vec<(u32, (f64, f64))> {
     cg::active_displays()
         .into_iter()
         .map(|d| {
@@ -148,19 +149,16 @@ pub(super) fn tuck_away_restoring(
     if !restore.is_empty() {
         log::info!("display {id}: putting back displays macOS moved for it: {restore:?}");
     }
-    if !moves.is_empty() {
-        unsafe {
-            let mut config = std::ptr::null_mut();
-            if CGBeginDisplayConfiguration(&mut config) == 0 {
-                for &(d, (x, y)) in &moves {
-                    CGConfigureDisplayOrigin(config, d, x as i32, y as i32);
-                }
-                // For this session only. Made permanent, macOS took a second
-                // longer to finish, 2.3 s against 1.3 s, and still showed the
-                // next display with the serial at its default spot first.
-                CGCompleteDisplayConfiguration(config, FOR_SESSION);
-            }
+    if !moves.is_empty()
+        && let Ok(mut config) = Config::begin()
+    {
+        for &(d, (x, y)) in &moves {
+            config.origin(d, cg::trunc_i32(x), cg::trunc_i32(y));
         }
+        // For this session only. Made permanent, macOS took a second
+        // longer to finish, 2.3 s against 1.3 s, and still showed the
+        // next display with the serial at its default spot first.
+        config.complete(FOR_SESSION);
     }
     let after = cg::active_displays();
     let restored = restore.iter().all(|&(d, (x, y))| {
@@ -178,7 +176,7 @@ pub(super) fn tuck_away_restoring(
 
 /// Why the user's arrangement from the Displays window didn't apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ArrangeError {
+pub(crate) enum ArrangeError {
     /// macOS refused the display configuration, with its `CGError`.
     Refused(i32),
     /// A display to move is no longer online, or is no user display.
@@ -193,7 +191,7 @@ pub enum ArrangeError {
 /// a moved screen along an edge. Stored permanently, as System Settings
 /// stores the user's arrangement. Runs on the display worker
 /// (`configure`): the configuration waits on WindowServer.
-pub fn arrange(
+pub(crate) fn arrange(
     tiles: &[agent_screen_model::display_drag::Tile],
     virtual_ids: &[u32],
 ) -> Result<(), ArrangeError> {
@@ -221,22 +219,16 @@ pub fn arrange(
         tiles.iter().map(|t| (t.id, (t.rect.x, t.rect.y))).collect();
     let screens = screens(&online, virtual_ids, &origins);
     let parked = plan(&screens, &[]);
-    let code = unsafe {
-        let mut config = std::ptr::null_mut();
-        let begun = CGBeginDisplayConfiguration(&mut config);
-        if begun != 0 {
-            return Err(ArrangeError::Refused(begun));
+    let mut config = Config::begin().map_err(ArrangeError::Refused)?;
+    for &(d, (x, y)) in origins.iter().chain(&parked) {
+        let err = config.origin(d, cg::trunc_i32(x.round()), cg::trunc_i32(y.round()));
+        if err != 0 {
+            config.cancel();
+            log::warn!("arrangement {origins:?}: stage display {d} refused ({err})");
+            return Err(ArrangeError::Refused(err));
         }
-        for &(d, (x, y)) in origins.iter().chain(&parked) {
-            let err = CGConfigureDisplayOrigin(config, d, x.round() as i32, y.round() as i32);
-            if err != 0 {
-                CGCancelDisplayConfiguration(config);
-                log::warn!("arrangement {origins:?}: stage display {d} refused ({err})");
-                return Err(ArrangeError::Refused(err));
-            }
-        }
-        CGCompleteDisplayConfiguration(config, PERMANENTLY)
-    };
+    }
+    let code = config.complete(PERMANENTLY);
     if code != 0 {
         log::warn!("arrangement {origins:?}: refused ({code})");
         return Err(ArrangeError::Refused(code));
@@ -287,23 +279,25 @@ static PARKING: std::sync::Mutex<Parking> = std::sync::Mutex::new(Parking {
 });
 
 fn parking() -> std::sync::MutexGuard<'static, Parking> {
-    PARKING.lock().unwrap_or_else(|e| e.into_inner())
+    PARKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The side the user picked for Agent Displays.
-pub fn side() -> arrangement::Side {
+pub(crate) fn side() -> arrangement::Side {
     parking().side
 }
 
 /// The side at launch, from the setting's file.
-pub fn set_side(side: arrangement::Side) {
+pub(crate) fn set_side(side: arrangement::Side) {
     parking().side = side;
 }
 
 /// The user changed the side. What the last probe counted on the unused
 /// displays was counted for the other side, or not at all: the old side
 /// stays whole until the next probe (`set_strays`).
-pub fn switch_side(side: arrangement::Side) {
+pub(crate) fn switch_side(side: arrangement::Side) {
     let mut p = parking();
     p.side = side;
     p.probed = false;
@@ -312,12 +306,12 @@ pub fn switch_side(side: arrangement::Side) {
 /// The displays of ours with a session, as `Core` has them now. Set on the
 /// UI thread only, so a probe that started earlier never puts back an
 /// older list.
-pub fn set_in_use(in_use: Vec<u32>) {
+pub(crate) fn set_in_use(in_use: Vec<u32>) {
     parking().in_use = in_use;
 }
 
 /// The unused displays of ours a probe found windows on.
-pub fn set_strays(with_windows: Vec<u32>) {
+pub(crate) fn set_strays(with_windows: Vec<u32>) {
     let mut p = parking();
     p.with_windows = with_windows;
     p.probed = true;
@@ -337,7 +331,7 @@ fn old_side_in(screens: &[arrangement::Screen]) -> (arrangement::OldSide, arrang
 /// displays of this instance: what every release and hand-out path asks
 /// at the moment it lets a display go (ADR 0026). A few display queries
 /// and the model's rule, cheap enough for the UI thread.
-pub fn old_side(virtual_ids: &[u32]) -> arrangement::OldSide {
+pub(crate) fn old_side(virtual_ids: &[u32]) -> arrangement::OldSide {
     let online = cg::active_displays();
     old_side_in(&screens(&online, virtual_ids, &[])).0
 }
@@ -432,7 +426,7 @@ pub(super) fn listed(
 /// Whether display `id` is still out of the cursor's way, on its side of
 /// the user's displays and touching them at most at a corner. The user may have
 /// dragged it elsewhere in System Settings.
-pub fn is_tucked(id: u32, virtual_ids: &[u32]) -> bool {
+pub(crate) fn is_tucked(id: u32, virtual_ids: &[u32]) -> bool {
     tucked(id, virtual_ids, &[])
 }
 
@@ -456,7 +450,7 @@ pub(super) fn tucked(id: u32, virtual_ids: &[u32], arriving: &[u32]) -> bool {
 /// Whether every online virtual display of ours in `virtual_ids` reaches a
 /// user display through touching displays. When a corner display is released,
 /// a sibling to its right may briefly float until `tuck_away` compacts it.
-pub fn arrangement_connected(virtual_ids: &[u32]) -> bool {
+pub(crate) fn arrangement_connected(virtual_ids: &[u32]) -> bool {
     if knob("AGENTSCREEN_NO_PARK").is_some() {
         return true;
     }

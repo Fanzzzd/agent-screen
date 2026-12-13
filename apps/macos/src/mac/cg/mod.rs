@@ -1,14 +1,17 @@
 //! CoreGraphics lookups: displays and the on-screen window list.
 
 mod cf;
+mod num;
 mod windows;
 
+pub(crate) use num::{
+    buffer_len_i32, buffer_len_u32, millis, nonneg, own_pid, trunc_i32, trunc_i64, trunc_u32,
+};
 pub(crate) use windows::is_remote_view_service;
 #[cfg(test)]
-pub(super) use windows::windows_listed;
-pub(super) use windows::{ALL_BUT_DESKTOP, remote_panels_in, window_bounds_using};
-pub use windows::{
-    UserDisplayHit, WindowInfo, above, all_ids, all_windows, listed, on_screen_frames,
+pub(super) use windows::{ALL_BUT_DESKTOP, remote_panels_in, window_bounds_using, windows_listed};
+pub(crate) use windows::{
+    WindowInfo, above, all_ids, all_windows, listed, on_screen_frames,
     on_screen_frames_with_desktop, on_screen_hit_candidates, on_screen_hit_listed, on_screen_ids,
     on_screen_ids_ordered, on_screen_ids_where, on_screen_listed, on_screen_where,
     on_screen_window_frame, on_screen_windows, own_ui_at, remote_panels, routing_window_bounds,
@@ -22,20 +25,22 @@ use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{CGDisplayBounds, CGGetActiveDisplayList, CGMainDisplayID};
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
-pub fn rect(r: CGRect) -> Rect {
+pub(crate) fn rect(r: CGRect) -> Rect {
     Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
 }
 
+// The `safe` functions take only integers and answer from WindowServer's
+// tables: an unknown display id gives 0, never a fault.
 unsafe extern "C" {
-    fn CGDisplayVendorNumber(display: u32) -> u32;
-    fn CGDisplaySerialNumber(display: u32) -> u32;
-    fn CGDisplayModelNumber(display: u32) -> u32;
-    fn CGDisplayUnitNumber(display: u32) -> u32;
-    fn CGDisplayPixelsWide(display: u32) -> usize;
-    fn CGDisplayPixelsHigh(display: u32) -> usize;
+    safe fn CGDisplayVendorNumber(display: u32) -> u32;
+    safe fn CGDisplaySerialNumber(display: u32) -> u32;
+    safe fn CGDisplayModelNumber(display: u32) -> u32;
+    safe fn CGDisplayUnitNumber(display: u32) -> u32;
+    safe fn CGDisplayPixelsWide(display: u32) -> usize;
+    safe fn CGDisplayPixelsHigh(display: u32) -> usize;
     fn CGGetOnlineDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
-    fn CGDisplayIsInMirrorSet(display: u32) -> u32;
-    fn CGDisplayMirrorsDisplay(display: u32) -> u32;
+    safe fn CGDisplayIsInMirrorSet(display: u32) -> u32;
+    safe fn CGDisplayMirrorsDisplay(display: u32) -> u32;
     fn CGDisplayRegisterReconfigurationCallback(
         callback: extern "C" fn(u32, u32, *mut std::ffi::c_void),
         user_info: *mut std::ffi::c_void,
@@ -57,7 +62,7 @@ const DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
 
 /// Atomic snapshot of CoreGraphics display-reconfiguration progress.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct DisplayChangeState {
+pub(crate) struct DisplayChangeState {
     pub generation: u64,
     pub reconfiguring: bool,
 }
@@ -74,7 +79,7 @@ fn unpack_display_state(raw: u64) -> DisplayChangeState {
 }
 
 extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
-    let now = SINCE.elapsed().as_millis() as u64;
+    let now = millis(SINCE.elapsed());
     CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     let begin = (flags & DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0;
     let prev = DISPLAY_STATE
@@ -92,7 +97,7 @@ extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
 }
 
 /// Atomic snapshot of the display-reconfiguration generation and active flag.
-pub fn display_change_state() -> DisplayChangeState {
+pub(crate) fn display_change_state() -> DisplayChangeState {
     unpack_display_state(DISPLAY_STATE.load(std::sync::atomic::Ordering::SeqCst))
 }
 
@@ -100,7 +105,7 @@ pub fn display_change_state() -> DisplayChangeState {
 /// completion callback for `expected_generation`. Advances the generation and
 /// clears the bit only if the packed state still matches
 /// `(expected_generation, true)`, so a newer callback is never clobbered.
-pub fn clear_stale_reconfiguring(expected_generation: u64) -> bool {
+pub(crate) fn clear_stale_reconfiguring(expected_generation: u64) -> bool {
     let expected = pack_display_state(expected_generation, true);
     let next = pack_display_state(expected_generation.wrapping_add(1), false);
     DISPLAY_STATE
@@ -149,10 +154,13 @@ mod display_state_tests {
 
 /// Start noting display changes, once. Call on the main thread, whose run
 /// loop delivers them.
-pub fn watch_display_changes() {
+pub(crate) fn watch_display_changes() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = *SINCE;
+        // SAFETY: `display_changed` is an `extern "C"` function with the
+        // callback signature CoreGraphics expects and lives for the whole
+        // program; the null `user_info` is never read by it.
         unsafe { CGDisplayRegisterReconfigurationCallback(display_changed, std::ptr::null_mut()) };
     });
 }
@@ -160,20 +168,20 @@ pub fn watch_display_changes() {
 /// Whether a display began or finished changing within `span`. Meanwhile
 /// display bounds and the window list disagree: a display has moved and
 /// its windows not yet, or the other way round.
-pub fn displays_changed_within(span: std::time::Duration) -> bool {
+pub(crate) fn displays_changed_within(span: std::time::Duration) -> bool {
     let at = CHANGED.load(std::sync::atomic::Ordering::Relaxed);
-    at != 0 && SINCE.elapsed().as_millis() as u64 <= at + span.as_millis() as u64
+    at != 0 && millis(SINCE.elapsed()) <= at.saturating_add(millis(span))
 }
 
 /// When displays last began or finished changing: a stamp that differs
 /// from an earlier one means a change came in between. 0 before any.
-pub fn display_change_stamp() -> u64 {
+pub(crate) fn display_change_stamp() -> u64 {
     CHANGED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The display's unit number, which ScreenCaptureKit tells displays apart by.
-pub fn unit_number(id: DisplayId) -> u32 {
-    unsafe { CGDisplayUnitNumber(id) }
+pub(crate) fn unit_number(id: DisplayId) -> u32 {
+    CGDisplayUnitNumber(id)
 }
 
 /// Another online display with the same unit number as `id`, the closet
@@ -181,92 +189,100 @@ pub fn unit_number(id: DisplayId) -> u32 {
 /// and screenshots of either show the same one, maybe the other's.
 /// WindowServer can hand a new virtual display a unit that AeroSpace's
 /// closet already has.
-pub fn unit_twin(id: DisplayId) -> Option<DisplayId> {
+pub(crate) fn unit_twin(id: DisplayId) -> Option<DisplayId> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
-    unsafe { CGGetOnlineDisplayList(32, ids.as_mut_ptr(), &mut count) };
-    let unit = unsafe { CGDisplayUnitNumber(id) };
+    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a
+    // live `u32`; CoreGraphics writes at most 32 ids and the number written.
+    unsafe { CGGetOnlineDisplayList(32, ids.as_mut_ptr(), &raw mut count) };
+    let unit = CGDisplayUnitNumber(id);
     ids[..count as usize]
         .iter()
         .copied()
-        .find(|&other| other != id && unsafe { CGDisplayUnitNumber(other) } == unit)
+        .find(|&other| other != id && CGDisplayUnitNumber(other) == unit)
 }
 
 /// Whether display `id` is in a mirror set: it mirrors another display,
 /// or another mirrors it.
-pub fn in_mirror_set(id: DisplayId) -> bool {
-    unsafe { CGDisplayIsInMirrorSet(id) != 0 }
+pub(crate) fn in_mirror_set(id: DisplayId) -> bool {
+    CGDisplayIsInMirrorSet(id) != 0
 }
 
 /// The display `id` mirrors, None when it mirrors none (it may be the
 /// master of a mirror set).
-pub fn mirrors(id: DisplayId) -> Option<DisplayId> {
-    let master = unsafe { CGDisplayMirrorsDisplay(id) };
+pub(crate) fn mirrors(id: DisplayId) -> Option<DisplayId> {
+    let master = CGDisplayMirrorsDisplay(id);
     (master != 0).then_some(master)
 }
 
 /// Whether `id` is among the online displays.
-pub fn is_online(id: DisplayId) -> bool {
+pub(crate) fn is_online(id: DisplayId) -> bool {
     online().contains(&id)
 }
 
 /// The online displays, the closet included.
-pub fn online() -> Vec<DisplayId> {
+pub(crate) fn online() -> Vec<DisplayId> {
     let mut ids = [0u32; 64];
     let mut count = 0u32;
-    unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &mut count) };
+    // SAFETY: `ids` has room for the 64 ids passed as `max` and `count` is a
+    // live `u32`; CoreGraphics writes at most 64 ids and the number written.
+    unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
     ids[..count as usize].to_vec()
 }
 
 /// Whether a display is one of Agent Screen's, from this app or another.
-pub fn is_agent_screen(id: DisplayId) -> bool {
-    unsafe { CGDisplayVendorNumber(id) == 0x5353 }
+pub(crate) fn is_agent_screen(id: DisplayId) -> bool {
+    CGDisplayVendorNumber(id) == 0x5353
 }
 
 /// Ownership classification only. Layout, capture and the independent e2e
 /// watcher keep using the actual hardware identity.
-pub fn window_display_role(id: DisplayId) -> crate::model::DisplayRole {
+pub(crate) fn window_display_role(id: DisplayId) -> crate::model::DisplayRole {
     #[cfg(debug_assertions)]
-    let simulated_user = DEBUG_USER_STAGE
-        .lock()
-        .unwrap()
-        .is_some_and(|(stage, _)| stage == id);
+    let simulated_user = debug_user_stage_slot().is_some_and(|(stage, _)| stage == id);
     #[cfg(not(debug_assertions))]
     let simulated_user = false;
-    unsafe {
-        crate::model::DisplayRole::from_hardware(
-            CGDisplayVendorNumber(id),
-            CGDisplayModelNumber(id),
-            simulated_user,
-        )
-    }
+    crate::model::DisplayRole::from_hardware(
+        CGDisplayVendorNumber(id),
+        CGDisplayModelNumber(id),
+        simulated_user,
+    )
 }
 
 #[cfg(debug_assertions)]
 static DEBUG_USER_STAGE: std::sync::Mutex<Option<(DisplayId, u64)>> = std::sync::Mutex::new(None);
 
+/// The stand-in stage slot. It holds plain values, so a lock poisoned by a
+/// panic elsewhere is still safe to use.
 #[cfg(debug_assertions)]
-pub fn debug_user_stage(id: DisplayId, connection: u64) {
-    *DEBUG_USER_STAGE.lock().unwrap() = Some((id, connection));
+fn debug_user_stage_slot() -> std::sync::MutexGuard<'static, Option<(DisplayId, u64)>> {
+    DEBUG_USER_STAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn debug_user_stage(id: DisplayId, connection: u64) {
+    *debug_user_stage_slot() = Some((id, connection));
 }
 
 /// The user stand-in stage scripts set with `userStage`, if any.
 #[cfg(debug_assertions)]
-pub fn user_stage() -> Option<DisplayId> {
-    DEBUG_USER_STAGE.lock().unwrap().map(|(id, _)| id)
+pub(crate) fn user_stage() -> Option<DisplayId> {
+    debug_user_stage_slot().map(|(id, _)| id)
 }
 
 #[cfg(debug_assertions)]
-pub fn clear_user_stage(id: DisplayId) {
-    let mut stage = DEBUG_USER_STAGE.lock().unwrap();
+pub(crate) fn clear_user_stage(id: DisplayId) {
+    let mut stage = debug_user_stage_slot();
     if stage.is_some_and(|(held, _)| held == id) {
         *stage = None;
     }
 }
 
 #[cfg(debug_assertions)]
-pub fn clear_user_stage_connection(connection: u64) {
-    let mut stage = DEBUG_USER_STAGE.lock().unwrap();
+pub(crate) fn clear_user_stage_connection(connection: u64) {
+    let mut stage = debug_user_stage_slot();
     if stage.is_some_and(|(_, owner)| owner == connection) {
         *stage = None;
     }
@@ -277,50 +293,53 @@ pub fn clear_user_stage_connection(connection: u64) {
 /// weren't there.
 /// A display's serial number: Agent Screen numbers its own in the order it
 /// makes them.
-pub fn serial(id: DisplayId) -> u32 {
-    unsafe { CGDisplaySerialNumber(id) }
+pub(crate) fn serial(id: DisplayId) -> u32 {
+    CGDisplaySerialNumber(id)
 }
 
 /// A display's vendor and model numbers, as its EDID or virtual display
 /// descriptor gives them.
-pub fn vendor_model(id: DisplayId) -> (u32, u32) {
-    unsafe { (CGDisplayVendorNumber(id), CGDisplayModelNumber(id)) }
+pub(crate) fn vendor_model(id: DisplayId) -> (u32, u32) {
+    (CGDisplayVendorNumber(id), CGDisplayModelNumber(id))
 }
 
 /// Whether a display is the Mac's own built-in panel.
-pub fn is_builtin(id: DisplayId) -> bool {
+pub(crate) fn is_builtin(id: DisplayId) -> bool {
     objc2_core_graphics::CGDisplayIsBuiltin(id)
 }
 
-pub fn is_closet(id: DisplayId) -> bool {
-    unsafe { CGDisplayVendorNumber(id) == 0x4145 && CGDisplayModelNumber(id) == 1 }
+pub(crate) fn is_closet(id: DisplayId) -> bool {
+    CGDisplayVendorNumber(id) == 0x4145 && CGDisplayModelNumber(id) == 1
 }
 
 /// A display's size in pixels, None when it isn't online.
-pub fn pixel_size(id: DisplayId) -> Option<(u32, u32)> {
-    let size = unsafe { (CGDisplayPixelsWide(id), CGDisplayPixelsHigh(id)) };
-    (size.0 > 0 && size.1 > 0).then_some((size.0 as u32, size.1 as u32))
+pub(crate) fn pixel_size(id: DisplayId) -> Option<(u32, u32)> {
+    let width = u32::try_from(CGDisplayPixelsWide(id)).ok()?;
+    let height = u32::try_from(CGDisplayPixelsHigh(id)).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
-pub fn display_bounds(id: DisplayId) -> Rect {
+pub(crate) fn display_bounds(id: DisplayId) -> Rect {
     rect(CGDisplayBounds(id))
 }
 
-pub fn main_display() -> DisplayId {
+pub(crate) fn main_display() -> DisplayId {
     CGMainDisplayID()
 }
 
 /// Whether one of the user's own displays is awake. While all of them
 /// sleep, macOS lists them online but not active, so nothing can tell
 /// where a display of ours is out of their way (#286).
-pub fn users_awake() -> bool {
+pub(crate) fn users_awake() -> bool {
     active_displays().into_iter().any(|id| !is_agent_screen(id))
 }
 
-pub fn active_displays() -> Vec<DisplayId> {
+pub(crate) fn active_displays() -> Vec<DisplayId> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
-    unsafe { CGGetActiveDisplayList(32, ids.as_mut_ptr(), &mut count) };
+    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a
+    // live `u32`; CoreGraphics writes at most 32 ids and the number written.
+    unsafe { CGGetActiveDisplayList(32, ids.as_mut_ptr(), &raw mut count) };
     ids[..count as usize]
         .iter()
         .copied()
@@ -330,7 +349,7 @@ pub fn active_displays() -> Vec<DisplayId> {
 
 /// Active physical displays owned by the user (main and external screens,
 /// excluding virtual Agent Displays and AeroSpace's closet).
-pub fn physical_displays() -> Vec<DisplayId> {
+pub(crate) fn physical_displays() -> Vec<DisplayId> {
     active_displays()
         .into_iter()
         .filter(|&id| !is_agent_screen(id))
@@ -338,61 +357,72 @@ pub fn physical_displays() -> Vec<DisplayId> {
 }
 
 unsafe extern "C" {
-    /// SLSCopySpacesForWindows, through the shim.
-    fn SSWindowSpaceCount(window: u32) -> i32;
-    /// SLSCopySpacesForWindows and SLSCopyManagedDisplaySpaces, through
+    /// `SLSCopySpacesForWindows`, through the shim.
+    safe fn SSWindowSpaceCount(window: u32) -> i32;
+    /// `SLSCopySpacesForWindows` and `SLSCopyManagedDisplaySpaces`, through
     /// the shim.
     fn SSWindowSpaces(window: u32, unshown: *mut i32) -> i32;
 }
 
 /// How many Spaces hold a window, -1 when SkyLight can't say: none for one
 /// its app ordered out, as a closed main window it keeps (#221).
-pub fn space_count(window: u32) -> i32 {
-    unsafe { SSWindowSpaceCount(window) }
+pub(crate) fn space_count(window: u32) -> i32 {
+    SSWindowSpaceCount(window)
 }
 
 /// How many Spaces hold a window, and how many of those no display shows
 /// now; each -1 when SkyLight can't say. A window its app closed but keeps
 /// can stay on the Space it was on, which a display still shows: only a
 /// window on a Space no display shows is on another Space.
-pub fn spaces(window: u32) -> (i32, i32) {
+pub(crate) fn spaces(window: u32) -> (i32, i32) {
     let mut unshown = -1;
-    let held = unsafe { SSWindowSpaces(window, &mut unshown) };
+    // SAFETY: `unshown` is a live `i32` the shim writes through for the
+    // duration of the call; `window` is a plain id.
+    let held = unsafe { SSWindowSpaces(window, &raw mut unshown) };
     (held, unshown)
 }
 
 unsafe extern "C" {
     fn SSDisplaySpaces(out: *mut std::ffi::c_char, size: i32) -> i32;
     fn SSWindowSpaceIDs(window: u32, out: *mut u64, capacity: i32) -> i32;
-    fn SSMoveWindowToSpace(window: u32, space: u64) -> bool;
+    safe fn SSMoveWindowToSpace(window: u32, space: u64) -> bool;
 }
 
 /// The display's UUID, as the window server's Spaces list names it.
-pub fn display_uuid(id: DisplayId) -> Option<String> {
+pub(crate) fn display_uuid(id: DisplayId) -> Option<String> {
     super::colorsync::uuid_of(id)
+}
+
+/// Fill `buffer` with the Spaces list; the bytes it needs in all, None when
+/// SkyLight can't say or there is nothing to list.
+fn display_spaces_into(buffer: &mut [std::ffi::c_char]) -> Option<usize> {
+    // SAFETY: `buffer` is writable for the `size` bytes passed, and the shim
+    // writes no more than that (it reports the size it needs instead).
+    let needed = unsafe { SSDisplaySpaces(buffer.as_mut_ptr(), buffer_len_i32(buffer.len())) };
+    nonneg(needed).filter(|&n| n > 0)
 }
 
 /// Each display's Spaces, as the window server lists them; None when
 /// SkyLight can't say or a complete list couldn't be read without
 /// truncation. Reads only, about 0.1 ms.
-pub fn display_spaces() -> Option<Vec<agent_screen_model::spaces::DisplaySpaces>> {
+pub(crate) fn display_spaces() -> Option<Vec<agent_screen_model::spaces::DisplaySpaces>> {
     const INITIAL: usize = 16 * 1024;
     const MAX: usize = 2 * 1024 * 1024;
     let mut buffer = vec![0 as std::ffi::c_char; INITIAL];
-    let mut needed = unsafe { SSDisplaySpaces(buffer.as_mut_ptr(), buffer.len() as i32) };
-    if needed <= 0 {
-        return None;
-    }
-    if (needed as usize) > buffer.len() {
-        if (needed as usize) > MAX {
+    let mut needed = display_spaces_into(&mut buffer)?;
+    if needed > buffer.len() {
+        if needed > MAX {
             return None;
         }
-        buffer.resize(needed as usize, 0);
-        needed = unsafe { SSDisplaySpaces(buffer.as_mut_ptr(), buffer.len() as i32) };
-        if needed <= 0 || (needed as usize) > buffer.len() {
+        buffer.resize(needed, 0);
+        needed = display_spaces_into(&mut buffer)?;
+        if needed > buffer.len() {
             return None;
         }
     }
+    // SAFETY: SkyLight NUL-terminates what it writes when `needed` fits the
+    // buffer, which both paths above checked; `buffer` is initialised and
+    // outlives the borrowed `text`.
     let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
     let mut out = Vec::new();
     for line in text.lines() {
@@ -421,28 +451,35 @@ pub fn display_spaces() -> Option<Vec<agent_screen_model::spaces::DisplaySpaces>
     Some(out)
 }
 
+/// Fill `spaces` with the Spaces that hold `window`; how many it holds in
+/// all, None when SkyLight can't say.
+fn window_space_ids_into(window: u32, spaces: &mut [u64]) -> Option<usize> {
+    // SAFETY: `spaces` is writable for the `capacity` entries passed, and the
+    // shim writes no more than that (it reports the full count instead).
+    let held =
+        unsafe { SSWindowSpaceIDs(window, spaces.as_mut_ptr(), buffer_len_i32(spaces.len())) };
+    nonneg(held)
+}
+
 /// The Spaces that hold a window, None when SkyLight can't say or a
 /// complete list couldn't be read without truncation. Empty for one its
 /// app ordered out.
-pub fn window_spaces(window: u32) -> Option<Vec<u64>> {
+pub(crate) fn window_spaces(window: u32) -> Option<Vec<u64>> {
     const INITIAL: usize = 32;
     const MAX: usize = 4096;
     let mut spaces = vec![0u64; INITIAL];
-    let mut count = unsafe { SSWindowSpaceIDs(window, spaces.as_mut_ptr(), spaces.len() as i32) };
-    if count < 0 {
-        return None;
-    }
-    if (count as usize) > spaces.len() {
-        if (count as usize) > MAX {
+    let mut held = window_space_ids_into(window, &mut spaces)?;
+    if held > spaces.len() {
+        if held > MAX {
             return None;
         }
-        spaces.resize(count as usize, 0);
-        count = unsafe { SSWindowSpaceIDs(window, spaces.as_mut_ptr(), spaces.len() as i32) };
-        if count < 0 || (count as usize) > spaces.len() {
+        spaces.resize(held, 0);
+        held = window_space_ids_into(window, &mut spaces)?;
+        if held > spaces.len() {
             return None;
         }
     }
-    spaces.truncate(count as usize);
+    spaces.truncate(held);
     Some(spaces)
 }
 
@@ -450,8 +487,8 @@ pub fn window_spaces(window: u32) -> Option<Vec<u64>> {
 /// focusing, raising or switching anything. Asynchronous: the window is
 /// there by a later look, if macOS lets it move. False when this macOS
 /// lacks the operation.
-pub fn move_window_to_space(window: u32, space: u64) -> bool {
-    unsafe { SSMoveWindowToSpace(window, space) }
+pub(crate) fn move_window_to_space(window: u32, space: u64) -> bool {
+    SSMoveWindowToSpace(window, space)
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -459,15 +496,26 @@ unsafe extern "C" {
     fn CGSessionCopyCurrentDictionary() -> *mut AnyObject;
 }
 
+/// This login session's CoreGraphics dictionary, None when it has none.
+fn session_dictionary() -> Option<Retained<NSDictionary<NSString, AnyObject>>> {
+    // SAFETY: the call takes no arguments; "Copy" in the name means the
+    // caller owns the returned dictionary (+1), or gets null.
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    // SAFETY: `raw` is null or an owned CFDictionary, which is toll-free
+    // bridged with `NSDictionary`; `from_raw` takes over that +1 retain
+    // count and maps null to None.
+    let session = unsafe { Retained::from_raw(raw) }?;
+    // SAFETY: session dictionaries map CFString keys to CF property-list
+    // values, so the key and value types are `NSString` and `AnyObject`.
+    Some(unsafe { Retained::cast_unchecked(session) })
+}
+
 /// CoreGraphics' unique id of this login session; a logout or restart
 /// gives the next session another. Empty when it has none.
-pub fn session_uuid() -> String {
-    let raw = unsafe { CGSessionCopyCurrentDictionary() };
-    let Some(session) = (unsafe { Retained::from_raw(raw) }) else {
+pub(crate) fn session_uuid() -> String {
+    let Some(session) = session_dictionary() else {
         return String::new();
     };
-    let session: Retained<NSDictionary<NSString, AnyObject>> =
-        unsafe { Retained::cast_unchecked(session) };
     session
         .objectForKey(&NSString::from_str("CGSSessionUniqueSessionUUID"))
         .and_then(|v| v.downcast::<NSString>().ok())
@@ -478,13 +526,10 @@ pub fn session_uuid() -> String {
 /// Whether this login session is the one on the console: false while
 /// fast user switching has another user's session in front, and when
 /// CoreGraphics won't say.
-pub fn on_console_session() -> bool {
-    let raw = unsafe { CGSessionCopyCurrentDictionary() };
-    let Some(session) = (unsafe { Retained::from_raw(raw) }) else {
+pub(crate) fn on_console_session() -> bool {
+    let Some(session) = session_dictionary() else {
         return false;
     };
-    let session: Retained<NSDictionary<NSString, AnyObject>> =
-        unsafe { Retained::cast_unchecked(session) };
     // kCGSessionOnConsoleKey.
     session
         .objectForKey(&NSString::from_str("kCGSSessionOnConsoleKey"))
@@ -494,13 +539,10 @@ pub fn on_console_session() -> bool {
 
 /// Whether the user's session shows the lock screen. macOS then blocks
 /// input to apps and lists no windows, so nothing on a display works.
-pub fn screen_locked() -> bool {
-    let raw = unsafe { CGSessionCopyCurrentDictionary() };
-    let Some(session) = (unsafe { Retained::from_raw(raw) }) else {
+pub(crate) fn screen_locked() -> bool {
+    let Some(session) = session_dictionary() else {
         return false;
     };
-    let session: Retained<NSDictionary<NSString, AnyObject>> =
-        unsafe { Retained::cast_unchecked(session) };
     session
         .objectForKey(&NSString::from_str("CGSSessionScreenIsLocked"))
         .and_then(|v| v.downcast::<NSNumber>().ok())
@@ -512,20 +554,23 @@ const NOTIFY_STATUS_OK: u32 = 0;
 unsafe extern "C" {
     fn notify_register_check(name: *const std::ffi::c_char, out_token: *mut i32) -> u32;
     fn notify_get_state(token: i32, state64: *mut u64) -> u32;
-    fn notify_cancel(token: i32) -> u32;
+    safe fn notify_cancel(token: i32) -> u32;
 }
 
 /// Read a Darwin `notifyd` 64-bit state key without leaking a token.
 fn notify_state(name: &std::ffi::CStr) -> Option<u64> {
     let mut token: i32 = 0;
-    if unsafe { notify_register_check(name.as_ptr(), &mut token) } != NOTIFY_STATUS_OK {
+    // SAFETY: `name` is a NUL-terminated C string that outlives the call and
+    // `token` is a live `i32` the call writes the new token into.
+    if unsafe { notify_register_check(name.as_ptr(), &raw mut token) } != NOTIFY_STATUS_OK {
         return None;
     }
     let mut state: u64 = 0;
-    let status = unsafe { notify_get_state(token, &mut state) };
-    unsafe {
-        notify_cancel(token);
-    }
+    // SAFETY: `token` was just registered (the check above passed) and
+    // `state` is a live `u64` the call writes through.
+    let status = unsafe { notify_get_state(token, &raw mut state) };
+    // Best effort: the token is ours and a failed cancel only leaks it.
+    notify_cancel(token);
     (status == NOTIFY_STATUS_OK).then_some(state)
 }
 
@@ -561,7 +606,7 @@ fn sample_lock_shield() -> agent_screen_model::diagnostics::LockShieldSample {
 /// thread. Normal `Clear` and `ScreenLocked` states return immediately; an
 /// initial unlocked+nonzero mismatch is re-sampled across 300 ms so ordinary
 /// lock/unlock transitions are not misreported as a stuck shield.
-pub fn lock_shield_state() -> agent_screen_model::diagnostics::LockShieldState {
+pub(crate) fn lock_shield_state() -> agent_screen_model::diagnostics::LockShieldState {
     use agent_screen_model::diagnostics::{LockShieldState, confirm_lock_shield};
 
     let first = sample_lock_shield();

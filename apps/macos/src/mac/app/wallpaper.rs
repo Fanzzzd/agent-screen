@@ -14,7 +14,7 @@ pub(super) fn support_folder() -> Option<std::path::PathBuf> {
 
 /// The picture the user chose for Agent Displays, if any: a copy, so moving
 /// or deleting the original changes nothing.
-pub fn custom_wallpaper() -> Option<std::path::PathBuf> {
+pub(crate) fn custom_wallpaper() -> Option<std::path::PathBuf> {
     std::fs::read_dir(support_folder()?)
         .ok()?
         .flatten()
@@ -29,7 +29,7 @@ pub fn custom_wallpaper() -> Option<std::path::PathBuf> {
 /// Keep a copy of `picture` as the user's picture for Agent Displays and
 /// choose it. Each copy gets a new name: macOS skips setting a picture
 /// whose URL it already shows.
-pub fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
+pub(crate) fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
     let folder = support_folder().ok_or("no home folder")?;
     if let Some(old) = custom_wallpaper() {
         std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
@@ -52,7 +52,7 @@ pub fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
 /// The built-in pictures, `wallpaper::BUILT_IN`'s ids with each picture and
 /// its Settings thumbnail. Inside the binary, so they work wherever the app
 /// runs from, as `own_picture` does.
-pub const BUILT_IN_PICTURES: [(&str, &[u8], &[u8]); 5] = [
+pub(crate) const BUILT_IN_PICTURES: [(&str, &[u8], &[u8]); 5] = [
     (
         "indigo",
         include_bytes!("../../../assets/wallpapers/indigo.png"),
@@ -83,14 +83,14 @@ pub const BUILT_IN_PICTURES: [(&str, &[u8], &[u8]); 5] = [
 /// The picture Agent Displays wear (`wallpaper::Choice::load`), kept in
 /// the instance's store: the e2e instance has its own, so a test never
 /// changes the user's.
-pub fn wallpaper_choice() -> Choice {
+pub(crate) fn wallpaper_choice() -> Choice {
     use agent_screen_store::records::DesktopPicture;
     let stored = crate::state::store().get::<DesktopPicture>().map(|p| p.0);
     Choice::load(stored.as_deref(), custom_wallpaper().is_some())
 }
 
 /// Keep `choice` for Agent Displays. Showing it is `label_display`'s job.
-pub fn choose_wallpaper(choice: Choice) -> Result<(), String> {
+pub(crate) fn choose_wallpaper(choice: Choice) -> Result<(), String> {
     use agent_screen_store::records::DesktopPicture;
     if crate::state::store().put(&DesktopPicture(choice.as_str().into())) {
         Ok(())
@@ -129,8 +129,8 @@ fn built_in_picture(id: &str) -> Option<std::path::PathBuf> {
             .file_name()
             .to_str()
             .is_some_and(|n| wallpaper::is_copy_of(n, id));
-        if stale {
-            let _ = std::fs::remove_file(old.path());
+        if stale && let Err(error) = std::fs::remove_file(old.path()) {
+            log::warn!("wallpaper: removing {}: {error}", old.path().display());
         }
     }
     if let Err(error) = std::fs::write(&path, bytes) {
@@ -168,8 +168,8 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
     let frame = screen.frame();
     let scale = screen.backingScaleFactor().max(1.0);
     let (width, height) = (
-        (frame.size.width * scale).round() as u32,
-        (frame.size.height * scale).round() as u32,
+        crate::mac::cg::trunc_u32((frame.size.width * scale).round()),
+        crate::mac::cg::trunc_u32((frame.size.height * scale).round()),
     );
     if width == 0 || height == 0 {
         return None;
@@ -206,12 +206,21 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
     };
     use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize};
 
+    let (Ok(pixels_wide), Ok(pixels_high)) = (isize::try_from(width), isize::try_from(height))
+    else {
+        return false;
+    };
+    // SAFETY: `alloc()` gives a fresh object that `init` consumes. A null
+    // planes pointer makes the rep allocate its own pixel buffer. 8 bits for
+    // each of 4 samples with alpha is a valid RGBA layout in the device RGB
+    // colour space, and 0 for bytes-per-row and bits-per-pixel lets AppKit
+    // work them out.
     let Some(rep) = (unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
             std::ptr::null_mut(),
-            width as isize,
-            height as isize,
+            pixels_wide,
+            pixels_high,
             8,
             4,
             true,
@@ -254,14 +263,24 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
             };
             let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha);
             let (font, color): (&AnyObject, &AnyObject) = (&font, &color);
+            // SAFETY: the two statics are AppKit's attribute-name constants,
+            // initialised when the framework loads and never mutated.
             let keys: [&NSAttributedStringKey; 2] =
                 unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
             NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(&keys, &[font, color])
         };
+        // SAFETY: `text` is a valid NSString and the dictionary maps AppKit's
+        // font and colour attribute names to an NSFont and an NSColor, as the
+        // call requires.
         let measured = unsafe { text.sizeWithAttributes(Some(&attributes(size))) };
         let size = display_picture::fit(size, measured.width, layout.max_width);
         let attributes = attributes(size);
+        // SAFETY: as for `measured`: a valid NSString and font and colour
+        // attributes.
         let fitted = unsafe { text.sizeWithAttributes(Some(&attributes)) };
+        // SAFETY: `context` was made current above and stays current until
+        // `restoreGraphicsState`, so there is a context to draw into; the
+        // attributes are as for `measured`.
         unsafe {
             text.drawAtPoint_withAttributes(
                 NSPoint::new(
@@ -269,7 +288,7 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
                     (center - fitted.height / 2.0).round(),
                 ),
                 Some(&attributes),
-            )
+            );
         };
     };
     line(name, layout.title_size, true, 1.0, layout.title_center);
@@ -285,6 +304,8 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
     );
     context.flushGraphics();
     NSGraphicsContext::restoreGraphicsState_class();
+    // SAFETY: the empty properties dictionary is valid for PNG, and `rep` is a
+    // fully initialised bitmap representation.
     let Some(png) = (unsafe {
         rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }) else {
@@ -299,7 +320,7 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
 /// False when its screen isn't listed yet or the picture couldn't be set.
 /// Main thread only (`NSWorkspace.setDesktopImageURL` requires the main
 /// thread).
-pub fn label_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
+pub(crate) fn label_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
     label(display, mtm, |labels, picture| {
         !labels.wears(display, picture)
     })
@@ -458,6 +479,9 @@ fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
     let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&picture));
     let options = objc2_foundation::NSDictionary::new();
     let workspace = NSWorkspace::sharedWorkspace();
+    // SAFETY: `url` is a file URL, `screen` a live NSScreen and `options` an
+    // empty dictionary, as the call takes. It must run on the main thread,
+    // where `finish` is run (`NSWorkspace.setDesktopImageURL` requires it).
     match unsafe { workspace.setDesktopImageURL_forScreen_options_error(&url, &screen, &options) } {
         Ok(()) => {
             LABELS.with(|l| l.borrow_mut().note(display, &picture));
@@ -491,7 +515,7 @@ thread_local! {
         std::cell::RefCell::new((0, std::collections::HashMap::new()));
 }
 
-pub fn forget_screen_names() {
+pub(crate) fn forget_screen_names() {
     SCREEN_NAMES.with(|c| c.borrow_mut().1.clear());
 }
 
@@ -525,7 +549,7 @@ pub(crate) fn forget_screen_name(display: DisplayId) {
 /// a live twin shares it (`MadeNames::name`). Others
 /// are cached per `cg::display_change_stamp()` and cleared on screen
 /// parameter changes to avoid repeated `SLSCopyDisplayInfoDictionary` IPCs.
-pub fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> {
+pub(crate) fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> {
     if let Some(name) = made_names().name(display) {
         return Some(name.to_owned());
     }

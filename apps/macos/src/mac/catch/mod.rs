@@ -6,7 +6,7 @@
 mod observer;
 mod workers;
 
-pub use observer::Catch;
+pub(crate) use observer::Catch;
 
 use super::{ax, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -22,25 +22,23 @@ pub(crate) fn set_reopen_user_input_hook(hook: fn(Towards)) {
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Until when each display counts as just driven: by its agent's input,
 /// element actions and launches, or by the user through its viewer. An
 /// entry with a pid counts only for that app's windows, as for a cold
 /// start's first window.
-static ACTED: std::sync::Mutex<Vec<(DisplayId, Option<i32>, std::time::Instant)>> =
-    std::sync::Mutex::new(Vec::new());
+static ACTED: Mutex<Vec<(DisplayId, Option<i32>, std::time::Instant)>> = Mutex::new(Vec::new());
 
 /// The user's clicks and key presses outside Agent Screen in the last few
 /// seconds, and where each went. Events Agent Screen posts to an app's pid
 /// never reach the global monitors that note these.
-static USER_INPUT: std::sync::Mutex<Vec<(std::time::Instant, Towards)>> =
-    std::sync::Mutex::new(Vec::new());
+static USER_INPUT: Mutex<Vec<(std::time::Instant, Towards)>> = Mutex::new(Vec::new());
 
 /// Where a press of the user's went.
 #[derive(Clone, Copy, Debug)]
-pub enum Towards {
+pub(crate) enum Towards {
     /// A key press, to the app with keyboard focus.
     App(i32),
     /// A click on the window under the pointer, with the frontmost app at
@@ -51,13 +49,13 @@ pub enum Towards {
 }
 
 /// Note that the display was just driven.
-pub fn agent_acted(display: DisplayId) {
+pub(crate) fn agent_acted(display: DisplayId) {
     drive(display, None, ACTION_WINDOW);
 }
 
 /// Count `pid`'s new windows on the display as the agent's for `span`, as
 /// while an app it launched is still starting.
-pub fn agent_acted_for(display: DisplayId, pid: i32, span: std::time::Duration) {
+pub(crate) fn agent_acted_for(display: DisplayId, pid: i32, span: std::time::Duration) {
     drive(display, Some(pid), span);
 }
 
@@ -71,14 +69,14 @@ static LAUNCHES: Mutex<new_window::LaunchMarks<(DisplayId, i32), std::time::Inst
 /// from when it was last held anew (`new_window::Other::for_app`). Each
 /// launch holds its own mark: dropped as the launch ends, it leaves the
 /// display's other launches of the app and its cold start's span.
-pub struct Launching {
+pub(crate) struct Launching {
     id: u64,
     pid: i32,
 }
 
 /// Mark `display` as launching the running app `pid` until the returned
 /// guard drops.
-pub fn launching(display: DisplayId, pid: i32) -> Launching {
+pub(crate) fn launching(display: DisplayId, pid: i32) -> Launching {
     let now = std::time::Instant::now();
     // The launch may bring the app forward: its activation is Agent
     // Screen's own (ADR 0031), also when macOS reports it late.
@@ -94,7 +92,7 @@ impl Launching {
     /// for the launch's late document begins, even if it lapsed during the
     /// launch call's wait. Returns when the mark ends, or None once the
     /// user's use of the app ended it.
-    pub fn renew(&self) -> Option<std::time::Instant> {
+    pub(crate) fn renew(&self) -> Option<std::time::Instant> {
         lock(&LAUNCHES).renew(self.id, std::time::Instant::now())
     }
 }
@@ -110,11 +108,11 @@ impl Drop for Launching {
 /// End the cold start's span for `pid` on the display, and its launches'
 /// marks, once the user uses the app too (`Seen::ends_cold_start`) or
 /// takes it back.
-pub fn end_cold_start(display: DisplayId, pid: i32) {
+pub(crate) fn end_cold_start(display: DisplayId, pid: i32) {
     lock(&LAUNCHES).end((display, pid));
     ACTED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|(d, p, _)| !(*d == display && *p == Some(pid)));
 }
 
@@ -147,7 +145,9 @@ pub(crate) fn last_focus_press() -> Option<std::time::Instant> {
 fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
     let now = std::time::Instant::now();
     *lock(&LAST_DRIVEN) = Some(now);
-    let mut acted = ACTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut acted = ACTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     acted.retain(|(_, _, until)| *until > now);
     let until = now + span;
     match acted
@@ -160,7 +160,7 @@ fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
 }
 
 /// Note a click or key press of the user's outside Agent Screen.
-pub fn user_acted(towards: Towards) {
+pub(crate) fn user_acted(towards: Towards) {
     if let Some(hook) = REOPEN_USER_INPUT.get() {
         hook(towards);
     }
@@ -168,7 +168,9 @@ pub fn user_acted(towards: Towards) {
     if matches!(towards, Towards::Window(..) | Towards::Unknown) {
         *lock(&LAST_FOCUS_PRESS) = Some(now);
     }
-    let mut input = USER_INPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut input = USER_INPUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Kept as long as the launch's watch may ask what came after a
     // window showed.
     input.retain(|(at, _)| now.duration_since(*at) < new_window::RESOLVE_BY);
@@ -184,8 +186,8 @@ pub fn user_acted(towards: Towards) {
 /// Note a key press of the user's: to the frontmost app at once, and to
 /// the app with keyboard focus once Accessibility says which. A launcher
 /// such as Spotlight takes keys without coming to the front.
-pub fn user_pressed_key() {
-    static FOCUS: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+pub(crate) fn user_pressed_key() {
+    static FOCUS: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
     if let Some(pid) = super::input::front() {
         user_acted(Towards::App(pid));
     }
@@ -202,12 +204,13 @@ pub fn user_pressed_key() {
         });
         tx
     });
-    let _ = focus.send(());
+    // The lookup thread lives as long as the process; a send fails only at exit.
+    focus.send(()).ok();
 }
 
 /// A key press of the user's that went to `pid`, the app with keyboard
 /// focus.
-pub fn user_key_to(pid: i32) {
+pub(crate) fn user_key_to(pid: i32) {
     user_acted(Towards::App(pid));
     if super::app::is_launcher(pid) {
         // Called off the main thread, where the shell hears events.
@@ -220,7 +223,7 @@ fn acted_recently(display: DisplayId, pid: i32) -> bool {
     let now = std::time::Instant::now();
     ACTED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .any(|(d, p, until)| *d == display && p.is_none_or(|p| p == pid) && now < *until)
         || lock(&LAUNCHES).marks((display, pid), now)
@@ -229,10 +232,10 @@ fn acted_recently(display: DisplayId, pid: i32) -> bool {
 /// Whether the user clicked or pressed a key outside Agent Screen within
 /// `span`, as the global monitors record: Agent Screen's posted events
 /// never reach them.
-pub fn user_acted_within(span: std::time::Duration) -> bool {
+pub(crate) fn user_acted_within(span: std::time::Duration) -> bool {
     USER_INPUT
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .any(|(at, _)| at.elapsed() < span)
 }
@@ -241,11 +244,11 @@ pub fn user_acted_within(span: std::time::Duration) -> bool {
 /// to a display that shows a window of it, in the last `ACTION_WINDOW`. A
 /// launch's cold start doesn't count: links that reach the agents'
 /// instance in its first 30 s are the user's too.
-pub fn agent_drove(pid: i32) -> bool {
+pub(crate) fn agent_drove(pid: i32) -> bool {
     let now = std::time::Instant::now();
     let driven: Vec<DisplayId> = ACTED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .filter(|(_, p, until)| p.is_none() && now < *until)
         .map(|(d, _, _)| *d)
@@ -269,7 +272,7 @@ fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
     let now = std::time::Instant::now();
     let mut others: Vec<(DisplayId, bool)> = ACTED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .filter(|(d, p, until)| *d != display && p.is_none_or(|p| p == pid) && now < *until)
         .map(|(d, p, _)| (*d, p.is_some()))
@@ -304,7 +307,7 @@ fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
 /// window: a key or click in that app, or in Finder, the Dock or a
 /// launcher such as Spotlight, which open files and apps. Typing in
 /// another app doesn't count.
-pub fn user_acted_recently(pid: i32) -> bool {
+pub(crate) fn user_acted_recently(pid: i32) -> bool {
     user_acted_where(pid, |at| at.elapsed() < ACTION_WINDOW, true)
 }
 
@@ -315,7 +318,7 @@ pub fn user_acted_recently(pid: i32) -> bool {
 static OURS: Mutex<Vec<(i32, std::time::Instant)>> = Mutex::new(Vec::new());
 
 /// Note that Agent Screen is bringing `pid` to the front.
-pub fn note_ours(pid: i32) {
+pub(crate) fn note_ours(pid: i32) {
     let now = std::time::Instant::now();
     let span = std::time::Duration::from_millis(agent_screen_model::transit::OURS_MS);
     let mut ours = lock(&OURS);
@@ -339,9 +342,9 @@ pub(crate) fn ours_lately(pid: i32) -> bool {
 /// click on one of `pid`'s own windows: the user asked for that window.
 /// Agent Screen's posted events never reach the monitors that note these.
 /// Blocking.
-pub fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
+pub(crate) fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
     use agent_screen_model::transit::{GESTURE_MS, Press, front};
-    let ms = |at: std::time::Instant| at.elapsed().as_millis() as u64;
+    let ms = |at: std::time::Instant| crate::mac::cg::millis(at.elapsed());
     let holding =
         super::ime::holding(pid) || super::armed_hold::holding() || super::real_input::holding(pid);
     let now = std::time::Instant::now();
@@ -361,7 +364,7 @@ pub fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
     let span = std::time::Duration::from_millis(GESTURE_MS);
     let recent: Vec<(std::time::Instant, Towards)> = USER_INPUT
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .filter(|(at, _)| at.elapsed() <= span)
         .copied()
@@ -398,7 +401,7 @@ pub fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
 /// click on one of its windows, at `since` or later, up to `RESOLVE_BY`
 /// ago. Finder, the Dock and launchers don't count here: they can make an
 /// app open a window, but a press after the window showed didn't.
-pub fn user_acted_since(pid: i32, since: std::time::Instant) -> bool {
+pub(crate) fn user_acted_since(pid: i32, since: std::time::Instant) -> bool {
     user_acted_where(pid, |at| at >= since, false)
 }
 
@@ -437,13 +440,13 @@ pub(crate) fn user_brought_forward(pid: i32, since: std::time::Instant) -> bool 
 
 /// The windows the user's recent clicks went to, with how many ms ago,
 /// for the activity monitor's start (ADR 0025).
-pub fn recent_windows() -> Vec<(u32, u64)> {
+pub(crate) fn recent_windows() -> Vec<(u32, u64)> {
     USER_INPUT
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .filter_map(|(at, towards)| match towards {
-            Towards::Window(window, _) => Some((*window, at.elapsed().as_millis() as u64)),
+            Towards::Window(window, _) => Some((*window, crate::mac::cg::millis(at.elapsed()))),
             _ => None,
         })
         .collect()
@@ -451,7 +454,7 @@ pub fn recent_windows() -> Vec<(u32, u64)> {
 
 /// Where the user's presses just now went, oldest first, as the agents'
 /// browser instance `pid` comes to the front (ADR 0022).
-pub fn recent_presses(pid: i32) -> Vec<agent_screen_model::agent_browser::Press> {
+pub(crate) fn recent_presses(pid: i32) -> Vec<agent_screen_model::agent_browser::Press> {
     use agent_screen_model::agent_browser::Press;
     recent_targets(|at| at.elapsed() < ACTION_WINDOW)
         .into_iter()
@@ -474,7 +477,7 @@ fn timed_targets(
 ) -> Vec<(std::time::Instant, Option<i32>)> {
     let input: Vec<(std::time::Instant, Towards)> = USER_INPUT
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .filter(|(at, _)| when(*at))
         .copied()
@@ -506,7 +509,7 @@ fn timed_targets(
 /// When each of the user's kept presses came that could make `pid` open a
 /// window: in the app itself, or in Finder, the Dock, a launcher or
 /// nothing known (`new_window::adopts`).
-pub fn opener_presses(pid: i32) -> Vec<std::time::Instant> {
+pub(crate) fn opener_presses(pid: i32) -> Vec<std::time::Instant> {
     timed_targets(|_| true)
         .into_iter()
         .filter(|(_, to)| match to {
@@ -528,7 +531,7 @@ fn user_acted_where(pid: i32, when: impl Fn(std::time::Instant) -> bool, openers
 
 /// What is known as `pid` makes the window `new` while its catch targets
 /// `display` at `bounds`: whose it is follows (ADR 0007).
-pub fn seen(display: DisplayId, pid: i32, bounds: Rect, new: Option<u32>) -> Seen {
+pub(crate) fn seen(display: DisplayId, pid: i32, bounds: Rect, new: Option<u32>) -> Seen {
     // Another session with a window of this app, driving its display just
     // now, may have made it: then it's nobody's for sure.
     Seen::from(
@@ -541,7 +544,7 @@ pub fn seen(display: DisplayId, pid: i32, bounds: Rect, new: Option<u32>) -> See
 
 /// What Accessibility says the window is, as the catch reads it. Blocking:
 /// a busy app takes up to the messaging timeout to not answer.
-pub fn role(target: WindowTarget) -> Role {
+pub(crate) fn role(target: WindowTarget) -> Role {
     let listed = match ax::try_elements_attribute(&ax::application(target.pid), "AXWindows") {
         Ok(listed) => listed,
         Err(e) if e == AXError::CannotComplete => return new_window::role(Listing::TimedOut),

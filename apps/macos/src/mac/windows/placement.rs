@@ -8,7 +8,7 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 /// Calculator switching to Scientific, or under the strip that holds the
 /// user's menu bar, as a zoomed window does, back inside. True when one
 /// moved.
-pub fn keep_inside(display: DisplayId) -> bool {
+pub(crate) fn keep_inside(display: DisplayId) -> bool {
     let area = cg::display_bounds(display);
     let local = crate::model::usable_area(
         Rect::new(0.0, 0.0, area.width, area.height),
@@ -30,7 +30,7 @@ pub fn keep_inside(display: DisplayId) -> bool {
 /// Pull `target` inside `display`'s usable area if it overflows, serialized on
 /// `target`'s move lane and re-checking `still_valid()` before and inside the
 /// AX frame write so an ownership change stops the resize (#413). Blocking.
-pub fn keep_inside_window_if(
+pub(crate) fn keep_inside_window_if(
     display: DisplayId,
     target: WindowTarget,
     still_valid: impl Fn() -> bool,
@@ -58,7 +58,7 @@ pub fn keep_inside_window_if(
     })
 }
 
-pub fn place(
+pub(crate) fn place(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
@@ -66,7 +66,7 @@ pub fn place(
     place_if(target, display, screen_name, || true)
 }
 
-pub fn place_if(
+pub(crate) fn place_if(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,

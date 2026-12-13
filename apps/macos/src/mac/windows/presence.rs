@@ -33,22 +33,22 @@ pub(crate) fn is_unheld_display(id: DisplayId) -> bool {
     UNHELD.read().is_ok_and(|g| g.contains(&id))
 }
 
-pub fn recorded_owners_handle() -> Arc<RwLock<BTreeMap<u32, DisplayId>>> {
+pub(crate) fn recorded_owners_handle() -> Arc<RwLock<BTreeMap<u32, DisplayId>>> {
     RECORDED_OWNERS.clone()
 }
 
-pub fn space_eligible_handle() -> Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>> {
+pub(crate) fn space_eligible_handle() -> Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>> {
     SPACE_ELIGIBLE.clone()
 }
 
-pub fn record_serials_handle() -> Arc<RwLock<agent_screen_model::model::RecordSerialsMap>> {
+pub(crate) fn record_serials_handle() -> Arc<RwLock<agent_screen_model::model::RecordSerialsMap>> {
     RECORDED_SERIALS.clone()
 }
 
 /// Whether `(display, window_id)` still holds an active (not returned, not
 /// given away) record on `lifetime` with `record_serial` and exact
 /// `handing_over_serial` (`None` when no Hand Over/transfer is in flight) (#413).
-pub fn has_record_serial(
+pub(crate) fn has_record_serial(
     display: DisplayId,
     lifetime: u64,
     window_id: u32,
@@ -62,28 +62,28 @@ pub fn has_record_serial(
         == Some((lifetime, record_serial, handing_over_serial))
 }
 
-pub fn space_eligible_owner(window_id: u32) -> Option<(DisplayId, i32)> {
+pub(crate) fn space_eligible_owner(window_id: u32) -> Option<(DisplayId, i32)> {
     SPACE_ELIGIBLE
         .read()
         .ok()
         .and_then(|g| g.get(&window_id).copied())
 }
 
-pub fn recorded_owners_snapshot() -> BTreeMap<u32, DisplayId> {
+pub(crate) fn recorded_owners_snapshot() -> BTreeMap<u32, DisplayId> {
     RECORDED_OWNERS
         .read()
         .map(|g| g.clone())
         .unwrap_or_default()
 }
 
-pub fn recorded_owner(window_id: u32) -> Option<DisplayId> {
+pub(crate) fn recorded_owner(window_id: u32) -> Option<DisplayId> {
     RECORDED_OWNERS
         .read()
         .ok()
         .and_then(|g| g.get(&window_id).copied())
 }
 
-pub fn online_display_areas() -> Vec<(DisplayId, Rect, bool)> {
+pub(crate) fn online_display_areas() -> Vec<(DisplayId, Rect, bool)> {
     cg::active_displays()
         .into_iter()
         .map(|id| {
@@ -97,7 +97,7 @@ pub fn online_display_areas() -> Vec<(DisplayId, Rect, bool)> {
 }
 
 /// Pure ownership filter used by `on_display`, `counts`, and unit tests.
-pub fn filter_on_display(
+pub(crate) fn filter_on_display(
     display: DisplayId,
     windows: &[Window],
     online_displays: &[(DisplayId, Rect, bool)],
@@ -146,7 +146,7 @@ pub fn filter_on_display(
 /// ownership (`L4`). Prevents `pick_spare` from handing out a spare covered by
 /// another display's unshifted recorded window without flagging narrow edge
 /// overhangs from an adjacent display.
-pub fn physically_occupied_displays(
+pub(crate) fn physically_occupied_displays(
     ids: &[DisplayId],
     windows: &[Window],
     online_displays: &[(DisplayId, Rect, bool)],
@@ -198,7 +198,7 @@ pub(super) fn counts_on(
 
 /// How many windows each online display has (`counts_on`), plus which
 /// displays have any window physically intersecting their viewport (`L4`).
-pub fn counts_and_physical(
+pub(crate) fn counts_and_physical(
     displays: &[DisplayId],
 ) -> (HashMap<DisplayId, usize>, HashSet<DisplayId>) {
     if displays.is_empty() {
@@ -208,19 +208,19 @@ pub fn counts_and_physical(
     let online = online_display_areas();
     let owners = recorded_owners_snapshot();
     let counts = counts_on(displays, &windows, &online, &owners);
-    let physical = super::physically_occupied_displays(displays, &windows, &online);
+    let physical = physically_occupied_displays(displays, &windows, &online);
     (counts, physical)
 }
 
 /// How many windows each display has, from one window list and one display
 /// layout snapshot, honoring `RECORDED_OWNERS` (ADR 0018).
-pub fn counts(displays: &[DisplayId]) -> HashMap<DisplayId, usize> {
+pub(crate) fn counts(displays: &[DisplayId]) -> HashMap<DisplayId, usize> {
     counts_and_physical(displays).0
 }
 
 /// Windows on a display, with display-relative bounds, resolved through
 /// `effective_agent_display` and `RECORDED_OWNERS` (ADR 0018).
-pub fn on_display(display: DisplayId) -> Vec<Window> {
+pub(crate) fn on_display(display: DisplayId) -> Vec<Window> {
     let windows = all();
     let online = online_display_areas();
     let owners = recorded_owners_snapshot();
@@ -231,7 +231,7 @@ pub fn on_display(display: DisplayId) -> Vec<Window> {
 
 /// Whether `target` is physically located on `display` by on-screen geometry
 /// alone, ignoring `RECORDED_OWNERS` (#414).
-pub fn physically_on_display(display: DisplayId, target: WindowTarget) -> bool {
+pub(crate) fn physically_on_display(display: DisplayId, target: WindowTarget) -> bool {
     let windows = all();
     let online = online_display_areas();
     let owners = BTreeMap::new();
@@ -242,7 +242,7 @@ pub fn physically_on_display(display: DisplayId, target: WindowTarget) -> bool {
 
 /// Which virtual Agent Display `target` physically sits on right now, purely
 /// from window and display geometry (ignoring `RECORDED_OWNERS`).
-pub fn physical_display_of(target: WindowTarget) -> Option<DisplayId> {
+pub(crate) fn physical_display_of(target: WindowTarget) -> Option<DisplayId> {
     let window = all().into_iter().find(|w| w.target == target)?;
     let online = online_display_areas();
     agent_screen_model::arrangement::effective_agent_display(&window.bounds, &online, None)
@@ -252,7 +252,7 @@ pub fn physical_display_of(target: WindowTarget) -> Option<DisplayId> {
 /// Windows on a physical User Display, including system permission dialogs,
 /// alerts and modal panels above layer 8 (excluding the menu bar and status
 /// items at layers 24-25).
-pub fn on_user_display(display: DisplayId) -> Vec<Window> {
+pub(crate) fn on_user_display(display: DisplayId) -> Vec<Window> {
     let windows: Vec<Window> = cg::on_screen_where(|_, layer, bounds| {
         (0..1000).contains(&layer)
             && layer != 24
@@ -303,14 +303,14 @@ fn note_seen(display: DisplayId, windows: &[Window]) {
 }
 
 /// The window went home or to the user: it is no display's to describe.
-pub fn forget_seen(window: u32) {
+pub(crate) fn forget_seen(window: u32) {
     if let Ok(mut seen) = LAST_SEEN.lock() {
         seen.remove(&window);
     }
 }
 
 /// The window as display `display` last listed it.
-pub fn seen_on(display: DisplayId, window: u32) -> Option<Window> {
+pub(crate) fn seen_on(display: DisplayId, window: u32) -> Option<Window> {
     LAST_SEEN
         .lock()
         .ok()?
@@ -322,11 +322,11 @@ pub fn seen_on(display: DisplayId, window: u32) -> Option<Window> {
 /// Whether `window_id` is currently on `display` (honoring `RECORDED_OWNERS`,
 /// ADR 0018) or on screen elsewhere, using one zero-string-allocation
 /// WindowServer scan instead of `on_display` + `cg::on_screen_ids`.
-pub fn window_presence(display: DisplayId, window_id: u32) -> (bool, bool) {
+pub(crate) fn window_presence(display: DisplayId, window_id: u32) -> (bool, bool) {
     let Some((pid, layer, bounds)) = cg::on_screen_window_frame(window_id) else {
         return (false, false);
     };
-    let own = std::process::id() as i32;
+    let own = cg::own_pid();
     let eligible =
         pid != own && (0..=8).contains(&layer) && bounds.width > 40.0 && bounds.height > 40.0;
     if !eligible {
@@ -343,7 +343,7 @@ pub fn window_presence(display: DisplayId, window_id: u32) -> (bool, bool) {
 /// screen, one SkyLight call, whose Space count says whether the window
 /// still exists (the window server's lists leave out a hidden or
 /// minimized window), and for one that does an Accessibility read.
-pub fn presence(display: DisplayId, target: WindowTarget) -> Presence {
+pub(crate) fn presence(display: DisplayId, target: WindowTarget) -> Presence {
     let (here, elsewhere) = window_presence(display, target.window_id);
     off_screen_presence(here, elsewhere, target)
 }
@@ -371,7 +371,7 @@ fn off_screen_presence(here: bool, elsewhere: bool, target: WindowTarget) -> Pre
 /// and an Accessibility read for one that still exists. A window found
 /// closed is skipped until it shows on screen again (`ClosedMarks`).
 /// Blocking.
-pub fn held_off_screen(
+pub(crate) fn held_off_screen(
     display: DisplayId,
     recorded: &[WindowTarget],
     shown: &HashSet<u32>,
@@ -392,7 +392,9 @@ pub fn held_off_screen(
     }
     let on = cg::on_screen_ids();
     {
-        let mut closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut closed = CLOSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         held.retain(|w, _| !closed.skip(*w, on.contains(w)));
     }
     let looked: Vec<(u32, Option<Window>, WindowTarget, Presence)> = held
@@ -407,7 +409,9 @@ pub fn held_off_screen(
         })
         .collect();
     {
-        let mut closed = CLOSED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut closed = CLOSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (w, _, _, presence) in &looked {
             closed.note(*w, *presence);
         }
@@ -467,7 +471,7 @@ pub(super) fn window_belongs_on_display(
 /// pop-up menu level (kCGPopUpMenuWindowLevel), as a web page's select
 /// shows, and pop-ups an app draws itself, as a chat app's profile card
 /// (`agent_screen_model::open_menu::Menu::of`).
-pub fn menus_on(display: DisplayId) -> Vec<agent_screen_model::open_menu::Menu> {
+pub(crate) fn menus_on(display: DisplayId) -> Vec<agent_screen_model::open_menu::Menu> {
     agent_screen_model::open_menu::popups(&cg::on_screen_listed(), cg::display_bounds(display))
 }
 
@@ -476,7 +480,7 @@ pub fn menus_on(display: DisplayId) -> Vec<agent_screen_model::open_menu::Menu> 
 /// still opaque may be flashing the item the input chose: look again for
 /// a moment, unless `waited`, until it fades out or the moment is over
 /// (`agent_screen_model::open_menu`). Blocks for up to 300 ms.
-pub fn menus_after_input(display: DisplayId, seen: &[u32], waited: bool) -> Vec<u32> {
+pub(crate) fn menus_after_input(display: DisplayId, seen: &[u32], waited: bool) -> Vec<u32> {
     use agent_screen_model::open_menu::{CLOSING_WAIT_MS, LOOK_EVERY_MS, after_input};
     let until = std::time::Instant::now() + std::time::Duration::from_millis(CLOSING_WAIT_MS);
     let mut waited = waited;

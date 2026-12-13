@@ -1,5 +1,5 @@
-//! A CGVirtualDisplay, created through the private CoreGraphics classes
-//! (the same interface DeskPad and BetterDisplay use).
+//! A `CGVirtualDisplay`, created through the private CoreGraphics classes
+//! (the same interface `DeskPad` and `BetterDisplay` use).
 
 use super::cg;
 use agent_screen_model::arrangement;
@@ -11,18 +11,19 @@ use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2_foundation::{NSArray, NSSize as CGSize, NSString};
 
 mod arrange;
+mod config;
 mod policy;
 mod unmirror;
 
-pub use arrange::{
+pub(crate) use arrange::{
     ArrangeError, arrange, arrangement_connected, filler_ids, is_ours, is_tucked, old_side,
     origins, release_fillers, release_fillers_twinning_ours, set_in_use, set_side, set_strays,
     side, switch_side, tuck_away,
 };
 use arrange::{FILLERS, MAX_FILLERS, screens, tuck_away_restoring, tucked, twins_ours};
 #[cfg(debug_assertions)]
-pub use policy::debug_pause_new_displays;
-pub use policy::{
+pub(crate) use policy::debug_pause_new_displays;
+pub(crate) use policy::{
     allow_new_displays, creation_refusal, extend_new_displays, hold_again_after_panic,
     paused_by_mirror, restore_connect_policy, restore_connect_policy_after_panic,
 };
@@ -31,7 +32,7 @@ use unmirror::{
     landed, mode_settings, online_screens, release_if_on_user, release_on_user, snapshot_users,
     unmirror, use_mode,
 };
-pub use unmirror::{native_pixels, restore_mode};
+pub(crate) use unmirror::{native_pixels, restore_mode};
 
 use std::sync::OnceLock;
 
@@ -41,7 +42,7 @@ pub(crate) fn set_park_fillers_hook(hook: fn(&[u32])) {
     PARK_FILLERS.get_or_init(|| hook);
 }
 
-pub struct VirtualDisplay {
+pub(crate) struct VirtualDisplay {
     pub id: u32,
     /// Keeps the display alive; macOS removes it when this is released.
     handle: Option<Retained<AnyObject>>,
@@ -95,7 +96,7 @@ impl Drop for VirtualDisplay {
 
 /// Sets the policy back when dropped, with the process's last one
 /// (`extend_new_displays`).
-pub struct Extending(bool);
+pub(crate) struct Extending(bool);
 
 /// Serials of this app's displays, spares included, and of displays being
 /// made.
@@ -129,15 +130,17 @@ pub(crate) fn preload_serials() {
 
 /// A serial held for one display (`lowest_free_serial` and `SerialSizes`
 /// say why), and the first of its instance's range.
-pub struct Serial(u32, u32);
+pub(crate) struct Serial(u32, u32);
 
 impl Serial {
     /// The serial from `first` for a display of `size`, in points, that no
     /// display of this app holds: the one last leased at that size where
     /// it can (`SerialSizes::serial_for`). The sizes are the instance's
     /// `serials` record.
-    pub fn lease(first: u32, size: (u32, u32)) -> Serial {
-        let mut taken = SERIALS.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn lease(first: u32, size: (u32, u32)) -> Self {
+        let mut taken = SERIALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Only this instance writes its `serials`, so the copy in memory is
         // the record. The main thread leases, so the save never waits
         // here for the disk (`update_later`).
@@ -153,15 +156,15 @@ impl Serial {
             Some(stored)
         });
         taken.insert(serial);
-        Serial(serial, first)
+        Self(serial, first)
     }
 
-    pub fn get(&self) -> u32 {
+    pub(crate) fn get(&self) -> u32 {
         self.0
     }
 
     /// Its place in its instance's range, from 1.
-    pub fn slot(&self) -> u32 {
+    pub(crate) fn slot(&self) -> u32 {
         self.0 + 1 - self.1
     }
 }
@@ -170,17 +173,18 @@ impl Drop for Serial {
     fn drop(&mut self) {
         SERIALS
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.0);
     }
 }
 
-// Made on a background thread and then only held, never messaged, on the
-// main thread, until released there.
+// SAFETY: made on a background thread and then only held, never messaged,
+// on the main thread, until released there; the handle's ObjC object is not
+// touched from two threads at once.
 unsafe impl Send for VirtualDisplay {}
 
 impl VirtualDisplay {
-    /// A HiDPI display of `width` × `height` points, with a unit number no
+    /// A `HiDPI` display of `width` × `height` points, with a unit number no
     /// other display has (`cg::unit_twin`). A display that gets a taken one
     /// stays until another comes, so WindowServer hands that one the next
     /// unit; up to three tries, each with the next free serial, so a retry
@@ -192,7 +196,7 @@ impl VirtualDisplay {
     /// mirrored it with the user's display, which runs at its size
     /// meanwhile (#220). Where that isn't allowed or doesn't hold, it goes
     /// at once, its twins with it, and no other is made.
-    pub fn create(
+    pub(crate) fn create(
         name: &str,
         width: u32,
         height: u32,
@@ -243,7 +247,9 @@ impl VirtualDisplay {
                     return Err(NotMade::OnUser { unit });
                 }
                 let display = twinned.pop().expect("just pushed");
-                let mut fillers = FILLERS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fillers = FILLERS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for twinned in twinned {
                     if fillers.len() < MAX_FILLERS && !twins_ours(twinned.id) {
                         crate::lifecycle::note("kept", twinned.id, "filler");
@@ -265,7 +271,7 @@ impl VirtualDisplay {
     }
 
     /// Its serial, and the serial's place in its instance's range, from 1.
-    pub fn serial(&self) -> Option<(u32, u32)> {
+    pub(crate) fn serial(&self) -> Option<(u32, u32)> {
         self.serial.as_ref().map(|s| (s.get(), s.slot()))
     }
 
@@ -273,21 +279,26 @@ impl VirtualDisplay {
     /// where a new display would be one more display online for every
     /// later change to cost. False when it can't, as for a display made
     /// with less room.
-    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+    pub(crate) fn resize(&mut self, width: u32, height: u32) -> bool {
         let Some(handle) = &self.handle else {
             return false;
         };
-        if !unsafe { apply_mode(handle, width, height) } {
+        if !apply_mode(handle, width, height) {
             return false;
         }
         settle_mode(self.id, width, height);
         let now = cg::display_bounds(self.id);
         self.size = (width, height);
-        (now.width as u32, now.height as u32) == (width, height)
+        (cg::trunc_u32(now.width), cg::trunc_u32(now.height)) == (width, height)
     }
 
     fn create_once(name: &str, width: u32, height: u32, serial: u32) -> Option<Self> {
         let (_, scale) = mode_settings();
+        // SAFETY: `CGVirtualDisplay` is a private CoreGraphics API; the
+        // selectors and argument types below (object, `u32`, `NSSize`, ...)
+        // are those of its descriptor class, which `class` looked up by name
+        // and returns None for when this macOS lacks it. Every object is
+        // retained by `Retained`, and the callback queue lives for the app.
         unsafe {
             let descriptor: Retained<AnyObject> =
                 msg_send![class("CGVirtualDisplayDescriptor")?, new];
@@ -306,7 +317,7 @@ impl VirtualDisplay {
             let _: () = msg_send![&descriptor, setMaxPixelsHigh: largest.1.max(height) * scale];
             // A ~110 ppi panel, so macOS picks sensible default scaling.
             let mm = 25.4 / 110.0;
-            let physical = CGSize::new(width as f64 * mm, height as f64 * mm);
+            let physical = CGSize::new(f64::from(width) * mm, f64::from(height) * mm);
             let _: () = msg_send![&descriptor, setSizeInMillimeters: physical];
             let _: () = msg_send![&descriptor, setVendorID: 0x5353u32];
             let _: () = msg_send![&descriptor, setProductID: 0x0001u32];
@@ -336,29 +347,36 @@ impl VirtualDisplay {
     }
 }
 
-/// The largest size create_display gives, in points.
+/// The largest size `create_display` gives, in points.
 const LARGEST: (u32, u32) = (2560, 1600);
 
 /// The serial queue virtual displays call back on.
 fn callback_queue() -> &'static AnyObject {
-    static QUEUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static QUEUE: OnceLock<usize> = OnceLock::new();
     let queue = *QUEUE.get_or_init(|| {
         let queue = dispatch2::DispatchQueue::new("app.agentscreen.virtual-displays", None);
         // Kept for the app's life.
         dispatch2::DispatchRetained::into_raw(queue).as_ptr() as usize
     });
+    // SAFETY: `queue` is the address of the dispatch queue created above,
+    // which is retained for the life of the app, and a dispatch queue is an
+    // ObjC object, so it is valid as `&AnyObject` for `'static`.
     unsafe { &*(queue as *const AnyObject) }
 }
 
 /// Give the display one mode, `width` × `height` points at the build's
 /// refresh rate and scale.
-unsafe fn apply_mode(handle: &AnyObject, width: u32, height: u32) -> bool {
+fn apply_mode(handle: &AnyObject, width: u32, height: u32) -> bool {
     let (hz, scale) = mode_settings();
     let Some((mode_class, settings_class)) =
         class("CGVirtualDisplayMode").zip(class("CGVirtualDisplaySettings"))
     else {
         return false;
     };
+    // SAFETY: the selectors and argument types are those of the private
+    // `CGVirtualDisplay` mode and settings classes, which were looked up by
+    // name above; `handle` is a live `CGVirtualDisplay`, and each object is
+    // retained by `Retained` across the calls.
     unsafe {
         let mode: Retained<AnyObject> = msg_send![
             msg_send![mode_class, alloc],
@@ -390,10 +408,9 @@ fn settle_mode(id: u32, width: u32, height: u32) {
 /// on WindowServer for 100 ms or more, which on the main thread stalls the
 /// menu bar, Peek and the Viewer. One at a time, since each picks a free
 /// spot from where the others are.
-pub async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
     type Job = Box<dyn FnOnce() + Send>;
-    static WORKER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> =
-        std::sync::OnceLock::new();
+    static WORKER: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
@@ -413,15 +430,23 @@ pub async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'stat
     });
     let (done, result) = futures::channel::oneshot::channel();
     let job: Job = Box::new(move || {
-        let _ = done.send(job());
+        // The caller dropped its receiver: nobody waits for the result.
+        done.send(job()).ok();
     });
-    let _ = worker.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+    if worker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .send(job)
+        .is_err()
+    {
+        log::error!("display thread is gone; the job was dropped");
+    }
     result.await.expect("display job panicked")
 }
 
 /// Why no display came of a creation.
 #[derive(Clone, PartialEq, Debug)]
-pub enum NotMade {
+pub(crate) enum NotMade {
     /// WindowServer refused the display: nothing changed on screen.
     MacRefused,
     /// It got unit number `unit`, landed on the user's screen and went at
@@ -435,7 +460,7 @@ pub enum NotMade {
 }
 
 /// The first display of a creation counts as a unit twin, in an isolated
-/// debug instance with AGENTSCREEN_TEST_UNIT_TWIN set, so a test takes the
+/// debug instance with `AGENTSCREEN_TEST_UNIT_TWIN` set, so a test takes the
 /// twin path, a display made and another released, without a unit number
 /// taken. Says the twin is display 0.
 fn forced_twin(earlier: &[VirtualDisplay]) -> Option<u32> {
@@ -457,7 +482,7 @@ fn landing_refused() -> bool {
 /// displays macOS moved for it put back. `others` are the app's other
 /// virtual displays. The main thread isn't involved: each new display
 /// stalls it for a while, and parking after that would wait it out.
-pub async fn create_parked(
+pub(crate) async fn create_parked(
     name: String,
     width: u32,
     height: u32,
@@ -470,7 +495,7 @@ pub async fn create_parked(
 /// Like [`create_parked`], for background warm spares: aborts cleanly on the
 /// display worker without creating or recording a failure if the user's
 /// displays went to sleep or the screen locked while the job waited (#423).
-pub async fn create_spare_parked(
+pub(crate) async fn create_spare_parked(
     name: String,
     width: u32,
     height: u32,
@@ -513,7 +538,7 @@ async fn create_parked_inner(
                 at: wall(),
             }),
             Err(NotMade::Unparked) if !cg::users_awake() || cg::screen_locked() => {
-                record(Outcome::Unverifiable)
+                record(Outcome::Unverifiable);
             }
             Err(NotMade::Unparked) => record(Outcome::Failed {
                 online,
@@ -524,7 +549,9 @@ async fn create_parked_inner(
         if parked.is_err() {
             // A unit-twin retry can retain fillers before it returns its
             // usable target. Failed creation owns those handles too.
-            let mut fillers = FILLERS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut fillers = FILLERS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (kept, released): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
                 .into_iter()
                 .partition(|d| previous_fillers.contains(&d.id));
@@ -541,7 +568,7 @@ async fn create_parked_inner(
 
 /// Reuse a spare without publishing it while a larger mode overlaps the
 /// user's screens. Its old origin is not necessarily safe at its new size.
-pub async fn reuse_parked(
+pub(crate) async fn reuse_parked(
     mut handle: VirtualDisplay,
     width: u32,
     height: u32,
@@ -706,7 +733,7 @@ fn parking_failure(
     let untucked: Vec<String> = fillers
         .iter()
         .filter(|&&f| cg::is_online(f) && !tucked(f, ids, arriving))
-        .map(|f| f.to_string())
+        .map(ToString::to_string)
         .collect();
     let all: Vec<String> = online
         .iter()

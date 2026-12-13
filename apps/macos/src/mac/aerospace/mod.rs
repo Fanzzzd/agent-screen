@@ -12,23 +12,23 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub struct AeroSpace {
+pub(crate) struct AeroSpace {
     executable: &'static str,
 }
 
 impl AeroSpace {
     /// Some while AeroSpace is running and its CLI is installed.
-    pub fn current() -> Option<AeroSpace> {
+    pub(crate) fn current() -> Option<Self> {
         if !super::app::is_running("bobko.aerospace") {
             return None;
         }
         ["/opt/homebrew/bin/aerospace", "/usr/local/bin/aerospace"]
             .into_iter()
             .find(|path| std::path::Path::new(path).exists())
-            .map(|executable| AeroSpace { executable })
+            .map(|executable| Self { executable })
     }
 
-    pub fn move_to_monitor_if(
+    pub(crate) fn move_to_monitor_if(
         &self,
         window: u32,
         monitor: &str,
@@ -47,7 +47,7 @@ impl AeroSpace {
         self.move_window(window, &workspace)
     }
 
-    pub fn move_window(&self, window: u32, workspace: &str) -> Result<(), String> {
+    pub(crate) fn move_window(&self, window: u32, workspace: &str) -> Result<(), String> {
         self.run(&[
             "move-node-to-workspace",
             "--window-id",
@@ -59,7 +59,7 @@ impl AeroSpace {
 
     /// Every window AeroSpace files in a workspace, in one call. With
     /// `ignored-monitors`, windows on an Agent Display aren't among them.
-    pub fn managed_windows(&self) -> Result<std::collections::HashSet<u32>, String> {
+    pub(crate) fn managed_windows(&self) -> Result<std::collections::HashSet<u32>, String> {
         Ok(self
             .run(&["list-windows", "--all", "--format", "%{window-id}"])?
             .lines()
@@ -68,7 +68,7 @@ impl AeroSpace {
     }
 
     /// The workspace a window belongs to.
-    pub fn workspace_of(&self, window: u32) -> Result<Option<String>, String> {
+    pub(crate) fn workspace_of(&self, window: u32) -> Result<Option<String>, String> {
         let id = window.to_string();
         Ok(self
             .run(&[
@@ -85,7 +85,7 @@ impl AeroSpace {
 
     /// Windows in the workspace shown on the monitor named `name`, in one
     /// call: right after a display change AeroSpace answers each call late.
-    pub fn visible_windows_on(&self, name: &str) -> Result<Vec<u32>, String> {
+    pub(crate) fn visible_windows_on(&self, name: &str) -> Result<Vec<u32>, String> {
         Ok(self
             .run(&[
                 "list-windows",
@@ -107,7 +107,7 @@ impl AeroSpace {
     /// The monitor AeroSpace files a window under, and whether its workspace
     /// shows there, from one snapshot. None for a window AeroSpace doesn't
     /// manage, such as a panel.
-    pub fn whereabouts(&self, window: u32) -> Result<Option<(String, bool)>, String> {
+    pub(crate) fn whereabouts(&self, window: u32) -> Result<Option<(String, bool)>, String> {
         let id = window.to_string();
         Ok(self
             .run(&[
@@ -129,14 +129,14 @@ impl AeroSpace {
     }
 
     /// Whether AeroSpace manages any Agent Display right now.
-    pub fn lists_agent_display(&self) -> Result<bool, String> {
+    pub(crate) fn lists_agent_display(&self) -> Result<bool, String> {
         Ok(self
             .run(&["list-monitors", "--format", "%{monitor-name}"])?
             .lines()
             .any(is_agent_display))
     }
 
-    pub fn monitor_id(&self, name: &str) -> Result<Option<String>, String> {
+    pub(crate) fn monitor_id(&self, name: &str) -> Result<Option<String>, String> {
         Ok(self
             .run(&["list-monitors", "--format", "%{monitor-id}|%{monitor-name}"])?
             .lines()
@@ -145,13 +145,13 @@ impl AeroSpace {
             .map(|(id, _)| id.to_string()))
     }
 
-    pub fn visible_workspace(&self, monitor: &str) -> Result<Option<String>, String> {
+    pub(crate) fn visible_workspace(&self, monitor: &str) -> Result<Option<String>, String> {
         let name = self.run(&["list-workspaces", "--monitor", monitor, "--visible"])?;
         let name = name.trim();
         Ok((!name.is_empty()).then(|| name.to_string()))
     }
 
-    pub fn window_ids(&self, workspace: &str) -> Result<Vec<u32>, String> {
+    pub(crate) fn window_ids(&self, workspace: &str) -> Result<Vec<u32>, String> {
         Ok(self
             .run(&[
                 "list-windows",
@@ -165,7 +165,7 @@ impl AeroSpace {
             .collect())
     }
 
-    pub fn move_workspace(&self, workspace: &str, monitor: &str) -> Result<(), String> {
+    pub(crate) fn move_workspace(&self, workspace: &str, monitor: &str) -> Result<(), String> {
         log::debug!("aerospace: workspace {workspace} to monitor {monitor}");
         self.run(&[
             "move-workspace-to-monitor",
@@ -176,13 +176,13 @@ impl AeroSpace {
         .map(|_| ())
     }
 
-    pub fn focus_workspace(&self, workspace: &str) -> Result<(), String> {
+    pub(crate) fn focus_workspace(&self, workspace: &str) -> Result<(), String> {
         self.run(&["workspace", workspace]).map(|_| ())
     }
 
     /// Every workspace's monitor, what each monitor shows, and the focused
     /// workspace, in one call.
-    pub fn layout(&self) -> Result<Layout, String> {
+    pub(crate) fn layout(&self) -> Result<Layout, String> {
         let mut layout = Layout::default();
         let list = self.run(&[
             "list-workspaces",
@@ -213,31 +213,24 @@ impl AeroSpace {
     /// Note where the user's workspaces are now, for `restore`. Workspaces
     /// on Agent Displays keep the monitor noted before. Call it only when no
     /// Agent Display shows a workspace of the user's.
-    pub fn remember(&self) {
+    pub(crate) fn remember(&self) {
         let Ok(now) = self.layout() else { return };
-        self.keep(now);
+        keep(now);
     }
 
     /// `remember`, while no Agent Display is there to have taken anything:
     /// before the first one opens.
-    pub fn remember_before_first(&self) {
+    pub(crate) fn remember_before_first(&self) {
         let Ok(now) = self.layout() else { return };
         if !now.monitor_of.values().any(|m| is_agent_display(m)) {
-            self.keep(now);
+            keep(now);
         }
-    }
-
-    fn keep(&self, now: Layout) {
-        let mut remembered = REMEMBERED.lock().unwrap();
-        *remembered = Some(merged(remembered.take(), now));
     }
 
     /// Where the user had a workspace, as a monitor AeroSpace can move it
     /// to now: the remembered monitor if it is still there, else the main.
-    pub fn home_of(&self, workspace: &str) -> String {
-        let monitor = REMEMBERED
-            .lock()
-            .unwrap()
+    pub(crate) fn home_of(&self, workspace: &str) -> String {
+        let monitor = remembered()
             .as_ref()
             .and_then(|l| l.monitor_of.get(workspace).cloned());
         monitor
@@ -248,20 +241,23 @@ impl AeroSpace {
     /// After workspaces moved back from Agent Displays: show on each of the
     /// user's monitors the workspace it showed before, and focus the one
     /// that was focused.
-    pub fn restore(&self) {
-        let Some(before) = REMEMBERED.lock().unwrap().clone() else {
+    pub(crate) fn restore(&self) {
+        let Some(before) = remembered().clone() else {
             return;
         };
         let Ok(now) = self.layout() else { return };
         for workspace in to_show(&before, &now) {
             log::info!("aerospace: showing workspace {workspace} where it was");
-            let _ = self.focus_workspace(&workspace);
+            if let Err(e) = self.focus_workspace(&workspace) {
+                log::warn!("aerospace: showing workspace {workspace} failed: {e}");
+            }
         }
         if let Some(focused) = before.focused
             && now.focused.as_ref() != Some(&focused)
             && !is_agent_display(before.monitor_of.get(&focused).map_or("", |m| m))
+            && let Err(e) = self.focus_workspace(&focused)
         {
-            let _ = self.focus_workspace(&focused);
+            log::warn!("aerospace: refocusing workspace {focused} failed: {e}");
         }
     }
 
@@ -278,7 +274,9 @@ impl AeroSpace {
         let reader = child.stdout.take().map(|mut stdout| {
             std::thread::spawn(move || {
                 let mut output = String::new();
-                let _ = stdout.read_to_string(&mut output);
+                if let Err(e) = stdout.read_to_string(&mut output) {
+                    log::debug!("aerospace: reading output failed: {e}");
+                }
                 output
             })
         });
@@ -288,8 +286,10 @@ impl AeroSpace {
                 break status;
             }
             if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                // The command is being abandoned; a process that already exited
+                // or cannot be reaped changes nothing for the caller.
+                child.kill().ok();
+                child.wait().ok();
                 return Err(format!(
                     "aerospace {} timed out",
                     args.first().unwrap_or(&"")
@@ -314,7 +314,7 @@ impl AeroSpace {
 
 /// Where AeroSpace keeps workspaces, by monitor name.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Layout {
+pub(crate) struct Layout {
     pub monitor_of: std::collections::HashMap<String, String>,
     /// The workspace each monitor shows.
     pub shown: std::collections::HashMap<String, String>,
@@ -322,6 +322,20 @@ pub struct Layout {
 }
 
 static REMEMBERED: std::sync::Mutex<Option<Layout>> = std::sync::Mutex::new(None);
+
+/// The remembered layout. A panic while it was held leaves the layout intact,
+/// so a poisoned lock is still safe to read.
+fn remembered() -> std::sync::MutexGuard<'static, Option<Layout>> {
+    REMEMBERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Remember `now`, merged over what was kept before.
+fn keep(now: Layout) {
+    let mut remembered = remembered();
+    *remembered = Some(merged(remembered.take(), now));
+}
 
 fn is_agent_display(monitor: &str) -> bool {
     monitor.starts_with("Agent Screen")
@@ -379,7 +393,7 @@ fn to_show(before: &Layout, now: &Layout) -> Vec<String> {
 /// Whether AeroSpace leaves Agent Displays alone, through its
 /// `ignored-monitors` option (docs/adr/0006).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ignoring {
+pub(crate) enum Ignoring {
     /// The config ignores Agent Displays.
     Yes,
     /// The running AeroSpace has the option and the config doesn't use it.
@@ -394,7 +408,7 @@ const PATTERN: &str = "'^Agent Screen'";
 
 /// None while AeroSpace isn't running. Reads AeroSpace's binary once per
 /// build, about 20 MB: run it off the main thread.
-pub fn ignoring() -> Option<Ignoring> {
+pub(crate) fn ignoring() -> Option<Ignoring> {
     store(read_ignoring(false))
 }
 
@@ -402,7 +416,7 @@ pub fn ignoring() -> Option<Ignoring> {
 /// unless it has loaded `ignored-monitors`. A Yes holds until AeroSpace or
 /// its config file changes, so later checks skip asking AeroSpace, which
 /// answers slowly just after a display appears.
-pub fn ignoring_with_display() -> Option<Ignoring> {
+pub(crate) fn ignoring_with_display() -> Option<Ignoring> {
     store(read_ignoring(true))
 }
 
@@ -418,7 +432,7 @@ static IGNORES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 /// Whether AeroSpace left Agent Displays alone when last checked: then
 /// nothing needs moving away from it.
-pub fn ignores_now() -> bool {
+pub(crate) fn ignores_now() -> bool {
     IGNORES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -447,7 +461,9 @@ fn read_ignoring(display_exists: bool) -> Option<Ignoring> {
         super::app::running_pid(&bundle).unwrap_or(0),
         path.and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()),
     );
-    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut loaded = LOADED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Asking AeroSpace makes it refresh every window, which takes a second
     // under load and stalls it meanwhile. With no Agent Display online it
     // would list none whatever its config, so the file decides; once one
@@ -488,7 +504,9 @@ fn contains(binary: &std::path::Path, needle: &'static [u8]) -> bool {
     )>;
     static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(Vec::new());
     let modified = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(modified) = modified
         && let Some((.., answer)) = seen
             .iter()
@@ -507,12 +525,12 @@ fn contains(binary: &std::path::Path, needle: &'static [u8]) -> bool {
 
 /// The config AeroSpace reads: `~/.aerospace.toml`, else the one under
 /// `$XDG_CONFIG_HOME`, by default `~/.config`.
-pub fn config_path() -> Option<std::path::PathBuf> {
+pub(crate) fn config_path() -> Option<std::path::PathBuf> {
     configs().into_iter().next()
 }
 
 /// Every config file present. AeroSpace refuses to start with two.
-pub fn configs() -> Vec<std::path::PathBuf> {
+pub(crate) fn configs() -> Vec<std::path::PathBuf> {
     [home().join(".aerospace.toml"), xdg_config_path()]
         .into_iter()
         .filter(|p| p.exists())
@@ -607,15 +625,16 @@ fn without_comments(text: &str) -> String {
 
 /// Whether a config's `ignored-monitors` matches Agent Displays. AeroSpace
 /// takes each entry as a case-insensitive regex searched in the name.
-pub fn ignores_agent_displays(text: &str) -> bool {
+pub(crate) fn ignores_agent_displays(text: &str) -> bool {
     let Some(list) = ignored_monitors_list(text) else {
         return false;
     };
-    let entries = regex::Regex::new(r#"'([^']*)'|"((?:[^"\\]|\\.)*)""#).unwrap();
+    let entries = regex::Regex::new(r#"'([^']*)'|"((?:[^"\\]|\\.)*)""#)
+        .expect("the quoted-string pattern is a valid regex");
     entries
         .captures_iter(&without_comments(&text[list]))
         .any(|c| {
-            let pattern = c.get(1).or(c.get(2)).map_or("", |m| m.as_str());
+            let pattern = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
             regex::RegexBuilder::new(pattern)
                 .case_insensitive(true)
                 .build()
@@ -624,7 +643,7 @@ pub fn ignores_agent_displays(text: &str) -> bool {
 }
 
 /// A config with Agent Displays added to `ignored-monitors`.
-pub fn with_agent_displays_ignored(text: &str) -> String {
+pub(crate) fn with_agent_displays_ignored(text: &str) -> String {
     if let Some(list) = ignored_monitors_list(text) {
         let separator = if text[list.clone()].trim().is_empty() {
             ""
@@ -645,14 +664,14 @@ pub fn with_agent_displays_ignored(text: &str) -> String {
 }
 
 /// What `ignore_agent_displays` did.
-pub struct Ignored {
+pub(crate) struct Ignored {
     pub config: std::path::PathBuf,
     /// The old config, kept beside it; None if there was none.
     pub backup: Option<std::path::PathBuf>,
 }
 
 /// Why `ignore_agent_displays` failed, and what the config is now.
-pub struct NotIgnored {
+pub(crate) struct NotIgnored {
     pub reason: String,
     /// The config as it was: nothing written, or the old one put back.
     pub unchanged: bool,
@@ -680,7 +699,7 @@ fn replace(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// Keeps the old config beside it and puts it back if AeroSpace refuses the
 /// new one. A user without a config gets AeroSpace's default config, which
 /// is what AeroSpace runs without one. Blocking.
-pub fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
+pub(crate) fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
     let aerospace = AeroSpace::current().ok_or_else(|| not_written("AeroSpace isn't running"))?;
     let present = configs();
     if present.len() > 1 {
@@ -697,33 +716,29 @@ pub fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
         }
         None => (xdg_config_path(), None),
     };
-    let base = match &old {
-        Some(old) => old.clone(),
-        None => {
-            let bundle = super::app::running_bundle("bobko.aerospace")
-                .ok_or_else(|| not_written("AeroSpace isn't running"))?;
-            std::fs::read_to_string(bundle.join("Contents/Resources/default-config.toml"))
-                .map_err(|e| not_written(format!("AeroSpace's default config: {e}")))?
-        }
+    let base = if let Some(old) = &old {
+        old.clone()
+    } else {
+        let bundle = super::app::running_bundle("bobko.aerospace")
+            .ok_or_else(|| not_written("AeroSpace isn't running"))?;
+        std::fs::read_to_string(bundle.join("Contents/Resources/default-config.toml"))
+            .map_err(|e| not_written(format!("AeroSpace's default config: {e}")))?
     };
-    let backup = match &old {
-        Some(old) => {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let mut backup = path.with_file_name(format!("{name}.before-agent-screen"));
-            let mut n = 2;
-            while backup.exists() {
-                backup = path.with_file_name(format!("{name}.before-agent-screen-{n}"));
-                n += 1;
-            }
-            std::fs::write(&backup, old).map_err(|e| not_written(e.to_string()))?;
-            Some(backup)
+    let backup = if let Some(old) = &old {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut backup = path.with_file_name(format!("{name}.before-agent-screen"));
+        let mut n = 2;
+        while backup.exists() {
+            backup = path.with_file_name(format!("{name}.before-agent-screen-{n}"));
+            n += 1;
         }
-        None => {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| not_written(e.to_string()))?;
-            }
-            None
+        std::fs::write(&backup, old).map_err(|e| not_written(e.to_string()))?;
+        Some(backup)
+    } else {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| not_written(e.to_string()))?;
         }
+        None
     };
     replace(&path, &with_agent_displays_ignored(&base)).map_err(|e| {
         not_written(format!(
@@ -736,7 +751,9 @@ pub fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
             Some(old) => replace(&path, old),
             None => std::fs::remove_file(&path),
         };
-        let _ = aerospace.run(&["reload-config", "--no-gui"]);
+        if let Err(e) = aerospace.run(&["reload-config", "--no-gui"]) {
+            log::warn!("aerospace: reloading the restored config failed: {e}");
+        }
         return Err(NotIgnored {
             reason: refused,
             unchanged: restored.is_ok(),

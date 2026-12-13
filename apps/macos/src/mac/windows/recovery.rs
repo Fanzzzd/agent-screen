@@ -13,7 +13,7 @@ use objc2_application_services::AXUIElement;
 /// bounds of the Agent Display the window is on, when it goes back: a
 /// window on screen there is beside it, not on the user's screens.
 /// Blocking.
-pub fn app_state(target: WindowTarget, leaving: Option<Rect>) -> AppState {
+pub(crate) fn app_state(target: WindowTarget, leaving: Option<Rect>) -> AppState {
     let pid = target.pid;
     let on = cg::on_screen_ids();
     let listed = ax::windows_minimized(pid);
@@ -68,7 +68,7 @@ pub fn app_state(target: WindowTarget, leaving: Option<Rect>) -> AppState {
 /// `still_valid()` turns false (the display ended or a Takeover started).
 /// With `require_off_screen`, a window that came onto the user's screen
 /// while it was looked at stays there (`NOW_ON_SCREEN`). Blocking.
-pub fn bring_out_if(
+pub(crate) fn bring_out_if(
     target: WindowTarget,
     display: DisplayId,
     require_off_screen: bool,
@@ -235,7 +235,9 @@ fn in_place_steps_if(
 ) -> Result<(), String> {
     // Most apps take a frame for a minimized window, which it gets once
     // out of the Dock; one that doesn't is moved right after.
-    let _ = ax::move_element_into_if(window, bounds, still_valid);
+    if let Err(error) = ax::move_element_into_if(window, bounds, still_valid) {
+        log::debug!("recover minimized: frame before restore: {error:?}");
+    }
     if !still_valid() {
         return Err("the display ended".into());
     }
@@ -285,7 +287,7 @@ fn in_place_steps_if(
 /// window that came onto the user's screen while it was looked at stays
 /// there (`NOW_ON_SCREEN`). The Space it came from, when it left one, and
 /// the frame it had there. Blocking.
-pub fn from_other_space_if(
+pub(crate) fn from_other_space_if(
     target: WindowTarget,
     display: DisplayId,
     require_off_screen: bool,
@@ -360,7 +362,7 @@ pub fn from_other_space_if(
 /// What `recover_if` changed to bring a window onto a display, so it can
 /// be undone, or remembered for the window's way home.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Recovered {
+pub(crate) struct Recovered {
     /// The frame it had in the Dock, when it came from there.
     pub docked: Option<Rect>,
     /// The macOS Space it came from, when it moved from another one.
@@ -372,7 +374,7 @@ pub struct Recovered {
 impl Recovered {
     /// Put the window back where the recovery found it: into the Dock, or
     /// onto the Space it came from. Blocking.
-    pub fn undo(self, target: WindowTarget) {
+    pub(crate) fn undo(self, target: WindowTarget) {
         if let Some(home) = self.docked
             && let Err(e) = put_back(target, home)
         {
@@ -399,7 +401,7 @@ impl Recovered {
 /// Space (`from_other_space_if`). With `require_off_screen`, a window that
 /// came onto the user's screen meanwhile stays there (`NOW_ON_SCREEN`).
 /// What changed, to undo it. Blocking.
-pub fn recover_if(
+pub(crate) fn recover_if(
     target: WindowTarget,
     display: DisplayId,
     require_off_screen: bool,
@@ -409,15 +411,13 @@ pub fn recover_if(
     let minimized = ax::window_element(target).map(|w| ax::is_minimized(&w));
     match minimized {
         Some(minimized) if hidden || minimized => {
-            super::bring_out_if(target, display, require_off_screen, still_valid).map(|docked| {
-                Recovered {
-                    docked,
-                    ..Recovered::default()
-                }
+            bring_out_if(target, display, require_off_screen, still_valid).map(|docked| Recovered {
+                docked,
+                ..Recovered::default()
             })
         }
         None if hidden => Err(Refusal::AppHidden.reason().into()),
-        _ => super::from_other_space_if(target, display, require_off_screen, still_valid).map(
+        _ => from_other_space_if(target, display, require_off_screen, still_valid).map(
             |(space, space_frame)| Recovered {
                 docked: None,
                 space,
