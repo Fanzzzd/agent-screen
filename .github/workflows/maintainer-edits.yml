@@ -16,6 +16,13 @@ on:  # zizmor: ignore[dangerous-triggers] comments through gh; never checks out 
 permissions:
   pull-requests: write
 
+# One run at a time per pull request, so a quick close and reopen can't
+# post the comment twice. Neither run is cancelled: the second sees the
+# first one's comment.
+concurrency:
+  group: maintainer-edits-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   ask:
     if: >-
