@@ -53,6 +53,17 @@ pub fn agents_window(
 /// `launch_front::RETURN_FRONT_WITHIN`.
 pub const FOCUS_ANSWER_LATE: Duration = Duration::from_millis(1_100);
 
+/// Whether the focused-window reader reads again, having made `reads`
+/// reads, at `now` with its deadline `until`: always at least once, then
+/// until the deadline. The main thread may reach the give-back after the
+/// deadline passed, stalled between the activation and its check; with
+/// no read at all the verdict would come at once without the app's
+/// focused window, and an app whose focused window sits on an Agent
+/// Display would keep the front and the user's keys.
+pub fn read_focus_again<T: Ord + Copy>(reads: usize, now: T, until: T) -> bool {
+    reads == 0 || now < until
+}
+
 /// The give-back's verdict on the app's windows `elapsed` after it came to
 /// the front: true as soon as they show the input brought it
 /// (`agents_window`), false once `FOCUS_SETTLES` passed without that, and
@@ -445,6 +456,25 @@ mod tests {
             settled(None, false, &[7], existed, agents, FOCUS_SETTLES),
             Some(false),
             "no read under way: nothing more to wait for"
+        );
+    }
+
+    #[test]
+    fn a_give_back_reached_late_still_reads_the_focused_window_once() {
+        // The main thread reached the give-back 600 ms after the activation,
+        // past the reader's deadline at 500 ms.
+        let until = ms(500);
+        assert!(read_focus_again(0, ms(600), until), "one read, late or not");
+        assert!(!read_focus_again(1, ms(600), until));
+        assert!(read_focus_again(3, ms(400), until));
+        // That read is under way: the verdict waits for its answer, which
+        // names a focused window on an Agent Display.
+        let existed = |_: u32| true;
+        let agents = |w: u32| w == 9;
+        assert_eq!(settled(None, true, &[9], existed, agents, ms(600)), None);
+        assert_eq!(
+            settled(Some(9), false, &[9], existed, agents, ms(900)),
+            Some(true)
         );
     }
 
