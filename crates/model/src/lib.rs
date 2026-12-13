@@ -100,18 +100,6 @@ pub mod window_turn;
 
 pub mod diagnostics;
 pub mod peek;
-#[cfg_attr(
-    test,
-    expect(
-        clippy::redundant_clone,
-        reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-    )
-)]
-#[expect(
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason,
-    reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 pub mod phone;
 #[expect(
     clippy::allow_attributes,

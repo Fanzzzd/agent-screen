@@ -1,9 +1,15 @@
-//! Pure rules for WebDriverAgent (WDA) signing-identity discovery, bundle ID
+//! Pure rules for `WebDriverAgent` (WDA) signing-identity discovery, bundle ID
 //! derivation, `.xctestrun` selection, `devicectl` USB device parsing, and
 //! structured `xcodebuild` / `idevice` failure classification. Zero OS calls.
 
+mod tunnel;
+
 use serde_json::Value;
 use std::collections::BTreeSet;
+pub use tunnel::{
+    MJPEG_PEEK_DIM, MJPEG_VIEWER_DIM, MjpegAction, TunnelRecord, allow_shared_wda_port,
+    is_leftover_tunnel, mjpeg_action, mjpeg_max_dim, parse_tunnel_ledger, wda_type_timeout,
+};
 
 /// One Apple code-signing identity from `security find-identity -v -p codesigning`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +100,7 @@ pub fn wda_bundle_id(team_id: &str) -> String {
     }
 }
 
-/// Pick the best physical-device WebDriverAgent `.xctestrun` filename from a
+/// Pick the best physical-device `WebDriverAgent` `.xctestrun` filename from a
 /// directory listing (ignoring `iphonesimulator` builds and unrelated schemes,
 /// and preferring the highest versioned `iphoneos` runner).
 pub fn select_xctestrun<'a>(filenames: &'a [&'a str]) -> Option<&'a str> {
@@ -342,7 +348,7 @@ pub fn normalize_udid(raw: &str) -> String {
     }
 }
 
-/// Pick the best installed WebDriverAgent runner bundle ID from a list of
+/// Pick the best installed `WebDriverAgent` runner bundle ID from a list of
 /// `(bundle_id, executable_name)` pairs reported by `installation_proxy`.
 ///
 /// Prefers Agent Screen's own signed bundle (`app.agentscreen.wda.*`), then
