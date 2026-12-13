@@ -17,6 +17,7 @@ import {
   writtenDate,
 } from "./blog.mjs";
 import { updateLlmsTxt } from "./set-release-version.mjs";
+import { versionUrls } from "./version-media.mjs";
 import worker from "../src/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -266,7 +267,7 @@ function trickyBlog() {
   );
   writeFileSync(
     join(src, "old-post.md"),
-    "---\ntitle: \"Current release: 0.1.52\"\ndescription: Old post, updated last.\npublished: 2026-01-01\nupdated: 2026-03-03\n---\nBody.\n",
+    "---\ntitle: \"Current release: 0.1.52\"\ndescription: This file describes release 0.1.52 (2026-12-13).\npublished: 2026-01-01\nupdated: 2026-03-03\n---\nBody.\n",
   );
   return src;
 }
@@ -297,6 +298,8 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   assert.ok(rss.includes('href = "https://agentscreen.app/blog/new-post/#setup"'));
   assert.ok(rss.includes('src="https://agentscreen.app/og.png"'));
   assert.ok(rss.includes('href="https://agentscreen.app/blog/new-post/rel/"'));
+  // The fenced example stays as written in the feed.
+  assert.ok(rss.includes("&lt;link href=&quot;/styles.css&quot;&gt;"));
   const xmllint = spawnSync("xmllint", ["--noout", "-"], { input: rss });
   if (!xmllint.error) assert.equal(xmllint.status, 0, String(xmllint.stderr));
   // Another site's /media/ URL and a path in code keep no ?v=.
@@ -308,6 +311,23 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   writeFileSync(join(pub, "llms.txt"), updateLlmsTxt(readFileSync(join(pub, "llms.txt"), "utf8"), "9.9.9", "2026-12-31"));
   const released = readFileSync(join(pub, "llms.txt"), "utf8");
   assert.ok(released.includes("Current release: 9.9.9 (2026-12-31)"));
-  assert.ok(released.includes("- [Current release: 0.1.52](https://agentscreen.app/blog/old-post/)"));
+  assert.ok(
+    released.includes(
+      "- [Current release: 0.1.52](https://agentscreen.app/blog/old-post/): This file describes release 0.1.52 (2026-12-13).",
+    ),
+  );
   assert.equal(run("--check").status, 0, String(run("--check").stderr));
+});
+
+test("versionUrls versions this site's assets in tags and JSON-LD, and nothing in text", () => {
+  const html =
+    '<img srcset="/media/a.webp 1x, /media/b.webp 2x" src=/media/c.webp alt="a > b" data-x="/og.png?v=old">' +
+    "<code>&lt;link href=&quot;/styles.css&quot;&gt; url=&#39;/media/e.png&#39;</code>" +
+    '<a href="https://e.com/media/p.png">x</a> "image": "https://agentscreen.app/og.png"';
+  assert.equal(
+    versionUrls(html, () => "H"),
+    '<img srcset="/media/a.webp?v=H 1x, /media/b.webp?v=H 2x" src=/media/c.webp?v=H alt="a > b" data-x="/og.png?v=H">' +
+      "<code>&lt;link href=&quot;/styles.css&quot;&gt; url=&#39;/media/e.png&#39;</code>" +
+      '<a href="https://e.com/media/p.png">x</a> "image": "https://agentscreen.app/og.png?v=H"',
+  );
 });

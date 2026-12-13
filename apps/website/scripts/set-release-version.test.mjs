@@ -45,6 +45,14 @@ test("updateLlmsTxt updates both llms.txt and llms-full.txt release lines", () =
   );
 });
 
+test("updateLlmsTxt changes only the intro before the first heading", () => {
+  const text = "> Current release: 0.1.50 (2026-12-08).\n\n## Blog\n\n- [Current release: 0.1.50](u): This file describes release 0.1.50 (2026-12-08).\n";
+  assert.equal(
+    updateLlmsTxt(text, "0.1.51", "2026-12-10"),
+    text.replace("> Current release: 0.1.50 (2026-12-08).", "> Current release: 0.1.51 (2026-12-10)."),
+  );
+});
+
 test("updateSitemap dates only the named pages", () => {
   const input = [
     "<url>\n    <loc>https://agentscreen.app/</loc>\n    <lastmod>2026-12-10</lastmod>\n  </url>",

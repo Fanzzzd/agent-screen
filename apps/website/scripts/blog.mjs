@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, rmdirSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { versionUrls } from "./version-media.mjs";
+import { TAG_OR_SITE_URL, versionUrls } from "./version-media.mjs";
 
 const SITE = "https://agentscreen.app";
 const BLOG = `${SITE}/blog/`;
@@ -29,7 +29,8 @@ export function esc(text) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 // `2026-12-13` as the pages write it: `Dec 13, 2026`.
@@ -466,16 +467,18 @@ ${posts
 
 // Feed readers get absolute src and href, resolved against the post's URL.
 export function absolutize(html, base) {
-  return html.replace(
-    /(\s(?:src|href|poster)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi,
-    (all, attr, double, single, bare) => {
-      const value = (double ?? single ?? bare).replace(/&amp;/g, "&");
-      try {
-        return `${attr}"${esc(new URL(value, base).href)}"`;
-      } catch {
-        return all;
-      }
-    },
+  // Only real tags: a code example is escaped text and stays as written.
+  return html.replace(TAG_OR_SITE_URL, (tag) =>
+    !tag.startsWith("<")
+      ? tag
+      : tag.replace(/(\s(?:src|href|poster)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi, (all, attr, double, single, bare) => {
+          const value = (double ?? single ?? bare).replace(/&amp;/g, "&");
+          try {
+            return `${attr}"${esc(new URL(value, base).href)}"`;
+          } catch {
+            return all;
+          }
+        }),
   );
 }
 
