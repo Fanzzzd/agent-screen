@@ -24,7 +24,7 @@ thread_local! {
 /// Draw `window`'s shadow in the app: no system shadow, and over the
 /// margin, mouse events go to what is below, as they would around a
 /// system shadow. The window takes them only over its content.
-pub fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
+pub(crate) fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
     window.setHasShadow(false);
     // GPUI opens every window titled, its content under a hidden title bar.
     // macOS draws a titled window's light rim along its top edge, which
@@ -65,7 +65,7 @@ pub fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
 }
 
 /// The margin `own_shadow` gave `window`, or none.
-pub fn margin(window: &NSWindow) -> [f64; 4] {
+pub(crate) fn margin(window: &NSWindow) -> [f64; 4] {
     MARGINS.with(|m| {
         m.borrow()
             .iter()
@@ -75,7 +75,7 @@ pub fn margin(window: &NSWindow) -> [f64; 4] {
 }
 
 /// `frame` less a margin of top, left, bottom, right, in Cocoa coordinates.
-pub fn inset(frame: NSRect, [top, left, bottom, right]: [f64; 4]) -> NSRect {
+pub(crate) fn inset(frame: NSRect, [top, left, bottom, right]: [f64; 4]) -> NSRect {
     NSRect::new(
         NSPoint::new(frame.origin.x + left, frame.origin.y + bottom),
         NSSize::new(
@@ -86,7 +86,7 @@ pub fn inset(frame: NSRect, [top, left, bottom, right]: [f64; 4]) -> NSRect {
 }
 
 /// `content` with a margin of top, left, bottom, right around it.
-pub fn outset(content: NSRect, [top, left, bottom, right]: [f64; 4]) -> NSRect {
+pub(crate) fn outset(content: NSRect, [top, left, bottom, right]: [f64; 4]) -> NSRect {
     inset(content, [-top, -left, -bottom, -right])
 }
 
@@ -94,7 +94,7 @@ pub fn outset(content: NSRect, [top, left, bottom, right]: [f64; 4]) -> NSRect {
 /// pointer over its content. Called on every move, and when a window moves
 /// or resizes. Skips hidden windows to avoid WindowServer fence IPCs while
 /// Peek, the Viewer and cards are closed.
-pub fn follow_pointer(at: NSPoint) {
+pub(crate) fn follow_pointer(at: NSPoint) {
     // A press keeps its window: a drag in the Viewer's picture that leaves
     // the card still ends there.
     let pressed = NSEvent::pressedMouseButtons() != 0;
@@ -120,7 +120,7 @@ pub fn follow_pointer(at: NSPoint) {
 // MARK: Windows
 
 /// The AppKit window behind a GPUI window.
-pub fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
+pub(crate) fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
@@ -132,7 +132,7 @@ pub fn ns_window(window: &gpui::Window) -> Option<Retained<NSWindow>> {
 
 /// A panel above other apps' windows, on every Space. Its card draws its
 /// own shadow (`own_shadow`).
-pub fn style_panel(window: &NSWindow, level: isize) {
+pub(crate) fn style_panel(window: &NSWindow, level: isize) {
     window.setLevel(level);
     window.setHidesOnDeactivate(false);
     window.setCollectionBehavior(
@@ -145,7 +145,7 @@ pub fn style_panel(window: &NSWindow, level: isize) {
 /// Whether a GPUI window may become key. GPUI's panel class says yes to
 /// key and main for every window, so each window gets a subclass of its
 /// own class that answers for it. Never main, either way.
-pub fn set_keyable(window: &NSWindow, keyable: bool) {
+pub(crate) fn set_keyable(window: &NSWindow, keyable: bool) {
     use objc2::ffi::object_setClass;
     use objc2::runtime::{AnyClass, Bool, ClassBuilder, Sel};
     extern "C-unwind" fn yes(_: &AnyObject, _: Sel) -> Bool {
@@ -180,8 +180,8 @@ pub fn set_keyable(window: &NSWindow, keyable: bool) {
     if let Some(class) = class {
         unsafe {
             object_setClass(
-                (window as *const NSWindow).cast_mut().cast(),
-                (class as *const AnyClass).cast(),
+                std::ptr::from_ref::<NSWindow>(window).cast_mut().cast(),
+                std::ptr::from_ref::<AnyClass>(class).cast(),
             )
         };
     }
@@ -229,24 +229,24 @@ fn card_key_registry() -> &'static std::sync::Mutex<CardKeyRegistry> {
 }
 
 fn window_addr(window: &NSWindow) -> usize {
-    (window as *const NSWindow) as usize
+    std::ptr::from_ref::<NSWindow>(window) as usize
 }
 
 /// Make `window` keyable only while `card_keys(true)` or
 /// `card_keys_for(window, true)`, as `set_keyable` does for good: cards take
 /// the keyboard for their text field and at no other time, so a click on
 /// their buttons leaves the user's app the keyboard. Never main.
-pub fn set_keyable_while_typing(window: &NSWindow) {
+pub(crate) fn set_keyable_while_typing(window: &NSWindow) {
     use objc2::ffi::object_setClass;
     use objc2::runtime::{AnyClass, Bool, ClassBuilder, Sel};
     extern "C-unwind" fn typing(this: &AnyObject, _: Sel) -> Bool {
         if GIVING_BACK.load(std::sync::atomic::Ordering::Relaxed) {
             return Bool::NO;
         }
-        let addr = (this as *const AnyObject) as usize;
+        let addr = std::ptr::from_ref::<AnyObject>(this) as usize;
         let allowed = card_key_registry()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .can_become_key(addr);
         Bool::new(allowed)
     }
@@ -273,36 +273,36 @@ pub fn set_keyable_while_typing(window: &NSWindow) {
     if let Some(class) = class {
         unsafe {
             object_setClass(
-                (window as *const NSWindow).cast_mut().cast(),
-                (class as *const AnyClass).cast(),
+                std::ptr::from_ref::<NSWindow>(window).cast_mut().cast(),
+                std::ptr::from_ref::<AnyClass>(class).cast(),
             )
         };
     }
 }
 
 /// The Help Card's reply field opened (true) or closed.
-pub fn card_keys(on: bool) {
+pub(crate) fn card_keys(on: bool) {
     card_key_registry()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .set_global(on);
 }
 
 /// Mark a specific typing card window (e.g. `DeviceCard`) as keyable (`true`)
 /// or unkeyable (`false`) without disturbing other cards such as `HelpCard`.
-pub fn card_keys_for(window: &NSWindow, on: bool) {
+pub(crate) fn card_keys_for(window: &NSWindow, on: bool) {
     card_key_registry()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .set_window(window_addr(window), on);
 }
 
 /// Whether any typing card (global Help Card or a registered card window) may
 /// take the keyboard now.
-pub fn card_keys_on() -> bool {
+pub(crate) fn card_keys_on() -> bool {
     card_key_registry()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .any_on()
 }
 
@@ -316,15 +316,15 @@ static GIVING_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// it leaves and comes straight back, in one turn of the run loop, without
 /// taking the keyboard again, and while it is away no other Agent Screen
 /// window, such as the Viewer, may take it.
-pub fn give_up_keys(window: &NSWindow) {
+pub(crate) fn give_up_keys(window: &NSWindow) {
+    use std::sync::atomic::Ordering;
     card_key_registry()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear_window(window_addr(window));
     if !window.isKeyWindow() {
         return;
     }
-    use std::sync::atomic::Ordering;
     GIVING_BACK.store(true, Ordering::Relaxed);
     window.orderOut(None);
     window.orderFrontRegardless();
@@ -335,18 +335,18 @@ pub fn give_up_keys(window: &NSWindow) {
 /// Take `window` off the screen without AppKit handing the keyboard to
 /// another Agent Screen window, such as the Viewer: the user's app keeps
 /// it.
-pub fn hide_giving_back(window: &NSWindow) {
+pub(crate) fn hide_giving_back(window: &NSWindow) {
+    use std::sync::atomic::Ordering;
     card_key_registry()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear_window(window_addr(window));
-    use std::sync::atomic::Ordering;
     GIVING_BACK.store(true, Ordering::Relaxed);
     window.orderOut(None);
     later(|| GIVING_BACK.store(false, Ordering::Relaxed));
 }
 
-pub fn is_key(window: &NSWindow) -> bool {
+pub(crate) fn is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
 }
 
@@ -363,7 +363,7 @@ thread_local! {
 /// GPUI sends `terminate:` from a main-queue block, and the quit waits in a
 /// nested run loop inside it, so no GPUI task runs until it is answered.
 /// `hold` therefore does its work right away or on its own thread.
-pub fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() -> bool + 'static) {
+pub(crate) fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() -> bool + 'static) {
     use objc2::ffi::object_setClass;
     use objc2::runtime::{AnyClass, ClassBuilder, Sel};
     extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) -> usize {
@@ -393,8 +393,8 @@ pub fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() -> bool
     if let Some(class) = class {
         unsafe {
             object_setClass(
-                (delegate as *const AnyObject).cast_mut().cast(),
-                (class as *const AnyClass).cast(),
+                std::ptr::from_ref::<AnyObject>(delegate).cast_mut().cast(),
+                std::ptr::from_ref::<AnyClass>(class).cast(),
             )
         };
     }
@@ -402,7 +402,7 @@ pub fn intercept_terminate(mtm: objc2::MainThreadMarker, hold: impl Fn() -> bool
 
 /// Let a held quit go ahead. Callable from any thread: the reply goes
 /// through the main run loop, which the waiting quit keeps running.
-pub fn reply_terminate() {
+pub(crate) fn reply_terminate() {
     main_runloop(|| {
         if let Some(mtm) = objc2::MainThreadMarker::new() {
             objc2_app_kit::NSApplication::sharedApplication(mtm)
@@ -411,12 +411,12 @@ pub fn reply_terminate() {
     });
 }
 
-pub const LEVEL_FLOATING: isize = 3;
-pub const LEVEL_POP_UP_MENU: isize = 101;
+pub(crate) const LEVEL_FLOATING: isize = 3;
+pub(crate) const LEVEL_POP_UP_MENU: isize = 101;
 
 /// Move and size `window` so its card fills `frame`: a window that draws
 /// its own shadow (`own_shadow`) takes its margin around it.
-pub fn set_frame(window: &NSWindow, frame: NSRect) {
+pub(crate) fn set_frame(window: &NSWindow, frame: NSRect) {
     window.setFrame_display(super::outset(frame, super::margin(window)), true);
     window.invalidateShadow();
     super::follow_pointer(NSEvent::mouseLocation());
@@ -427,19 +427,19 @@ pub fn set_frame(window: &NSWindow, frame: NSRect) {
 /// and inside an update GPUI can't draw, so the window would show its old
 /// picture in its new frame, with an empty strip, until its next frame:
 /// hundreds of ms while displays change.
-pub fn set_frame_later(window: &NSWindow, frame: NSRect) {
+pub(crate) fn set_frame_later(window: &NSWindow, frame: NSRect) {
     let window: Retained<NSWindow> = window.retain();
     later(move || set_frame(&window, frame));
 }
 
 /// Show without taking the keyboard from the user's app. Refresh mouse-ignore
 /// state for an unmoved pointer since `follow_pointer` skips hidden windows.
-pub fn order_front(window: &NSWindow) {
+pub(crate) fn order_front(window: &NSWindow) {
     window.orderFrontRegardless();
     super::follow_pointer(NSEvent::mouseLocation());
 }
 
-pub fn order_out(window: &NSWindow) {
+pub(crate) fn order_out(window: &NSWindow) {
     window.orderOut(None);
 }
 
@@ -451,7 +451,7 @@ thread_local! {
 /// as no press of the user's names one (ADR 0025): 1 by 1 point, clear, at
 /// the main screen's bottom-left corner, ignoring the mouse. Ordered in;
 /// its window number. Main thread.
-pub fn front_anchor() -> Option<u32> {
+pub(crate) fn front_anchor() -> Option<u32> {
     use objc2_app_kit::{NSBackingStoreType, NSWindowStyleMask};
     let mtm = MainThreadMarker::new()?;
     ANCHOR.with(|anchor| {
@@ -479,12 +479,12 @@ pub fn front_anchor() -> Option<u32> {
             window
         });
         window.orderFrontRegardless();
-        Some(window.windowNumber() as u32)
+        u32::try_from(window.windowNumber()).ok()
     })
 }
 
 /// The hold ended: the anchor goes.
-pub fn front_anchor_away() {
+pub(crate) fn front_anchor_away() {
     ANCHOR.with(|anchor| {
         if let Some(window) = anchor.borrow().as_ref() {
             window.orderOut(None);
@@ -492,13 +492,13 @@ pub fn front_anchor_away() {
     });
 }
 
-pub fn make_key(window: &NSWindow) {
+pub(crate) fn make_key(window: &NSWindow) {
     window.makeKeyWindow();
 }
 
 /// How an animation moves.
 #[derive(Clone, Copy)]
-pub enum Curve {
+pub(crate) enum Curve {
     /// Fast start, long soft landing: things arriving.
     Settle,
     /// Slow start: things leaving.
@@ -508,7 +508,7 @@ pub enum Curve {
 }
 
 /// Move `window` to `frame` and fade it to `alpha` over `seconds`.
-pub fn animate(window: &NSWindow, frame: NSRect, alpha: f64, seconds: f64) {
+pub(crate) fn animate(window: &NSWindow, frame: NSRect, alpha: f64, seconds: f64) {
     animate_frame(window, frame, seconds, Curve::Settle);
     animate_alpha(window, alpha, seconds, Curve::Settle);
 }
@@ -541,7 +541,7 @@ fn run_animation(
     }
 }
 
-pub fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curve: Curve) {
+pub(crate) fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curve: Curve) {
     let m = margin(window);
     if m != [0.0; 4] && window.isVisible() {
         let at = NSEvent::mouseLocation();
@@ -571,7 +571,7 @@ pub fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curve: Curv
     );
 }
 
-pub fn animate_alpha(window: &NSWindow, alpha: f64, seconds: f64, curve: Curve) {
+pub(crate) fn animate_alpha(window: &NSWindow, alpha: f64, seconds: f64, curve: Curve) {
     let window: Retained<NSWindow> = window.retain();
     run_animation(
         seconds,
@@ -584,29 +584,29 @@ pub fn animate_alpha(window: &NSWindow, alpha: f64, seconds: f64, curve: Curve) 
     );
 }
 
-pub fn set_alpha(window: &NSWindow, alpha: f64) {
+pub(crate) fn set_alpha(window: &NSWindow, alpha: f64) {
     window.setAlphaValue(alpha);
 }
 
 /// `window`'s card, in Cocoa coordinates: its frame less the margin where
 /// a window that draws its own shadow draws it. Every other window's card
 /// is its frame.
-pub fn frame(window: &NSWindow) -> NSRect {
+pub(crate) fn frame(window: &NSWindow) -> NSRect {
     super::inset(window.frame(), margin(window))
 }
 
 /// `window`'s whole frame, margin included: the origin of GPUI's window
 /// coordinates is its top-left corner.
-pub fn window_frame(window: &NSWindow) -> NSRect {
+pub(crate) fn window_frame(window: &NSWindow) -> NSRect {
     window.frame()
 }
 
-pub fn is_visible(window: &NSWindow) -> bool {
+pub(crate) fn is_visible(window: &NSWindow) -> bool {
     window.isVisible()
 }
 
 /// Whether WindowServer draws `window`'s shadow.
-pub fn has_shadow(window: &NSWindow) -> bool {
+pub(crate) fn has_shadow(window: &NSWindow) -> bool {
     window.hasShadow()
 }
 
@@ -614,7 +614,7 @@ pub fn has_shadow(window: &NSWindow) -> bool {
 /// corner, queued on AppKit's event loop as the user's click arrives, so
 /// it passes the app's event monitors and the window's hit testing. The
 /// real pointer stays where it is.
-pub fn post_click(window: &NSWindow, (x, y): (f64, f64)) -> Result<(), String> {
+pub(crate) fn post_click(window: &NSWindow, (x, y): (f64, f64)) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
     let height = window
         .contentView()
@@ -645,7 +645,7 @@ pub fn post_click(window: &NSWindow, (x, y): (f64, f64)) -> Result<(), String> {
 /// Queue one mouse event (down, dragged or up) for `window` at `(x, y)`,
 /// in window points from the top-left corner. Like [`post_click`] it only
 /// enters AppKit's event queue: the real pointer stays where it is.
-pub fn post_mouse_event(
+pub(crate) fn post_mouse_event(
     window: &NSWindow,
     kind: NSEventType,
     (x, y): (f64, f64),
@@ -675,12 +675,16 @@ pub fn post_mouse_event(
 }
 
 /// Queue one trackpad-style scroll event for `window` at `(x, y)`, in
-/// window points from the top-left corner. `phase` is the NSEvent scroll
+/// window points from the top-left corner. `phase` is the `NSEvent` scroll
 /// phase (1 began, 2 changed, 4 ended). The event is built from a
 /// CoreGraphics scroll event addressed to the window and handed to AppKit's
 /// queue only: nothing reaches the HID system, so the real pointer stays
 /// where it is.
-pub fn post_scroll_wheel(
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "one scroll step is a few hundred points, far inside i32"
+)]
+pub(crate) fn post_scroll_wheel(
     window: &NSWindow,
     (x, y): (f64, f64),
     (dx, dy): (f64, f64),
@@ -710,7 +714,11 @@ pub fn post_scroll_wheel(
     let e = Some(&*cg);
     CGEvent::set_location(e, cg_at);
     CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventIsContinuous, 1);
-    CGEvent::set_integer_value_field(e, CGEventField::ScrollWheelEventScrollPhase, phase as i64);
+    CGEvent::set_integer_value_field(
+        e,
+        CGEventField::ScrollWheelEventScrollPhase,
+        i64::from(phase),
+    );
     CGEvent::set_double_value_field(e, CGEventField::ScrollWheelEventPointDeltaAxis1, dy);
     CGEvent::set_double_value_field(e, CGEventField::ScrollWheelEventPointDeltaAxis2, dx);
     let number = window.windowNumber() as i64;

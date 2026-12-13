@@ -37,7 +37,7 @@ fn driver(route: PhoneRoute) -> &'static dyn PhoneDriver {
 
 /// Discover all connected phones across every local, remote, and synthetic
 /// driver concurrently. Blocking: call off the main thread.
-pub fn discover_all() -> Vec<PhoneInfo> {
+pub(crate) fn discover_all() -> Vec<PhoneInfo> {
     let h_android = std::thread::spawn(|| ANDROID.discover());
     // USB iPhones on every iOS USB route, from one usbmuxd pass.
     let h_usb = std::thread::spawn(ios_usb::discover);
@@ -86,7 +86,7 @@ pub fn discover_all() -> Vec<PhoneInfo> {
 }
 
 /// Capabilities of `info`'s current connection (no I/O, main-thread safe).
-pub fn caps(info: &PhoneInfo) -> PhoneCaps {
+pub(crate) fn caps(info: &PhoneInfo) -> PhoneCaps {
     driver(info.route).caps(info)
 }
 
@@ -106,7 +106,7 @@ pub(crate) fn media_busy(info: &PhoneInfo) -> bool {
 
 /// Whether the Viewer streams pointer events live to `info` instead of
 /// classifying press..release gestures locally.
-pub fn takes_direct(info: &PhoneInfo) -> bool {
+pub(crate) fn takes_direct(info: &PhoneInfo) -> bool {
     caps(info).pointer == PointerMode::Live
 }
 
@@ -185,17 +185,17 @@ pub(crate) fn live_input(info: &PhoneInfo, input: DirectInput) -> Result<(), Pho
 }
 
 /// Whether macOS iPhone Mirroring is installed on this Mac (for Add Device).
-pub fn mirroring_installed() -> bool {
+pub(crate) fn mirroring_installed() -> bool {
     ios_mirroring::is_installed()
 }
 
 /// Open macOS iPhone Mirroring from UI controls (Add Device / setup).
-pub fn open_iphone_mirroring() -> Result<(), String> {
+pub(crate) fn open_iphone_mirroring() -> Result<(), String> {
     ios_mirroring::open_app()
 }
 
 /// Restart the local ADB server from UI setup controls.
-pub fn restart_adb() -> Result<(), String> {
+pub(crate) fn restart_adb() -> Result<(), String> {
     android::restart_server()
 }
 
@@ -218,7 +218,7 @@ pub(crate) fn lift_held_press(phone_id: &str) {
 
 /// Stop active leases, held presses, and cached connections when `phone_id` is
 /// no longer used by any agent or shown by any UI surface.
-pub fn released(phone_id: &str) {
+pub(crate) fn released(phone_id: &str) {
     viewer_input::release_for_phone(phone_id);
     let pid = phone_id.to_string();
     ANDROID.release(&pid);
@@ -231,7 +231,7 @@ pub fn released(phone_id: &str) {
 
 /// Tear down managed helpers, cached sessions, and Viewer worker threads when
 /// `phone_id` disconnects or is removed by the user.
-pub fn disconnected(phone_id: &str) {
+pub(crate) fn disconnected(phone_id: &str) {
     viewer_input::stop_for_phone(phone_id);
     let pid = phone_id.to_string();
     ANDROID.disconnect(&pid);
@@ -243,7 +243,7 @@ pub fn disconnected(phone_id: &str) {
 }
 
 /// Stop all managed helpers, cached connections, and Viewer workers on quit.
-pub fn shutdown() {
+pub(crate) fn shutdown() {
     viewer_input::shutdown_all();
     ios_cd::shutdown_all();
     wda::shutdown_all();
@@ -252,7 +252,7 @@ pub fn shutdown() {
 
 /// At launch, off the main thread: stop any orphaned tunnels an earlier run of
 /// this instance left behind when it ended without [`shutdown`].
-pub fn reap_leftovers() {
+pub(crate) fn reap_leftovers() {
     if let Err(err) = std::thread::Builder::new()
         .name("phone-reap-leftovers".into())
         .spawn(wda::reap_leftover_tunnels)
@@ -264,7 +264,7 @@ pub fn reap_leftovers() {
 /// Assemble the phone-subsystem portion of `debugPhones`, preserving every
 /// existing key (`phoneStreams`, `phoneDirect`, `adbSource`, `wda`, `mesh`)
 /// and adding `coredevice`.
-pub fn debug_state(phones: &[PhoneInfo], streams: Value) -> Value {
+pub(crate) fn debug_state(phones: &[PhoneInfo], streams: &Value) -> Value {
     let phone_direct: Map<String, Value> = phones
         .iter()
         .map(|info| (info.id.clone(), json!(takes_direct(info))))
@@ -379,7 +379,7 @@ mod tests {
         };
         let state = debug_state(
             &[phone],
-            json!({ "ios-mirror:test": { "tier": "sc-window" } }),
+            &json!({ "ios-mirror:test": { "tier": "sc-window" } }),
         );
         let obj = state.as_object().expect("debug_state must be an object");
         for key in [

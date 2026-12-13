@@ -85,9 +85,11 @@ impl Shell {
                 if surface == "pretend-clear"
                     && let Some((viewer, _)) = self.viewer.clone()
                 {
-                    let _ = viewer.update(cx, |v, _, cx| {
-                        v.set_phone_stream_notice_preview(None, cx);
-                    });
+                    viewer
+                        .update(cx, |v, _, cx| {
+                            v.set_phone_stream_notice_preview(None, cx);
+                        })
+                        .ok();
                 }
                 let now = permissions::status();
                 self.check_permissions(now, None, None, cx);
@@ -146,7 +148,9 @@ impl Shell {
             "recordings-close" => {
                 if let Some(handle) = self.recordings.take() {
                     cx.defer(move |cx| {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        handle
+                            .update(cx, |_, window, _| window.remove_window())
+                            .ok();
                     });
                 }
                 if !self.dock_windows_open() {
@@ -165,7 +169,9 @@ impl Shell {
             "displays-close" => {
                 if let Some(handle) = self.displays.take() {
                     cx.defer(move |cx| {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        handle
+                            .update(cx, |_, window, _| window.remove_window())
+                            .ok();
                     });
                 }
                 if !self.dock_windows_open() {
@@ -179,7 +185,9 @@ impl Shell {
             "setup-window-close" => {
                 if let Some(handle) = self.setup {
                     cx.defer(move |cx| {
-                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        handle
+                            .update(cx, |_, window, _| window.remove_window())
+                            .ok();
                     });
                 }
             }
@@ -195,11 +203,13 @@ impl Shell {
                 self.open_setup(cx);
                 self.push_setup(cx);
                 if let Some(handle) = self.setup {
-                    let _ = handle.update(cx, |setup, _, cx| {
-                        setup.panes_forced = true;
-                        setup.wizard = None;
-                        setup.go(pane, cx);
-                    });
+                    handle
+                        .update(cx, |setup, _, cx| {
+                            setup.panes_forced = true;
+                            setup.wizard = None;
+                            setup.go(pane, cx);
+                        })
+                        .ok();
                 }
             }
             // The first-launch wizard at a step: 1 as with both permissions
@@ -216,7 +226,9 @@ impl Shell {
                 self.open_setup(cx);
                 self.push_setup(cx);
                 if let Some(handle) = self.setup {
-                    let _ = handle.update(cx, |setup, _, cx| setup.show_wizard(step, cx));
+                    handle
+                        .update(cx, |setup, _, cx| setup.show_wizard(step, cx))
+                        .ok();
                 }
             }
             // A confirmation in place, as its switch or button asks; Turn On
@@ -262,11 +274,13 @@ impl Shell {
                 };
                 self.open_setup(cx);
                 if let Some(handle) = self.setup {
-                    let _ = handle.update(cx, |setup, _, cx| {
-                        setup.panes_forced = true;
-                        setup.wizard = None;
-                        setup.jump(pane, row, cx);
-                    });
+                    handle
+                        .update(cx, |setup, _, cx| {
+                            setup.panes_forced = true;
+                            setup.wizard = None;
+                            setup.jump(pane, row, cx);
+                        })
+                        .ok();
                 }
             }
             // Escape in Settings: closes an open question first.
@@ -275,17 +289,21 @@ impl Shell {
             // rows under the fold, such as the wallpapers, in a capture.
             "setup-scroll-end" => {
                 if let Some(handle) = self.setup {
-                    let _ = handle.update(cx, |setup, _, cx| {
-                        setup.scroll.scroll_to_bottom();
-                        cx.notify();
-                    });
+                    handle
+                        .update(cx, |setup, _, cx| {
+                            setup.scroll.scroll_to_bottom();
+                            cx.notify();
+                        })
+                        .ok();
                 }
             }
             // Tab in Settings, as the user's key moves the keyboard to the
             // next button and shows its ring.
             "setup-tab" => {
                 if let Some(handle) = self.setup {
-                    let _ = handle.update(cx, |_, window, cx| window.focus_next(cx));
+                    handle
+                        .update(cx, |_, window, cx| window.focus_next(cx))
+                        .ok();
                 }
             }
             // The open setup window as with both permissions missing, the
@@ -384,7 +402,7 @@ impl Shell {
             // the keyboard from the user's app; Give a Window opens the
             // Give menu from the card.
             "card-help-continue" => {
-                let _ = self.answer_help(id, None, Answer::Continue, cx);
+                self.answer_help(id, None, Answer::Continue, cx).ok();
             }
             // `card-reply-long` opens it with a draft past the limit, which
             // shows its length.
@@ -394,14 +412,16 @@ impl Shell {
                     words.repeat(REPLY_CHARS / words.chars().count() + 2)
                 });
                 if let Some((card, _)) = self.card.clone() {
-                    let _ = card.update(cx, |card, window, cx| {
+                    card.update(cx, |card, window, cx| {
                         card.open_reply(id, draft, false, window, cx)
-                    });
+                    })
+                    .ok();
                 }
             }
             "card-reply-cancel" => {
                 if let Some((card, _)) = self.card.clone() {
-                    let _ = card.update(cx, |card, window, cx| card.close_reply(window, cx));
+                    card.update(cx, |card, window, cx| card.close_reply(window, cx))
+                        .ok();
                 }
             }
             "card-give-window" => {
@@ -521,7 +541,9 @@ impl Shell {
                 let Some((viewer, _)) = self.viewer.clone() else {
                     return Err("no Viewer".into());
                 };
-                let _ = viewer.update(cx, |viewer, _, cx| viewer.answer(id != 0, cx));
+                viewer
+                    .update(cx, |viewer, _, cx| viewer.answer(id != 0, cx))
+                    .ok();
             }
             "focus" => self.take_keyboard(),
             "viewer" => self.open_viewer(id, By::User, cx),
@@ -568,10 +590,12 @@ impl Shell {
                     _ => None,
                 };
                 if let Some((viewer, _)) = self.viewer.clone() {
-                    let _ = viewer.update(cx, |v, _, cx| {
-                        v.set_phone_stream_notice_preview(preview, cx);
-                        v.set_phone_setup_preview(setup_preview, cx);
-                    });
+                    viewer
+                        .update(cx, |v, _, cx| {
+                            v.set_phone_stream_notice_preview(preview, cx);
+                            v.set_phone_setup_preview(setup_preview, cx);
+                        })
+                        .ok();
                 }
             }
             "phone-request" | "phone-card" => {
@@ -604,7 +628,9 @@ impl Shell {
             "marked" => {
                 self.open_viewer(id, By::User, cx);
                 if let Some((viewer, _)) = self.viewer.clone() {
-                    let _ = viewer.update(cx, |viewer, _, cx| viewer.show_marked("nǐ hǎo", cx));
+                    viewer
+                        .update(cx, |viewer, _, cx| viewer.show_marked("nǐ hǎo", cx))
+                        .ok();
                 }
             }
             "stage" => {

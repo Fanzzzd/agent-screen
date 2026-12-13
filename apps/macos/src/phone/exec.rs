@@ -42,7 +42,7 @@ fn cleanup_child_and_readers(
 /// a hard wall-clock timeout and concurrent stdout/stderr draining so hung
 /// mobile daemons or large binary captures never deadlock Agent Screen
 /// (mobile-mcp #359, #450).
-pub fn run_cmd_with_timeout<S: AsRef<OsStr>>(
+pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
     program: &Path,
     args: &[S],
     timeout: Duration,

@@ -15,7 +15,7 @@ use std::cell::Cell;
 /// whole window, at its own corner radius and a frame behind the card, so
 /// a card that draws its own border showed two outlines. Every floating
 /// card draws one outline, its border, and one shadow, this one.
-pub const PANEL_MARGIN: [f64; 4] = [8., 28., 40., 28.];
+pub(crate) const PANEL_MARGIN: [f64; 4] = [8., 28., 40., 28.];
 const PANEL_SHADOW: [(f32, f32, f32); 2] = [
     // Opacity, drop, blur: a tight contact shadow and a soft wide one.
     (0.12, 1., 2.5),
@@ -23,7 +23,7 @@ const PANEL_SHADOW: [(f32, f32, f32); 2] = [
 ];
 
 /// A floating card's shadow, as Peek's.
-pub fn panel_shadow() -> Vec<BoxShadow> {
+pub(crate) fn panel_shadow() -> Vec<BoxShadow> {
     PANEL_SHADOW
         .iter()
         .map(|&(opacity, drop, blur)| BoxShadow {
@@ -36,11 +36,20 @@ pub fn panel_shadow() -> Vec<BoxShadow> {
         .collect()
 }
 
+/// `PANEL_MARGIN` in GPUI pixels.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the margins are small whole numbers, exact in f32"
+)]
+fn margin_px() -> [Pixels; 4] {
+    PANEL_MARGIN.map(|m| px(m as f32))
+}
+
 /// A window's root for a floating card with corners of `radius`: the card
 /// fills the window less `PANEL_MARGIN`, with its shadow behind it. The
 /// card keeps its own border, the one outline.
-pub fn shadowed(radius: f32, card: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(m as f32));
+pub(crate) fn shadowed(radius: f32, card: impl IntoElement) -> Div {
+    let [top, left, bottom, right] = margin_px();
     let place = |d: Div| d.absolute().top(top).left(left).bottom(bottom).right(right);
     div()
         .size_full()
@@ -51,8 +60,8 @@ pub fn shadowed(radius: f32, card: impl IntoElement) -> Div {
 
 /// The window's root around content that draws its own shadow: the content
 /// fills the window less `PANEL_MARGIN`.
-pub fn in_margin(content: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(m as f32));
+pub(crate) fn in_margin(content: impl IntoElement) -> Div {
+    let [top, left, bottom, right] = margin_px();
     div().size_full().relative().child(
         div()
             .absolute()
@@ -65,41 +74,41 @@ pub fn in_margin(content: impl IntoElement) -> Div {
 }
 
 #[derive(Clone, Copy)]
-pub struct Theme {
+pub(crate) struct Theme {
     /// The card behind the Viewer and Peek.
-    pub card: Hsla,
-    pub card_border: Hsla,
+    pub(crate) card: Hsla,
+    pub(crate) card_border: Hsla,
     /// Warm amber-tinted card surface and border while an approval waits (#206).
-    pub asking_card: Hsla,
-    pub asking_border: Hsla,
+    pub(crate) asking_card: Hsla,
+    pub(crate) asking_border: Hsla,
     /// Between the rows of a list on a card.
-    pub hairline: Hsla,
-    pub label: Hsla,
-    pub secondary: Hsla,
+    pub(crate) hairline: Hsla,
+    pub(crate) label: Hsla,
+    pub(crate) secondary: Hsla,
     /// Resting fill of a plain button.
-    pub control: Hsla,
-    pub control_hover: Hsla,
-    pub accent: Hsla,
-    pub orange: Hsla,
-    pub red: Hsla,
+    pub(crate) control: Hsla,
+    pub(crate) control_hover: Hsla,
+    pub(crate) accent: Hsla,
+    pub(crate) orange: Hsla,
+    pub(crate) red: Hsla,
     /// On, connected, running.
-    pub green: Hsla,
+    pub(crate) green: Hsla,
     /// Behind Settings' sidebar, and its selected row.
-    pub sidebar: Hsla,
-    pub sidebar_selected: Hsla,
+    pub(crate) sidebar: Hsla,
+    pub(crate) sidebar_selected: Hsla,
     /// Behind a display image that has no frame yet.
-    pub screen_empty: Hsla,
+    pub(crate) screen_empty: Hsla,
     /// Covers the user's menu bar on an Agent Display's picture.
-    pub menu_strip: Hsla,
+    pub(crate) menu_strip: Hsla,
     /// The chosen segment of a segmented control, raised off its track.
-    pub segment: Hsla,
+    pub(crate) segment: Hsla,
     /// The dimmed layer under a sheet.
-    pub scrim: Hsla,
-    pub sheet: Hsla,
+    pub(crate) scrim: Hsla,
+    pub(crate) sheet: Hsla,
 }
 
 /// The palettes, built from hex values.
-pub fn palette(dark: bool) -> Theme {
+pub(crate) fn palette(dark: bool) -> Theme {
     if dark {
         Theme {
             card: rgb(0x1e1e20).into(),
@@ -158,12 +167,12 @@ thread_local! {
 }
 
 /// Follow the user's accent color, given as sRGB for light and dark.
-pub fn set_accent(accent: Option<([f32; 3], [f32; 3])>) {
+pub(crate) fn set_accent(accent: Option<([f32; 3], [f32; 3])>) {
     let hsla = |[r, g, b]: [f32; 3]| Hsla::from(gpui::Rgba { r, g, b, a: 1.0 });
     ACCENT.with(|a| a.set(accent.map(|(light, dark)| (hsla(light), hsla(dark)))));
 }
 
-pub fn theme(window: &Window) -> Theme {
+pub(crate) fn theme(window: &Window) -> Theme {
     let dark = matches!(
         window.appearance(),
         WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -176,7 +185,7 @@ pub fn theme(window: &Window) -> Theme {
 }
 
 /// Icons, compiled in.
-pub struct Assets;
+pub(crate) struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
@@ -220,7 +229,7 @@ impl AssetSource for Assets {
 /// Mirroring's frame carries the glass's own black corners, which reach
 /// 52 px on a 428 px wide frame with their soft edge; 0.122 covers them.
 /// The other streams are rectangular and get a phone's rounding.
-pub fn phone_screen_ratio(platform: agent_screen_model::phone::PhonePlatform) -> f32 {
+pub(crate) fn phone_screen_ratio(platform: agent_screen_model::phone::PhonePlatform) -> f32 {
     use agent_screen_model::phone::PhonePlatform;
     match platform {
         PhonePlatform::Android => 0.09,
@@ -235,7 +244,7 @@ pub fn phone_screen_ratio(platform: agent_screen_model::phone::PhonePlatform) ->
 /// in the Viewer's first frames springing open from the menu bar, gets
 /// the smaller bound, never a panic: `f32::clamp` with that upper bound
 /// under 4 quit the app (#378).
-pub fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
+pub(crate) fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
     let short = f32::from(bounds.size.width)
         .min(f32::from(bounds.size.height))
         .max(0.0);
@@ -243,10 +252,10 @@ pub fn phone_screen_radius(ratio: f32, bounds: Bounds<Pixels>) -> f32 {
 }
 
 /// Rounds the corners of a live surface using a fixed radius.
-pub fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
+pub(crate) fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+        move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
             paint_corners(window, bounds, radius, color);
         },
     )
@@ -259,17 +268,20 @@ pub fn round_corners(radius: f32, color: Hsla) -> impl IntoElement {
 /// The visible size of a phone's live `frame`: its screen, `screen`
 /// pixels big, without the block padding a stream may add at the right
 /// and bottom (`phone::visible_frame`).
-pub fn phone_frame_size(frame: &CVPixelBuffer, screen: (u32, u32)) -> Option<(u32, u32)> {
-    let (w, h) = (frame.get_width() as u32, frame.get_height() as u32);
+pub(crate) fn phone_frame_size(frame: &CVPixelBuffer, screen: (u32, u32)) -> Option<(u32, u32)> {
+    let (w, h) = (
+        u32::try_from(frame.get_width()).ok()?,
+        u32::try_from(frame.get_height()).ok()?,
+    );
     (w > 0 && h > 0).then(|| agent_screen_model::phone::visible_frame((w, h), screen))
 }
 
 /// A phone's live `frame`, fitted into the element's bounds like
 /// `ObjectFit::Contain`, showing only the part that is its screen.
-pub fn phone_picture(frame: CVPixelBuffer, screen: (u32, u32)) -> impl IntoElement {
+pub(crate) fn phone_picture(frame: CVPixelBuffer, screen: (u32, u32)) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+        move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
             let Some(visible) = phone_frame_size(&frame, screen) else {
                 return;
             };
@@ -281,7 +293,11 @@ pub fn phone_picture(frame: CVPixelBuffer, screen: (u32, u32)) -> impl IntoEleme
 }
 
 /// `visible` (w, h) scaled to fit `bounds`, centered.
-pub fn fit_contain(bounds: Bounds<Pixels>, visible: (u32, u32)) -> Bounds<Pixels> {
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pixel sizes stay far below 2^24, where f32 is exact"
+)]
+pub(crate) fn fit_contain(bounds: Bounds<Pixels>, visible: (u32, u32)) -> Bounds<Pixels> {
     let (w, h) = (
         f32::from(bounds.size.width).max(0.),
         f32::from(bounds.size.height).max(0.),
@@ -299,7 +315,11 @@ pub fn fit_contain(bounds: Bounds<Pixels>, visible: (u32, u32)) -> Bounds<Pixels
 
 /// Paints `frame` so its top-left `visible` part fills `fit` exactly; the
 /// padding beyond it is clipped away.
-pub fn paint_phone_frame(
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pixel sizes stay far below 2^24, where f32 is exact"
+)]
+pub(crate) fn paint_phone_frame(
     window: &mut Window,
     fit: Bounds<Pixels>,
     frame: &CVPixelBuffer,
@@ -322,6 +342,10 @@ pub fn paint_phone_frame(
 }
 
 /// `bounds` shrunk to whole device pixels.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "l, t, r, b are the edges and s the scale factor"
+)]
 fn inner_pixels(window: &Window, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     let s = window.scale_factor();
     let (l, t) = (f32::from(bounds.left()), f32::from(bounds.top()));
@@ -334,7 +358,11 @@ fn inner_pixels(window: &Window, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
 /// Paints the parts `rects` (`x, y, w, h` in the screenshot's pixels) of a
 /// screenshot `shot` of the whole screen over a phone's picture at `fit`:
 /// what iOS leaves out of the video stream, such as the passcode keypad.
-pub fn paint_phone_overlay(
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "pixel sizes stay far below 2^24, where f32 is exact"
+)]
+pub(crate) fn paint_phone_overlay(
     window: &mut Window,
     fit: Bounds<Pixels>,
     shot: &CVPixelBuffer,
@@ -396,6 +424,11 @@ const CONTINUOUS_REACH: f32 = 1.528_665;
 /// The points of one continuous corner of radius `r` at `corner`, whose
 /// two edges run along `dx` and `dy` (each +1 or -1), from the point on
 /// the horizontal edge to the point on the vertical one.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "Bezier weights a..d over t, as in the standard formula"
+)]
+#[expect(clippy::cast_precision_loss, reason = "step counts are tiny")]
 fn continuous_corner(corner: (f32, f32), (dx, dy): (f32, f32), r: f32) -> Vec<(f32, f32)> {
     const STEPS: usize = 10;
     let at = |(u, v): (f32, f32)| (corner.0 + dx * u * r, corner.1 + dy * v * r);
@@ -444,7 +477,12 @@ fn corners_of(bounds: Bounds<Pixels>) -> [((f32, f32), (f32, f32)); 4] {
 /// Paints `color` outside an Apple continuous corner of radius `r` at
 /// each corner of `bounds`, so a phone's rectangular picture under it
 /// takes the shape of its screen.
-pub fn paint_phone_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
+pub(crate) fn paint_phone_corners(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    r: f32,
+    color: Hsla,
+) {
     let r = continuous_radius(bounds, r);
     if r <= 0. {
         return;
@@ -464,7 +502,7 @@ pub fn paint_phone_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, 
 
 /// Fills `bounds` in `color` in the shape of a phone's screen: Apple
 /// continuous corners of radius `r`.
-pub fn paint_phone_shape(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
+pub(crate) fn paint_phone_shape(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
     let r = continuous_radius(bounds, r);
     let mut path = PathBuilder::fill();
     let mut first = true;
@@ -492,10 +530,10 @@ pub fn paint_phone_shape(window: &mut Window, bounds: Bounds<Pixels>, r: f32, co
 }
 
 /// [`paint_phone_corners`] over the whole element, for a phone's picture.
-pub fn round_phone_corners(radius: f32, color: Hsla) -> impl IntoElement {
+pub(crate) fn round_phone_corners(radius: f32, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
+        move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
             paint_phone_corners(window, bounds, radius, color);
         },
     )
@@ -507,7 +545,13 @@ pub fn round_phone_corners(radius: f32, color: Hsla) -> impl IntoElement {
 
 /// Paints `color` outside a quarter circle of radius `r` at each corner of
 /// `bounds`, so a rectangular surface under it reads as a rounded one.
-pub fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the step count is clamped to 12..=32"
+)]
+#[expect(clippy::cast_precision_loss, reason = "step counts are tiny")]
+pub(crate) fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32, color: Hsla) {
     let (l, t) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let (rr, b) = (
         l + f32::from(bounds.size.width),

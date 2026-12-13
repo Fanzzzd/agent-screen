@@ -20,8 +20,10 @@ pub(super) async fn handle(
                 .and_then(|s| agent_screen_model::phone::PhonePlatform::parse(&s))
                 .unwrap_or(agent_screen_model::phone::PhonePlatform::Android);
             let name = p.string("name").unwrap_or_else(|| "Test Pixel".into());
-            let width = p.int("width").unwrap_or(1080).clamp(200, 4000) as u32;
-            let height = p.int("height").unwrap_or(2400).clamp(200, 4000) as u32;
+            let width =
+                u32::try_from(p.int("width").unwrap_or(1080).clamp(200, 4000)).unwrap_or(1080);
+            let height =
+                u32::try_from(p.int("height").unwrap_or(2400).clamp(200, 4000)).unwrap_or(2400);
             let is_physical = p.bool("isPhysical").unwrap_or(true);
             let info = agent_screen_model::phone::PhoneInfo {
                 id: id.clone(),
@@ -40,7 +42,7 @@ pub(super) async fn handle(
             // action fails with that reason.
             let window = p.int("windowPid").map(|pid| WindowTarget {
                 pid: pid as i32,
-                window_id: p.int("windowId").unwrap_or(0) as u32,
+                window_id: u32::try_from(p.int("windowId").unwrap_or(0)).unwrap_or(0),
             });
             crate::phone::register_test_phone(info, window, p.string("failWith"));
             let discovered = off(cx, crate::phone::discover_all).await;
@@ -79,7 +81,7 @@ pub(super) async fn handle(
             let allow = p.bool("allow").unwrap_or(true);
             let req_id = p
                 .int("requestId")
-                .map(|v| v as u64)
+                .map(|v| u64::try_from(v).unwrap_or(u64::MAX))
                 .or_else(|| core.read_with(cx, |c, _| c.phones.front_request().map(|r| r.id)));
             let answered =
                 req_id.and_then(|id| core.update(cx, |c, cx| c.answer_phone_access(id, allow, cx)));
@@ -150,7 +152,7 @@ async fn debug_phone_viewer_pointer(
     let op = p.string("op").unwrap_or_else(|| "tap".into());
     let unit = |key: &str, default: f64| p.number(key).unwrap_or(default).clamp(0.0, 1.0);
     let steps_of = |key: &str, default: i64, lo: i64, hi: i64| {
-        p.int(key).unwrap_or(default).clamp(lo, hi) as u64
+        u32::try_from(p.int(key).unwrap_or(default).clamp(lo, hi)).unwrap_or(1)
     };
     let send = |cx: &mut AsyncApp, event: Ev| -> Result<[f64; 4], ControlError> {
         cx.update(|cx| {
@@ -179,13 +181,13 @@ async fn debug_phone_viewer_pointer(
             let screen = send(cx, Ev::Down(fx, fy))?;
             for step in 1..=steps {
                 cx.background_executor()
-                    .timer(Duration::from_millis(interval))
+                    .timer(Duration::from_millis(u64::from(interval)))
                     .await;
-                let t = step as f64 / steps as f64;
+                let t = f64::from(step) / f64::from(steps);
                 send(cx, Ev::Drag(fx + (tx - fx) * t, fy + (ty - fy) * t))?;
             }
             cx.background_executor()
-                .timer(Duration::from_millis(interval))
+                .timer(Duration::from_millis(u64::from(interval)))
                 .await;
             send(cx, Ev::Up(tx, ty))?;
             Ok(json!({ "op": "drag", "posted": steps + 2, "screenRect": screen }))
@@ -200,7 +202,7 @@ async fn debug_phone_viewer_pointer(
             for i in 0..count {
                 if i > 0 {
                     cx.background_executor()
-                        .timer(Duration::from_millis(interval))
+                        .timer(Duration::from_millis(u64::from(interval)))
                         .await;
                 }
                 // NSEvent scroll phases: 1 began, 2 changed, 4 ended.

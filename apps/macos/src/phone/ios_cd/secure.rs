@@ -64,6 +64,8 @@ fn with_luma<R>(pb: &CVPixelBuffer, f: impl FnOnce(&[u8], usize, usize, usize) -
     if pb.lock_base_address(kCVPixelBufferLock_ReadOnly) != 0 {
         return None;
     }
+    // SAFETY: the base address is locked above, and plane 0 exists in every
+    // `420f` buffer; a null result is checked before use.
     let base = unsafe { pb.get_base_address_of_plane(0) } as *const u8;
     let (stride, w, h) = (
         pb.get_bytes_per_row_of_plane(0),
@@ -81,6 +83,12 @@ fn with_luma<R>(pb: &CVPixelBuffer, f: impl FnOnce(&[u8], usize, usize, usize) -
 
 /// The parts of `shot` the stream lacks, in the screenshot's pixels, from
 /// the frames just before (`before`) and after (`after`) the screenshot.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "pixel coordinates are non-negative and far below 2^24, where f32 is exact"
+)]
 pub(crate) fn hidden_in(
     before: &CVPixelBuffer,
     after: &CVPixelBuffer,
@@ -176,6 +184,12 @@ pub(crate) fn hidden_in(
 
 /// A coarse luma grid of `frame` ([`COLS`] columns of square cells), to tell
 /// whether the stream changed since the last screenshot.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "pixel coordinates are non-negative and far below 2^24, where f32 is exact"
+)]
 pub(crate) fn luma_grid(frame: &CVPixelBuffer) -> Option<Vec<u8>> {
     with_luma(frame, |f, stride, w, h| {
         let cell = w as f32 / COLS as f32;

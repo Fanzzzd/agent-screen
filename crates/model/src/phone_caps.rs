@@ -29,6 +29,7 @@ impl KeySet {
         (self.0 & Self::bit(key)) != 0
     }
 
+    #[must_use]
     pub const fn with(self, key: PhoneKey) -> Self {
         Self(self.0 | Self::bit(key))
     }
@@ -100,7 +101,7 @@ pub struct PhoneCaps {
     pub prepares_on_capture: bool,
 }
 
-/// WebDriverAgent key execution target for `IosWda` and `IosWdaEndpoint`.
+/// `WebDriverAgent` key execution target for `IosWda` and `IosWdaEndpoint`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WdaKey {
     Button(&'static str),
@@ -111,7 +112,7 @@ pub enum WdaKey {
     EdgeBack,
 }
 
-/// CoreDevice HID key execution target for `IosCoreDevice` (iOS 27+).
+/// `CoreDevice` HID key execution target for `IosCoreDevice` (iOS 27+).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CdKey {
     Button { page: u16, usage: u16 },
@@ -172,7 +173,7 @@ pub fn android_keycode(key: PhoneKey) -> Option<u32> {
     })
 }
 
-/// WebDriverAgent key mapping (`IosWda` and `IosWdaEndpoint`).
+/// `WebDriverAgent` key mapping (`IosWda` and `IosWdaEndpoint`).
 pub fn wda_key(key: PhoneKey) -> Option<WdaKey> {
     match key {
         PhoneKey::Home => Some(WdaKey::Button("home")),
@@ -196,7 +197,7 @@ pub fn wda_key(key: PhoneKey) -> Option<WdaKey> {
     }
 }
 
-/// CoreDevice HID key mapping (`IosCoreDevice`, iOS 27+), containing only
+/// `CoreDevice` HID key mapping (`IosCoreDevice`, iOS 27+), containing only
 /// hardware-verified Consumer page (`0x0C`), USB HID Keyboard page (`0x07`),
 /// and edge-back swipe mappings.
 pub fn coredevice_key(key: PhoneKey) -> Option<CdKey> {
@@ -431,11 +432,11 @@ pub fn dock_keys(keys: KeySet, platform: PhonePlatform) -> Vec<PhoneKey> {
 }
 
 /// Standard iOS left-edge back swipe path `((start_x, start_y), (end_x, end_y))`
-/// in screenshot pixels, shared by WDA, CoreDevice, iPhone Mirroring, and iOS
+/// in screenshot pixels, shared by WDA, `CoreDevice`, iPhone Mirroring, and iOS
 /// Simulator.
 pub fn ios_edge_back_path(size: (u32, u32)) -> ((f64, f64), (f64, f64)) {
-    let w = size.0.max(1) as f64;
-    let h = size.1.max(1) as f64;
+    let w = f64::from(size.0.max(1));
+    let h = f64::from(size.1.max(1));
     let start_x = 6.0_f64.min(w * 0.1);
     let end_x = (w * 0.72).max(start_x);
     let y = h * 0.5;
@@ -496,7 +497,10 @@ mod tests {
         assert_eq!(wda_key(PhoneKey::Mute), None);
         assert_eq!(wda_key(PhoneKey::Recents), None);
         assert_eq!(wda_key(PhoneKey::Menu), None);
+    }
 
+    #[test]
+    fn wda_routes_advertise_escape_tab_back() {
         for route in [PhoneRoute::IosWda, PhoneRoute::IosWdaEndpoint] {
             let caps = base_caps(route);
             assert!(caps.keys.contains(PhoneKey::Escape));

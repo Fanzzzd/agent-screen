@@ -6,7 +6,7 @@
 //! - Opening the Viewer brings it up: available, tier `cd-hevc`, the
 //!   pinned `27B52` Developer Disk Image mounted, live frames within 60 s.
 //! - The streaming gate (`debugIosCd gate`, Viewer closed) decodes without
-//!   errors into an IOSurface.
+//!   errors into an `IOSurface`.
 //! - Reopening the Viewer streams again, and a drag sent through the
 //!   Viewer reaches the phone as touch events (`hid.sent` rises) without
 //!   moving the Mac's real pointer.
@@ -151,6 +151,10 @@ fn camera_lines(log: &str) -> Vec<String> {
         .collect()
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "a test script tells the person running it how to run it"
+)]
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
@@ -193,7 +197,9 @@ fn main() -> ExitCode {
                         let found = forbidden_children(pid);
                         if !found.is_empty() {
                             spawned.store(true, Ordering::Relaxed);
-                            seen.lock().unwrap().extend(found);
+                            seen.lock()
+                                .expect("the monitor holds the lock only to extend it")
+                                .extend(found);
                         }
                         sleep_ms(200);
                     }
@@ -208,12 +214,16 @@ fn main() -> ExitCode {
             }
             stop.store(true, Ordering::Relaxed);
             if let Some(monitor) = monitor {
-                let _ = monitor.join();
+                monitor.join().ok();
             }
             check(
                 "Agent Screen spawned no xcodebuild, xcrun, iproxy, brew, codesign or idevice_id",
                 !spawned.load(Ordering::Relaxed),
-                format!("{:?}", seen.lock().unwrap()),
+                format!(
+                    "{:?}",
+                    seen.lock()
+                        .expect("the monitor holds the lock only to extend it")
+                ),
             );
             check(
                 "the run left the real pointer where it was",
@@ -262,8 +272,24 @@ fn test(control: &Control, phone: &Phone) -> Result<()> {
         runners.is_null() || runners["phase"] == "idle",
         runners.to_string(),
     );
+    check_viewer(control, id, udid)?;
+    check_gate(control, udid)?;
+    check_drag(control, id, udid)?;
+    check_attach(control, id, udid)?;
 
-    // Viewer: the stream comes up by itself.
+    // Closing the Viewer ends the display lease.
+    control.call("debugShow", json!({ "surface": "collapse" }))?;
+    let (off, phones) = wait_for(control, 20, |p| p["coredevice"][udid]["lease"] == "off")?;
+    check(
+        &format!("{udid}: closing the Viewer drops the display lease within 20 s"),
+        off,
+        phones["coredevice"][udid].to_string(),
+    );
+    Ok(())
+}
+
+/// Viewer: the stream comes up by itself, on the pinned disk image.
+fn check_viewer(control: &Control, id: &str, udid: &str) -> Result<()> {
     control.call(
         "debugShow",
         json!({ "surface": "phone-viewer", "phoneId": id }),
@@ -299,8 +325,11 @@ fn test(control: &Control, phone: &Phone) -> Result<()> {
         next > first,
         phones["coredevice"][udid].to_string(),
     );
+    Ok(())
+}
 
-    // The gate owns the phone's display service: close the Viewer first.
+/// The gate owns the phone's display service: close the Viewer first.
+fn check_gate(control: &Control, udid: &str) -> Result<()> {
     control.call("debugShow", json!({ "surface": "collapse" }))?;
     sleep_ms(1000);
     let gate = control.call(
@@ -320,8 +349,11 @@ fn test(control: &Control, phone: &Phone) -> Result<()> {
         gate["dims"][2] == true,
         gate["dims"].to_string(),
     );
+    Ok(())
+}
 
-    // Reopen: streams live again, and a drag reaches the phone.
+/// Reopen: streams live again, and a drag reaches the phone.
+fn check_drag(control: &Control, id: &str, udid: &str) -> Result<()> {
     control.call(
         "debugShow",
         json!({ "surface": "phone-viewer", "phoneId": id }),
@@ -363,8 +395,11 @@ fn test(control: &Control, phone: &Phone) -> Result<()> {
         pointer_now()? == pointer,
         pointer,
     );
+    Ok(())
+}
 
-    // An agent attaches it and reads its screen.
+/// An agent attaches it and reads its screen.
+fn check_attach(control: &Control, id: &str, udid: &str) -> Result<()> {
     let mcp = McpClient::start(&[("E2E_CLIENT_NAME", "ioscd")])?;
     let asked = mcp.begin("use_display", json!({ "phone": id }))?;
     for _ in 0..100 {
@@ -398,15 +433,6 @@ fn test(control: &Control, phone: &Phone) -> Result<()> {
         );
     }
     mcp.close();
-
-    // Closing the Viewer ends the display lease.
-    control.call("debugShow", json!({ "surface": "collapse" }))?;
-    let (off, phones) = wait_for(control, 20, |p| p["coredevice"][udid]["lease"] == "off")?;
-    check(
-        &format!("{udid}: closing the Viewer drops the display lease within 20 s"),
-        off,
-        phones["coredevice"][udid].to_string(),
-    );
     Ok(())
 }
 

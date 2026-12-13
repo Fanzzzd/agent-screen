@@ -94,6 +94,10 @@ pub(crate) async fn provider_for_udid(udid: &str) -> Result<UsbmuxdProvider, Ide
 // MARK: - Per-UDID pending pairing state
 
 #[derive(Clone, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one phone, each set and cleared on its own"
+)]
 struct PairState {
     /// Discovery saw the phone passcode-locked (vs. waiting for Trust).
     locked: bool,
@@ -114,7 +118,9 @@ fn pair_states() -> &'static Mutex<HashMap<String, PairState>> {
 }
 
 fn with_state<R>(udid: &str, f: impl FnOnce(&mut PairState) -> R) -> R {
-    let mut guard = pair_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = pair_states()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(guard.entry(udid.to_string()).or_default())
 }
 
@@ -194,7 +200,7 @@ pub(crate) fn end_devmode_poll(udid: &str) {
 pub(crate) fn clear(udid: &str) {
     pair_states()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(udid);
 }
 
@@ -205,7 +211,7 @@ pub(crate) async fn has_pair_record(udid: &str) -> Result<bool, String> {
         .map_err(|e| format!("usbmuxd connect failed: {e}"))?;
     match mux.get_pair_record(udid).await {
         Ok(_) => Ok(true),
-        Err(IdeviceError::UnexpectedResponse(_)) | Err(IdeviceError::NotFound) => Ok(false),
+        Err(IdeviceError::UnexpectedResponse(_) | IdeviceError::NotFound) => Ok(false),
         Err(err) => {
             log::debug!("ios_cd {udid}: get_pair_record returned {err}");
             Ok(false)
@@ -213,7 +219,7 @@ pub(crate) async fn has_pair_record(udid: &str) -> Result<bool, String> {
     }
 }
 
-/// A fresh upper-case HostID for one pairing attempt; reuse it across the
+/// A fresh upper-case `HostID` for one pairing attempt; reuse it across the
 /// re-sent `Pair` requests of that attempt so iOS shows one Trust dialog.
 pub(crate) fn new_host_id() -> String {
     uuid::Uuid::new_v4().to_string().to_uppercase()

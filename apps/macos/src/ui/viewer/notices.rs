@@ -159,7 +159,7 @@ fn notice_action(
             } else {
                 let pid = action_pid.clone();
                 tell(&action_shell, cx, move |shell, cx| {
-                    shell.reconnect_phone(pid, cx);
+                    shell.reconnect_phone(&pid, cx);
                 });
             }
         })

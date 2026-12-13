@@ -33,6 +33,10 @@ fn usb_iphone_present() -> bool {
         .any(|l| l.contains("-o iPhone@") || l.contains("-o iPad@"))
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "the script asks the person at the Mac to unplug and replug the phone"
+)]
 fn ask_user(what: &str) {
     eprintln!("\n>>>>>> {what}\n");
 }
@@ -66,6 +70,10 @@ fn png(image: Option<Vec<u8>>) -> bool {
     image.is_some_and(|b| b.len() > 1000 && b.starts_with(b"\x89PNG"))
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "a test script tells the person running it how to run it"
+)]
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
@@ -143,16 +151,7 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         "debugShow",
         json!({ "surface": "phone-viewer", "phoneId": id }),
     )?;
-    let started = Instant::now();
-    let mut live = false;
-    while started.elapsed() < RECOVER {
-        let phones = control.call("debugPhones", json!({}))?;
-        if frames(&phones, udid) > 0 {
-            live = true;
-            break;
-        }
-        sleep_ms(250);
-    }
+    let live = wait_live(control, udid)?;
     check("the Viewer streams live frames before the unplug", live, "");
 
     ask_user("UNPLUG the iPhone's USB cable now / 现在拔掉 iPhone 的 USB 线");
@@ -167,18 +166,7 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         gone.is_error || !png(gone.image()),
         gone.text(),
     );
-    let started = Instant::now();
-    let mut unavailable = false;
-    let mut last = Value::Null;
-    while started.elapsed() < Duration::from_secs(12) {
-        let phones = control.call("debugPhones", json!({}))?;
-        last = entry(&phones, id);
-        if last.is_null() || last["available"] != true {
-            unavailable = true;
-            break;
-        }
-        sleep_ms(250);
-    }
+    let (unavailable, last) = wait_unavailable(control, id)?;
     check(
         "unplugged: discovery stops calling it available",
         unavailable,
@@ -210,6 +198,56 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         answered.is_some(),
         last_text,
     );
+    let (ready, streaming, last) = wait_streaming(control, id, udid)?;
+    check(
+        "replugged: discovery calls it available",
+        ready,
+        last.to_string(),
+    );
+    check(
+        "replugged: the Viewer's live frames come back",
+        streaming,
+        last.to_string(),
+    );
+    control.call("debugShow", json!({ "surface": "collapse" }))?;
+    let ended = mcp.tool("end_display", json!({ "display_id": handle }))?;
+    check("end_display lets it go", !ended.is_error, ended.text());
+    mcp.close();
+    Ok(())
+}
+
+/// Whether the Viewer shows live frames within [`RECOVER`].
+fn wait_live(control: &Control, udid: &str) -> Result<bool> {
+    let started = Instant::now();
+    while started.elapsed() < RECOVER {
+        let phones = control.call("debugPhones", json!({}))?;
+        if frames(&phones, udid) > 0 {
+            return Ok(true);
+        }
+        sleep_ms(250);
+    }
+    Ok(false)
+}
+
+/// Whether discovery stops calling `id` available within 12 s, and its
+/// last entry.
+fn wait_unavailable(control: &Control, id: &str) -> Result<(bool, Value)> {
+    let started = Instant::now();
+    let mut last = Value::Null;
+    while started.elapsed() < Duration::from_secs(12) {
+        let phones = control.call("debugPhones", json!({}))?;
+        last = entry(&phones, id);
+        if last.is_null() || last["available"] != true {
+            return Ok((true, last));
+        }
+        sleep_ms(250);
+    }
+    Ok((false, last))
+}
+
+/// Within [`RECOVER`]: whether discovery calls `id` available, whether its
+/// frames keep coming, and the last state seen.
+fn wait_streaming(control: &Control, id: &str, udid: &str) -> Result<(bool, bool, Value)> {
     let started = Instant::now();
     let mut ready = false;
     let mut streaming = false;
@@ -231,19 +269,5 @@ fn test(control: &Control, id: &str, udid: &str) -> Result<()> {
         }
         sleep_ms(500);
     }
-    check(
-        "replugged: discovery calls it available",
-        ready,
-        last.to_string(),
-    );
-    check(
-        "replugged: the Viewer's live frames come back",
-        streaming,
-        last.to_string(),
-    );
-    control.call("debugShow", json!({ "surface": "collapse" }))?;
-    let ended = mcp.tool("end_display", json!({ "display_id": handle }))?;
-    check("end_display lets it go", !ended.is_error, ended.text());
-    mcp.close();
-    Ok(())
+    Ok((ready, streaming, last))
 }

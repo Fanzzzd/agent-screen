@@ -1,5 +1,5 @@
 //! Pure state machine translating Viewer scroll-wheel gestures into synthetic
-//! single-finger touch down/move/up commands for CoreDevice HID.
+//! single-finger touch down/move/up commands for `CoreDevice` HID.
 //! Nothing here touches the OS.
 //!
 //! Invariants enforced across every input sequence:
@@ -67,8 +67,8 @@ struct ActiveContact {
 /// Safe interior bounds `[min_x..=max_x, min_y..=max_y]` keeping synthetic scroll contacts
 /// away from iOS edge-gesture zones (Home bar, Control Center, Left-edge Back).
 fn safe_bounds(screen_size: (u32, u32)) -> (f64, f64, f64, f64) {
-    let w = screen_size.0.max(1) as f64;
-    let h = screen_size.1.max(1) as f64;
+    let w = f64::from(screen_size.0.max(1));
+    let h = f64::from(screen_size.1.max(1));
     let min_side = w.min(h);
     let base_margin = (min_side * 0.06).clamp(16.0, 64.0);
     let mx = base_margin.min(w * 0.25);
@@ -200,19 +200,18 @@ impl TouchScroll {
             return cmds;
         }
 
-        let contact = match self.active {
-            Some(c) => c,
-            None => {
-                let origin = clamp_point(event.x, event.y, bounds);
-                cmds.push(TouchCmd::Down(origin.0, origin.1));
-                let c = ActiveContact {
-                    origin,
-                    pos: origin,
-                    last_event_at: now,
-                };
-                self.active = Some(c);
-                c
-            }
+        let contact = if let Some(c) = self.active {
+            c
+        } else {
+            let origin = clamp_point(event.x, event.y, bounds);
+            cmds.push(TouchCmd::Down(origin.0, origin.1));
+            let c = ActiveContact {
+                origin,
+                pos: origin,
+                last_event_at: now,
+            };
+            self.active = Some(c);
+            c
         };
 
         let next_x = contact.pos.0 + dx;

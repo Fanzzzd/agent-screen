@@ -6,9 +6,4 @@
 # - New and unratcheted source files must stay <= 800 lines.
 # - After splitting or shrinking a listed file, run:
 #     .github/scripts/check-file-lines.py --tighten
-1143 apps/macos/src/control/phone.rs
-2009 apps/macos/src/phone/ios_usb.rs
-1605 apps/macos/src/phone/scrcpy.rs
-3000 apps/macos/src/ui/viewer.rs
-4399 crates/model/src/phone.rs
 861 crates/model/src/phone_tree.rs

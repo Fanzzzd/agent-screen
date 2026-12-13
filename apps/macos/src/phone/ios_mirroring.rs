@@ -37,7 +37,7 @@ fn last_capture_scale() -> &'static Mutex<Option<(u32, f64)>> {
 fn cached_scale_for(window_id: u32) -> f64 {
     last_capture_scale()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .filter(|(wid, _)| *wid == window_id)
         .map_or(1.0, |(_, scale)| scale)
 }
@@ -46,7 +46,8 @@ fn remember_scale_for(window_id: u32, scale: f64) {
     if scale.is_finite() {
         *last_capture_scale()
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((window_id, scale.clamp(1.0, 4.0)));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((window_id, scale.clamp(1.0, 4.0)));
     }
 }
 
@@ -73,7 +74,7 @@ const INSET_BOTTOM: f64 = 9.0;
 
 /// Window-local rect (in points) of the actual iPhone display inside the
 /// iPhone Mirroring window.
-pub fn local_content_rect(bounds: Rect) -> Rect {
+pub(crate) fn local_content_rect(bounds: Rect) -> Rect {
     if bounds.width <= INSET_LEFT + INSET_RIGHT + 80.0
         || bounds.height <= INSET_TOP + INSET_BOTTOM + 80.0
     {
@@ -103,13 +104,13 @@ fn app_installed() -> bool {
 }
 
 /// Whether macOS iPhone Mirroring is installed on this Mac (macOS 15+).
-pub fn is_installed() -> bool {
+pub(crate) fn is_installed() -> bool {
     app_installed()
 }
 
 /// Launch `/System/Applications/iPhone Mirroring.app` when the user clicks
 /// Open iPhone Mirroring in Agent Screen's setup UI.
-pub fn open_app() -> Result<(), String> {
+pub(crate) fn open_app() -> Result<(), String> {
     if !app_installed() {
         return Err("iPhone Mirroring is not installed on this Mac.".into());
     }
@@ -181,7 +182,7 @@ fn find_mirroring_window() -> Option<windows::Window> {
 }
 
 /// Discover macOS iPhone Mirroring if installed on this Mac.
-pub fn discover() -> Vec<PhoneInfo> {
+pub(crate) fn discover() -> Vec<PhoneInfo> {
     if !app_installed() {
         return Vec::new();
     }
@@ -275,7 +276,7 @@ pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
 
 /// Return `(window_id, local_source_rect)` so `PhoneStreams` can attach a
 /// native 60 FPS zero-copy `SCStream` cropped to the iPhone display.
-pub fn stream_window() -> Option<(u32, (f64, f64, f64, f64))> {
+pub(crate) fn stream_window() -> Option<(u32, (f64, f64, f64, f64))> {
     let win = find_mirroring_window()?;
     let local = local_content_rect(win.bounds);
     Some((
@@ -285,11 +286,15 @@ pub fn stream_window() -> Option<(u32, (f64, f64, f64, f64))> {
 }
 
 /// Capture the live iPhone Mirroring display region via ScreenCaptureKit as PNG.
-pub fn capture() -> Result<PhoneShot, String> {
+pub(crate) fn capture() -> Result<PhoneShot, String> {
     let win = require_window()?;
     let local = local_content_rect(win.bounds);
     let size = (local.width.max(1.0), local.height.max(1.0));
     let shot = screenshot::window_region_png(win.target, local, size)?;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a screenshot's width is far below 2^53, where f64 is exact"
+    )]
     let observed_scale = shot.width as f64 / local.width.max(1.0);
     remember_scale_for(win.target.window_id, observed_scale);
     Ok(PhoneShot {
@@ -299,14 +304,14 @@ pub fn capture() -> Result<PhoneShot, String> {
     })
 }
 
-pub fn ui_tree() -> Result<PhoneTree, String> {
+pub(crate) fn ui_tree() -> Result<PhoneTree, String> {
     Err(
         "macOS iPhone Mirroring renders a remote video stream without exposing iOS UI hierarchy. Use computer with screenshot and coordinates, or connect the iPhone over USB with WebDriverAgent for its element tree."
             .to_string(),
     )
 }
 
-pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
+pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
     let win = require_window()?;
     let content = global_content_rect(win.bounds);
     let screen = (

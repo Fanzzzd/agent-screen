@@ -22,7 +22,7 @@ impl Record for Setting {
     const KEY: &'static str = "autonomy";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        Some(Setting::from_json(text))
+        Some(Self::from_json(text))
     }
     fn encode(&self) -> String {
         self.to_json().to_string()
@@ -43,7 +43,7 @@ impl Record for PermissionsSeen {
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
         let value = parse(text)?;
-        Some(PermissionsSeen {
+        Some(Self {
             screen: value
                 .get("screen")
                 .and_then(Value::as_bool)
@@ -71,7 +71,7 @@ impl Record for Transit {
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
         let on = parse(text)?.get("on")?.as_bool()?;
-        Some(Transit { on })
+        Some(Self { on })
     }
     fn encode(&self) -> String {
         json!({ "on": self.on }).to_string()
@@ -83,7 +83,7 @@ impl Record for Reports {
     const KEY: &'static str = "reports";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        parse(text).map(|value| Reports::from_json(&value))
+        parse(text).map(|value| Self::from_json(&value))
     }
     fn encode(&self) -> String {
         self.to_json().to_string()
@@ -101,7 +101,7 @@ impl Record for Channel {
             value
                 .get("channel")
                 .and_then(Value::as_str)
-                .and_then(Channel::parse)
+                .and_then(Self::parse)
                 .unwrap_or_default(),
         )
     }
@@ -119,7 +119,7 @@ impl Record for UpdateTold {
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
         let told = parse(text)?.get("told")?.as_str()?.to_string();
-        Some(UpdateTold(told))
+        Some(Self(told))
     }
     fn encode(&self) -> String {
         json!({ "told": self.0 }).to_string()
@@ -147,7 +147,7 @@ impl Record for RemotePhones {
     const KEY: &'static str = "remote-phones";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        parse(text).map(|v| RemotePhones::from_json(&v))
+        parse(text).map(|v| Self::from_json(&v))
     }
     fn encode(&self) -> String {
         self.to_json().to_string()
@@ -163,7 +163,7 @@ impl Record for DesktopPicture {
     const KEY: &'static str = "desktop-picture";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        Some(DesktopPicture(text.to_string()))
+        Some(Self(text.to_string()))
     }
     fn encode(&self) -> String {
         self.0.clone()
@@ -175,7 +175,7 @@ impl Record for SerialSizes {
     const KEY: &'static str = "serials";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        SerialSizes::from_json(&parse(text)?)
+        Self::from_json(&parse(text)?)
     }
     fn encode(&self) -> String {
         self.to_json().to_string()
@@ -187,7 +187,7 @@ impl Record for BadUnits {
     const KEY: &'static str = "bad-units";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        BadUnits::from_json(&parse(text)?)
+        Self::from_json(&parse(text)?)
     }
     fn encode(&self) -> String {
         self.to_json().to_string()
@@ -199,7 +199,7 @@ impl Record for RecentMirrors {
     const KEY: &'static str = "mirrors";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        RecentMirrors::from_json(&parse(text)?)
+        Self::from_json(&parse(text)?)
     }
     fn encode(&self) -> String {
         self.to_json().to_string()
@@ -212,7 +212,7 @@ impl Record for StoredSets {
     const KEY: &'static str = "arrangements";
     const SCOPE: Scope = Scope::Machine;
     fn decode(text: &str) -> Option<Self> {
-        StoredSets::from_json(&parse(text)?)
+        Self::from_json(&parse(text)?)
     }
     fn encode(&self) -> String {
         self.to_json().to_string()
@@ -243,7 +243,7 @@ impl Record for AppNotes {
     const KEY: &'static str = "app-notes";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        AppNotes::from_json(&parse(text)?)
+        Self::from_json(&parse(text)?)
     }
     fn encode(&self) -> String {
         self.to_json().to_string()

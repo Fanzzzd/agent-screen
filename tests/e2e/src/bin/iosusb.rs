@@ -151,7 +151,8 @@ fn test(control: &Control, id: &str, udid: &str, before_iproxy: &BTreeSet<String
     );
 
     if let Some(handle) = handle {
-        let _ = mcp.tool("end_display", json!({ "display_id": handle }));
+        mcp.tool("end_display", json!({ "display_id": handle }))
+            .ok();
     }
     mcp.close();
     control.call("debugShow", json!({ "surface": "collapse" }))?;

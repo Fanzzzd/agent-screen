@@ -188,137 +188,153 @@ impl TierPolicy {
                 self.state = TierState::Idle;
                 TierAction::None
             }
-            TierEvent::PromoteNow => match self.state {
-                TierState::Live {
-                    tier, generation, ..
-                } if tier > 0 && self.tiers > 0 => {
-                    let probe_gen = self.alloc_gen();
-                    self.state = TierState::Promoting {
-                        active_tier: tier,
-                        active_gen: generation,
-                        probe_gen,
-                    };
-                    TierAction::Promote {
-                        tier: 0,
-                        generation: probe_gen,
-                    }
+            TierEvent::PromoteNow => self.on_promote_now(),
+            TierEvent::Live { generation } => self.on_live(generation, now),
+            TierEvent::Fault { generation } => self.on_fault(generation, now),
+            TierEvent::Tick => self.on_tick(now),
+        }
+    }
+
+    fn on_promote_now(&mut self) -> TierAction {
+        match self.state {
+            TierState::Live {
+                tier, generation, ..
+            } if tier > 0 && self.tiers > 0 => {
+                let probe_gen = self.alloc_gen();
+                self.state = TierState::Promoting {
+                    active_tier: tier,
+                    active_gen: generation,
+                    probe_gen,
+                };
+                TierAction::Promote {
+                    tier: 0,
+                    generation: probe_gen,
                 }
-                _ => TierAction::None,
-            },
-            TierEvent::Live { generation: ev_gen } => match self.state {
-                TierState::Opening { tier, generation } if ev_gen == generation => {
-                    if tier == 0 {
-                        self.tier0_failed_at = None;
-                        self.state = TierState::Live {
-                            tier: 0,
-                            generation,
-                            promote_at: None,
-                        };
-                    } else {
-                        let base = self.tier0_failed_at.unwrap_or(now);
-                        let promote_at = base.saturating_add(TIER_RETRY_INTERVAL);
-                        self.state = TierState::Live {
-                            tier,
-                            generation,
-                            promote_at: Some(promote_at),
-                        };
-                    }
-                    TierAction::None
-                }
-                TierState::Promoting { probe_gen, .. } if ev_gen == probe_gen => {
+            }
+            _ => TierAction::None,
+        }
+    }
+
+    fn on_live(&mut self, ev_gen: u64, now: Duration) -> TierAction {
+        match self.state {
+            TierState::Opening { tier, generation } if ev_gen == generation => {
+                if tier == 0 {
                     self.tier0_failed_at = None;
                     self.state = TierState::Live {
                         tier: 0,
-                        generation: probe_gen,
+                        generation,
                         promote_at: None,
                     };
-                    TierAction::CommitPromotion {
-                        tier: 0,
-                        generation: probe_gen,
-                    }
-                }
-                // Idempotent if already live on the active generation; ignored
-                // for any stale generation.
-                _ => TierAction::None,
-            },
-            TierEvent::Fault { generation: ev_gen } => match self.state {
-                TierState::Opening { tier, generation }
-                | TierState::Live {
-                    tier, generation, ..
-                } if ev_gen == generation => {
-                    if tier == 0 {
-                        self.tier0_failed_at = Some(now);
-                    }
-                    let next_tier = tier + 1;
-                    if next_tier < self.tiers {
-                        let next_gen = self.alloc_gen();
-                        self.state = TierState::Opening {
-                            tier: next_tier,
-                            generation: next_gen,
-                        };
-                        TierAction::Open {
-                            tier: next_tier,
-                            generation: next_gen,
-                        }
-                    } else {
-                        let _ = self.alloc_gen();
-                        let retry_at = now.saturating_add(TIER_RETRY_INTERVAL);
-                        self.state = TierState::Unavailable { retry_at };
-                        TierAction::Unavailable {
-                            retry_in: TIER_RETRY_INTERVAL,
-                        }
-                    }
-                }
-                TierState::Promoting {
-                    active_tier,
-                    active_gen,
-                    probe_gen,
-                } if ev_gen == probe_gen => {
-                    self.tier0_failed_at = Some(now);
-                    let promote_at = now.saturating_add(TIER_RETRY_INTERVAL);
+                } else {
+                    let base = self.tier0_failed_at.unwrap_or(now);
+                    let promote_at = base.saturating_add(TIER_RETRY_INTERVAL);
                     self.state = TierState::Live {
-                        tier: active_tier,
-                        generation: active_gen,
+                        tier,
+                        generation,
                         promote_at: Some(promote_at),
                     };
-                    TierAction::None
                 }
-                TierState::Promoting {
-                    active_gen,
-                    probe_gen,
-                    ..
-                } if ev_gen == active_gen => {
+                TierAction::None
+            }
+            TierState::Promoting { probe_gen, .. } if ev_gen == probe_gen => {
+                self.tier0_failed_at = None;
+                self.state = TierState::Live {
+                    tier: 0,
+                    generation: probe_gen,
+                    promote_at: None,
+                };
+                TierAction::CommitPromotion {
+                    tier: 0,
+                    generation: probe_gen,
+                }
+            }
+            // Idempotent if already live on the active generation; ignored
+            // for any stale generation.
+            _ => TierAction::None,
+        }
+    }
+
+    fn on_fault(&mut self, ev_gen: u64, now: Duration) -> TierAction {
+        match self.state {
+            TierState::Opening { tier, generation }
+            | TierState::Live {
+                tier, generation, ..
+            } if ev_gen == generation => {
+                if tier == 0 {
+                    self.tier0_failed_at = Some(now);
+                }
+                let next_tier = tier + 1;
+                if next_tier < self.tiers {
+                    let next_gen = self.alloc_gen();
                     self.state = TierState::Opening {
-                        tier: 0,
-                        generation: probe_gen,
+                        tier: next_tier,
+                        generation: next_gen,
                     };
-                    TierAction::DropActiveKeepProbe {
-                        probe_generation: probe_gen,
+                    TierAction::Open {
+                        tier: next_tier,
+                        generation: next_gen,
+                    }
+                } else {
+                    let _ = self.alloc_gen();
+                    let retry_at = now.saturating_add(TIER_RETRY_INTERVAL);
+                    self.state = TierState::Unavailable { retry_at };
+                    TierAction::Unavailable {
+                        retry_in: TIER_RETRY_INTERVAL,
                     }
                 }
-                // Stale generation or not running: ignore cleanly.
-                _ => TierAction::None,
-            },
-            TierEvent::Tick => match self.state {
-                TierState::Live {
-                    tier,
-                    generation,
-                    promote_at: Some(at),
-                } if tier > 0 && now >= at => {
-                    let probe_gen = self.alloc_gen();
-                    self.state = TierState::Promoting {
-                        active_tier: tier,
-                        active_gen: generation,
-                        probe_gen,
-                    };
-                    TierAction::Promote {
-                        tier: 0,
-                        generation: probe_gen,
-                    }
+            }
+            TierState::Promoting {
+                active_tier,
+                active_gen,
+                probe_gen,
+            } if ev_gen == probe_gen => {
+                self.tier0_failed_at = Some(now);
+                let promote_at = now.saturating_add(TIER_RETRY_INTERVAL);
+                self.state = TierState::Live {
+                    tier: active_tier,
+                    generation: active_gen,
+                    promote_at: Some(promote_at),
+                };
+                TierAction::None
+            }
+            TierState::Promoting {
+                active_gen,
+                probe_gen,
+                ..
+            } if ev_gen == active_gen => {
+                self.state = TierState::Opening {
+                    tier: 0,
+                    generation: probe_gen,
+                };
+                TierAction::DropActiveKeepProbe {
+                    probe_generation: probe_gen,
                 }
-                TierState::Unavailable { retry_at } if now >= retry_at => self.open_tier0(),
-                _ => TierAction::None,
-            },
+            }
+            // Stale generation or not running: ignore cleanly.
+            _ => TierAction::None,
+        }
+    }
+
+    fn on_tick(&mut self, now: Duration) -> TierAction {
+        match self.state {
+            TierState::Live {
+                tier,
+                generation,
+                promote_at: Some(at),
+            } if tier > 0 && now >= at => {
+                let probe_gen = self.alloc_gen();
+                self.state = TierState::Promoting {
+                    active_tier: tier,
+                    active_gen: generation,
+                    probe_gen,
+                };
+                TierAction::Promote {
+                    tier: 0,
+                    generation: probe_gen,
+                }
+            }
+            TierState::Unavailable { retry_at } if now >= retry_at => self.open_tier0(),
+            _ => TierAction::None,
         }
     }
 }

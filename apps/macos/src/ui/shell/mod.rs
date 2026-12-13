@@ -65,13 +65,13 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-pub use bootstrap::{DEBUG_TICK_OFF, start};
+pub(crate) use bootstrap::{DEBUG_TICK_OFF, start};
 use glow::GlowState;
 use peek_state::PeekState;
 
 /// Run `f` on the shell once the current update is done. Views call this
 /// from their listeners, since the shell in turn updates the views.
-pub fn tell(
+pub(crate) fn tell(
     shell: &WeakEntity<Shell>,
     cx: &mut App,
     f: impl FnOnce(&mut Shell, &mut Context<Shell>) + 'static,
@@ -85,7 +85,7 @@ pub fn tell(
 /// The user pressed "Let the agent continue" for display `display` in
 /// `window`: it becomes key, as Agent Screen takes the front with it, and
 /// the actions waiting there for the user to leave an app run now.
-pub fn let_continue(
+pub(crate) fn let_continue(
     shell: &WeakEntity<Shell>,
     display: DisplayId,
     window: &gpui::Window,
@@ -109,10 +109,10 @@ thread_local! {
 /// The running shell, for debug control methods.
 /// The name kept for a client that didn't say its name. It is stored and
 /// logged as is; the UI shows it through `shown_client`.
-pub const UNNAMED_CLIENT: &str = "An agent";
+pub(crate) const UNNAMED_CLIENT: &str = "An agent";
 
 /// A client's name as the UI shows it, in the UI's language.
-pub fn shown_client(name: &str) -> String {
+pub(crate) fn shown_client(name: &str) -> String {
     if name == UNNAMED_CLIENT {
         t("An agent", "Agent").to_string()
     } else {
@@ -120,7 +120,7 @@ pub fn shown_client(name: &str) -> String {
     }
 }
 
-pub fn current() -> Option<WeakEntity<Shell>> {
+pub(crate) fn current() -> Option<WeakEntity<Shell>> {
     CURRENT.with(|c| c.borrow().as_ref().map(Entity::downgrade))
 }
 
@@ -128,7 +128,7 @@ pub fn current() -> Option<WeakEntity<Shell>> {
 pub(crate) use crate::ui::kit::{HINT_DELAY, hint};
 
 /// Hints over thumbnails wait longer, so scanning the tiles shows none.
-pub const TILE_HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
+pub(crate) const TILE_HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// A window being dragged by its title bar, from the user's desktop.
 struct Drag {
@@ -137,7 +137,7 @@ struct Drag {
     last_check: Instant,
 }
 
-pub struct Shell {
+pub(crate) struct Shell {
     core: Entity<Core>,
     /// Where the next Give or Take Back menu opens, in global top-left
     /// points, for `debugShow`: the pointer's place otherwise.
@@ -454,7 +454,7 @@ fn offset(r: NSRect, dy: f64) -> NSRect {
 /// One queued pointer event for `debugPhoneViewerPointer`. Positions are
 /// fractions of the phone screen; `Click` names a control in `viewerControls`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum DebugPointerEvent {
+pub(crate) enum DebugPointerEvent {
     Down(f64, f64),
     Drag(f64, f64),
     Up(f64, f64),
@@ -473,7 +473,7 @@ pub enum DebugPointerEvent {
 /// asks to save. Only the user's move away from a Takeover is a Done
 /// Signal (ADR 0027).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum By {
+pub(crate) enum By {
     User,
     App,
 }
@@ -516,7 +516,7 @@ fn picker_frame(at: (f64, f64), height: f32, screens: &[(NSRect, NSRect)]) -> NS
         .map_or(menu, |&(_, visible)| keep_inside(menu, visible))
 }
 
-pub fn beep() {
+pub(crate) fn beep() {
     objc2_app_kit::NSBeep();
 }
 
@@ -571,7 +571,7 @@ impl PermissionWait {
 type AutonomySeen = (agent_screen_model::autonomy::Mode, bool, bool);
 
 /// The menu's Autonomy items (ADR 0025).
-pub struct AutonomyItems {
+pub(crate) struct AutonomyItems {
     /// Stop and Switch to Ask, while the mode is Auto or YOLO.
     pub stop: Option<String>,
     /// The submenu's title, which names the mode.

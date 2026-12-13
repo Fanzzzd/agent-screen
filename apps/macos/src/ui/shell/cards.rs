@@ -26,7 +26,7 @@ impl Shell {
     /// The agent ended the Takeover of display `id` itself after a Done
     /// Signal (ADR 0027): its notice joins the queue, and the Resumed card
     /// shows each in turn, with its reason, for `RESUMED_NOTICE`.
-    pub fn agent_resumed(&mut self, id: DisplayId, reason: String, cx: &mut Context<Self>) {
+    pub(crate) fn agent_resumed(&mut self, id: DisplayId, reason: String, cx: &mut Context<Self>) {
         let agent = self
             .core
             .read(cx)
@@ -43,14 +43,14 @@ impl Shell {
     }
 
     /// OK on display `id`'s notice: it goes, and the next one shows.
-    pub fn dismiss_resumed(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss_resumed(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         self.notices.dismiss(id);
         self.sync_card(cx);
     }
 
     /// Take Over on display `id`'s notice: the display opens and is the
     /// user's again, as the Help Card's Take Over does.
-    pub fn resumed_take_over(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn resumed_take_over(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         if self.notices.dismiss(id).is_none() {
             return;
         }
@@ -134,7 +134,7 @@ impl Shell {
     }
 
     /// The Resumed card for `debugCard`.
-    pub fn debug_resumed(&self) -> serde_json::Value {
+    pub(crate) fn debug_resumed(&self) -> serde_json::Value {
         serde_json::json!({
             "shown": self.resumed_card_shown,
             "display": self.notices.front().map(|n| n.display),
@@ -146,16 +146,16 @@ impl Shell {
 
     /// Open the Add Device card under the menu bar icon and scan for connected
     /// phones/simulators and EraMesh/Tailscale peers immediately.
-    pub fn open_device_card(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_device_card(&mut self, cx: &mut Context<Self>) {
         self.hide_peek(cx);
         self.device_card_wanted = true;
-        self.refresh_mesh(cx);
+        Self::refresh_mesh(cx);
         self.refresh_phones(cx);
         self.sync_card(cx);
     }
 
     /// Close the Add Device card.
-    pub fn dismiss_device_card(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss_device_card(&mut self, cx: &mut Context<Self>) {
         if !self.device_card_wanted && !self.device_card_shown {
             return;
         }
@@ -168,7 +168,7 @@ impl Shell {
 
     /// Recompute Add Device card frame height (for example after inline error
     /// or mesh peer list changes).
-    pub fn sync_device_card_size(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_device_card_size(&mut self, cx: &mut Context<Self>) {
         if self.device_card_shown {
             self.sync_device_card(cx);
         }
@@ -212,7 +212,9 @@ impl Shell {
             )
         };
         let remote_suggestions = device_card::mesh_suggestion_count();
-        let has_remote_error = card.read(cx).is_ok_and(|c| c.has_remote_error());
+        let has_remote_error = card
+            .read(cx)
+            .is_ok_and(device_card::DeviceCard::has_remote_error);
         let raw_h = device_card::height(
             removed,
             active,
@@ -220,6 +222,10 @@ impl Shell {
             has_offline,
             has_remote_error,
         );
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a screen's height in points fits f32"
+        )]
         let max_h = (visible.size.height - 16.0).max(f64::from(device_card::MIN_HEIGHT)) as f32;
         let (w, h) = (
             f64::from(device_card::WIDTH),
@@ -312,7 +318,7 @@ impl Shell {
         // The card hides or shows something else: a reply being typed goes,
         // and the keyboard goes back to the user's app, before the window
         // leaves the screen.
-        let _ = card.update(cx, |card, window, cx| card.close_reply(window, cx));
+        let _ = card.update(cx, HelpCard::close_reply);
         if want.is_none() {
             let Some(phone) = want_phone else {
                 let _ = card.update(cx, |card, _, cx| {
@@ -452,7 +458,7 @@ impl Shell {
 
     /// The queue card painted at a new height: its window follows, its top
     /// staying under the menu bar icon.
-    pub fn fit_card(&mut self, _cx: &mut Context<Self>) {
+    pub(crate) fn fit_card(&mut self, _cx: &mut Context<Self>) {
         let (Some((_, window)), Some(placed)) = (&self.card, self.card_frame) else {
             return;
         };
@@ -476,14 +482,14 @@ impl Shell {
     }
 
     /// The Help Card's window, for a test hook that types into it.
-    pub fn card_window(&self) -> Option<WindowHandle<HelpCard>> {
+    pub(crate) fn card_window(&self) -> Option<WindowHandle<HelpCard>> {
         self.card.as_ref().map(|(card, _)| *card)
     }
 
     /// A click on the Help Card's picture opens the display, as a
     /// notification does. Ignored for displays that have no Viewer (e.g.
     /// physical User Displays).
-    pub fn card_open(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn card_open(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         if !self
             .core
             .read(cx)
@@ -499,7 +505,7 @@ impl Shell {
 
     /// Later: put this Help Request off. The orange icon and Peek still
     /// show it; a new request from the display brings the card back.
-    pub fn card_later(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn card_later(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         self.core
             .update(cx, |core, _| core.displays.put_off_help(id));
         self.sync_card(cx);
@@ -521,7 +527,7 @@ impl Shell {
         }
         self.card_phone = None;
         self.card_input = false;
-        let _ = card.update(cx, |card, window, cx| card.close_reply(window, cx));
+        let _ = card.update(cx, HelpCard::close_reply);
         native::order_out(&window);
     }
 }

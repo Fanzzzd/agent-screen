@@ -102,7 +102,8 @@ struct Cache(PathBuf);
 
 impl Drop for Cache {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // A cache that is already gone is fine.
+        std::fs::remove_dir_all(&self.0).ok();
     }
 }
 
@@ -112,6 +113,10 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "a test script tells the person running it how to run it"
+)]
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
         eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
@@ -260,7 +265,9 @@ fn clean_run(options: &Options, cache: &std::path::Path, ran: &mut Vec<Lane>) ->
             while !stop.load(Ordering::Relaxed) {
                 let found = forbidden_children(pid);
                 if !found.is_empty() {
-                    seen.lock().unwrap().extend(found);
+                    seen.lock()
+                        .expect("the monitor holds the lock only to extend it")
+                        .extend(found);
                 }
                 sleep_ms(200);
             }
@@ -289,9 +296,12 @@ fn clean_run(options: &Options, cache: &std::path::Path, ran: &mut Vec<Lane>) ->
 
     stop.store(true, Ordering::Relaxed);
     if let Some(monitor) = monitor {
-        let _ = monitor.join();
+        monitor.join().ok();
     }
-    let found = seen.lock().unwrap().clone();
+    let found = seen
+        .lock()
+        .expect("the monitor holds the lock only to extend it")
+        .clone();
     check(
         "no forbidden child process ever ran under the app",
         found.is_empty(),
@@ -322,8 +332,31 @@ fn lane_a(
         runners.is_null() || runners["phase"] == "idle",
         runners.to_string(),
     );
+    lane_a_ddi(control, cache, &tag, id, udid)?;
+    lane_a_gate(control, options, &tag, udid)?;
+    lane_a_drag(control, &tag, id, udid)?;
+    lane_a_attach(control, &tag, id)?;
 
-    // A2, A3: the Viewer fetches the image into the empty cache and streams.
+    // A11: the lease follows the Viewer.
+    control.call("debugShow", json!({ "surface": "collapse" }))?;
+    sleep_ms(18_000);
+    let phones = debug_phones(control)?;
+    check(
+        &format!("{tag}: A11 the display lease is off 18 s after the Viewer closed"),
+        phones["coredevice"][udid]["lease"] == "off",
+        phones["coredevice"][udid].to_string(),
+    );
+    Ok(())
+}
+
+/// A2, A3: the Viewer fetches the image into the empty cache and streams.
+fn lane_a_ddi(
+    control: &Control,
+    cache: &std::path::Path,
+    tag: &str,
+    id: &str,
+    udid: &str,
+) -> Result<()> {
     check(
         &format!("{tag}: the DDI cache starts empty"),
         !cache.join("27B52").exists(),
@@ -388,8 +421,11 @@ fn lane_a(
         missing.is_empty(),
         format!("missing {missing:?}"),
     );
+    Ok(())
+}
 
-    // A4: the gate, with the Viewer closed so it owns the display service.
+/// A4: the gate, with the Viewer closed so it owns the display service.
+fn lane_a_gate(control: &Control, options: &Options, tag: &str, udid: &str) -> Result<()> {
     control.call("debugShow", json!({ "surface": "collapse" }))?;
     sleep_ms(1000);
     let gate = control.call(
@@ -416,8 +452,11 @@ fn lane_a(
         p95 <= 5.0,
         gate["hid_send_p95_ms"].to_string(),
     );
+    Ok(())
+}
 
-    // A5: a drag through the Viewer.
+/// A5: a drag through the Viewer.
+fn lane_a_drag(control: &Control, tag: &str, id: &str, udid: &str) -> Result<()> {
     control.call(
         "debugShow",
         json!({ "surface": "phone-viewer", "phoneId": id }),
@@ -455,8 +494,11 @@ fn lane_a(
         sent_up,
         phones["coredevice"][udid].to_string(),
     );
+    Ok(())
+}
 
-    // A9: an agent attaches it and reads the screen.
+/// A9: an agent attaches it and reads the screen.
+fn lane_a_attach(control: &Control, tag: &str, id: &str) -> Result<()> {
     let mcp = McpClient::start(&[("E2E_CLIENT_NAME", "iosclean")])?;
     let asked = mcp.begin("use_display", json!({ "phone": id }))?;
     for _ in 0..100 {
@@ -494,16 +536,6 @@ fn lane_a(
         );
     }
     mcp.close();
-
-    // A11: the lease follows the Viewer.
-    control.call("debugShow", json!({ "surface": "collapse" }))?;
-    sleep_ms(18_000);
-    let phones = debug_phones(control)?;
-    check(
-        &format!("{tag}: A11 the display lease is off 18 s after the Viewer closed"),
-        phones["coredevice"][udid]["lease"] == "off",
-        phones["coredevice"][udid].to_string(),
-    );
     Ok(())
 }
 
@@ -551,6 +583,10 @@ fn lane_d(control: &Control, id: &str, serial: &str) -> Result<()> {
 }
 
 /// What the app's own log says about the whole run.
+#[expect(
+    clippy::print_stdout,
+    reason = "a test script shows the log's warnings to the person running it"
+)]
 fn audit(log: &str, ios: bool) {
     let execs: Vec<&str> = log
         .lines()

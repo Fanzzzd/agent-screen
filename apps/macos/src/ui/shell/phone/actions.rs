@@ -53,13 +53,14 @@ impl Shell {
         if matches!(input, phone::DirectInput::Scroll { .. }) {
             let (tx, rx) = futures::channel::oneshot::channel();
             phone::enqueue_viewer_scroll(info, input, move |res| {
-                let _ = tx.send(res);
+                tx.send(res).ok();
             });
             cx.spawn(async move |this, cx| {
                 if let Ok(Err(why)) = rx.await {
-                    let _ = this.update(cx, |shell, cx| {
-                        shell.phone_refused(&id, "pointer input", why, cx)
-                    });
+                    this.update(cx, |shell, cx| {
+                        shell.phone_refused(&id, "pointer input", why, cx);
+                    })
+                    .ok();
                 }
             })
             .detach();
@@ -68,13 +69,14 @@ impl Shell {
         if let phone::DirectInput::PointerDrag { x, y } = input {
             let (tx, rx) = futures::channel::oneshot::channel();
             phone::enqueue_viewer_drag(info, x, y, move |res| {
-                let _ = tx.send(res);
+                tx.send(res).ok();
             });
             cx.spawn(async move |this, cx| {
                 if let Ok(Err(why)) = rx.await {
-                    let _ = this.update(cx, |shell, cx| {
-                        shell.phone_refused(&id, "pointer input", why, cx)
-                    });
+                    this.update(cx, |shell, cx| {
+                        shell.phone_refused(&id, "pointer input", why, cx);
+                    })
+                    .ok();
                 }
             })
             .detach();
@@ -96,11 +98,12 @@ impl Shell {
     ) {
         let (tx, rx) = futures::channel::oneshot::channel();
         phone::enqueue_viewer_job(&id, move || {
-            let _ = tx.send(job());
+            tx.send(job()).ok();
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Err(why)) = rx.await {
-                let _ = this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx));
+                this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx))
+                    .ok();
             }
         })
         .detach();
@@ -146,7 +149,9 @@ impl Shell {
             return;
         }
         if let Some((viewer, _)) = &self.viewer {
-            let _ = viewer.update(cx, |viewer, _, cx| viewer.show_phone_notice(notice, cx));
+            viewer
+                .update(cx, |viewer, _, cx| viewer.show_phone_notice(notice, cx))
+                .ok();
         }
     }
 
@@ -243,12 +248,12 @@ impl Shell {
             {
                 let (tx, rx) = futures::channel::oneshot::channel();
                 phone::enqueue_viewer_type(info, text, false, move |res| {
-                    let _ = tx.send(res.map(|_| ()));
+                    tx.send(res.map(|_| ())).ok();
                 });
                 cx.spawn(async move |this, cx| {
                     if let Ok(Err(why)) = rx.await {
-                        let _ =
-                            this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx));
+                        this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx))
+                            .ok();
                     }
                 })
                 .detach();
@@ -261,19 +266,21 @@ impl Shell {
         }
         let (tx, rx) = futures::channel::oneshot::channel();
         phone::enqueue_viewer_job(&id, move || {
-            let _ = tx.send(phone::perform(&info, &req).map(|out| out.shot));
+            tx.send(phone::perform(&info, &req).map(|out| out.shot))
+                .ok();
         });
         cx.spawn(async move |this, cx| {
             let shot = match rx.await {
                 Ok(Ok(shot)) => shot,
                 Ok(Err(why)) => {
-                    let _ = this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx));
+                    this.update(cx, |shell, cx| shell.phone_refused(&id, what, why, cx))
+                        .ok();
                     return;
                 }
                 Err(_) => return,
             };
             if let Some(shot) = shot {
-                let _ = this.update(cx, |shell, cx| {
+                this.update(cx, |shell, cx| {
                     shell.core.update(cx, |core, cx| {
                         core.phones
                             .update_screen_size(&id, (shot.width, shot.height));
@@ -282,7 +289,8 @@ impl Shell {
                     shell
                         .phone_streams
                         .update(cx, |s, cx| s.push_png(id, shot.png, cx));
-                });
+                })
+                .ok();
             }
         })
         .detach();

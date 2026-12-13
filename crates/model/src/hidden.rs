@@ -1,7 +1,7 @@
 //! Content a phone's video stream leaves out but its screenshots show.
 //!
 //! iOS blanks secure views, such as the Lock Screen's passcode keypad, in
-//! the CoreDevice video stream, while the screenshot service still shows
+//! the `CoreDevice` video stream, while the screenshot service still shows
 //! them. The stream and a screenshot are compared cell by cell; each run of
 //! cells the stream lacks becomes a rectangle the Viewer paints from the
 //! screenshot over the live picture.

@@ -415,7 +415,9 @@ impl DeviceCard {
                         id: "device-open-mirroring",
                         label: t("Open", "打开"),
                         on_click: Box::new(move |cx: &mut gpui::App| {
-                            tell(&open_shell, cx, super::shell::Shell::open_iphone_mirroring);
+                            tell(&open_shell, cx, |_, cx| {
+                                super::shell::Shell::open_iphone_mirroring(cx);
+                            });
                         }),
                     }
                 }),
@@ -494,7 +496,7 @@ impl DeviceCard {
                 .on_click(move |_, window, cx| {
                     release_window_keys(window, cx);
                     tell(&scan_shell, cx, |shell, cx| {
-                        shell.refresh_mesh(cx);
+                        Shell::refresh_mesh(cx);
                         shell.refresh_phones(cx);
                     });
                 }),

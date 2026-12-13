@@ -33,13 +33,15 @@ fn test_phones() -> &'static Mutex<TestPhones> {
 }
 
 /// Register a synthetic connected phone for isolated debug/e2e testing.
-pub fn register_test_phone(
+pub(crate) fn register_test_phone(
     mut info: PhoneInfo,
     window: Option<crate::model::WindowTarget>,
     fail: Option<String>,
 ) {
     info.route = PhoneRoute::Synthetic;
-    let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = test_phones()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = info.id.clone();
     g.devices.insert(id.clone(), info);
     match window {
@@ -52,8 +54,10 @@ pub fn register_test_phone(
     };
 }
 
-pub fn remove_test_phone(id: &str) {
-    let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn remove_test_phone(id: &str) {
+    let mut g = test_phones()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     g.devices.remove(id);
     g.last_actions.remove(id);
     g.last_keys.remove(id);
@@ -64,8 +68,10 @@ pub fn remove_test_phone(id: &str) {
 
 /// What a synthetic phone received: its actions, the keys among them, and its
 /// Viewer direct pointer and scroll input.
-pub fn test_phone_record(id: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn test_phone_record(id: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let g = test_phones()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let list = |m: &HashMap<PhoneId, Vec<String>>| m.get(id).cloned().unwrap_or_default();
     (
         list(&g.last_actions),
@@ -75,14 +81,16 @@ pub fn test_phone_record(id: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
 }
 
 fn test_phone_setup(id: &str) -> (Option<crate::model::WindowTarget>, Option<String>) {
-    let g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+    let g = test_phones()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     (g.windows.get(id).copied(), g.failures.get(id).cloned())
 }
 
 pub(crate) fn is_test_phone(id: &str) -> bool {
     test_phones()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .devices
         .contains_key(id)
 }
@@ -97,7 +105,7 @@ impl PhoneDriver for SyntheticDriver {
     fn discover(&self) -> Vec<PhoneInfo> {
         test_phones()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .devices
             .values()
             .cloned()
@@ -138,7 +146,10 @@ impl PhoneDriver for SyntheticDriver {
     }
 
     fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
-        let (w, h) = (info.screen_size.0 as i32, info.screen_size.1 as i32);
+        let (w, h) = (
+            i32::try_from(info.screen_size.0).unwrap_or(i32::MAX),
+            i32::try_from(info.screen_size.1).unwrap_or(i32::MAX),
+        );
         Ok(PhoneTree {
             roots: vec![
                 PhoneNode {
@@ -187,7 +198,9 @@ impl PhoneDriver for SyntheticDriver {
             return Err(PhoneError::refused(fail));
         }
         {
-            let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = test_phones()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             g.last_actions
                 .entry(info.id.clone())
                 .or_default()
@@ -222,7 +235,9 @@ impl PhoneDriver for SyntheticDriver {
             DirectInput::PointerUp { .. } => "PointerUp",
             DirectInput::Scroll { .. } => "Scroll",
         };
-        let mut g = test_phones().lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = test_phones()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.last_direct
             .entry(info.id.clone())
             .or_default()

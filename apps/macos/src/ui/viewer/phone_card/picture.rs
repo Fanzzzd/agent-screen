@@ -236,7 +236,7 @@ impl Viewer {
                         false,
                         false,
                         theme,
-                        move |shell, cx| shell.reconnect_phone(reconnect_id.clone(), cx),
+                        move |shell, cx| shell.reconnect_phone(&reconnect_id, cx),
                         self.shell.clone(),
                     )),
                 )

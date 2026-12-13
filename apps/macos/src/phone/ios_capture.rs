@@ -46,7 +46,7 @@ unsafe extern "C" {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CameraAuth {
+pub(crate) enum CameraAuth {
     Authorized,
     NotDetermined,
     Denied,
@@ -54,7 +54,7 @@ pub enum CameraAuth {
 }
 
 impl CameraAuth {
-    pub fn from_raw(raw: i32) -> Self {
+    pub(crate) fn from_raw(raw: i32) -> Self {
         match raw {
             1 => Self::Authorized,
             0 => Self::NotDetermined,
@@ -63,7 +63,7 @@ impl CameraAuth {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Authorized => "authorized",
             Self::NotDetermined => "not_determined",
@@ -75,7 +75,7 @@ impl CameraAuth {
 
 /// Structured failure cause returned by [`IosUsbCapture::start`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureErrorKind {
+pub(crate) enum CaptureErrorKind {
     InvalidArg,
     CameraNotDetermined,
     CameraDenied,
@@ -87,7 +87,7 @@ pub enum CaptureErrorKind {
 }
 
 impl CaptureErrorKind {
-    pub fn from_raw(code: i32) -> Self {
+    pub(crate) fn from_raw(code: i32) -> Self {
         match code {
             1 => Self::InvalidArg,
             2 => Self::CameraNotDetermined,
@@ -102,7 +102,7 @@ impl CaptureErrorKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CaptureStartError {
+pub(crate) struct CaptureStartError {
     pub kind: CaptureErrorKind,
     pub message: String,
 }
@@ -116,19 +116,23 @@ impl fmt::Display for CaptureStartError {
 /// Opt into CoreMediaIO iOS screen capture devices lazily when the `"cmio"`
 /// stream tier opens (never during discovery and never on `IosCoreDevice`
 /// routes, so CoreDevice phones never touch macOS Camera/CoreMediaIO).
-pub fn prepare_cmio() {
+pub(crate) fn prepare_cmio() {
     static PREPARED: AtomicBool = AtomicBool::new(false);
     if PREPARED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
         log::info!("ios_capture: prepare_cmio");
+        // SAFETY: `as_ios_prepare_cmio` takes no arguments and only sets a CoreMediaIO system
+        // property; the atomic above runs it once.
         unsafe { as_ios_prepare_cmio() };
     }
 }
 
 /// Camera TCC authorization status (`AVMediaTypeVideo`, never `AVMediaTypeMuxed`).
-pub fn camera_auth_status() -> CameraAuth {
+pub(crate) fn camera_auth_status() -> CameraAuth {
+    // SAFETY: `as_ios_camera_auth_status` takes no arguments and only reads the AVFoundation
+    // authorization status.
     CameraAuth::from_raw(unsafe { as_ios_camera_auth_status() })
 }
 
@@ -147,12 +151,14 @@ extern "C" fn camera_access_trampoline(granted: i32, _ctx: *mut c_void) {
 /// Ask macOS for Camera access at most once per app run (non-blocking) and log
 /// both immediate skips (missing plist key / already decided) and the user's
 /// prompt outcome.
-pub fn request_camera_access_once() {
+pub(crate) fn request_camera_access_once() {
     static REQUESTED: AtomicBool = AtomicBool::new(false);
     if REQUESTED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
+        // SAFETY: the callback is a plain `extern "C" fn` that ignores its context, so a null
+        // context is valid.
         let rc = unsafe {
             as_ios_request_camera_access(Some(camera_access_trampoline), std::ptr::null_mut())
         };
@@ -196,16 +202,20 @@ extern "C" fn trampoline(pb_ref: CVPixelBufferRef, ctx: *mut c_void) {
         return;
     }
     // `IosCapture.m` calls `CVPixelBufferRetain(pb)` before invoking the C callback.
+    // SAFETY: `trampoline` only runs from `IosCapture.m`, which retains `pb_ref` before the
+    // call, so taking it under the create rule balances that retain.
     let pb = unsafe { CVPixelBuffer::wrap_under_create_rule(pb_ref) };
     if ctx.is_null() {
         return;
     }
+    // SAFETY: `ctx` is the `Box<CallbackBox>` that `start` leaked; `Drop` frees it only after
+    // `as_ios_capture_destroy` drained the queue that calls this.
     let state = unsafe { &*(ctx as *const CallbackBox) };
     (state.on_frame)(pb);
 }
 
 /// Running CoreMediaIO / `AVCaptureSession` for one USB iPhone.
-pub struct IosUsbCapture {
+pub(crate) struct IosUsbCapture {
     handle: *mut c_void,
     callback_ctx: *mut CallbackBox,
 }
@@ -219,7 +229,7 @@ impl IosUsbCapture {
     /// Start capturing the USB iPhone matching `udid` (or unique `device_name` /
     /// sole USB iPhone when macOS 26+ scopes `AVCaptureDevice.uniqueID` to a
     /// privacy UUID) at `fps`. Blocking: call off the main thread.
-    pub fn start<F>(
+    pub(crate) fn start<F>(
         udid: &str,
         device_name: &str,
         total_usb_iphones: u32,
@@ -247,6 +257,8 @@ impl IosUsbCapture {
         }));
         let mut err_code: i32 = 0;
         let mut err_buf = [0 as c_char; 512];
+        // SAFETY: the C strings and `err_buf` outlive the call, `err_buf.len()` is its real
+        // size, and `callback_ctx` stays alive until `Drop` (or the error path below) frees it.
         let handle = unsafe {
             as_ios_capture_start(
                 c_udid.as_ptr(),
@@ -255,7 +267,7 @@ impl IosUsbCapture {
                 fps.clamp(1, 60),
                 trampoline,
                 callback_ctx.cast(),
-                &mut err_code,
+                &raw mut err_code,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -263,6 +275,8 @@ impl IosUsbCapture {
         if handle.is_null() {
             // SAFETY: Objective-C never retained or invoked `callback_ctx` on error.
             unsafe { drop(Box::from_raw(callback_ctx)) };
+            // SAFETY: `err_buf` starts zeroed and `ASWriteError` writes it with `snprintf`, so
+            // it always holds a NUL-terminated string.
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
                 .to_string_lossy()
                 .trim()
@@ -284,11 +298,13 @@ impl IosUsbCapture {
     }
 
     /// Update the live capture frame rate without tearing down the session.
-    pub fn set_fps(&self, fps: u32) -> Result<(), String> {
+    pub(crate) fn set_fps(&self, fps: u32) -> Result<(), String> {
         if self.handle.is_null() {
             return Err("CoreMediaIO capture handle is null".into());
         }
         let mut err_buf = [0 as c_char; 256];
+        // SAFETY: `self.handle` is non-null and live until `Drop`; `err_buf` outlives the call
+        // and `err_buf.len()` is its real size.
         let rc = unsafe {
             as_ios_capture_set_fps(
                 self.handle,
@@ -300,6 +316,8 @@ impl IosUsbCapture {
         if rc == 0 {
             return Ok(());
         }
+        // SAFETY: `err_buf` starts zeroed and `ASWriteError` writes it with `snprintf`, so it
+        // always holds a NUL-terminated string.
         let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
             .to_string_lossy()
             .trim()
@@ -312,24 +330,29 @@ impl IosUsbCapture {
     }
 
     /// Whether the session hit a runtime error, interruption, or USB disconnect.
-    pub fn is_broken(&self) -> bool {
+    pub(crate) fn is_broken(&self) -> bool {
         if self.handle.is_null() {
             return true;
         }
+        // SAFETY: `self.handle` is non-null and stays live until `Drop` destroys it.
         unsafe { as_ios_capture_is_broken(self.handle) != 0 }
     }
 
     /// Diagnostic reason recorded when the session broke, if available.
-    pub fn broken_reason(&self) -> Option<String> {
+    pub(crate) fn broken_reason(&self) -> Option<String> {
         if self.handle.is_null() {
             return Some("CoreMediaIO capture handle is null".into());
         }
         let mut buf = [0 as c_char; 512];
+        // SAFETY: `self.handle` is non-null and live until `Drop`; `buf` outlives the call and
+        // `buf.len()` is its real size.
         let has_reason =
             unsafe { as_ios_capture_broken_reason(self.handle, buf.as_mut_ptr(), buf.len()) };
         if has_reason == 0 {
             return None;
         }
+        // SAFETY: `buf` starts zeroed and `ASWriteError` writes it with `snprintf`, so it
+        // always holds a NUL-terminated string.
         let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
             .to_string_lossy()
             .trim()
@@ -338,8 +361,10 @@ impl IosUsbCapture {
     }
 
     /// Stop delivering frames and drain the capture queue synchronously.
-    pub fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         if !self.handle.is_null() {
+            // SAFETY: `self.handle` is non-null and stays live until `Drop` destroys it;
+            // stopping twice is a no-op in `IosCapture.m`.
             unsafe { as_ios_capture_stop(self.handle) };
         }
     }
@@ -350,6 +375,8 @@ impl Drop for IosUsbCapture {
         if !self.handle.is_null() {
             let handle = std::mem::replace(&mut self.handle, std::ptr::null_mut());
             // Drains the serial delegate queue before releasing the ObjC object.
+            // SAFETY: `handle` came from `as_ios_capture_start`, and swapping in null above
+            // makes this the only destroy.
             unsafe { as_ios_capture_destroy(handle) };
         }
         if !self.callback_ctx.is_null() {

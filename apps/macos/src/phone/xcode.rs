@@ -45,7 +45,9 @@ pub(crate) fn full_xcode() -> Option<PathBuf> {
         return None;
     }
     {
-        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((at, ref found)) = *guard
             && at.elapsed() < CACHE_TTL
         {
@@ -53,7 +55,9 @@ pub(crate) fn full_xcode() -> Option<PathBuf> {
         }
     }
     let found = probe_xcode_select();
-    *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), found.clone()));
+    *cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), found.clone()));
     found
 }
 
@@ -64,7 +68,10 @@ pub(crate) fn cached_has_xcode() -> bool {
     if no_xcode_override() {
         return false;
     }
-    if let Some((_, ref found)) = *cache().lock().unwrap_or_else(|e| e.into_inner()) {
+    if let Some((_, ref found)) = *cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         return found.is_some();
     }
     Path::new("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild").is_file()
