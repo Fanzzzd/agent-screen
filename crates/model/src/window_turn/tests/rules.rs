@@ -450,12 +450,12 @@ fn rule_15_dismissal_leaves_a_visit_to_go_back() {
     d.turns.join(123, 7, 30, "WeCom", 8, 0);
     mv(&mut d, 8, Why::Free, 0);
     d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
-    assert_eq!(d.turn_leaving(8), vec![123]);
+    assert_eq!(d.turn_leaving(8, 0), vec![123]);
     d.end(8, EndReason::ClosedByUser);
     d.turns.display_ended(8);
-    assert_eq!(d.turn_leaving(8), vec![123]);
+    assert_eq!(d.turn_leaving(8, 0), vec![123]);
     assert_eq!(d.turn_next(123, 0), Next::Back(7, Why::End));
-    assert!(d.turn_leaving(7).is_empty());
+    assert!(d.turn_leaving(7, 0).is_empty());
 }
 
 // Rule 15: a window moving off a display when it is dismissed is left
@@ -465,11 +465,11 @@ fn rule_15_dismissal_leaves_a_window_mid_move() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Use);
     d.turns.set_moving(123, true);
-    assert_eq!(d.turn_leaving(7), vec![123]);
-    assert!(d.turn_waits_on(7));
+    assert_eq!(d.turn_leaving(7, 0), vec![123]);
+    assert!(d.turn_waits_on(7, 0));
     d.turns.set_moving(123, false);
-    assert!(d.turn_leaving(7).is_empty());
-    assert!(!d.turn_waits_on(7));
+    assert!(d.turn_leaving(7, 0).is_empty());
+    assert!(!d.turn_waits_on(7, 0));
 }
 
 // Rule 8: one place per session, whichever of its displays asks.

@@ -228,8 +228,8 @@ fn ending_destination_during_inflight_visit_keeps_window_on_turn() {
     // While the visit transfer 7 -> 8 is settling, ending display 8 must
     // treat `w` as turn-leaving so `return_handovers` does not send it home
     // or erase its visit return obligation.
-    assert!(d.turn_leaving(8).contains(&w));
-    assert!(d.turn_waits_on(8));
+    assert!(d.turn_leaving(8, 0).contains(&w));
+    assert!(d.turn_waits_on(8, 0));
 
     // Once `turn_moved_if` commits the landed visit onto ended display 8,
     // `turn_next` immediately schedules its return back to display 7.
@@ -246,8 +246,8 @@ fn ending_destination_during_inflight_visit_keeps_window_on_turn() {
         Some(moved.from_lifetime),
     ));
     assert_eq!(d.turn_next(w, 1_200), Next::Back(7, Why::End));
-    assert!(d.turn_leaving(8).contains(&w));
-    assert!(d.turn_waits_on(8));
+    assert!(d.turn_leaving(8, 0).contains(&w));
+    assert!(d.turn_waits_on(8, 0));
 }
 
 #[test]

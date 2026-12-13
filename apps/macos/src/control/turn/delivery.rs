@@ -186,7 +186,7 @@ pub(in crate::control) async fn take_turn(
             break Err(ControlError::with_code(
                 "window_pending",
                 format!(
-                    "the {app} window started moving to this display but has not arrived {} s past timeout_seconds. Repeat place_window to see whether it came",
+                    "the {app} window started moving to this display but has not arrived {} s past timeout_seconds. The move may still finish or roll back. Wait a few seconds, then call list_windows to see which display has it; don't act on the window until it is listed on this display",
                     window_turn::DELIVERY_GRACE_MS / 1000
                 ),
             ));

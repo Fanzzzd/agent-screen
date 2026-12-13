@@ -81,7 +81,11 @@ impl Core {
                 self.deferred_end_handovers.remove(&(id, lt, w));
                 continue;
             }
-            if self.displays.turn_leaving(id).contains(&w) {
+            if self
+                .displays
+                .turn_leaving(id, self.elapsed_ms())
+                .contains(&w)
+            {
                 continue;
             }
             self.deferred_end_handovers.remove(&(id, lt, w));
@@ -202,7 +206,7 @@ impl Core {
                         .displays
                         .get(id)
                         .is_some_and(|d| d.lifetime == from_lifetime);
-                    if same_display && core.displays.turn_leaving(id).contains(&window) {
+                    if same_display && core.displays.turn_leaving(id, core.elapsed_ms()).contains(&window) {
                         // A Window Turn transfer (or late waiter) claimed this
                         // window while an earlier window returned; defer it even
                         // if `Displays::transfer` temporarily moved its record

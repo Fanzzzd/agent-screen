@@ -324,7 +324,10 @@ pub(in crate::control::agent) fn settle_ended_holder(
     if newly_landed {
         c.defer_end_handover(holder, window);
     }
-    if c.displays.turn_leaving(holder).contains(&window) {
+    if c.displays
+        .turn_leaving(holder, c.elapsed_ms())
+        .contains(&window)
+    {
         return true;
     }
     c.return_deferred_end_handover(holder, window, cx);

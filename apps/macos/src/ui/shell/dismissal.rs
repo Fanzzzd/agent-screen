@@ -38,7 +38,10 @@ impl Shell {
         let Some(display) = core.displays.get(id) else {
             return;
         };
-        let items = without_turns(dismissal::plan(display), &core.displays.turn_leaving(id));
+        let items = without_turns(
+            dismissal::plan(display),
+            &core.displays.turn_leaving(id, core.elapsed_ms()),
+        );
         if !dismissal::needs_confirmation(&items, display) {
             return self.dismiss_now(id, items, cx);
         }
@@ -90,7 +93,10 @@ impl Shell {
         // The agent may have opened windows while the sheet was up: plan
         // again now it has stopped, keeping the user's choice for each
         // window they saw.
-        let leaving = self.core.read(cx).displays.turn_leaving(id);
+        let leaving = {
+            let core = self.core.read(cx);
+            core.displays.turn_leaving(id, core.elapsed_ms())
+        };
         let items = match self.core.read(cx).displays.get(id) {
             Some(display) => without_turns(dismissal::plan(display), &leaving)
                 .into_iter()
@@ -184,7 +190,7 @@ impl Shell {
                     // A window going on by turn is still on it: the display
                     // stays until the mover has taken it off, and the sweep
                     // removes it once empty (ADR 0030).
-                    if core.displays.turn_waits_on(id) {
+                    if core.displays.turn_waits_on(id, core.elapsed_ms()) {
                         log::info!("display {id}: stays until its windows have moved on by turn");
                         return;
                     }

@@ -9,7 +9,8 @@ const CALL: u64 = 1;
 /// Display 8 waits in line for display 7's window, call in flight.
 fn waiting() -> Displays<()> {
     let mut d = sessions();
-    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    let call = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    d.turns.set_call_until(123, 8, call, DEADLINE);
     d
 }
 
@@ -341,4 +342,33 @@ fn an_older_call_of_the_same_display_gets_neither_grace_nor_the_window() {
         d.turns.wait_verdict(123, 8, new, 2_500, DEADLINE),
         Wait::Arrived
     );
+}
+
+#[test]
+fn a_move_started_just_before_the_timeout_keeps_its_call_through_the_grace() {
+    let mut d = waiting();
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+    assert_eq!(d.turn_next(123, DEADLINE - 1), Next::To(8, Why::Free));
+    d.turn_transfer(7, 8, wecom(), "WeCom", DEADLINE - 1)
+        .unwrap();
+    assert_eq!(d.turns.slot(123).unwrap().moving_call(), Some(CALL));
+    let cap = DEADLINE + DELIVERY_GRACE_MS;
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, cap - 1, DEADLINE),
+        Wait::Keep
+    );
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, cap, DEADLINE),
+        Wait::Stuck
+    );
+}
+
+#[test]
+fn a_call_past_its_timeout_does_not_hold_a_dismissed_display() {
+    let mut d = waiting();
+    // Display 7 ends; display 8's call has timed out but not yet left.
+    d.end(7, EndReason::Finished);
+    assert!(d.turn_waits_on(7, DEADLINE - 1));
+    assert!(!d.turn_waits_on(7, DEADLINE));
+    assert!(d.turn_leaving(7, DEADLINE).is_empty());
 }

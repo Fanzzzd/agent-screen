@@ -646,7 +646,7 @@ impl Core {
                     // Still ended: the user may have taken it back meanwhile.
                     if agent_screen_model::ended::sweepable(snap.counts.get(&id).copied(), held_away)
                         && core.displays.get(id).is_some_and(|d| d.is_ended())
-                        && !core.displays.turn_waits_on(id)
+                        && !core.displays.turn_waits_on(id, core.elapsed_ms())
                     {
                         core.remove_with(id, &snap, cx);
                     }

@@ -186,8 +186,8 @@ fn rule_22_no_turn_outlives_its_display() {
     d.turns.set_turn(8, 456, 31, "Notes", Turn::Done);
     d.end(8, EndReason::ClosedByUser);
     d.turns.display_ended(8);
-    assert!(d.turn_waits_on(8), "the visit goes back first");
-    assert!(!d.turn_waits_on(7));
+    assert!(d.turn_waits_on(8, 0), "the visit goes back first");
+    assert!(!d.turn_waits_on(7, 0));
     // Dismissal sends Notes home: its turn goes.
     d.turns.forget_held(8, 456);
     assert!(d.turns.slot(456).is_none());

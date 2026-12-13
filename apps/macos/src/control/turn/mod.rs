@@ -375,7 +375,7 @@ pub(super) fn attach(
 pub fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
     settle(core);
     core.displays.turns.display_ended(id);
-    let due = core.displays.turn_leaving(id);
+    let due = core.displays.turn_leaving(id, core.elapsed_ms());
     if !due.is_empty() {
         log::info!("display {id}: windows {due:?} move on by turn as it ends");
     }

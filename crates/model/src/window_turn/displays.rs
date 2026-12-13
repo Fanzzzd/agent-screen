@@ -175,26 +175,28 @@ impl<H> Displays<H> {
     /// session waiting. Dismissing it leaves them out, and so do the
     /// Handovers its end sends home. A window already moving off it
     /// counts too, so dismissing never sends it home mid-move.
-    pub fn turn_leaving(&self, id: DisplayId) -> Vec<WindowId> {
+    pub fn turn_leaving(&self, id: DisplayId, now_ms: u64) -> Vec<WindowId> {
         self.turns
             .slots()
-            .filter(|&(&w, s)| self.leaves_by_turn(id, w, s))
+            .filter(|&(&w, s)| self.leaves_by_turn(id, w, s, now_ms))
             .map(|(&w, _)| w)
             .collect()
     }
 
-    fn leaves_by_turn(&self, id: DisplayId, w: WindowId, s: &Slot) -> bool {
-        (s.holder == id && (s.moving || self.turn_on_end(w, s, 0) != Next::Stay))
+    fn leaves_by_turn(&self, id: DisplayId, w: WindowId, s: &Slot, now_ms: u64) -> bool {
+        // `now_ms` matters: a call past its timeout no longer draws the
+        // window, as the mover sees it (`Waiter::calling`).
+        (s.holder == id && (s.moving || self.turn_on_end(w, s, now_ms) != Next::Stay))
             || (s.moving && s.moving_to == Some(id))
     }
 
     /// Rule 15: display `id` still has windows that go on by turn, or one
     /// moving off it. It stays until they have gone, so none lands on the
     /// user's screen as the display goes.
-    pub fn turn_waits_on(&self, id: DisplayId) -> bool {
+    pub fn turn_waits_on(&self, id: DisplayId, now_ms: u64) -> bool {
         self.turns
             .slots()
-            .any(|(&w, s)| self.leaves_by_turn(id, w, s))
+            .any(|(&w, s)| self.leaves_by_turn(id, w, s, now_ms))
     }
 
     /// The move of `target` from display `from` to `to` starts (rules 9,
