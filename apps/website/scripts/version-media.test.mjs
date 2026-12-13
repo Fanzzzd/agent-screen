@@ -21,6 +21,7 @@ test("asset references in attributes, srcset, CSS url() and JSON-LD URLs get a v
     ["<style>.a { background: url(/media/a.webp) }</style>", "<style>.a { background: url(/media/a.webp?v=abc) }</style>"],
     ['<script type="application/ld+json">{"image": "https://agentscreen.app/og.png?v=old"}</script>', '<script type="application/ld+json">{"image": "https://agentscreen.app/og.png?v=abc"}</script>'],
     ['<a href="/media/a.mp4?t=1&amp;v=old#x">', '<a href="/media/a.mp4?t=1&amp;v=abc#x">'],
+    ['<link href="//agentscreen.app/styles.css?v=old&amp;theme=light">', '<link href="//agentscreen.app/styles.css?v=abc&amp;theme=light">'],
     ['<link href=" /styles.css?v=old ">', '<link href=" /styles.css?v=abc ">'],
     ['<img srcset="/media/a.webp?crop=1,2 1x,/media/b.webp, /media/c.webp 2x">', '<img srcset="/media/a.webp?crop=1,2&v=abc 1x,/media/b.webp?v=abc, /media/c.webp?v=abc 2x">'],
     ['<style>.b { background: url( "/media/a.webp" ) }</style>', '<style>.b { background: url( "/media/a.webp?v=abc" ) }</style>'],
@@ -59,6 +60,11 @@ test("withVersion replaces v= and keeps other parameters", () => {
   assert.equal(withVersion("?a=1&amp;b=2", "1"), "?a=1&amp;b=2&amp;v=1");
 });
 
+// The v= hash of an asset reference that starts an attribute value, a JSON string, a srcset
+// candidate after a comma, or a CSS url().
+const STALE =
+  /((?<=["'=(,])\s*(?:(?:https:)?\/\/agentscreen\.app)?(?:\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)\?(?:[^"'\s#<>]*?(?:&amp;|&))?v=)[0-9a-f]{10}/g;
+
 // Every ?v= on the live pages comes back when the versions are stripped and rewritten,
 // so narrowing the rewrite lost no real reference.
 test("every versioned reference in public/ is still versioned", () => {
@@ -68,9 +74,12 @@ test("every versioned reference in public/ is still versioned", () => {
   let refs = 0;
   for (const rel of pages) {
     const html = readFileSync(join(PUBLIC, rel), "utf8");
-    refs += (html.match(/\?v=[0-9a-f]{10}/g) ?? []).length;
-    const stripped = html.replace(/\?v=[0-9a-f]{10}/g, "");
-    assert.equal(versionUrls(stripped, hash), html, rel);
+    // Only the hash of an asset reference goes stale; the separators and other parameters stay.
+    const stale = html.replace(STALE, (_, url) => {
+      refs += 1;
+      return `${url}stale`;
+    });
+    assert.equal(versionUrls(stale, hash), html, rel);
   }
   assert.ok(refs > 50, `only ${refs} versioned references`);
 });

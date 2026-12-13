@@ -6,9 +6,9 @@ import { readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// A whole asset URL: the path, on this site or with no origin, then an optional query and #fragment.
+// A whole asset URL: the path, on this site (https: or protocol-relative) or with no origin, then an optional query and #fragment.
 // /styles.css.map or "Caching /styles.css" never match. The fragment stays as it was.
-const ASSET_URL = /^((?:https:\/\/agentscreen\.app)?)(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)(\?[^#\s]*)?(#\S*)?$/;
+const ASSET_URL = /^((?:(?:https:)?\/\/agentscreen\.app)?)(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)(\?[^#\s]*)?(#\S*)?$/;
 
 // Sets v= in the query, in place when it is there, appended otherwise, and keeps every other parameter.
 export function withVersion(query, version) {
