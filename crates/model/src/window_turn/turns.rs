@@ -14,7 +14,7 @@ pub struct Turns {
     /// By display and window; window 0 for a display-wide call (rule 7).
     pub(super) usage: BTreeMap<(DisplayId, WindowId), Usage>,
     pub(super) events: Vec<Event>,
-    pub(super) next_move_token: u64,
+    next_move_token: u64,
     pub(super) next_slot_id: u64,
     next_call_token: u64,
     /// Per-display monotonic counter bumped whenever a Window Turn involving
@@ -336,6 +336,7 @@ impl Turns {
                 w.in_flight = true;
                 w.last_call_ms = now_ms;
                 w.call_token = call_token;
+                w.until_ms = None;
                 if intent.purpose.is_some() {
                     w.purpose = intent.purpose;
                 }
@@ -351,6 +352,7 @@ impl Turns {
                 call_token,
                 purpose: intent.purpose,
                 expect_secs: intent.expect_secs,
+                until_ms: None,
             }),
         }
         call_token
@@ -458,6 +460,7 @@ impl Turns {
                     .any(|w| w.display == dest && w.is_short_visit())
             });
             slot.move_token = Some(token);
+            slot.moves += 1;
         }
         self.bump_move_epoch(holder);
         if let Some(dest) = to {

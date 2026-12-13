@@ -282,6 +282,9 @@ pub struct Waiter {
     pub purpose: Option<String>,
     /// Expected duration in seconds declared by the asker (#412).
     pub expect_secs: Option<u64>,
+    /// When its call's `timeout_seconds` for waiting in line runs out: no
+    /// move to it starts after that ([`Turns::set_call_until`]).
+    pub until_ms: Option<u64>,
 }
 
 impl Waiter {
@@ -290,6 +293,12 @@ impl Waiter {
     /// (ADR 0030, #481).
     pub fn expired(&self, now_ms: u64) -> bool {
         !self.in_flight && now_ms.saturating_sub(self.last_call_ms) > PLACE_MS
+    }
+
+    /// Its call runs and still waits in line at `now_ms`: a move to it may
+    /// start. A call past its timeout only waits for a move already running.
+    pub fn calling(&self, now_ms: u64) -> bool {
+        self.in_flight && self.until_ms.is_none_or(|until| now_ms < until)
     }
 
     /// Whether this waiter qualifies for short-visit priority (`<= 30 s`, #412).
@@ -331,6 +340,9 @@ pub struct Slot {
     /// Monotonic token for the active move so stale transfer cleanup cannot
     /// clear a newer turn slot's `moving` flag after Take Back.
     move_token: Option<u64>,
+    /// How many moves of this slot started, so a lookup can tell whether
+    /// this window moved while it ran ([`Turns::look_start`]).
+    moves: u64,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
@@ -354,6 +366,7 @@ impl Slot {
             moving_to: None,
             moving_short_visit: false,
             move_token: None,
+            moves: 0,
             from_key: None,
         }
     }

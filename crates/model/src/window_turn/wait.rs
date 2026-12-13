@@ -35,6 +35,27 @@ pub struct Look {
 }
 
 impl Turns {
+    /// The call with `token` by display `waiter` for `window` waits in line
+    /// until `until_ms`: after that the mover starts no move to it, so the
+    /// timeout holds even while the call is busy looking the window up.
+    pub fn set_call_until(
+        &mut self,
+        window: WindowId,
+        waiter: DisplayId,
+        token: u64,
+        until_ms: u64,
+    ) {
+        if let Some(w) = self.slots.get_mut(&window).and_then(|s| {
+            s.waiters
+                .iter_mut()
+                .find(|w| w.display == waiter && w.call_token == token)
+        }) {
+            w.until_ms = Some(until_ms);
+        }
+    }
+}
+
+impl Turns {
     /// Display `waiter`'s call for `window`, whose queue timeout is
     /// `deadline_ms`, at `now_ms`. The timeout limits the wait in line
     /// only: once the window moves to `waiter`, the call waits for the
@@ -80,18 +101,18 @@ impl Turns {
         let slot = self.slot(window).filter(|s| !s.moving)?;
         Some(Look {
             slot_id: slot.slot_id,
-            moves: self.next_move_token,
+            moves: slot.moves,
         })
     }
 
     /// A lookup started with `look` did not find `window`: forget its turn
-    /// only if it is the same slot, no move runs, and no move started since
-    /// the lookup began. Otherwise the result is stale and the slot stays,
+    /// only if it is the same slot, no move runs, and no move of this window
+    /// started since the lookup began. Otherwise the result is stale and the slot stays,
     /// so a mover's rollback still finds its own move.
     pub fn forget_unseen(&mut self, window: WindowId, look: Look) -> bool {
-        let still = self.slot(window).is_some_and(|s| {
-            s.slot_id == look.slot_id && !s.moving && self.next_move_token == look.moves
-        });
+        let still = self
+            .slot(window)
+            .is_some_and(|s| s.slot_id == look.slot_id && !s.moving && s.moves == look.moves);
         if still {
             self.forget(window);
         }

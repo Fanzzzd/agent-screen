@@ -6,7 +6,7 @@ use crate::model::WindowTarget;
 use agent_screen_model::held::Held;
 use agent_screen_model::window_turn::{Next, Turn, Why};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// How often the mover looks for a window due to move.
@@ -29,6 +29,10 @@ thread_local! {
     /// lane (#414).
     static WAIT_SEQ: RefCell<HashMap<(u32, DisplayId, u64, u64), u64>> =
         RefCell::new(HashMap::new());
+    /// `take_turn` calls still running, by the same key as [`FAILED`]: a
+    /// failure reaches only a call that can still read it.
+    static WAITING: RefCell<HashSet<(u32, DisplayId, u64, u64)>> =
+        RefCell::new(HashSet::new());
 }
 
 /// place_window for `window`, which another live session has (rules 8,
@@ -97,11 +101,16 @@ pub(in crate::control) async fn take_turn(
         let tok =
             c.displays
                 .turn_join_with_intent(w, held.display, target.pid, &app, id, intent, now);
+        let until = now + (seconds * 1000.0) as u64;
+        c.displays.turns.set_call_until(w, id, tok, until);
         cx.notify();
-        Ok((tok, now + (seconds * 1000.0) as u64))
+        Ok((tok, until))
     })?;
-    if let (Some((_, lt)), Some(seq)) = (initial, request_seq) {
-        WAIT_SEQ.with(|m| m.borrow_mut().insert((w, id, lt, wait_token), seq));
+    if let Some((_, lt)) = initial {
+        WAITING.with(|m| m.borrow_mut().insert((w, id, lt, wait_token)));
+        if let Some(seq) = request_seq {
+            WAIT_SEQ.with(|m| m.borrow_mut().insert((w, id, lt, wait_token), seq));
+        }
     }
     log::info!(
         "display {id}: in line for window {w} ({app}), which display {} has",
@@ -167,26 +176,6 @@ pub(in crate::control) async fn take_turn(
                 "the {app} window is no longer with another session; call place_window again"
             )));
         }
-        // No lookup while the window moves: between displays it can read as
-        // gone, and forgetting its slot would break the mover's rollback.
-        if looked.elapsed() >= Duration::from_secs(2)
-            && let Some(look) = core.read_with(cx, |c, _| c.displays.turns.look_start(w))
-        {
-            let gone = off(cx, move || windows::find(w).is_none()).await;
-            if !same_live(cx) {
-                break Err(crate::control::agent::ended_during_lifetime(
-                    core, id, initial, cx,
-                ));
-            }
-            // A move that started or ended during the lookup makes it stale.
-            if gone && core.update(cx, |c, _| c.displays.turns.forget_unseen(w, look)) {
-                break Err(ControlError::not_found(format!(
-                    "the {app} window closed while you waited for it"
-                )));
-            }
-            looked = Instant::now();
-            continue;
-        }
         if verdict == window_turn::Wait::Stuck {
             break Err(ControlError::with_code(
                 "window_pending",
@@ -210,6 +199,26 @@ pub(in crate::control) async fn take_turn(
             }
             break Err(ControlError::with_code("window_pending", message));
         }
+        // No lookup while the window moves: between displays it can read as
+        // gone, and forgetting its slot would break the mover's rollback.
+        if looked.elapsed() >= Duration::from_secs(2)
+            && let Some(look) = core.read_with(cx, |c, _| c.displays.turns.look_start(w))
+        {
+            let gone = off(cx, move || windows::find(w).is_none()).await;
+            if !same_live(cx) {
+                break Err(crate::control::agent::ended_during_lifetime(
+                    core, id, initial, cx,
+                ));
+            }
+            // A move that started or ended during the lookup makes it stale.
+            if gone && core.update(cx, |c, _| c.displays.turns.forget_unseen(w, look)) {
+                break Err(ControlError::not_found(format!(
+                    "the {app} window closed while you waited for it"
+                )));
+            }
+            looked = Instant::now();
+            continue;
+        }
         cx.background_executor().timer(TICK).await;
     };
     core.update(cx, |c, cx| {
@@ -224,6 +233,7 @@ pub(in crate::control) async fn take_turn(
     if let Some((_, lt)) = initial {
         FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)));
         WAIT_SEQ.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
+        WAITING.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
     }
     outcome
 }
@@ -447,8 +457,9 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
 }
 
 /// Tell display `to`'s call with token `tok` that the move of `window` to
-/// it failed, if that call still waits for it: `take_turn` reports the
-/// failure instead of `window_pending`.
+/// it failed, if that call still runs: `take_turn` reports the failure
+/// instead of `window_pending`. A call that already returned hears nothing,
+/// and its place keeps the time it ended.
 #[expect(
     clippy::too_many_arguments,
     reason = "keys the failure by window, waiter, display lifetime and call token"
@@ -463,7 +474,10 @@ fn publish_failed(
     code: &str,
     message: String,
 ) -> bool {
-    if !turns.leave_call_token(window, to, tok, now_ms) {
+    let key = (window, to, lifetime, tok);
+    if !WAITING.with(|m| m.borrow().contains(&key))
+        || !turns.leave_call_token(window, to, tok, now_ms)
+    {
         return false;
     }
     let failed = if code == PROTECTED {
@@ -471,7 +485,7 @@ fn publish_failed(
     } else {
         Failed::Error(message)
     };
-    FAILED.with(|f| f.borrow_mut().insert((window, to, lifetime, tok), failed));
+    FAILED.with(|f| f.borrow_mut().insert(key, failed));
     true
 }
 
@@ -537,13 +551,15 @@ mod tests {
     use super::*;
 
     /// A return from a short visit to display 7, whose call waits for it,
-    /// fails: that call hears the failure, and a call that has ended does not.
+    /// fails: that call hears the failure. Once the call has returned, the
+    /// same failure reaches nobody and leaves its place alone.
     #[test]
-    fn a_failed_return_answers_the_waiting_call_only() {
+    fn a_failed_return_answers_only_a_running_call() {
         let mut turns = window_turn::Turns::default();
         turns.ensure_slot(123, 9, 30, "WeCom");
         let call = turns.join(123, 9, 30, "WeCom", 7, 0);
-        assert_eq!(turns.waiting_call(123, 7), Some(call));
+        let key = (123, 7, 1, call);
+        WAITING.with(|m| m.borrow_mut().insert(key));
         assert!(publish_failed(
             &mut turns,
             123,
@@ -554,20 +570,29 @@ mod tests {
             "failed",
             "it kept going back".into()
         ));
-        let heard = FAILED.with(|f| f.borrow_mut().remove(&(123, 7, 1, call)));
+        let heard = FAILED.with(|f| f.borrow_mut().remove(&key));
         assert!(matches!(heard, Some(Failed::Error(m)) if m == "it kept going back"));
         assert_eq!(turns.waiting_call(123, 7), None);
 
+        // The call returned at 2 s: a late failure with its own token.
+        WAITING.with(|m| m.borrow_mut().remove(&key));
+        let place = |t: &window_turn::Turns| {
+            t.slot(123)
+                .and_then(|s| s.waiters.iter().find(|w| w.display == 7))
+                .map(|w| w.last_call_ms)
+        };
+        assert_eq!(place(&turns), Some(2_000));
         assert!(!publish_failed(
             &mut turns,
             123,
             7,
             1,
-            call + 1,
-            2_100,
+            call,
+            9_000,
             PROTECTED,
-            "stale".into()
+            "late".into()
         ));
-        assert!(FAILED.with(|f| f.borrow().get(&(123, 7, 1, call + 1)).is_none()));
+        assert!(FAILED.with(|f| f.borrow().get(&key).is_none()));
+        assert_eq!(place(&turns), Some(2_000));
     }
 }

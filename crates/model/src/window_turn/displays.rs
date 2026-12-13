@@ -48,7 +48,7 @@ impl<H> Displays<H> {
         let eligible: Vec<&Waiter> = slot
             .waiters
             .iter()
-            .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
+            .filter(|w| w.calling(now_ms) && w.display != slot.holder && live(w.display))
             .collect();
         Self::select_waiter(&eligible, now_ms).map(|w| w.display)
     }
@@ -71,7 +71,7 @@ impl<H> Displays<H> {
         let in_flight: Vec<&'a Waiter> = slot
             .waiters
             .iter()
-            .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
+            .filter(|w| w.calling(now_ms) && w.display != slot.holder && live(w.display))
             .collect();
         if let Some(chosen) = Self::select_waiter(&in_flight, now_ms) {
             return Some(chosen);

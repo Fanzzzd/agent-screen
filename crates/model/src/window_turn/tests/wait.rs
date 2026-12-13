@@ -163,3 +163,41 @@ fn a_failed_return_from_a_short_visit_answers_the_waiting_holder() {
         Wait::Pending
     );
 }
+
+#[test]
+fn no_move_starts_to_a_call_past_its_timeout() {
+    let mut d = sessions();
+    let call = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    d.turns.set_call_until(123, 8, call, DEADLINE);
+    // Display 8's call is busy looking the window up across its timeout,
+    // and display 7 frees the window meanwhile.
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+    assert_eq!(d.turn_next(123, DEADLINE - 1), Next::To(8, Why::Free));
+    assert_eq!(d.turn_next(123, DEADLINE), Next::Stay);
+    assert!(
+        d.turn_still_due(123, 7, Some(Next::To(8, Why::Free)), DEADLINE)
+            .is_err()
+    );
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, DEADLINE, DEADLINE),
+        Wait::Pending
+    );
+    // A new call by display 8 waits in line again.
+    d.turn_join(123, 7, 30, "WeCom", 8, 5_000);
+    assert_eq!(d.turn_next(123, 5_000), Next::To(8, Why::Free));
+}
+
+#[test]
+fn another_window_moving_during_a_lookup_leaves_it_valid() {
+    let mut d = waiting();
+    let other = WindowTarget {
+        pid: 31,
+        window_id: 456,
+    };
+    d.get_mut(7).unwrap().claim(other, Origin::Launched, None);
+    let look = d.turns.look_start(123).unwrap();
+    let moved = d.turn_transfer(7, 9, other, "Notes", 900).unwrap();
+    assert!(d.turn_moved_if(456, 9, Why::Done, None, 1_000, moved.move_token, None));
+    assert!(d.turns.forget_unseen(123, look));
+    assert!(d.turns.slot(123).is_none());
+}
