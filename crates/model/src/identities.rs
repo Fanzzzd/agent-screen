@@ -41,9 +41,8 @@ mod tests {
     #[test]
     fn slots_one_to_sixteen_are_kept() {
         assert!(!kept(0));
-        assert!(kept(1));
-        assert!(kept(KEPT_SLOTS));
-        assert!(!kept(KEPT_SLOTS + 1));
+        assert!((1..=16).all(kept));
+        assert!(!kept(17));
         // Every size slot is kept.
         assert!((1..=crate::model::SIZE_SLOTS).all(kept));
     }

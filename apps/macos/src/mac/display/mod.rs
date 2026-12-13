@@ -184,6 +184,9 @@ impl VirtualDisplay {
     /// mirrored it with the user's display, which runs at its size
     /// meanwhile (#220). Where that isn't allowed or doesn't hold, it goes
     /// at once, its twins with it, and no other is made.
+    ///
+    /// `hold` (`colorsync::hold`) keeps every instance's ColorSync reclaim
+    /// back until each display's identity is saved (#489).
     pub fn create(
         name: &str,
         width: u32,
@@ -191,6 +194,7 @@ impl VirtualDisplay {
         serial: Serial,
         others: &[u32],
         before: &[arrangement::Screen],
+        hold: &agent_screen_store::IdentityLock,
     ) -> Result<Self, NotMade> {
         // No mirror to flash the user's screen: WindowServer extends onto
         // a new display with no stored arrangement until this returns.
@@ -211,9 +215,6 @@ impl VirtualDisplay {
                 .take()
                 .unwrap_or_else(|| Serial::lease(first, (width, height)));
             let number = lease.get();
-            // Held before the display comes online, so no instance's
-            // ColorSync reclaim runs until its identity is saved (#489).
-            let hold = crate::mac::colorsync::hold(lease.slot());
             let mut display =
                 Self::create_once(name, width, height, number).ok_or(NotMade::MacRefused)?;
             crate::mac::colorsync::remember(number, lease.slot(), display.id, hold);
@@ -482,6 +483,16 @@ async fn create_parked_inner(
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
     configure(move || {
+        // First, before the checks and snapshots below: it may wait for a
+        // reclaim that runs now, and the Mac may lock or its displays
+        // change meanwhile.
+        let hold = match crate::mac::colorsync::hold() {
+            Ok(hold) => hold,
+            Err(why) => {
+                log::warn!("not making {name}: {why}");
+                return Err(Some(why));
+            }
+        };
         if require_unlocked && (!cg::users_awake() || cg::screen_locked()) {
             return Err(None);
         }
@@ -494,7 +505,15 @@ async fn create_parked_inner(
         snapshot_users(&before_screens);
         let online = cg::online().len();
         let previous_fillers = filler_ids();
-        let made = VirtualDisplay::create(&name, width, height, serial, &others, &before_screens);
+        let made = VirtualDisplay::create(
+            &name,
+            width,
+            height,
+            serial,
+            &others,
+            &before_screens,
+            &hold,
+        );
         let parked = made.and_then(|made| park_owned(made, others, &before, &before_screens, true));
         match &parked {
             Ok(_) => record(Outcome::Parked),

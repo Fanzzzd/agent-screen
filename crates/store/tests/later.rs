@@ -172,6 +172,10 @@ fn another_instances_reclaim_waits_for_a_held_identity() {
     let started = Instant::now();
     assert!(b.reclaim_identities(Duration::from_millis(300)).is_none());
     assert!(started.elapsed() >= Duration::from_millis(300));
+    // Past SQLite's 5 s wait A's first write fails; the hold stays while
+    // it tries again.
+    std::thread::sleep(Duration::from_millis(5800));
+    assert!(b.reclaim_identities(Duration::ZERO).is_none());
     other.execute_batch("ROLLBACK").unwrap();
     // Once A's write lands, B reclaims and reads A's identity.
     let reclaiming = b.reclaim_identities(Duration::from_secs(5));
@@ -182,9 +186,15 @@ fn another_instances_reclaim_waits_for_a_held_identity() {
     assert!(a.hold_identity(Duration::from_millis(100)).is_none());
     drop(reclaiming);
     assert!(a.hold_identity(Duration::from_millis(100)).is_some());
-    // Holds share: two displays coming at once never wait for each other.
-    let first = a.hold_identity(Duration::ZERO);
-    assert!(first.is_some() && b.hold_identity(Duration::ZERO).is_some());
+    // Holds share: two displays coming at once never wait for each other,
+    // and a shared copy keeps the lock after the first goes.
+    let first = a.hold_identity(Duration::ZERO).unwrap();
+    assert!(b.hold_identity(Duration::ZERO).is_some());
+    let copy = first.share();
+    drop(first);
+    assert!(b.reclaim_identities(Duration::from_millis(100)).is_none());
+    drop(copy);
+    assert!(b.reclaim_identities(Duration::from_millis(100)).is_some());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

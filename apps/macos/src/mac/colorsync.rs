@@ -314,26 +314,25 @@ fn identities() -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// Hold every instance's reclaim back until `display`'s identity is
-/// saved: call it before a display with a serial in `slot` comes online,
-/// and give the hold to `remember`. None for a slot reclaim doesn't keep,
-/// or when the lock can't be had.
-pub fn hold(slot: u32) -> Option<IdentityLock> {
-    if !kept_slot(slot) {
-        return None;
-    }
+/// Hold every instance's reclaim back while displays are made: taken on
+/// the display worker before anything else a creation does, and shared
+/// with each display's identity write (`remember`), so no reclaim runs
+/// until the identity is saved. Waits for a reclaim that runs now. An
+/// error when the lock can't be had: the display isn't made, since a
+/// reclaim could then drop its identity (#489).
+pub fn hold() -> Result<IdentityLock, String> {
     let started = std::time::Instant::now();
     let hold = crate::state::store().hold_identity(HOLD_WAIT);
     let waited = started.elapsed();
     if waited > std::time::Duration::from_millis(200) {
         log::info!("colorsync: a new display waited {waited:?} for a reclaim");
     }
-    hold
+    hold.ok_or_else(|| "a ColorSync cleanup is still running; try again in a minute".into())
 }
 
 /// Remember display `display`'s identity under its serial, if its slot is
-/// one reclaim keeps. `hold`, from `hold`, goes once it is saved.
-pub fn remember(serial: u32, slot: u32, display: u32, hold: Option<IdentityLock>) {
+/// one reclaim keeps. `hold`, shared from `hold`, goes once it is saved.
+pub fn remember(serial: u32, slot: u32, display: u32, hold: &IdentityLock) {
     if !kept_slot(slot) {
         return;
     }
@@ -345,11 +344,15 @@ pub fn remember(serial: u32, slot: u32, display: u32, hold: Option<IdentityLock>
     // on the store's thread: the write may wait seconds for another
     // instance's lock or the disk, and no caller waits with it. The hold
     // keeps every instance's reclaim back until it is done.
+    let Some(hold) = hold.share() else {
+        log::warn!("colorsync: display {display}: its identity hold can't be shared");
+        return;
+    };
     crate::state::store().update_later_holding(hold, move |Identities(mut all)| {
         if all.get(&serial.to_string()) == Some(&uuid) {
             return None;
         }
-        all.insert(serial.to_string(), uuid);
+        all.insert(serial.to_string(), uuid.clone());
         Some(Identities(all))
     });
 }

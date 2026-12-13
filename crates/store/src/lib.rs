@@ -48,6 +48,13 @@ use part::{Part, read, read_sealed, write};
 /// `machine.sqlite3.identities.lock`: shared by each identity not saved
 /// yet, exclusive around a ColorSync reclaim.
 const IDENTITIES_LOCK: &str = "identities";
+/// `machine.sqlite3.identities-turn.lock`, taken alone for a moment by
+/// whoever waits for the identities lock, so neither a hold nor a reclaim
+/// waits forever behind a stream of the other.
+const IDENTITIES_TURN: &str = "identities-turn";
+/// How many times `update_later_holding` tries its write: each waits up
+/// to 5 s for another process's write lock.
+const HOLDING_TRIES: usize = 6;
 
 /// A `flock` on the machine's identities lock (`Store::hold_identity`,
 /// `Store::reclaim_identities`), let go when it drops. Empty for a store
@@ -55,7 +62,21 @@ const IDENTITIES_LOCK: &str = "identities";
 #[derive(Debug)]
 #[must_use = "the lock is let go when this drops"]
 pub struct IdentityLock {
-    _file: Option<std::fs::File>,
+    file: Option<std::fs::File>,
+}
+
+impl IdentityLock {
+    /// The same lock, held until both drop: for a display's identity
+    /// write, from the hold its creation took. Never waits.
+    pub fn share(&self) -> Option<IdentityLock> {
+        match &self.file {
+            None => Some(IdentityLock { file: None }),
+            Some(file) => file
+                .try_clone()
+                .ok()
+                .map(|file| IdentityLock { file: Some(file) }),
+        }
+    }
 }
 
 /// Which database a record lives in.
@@ -436,19 +457,45 @@ impl Store {
             .push(Box::new(move || self.update(|record| ((), job(record)))));
     }
 
-    /// `update_later`, keeping `hold` until the write is committed, or
-    /// dropped when the store can't be used: an `IdentityLock` from
-    /// `hold_identity` holds reclaim back until the identity is saved.
+    /// `update_later`, keeping `hold` until the write is committed: an
+    /// `IdentityLock` from `hold_identity` holds reclaim back until the
+    /// identity is saved. A write that fails, such as one that waited out
+    /// another process's write lock, runs again, `job` on the record read
+    /// then, up to `HOLDING_TRIES` times; only then the hold goes unsaved.
     pub fn update_later_holding<R: Record + Default + 'static, H: Send + 'static>(
         &'static self,
         hold: H,
-        job: impl FnOnce(R) -> Option<R> + Send + 'static,
+        mut job: impl FnMut(R) -> Option<R> + Send + 'static,
     ) {
         not_in_job();
         self.later.push(Box::new(move || {
-            self.update(|record| ((), job(record)));
+            let saved = (1..=HOLDING_TRIES).any(|_| self.try_update(&mut job));
+            if !saved {
+                log::warn!("store: {} not saved; its hold goes", R::KEY);
+            }
             drop(hold);
         }));
+    }
+
+    /// One `update` of `job`: whether it committed.
+    fn try_update<R: Record + Default>(&self, job: &mut impl FnMut(R) -> Option<R>) -> bool {
+        debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
+        self.part(R::SCOPE)
+            .with(R::KEY, |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let record = read(&tx, R::KEY)?
+                    .and_then(|text| R::decode(&text))
+                    .unwrap_or_default();
+                let record = {
+                    let _in_job = InJob::enter();
+                    job(record)
+                };
+                if let Some(record) = record {
+                    write(&tx, R::KEY, &record.encode(), None)?;
+                }
+                tx.commit()
+            })
+            .is_some()
     }
 
     /// Wait until every write `update_later` queued so far is done, at
@@ -475,8 +522,23 @@ impl Store {
     }
 
     fn identity_lock(&self, lock: part::Lock, within: std::time::Duration) -> Option<IdentityLock> {
-        match self.machine.side_lock(IDENTITIES_LOCK, lock, within) {
-            Ok(file) => Some(IdentityLock { _file: file }),
+        let deadline = std::time::Instant::now() + within;
+        let left = || deadline.saturating_duration_since(std::time::Instant::now());
+        // Whoever holds the turn is next: a reclaim waiting for holds to
+        // go keeps new ones out, and a display waiting for a reclaim keeps
+        // the next reclaim out. Let go once the lock is had.
+        let _turn = match self
+            .machine
+            .side_lock(IDENTITIES_TURN, part::Lock::Exclusive, left())
+        {
+            Ok(turn) => turn,
+            Err(error) => {
+                log::warn!("store: no identities turn: {error:?}");
+                return None;
+            }
+        };
+        match self.machine.side_lock(IDENTITIES_LOCK, lock, left()) {
+            Ok(file) => Some(IdentityLock { file }),
             Err(error) => {
                 log::warn!("store: no {lock:?} identities lock: {error:?}");
                 None
