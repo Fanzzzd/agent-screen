@@ -449,6 +449,7 @@ pub fn definitions() -> Vec<Value> {
                 "started for you moves at once (ids from list_windows with strays: true), and so does one from another of",
                 "your displays. A window another agent session has moves to you when that session is done with it, has marked",
                 "it free, or has not used it for 30 s; until then the call waits up to timeout_seconds and answers window_pending.",
+                "If the window is moving to your display then, or has just arrived, window_pending says so and gives its window_id: in about 3 s call place_window again with that window_id and your other arguments (display_id, x, y, width, height), which returns once the window is yours and applies x, y, width and height, or puts you back in line if the move failed.",
                 "Nobody asks the user. Any other window is the user's, also one on a display no agent session uses, such as",
                 "one the user made: Agent Screen moves it or asks the user on a card itself, as the user's Autonomy Mode allows,",
                 "and the call waits up to timeout_seconds; handed over, it is on the display as a Handover. When the user told you in this",

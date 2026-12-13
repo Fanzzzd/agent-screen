@@ -50,7 +50,6 @@
 5 clippy::case_sensitive_file_extension_comparisons apps/macos/src/mac/app/mod.rs
 1 clippy::cast_lossless apps/macos/src/control/agent/elements/mod.rs
 2 clippy::cast_lossless apps/macos/src/control/agent/windows/mod.rs
-1 clippy::cast_lossless apps/macos/src/control/agent/windows/place.rs
 4 clippy::cast_lossless apps/macos/src/control/agent/windows/recovery.rs
 1 clippy::cast_lossless apps/macos/src/control/agent/windows/strays.rs
 1 clippy::cast_lossless apps/macos/src/control/debug/inspection.rs

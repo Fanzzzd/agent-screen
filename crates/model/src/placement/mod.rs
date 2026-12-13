@@ -265,6 +265,15 @@ pub enum AppSighting {
     OnAgentDisplay(Holder),
 }
 
+/// The window a `place_window` call only frames: the one it names by
+/// `window_id` when that window is on the display already. An app name
+/// never picks one, so a call repeated after a window arrived names the
+/// window by its id to get its frame (ADR 0030).
+pub fn frame_in_place(wanted: Option<i64>, here: impl IntoIterator<Item = u32>) -> Option<u32> {
+    let wanted = wanted?;
+    here.into_iter().find(|&w| i64::from(w) == wanted)
+}
+
 /// The `not_found` message for an app the agent named. It says what was
 /// compared, so an agent can tell a name that matched nothing from an app
 /// with no window to offer.

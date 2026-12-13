@@ -400,6 +400,21 @@ impl Turns {
             .map(|w| w.call_token)
     }
 
+    /// Whether display `waiter`'s call for `window`, at its timeout, says
+    /// the window is arriving (ADR 0030): the mover is moving it to
+    /// `waiter`, or it landed there during the call's last check. Either
+    /// way the call answers `window_pending` and applies no frame; the
+    /// repeat by `window_id` does. The timeout is a hard limit.
+    pub fn arriving(&self, window: WindowId, waiter: DisplayId) -> bool {
+        self.slot(window).is_some_and(|s| {
+            if s.moving {
+                s.moving_to == Some(waiter)
+            } else {
+                s.holder == waiter
+            }
+        })
+    }
+
     pub fn slot_id(&self, window: WindowId) -> Option<u64> {
         self.slots.get(&window).map(|s| s.slot_id)
     }
