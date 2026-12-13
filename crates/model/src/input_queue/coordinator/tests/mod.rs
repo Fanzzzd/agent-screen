@@ -22,16 +22,16 @@ mod gate {
 
     /// Ask with no Protected App until a test says otherwise; every test
     /// runs on its own thread, so the defaults hold for the rest.
-    pub const THREAD: Gate = Gate {
+    pub(super) const THREAD: Gate = Gate {
         mode: || MODE.with(Cell::get),
         protected: |pid| PROTECTED.with(|p| p.borrow().contains(&pid)),
     };
 
-    pub fn set_mode(mode: Mode) {
+    pub(super) fn set_mode(mode: Mode) {
         MODE.with(|m| m.set(mode));
     }
 
-    pub fn protect(pids: &[i32]) {
+    pub(super) fn protect(pids: &[i32]) {
         PROTECTED.with(|p| *p.borrow_mut() = pids.to_vec());
     }
 }
@@ -85,7 +85,7 @@ fn expire(input: &mut InputQueue) {
     settle(input);
 }
 
-fn state(input: &InputQueue, owner: &crate::input_queue::Owner, id: u64) -> String {
+fn state(input: &InputQueue, owner: &Owner, id: u64) -> String {
     input.status(owner, Some(id), false)["requests"][0]["state"]
         .as_str()
         .unwrap()
@@ -94,19 +94,19 @@ fn state(input: &InputQueue, owner: &crate::input_queue::Owner, id: u64) -> Stri
 
 fn plan(x: f64) -> Plan {
     Plan::Drag(Drag {
-        target: model::WindowTarget {
+        target: WindowTarget {
             pid: 1,
             window_id: 7,
         },
-        frame: model::Rect::new(0.0, 0.0, 800.0, 600.0),
-        drop: model::WindowTarget {
+        frame: Rect::new(0.0, 0.0, 800.0, 600.0),
+        drop: WindowTarget {
             pid: 1,
             window_id: 7,
         },
-        drop_frame: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        drop_frame: Rect::new(0.0, 0.0, 800.0, 600.0),
         from_pid: 1,
         to_pid: 1,
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        area: Rect::new(0.0, 0.0, 800.0, 600.0),
         from: (x, 10.0),
         to: (x + 50.0, 10.0),
         flags: 0,

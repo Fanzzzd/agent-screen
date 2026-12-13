@@ -18,7 +18,7 @@ fn display_owner(connection: u64) -> DisplayOwner {
 /// user's, which a touch ends without restoring (ADR 0013).
 #[test]
 fn in_ask_a_request_asks_and_no_mode_opens_a_grant() {
-    assert_eq!((gate::THREAD.mode)(), crate::autonomy::Mode::Ask);
+    assert_eq!((gate::THREAD.mode)(), Mode::Ask);
     let mut input = queue();
     input.register(1, &display_owner(1));
     let owner = input.owner(1, 1).unwrap();
@@ -213,7 +213,7 @@ fn loan_in_auto() -> (InputQueue, Owner, RequestId) {
     let click = input
         .submit(owner.clone(), "a".into(), "Click".into(), Some(drag(10.0)))
         .unwrap();
-    assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
+    assert!(input.open_by_mode(Mode::Auto));
     assert_eq!(input.start_loan().map(|(id, _)| id), Some(click));
     (input, owner, click)
 }
@@ -619,7 +619,7 @@ fn hidden_lapsed_protected_request_is_not_approved_beside_mode_grant() {
     let unprot = input
         .submit(c, "u".into(), "Unprotected".into(), Some(drag(30.0)))
         .unwrap();
-    assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
+    assert!(input.open_by_mode(Mode::Auto));
     assert_eq!(input.start_loan().map(|(id, _)| id), Some(unprot));
     let id_b = input
         .submit(

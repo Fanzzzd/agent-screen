@@ -57,12 +57,12 @@ pub enum ChatAction {
 impl ChatAction {
     pub fn as_str(self) -> &'static str {
         match self {
-            ChatAction::HandBack => "handBack",
-            ChatAction::Pause => "pause",
-            ChatAction::Place => "place",
-            ChatAction::Grant => "grant",
-            ChatAction::Revoke => "revoke",
-            ChatAction::Return => "return",
+            Self::HandBack => "handBack",
+            Self::Pause => "pause",
+            Self::Place => "place",
+            Self::Grant => "grant",
+            Self::Revoke => "revoke",
+            Self::Return => "return",
         }
     }
 }
@@ -95,14 +95,14 @@ impl Refusal {
     /// What the agent reads.
     pub fn message(self, app: &str) -> String {
         match self {
-            Refusal::Ended => "the display has ended".into(),
-            Refusal::Busy => format!("this {app} window is already being handed over; wait for that placement to finish"),
-            Refusal::Takeover => "the user is in control of the display, which pauses window access; call wait_for_control".into(),
-            Refusal::NotGranted => format!("window access doesn't cover {app}"),
-            Refusal::Excluded => format!(
+            Self::Ended => "the display has ended".into(),
+            Self::Busy => format!("this {app} window is already being handed over; wait for that placement to finish"),
+            Self::Takeover => "the user is in control of the display, which pauses window access; call wait_for_control".into(),
+            Self::NotGranted => format!("window access doesn't cover {app}"),
+            Self::Excluded => format!(
                 "the user took this {app} window back, so window access no longer covers it. Ask the user; if they tell you to take it again, call place_window with that window_id and their words as user_instruction"
             ),
-            Refusal::Elsewhere => format!(
+            Self::Elsewhere => format!(
                 "this {app} window belongs to another agent's display, or one waiting for review; it isn't the user's to give from here"
             ),
         }
@@ -133,9 +133,9 @@ impl Authority {
     /// The reply's and the log's name for it.
     pub fn name(&self, words: bool) -> &'static str {
         match self {
-            Authority::User => "user",
-            Authority::Mode(_) => "mode",
-            Authority::Recover => "recover",
+            Self::User => "user",
+            Self::Mode(_) => "mode",
+            Self::Recover => "recover",
             _ if words => "chat",
             _ => "grant",
         }
@@ -229,9 +229,9 @@ impl Access {
     /// The session is done with the display: nothing is left of it.
     pub fn clear(&mut self) {
         let revokes = self.revokes + u64::from(self.scope.is_some());
-        *self = Access {
+        *self = Self {
             revokes,
-            ..Access::default()
+            ..Self::default()
         };
     }
 

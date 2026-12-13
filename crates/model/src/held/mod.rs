@@ -269,18 +269,46 @@ impl<H> Displays<H> {
         self.transfer_inner(from, to, target, true)
     }
 
-    fn transfer_inner(
+    /// Display `to` and the asker's other displays hold `window` again.
+    fn retake_given(
         &mut self,
+        to: DisplayId,
+        asker: Option<&String>,
+        window: u32,
+        given_before: &mut Vec<(DisplayId, u64, bool)>,
+    ) {
+        let mine: Vec<DisplayId> = self
+            .list
+            .iter()
+            .filter(|d| {
+                d.id == to || (asker.is_some() && d.owner.as_ref().map(|o| &o.session_key) == asker)
+            })
+            .map(|d| d.id)
+            .collect();
+        for id in mine {
+            if let Some(d) = self.get_mut(id) {
+                let lt = d.lifetime;
+                if d.given.remove(&window) {
+                    given_before.push((id, lt, true));
+                }
+            }
+        }
+    }
+
+    /// Whether the window can move from `from` to `to` now, and if so
+    /// whether `from` is a stranded Review Display giving it up.
+    fn check_transfer(
+        &self,
         from: DisplayId,
         to: DisplayId,
         target: WindowTarget,
         allow_stranded_review: bool,
-    ) -> Result<Transfer, String> {
+    ) -> Result<bool, String> {
         let window = target.window_id;
         if from == to || self.same_session(from, to) {
             return Err(format!("display {from} is one of this session's own"));
         }
-        if !self.get(to).is_some_and(|d| d.is_live()) {
+        if !self.get(to).is_some_and(Display::is_live) {
             return Err("the display has ended".into());
         }
         let Some(holder) = self.get(from) else {
@@ -322,6 +350,18 @@ impl<H> Displays<H> {
                     .into(),
             );
         }
+        Ok(stranded_review)
+    }
+
+    fn transfer_inner(
+        &mut self,
+        from: DisplayId,
+        to: DisplayId,
+        target: WindowTarget,
+        allow_stranded_review: bool,
+    ) -> Result<Transfer, String> {
+        let window = target.window_id;
+        let stranded_review = self.check_transfer(from, to, target, allow_stranded_review)?;
         // Every display outside the asker's session that records it lets
         // it go: normally only `from`. Stranded review recovery only strips
         // non-live displays so it never clears a live display's record.
@@ -399,24 +439,7 @@ impl<H> Displays<H> {
         };
         // The asker's session has the window now: none of its displays
         // counts it as given away any more, so they hold it again.
-        let mine: Vec<DisplayId> = self
-            .list
-            .iter()
-            .filter(|d| {
-                d.id == to
-                    || (asker.is_some()
-                        && d.owner.as_ref().map(|o| &o.session_key) == asker.as_ref())
-            })
-            .map(|d| d.id)
-            .collect();
-        for id in mine {
-            if let Some(d) = self.get_mut(id) {
-                let lt = d.lifetime;
-                if d.given.remove(&window) {
-                    given_before.push((id, lt, true));
-                }
-            }
-        }
+        self.retake_given(to, asker.as_ref(), window, &mut given_before);
         let from_returned_removed = if stranded_review {
             self.get_mut(from)
                 .is_some_and(|d| d.returned.remove(&window))
@@ -573,7 +596,7 @@ impl<H> Displays<H> {
     }
 }
 
-/// What place_window says when the user keeps a window another session holds:
+/// What `place_window` says when the user keeps a window another session holds:
 /// a Review Display's, or a Protected App's that a live session has
 /// (ADR 0017, ADR 0030).
 pub fn declined_message(app: &str, held: &Held) -> String {
@@ -588,7 +611,7 @@ pub fn declined_message(app: &str, held: &Held) -> String {
     }
 }
 
-/// What place_window says when a Window Request for a held window times out.
+/// What `place_window` says when a Window Request for a held window times out.
 pub fn timed_out_message(app: &str, seconds: f64, held: Option<&Held>) -> String {
     let whose = match held {
         Some(h) if h.place == Place::Review => {
@@ -613,11 +636,11 @@ pub fn timed_out_message_with(
 ) -> String {
     let mut msg = timed_out_message(app, seconds, held);
     if let Some(reason) = reason {
-        msg.push_str(&format!(
-            " (autonomy_mode: {}, asks_because: {}; approval card shown under the Agent Screen menu bar icon)",
+        msg = format!(
+            "{msg} (autonomy_mode: {}, asks_because: {}; approval card shown under the Agent Screen menu bar icon)",
             mode.as_str(),
             reason.as_str()
-        ));
+        );
     }
     msg
 }

@@ -451,6 +451,10 @@ fn rebind_owner_switches_connection_for_same_session_and_rejects_other_or_closed
     assert_eq!(q.rebind_owner("sess-a", 30, 1, 260), None);
 }
 
+fn peer(o: &Owner) -> String {
+    format!("Peer-{}", o.display)
+}
+
 #[test]
 fn shared_queue_entries_intent_and_defer_after_peer() {
     let mut q = queue();
@@ -459,7 +463,6 @@ fn shared_queue_entries_intent_and_defer_after_peer() {
     assert!(q.set_intent(r1, &owner("a", 1), Some("1 Dock click"), Some(5)));
     assert!(q.set_intent(r2, &owner("b", 2), Some("30 s in Outlook"), Some(30)));
 
-    let peer = |o: &Owner| format!("Peer-{}", o.display);
     let before = q.entries(5_000, peer);
     assert_eq!(before.len(), 2);
     assert_eq!(before[0].peer, "Peer-1");
@@ -487,7 +490,11 @@ fn shared_queue_entries_intent_and_defer_after_peer() {
     assert_eq!(running[0].state, "running");
     assert_eq!(running[1].peer, "Peer-1");
     assert_eq!(running[1].state, "deferred");
+}
 
+#[test]
+fn front_blocked_requests_appear_in_the_shared_queue() {
+    let mut q = queue();
     // Front-blocked requests (which bypass the grant FIFO) also appear in
     // the shared queue summary as `waiting_for_app`.
     let front_id = q

@@ -35,7 +35,7 @@ fn approval_decline_withdraw_done_and_revoke_use_the_app_coordinator() {
     assert!(input.approve(input.queue.approval()));
     input.done(&b);
     assert!(input.queue.grant().is_none());
-    assert!(input.approval_count() == 0);
+    assert_eq!(input.approval_count(), 0);
     input.end_display(1);
     assert!(input.owner(1, 1).is_err());
     assert!(input.owner(2, 2).is_ok());
@@ -72,7 +72,7 @@ fn an_approved_batch_is_not_asked_again_when_its_unexecuted_grant_idles_out() {
     assert_eq!(input.card_display(&d), Some(2));
     assert!(input.approve(input.queue.approval()));
     expire(&mut input);
-    assert!(input.approval_count() == 0);
+    assert_eq!(input.approval_count(), 0);
     // A revocation takes the approval back.
     input
         .submit(a, "a2".into(), "Drag A again".into(), None)
@@ -125,7 +125,7 @@ fn a_lapsed_approval_is_its_own_state_and_ends_the_wait() {
         .unwrap();
     assert_eq!(retry, id);
     assert_eq!(state(&input, &a, id), "approval_lapsed");
-    assert!(input.approval_count() == 0);
+    assert_eq!(input.approval_count(), 0);
     // A new token replaces it and is asked about.
     let other = input
         .submit(a.clone(), "other".into(), "Drag".into(), None)
@@ -197,7 +197,7 @@ fn a_takeover_during_the_grant_keeps_the_request_allowed() {
     expire(&mut input);
     input.takeover(1, false);
     assert_eq!(state(&input, &a, id), "approval_lapsed");
-    assert!(input.approval_count() == 0);
+    assert_eq!(input.approval_count(), 0);
 }
 
 #[test]
@@ -278,8 +278,8 @@ fn the_mode_hooks_keep_asks_decisions_and_a_mode_grant_restores() {
         .submit(a, "drag".into(), "Drag A".into(), Some(plan(1.0)))
         .unwrap();
     assert!(input.asks(id), "Ask shows the card");
-    assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
-    assert_eq!(input.queue.mode_grant(), Some(crate::autonomy::Mode::Auto));
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(input.queue.mode_grant(), Some(Mode::Auto));
     let (loan, _) = input.start_loan().expect("the drag runs");
     assert_eq!(loan, id);
     input.finish_loan(id, None, true);
@@ -291,7 +291,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
     use crate::keychord::KeyChord;
     use crate::real_click::{Button, Click as RealClick};
 
-    let area = model::Rect::new(0.0, 0.0, 1440.0, 900.0);
+    let area = Rect::new(0.0, 0.0, 1440.0, 900.0);
     let chord = KeyChord::parse("return").unwrap();
     let actions = [
         DirectAction::Click {
@@ -326,7 +326,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
         },
         DirectAction::Element {
             token: 1,
-            window: model::WindowTarget {
+            window: WindowTarget {
                 pid: 42,
                 window_id: 99,
             },
@@ -356,7 +356,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
                 Some(direct),
             )
             .unwrap();
-        assert!(input.open_by_mode(crate::autonomy::Mode::Auto));
+        assert!(input.open_by_mode(Mode::Auto));
         let (loan, _) = input.start_loan().expect("direct loan starts");
         assert_eq!(loan, id);
         input.finish_loan(id, None, true);
@@ -374,7 +374,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
 
 #[test]
 fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
-    let area = model::Rect {
+    let area = Rect {
         x: 0.0,
         y: 0.0,
         width: 1440.0,
@@ -386,7 +386,7 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
     let prompt = Plan::Direct(Direct {
         area,
         display_name: "Built-in Retina Display".into(),
-        target_pids: Some(crate::direct_input::EndpointPids::host_only(77)),
+        target_pids: Some(EndpointPids::host_only(77)),
         to_pids: None,
         action: DirectAction::Click {
             at: (700.0, 400.0),
@@ -401,7 +401,7 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
     let r = input.queue.request(id).unwrap();
     assert!(r.each && r.ask_only && !r.approved);
     // The mode opens no grant for it, and the card asks the user.
-    assert!(!input.open_by_mode(crate::autonomy::Mode::Yolo));
+    assert!(!input.open_by_mode(Mode::Yolo));
     assert!(input.start_loan().is_none());
     assert!(input.asks(id));
     // The user's Allow covers this very request.
@@ -415,7 +415,7 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
 #[test]
 fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
     let mut input = queue();
-    let area = model::Rect {
+    let area = Rect {
         x: 0.0,
         y: 0.0,
         width: 1440.0,
@@ -433,11 +433,11 @@ fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
         Plan::Direct(Direct {
             area,
             display_name: "Built-in Retina Display".into(),
-            target_pids: Some(crate::direct_input::EndpointPids::host_only(42)),
+            target_pids: Some(EndpointPids::host_only(42)),
             to_pids: None,
             action: DirectAction::Element {
                 token,
-                window: model::WindowTarget {
+                window: WindowTarget {
                     pid: 42,
                     window_id: 99,
                 },

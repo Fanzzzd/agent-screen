@@ -103,7 +103,11 @@ impl Record {
             },
             version: text("version")?,
             time_ms: value.get("time").and_then(Value::as_u64).unwrap_or(0),
-            pid: value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
+            pid: value
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
+                .unwrap_or(0),
             message: text("message").unwrap_or_default(),
             location: text("location").unwrap_or_default(),
             frames: value
@@ -147,7 +151,7 @@ impl Marker {
 
     pub fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
-            pid: value.get("pid")?.as_u64()? as u32,
+            pid: u32::try_from(value.get("pid")?.as_u64()?).ok()?,
             version: value.get("version")?.as_str()?.into(),
             started_ms: value.get("started").and_then(Value::as_u64).unwrap_or(0),
             boot: value
@@ -367,29 +371,31 @@ pub fn report(record: &Record, facts: &Facts, redactor: &Redactor) -> Report {
         Some(&format!("{} {}", record.kind.as_str(), record.location)),
         &report.title,
     );
-    let mut place = String::new();
-    if !record.location.is_empty() {
-        place.push_str(&format!("\n\nWhere: `{}`", record.location));
-    }
-    if !record.frames.is_empty() {
-        place.push_str(&format!(
-            "\n\nBacktrace, panic machinery left out:\n\n```text\n{}\n```",
-            record.frames.join("\n")
-        ));
-    }
+    let place: String = [
+        (!record.location.is_empty()).then(|| format!("\n\nWhere: `{}`", record.location)),
+        (!record.frames.is_empty()).then(|| {
+            format!(
+                "\n\nBacktrace, panic machinery left out:\n\n```text\n{}\n```",
+                record.frames.join("\n")
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let fingerprint = report.fingerprint.clone();
     for field in &mut report.fields {
         match field.id {
             "actual" => field.text.push_str(&place),
             "agent" => field.text = "Agent Screen itself, after a crash".into(),
             "steps" => {
-                field.text = "unknown: Agent Screen reported this itself at its next launch".into()
+                field.text = "unknown: Agent Screen reported this itself at its next launch".into();
             }
             "more" => {
                 field.text = format!(
                     "Filed from Agent Screen's crash card at its next launch. Crashed version: {}. Report fingerprint: {fingerprint}",
                     record.version
-                )
+                );
             }
             _ => {}
         }
@@ -446,11 +452,10 @@ mod tests {
                 "AgentScreen::main",
             ]
         );
-        let long = (0..100).fold(String::new(), |mut out, i| {
-            use std::fmt::Write as _;
-            let _ = writeln!(out, "{i}: frame{i}");
-            out
-        });
+        let long = (0..100)
+            .map(|i| format!("{i}: frame{i}\n"))
+            .collect::<Vec<_>>()
+            .concat();
         assert_eq!(trim_backtrace(&long).len(), MAX_FRAMES);
         assert!(trim_backtrace("no frames here").is_empty());
     }

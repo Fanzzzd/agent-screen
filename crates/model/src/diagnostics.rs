@@ -50,8 +50,8 @@ pub enum LockShieldState {
     /// Session is currently locked (`CGSSessionScreenIsLocked`).
     ScreenLocked,
     /// Session is unlocked, yet macOS `notifyd` still reports the lock shield
-    /// or lock UI as showing (for example after a WindowServer restart while
-    /// locked), causing AppKit Accessibility to refuse window queries/moves.
+    /// or lock UI as showing (for example after a `WindowServer` restart while
+    /// locked), causing `AppKit` Accessibility to refuse window queries/moves.
     StuckShield {
         shield_showing: u64,
         lock_ui_showing: u64,

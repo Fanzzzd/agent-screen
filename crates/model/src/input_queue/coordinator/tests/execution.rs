@@ -149,11 +149,11 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
     let a = input.owner(1, 1).unwrap();
     let b = input.owner(2, 2).unwrap();
     let item = Plan::MenuItem(MenuItem {
-        target: model::WindowTarget {
+        target: WindowTarget {
             pid: 1,
             window_id: 7,
         },
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        area: Rect::new(0.0, 0.0, 800.0, 600.0),
         app: "Electron".into(),
         path: vec![(3, "Go".into()), (0, "Previous view".into())],
     });
@@ -215,20 +215,20 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
     input.register(1, &owner(1));
     let a = input.owner(1, 1).unwrap();
     let click = Plan::Click(Click {
-        target: model::WindowTarget {
+        target: WindowTarget {
             pid: 1,
             window_id: 7,
         },
-        frame: model::Rect::new(100.0, 100.0, 400.0, 300.0),
+        frame: Rect::new(100.0, 100.0, 400.0, 300.0),
         menu: None,
         ax_pid: 1,
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        area: Rect::new(0.0, 0.0, 800.0, 600.0),
         at: (300.0, 250.0),
         click: real_click::Click::of_action("double_click").unwrap(),
         flags: 0,
         app: "WeCom".into(),
         title: None,
-        region: model::Rect::new(0.0, 0.0, 4.0, 4.0),
+        region: Rect::new(0.0, 0.0, 4.0, 4.0),
         look: vec![0; 48],
         element: None,
         asked_ms: 0,

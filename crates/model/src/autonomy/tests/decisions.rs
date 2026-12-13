@@ -32,14 +32,14 @@ fn sample(idle_ms: u64) -> Sample {
     }
 }
 
-fn hands_of(sample: Sample) -> Hands {
+fn hands_of(sample: &Sample) -> Hands {
     let mut t = Tracker::default();
-    t.observe(&sample);
+    t.observe(sample);
     t.hands(sample.now_ms)
 }
 
 fn rested() -> Hands {
-    hands_of(sample(60_000))
+    hands_of(&sample(60_000))
 }
 
 fn free() -> Subject {
@@ -57,7 +57,7 @@ fn used() -> Subject {
 fn ask_takes_todays_path_at_every_crossing() {
     for crossing in ALL {
         for subject in [free(), used()] {
-            for h in [rested(), hands_of(sample(0))] {
+            for h in [rested(), hands_of(&sample(0))] {
                 assert_eq!(decide(Mode::Ask, crossing, subject, &h), Decision::AskPath);
             }
         }
@@ -66,7 +66,7 @@ fn ask_takes_todays_path_at_every_crossing() {
 
 #[test]
 fn auto_takes_a_window_not_in_use_and_waits_for_one_in_use() {
-    let busy = hands_of(sample(0));
+    let busy = hands_of(&sample(0));
     assert_eq!(
         decide(Mode::Auto, Crossing::UserWindow, free(), &busy),
         Decision::Go
@@ -79,7 +79,7 @@ fn auto_takes_a_window_not_in_use_and_waits_for_one_in_use() {
 
 #[test]
 fn no_mode_takes_a_window_while_the_screen_is_locked() {
-    let locked = hands_of(Sample {
+    let locked = hands_of(&Sample {
         locked: true,
         ..sample(60_000)
     });
@@ -105,7 +105,7 @@ fn yolo_takes_a_window_in_use() {
             Mode::Yolo,
             Crossing::UserWindow,
             used(),
-            &hands_of(sample(0))
+            &hands_of(&sample(0))
         ),
         Decision::Go
     );
@@ -218,7 +218,7 @@ fn auto_opens_real_input_only_at_rest() {
             Mode::Auto,
             Crossing::RealInput,
             free(),
-            &hands_of(sample(REST_MS - 1))
+            &hands_of(&sample(REST_MS - 1))
         ),
         Decision::WaitHands(Busy::Active)
     );
@@ -227,7 +227,7 @@ fn auto_opens_real_input_only_at_rest() {
         ..sample(60_000)
     };
     assert_eq!(
-        decide(Mode::Auto, Crossing::RealInput, free(), &hands_of(held)),
+        decide(Mode::Auto, Crossing::RealInput, free(), &hands_of(&held)),
         Decision::WaitHands(Busy::ButtonHeld)
     );
 }
@@ -239,7 +239,7 @@ fn yolo_opens_real_input_at_once_but_respects_secure_input_prompts_and_lock() {
             Mode::Yolo,
             Crossing::RealInput,
             free(),
-            &hands_of(sample(0))
+            &hands_of(&sample(0))
         ),
         Decision::Go
     );
@@ -252,7 +252,7 @@ fn yolo_opens_real_input_at_once_but_respects_secure_input_prompts_and_lock() {
             Mode::Yolo,
             Crossing::RealInput,
             free(),
-            &hands_of(composing)
+            &hands_of(&composing)
         ),
         Decision::Go
     );
@@ -287,7 +287,7 @@ fn yolo_opens_real_input_at_once_but_respects_secure_input_prompts_and_lock() {
         ),
     ] {
         assert_eq!(
-            decide(Mode::Yolo, Crossing::RealInput, free(), &hands_of(s)),
+            decide(Mode::Yolo, Crossing::RealInput, free(), &hands_of(&s)),
             Decision::WaitHands(busy)
         );
     }
@@ -316,7 +316,7 @@ fn auto_starts_a_front_hold_at_rest_and_never_during_composition() {
             Mode::Auto,
             Crossing::FrontHold,
             free(),
-            &hands_of(composing.clone())
+            &hands_of(&composing)
         ),
         Decision::WaitHands(Busy::Composing)
     );
@@ -325,7 +325,7 @@ fn auto_starts_a_front_hold_at_rest_and_never_during_composition() {
             Mode::Yolo,
             Crossing::FrontHold,
             free(),
-            &hands_of(composing)
+            &hands_of(&composing)
         ),
         Decision::Go
     );
@@ -339,7 +339,7 @@ fn auto_keyboard_borrow_waits_for_two_seconds_of_quiet() {
             Mode::Auto,
             Crossing::KeyboardBorrow,
             free(),
-            &hands_of(sample(BORROW_REST_MS))
+            &hands_of(&sample(BORROW_REST_MS))
         ),
         Decision::Go
     );
@@ -348,7 +348,7 @@ fn auto_keyboard_borrow_waits_for_two_seconds_of_quiet() {
             Mode::Auto,
             Crossing::KeyboardBorrow,
             free(),
-            &hands_of(sample(BORROW_REST_MS - 1))
+            &hands_of(&sample(BORROW_REST_MS - 1))
         ),
         Decision::WaitHands(Busy::Active)
     );
@@ -361,7 +361,7 @@ fn auto_keyboard_borrow_waits_for_two_seconds_of_quiet() {
             Mode::Auto,
             Crossing::KeyboardBorrow,
             free(),
-            &hands_of(composing)
+            &hands_of(&composing)
         ),
         Decision::WaitHands(Busy::Composing)
     );
@@ -569,7 +569,7 @@ fn grant_close_for_grant_skips_restore_when_only_direct_untouched_and_no_held_ke
 
 #[test]
 fn unrestricted_bypasses_protected_kept_secure_input_and_system_prompt_but_not_ask_or_lock() {
-    let mut h = hands_of(Sample {
+    let mut h = hands_of(&Sample {
         secure_input: true,
         system_prompt: true,
         ..sample(60_000)
@@ -598,7 +598,7 @@ fn unrestricted_bypasses_protected_kept_secure_input_and_system_prompt_but_not_a
         Decision::AskPath
     );
     // Locked screen still waits.
-    let mut locked = hands_of(Sample {
+    let mut locked = hands_of(&Sample {
         locked: true,
         ..sample(60_000)
     });

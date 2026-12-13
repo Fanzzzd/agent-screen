@@ -26,15 +26,19 @@ pub enum Glow {
 impl Glow {
     pub fn name(self) -> &'static str {
         match self {
-            Glow::Off => "off",
-            Glow::Armed => "armed",
-            Glow::Live => "live",
+            Self::Off => "off",
+            Self::Armed => "armed",
+            Self::Live => "live",
         }
     }
 }
 
 /// What the glow's state follows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reports, each read on its own"
+)]
 pub struct Facts {
     /// An Input Grant is open.
     pub grant_open: bool,
@@ -64,7 +68,7 @@ pub fn state(f: &Facts) -> Glow {
 }
 
 /// The screen size, in points, the bands are drawn for at scale 1: a 14-inch
-/// MacBook Pro's 1512 by 982.
+/// `MacBook` Pro's 1512 by 982.
 pub const BASE_PT: f64 = 982.0;
 
 /// How much the bands grow on a screen `width` by `height` points: its

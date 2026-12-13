@@ -52,7 +52,7 @@ pub fn key_up_wait(key_elapsed: Duration) -> Duration {
 /// is never masked.
 pub const POST_DISPATCH_SLACK_SECS: f64 = 0.005;
 
-const _: () = assert!(POST_DISPATCH_SLACK_SECS * 1000.0 < KEY_HELD.as_millis() as f64);
+const _: () = assert!(POST_DISPATCH_SLACK_SECS < KEY_HELD.as_secs_f64());
 
 /// Seconds since the user last touched their input.
 ///
@@ -148,6 +148,10 @@ pub fn user_touched(signs: TouchSigns) -> bool {
 
 /// What a borrow reads before each key (and during setup).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reads before each key"
+)]
 pub struct BorrowCheck {
     pub stop_pressed: bool,
     /// The screen locked, the Mac slept, or the session was switched out.
@@ -356,7 +360,7 @@ mod tests {
         let mut reset_at: Option<f64> = None;
         let mut read = Vec::new();
         for n in 0..500 {
-            let now = n as f64 * 10.0 * MS;
+            let now = f64::from(n) * 10.0 * MS;
             let raw = reset_at.map_or(base + now, |at| now - at);
             let posts: Vec<(f64, f64)> = recent
                 .iter()
@@ -383,7 +387,7 @@ mod tests {
         ] {
             let read = idle_through_posts(observer, late);
             for (n, idle) in read.iter().enumerate() {
-                let expected = 3.0 + n as f64 * 10.0 * MS;
+                let expected = 3.0 + f64::from(u32::try_from(n).unwrap()) * 10.0 * MS;
                 assert!(
                     (idle - expected).abs() < 1e-6,
                     "observer {observer}, late {late}: post {n} read {idle}, not {expected}"
@@ -431,7 +435,8 @@ mod tests {
             clock += key_up_wait(clock.saturating_sub(key_start));
         }
         assert_eq!(clock, BORROW_LONGEST);
-        let unpaced = (Duration::from_millis(3) + BORROW_PER_KEY) * MAX_BORROW_KEYS as u32;
+        let unpaced =
+            (Duration::from_millis(3) + BORROW_PER_KEY) * u32::try_from(MAX_BORROW_KEYS).unwrap();
         assert!(unpaced > BORROW_LONGEST);
     }
 

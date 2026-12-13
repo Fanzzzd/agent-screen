@@ -73,7 +73,7 @@ fn clicking(mode: Mode) -> (Queue, RequestId) {
 }
 
 /// A grant held for the pop-up session a's real click opened on
-/// display 1, until 20_100.
+/// display 1, until `20_100`.
 fn held() -> (Queue, RequestId) {
     let (mut q, click) = clicking(Mode::Auto);
     assert!(q.hold_popup(click, 77, 20_100));

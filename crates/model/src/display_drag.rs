@@ -6,7 +6,7 @@
 //! moves the rest by the same amount, as macOS keeps the main display
 //! at the origin.
 //!
-//! Only the user's displays take part. Agent Displays and AeroSpace's
+//! Only the user's displays take part. Agent Displays and `AeroSpace`'s
 //! closet are parked by their own rules (`arrangement::plan`) after the
 //! user's displays have moved.
 
@@ -215,12 +215,12 @@ pub struct Draft {
 impl Draft {
     /// A draft equal to the live arrangement. `main` is the display at
     /// 0,0; the first tile when none is.
-    pub fn new(live: Vec<Tile>, main: Option<DisplayId>) -> Draft {
+    pub fn new(live: Vec<Tile>, main: Option<DisplayId>) -> Self {
         let main = main
             .filter(|m| live.iter().any(|t| t.id == *m))
             .or_else(|| live.first().map(|t| t.id))
             .unwrap_or_default();
-        Draft {
+        Self {
             tiles: live.clone(),
             live,
             live_main: main,
@@ -244,14 +244,14 @@ impl Draft {
                     })
             });
         if !self.changed() || !same_geometry {
-            *self = Draft::new(live, main);
+            *self = Self::new(live, main);
             return;
         }
         self.live = live;
         self.live_main = main.unwrap_or(self.live_main);
         // Applied: the draft is what macOS has now, and starts from there.
         if !self.changed() {
-            *self = Draft::new(self.live.clone(), Some(self.live_main));
+            *self = Self::new(self.live.clone(), Some(self.live_main));
         }
     }
 

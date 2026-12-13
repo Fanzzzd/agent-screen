@@ -2,6 +2,7 @@
 //! "ctrl+c" or "cmd+shift+t", the syntax computer-use models already emit.
 //! Key codes are macOS virtual key codes (US ANSI).
 
+#[expect(clippy::struct_excessive_bools, reason = "one flag per modifier key")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Modifiers {
     pub control: bool,
@@ -26,14 +27,14 @@ pub enum ParseError {
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ParseError::UnknownKey(name) => write!(f, "unknown key \"{name}\""),
-            ParseError::Empty => f.write_str("empty key chord"),
+            Self::UnknownKey(name) => write!(f, "unknown key \"{name}\""),
+            Self::Empty => f.write_str("empty key chord"),
         }
     }
 }
 
 impl KeyChord {
-    pub fn parse(text: &str) -> Result<KeyChord, ParseError> {
+    pub fn parse(text: &str) -> Result<Self, ParseError> {
         let parts: Vec<&str> = text
             .split('+')
             .map(str::trim)
@@ -49,12 +50,12 @@ impl KeyChord {
         }
         // A modifier on its own is a key too, e.g. "shift" or "Control_L".
         if let Some((_, code)) = modifier(key) {
-            return Ok(KeyChord { code, modifiers });
+            return Ok(Self { code, modifiers });
         }
         // "plus" is Shift and the = key on US ANSI.
         if key.eq_ignore_ascii_case("plus") {
             modifiers.shift = true;
-            return Ok(KeyChord {
+            return Ok(Self {
                 code: 24,
                 modifiers,
             });
@@ -67,17 +68,17 @@ impl KeyChord {
             modifiers.shift = true;
         }
         if let Some(code) = key_code(&key.to_lowercase()) {
-            return Ok(KeyChord { code, modifiers });
+            return Ok(Self { code, modifiers });
         }
         Err(ParseError::UnknownKey((*key).into()))
     }
 
     /// Chords separated by spaces, pressed in order, as in xdotool's
-    /// "ctrl+a BackSpace".
-    pub fn parse_sequence(text: &str) -> Result<Vec<KeyChord>, ParseError> {
+    /// "ctrl+a `BackSpace`".
+    pub fn parse_sequence(text: &str) -> Result<Vec<Self>, ParseError> {
         let chords = text
             .split_whitespace()
-            .map(KeyChord::parse)
+            .map(Self::parse)
             .collect::<Result<Vec<_>, _>>()?;
         if chords.is_empty() {
             return Err(ParseError::Empty);
@@ -85,12 +86,12 @@ impl KeyChord {
         Ok(chords)
     }
 
-    /// Modifier names only, as click actions take them: ["shift", "cmd"].
+    /// Modifier names only, as click actions take them: `["shift", "cmd"]`.
     pub fn parse_modifiers(names: &[String]) -> Result<Modifiers, ParseError> {
         if names.is_empty() {
             return Ok(Modifiers::default());
         }
-        Ok(KeyChord::parse(&format!("{}+a", names.join("+")))?.modifiers)
+        Ok(Self::parse(&format!("{}+a", names.join("+")))?.modifiers)
     }
 }
 
@@ -245,14 +246,14 @@ pub fn keys_for_text(text: &str) -> Result<Vec<KeyChord>, char> {
 mod tests {
     #[test]
     fn text_becomes_the_keys_a_hand_presses() {
-        let keys = super::keys_for_text("zH !").unwrap();
+        let keys = keys_for_text("zH !").unwrap();
         assert_eq!(
             keys.iter()
                 .map(|k| (k.code, k.modifiers.shift))
                 .collect::<Vec<_>>(),
             [(6, false), (4, true), (49, false), (18, true)]
         );
-        assert_eq!(super::keys_for_text("中"), Err('中'));
+        assert_eq!(keys_for_text("中"), Err('中'));
     }
 
     use super::*;

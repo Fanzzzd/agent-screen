@@ -4,7 +4,7 @@ use super::*;
 fn six_displays_beside_a_narrow_built_in_pack_into_two_columns() {
     let mut s = vec![built_in()];
     for i in 0..6 {
-        s.push(ours(10 + i, i as u64, 1280., 800.));
+        s.push(ours(10 + i, u64::from(i), 1280., 800.));
     }
     // A row as wide as the built-in holds one display: a column six
     // high. The audit's numbers for two and three columns.
@@ -32,7 +32,7 @@ fn six_displays_beside_a_narrow_built_in_pack_into_two_columns() {
 fn on_the_left_the_packed_grid_is_the_mirror_image() {
     let mut s = vec![built_in()];
     for i in 0..6 {
-        s.push(ours(10 + i, i as u64, 1280., 800.));
+        s.push(ours(10 + i, u64::from(i), 1280., 800.));
     }
     let left = plan(&s, L);
     assert_eq!(

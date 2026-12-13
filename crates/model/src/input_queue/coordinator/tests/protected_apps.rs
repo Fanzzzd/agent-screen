@@ -25,25 +25,25 @@ fn drag_hosted(host_from: i32, from_pid: i32, host_to: i32, to_pid: i32) -> Plan
 fn click_with(target: i32, menu: Option<i32>, ax_pid: i32) -> Plan {
     use crate::real_click;
     Plan::Click(Click {
-        target: model::WindowTarget {
+        target: WindowTarget {
             pid: target,
             window_id: 7,
         },
-        frame: model::Rect::new(100.0, 100.0, 400.0, 300.0),
+        frame: Rect::new(100.0, 100.0, 400.0, 300.0),
         menu: menu.map(|pid| {
             (
-                model::WindowTarget { pid, window_id: 8 },
-                model::Rect::new(120.0, 120.0, 80.0, 80.0),
+                WindowTarget { pid, window_id: 8 },
+                Rect::new(120.0, 120.0, 80.0, 80.0),
             )
         }),
         ax_pid,
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        area: Rect::new(0.0, 0.0, 800.0, 600.0),
         at: (300.0, 250.0),
         click: real_click::Click::of_action("left_click").unwrap(),
         flags: 0,
         app: "App".into(),
         title: None,
-        region: model::Rect::new(0.0, 0.0, 4.0, 4.0),
+        region: Rect::new(0.0, 0.0, 4.0, 4.0),
         look: vec![0; 48],
         element: None,
         asked_ms: 0,
@@ -147,11 +147,11 @@ fn a_protected_menu_item_asks_in_every_mode() {
     protect(&[2]);
     let mut input = queue();
     let item = MenuItem {
-        target: model::WindowTarget {
+        target: WindowTarget {
             pid: 2,
             window_id: 7,
         },
-        area: model::Rect::new(0.0, 0.0, 800.0, 600.0),
+        area: Rect::new(0.0, 0.0, 800.0, 600.0),
         app: "Settings".into(),
         path: vec![(3, "Go".into()), (0, "Previous view".into())],
     };

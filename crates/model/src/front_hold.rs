@@ -21,7 +21,7 @@ pub const RUN_END_MS: u64 = 1200;
 pub const SETTLE_MS: u64 = 300;
 
 /// The longest giving the front back to the user's app may take, all of
-/// it: asking for the front, waiting, the focus reads, and an AXMain write
+/// it: asking for the front, waiting, the focus reads, and an `AXMain` write
 /// only on a thread of its own, as it can wait on the app.
 pub const GIVE_BACK_MS: u64 = 700;
 
@@ -87,7 +87,7 @@ pub struct Hold {
 
 impl Hold {
     pub fn new(display: DisplayId, app: i32, now: u64) -> Self {
-        Hold {
+        Self {
             display,
             app,
             ending: false,
@@ -175,12 +175,12 @@ impl Initiator {
     /// Whether the user's typing or press ends the hold: not in YOLO,
     /// where it runs to its end and their input goes out after.
     pub fn yields(self) -> bool {
-        self != Initiator::Mode(Mode::Yolo)
+        self != Self::Mode(Mode::Yolo)
     }
 }
 
 /// The step after one look at the hold, `elapsed` ms after it started.
-/// `own_front`: Agent Screen is WindowServer's front process. `pending`:
+/// `own_front`: Agent Screen is `WindowServer`'s front process. `pending`:
 /// actions still waiting or running. The user's input ends it first when
 /// the hold `yields`; in YOLO it doesn't, and the key hold ending still
 /// does.

@@ -35,7 +35,7 @@ pub enum KeyWindow {
 
 impl KeyWindow {
     pub fn safe(self) -> bool {
-        !matches!(self, KeyWindow::Elsewhere(_) | KeyWindow::OtherSession(_))
+        !matches!(self, Self::Elsewhere(_) | Self::OtherSession(_))
     }
 }
 

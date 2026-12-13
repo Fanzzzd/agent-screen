@@ -62,7 +62,7 @@ fn applied(screens: &[Screen], side: Side) -> Vec<Screen> {
     with_origins(screens, &plan(screens, side))
 }
 
-/// The built-in display on this Mac, and the closet AeroSpace leaves in
+/// The built-in display on this Mac, and the closet `AeroSpace` leaves in
 /// its place at 0,0 with the lid closed. Parking sees neither the
 /// closet, which `active_displays` leaves out, nor a user display
 /// (#363).

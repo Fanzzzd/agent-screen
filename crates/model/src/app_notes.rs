@@ -39,8 +39,8 @@ pub enum Source {
 impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
-            Source::BuiltIn => "builtIn",
-            Source::Learned => "learned",
+            Self::BuiltIn => "builtIn",
+            Self::Learned => "learned",
         }
     }
 }
@@ -79,24 +79,24 @@ pub enum NoteError {
 impl fmt::Display for NoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            NoteError::EmptyBundleId => write!(f, "bundle_id is required"),
-            NoteError::BundleIdTooLong => {
+            Self::EmptyBundleId => write!(f, "bundle_id is required"),
+            Self::BundleIdTooLong => {
                 write!(f, "bundle_id must be at most {BUNDLE_ID_MAX_BYTES} bytes")
             }
-            NoteError::BadBundleId => write!(
+            Self::BadBundleId => write!(
                 f,
                 "bundle_id must be a macOS bundle identifier such as com.apple.Safari: letters, digits, '.', '-' and '_'"
             ),
-            NoteError::EmptyNote => write!(f, "note is required and must not be blank"),
-            NoteError::TooLong { bytes } => write!(
+            Self::EmptyNote => write!(f, "note is required and must not be blank"),
+            Self::TooLong { bytes } => write!(
                 f,
                 "the note would be {bytes} bytes, over the {NOTE_MAX_BYTES}-byte limit per app; call app_notes with action set and a shorter note that keeps what still matters"
             ),
-            NoteError::TooManyApps => write!(
+            Self::TooManyApps => write!(
                 f,
                 "app notes are kept for at most {MAX_APPS} apps; delete one you no longer need first"
             ),
-            NoteError::Credential(kind) => write!(
+            Self::Credential(kind) => write!(
                 f,
                 "the note looks like it holds a credential ({kind}). App notes keep UI behavior, shortcuts and workarounds only: never credentials, personal data or message contents"
             ),
@@ -408,8 +408,8 @@ impl AppNotes {
 
     /// The notes `value` holds. Entries that break the rules are dropped,
     /// so a hand edit can't smuggle in an oversized note or a credential.
-    pub fn from_json(value: &Value) -> Option<AppNotes> {
-        let mut notes = AppNotes::default();
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let mut notes = Self::default();
         for (id, text) in value.get("notes")?.as_object()? {
             let (Ok(id), Some(Ok(text))) = (bundle_id(id), text.as_str().map(note_text)) else {
                 continue;

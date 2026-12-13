@@ -69,7 +69,7 @@ pub enum Kind {
 
 impl Kind {
     fn mouse(self) -> bool {
-        matches!(self, Kind::MouseDown | Kind::MouseUp | Kind::MouseDragged)
+        matches!(self, Self::MouseDown | Self::MouseUp | Self::MouseDragged)
     }
 }
 
@@ -136,7 +136,7 @@ pub struct KeyHold<E> {
 
 impl<E> KeyHold<E> {
     pub fn new(app: i32) -> Self {
-        KeyHold {
+        Self {
             app,
             also: None,
             held: Vec::new(),
@@ -147,6 +147,7 @@ impl<E> KeyHold<E> {
     }
 
     /// Hold the input bound for `other` too.
+    #[must_use]
     pub fn also(mut self, other: i32) -> Self {
         self.also = Some(other);
         self
@@ -197,9 +198,10 @@ impl<E> KeyHold<E> {
             _ => {}
         }
         self.held.push((seen.kind, event));
-        match self.held.len() >= MAX_EVENTS {
-            true => (Verdict::HoldAndEnd, None),
-            false => (Verdict::Hold, None),
+        if self.held.len() >= MAX_EVENTS {
+            (Verdict::HoldAndEnd, None)
+        } else {
+            (Verdict::Hold, None)
         }
     }
 
@@ -278,7 +280,7 @@ const _: () = assert!(
 
 impl Armed {
     pub fn new() -> Self {
-        Armed::default()
+        Self::default()
     }
 
     /// When the first event was held; None while nothing is.

@@ -100,6 +100,10 @@ impl Follow {
         self.seen_running
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "independent facts the shell reports, each named at the call site"
+    )]
     pub fn tick(
         &mut self,
         running: bool,
