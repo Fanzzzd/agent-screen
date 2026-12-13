@@ -98,9 +98,11 @@ pub fn idle_since_check(
 }
 
 /// The tidy's idle seconds. `vouched`, the observer's tapped idle and the
-/// age of the check that vouches for it; without one, `observed`, what the
-/// observer saw anyway, still caps the `POSTED` fallback, so a user event
-/// right after an Agent Screen post isn't read as the post.
+/// age of the check that vouches for it. `observed`, the observer's idle
+/// read again, caps the result either way: the observer may see a user
+/// event between the two reads, and without a check it still caps the
+/// `POSTED` fallback, so a user event right after an Agent Screen post
+/// isn't read as the post.
 pub fn tidy_idle(
     vouched: Option<(f64, f64)>,
     observed: Option<f64>,
@@ -109,7 +111,8 @@ pub fn tidy_idle(
 ) -> f64 {
     match vouched {
         Some((tapped, check_age)) => {
-            idle_since_check(tapped, check_age, raw_hid_secs, recent_posts)
+            let idle = idle_since_check(tapped, check_age, raw_hid_secs, recent_posts);
+            observed.map_or(idle, |seen| idle.min(seen))
         }
         None => resolve_user_idle(raw_hid_secs, observed, recent_posts),
     }
@@ -197,6 +200,15 @@ mod tests {
         // With no observer, the fallback reads the post as before.
         let idle = tidy_idle(None, None, 8.0 * MS, &posts);
         assert!((idle - 61.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_observer_s_second_read_caps_a_fresh_check() {
+        // 61 s idle, Agent Screen posted 10 ms ago, the user moved 8 ms ago,
+        // and the tap's callback noted the move between the two reads.
+        let posts = [(10.0 * MS, 61.0)];
+        let idle = tidy_idle(Some((61.01, 0.2)), Some(0.000_001), 8.0 * MS, &posts);
+        assert!((idle - 0.000_001).abs() < 1e-9);
     }
 
     #[test]
