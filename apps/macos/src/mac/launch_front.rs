@@ -452,6 +452,7 @@ fn decide(pid: i32, previous: Option<i32>, since: Instant) -> Option<i32> {
 /// meanwhile, and say whether `to` is in front. WindowServer's front
 /// process first (`input::give_front`), as the front hold's give-back
 /// does; after `ACTIVATE_AFTER` without it, `NSRunningApplication` too.
+/// Once `to` is in front, its window is made key as a click would make it.
 /// Blocking, up to `GIVE_BACK`.
 pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
     let asked = Instant::now();
@@ -464,8 +465,24 @@ pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
     loop {
         let front = super::input::server_front();
         if front == to {
+            // The front alone can leave `to` with no key window, and the
+            // user's keys going nowhere (`key_window_after_give_back`).
+            let key = window.is_some_and(|w| {
+                launch_front::key_window_after_give_back(launch_front::KeyAfterGiveBack {
+                    front,
+                    to,
+                    before: window,
+                    now: super::ax::focused_window_id(to),
+                    on_agent_display: super::input::on_agent_display(w),
+                    app_shim: launch_front::is_browser_app_shim(
+                        super::app::executable_name(to).as_deref(),
+                        super::app::bundle_id(to).as_deref(),
+                    ),
+                })
+                .is_some_and(|w| super::input::make_key_window(to, w))
+            });
             log::info!(
-                "launch: pid {to} is in front again after {} ms",
+                "launch: pid {to} is in front again after {} ms, window {window:?} key: {key}",
                 asked.elapsed().as_millis()
             );
             return true;
