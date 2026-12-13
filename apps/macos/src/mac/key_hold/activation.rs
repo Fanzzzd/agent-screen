@@ -74,13 +74,20 @@ pub(super) fn start_on_activation(state: &mut State, kind: Kind, target: i32) {
         settle_tap(state);
         return;
     }
-    if kind == Kind::Other {
+    // Only a key shows the keyboard went to `target`: a click or drag in
+    // a background window doesn't bring it to the front.
+    if !matches!(kind, Kind::KeyDown | Kind::Modifiers) {
         return;
     }
     let Some((came, user)) = watch.trigger(target, now) else {
         return;
     };
     drop(watch);
+    // macOS reports the front late: the app it names still is the one the
+    // user was typing in, the arming's record up to `ARMED_FOR` older.
+    let user = crate::mac::input::front()
+        .filter(|&front| front != came && front > 0)
+        .unwrap_or(user);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     *state = State::Holding {
         id,
@@ -95,8 +102,13 @@ pub(super) fn start_on_activation(state: &mut State, kind: Kind, target: i32) {
         backstop: false,
         came: Some(came),
     };
+    // Without its time limit, nothing would end a hold whose give-back
+    // never comes.
+    if !end_after(id, Duration::from_millis(MAX_HOLD_MS), End::TimedOut) {
+        *state = State::Idle;
+        return;
+    }
     log::info!(
         "key hold: pid {came} came to the front after an agent's input to it; hold {id} holds the user's input for it and pid {user}"
     );
-    end_after(id, Duration::from_millis(MAX_HOLD_MS), End::TimedOut);
 }

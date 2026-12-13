@@ -218,14 +218,16 @@ fn start(pid: i32, previous: Option<i32>, mut why: Why, since: Instant, now: Ins
             }
             GiveBackEnd::Kept
         };
-        // The user's input held while `pid` stood in front goes on, to the
-        // window the give-back made key, or to `pid` if it stays.
-        super::key_hold::give_back_ended(pid);
         let waiting = {
             let mut giving = lock(&GIVING);
             let at = giving.iter().position(|(p, _)| *p == pid);
             at.map(|at| giving.swap_remove(at).1).unwrap_or_default()
         };
+        // The user's input held while `pid` stood in front goes on, to the
+        // window the give-back made key, or to `pid` if it stays. After the
+        // give-back's record goes: ending the hold waits on accessibility,
+        // and a new activation meanwhile gets a give-back of its own.
+        super::key_hold::give_back_ended(pid);
         if input_front::remind_after(end, super::input::is_front(pid)) {
             for kept in waiting {
                 kept.send(()).ok();

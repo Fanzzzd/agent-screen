@@ -100,21 +100,27 @@ where
     }
 }
 
-/// Where the input held while `app` stood in front goes, with `front`
-/// the window server's front process now. `key_window_on_agent_display` says
-/// where the front app's key window is, None when accessibility didn't
-/// say. Given back, the input goes to the user's app unless its key
-/// window is known to be on an Agent Display. Still in front, `app` gets
-/// it only where its key window is known to be off the Agent Displays,
-/// as without the hold; otherwise the key downs are dropped
-/// (`key_hold::sent_on_discard`): the agent's window must not get them.
-pub fn destination(front: i32, app: i32, key_window_on_agent_display: Option<bool>) -> Destination {
+/// Where the input held while `app` stood in front goes, the user's app
+/// being `user` and the window server's front process `front` now.
+/// `key_window_on_agent_display` says where the front app's key window
+/// is, None when accessibility didn't say. Given back, the input goes to
+/// the user's app unless its key window is known to be on an Agent
+/// Display. Still in front, `app` gets it only where its key window is
+/// known to be off the Agent Displays, as without the hold. A third app
+/// the user brought forward meanwhile never gets keys typed for another.
+/// Otherwise the key downs are dropped (`key_hold::sent_on_discard`).
+pub fn destination(
+    front: i32,
+    app: i32,
+    user: i32,
+    key_window_on_agent_display: Option<bool>,
+) -> Destination {
     match (front, key_window_on_agent_display) {
         (f, _) if f <= 0 => Destination::Discard,
         (f, Some(false)) if f == app => Destination::Send,
-        (f, _) if f == app => Destination::Discard,
-        (_, Some(true)) => Destination::Discard,
-        _ => Destination::Send,
+        (f, Some(true)) if f == user => Destination::Discard,
+        (f, _) if f == user => Destination::Send,
+        _ => Destination::Discard,
     }
 }
 
@@ -190,16 +196,20 @@ mod tests {
         use Destination::*;
         // Given back: to the user's app, unless its key window is the
         // agent's.
-        assert_eq!(destination(CURSOR, FINDER, Some(false)), Send);
-        assert_eq!(destination(CURSOR, FINDER, None), Send);
-        assert_eq!(destination(CURSOR, FINDER, Some(true)), Discard);
+        assert_eq!(destination(CURSOR, FINDER, CURSOR, Some(false)), Send);
+        assert_eq!(destination(CURSOR, FINDER, CURSOR, None), Send);
+        assert_eq!(destination(CURSOR, FINDER, CURSOR, Some(true)), Discard);
         // Still in front: only where its key window is off the Agent
         // Displays, as the keys would have gone without the hold.
-        assert_eq!(destination(FINDER, FINDER, Some(false)), Send);
-        assert_eq!(destination(FINDER, FINDER, Some(true)), Discard);
-        assert_eq!(destination(FINDER, FINDER, None), Discard);
+        assert_eq!(destination(FINDER, FINDER, CURSOR, Some(false)), Send);
+        assert_eq!(destination(FINDER, FINDER, CURSOR, Some(true)), Discard);
+        assert_eq!(destination(FINDER, FINDER, CURSOR, None), Discard);
+        // The user brought a third app forward: keys typed for their
+        // first app don't go to it.
+        assert_eq!(destination(NOTES, FINDER, CURSOR, Some(false)), Discard);
+        assert_eq!(destination(NOTES, FINDER, CURSOR, None), Discard);
         // No front known.
-        assert_eq!(destination(0, FINDER, Some(false)), Discard);
-        assert_eq!(destination(-1, FINDER, None), Discard);
+        assert_eq!(destination(0, FINDER, CURSOR, Some(false)), Discard);
+        assert_eq!(destination(-1, FINDER, CURSOR, None), Discard);
     }
 }

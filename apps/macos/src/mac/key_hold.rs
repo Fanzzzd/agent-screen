@@ -419,7 +419,13 @@ pub fn finish(id: u64, why: End) -> bool {
         // front: no window to make key here.
         (Some(came), _) => {
             let front = super::input::server_front();
-            let to = activation_hold::destination(front, came, focused_on_agent_display_of(front));
+            let shown = focused_on_agent_display_of(front);
+            // The front may move on while accessibility answers.
+            let to = if super::input::server_front() == front {
+                activation_hold::destination(front, came, app, shown)
+            } else {
+                Destination::Discard
+            };
             log::info!(
                 "key hold: hold {id} for pid {came}'s coming to the front ends ({why:?}) with pid {front} in front; input {to:?}"
             );
@@ -460,17 +466,18 @@ pub fn finish(id: u64, why: End) -> bool {
     let count = held.len();
     // The tap is waiting on the same lock. Start the drain deadline
     // after posting, so a slow post can't consume the entire interval.
+    // An app's coming to the front was held by the annotated tap: the
+    // HID tap, on before the first replay, counts the replays and queues
+    // fresh input behind them.
+    if drain && let Some(Some(tap)) = TAP.get() {
+        CGEvent::tap_enable(&tap.0, true);
+    }
     send_on(held, why, started, to, mark);
     if drain {
         *state = State::Draining {
             until: Instant::now() + DRAIN,
             replay: Replay::new(mark, count),
         };
-        // An app's coming to the front was held by the annotated tap: the
-        // HID tap queues fresh input behind the replay.
-        if let Some(Some(tap)) = TAP.get() {
-            CGEvent::tap_enable(&tap.0, true);
-        }
     }
     settle_tap(&state);
     drop(state);
@@ -760,7 +767,8 @@ unsafe extern "C-unwind" fn seen(
                     End::Full
                 }
             };
-            if *owned {
+            // An app's coming to the front has no owner to read `asked`.
+            if *owned && came.is_none() {
                 asked.get_or_insert(why);
             } else if !*ending {
                 *ending = true;
