@@ -270,6 +270,17 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   assert.equal(run("--check").status, 0, String(run("--check").stderr));
 });
 
+test("a CRLF sitemap keeps CRLF when blog entries are removed and added", () => {
+  const lf = updateSitemap(readFileSync(join(PUBLIC, "sitemap.xml"), "utf8").replace(/\r\n/g, "\n"), []);
+  const crlf = lf.replace(/\n/g, "\r\n");
+  const posts = loadPosts(FIXTURES);
+  const withBlog = updateSitemap(crlf, posts);
+  assert.equal(withBlog, updateSitemap(lf, posts).replace(/\n/g, "\r\n"));
+  assert.doesNotMatch(withBlog, /\r(?!\n)|(?<!\r)\n/);
+  assert.equal(updateSitemap(withBlog, posts), withBlog);
+  assert.equal(updateSitemap(withBlog, []), crlf);
+});
+
 // One post in its own source folder.
 function onePost(body, { title = "T", front = "" } = {}) {
   const src = mkdtempSync(join(tmpdir(), "blog-one-"));
