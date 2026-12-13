@@ -29,18 +29,20 @@ reviews:
       instructions: >-
         Displays are addressed by the handle create_display or use_display
         returns, never bound to the connection (ADR 0002, ADR 0032, ADR 0033).
-        An ended display with windows becomes a Review Display, and a Takeover
-        ends only when the user hands control back or after a checked Done
-        Signal (ADR 0004, ADR 0027).
+        On a virtual Agent Display, an ended display with windows becomes a
+        Review Display, and a Takeover ends only when the user hands control
+        back or after a checked Done Signal (ADR 0004, ADR 0027). User
+        Displays and phones never enter Review, and phones take no Done
+        Signal resume (ADR 0032, ADR 0033).
     - path: "crates/model/**"
       instructions: >-
         Domain rules only: flag any macOS or OS call here. Every new or
         changed rule needs a unit test in this crate.
-    - path: "crates/store/**"
+    - path: "{crates/store/**,apps/macos/src/**}"
       instructions: >-
         App state is a Record in the SQLite store (ADR 0035). Flag any new
         JSON state file, path helper or hand-rolled lock outside the store.
-    - path: "{apps/macos/src/autonomy.rs,apps/macos/src/core/autonomy.rs,crates/model/src/autonomy/**,crates/store/src/seal.rs}"
+    - path: "{apps/macos/src/autonomy.rs,apps/macos/src/core/autonomy.rs,apps/macos/src/state.rs,apps/macos/src/mac/keychain.rs,crates/model/src/autonomy/**,crates/store/src/{lib.rs,seal.rs}}"
       instructions: >-
         Settings that grant agents more (Autonomy Mode, Allow agents on your
         screens, No restrictions) are sealed records (ADR 0036). Unsealed,
@@ -61,11 +63,11 @@ reviews:
 knowledge_base:
   code_guidelines:
     filePatterns:
-      - files: "docs/adr/0001-*.md,docs/adr/0008-*.md,docs/adr/0013-*.md,docs/adr/0025-*.md"
+      - files: "docs/adr/0001-*.md,docs/adr/0008-*.md,docs/adr/0013-*.md,docs/adr/0025-*.md,docs/adr/0032-*.md"
         applyTo: "apps/macos/src/mac/**"
       - files: "docs/adr/0002-*.md,docs/adr/0004-*.md,docs/adr/0027-*.md,docs/adr/0032-*.md,docs/adr/0033-*.md"
         applyTo: "apps/macos/src/lifecycle.rs,apps/macos/src/core/**,apps/macos/src/mac/display/**,apps/macos/src/control/agent/**,apps/macos/src/phone/**"
       - files: "docs/adr/0035-*.md"
-        applyTo: "crates/store/**"
+        applyTo: "crates/store/**,apps/macos/src/**"
       - files: "docs/adr/0036-*.md"
-        applyTo: "crates/store/src/seal.rs,crates/model/src/autonomy/**,crates/model/src/debug_gate.rs,apps/macos/src/autonomy.rs,apps/macos/src/control/debug/**"
+        applyTo: "crates/store/src/lib.rs,crates/store/src/seal.rs,crates/model/src/autonomy/**,crates/model/src/debug_gate.rs,apps/macos/src/autonomy.rs,apps/macos/src/core/autonomy.rs,apps/macos/src/state.rs,apps/macos/src/mac/keychain.rs,apps/macos/src/control/debug/**"
