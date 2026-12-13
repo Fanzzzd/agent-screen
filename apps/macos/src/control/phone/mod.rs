@@ -45,11 +45,7 @@ fn capture_frame(
     Ok((shot, decoded))
 }
 
-fn push_decoded_frame_to_ui(
-    phone_id: String,
-    pb: phone::stream::SendPixelBuffer,
-    cx: &mut AsyncApp,
-) {
+fn push_decoded_frame_to_ui(phone_id: &str, pb: phone::stream::SendPixelBuffer, cx: &mut AsyncApp) {
     cx.update(|cx| {
         if let Some(streams) = phone::stream::global() {
             streams.update(cx, |s, cx| s.push_pixel_buffer(phone_id, pb, cx));

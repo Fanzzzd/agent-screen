@@ -221,7 +221,7 @@ pub(super) async fn screenshot(
     let data = base64::engine::general_purpose::STANDARD.encode(&shot.png);
     let (width, height) = (shot.width, shot.height);
     if let Some(pb) = decoded {
-        push_decoded_frame_to_ui(info.id.clone(), pb, cx);
+        push_decoded_frame_to_ui(&info.id, pb, cx);
     }
     Ok(json!({
         "data": data,

@@ -344,7 +344,7 @@ async fn first_shot(
             out["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&shot.png));
             out["mimeType"] = json!("image/png");
             if let Some(pb) = decoded {
-                push_decoded_frame_to_ui(target.id.clone(), pb, cx);
+                push_decoded_frame_to_ui(&target.id, pb, cx);
             }
         }
         Err(err) => {

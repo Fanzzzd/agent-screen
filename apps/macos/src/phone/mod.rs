@@ -1,5 +1,5 @@
 //! Connected phone control subsystem: discovers and drives Android (ADB),
-//! iPhone USB (WebDriverAgent / CoreDevice), macOS iPhone Mirroring, and iOS
+//! iPhone USB (WebDriverAgent / `CoreDevice`), macOS iPhone Mirroring, and iOS
 //! Simulators through the [`hub`] route-dispatch facade.
 
 pub mod android;
@@ -19,6 +19,7 @@ pub(crate) mod setup;
 pub mod stream;
 pub(crate) mod synthetic;
 pub(crate) mod viewer_input;
+mod warn;
 pub mod wda;
 pub mod window_input;
 pub(crate) mod xcode;
@@ -37,55 +38,11 @@ pub use viewer_input::{
     enqueue_viewer_drag, enqueue_viewer_job, enqueue_viewer_scroll, enqueue_viewer_type,
     release_direct_press,
 };
+pub(crate) use warn::WarnThrottle;
 
 use agent_screen_model::phone::PhoneInfo;
 pub use agent_screen_model::phone_action::{ActionKind, ActionRequest, PhoneAction};
 use agent_screen_model::phone_tree::PhoneTree;
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-/// Rate-limits repeated warning messages by logical key while logging every
-/// first occurrence and every message change immediately.
-pub(super) struct WarnThrottle {
-    entries: Mutex<HashMap<String, (String, Instant)>>,
-    interval: Duration,
-}
-
-impl WarnThrottle {
-    pub(super) fn new(interval: Duration) -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-            interval,
-        }
-    }
-
-    /// Returns `true` when `msg` should be emitted for `key` at `now`.
-    fn should_emit_at(&self, key: &str, msg: &str, now: Instant) -> bool {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((prev_msg, last_at)) = guard.get(key)
-            && prev_msg == msg
-            && now.saturating_duration_since(*last_at) < self.interval
-        {
-            return false;
-        }
-        guard.insert(key.to_string(), (msg.to_string(), now));
-        true
-    }
-
-    pub(super) fn warn(&self, key: &str, msg: &str) {
-        if self.should_emit_at(key, msg, Instant::now()) {
-            log::warn!("{msg}");
-        }
-    }
-
-    pub(super) fn clear(&self, key: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct PhoneShot {
@@ -153,25 +110,4 @@ pub fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), Strin
 /// Main thread only.
 pub fn shown(id: &str, cx: &gpui::App) -> bool {
     stream::global().is_some_and(|s| s.read(cx).wanted(id))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn warn_throttle_emits_first_change_and_after_interval_and_resets_on_clear() {
-        let throttle = WarnThrottle::new(Duration::from_secs(30));
-        let t0 = Instant::now();
-        assert!(throttle.should_emit_at("k", "err A", t0));
-        assert!(!throttle.should_emit_at("k", "err A", t0 + Duration::from_secs(10)));
-        // Message change emits immediately.
-        assert!(throttle.should_emit_at("k", "err B", t0 + Duration::from_secs(11)));
-        assert!(!throttle.should_emit_at("k", "err B", t0 + Duration::from_secs(40)));
-        // Interval elapsed emits again.
-        assert!(throttle.should_emit_at("k", "err B", t0 + Duration::from_secs(41)));
-        // Clearing resets suppression immediately.
-        throttle.clear("k");
-        assert!(throttle.should_emit_at("k", "err B", t0 + Duration::from_secs(42)));
-    }
 }
