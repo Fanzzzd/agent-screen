@@ -7,6 +7,7 @@ use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSColor, NSWindow, NSWindowCollectionBehavior};
 use objc2_foundation::{NSPoint, NSRect, NSString};
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 // MARK: Red Glow
 
@@ -70,9 +71,9 @@ fn glow_screens() -> Vec<(u32, NSRect)> {
 
 /// The name macOS shows for each active screen, by display id. Main
 /// thread only; empty elsewhere.
-pub fn screen_names() -> std::collections::HashMap<u32, String> {
+pub(crate) fn screen_names() -> HashMap<u32, String> {
     let Some(mtm) = MainThreadMarker::new() else {
-        return Default::default();
+        return HashMap::default();
     };
     objc2_app_kit::NSScreen::screens(mtm)
         .iter()
@@ -92,6 +93,10 @@ fn screen_number(screen: &objc2_app_kit::NSScreen) -> Option<u32> {
     )
 }
 
+#[expect(
+    clippy::float_cmp,
+    reason = "a frame is unchanged only when AppKit hands back the exact values it was given"
+)]
 fn same_frame(a: NSRect, b: NSRect) -> bool {
     a.origin.x == b.origin.x
         && a.origin.y == b.origin.y
@@ -101,7 +106,7 @@ fn same_frame(a: NSRect, b: NSRect) -> bool {
 
 /// Result of syncing the Red Glow windows on the user's screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GlowShown {
+pub(crate) struct GlowShown {
     /// Whether every user screen currently has a visible glow window.
     pub covered: bool,
     /// Whether the glow windows were rebuilt or any window newly appeared.
@@ -113,7 +118,7 @@ pub struct GlowShown {
 /// a Spare or the closet. The windows are kept and reused, and built anew
 /// when the screens change. Reports whether every user screen has a visible
 /// glow window, and whether any glow window was rebuilt or newly appeared.
-pub fn show_glow(state: Glow) -> GlowShown {
+pub(crate) fn show_glow(state: Glow) -> GlowShown {
     let Some(mtm) = MainThreadMarker::new() else {
         return GlowShown {
             covered: false,
@@ -199,6 +204,8 @@ fn number(value: f64) -> Retained<AnyObject> {
 fn fade(layer: &objc2_quartz_core::CALayer, from: f64, to: f64, seconds: f64, key: &str) {
     use objc2_quartz_core::{CABasicAnimation, CAMediaTiming};
     let animation = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+    // SAFETY: `number(..)` is an `NSNumber`, which `CABasicAnimation` takes as an opacity value,
+    // and the setters retain it.
     unsafe {
         animation.setFromValue(Some(&number(from)));
         animation.setToValue(Some(&number(to)));
@@ -209,6 +216,8 @@ fn fade(layer: &objc2_quartz_core::CALayer, from: f64, to: f64, seconds: f64, ke
 
 /// What `layer` shows now, mid-animation too.
 fn shown_opacity(layer: &objc2_quartz_core::CALayer) -> f64 {
+    // SAFETY: `presentationLayer` takes no arguments, only reads the layer's rendered copy, and
+    // returns nil when there is none.
     let now = unsafe { layer.presentationLayer() };
     f64::from(now.as_deref().unwrap_or(layer).opacity())
 }
@@ -222,8 +231,8 @@ fn set_look(screen: &GlowScreen, state: Glow, look: glow::Look, appearing: bool,
         layer.removeAllAnimations();
     }
     screen.root.setOpacity(1.0);
-    screen.pulse.setOpacity(look.pulse as f32);
-    screen.rims.setOpacity(look.rims as f32);
+    screen.pulse.setOpacity(super::narrow(look.pulse));
+    screen.rims.setOpacity(super::narrow(look.rims));
     let delay = if appearing {
         // The rims are at full strength with the window, before any input
         // goes out; only the bloom fades in.
@@ -247,6 +256,8 @@ fn breathe(pulse: &objc2_quartz_core::CALayer, delay: f64) {
         CABasicAnimation, CAMediaTiming, CAMediaTimingFunction, kCAMediaTimingFunctionEaseInEaseOut,
     };
     let breath = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
+    // SAFETY: `number(..)` is an `NSNumber`, which `CABasicAnimation` takes as an opacity value,
+    // and the setters retain it.
     unsafe {
         breath.setFromValue(Some(&number(glow::LIVE.pulse)));
         breath.setToValue(Some(&number(glow::BREATH_LOW)));
@@ -254,6 +265,8 @@ fn breathe(pulse: &objc2_quartz_core::CALayer, delay: f64) {
     breath.setDuration(glow::BREATH_S / 2.0);
     breath.setAutoreverses(true);
     breath.setRepeatCount(f32::INFINITY);
+    // SAFETY: `kCAMediaTimingFunctionEaseInEaseOut` is an immutable constant Core Animation
+    // initialises at load.
     breath.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(unsafe {
         kCAMediaTimingFunctionEaseInEaseOut
     })));
@@ -275,6 +288,8 @@ fn build_glow(
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGLineCap, CGLineJoin, CGPath};
     use objc2_quartz_core::{CALayer, CAShapeLayer, CATransaction};
+    // SAFETY: `mtm` proves the main thread, `alloc` gives a fresh uninitialised `NSWindow` that
+    // `init` consumes, and the style mask and backing store are valid values.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -284,6 +299,8 @@ fn build_glow(
             false,
         )
     };
+    // SAFETY: `window` is a live `NSWindow`; with `false` the `Retained` handle alone owns it, so
+    // AppKit never releases it on close.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -331,6 +348,8 @@ fn build_glow(
     let u = glow::scale(frame.size.width, frame.size.height);
     for band in glow::BANDS.iter().rev() {
         let (width, radius) = band.at(u);
+        // SAFETY: `outline` is a live path, the null transform is the identity, and the width and
+        // limits are plain numbers.
         let path = unsafe {
             CGPath::new_copy_by_stroking_path(
                 Some(&outline),
@@ -345,10 +364,12 @@ fn build_glow(
         cast.setShadowPath(Some(&path));
         cast.setShadowColor(Some(&red));
         cast.setShadowRadius(radius);
-        cast.setShadowOpacity(band.opacity as f32);
+        cast.setShadowOpacity(super::narrow(band.opacity));
         cast.setShadowOffset(CGSize::new(0.0, 0.0));
         bloom.addSublayer(&cast);
     }
+    // SAFETY: `glass()` returns a live layer, which the masked layer retains, and the masked layer
+    // is live.
     unsafe { bloom.setMask(Some(&glass())) };
     // The bands hold only low frequencies: drawn once, at a pixel a point,
     // so the breathing animates one opacity and never draws them again.
@@ -370,6 +391,8 @@ fn build_glow(
     let white = NSColor::colorWithWhite_alpha(1.0, glow::HAIRLINE_ALPHA).CGColor();
     rims.addSublayer(&stroke(&white, glow::hairline_stroke()));
     rims.addSublayer(&stroke(&red, glow::rim_stroke()));
+    // SAFETY: `glass()` returns a live layer, which the masked layer retains, and the masked layer
+    // is live.
     unsafe { rims.setMask(Some(&glass())) };
     root.addSublayer(&pulse);
     root.addSublayer(&rims);
@@ -391,7 +414,7 @@ fn build_glow(
 }
 
 /// What `debugGlow` reads of one glow window.
-pub struct GlowProbe {
+pub(crate) struct GlowProbe {
     pub display: u32,
     pub window: u32,
     pub frame: crate::model::Rect,
@@ -416,7 +439,7 @@ type Ray = (&'static str, (f64, f64), (f64, f64));
 /// edge, under the notch, on the 45° line into each top corner, and the
 /// centre. Each ray starts outside the glass and the reading starts where
 /// it enters it.
-pub fn glow_probe() -> Vec<GlowProbe> {
+pub(crate) fn glow_probe() -> Vec<GlowProbe> {
     GLOW.with(|g| {
         let g = g.borrow();
         g.screens
@@ -436,6 +459,8 @@ pub fn glow_probe() -> Vec<GlowProbe> {
                 if s.shape.notch.is_some() {
                     rays.push(("notch", (w / 2.0, 0.0), (0.0, 1.0)));
                 }
+                // SAFETY: `s.outline` is a live path, the null transform is the identity, and the
+                // point is plain numbers.
                 let inside = |(x, y): (f64, f64)| unsafe {
                     objc2_core_graphics::CGPath::contains_point(
                         Some(&s.outline),
@@ -472,7 +497,7 @@ pub fn glow_probe() -> Vec<GlowProbe> {
                     .unwrap_or_default();
                 GlowProbe {
                     display: s.display,
-                    window: s.window.windowNumber() as u32,
+                    window: super::window_number(&s.window),
                     frame: crate::model::Rect::new(s.frame.origin.x, s.frame.origin.y, w, h),
                     visible: s.window.isVisible(),
                     ignores_mouse: s.window.ignoresMouseEvents(),
@@ -491,6 +516,7 @@ pub fn glow_probe() -> Vec<GlowProbe> {
 /// Whether `layer`'s animation `key` still runs.
 fn running(layer: &objc2_quartz_core::CALayer, key: &NSString) -> bool {
     use objc2_quartz_core::CAMediaTiming;
+    // SAFETY: `layer` and `key` are live; the call only reads the layer's animations.
     let Some(animation) = (unsafe { layer.animationForKey(key) }) else {
         return false;
     };
@@ -504,7 +530,7 @@ fn running(layer: &objc2_quartz_core::CALayer, key: &NSString) -> bool {
 
 /// Hold Live's breath at its top while `debugGlow` reads the windows, or
 /// let it breathe again.
-pub fn glow_hold_breath(hold: bool) {
+pub(crate) fn glow_hold_breath(hold: bool) {
     use objc2_quartz_core::CATransaction;
     GLOW.with(|g| {
         let g = g.borrow();
@@ -523,10 +549,10 @@ pub fn glow_hold_breath(hold: bool) {
             }
         }
         CATransaction::commit();
-    })
+    });
 }
 
-/// Each screen with its frame and shape: its camera notch where NSScreen
+/// Each screen with its frame and shape: its camera notch where `NSScreen`
 /// reports one, and a built-in panel's measured rounding.
 fn screen_shapes() -> Vec<(u32, NSRect, agent_screen_model::screen_edge::Screen)> {
     use agent_screen_model::screen_edge::{Bezel, Notch, Screen};
@@ -564,9 +590,10 @@ fn screen_shapes() -> Vec<(u32, NSRect, agent_screen_model::screen_edge::Screen)
             let shape = Screen {
                 width: frame.size.width,
                 height: frame.size.height,
-                scale: panel.map_or(screen.backingScaleFactor(), |(w, _)| {
-                    f64::from(w) / frame.size.width
-                }),
+                scale: panel.map_or_else(
+                    || screen.backingScaleFactor(),
+                    |(w, _)| f64::from(w) / frame.size.width,
+                ),
                 bezel,
                 notch,
             };
@@ -590,20 +617,33 @@ fn edge_path(
     use objc2_core_graphics::CGMutablePath;
     let path = CGMutablePath::new();
     let up = |(x, y): (f64, f64)| (x, shape.height - y);
-    let o = outline(shape);
+    let outline = outline(shape);
     let none = std::ptr::null();
-    let (x, y) = up(o.start);
-    unsafe { CGMutablePath::move_to_point(Some(&path), none, x, y) };
-    for segment in o.segments {
+    let start = up(outline.start);
+    // SAFETY: `path` is a live mutable path, `none` is the documented null
+    // transform, and the coordinates are plain finite numbers.
+    unsafe { CGMutablePath::move_to_point(Some(&path), none, start.0, start.1) };
+    for segment in outline.segments {
         match segment {
-            Segment::Line(p) => {
-                let (x, y) = up(p);
-                unsafe { CGMutablePath::add_line_to_point(Some(&path), none, x, y) };
+            Segment::Line(to) => {
+                let to = up(to);
+                // SAFETY: as for `move_to_point` above.
+                unsafe { CGMutablePath::add_line_to_point(Some(&path), none, to.0, to.1) };
             }
-            Segment::Curve(a, b, p) => {
-                let ((ax, ay), (bx, by), (x, y)) = (up(a), up(b), up(p));
+            Segment::Curve(first, second, to) => {
+                let (first, second, to) = (up(first), up(second), up(to));
+                // SAFETY: as for `move_to_point` above.
                 unsafe {
-                    CGMutablePath::add_curve_to_point(Some(&path), none, ax, ay, bx, by, x, y)
+                    CGMutablePath::add_curve_to_point(
+                        Some(&path),
+                        none,
+                        first.0,
+                        first.1,
+                        second.0,
+                        second.1,
+                        to.0,
+                        to.1,
+                    );
                 };
             }
         }

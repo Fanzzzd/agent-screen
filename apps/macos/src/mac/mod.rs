@@ -45,4 +45,4 @@ pub mod update;
 pub mod viewer_input;
 pub mod windows;
 
-pub use native::menu_bar_height as menubar_height;
+pub(crate) use native::menu_bar_height as menubar_height;

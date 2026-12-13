@@ -14,7 +14,7 @@ fn current(field: &ax::Element, last: Option<&Selection>) -> Selection {
     let range = last
         .filter(|l| l.value == value)
         .map(|l| l.range)
-        .unwrap_or((value.encode_utf16().count(), 0));
+        .unwrap_or_else(|| (value.encode_utf16().count(), 0));
     Selection { value, range }
 }
 
@@ -186,7 +186,7 @@ pub(super) fn finish_insert_with<E>(
 /// Insert `text` at the agent's selection in `field`, without key events.
 /// Calls `before_write` after acquiring the App Turn right before BOTH the
 /// `AXValue` write and the trailing `AXSelectedTextRange` caret write.
-pub fn insert<E>(
+pub(crate) fn insert<E>(
     field: &ax::Element,
     text: &str,
     last: Option<&Selection>,
@@ -233,7 +233,7 @@ pub fn insert<E>(
 
 /// Backspace at the agent's selection in `field`. Calls `before_write` after
 /// acquiring the App Turn right before BOTH `AXValue` and `AXSelectedTextRange`.
-pub fn delete_backward<E>(
+pub(crate) fn delete_backward<E>(
     field: &ax::Element,
     last: Option<&Selection>,
     stopped: &dyn Fn() -> bool,
@@ -287,7 +287,7 @@ pub fn delete_backward<E>(
 /// Select all of `field`'s text, for the next text or Backspace to
 /// replace. Calls `before_write` after acquiring the App Turn right before
 /// writing `AXSelectedTextRange`.
-pub fn select_all(
+pub(crate) fn select_all(
     field: &ax::Element,
     stopped: &dyn Fn() -> bool,
     before_write: impl FnOnce(),
@@ -320,7 +320,7 @@ pub fn select_all(
 /// and what the app answered: an error may come back from an action that
 /// ran. A control that opens a menu gets neither. Calls `before_write` after
 /// acquiring the App Turn right before each mutating AX action.
-pub fn confirm(
+pub(crate) fn confirm(
     element: &ax::Element,
     stopped: &dyn Fn() -> bool,
     mut before_write: impl FnMut(),
@@ -365,7 +365,7 @@ pub fn confirm(
 /// Why Return can't submit a web field's form. Chromium gives a field no
 /// confirm action, and nothing it publishes tells the button that
 /// submits, which Return's implicit submission clicks, from one that
-/// doesn't: both are AXButton with the same attributes. So Agent Screen
+/// doesn't: both are `AXButton` with the same attributes. So Agent Screen
 /// doesn't guess, and names the form's buttons for the agent to click.
 fn no_submit(field: &ax::Element) -> String {
     let name = label(field);
@@ -412,7 +412,7 @@ fn page_of(element: &ax::Element) -> Option<ax::Element> {
 /// and its label. Calls `before_write` right before writing `AXFocused` (after
 /// the AX tree traversal finishes) so the caller captures live focus immediately
 /// before mutating.
-pub fn tab<E>(
+pub(crate) fn tab<E>(
     target: WindowTarget,
     from: Option<&ax::Element>,
     forward: bool,
@@ -427,17 +427,14 @@ pub fn tab<E>(
     if stopped() {
         return Ok(Err(WriteError::Stopped));
     }
-    let page = match from
+    let Some(page) = from
         .filter(|e| ax::window_of(e) == Some(target.window_id))
         .and_then(page_of)
         .or_else(|| ax::window_element(target).and_then(|w| ax::web_area(&w)))
-    {
-        Some(page) => page,
-        None => {
-            return Ok(Err(WriteError::Refused(
+    else {
+        return Ok(Err(WriteError::Refused(
                 "your window shows no web page accessibility can reach, and Tab moves focus only within one".into(),
             )));
-        }
     };
     if stopped() {
         return Ok(Err(WriteError::Stopped));
@@ -461,12 +458,13 @@ pub fn tab<E>(
     };
     let at = picked.or_else(focused);
     let Some(next) = rules::next_stop(stops.len(), at, forward) else {
-        return Ok(Err(WriteError::Refused(match stops.is_empty() {
-            true => "the page in your window has no element that takes focus".into(),
-            false => format!(
+        return Ok(Err(WriteError::Refused(if stops.is_empty() {
+            "the page in your window has no element that takes focus".into()
+        } else {
+            format!(
                 "focus is on the page's {} element that takes focus, and past it a browser moves into its own controls, which have no route here",
                 if forward { "last" } else { "first" }
-            ),
+            )
         })));
     };
     let element = stops[next].clone();
@@ -515,7 +513,7 @@ fn in_menu_control(item: &ax::Element) -> bool {
 /// Escape: the element's cancel action. Calls `before_write` right before
 /// `AXCancel` (after reading `AXActions`), and uses the caller's pre-read
 /// `name` so no AX reads run between `AXCancel` and `check_focus`.
-pub fn cancel<E>(
+pub(crate) fn cancel<E>(
     element: &ax::Element,
     name: &str,
     stopped: &dyn Fn() -> bool,

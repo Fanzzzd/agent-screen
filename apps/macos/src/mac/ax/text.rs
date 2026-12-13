@@ -16,7 +16,8 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 /// Lookups of the text focus made on the main thread, which none should be.
-pub static MAIN_THREAD_LOOKUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static MAIN_THREAD_LOOKUPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// What has the keyboard in `target`'s app, for editable text its caret in
 /// global top-left points (`viewer_keys::caret_in`), and a hash of the
 /// focused element. Other when the app reports no focused element, or one
@@ -31,14 +32,20 @@ pub static MAIN_THREAD_LOOKUPS: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// tests.
 /// What has the keyboard in `target`, its caret, the focused element as a
 /// hash, and the element's frame.
-pub fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u64>, Option<Rect>) {
+pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u64>, Option<Rect>) {
     use std::hash::{Hash, Hasher};
+    // SAFETY: `pthread_main_np` takes no arguments and only reads whether the calling thread is
+    // the main one.
     if unsafe { libc::pthread_main_np() } == 1 {
         MAIN_THREAD_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let web = publish_once(target.pid);
     let pending = || web && web_tree_pending(target.pid);
+    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without
+    // messaging the app.
     let app = unsafe { AXUIElement::new_application(target.pid) };
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
+    // on it.
     unsafe { app.set_messaging_timeout(0.1) };
     let element = match try_attribute(&app, "AXFocusedUIElement") {
         Ok(Some(value)) => value.downcast::<AXUIElement>().ok(),
@@ -62,6 +69,8 @@ pub fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u64>, Op
         element.hash(&mut hasher);
         Some(hasher.finish())
     };
+    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the
+    // value on it.
     unsafe { element.set_messaging_timeout(0.1) };
     let (Ok(role), Ok(subrole)) = (
         try_attribute(&element, "AXRole"),
@@ -71,11 +80,11 @@ pub fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u64>, Op
         return (Focus::Unanswered, None, None, None);
     };
     let text = |v: Option<CFRetained<CFType>>| {
-        v.and_then(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()))
+        v.and_then(|v| v.downcast_ref::<CFString>().map(ToString::to_string))
     };
     let (role, subrole) = (text(role), text(subrole));
     let editable = attribute(&element, "AXEditable")
-        .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
         .unwrap_or(false);
     let range = attribute(&element, "AXSelectedTextRange").and_then(|v| range_value(&v));
     let focus = focus_of(FocusedElement {
@@ -120,7 +129,7 @@ pub fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u64>, Op
         return (focus, None, id, element_frame);
     }
     let caret = range.zip(element_frame).and_then(|(range, frame)| {
-        let (location, length) = (range.location.max(0) as usize, range.length.max(0) as usize);
+        let (location, length) = (to_usize(range.location), to_usize(range.length));
         let before = (length == 0 && location > 0)
             .then(|| bounds_for_range(&element, location - 1, 1))
             .flatten();
@@ -133,6 +142,8 @@ pub fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u64>, Op
 fn range_value(value: &CFType) -> Option<objc2_core_foundation::CFRange> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut range = objc2_core_foundation::CFRange::new(0, 0);
+    // SAFETY: the AXValue holds a `CFRange`, and the out-pointer is a live local of the matching
+    // struct, so the call writes only that many bytes.
     unsafe {
         value.value(
             AXValueType::CFRange,
@@ -142,21 +153,37 @@ fn range_value(value: &CFType) -> Option<objc2_core_foundation::CFRange> {
     .then_some(range)
 }
 
-/// AXBoundsForRange, in global top-left points, when it has a height.
+/// A `CFRange` offset as a length in `usize`; a negative one is 0.
+fn to_usize(n: isize) -> usize {
+    usize::try_from(n).unwrap_or(0)
+}
+
+/// A text offset as a `CFRange` field; one past `isize::MAX` is clamped.
+fn to_isize(n: usize) -> isize {
+    isize::try_from(n).unwrap_or(isize::MAX)
+}
+
+/// `AXBoundsForRange`, in global top-left points, when it has a height.
 fn bounds_for_range(element: &AXUIElement, location: usize, length: usize) -> Option<Rect> {
-    let range = objc2_core_foundation::CFRange::new(location as isize, length as isize);
+    let range = objc2_core_foundation::CFRange::new(to_isize(location), to_isize(length));
     let parameter = ax_value(AXValueType::CFRange, &range)?;
     let name = CFString::from_static_str("AXBoundsForRange");
     let mut value: *const CFType = std::ptr::null();
+    // SAFETY: `name` and `parameter` are live CF objects, and `value` is a live local out-pointer
+    // that starts null; AX writes an owned CFType into it on success.
     let error = unsafe {
         element.copy_parameterized_attribute_value(&name, &parameter, NonNull::from(&mut value))
     };
     if error != AXError::Success || value.is_null() {
         return None;
     }
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value as *mut CFType)) };
+    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which
+    // the `CFRetained` now releases.
+    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
     let value = value.downcast_ref::<AXValue>()?;
     let mut rect = objc2_core_foundation::CGRect::default();
+    // SAFETY: the AXValue holds a `CGRect`, and the out-pointer is a live local of the matching
+    // struct, so the call writes only that many bytes.
     unsafe {
         value.value(
             AXValueType::CGRect,
@@ -174,7 +201,7 @@ fn bounds_for_range(element: &AXUIElement, location: usize, length: usize) -> Op
     })
 }
 
-pub fn selected_range(element: &AXUIElement) -> Option<(usize, usize)> {
+pub(crate) fn selected_range(element: &AXUIElement) -> Option<(usize, usize)> {
     let range = attribute(element, "AXSelectedTextRange").and_then(|v| range_value(&v))?;
     let start = usize::try_from(range.location).ok()?;
     let length = usize::try_from(range.length).ok()?;
@@ -183,12 +210,12 @@ pub fn selected_range(element: &AXUIElement) -> Option<(usize, usize)> {
 
 /// Take the process's App Turn, re-check `allowed`, and update
 /// `AXSelectedTextRange` only if `allowed` still returns `true`.
-pub fn set_selected_range_if(
+pub(crate) fn set_selected_range_if(
     element: &AXUIElement,
     (start, length): (usize, usize),
     allowed: impl FnOnce() -> bool,
 ) -> Option<bool> {
-    let range = objc2_core_foundation::CFRange::new(start as isize, length as isize);
+    let range = objc2_core_foundation::CFRange::new(to_isize(start), to_isize(length));
     let value = ax_value(AXValueType::CFRange, &range)?;
     set_attribute_if(element, "AXSelectedTextRange", &value, allowed)
 }
@@ -198,7 +225,7 @@ pub fn set_selected_range_if(
 /// caret. An app in the background may name no focused element, as
 /// Chromium doesn't once it was in front and went back: then the window's
 /// own elements say which one has focus.
-pub fn editing(target: WindowTarget) -> bool {
+pub(crate) fn editing(target: WindowTarget) -> bool {
     let takes_text = |e: &AXUIElement| {
         matches!(
             string_attribute(e, "AXRole").as_deref(),
@@ -213,7 +240,7 @@ pub fn editing(target: WindowTarget) -> bool {
     };
     let is_focused = |e: &AXUIElement| {
         attribute(e, "AXFocused")
-            .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
             .unwrap_or(false)
     };
     let mut stack = vec![(window, 0)];
@@ -238,15 +265,17 @@ pub fn editing(target: WindowTarget) -> bool {
 }
 
 /// Whether `element` is its app's focused element, the one its keys go to.
-pub fn is_focused_element(pid: i32, element: &AXUIElement) -> bool {
+pub(crate) fn is_focused_element(pid: i32, element: &AXUIElement) -> bool {
     let app = application(pid);
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
+    // on it.
     unsafe { app.set_messaging_timeout(0.2) };
     element_attribute(&app, "AXFocusedUIElement").is_some_and(|f| same(&f, element))
 }
 
 /// The text field that has focus in `target`, when the app says what it
 /// holds: a password field doesn't.
-pub fn focused_text(target: WindowTarget) -> Option<Element> {
+pub(crate) fn focused_text(target: WindowTarget) -> Option<Element> {
     element_attribute(&application(target.pid), "AXFocusedUIElement")
         .filter(|e| {
             matches!(
@@ -330,15 +359,15 @@ pub(super) fn classify_select_all_focus(
 }
 
 /// Whether `pid` currently owns frontmost activation or global keyboard focus,
-/// queried live (not from cached NSWorkspace activation notifications).
+/// queried live (not from cached `NSWorkspace` activation notifications).
 /// Queries AX global focus FIRST (failing closed if AX returns `None`), then
-/// checks fast NSWorkspace `frontmost_pid()` AFTER the AX query so an
+/// checks fast `NSWorkspace` `frontmost_pid()` AFTER the AX query so an
 /// activation occurring during the AX query is never missed.
 fn is_app_active(pid: i32) -> bool {
     focused_app_pid().is_none_or(|p| p == pid) || crate::mac::app::frontmost_pid() == Some(pid)
 }
 
-fn same_optional_element(a: &Option<Element>, b: &Option<Element>) -> bool {
+fn same_optional_element(a: Option<&Element>, b: Option<&Element>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(x), Some(y)) => **x == **y,
@@ -423,7 +452,7 @@ fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, Option<Stri
 }
 
 /// selects anything there.
-pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
+pub(crate) fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
     if stopped() {
         return false;
     }
@@ -458,7 +487,7 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
                     let (now_focused, _, now_state) = select_all_focus_state(target);
                     !stopped()
                         && matches!(select_all_target(now_state), SelectAllTarget::FirstText)
-                        && same_optional_element(&initial_focused_el, &now_focused)
+                        && same_optional_element(initial_focused_el.as_ref(), now_focused.as_ref())
                 })
                 .filter(|&ok| ok)?;
                 Some(field)
@@ -523,7 +552,9 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
                 now_value?
             }
             SelectAllTarget::FirstText => {
-                if !from_first_text || !same_optional_element(&initial_focused_el, &now_focused) {
+                if !from_first_text
+                    || !same_optional_element(initial_focused_el.as_ref(), now_focused.as_ref())
+                {
                     return None;
                 }
                 let text = string_attribute(&focused, "AXValue")?;
@@ -541,7 +572,10 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
                         after_value?
                     }
                     SelectAllTarget::FirstText
-                        if same_optional_element(&initial_focused_el, &after_focused) =>
+                        if same_optional_element(
+                            initial_focused_el.as_ref(),
+                            after_focused.as_ref(),
+                        ) =>
                     {
                         text
                     }
@@ -551,7 +585,9 @@ pub fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bool {
             SelectAllTarget::Key => return None,
         };
         let range =
-            objc2_core_foundation::CFRange::new(0, live_text.encode_utf16().count() as isize);
+            objc2_core_foundation::CFRange::new(0, to_isize(live_text.encode_utf16().count()));
+        // SAFETY: the pointer is a live reference to a `CFRange`, the struct that type describes,
+        // and `AXValueCreate` copies it.
         unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) }
     })
     .unwrap_or(false)

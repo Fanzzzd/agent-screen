@@ -12,24 +12,27 @@ mod monitors;
 mod panels;
 mod status_menu;
 
-pub use appearance::{accent, debug_appearance, watch_colors};
+pub(crate) use appearance::{accent, debug_appearance, watch_colors};
 #[cfg(debug_assertions)]
-pub use appearance::{backing_scale, draws_dark, forced_appearance, set_appearance};
-pub use glow::{GlowProbe, GlowShown, glow_hold_breath, glow_probe, screen_names, show_glow};
+pub(crate) use appearance::{backing_scale, draws_dark, forced_appearance, set_appearance};
+pub(crate) use glow::{
+    GlowProbe, GlowShown, glow_hold_breath, glow_probe, screen_names, show_glow,
+};
 pub(crate) use monitors::set_reopen_pid_activated_hook;
-pub use monitors::{
-    forget_screens, mouse_location, primary_height, report_mouse, screens, watch_activations,
-    watch_mouse, watch_screens,
+pub(crate) use monitors::{
+    mouse_location, primary_height, report_mouse, screens, watch_activations, watch_mouse,
+    watch_screens,
 };
-pub use panels::{
+pub(crate) use panels::{
     Curve, LEVEL_FLOATING, LEVEL_POP_UP_MENU, animate, animate_alpha, animate_frame, card_keys,
-    card_keys_on, follow_pointer, frame, front_anchor, front_anchor_away, give_up_keys, has_shadow,
-    hide_giving_back, inset, intercept_terminate, is_key, is_visible, make_key, margin, ns_window,
-    order_front, order_out, outset, own_shadow, post_click, reply_terminate, set_alpha, set_frame,
-    set_frame_later, set_keyable, set_keyable_while_typing, style_panel, window_frame,
+    card_keys_on, frame, front_anchor, front_anchor_away, give_up_keys, has_shadow,
+    hide_giving_back, intercept_terminate, is_key, is_visible, make_key, ns_window, order_front,
+    order_out, own_shadow, post_click, reply_terminate, set_alpha, set_frame, set_frame_later,
+    set_keyable, set_keyable_while_typing, style_panel, window_frame,
 };
+#[cfg(test)]
 pub(crate) use status_menu::status_icon_event;
-pub use status_menu::{
+pub(crate) use status_menu::{
     Menu, StatusIcon, app_icon_png, forget_menu_bars, menu_bar_height, set_app_icon, set_checked,
     set_key_equivalent,
 };
@@ -48,7 +51,7 @@ use std::ffi::c_void;
 
 /// Things that happened on the native side.
 #[derive(Debug, Clone)]
-pub enum Native {
+pub(crate) enum Native {
     /// The button owns both left-button phases. Down captures; only up commits.
     IconPressed {
         gesture: u64,
@@ -146,7 +149,7 @@ pub enum Native {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum MenuAction {
+pub(crate) enum MenuAction {
     CreateDisplay,
     AddDevice,
     /// Forget where displays landed on the user's screen (#220).
@@ -212,23 +215,39 @@ thread_local! {
     static KEEP: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
 }
 
-pub fn set_sender(sender: UnboundedSender<Native>) {
+pub(crate) fn set_sender(sender: UnboundedSender<Native>) {
     EVENTS.with(|e| *e.borrow_mut() = Some(sender));
 }
 
 /// The level of the Red Glow Agent Screen draws along the user's screens'
 /// edges, which lets every click through. The Input Bar sits just above.
-pub const BORDER_LEVEL: isize = 1000;
+pub(crate) const BORDER_LEVEL: isize = 1000;
 
-pub fn send(event: Native) {
+/// A colour or opacity component as the `f32` Core Animation layers take.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "components lie in 0..=1, where f32 keeps all the precision a layer uses"
+)]
+fn narrow(value: f64) -> f32 {
+    value as f32
+}
+
+/// `window`'s number, which is never negative while the window exists, and 0
+/// otherwise.
+fn window_number(window: &objc2_app_kit::NSWindow) -> u32 {
+    u32::try_from(window.windowNumber()).unwrap_or(0)
+}
+
+pub(crate) fn send(event: Native) {
     EVENTS.with(|e| {
         if let Some(sender) = e.borrow().as_ref() {
-            let _ = sender.unbounded_send(event);
+            // The receiver is gone only while the app shuts down.
+            sender.unbounded_send(event).ok();
         }
     });
 }
 
-pub fn keep_monitor(object: Retained<AnyObject>) {
+pub(crate) fn keep_monitor(object: Retained<AnyObject>) {
     keep(object);
 }
 
@@ -253,29 +272,39 @@ unsafe extern "C" {
 }
 
 /// Run `f` on the main queue, after the current event is handled.
-pub fn main_async(f: impl FnOnce() + 'static) {
+pub(crate) fn main_async(f: impl FnOnce() + 'static) {
     extern "C" fn trampoline(context: *mut c_void) {
-        let f = unsafe { Box::from_raw(context as *mut Box<dyn FnOnce()>) };
+        // SAFETY: `context` is the pointer `Box::into_raw` produced for exactly this `Box<Box<dyn
+        // FnOnce()>>`, and the dispatch call runs the trampoline once, so ownership comes back
+        // exactly once.
+        let f = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce()>>()) };
         f();
     }
     let boxed: Box<Box<dyn FnOnce()>> = Box::new(Box::new(f));
+    // SAFETY: `_dispatch_main_q` is libdispatch's main queue, valid for the whole process, and
+    // `trampoline` has the `void (*)(void *)` shape and takes back the leaked box it is given.
     unsafe {
         dispatch_async_f(
             &raw const _dispatch_main_q,
             Box::into_raw(boxed).cast(),
             trampoline,
-        )
+        );
     };
 }
 
 /// Run `f` on the main queue once `delay` has passed.
-pub fn main_after(delay: std::time::Duration, f: impl FnOnce() + 'static) {
+pub(crate) fn main_after(delay: std::time::Duration, f: impl FnOnce() + 'static) {
     extern "C" fn trampoline(context: *mut c_void) {
-        let f = unsafe { Box::from_raw(context as *mut Box<dyn FnOnce()>) };
+        // SAFETY: `context` is the pointer `Box::into_raw` produced for exactly this `Box<Box<dyn
+        // FnOnce()>>`, and the dispatch call runs the trampoline once, so ownership comes back
+        // exactly once.
+        let f = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce()>>()) };
         f();
     }
     let boxed: Box<Box<dyn FnOnce()>> = Box::new(Box::new(f));
     let nanos = i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX);
+    // SAFETY: `dispatch_time` only adds `nanos` to `DISPATCH_TIME_NOW`; the queue and `trampoline`
+    // are as for `dispatch_async_f`, so the leaked box is reclaimed once when the work runs.
     unsafe {
         // DISPATCH_TIME_NOW is 0.
         dispatch_after_f(
@@ -283,12 +312,12 @@ pub fn main_after(delay: std::time::Duration, f: impl FnOnce() + 'static) {
             &raw const _dispatch_main_q,
             Box::into_raw(boxed).cast(),
             trampoline,
-        )
+        );
     };
 }
 
 /// A plain alert in front of everything, for a one-off result.
-pub fn alert(title: &str, text: &str) {
+pub(crate) fn alert(title: &str, text: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -300,13 +329,13 @@ pub fn alert(title: &str, text: &str) {
         deprecated,
         reason = "menu bar app must force activation to show a modal NSAlert above other apps"
     )]
-    objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     let _alert = super::hang::Modal::open();
     alert.runModal();
 }
 
 /// An alert asking to go ahead: true when the user picks `go`.
-pub fn confirm(title: &str, text: &str, go: &str) -> bool {
+pub(crate) fn confirm(title: &str, text: &str, go: &str) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
@@ -319,7 +348,7 @@ pub fn confirm(title: &str, text: &str, go: &str) -> bool {
         deprecated,
         reason = "menu bar app must force activation to show a confirmation NSAlert above other apps"
     )]
-    objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     let _alert = super::hang::Modal::open();
     alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn
 }
@@ -329,9 +358,11 @@ const TOOLS_LOADED_AT: &str = "ToolsLoadedAt";
 
 /// Keep which client last loaded the tools, and when, so Settings and the
 /// menu can still say it after Agent Screen restarts with no session open.
-pub fn remember_tools_loaded(client: &str) {
+pub(crate) fn remember_tools_loaded(client: &str) {
     let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
     let value = NSString::from_str(client);
+    // SAFETY: `value` is an `NSString`, a property-list type `NSUserDefaults` stores, and the key
+    // is a live `NSString`.
     unsafe { defaults.setObject_forKey(Some(&value), &NSString::from_str(TOOLS_LOADED_BY)) };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -341,7 +372,7 @@ pub fn remember_tools_loaded(client: &str) {
 }
 
 /// The client that last loaded the tools, and when, in seconds since 1970.
-pub fn tools_last_loaded() -> Option<(String, f64)> {
+pub(crate) fn tools_last_loaded() -> Option<(String, f64)> {
     let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
     let client = defaults.stringForKey(&NSString::from_str(TOOLS_LOADED_BY))?;
     let at = defaults.doubleForKey(&NSString::from_str(TOOLS_LOADED_AT));
@@ -349,9 +380,11 @@ pub fn tools_last_loaded() -> Option<(String, f64)> {
 }
 
 /// Put text on the clipboard.
-pub fn copy(text: &str) {
+pub(crate) fn copy(text: &str) {
     let board = objc2_app_kit::NSPasteboard::generalPasteboard();
     board.clearContents();
+    // SAFETY: the text and `NSPasteboardTypeString` are live `NSString`s, and the pasteboard is
+    // the live general one.
     unsafe {
         board.setString_forType(
             &NSString::from_str(text),
@@ -364,26 +397,33 @@ pub fn copy(text: &str) {
 /// Unlike `main_async`, this runs inside `NSApplication::terminate:`'s nested
 /// run loop even when `terminate:` itself was dispatched from the main
 /// dispatch queue.
-pub fn main_runloop(f: impl FnOnce() + Send + 'static) {
+pub(crate) fn main_runloop(f: impl FnOnce() + Send + 'static) {
     use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
     let Some(main) = CFRunLoop::main() else {
         return;
     };
     let f = std::sync::Mutex::new(Some(f));
     let block = RcBlock::new(move || {
-        if let Some(f) = f.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(f) = f
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             f();
         }
     });
+    // SAFETY: `kCFRunLoopCommonModes` is a framework constant, and `perform_block` copies the
+    // block, which keeps `f` alive until the main run loop runs it. `f` is `Send`, so running it
+    // there is sound.
     unsafe {
-        main.perform_block(kCFRunLoopCommonModes.map(|m| m.as_ref()), Some(&block));
+        main.perform_block(kCFRunLoopCommonModes.map(AsRef::as_ref), Some(&block));
     }
     main.wake_up();
 }
 
 /// Run `f` on the main thread once the GPUI update in progress has
 /// returned: for showing or resizing a GPUI window, which draws on the spot.
-pub fn later(f: impl FnOnce() + 'static) {
+pub(crate) fn later(f: impl FnOnce() + 'static) {
     use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
     let Some(main) = CFRunLoop::main() else {
         f();
@@ -395,8 +435,11 @@ pub fn later(f: impl FnOnce() + 'static) {
             f();
         }
     });
+    // SAFETY: `kCFRunLoopCommonModes` is a framework constant, and `perform_block` copies the
+    // block, which keeps `f` alive until the main run loop runs it. `later` is called on the main
+    // thread, so the non-`Send` `f` stays on its own thread.
     unsafe {
-        main.perform_block(kCFRunLoopCommonModes.map(|m| m.as_ref()), Some(&block));
+        main.perform_block(kCFRunLoopCommonModes.map(AsRef::as_ref), Some(&block));
     }
     main.wake_up();
 }
@@ -404,7 +447,7 @@ pub fn later(f: impl FnOnce() + 'static) {
 #[cfg(debug_assertions)]
 /// One of this process's windows on screen.
 #[derive(Clone, Debug)]
-pub struct OwnWindow {
+pub(crate) struct OwnWindow {
     pub number: u32,
     pub title: String,
     /// Global top-left points, the whole window: a card's own shadow
@@ -417,7 +460,7 @@ pub struct OwnWindow {
 /// points: ordered in, not faded out, below the Red Glow's level, and more
 /// than a few points across. The status item macOS draws in `area`'s menu
 /// bar is left out, as captures leave out that bar. Main thread.
-pub fn own_windows_over(area: crate::model::Rect) -> Vec<OwnWindow> {
+pub(crate) fn own_windows_over(area: crate::model::Rect) -> Vec<OwnWindow> {
     let Some(mtm) = MainThreadMarker::new() else {
         return Vec::new();
     };
@@ -443,7 +486,7 @@ pub fn own_windows_over(area: crate::model::Rect) -> Vec<OwnWindow> {
                 && frame.y < area.max_y()
                 && frame.max_y() > area.y;
             over.then(|| OwnWindow {
-                number: w.windowNumber() as u32,
+                number: window_number(&w),
                 title: w.title().to_string(),
                 frame,
             })

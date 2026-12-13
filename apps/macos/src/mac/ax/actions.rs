@@ -13,14 +13,14 @@ use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType};
 use std::ptr::NonNull;
 
-pub fn perform(element: &AXUIElement, action: &str) -> bool {
+pub(crate) fn perform(element: &AXUIElement, action: &str) -> bool {
     write_action(element, action, || true) == Outcome::Done
 }
 
 /// Take the process's App Turn, re-check `allowed`, and perform `action`
 /// only if `allowed` still returns `true`. Returns `None` when nothing was
 /// sent: the turn was missed or `allowed` said no.
-pub fn perform_if(
+pub(crate) fn perform_if(
     element: &AXUIElement,
     action: &str,
     allowed: impl FnOnce() -> bool,
@@ -30,16 +30,16 @@ pub fn perform_if(
 
 /// Perform an action, and say whether the element took it. An action that
 /// opens a modal often outlasts the messaging timeout and reports
-/// CannotComplete although it ran, so only an unsupported action counts as
+/// `CannotComplete` although it ran, so only an unsupported action counts as
 /// not taken: a fallback click then cannot press twice. A missed App Turn
 /// sent nothing, so it is not taken either.
-pub fn try_action(element: &AXUIElement, action: &str) -> bool {
+pub(crate) fn try_action(element: &AXUIElement, action: &str) -> bool {
     try_action_if(element, action, || true).unwrap_or(false)
 }
 
 /// Take the process's App Turn, re-check `allowed`, and try `action` only
 /// if `allowed` still returns `true`. Returns `None` when nothing was sent.
-pub fn try_action_if(
+pub(crate) fn try_action_if(
     element: &AXUIElement,
     action: &str,
     allowed: impl FnOnce() -> bool,
@@ -49,18 +49,18 @@ pub fn try_action_if(
 
 /// What an app answered to an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
+pub(crate) enum Action {
     Done,
     /// The element doesn't take the action: nothing ran.
     NotTaken,
-    /// The app reported an error, as Failure or CannotComplete, or answered
+    /// The app reported an error, as Failure or `CannotComplete`, or answered
     /// late: the action may have run or not.
     Unsure(AXError),
 }
 
 /// Take the process's App Turn, re-check `allowed`, and perform `action` only
 /// if `allowed` still returns `true`. Returns `None` when nothing was sent.
-pub fn action_result_if(
+pub(crate) fn action_result_if(
     element: &AXUIElement,
     action: &str,
     allowed: impl FnOnce() -> bool,
@@ -74,7 +74,7 @@ pub fn action_result_if(
 /// opens a URL it is sent in the window it last had active, which a
 /// window in the background never becomes. True if the window has an
 /// address field Agent Screen knows and took the URL.
-pub fn open_in_address_field(target: WindowTarget, url: &str) -> bool {
+pub(crate) fn open_in_address_field(target: WindowTarget, url: &str) -> bool {
     // Safari's.
     const IDS: [&str; 1] = ["WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"];
     let Some(window) = window_element(target) else {
@@ -102,11 +102,16 @@ pub fn open_in_address_field(target: WindowTarget, url: &str) -> bool {
     false
 }
 
+/// Whether a slider reading differs from `before`, ignoring float noise.
+fn moved(read: f64, before: f64) -> bool {
+    (read - before).abs() > f64::EPSILON
+}
+
 /// Substitute a slider value change for a drag only when AX publishes a
 /// numeric range, orientation and a thumb position that identifies its
 /// direction. After attempting a set, uncertainty is an error, never a
 /// reason to issue a second drag through another route.
-pub fn drag_slider(
+pub(crate) fn drag_slider(
     target: WindowTarget,
     from: (f64, f64),
     to: (f64, f64),
@@ -114,19 +119,23 @@ pub fn drag_slider(
 ) -> Result<bool, String> {
     use agent_screen_model::substitute::{self, Slider};
     let mut raw: *const AXUIElement = std::ptr::null();
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into
+    // it, and the coordinates are plain numbers.
     let result = unsafe {
         application(target.pid).copy_element_at_position(
-            from.0 as f32,
-            from.1 as f32,
+            super::ffi::coord(from.0),
+            super::ffi::coord(from.1),
             NonNull::from(&mut raw),
         )
     };
     if result != AXError::Success {
         return Ok(false);
     }
-    let Some(raw) = NonNull::new(raw as *mut AXUIElement) else {
+    let Some(raw) = NonNull::new(raw.cast_mut()) else {
         return Ok(false);
     };
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
+    // pointer, which the `CFRetained` now releases.
     let mut element = unsafe { CFRetained::from_raw(raw) };
     for _ in 0..8 {
         match string_attribute(&element, "AXRole").as_deref() {
@@ -207,14 +216,14 @@ pub fn drag_slider(
         }
         let mut read = number("AXValue");
         for _ in 0..60 {
-            if read.is_some_and(|read| read != at) {
+            if read.is_some_and(|read| moved(read, at)) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
             read = number("AXValue");
         }
         match read {
-            Some(read) if read != at && (read - at).signum() == (value - at).signum() => {
+            Some(read) if moved(read, at) && (read - at).signum() == (value - at).signum() => {
                 step = Some((read - at).abs());
                 at = read;
             }
@@ -243,16 +252,20 @@ pub(super) fn with_moves_direct_if<T>(
         return Err(MoveError::Cancelled);
     }
     let mut pid = 0;
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
+    // on it.
     let app = (unsafe { window.pid(NonNull::from(&mut pid)) } == AXError::Success).then(|| {
         let app = application(pid);
         if let Some(timeout) = timeout_secs {
+            // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores
+            // the value on it.
             unsafe { app.set_messaging_timeout(timeout) };
         }
         app
     });
     let enhanced = app.as_ref().is_some_and(|app| {
         attribute(app, "AXEnhancedUserInterface")
-            .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
             == Some(true)
     });
     let mut cleared = false;
@@ -274,7 +287,7 @@ pub(super) fn with_moves_direct_if<T>(
     result
 }
 
-/// While VoiceOver's AXEnhancedUserInterface is on, Chromium animates
+/// While `VoiceOver`'s `AXEnhancedUserInterface` is on, Chromium animates
 /// window moves and resizes, slowly. Turn it off around a move.
 pub(super) fn with_moves_direct<T>(
     window: &AXUIElement,
@@ -282,16 +295,20 @@ pub(super) fn with_moves_direct<T>(
     f: impl FnOnce() -> T,
 ) -> T {
     let mut pid = 0;
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
+    // on it.
     let app = (unsafe { window.pid(NonNull::from(&mut pid)) } == AXError::Success).then(|| {
         let app = application(pid);
         if let Some(timeout) = timeout_secs {
+            // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores
+            // the value on it.
             unsafe { app.set_messaging_timeout(timeout) };
         }
         app
     });
     let enhanced = app.as_ref().is_some_and(|app| {
         attribute(app, "AXEnhancedUserInterface")
-            .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
             == Some(true)
     });
     if let (true, Some(app)) = (enhanced, app.as_ref()) {
@@ -306,7 +323,7 @@ pub(super) fn with_moves_direct<T>(
 
 /// The element at a global point of app `pid`, as a click there would hit
 /// it: the deepest one accessibility knows.
-pub fn element_at(pid: i32, at: (f64, f64)) -> Option<Element> {
+pub(crate) fn element_at(pid: i32, at: (f64, f64)) -> Option<Element> {
     element_at_in(&application(pid), at)
 }
 
@@ -355,8 +372,13 @@ pub(super) fn try_element_at_in(
 ) -> Result<Option<Element>, AXError> {
     let mut raw: *const AXUIElement = std::ptr::null();
     // SAFETY: the out pointer is writable and remains valid through the call.
-    let error =
-        unsafe { app.copy_element_at_position(at.0 as f32, at.1 as f32, NonNull::from(&mut raw)) };
+    let error = unsafe {
+        app.copy_element_at_position(
+            super::ffi::coord(at.0),
+            super::ffi::coord(at.1),
+            NonNull::from(&mut raw),
+        )
+    };
     // SAFETY: a non-null Copy result transfers one retain to the caller.
     let element = NonNull::new(raw.cast_mut()).map(|p| unsafe { CFRetained::from_raw(p) });
     match error {
@@ -374,7 +396,7 @@ pub(super) fn try_element_at_in(
 /// element, in global points, when `framed` asks for it. Every read
 /// together takes at most `budget`: an app that stalls past it leaves both
 /// unknown, and the pixels decide.
-pub fn target_at(
+pub(crate) fn target_at(
     pid: i32,
     at: (f64, f64),
     budget: std::time::Duration,
@@ -385,6 +407,8 @@ pub fn target_at(
 ) {
     let started = std::time::Instant::now();
     let budget = Budget(started + budget);
+    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without
+    // messaging the app.
     let app = unsafe { AXUIElement::new_application(pid) };
     let Some(element) = budget.arm(&app).then(|| element_at_in(&app, at)).flatten() else {
         return (None, None);
@@ -435,34 +459,48 @@ pub fn target_at(
     (identity, framed)
 }
 
-/// The actions an element takes, such as AXPress and AXConfirm.
-pub fn actions(element: &AXUIElement) -> Vec<String> {
+/// The actions an element takes, such as `AXPress` and `AXConfirm`.
+pub(crate) fn actions(element: &AXUIElement) -> Vec<String> {
     let mut raw: *const CFArray = std::ptr::null();
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned CFArray into
+    // it.
     let error = unsafe { element.copy_action_names(NonNull::from(&mut raw)) };
-    let Some(raw) = NonNull::new(raw as *mut CFArray) else {
+    let Some(raw) = NonNull::new(raw.cast_mut()) else {
         return Vec::new();
     };
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
+    // pointer, which the `CFRetained` now releases.
     let array = unsafe { CFRetained::from_raw(raw) };
     if error != AXError::Success {
         return Vec::new();
     }
-    let array: &CFArray<CFType> =
-        unsafe { &*(&*array as *const CFArray as *const CFArray<CFType>) };
+    // SAFETY: `CFArray<T>` is a typed view of the same object for every `T`, and AX array
+    // attributes hold CFTypes; the view lives no longer than the array it borrows.
+    let array: &CFArray<CFType> = unsafe { &*(&raw const *array).cast::<CFArray<CFType>>() };
     array
         .to_vec()
         .into_iter()
-        .filter_map(|v| v.downcast_ref::<CFString>().map(|s| s.to_string()))
+        .filter_map(|v| v.downcast_ref::<CFString>().map(ToString::to_string))
         .collect()
 }
 
 /// Whatever is on screen at a global point, any app's or the system's.
-pub fn on_screen_at(at: (f64, f64)) -> Option<(i32, Element)> {
+pub(crate) fn on_screen_at(at: (f64, f64)) -> Option<(i32, Element)> {
     let mut raw: *const AXUIElement = std::ptr::null();
+    // SAFETY: `AXUIElementCreateSystemWide` takes no arguments and returns an owned element.
     let system = unsafe { AXUIElement::new_system_wide() };
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into
+    // it, and the coordinates are plain numbers.
     let error = unsafe {
-        system.copy_element_at_position(at.0 as f32, at.1 as f32, NonNull::from(&mut raw))
+        system.copy_element_at_position(
+            super::ffi::coord(at.0),
+            super::ffi::coord(at.1),
+            NonNull::from(&mut raw),
+        )
     };
-    let raw = NonNull::new(raw as *mut AXUIElement)?;
+    let raw = NonNull::new(raw.cast_mut())?;
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
+    // pointer, which the `CFRetained` now releases.
     let element = unsafe { CFRetained::from_raw(raw) };
     if error != AXError::Success {
         return None;

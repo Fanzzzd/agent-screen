@@ -16,9 +16,11 @@ use std::ptr::NonNull;
 /// The top-level `AXWindow` for `target`: `window_element(target)` itself, or
 /// when `target` is a modal sheet (`NSWindow.beginSheet`), the parent
 /// `AXWindow` the sheet is attached to (#205).
-pub fn host_window_element(target: WindowTarget) -> Option<Element> {
+pub(crate) fn host_window_element(target: WindowTarget) -> Option<Element> {
     let mut el = window_or_sheet(target)?;
     for _ in 0..16 {
+        // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores the
+        // value on it.
         unsafe { el.set_messaging_timeout(0.1) };
         if pid_of(&el) == Some(target.pid)
             && string_attribute(&el, "AXRole").as_deref() == Some("AXWindow")
@@ -33,7 +35,7 @@ pub fn host_window_element(target: WindowTarget) -> Option<Element> {
 
 /// Top-level `AXWindow` target for `target`, resolving an attached `AXSheet`
 /// to its parent host window and falling back to `target`.
-pub fn host_window_target(target: WindowTarget) -> WindowTarget {
+pub(crate) fn host_window_target(target: WindowTarget) -> WindowTarget {
     host_window_element(target)
         .and_then(|w| window_id(&w))
         .map(|window_id| WindowTarget {
@@ -44,14 +46,16 @@ pub fn host_window_target(target: WindowTarget) -> WindowTarget {
 }
 
 /// Whether `target` is minimized or in native macOS full-screen mode.
-pub fn is_minimized_or_fullscreen(target: WindowTarget) -> bool {
+pub(crate) fn is_minimized_or_fullscreen(target: WindowTarget) -> bool {
     let Some(w) = window_element(target) else {
         return false;
     };
+    // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on
+    // it.
     unsafe { w.set_messaging_timeout(0.1) };
     let flag = |name: &str| {
         attribute(&w, name)
-            .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+            .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
             .unwrap_or(false)
     };
     flag("AXMinimized")
@@ -61,19 +65,21 @@ pub fn is_minimized_or_fullscreen(target: WindowTarget) -> bool {
 
 /// Whether a window says it is its app's main window, None when the app
 /// doesn't answer within 0.15 s.
-pub fn is_main(target: WindowTarget) -> Option<bool> {
+pub(crate) fn is_main(target: WindowTarget) -> Option<bool> {
     let window = host_window_element(target)?;
+    // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the
+    // value on it.
     unsafe { window.set_messaging_timeout(0.15) };
-    attribute(&window, "AXMain").and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+    attribute(&window, "AXMain").and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
 }
 
-pub fn make_main(target: WindowTarget) -> bool {
+pub(crate) fn make_main(target: WindowTarget) -> bool {
     host_window_element(target).is_some_and(|w| set_attribute(&w, "AXMain", CFBoolean::new(true)))
 }
 
 /// As `make_main`, but re-checks `allowed()` after host window resolution and
 /// App Turn acquisition immediately before writing `AXMain`.
-pub fn make_main_if(target: WindowTarget, allowed: impl FnOnce() -> bool) -> bool {
+pub(crate) fn make_main_if(target: WindowTarget, allowed: impl FnOnce() -> bool) -> bool {
     host_window_element(target).is_some_and(|w| {
         set_attribute_result_if(&w, "AXMain", CFBoolean::new(true), allowed) == Some(Action::Done)
     })
@@ -82,6 +88,8 @@ pub fn make_main_if(target: WindowTarget, allowed: impl FnOnce() -> bool) -> boo
 fn point_value(value: &CFType) -> Option<CGPoint> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut point = CGPoint::default();
+    // SAFETY: the AXValue holds a `CGPoint`, and the out-pointer is a live local of the matching
+    // struct, so the call writes only that many bytes.
     unsafe {
         value.value(
             AXValueType::CGPoint,
@@ -94,6 +102,8 @@ fn point_value(value: &CFType) -> Option<CGPoint> {
 pub(super) fn size_value(value: &CFType) -> Option<CGSize> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut size = CGSize::default();
+    // SAFETY: the AXValue holds a `CGSize`, and the out-pointer is a live local of the matching
+    // struct, so the call writes only that many bytes.
     unsafe {
         value.value(
             AXValueType::CGSize,
@@ -110,17 +120,19 @@ pub(super) fn frame_from(position: &CFType, size: &CFType) -> Option<Rect> {
 }
 
 /// Global frame of an element, top-left origin.
-pub fn frame(element: &AXUIElement) -> Option<Rect> {
+pub(crate) fn frame(element: &AXUIElement) -> Option<Rect> {
     let position = attribute(element, "AXPosition")?;
     let size = attribute(element, "AXSize")?;
     frame_from(&position, &size)
 }
 
 pub(super) fn ax_value<T>(kind: AXValueType, value: &T) -> Option<CFRetained<AXValue>> {
+    // SAFETY: `value` is a live reference to the struct that `kind` describes, and `AXValueCreate`
+    // copies it.
     unsafe { AXValue::new(kind, NonNull::from(value).cast::<c_void>()) }
 }
 
-pub fn set_position(element: &AXUIElement, x: f64, y: f64) -> bool {
+pub(crate) fn set_position(element: &AXUIElement, x: f64, y: f64) -> bool {
     ax_value(AXValueType::CGPoint, &CGPoint::new(x, y))
         .is_some_and(|v| set_attribute(element, "AXPosition", &v))
 }
@@ -135,7 +147,7 @@ pub(super) fn set_position_if(
     set_attribute_if(element, "AXPosition", &v, allowed)
 }
 
-pub fn set_size(element: &AXUIElement, width: f64, height: f64) -> bool {
+pub(crate) fn set_size(element: &AXUIElement, width: f64, height: f64) -> bool {
     ax_value(AXValueType::CGSize, &CGSize::new(width, height))
         .is_some_and(|v| set_attribute(element, "AXSize", &v))
 }
@@ -154,14 +166,14 @@ pub(super) fn set_size_if(
 
 /// The AX element of a window, matched by window id.
 /// Unhide an app, whatever its activation policy, without activating it.
-pub fn show_app(pid: i32) {
+pub(crate) fn show_app(pid: i32) {
     set_attribute(&application(pid), "AXHidden", CFBoolean::new(false));
 }
 
 /// Like `show_app`, re-checking `still_valid()` before and after waiting for
 /// the App Turn so an ended display or Takeover never writes `AXHidden` past
 /// cancellation.
-pub fn show_app_if(pid: i32, still_valid: impl Fn() -> bool) -> Option<bool> {
+pub(crate) fn show_app_if(pid: i32, still_valid: impl Fn() -> bool) -> Option<bool> {
     set_attribute_if(
         &application(pid),
         "AXHidden",
@@ -171,10 +183,10 @@ pub fn show_app_if(pid: i32, still_valid: impl Fn() -> bool) -> Option<bool> {
 }
 
 /// Whether a window is an ordinary one, not a panel, dialog or borderless
-/// list: its Accessibility subrole is AXStandardWindow.
+/// list: its Accessibility subrole is `AXStandardWindow`.
 /// Asked on the input thread before a click: a busy app gets 0.15 s, as in
 /// `on_title_bar`, not the usual 1 s.
-pub fn is_standard_window(target: WindowTarget) -> bool {
+pub(crate) fn is_standard_window(target: WindowTarget) -> bool {
     window_is_standard(target) == Some(true)
 }
 
@@ -182,13 +194,17 @@ pub fn is_standard_window(target: WindowTarget) -> bool {
 /// or missing window (`None`) from a confirmed non-standard subrole
 /// (`Some(false)`) so focus checks never treat an AX timeout on a user-opened
 /// Cmd+N window as a confirmed modal dialog.
-pub fn window_is_standard(target: WindowTarget) -> Option<bool> {
+pub(crate) fn window_is_standard(target: WindowTarget) -> Option<bool> {
     let app = application(target.pid);
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
+    // on it.
     unsafe { app.set_messaging_timeout(0.15) };
     let windows = try_elements_attribute(&app, "AXWindows").ok()?;
     let w = windows
         .into_iter()
         .find(|w| window_id(w) == Some(target.window_id))?;
+    // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on
+    // it.
     unsafe { w.set_messaging_timeout(0.15) };
     match try_string_attribute(&w, "AXSubrole") {
         Ok(Some(subrole)) => Some(subrole == "AXStandardWindow"),
@@ -199,24 +215,28 @@ pub fn window_is_standard(target: WindowTarget) -> Option<bool> {
 }
 
 /// A window as [`windows_quick`] lists it.
-pub struct QuickWindow {
+pub(crate) struct QuickWindow {
     pub id: u32,
     pub frame: Option<Rect>,
-    /// Its role reads AXWindow.
+    /// Its role reads `AXWindow`.
     pub described: bool,
 }
 
 /// App `pid`'s windows with their numbers, or None while the app doesn't
 /// answer within 0.15 s, as one whose main thread is busy. A window whose
 /// number it doesn't give is left out.
-pub fn windows_quick(pid: i32) -> Option<Vec<super::QuickWindow>> {
+pub(crate) fn windows_quick(pid: i32) -> Option<Vec<QuickWindow>> {
     let app = application(pid);
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
+    // on it.
     unsafe { app.set_messaging_timeout(0.15) };
     let windows = try_elements_attribute(&app, "AXWindows").ok()?;
     Some(
         windows
             .into_iter()
             .filter_map(|w| {
+                // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores
+                // the value on it.
                 unsafe { w.set_messaging_timeout(0.15) };
                 Some(QuickWindow {
                     id: window_id(&w)?,
@@ -228,7 +248,7 @@ pub fn windows_quick(pid: i32) -> Option<Vec<super::QuickWindow>> {
     )
 }
 
-pub fn window_element(target: WindowTarget) -> Option<Element> {
+pub(crate) fn window_element(target: WindowTarget) -> Option<Element> {
     elements_attribute(&application(target.pid), "AXWindows")
         .into_iter()
         .find(|w| window_id(w) == Some(target.window_id))
@@ -237,7 +257,7 @@ pub fn window_element(target: WindowTarget) -> Option<Element> {
 /// The window's element, or for one the app doesn't list, as a file panel
 /// a browser shows as a sheet of one of its windows, the sheet or window
 /// at its center. For reading and typing into it, not for moving it.
-pub fn window_or_sheet(target: WindowTarget) -> Option<Element> {
+pub(crate) fn window_or_sheet(target: WindowTarget) -> Option<Element> {
     window_element(target).or_else(|| sheet_element(target))
 }
 
@@ -248,14 +268,18 @@ fn sheet_element(target: WindowTarget) -> Option<Element> {
         .bounds;
     let (x, y) = bounds.mid();
     let mut raw: *const AXUIElement = std::ptr::null();
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into
+    // it, and the coordinates are plain numbers.
     let error = unsafe {
         application(target.pid).copy_element_at_position(
-            x as f32,
-            y as f32,
+            super::ffi::coord(x),
+            super::ffi::coord(y),
             NonNull::from(&mut raw),
         )
     };
-    let raw = NonNull::new(raw as *mut AXUIElement)?;
+    let raw = NonNull::new(raw.cast_mut())?;
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
+    // pointer, which the `CFRetained` now releases.
     let mut element = unsafe { CFRetained::from_raw(raw) };
     if error != AXError::Success {
         return None;
@@ -270,20 +294,25 @@ fn sheet_element(target: WindowTarget) -> Option<Element> {
 }
 
 /// The window an element is in.
-pub fn window_of(element: &AXUIElement) -> Option<u32> {
+pub(crate) fn window_of(element: &AXUIElement) -> Option<u32> {
     window_id(&*element_attribute(element, "AXWindow")?)
 }
 
 /// Validate a retained number before a scoped read or action. Partial
 /// snapshots cannot infer that an unvisited element disappeared.
-pub fn in_window(element: &AXUIElement, target: WindowTarget, allow_menu: bool) -> bool {
+pub(crate) fn in_window(element: &AXUIElement, target: WindowTarget, allow_menu: bool) -> bool {
     belongs(element, target, allow_menu) == Some(true)
 }
 
 /// Whether `element` is in the window, or None when the app didn't answer
 /// within the messaging timeout, as a busy app doesn't.
-pub fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: bool) -> Option<bool> {
+pub(crate) fn belongs(
+    element: &AXUIElement,
+    target: WindowTarget,
+    allow_menu: bool,
+) -> Option<bool> {
     let mut pid = 0;
+    // SAFETY: `pid` is a live local, so the out-pointer is valid; AX writes it only on success.
     if unsafe { element.pid(NonNull::from(&mut pid)) } != AXError::Success
         || (pid != target.pid && !crate::mac::cg::is_remote_view_service(pid))
     {
@@ -294,7 +323,10 @@ pub fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: bool) ->
         Err(AXError::CannotComplete) => return None,
         Err(_) => return Some(false),
     };
-    let Some(role) = values[0].downcast_ref::<CFString>().map(|r| r.to_string()) else {
+    let Some(role) = values[0]
+        .downcast_ref::<CFString>()
+        .map(ToString::to_string)
+    else {
         return Some(false);
     };
     if allow_menu
@@ -308,10 +340,14 @@ pub fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: bool) ->
     };
     let owner_window = values[1]
         .downcast_ref::<AXUIElement>()
+        // SAFETY: `w` is a live reference, so the pointer is non-null and valid; `retain` takes
+        // its own reference.
         .map(|w| unsafe { CFRetained::retain(NonNull::from(w)) });
     if owner_window.is_some_and(|owner| owner == window) {
         return Some(true);
     }
+    // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes
+    // its own reference.
     let element = unsafe { CFRetained::retain(NonNull::from(element)) };
     // Some web elements expose only AXParent. Both must name this live window.
     Some(agent_screen_model::tree::within(element, &window, |e| {
@@ -323,15 +359,17 @@ pub fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: bool) ->
 /// window, where a drag moves the window: near its top, with no control,
 /// text or web content there. Toolkits name that background differently,
 /// such as the window itself, a toolbar, a tab strip background inside a
-/// toolbar, or SwiftUI's hosting view. WindowServer moves a window for real
+/// toolbar, or `SwiftUI`'s hosting view. WindowServer moves a window for real
 /// mouse drags only, so drags made for an agent, or through the Viewer, move
 /// it through here.
-pub fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -> bool {
+pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -> bool {
     // Unified toolbars are up to 52 pt tall.
     if at.1 - bounds.y > 52.0 {
         return false;
     }
     let app = application(target.pid);
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
+    // on it.
     unsafe { app.set_messaging_timeout(0.15) };
     let Some(mut element) = element_at_in(&app, at) else {
         return false;
@@ -339,6 +377,8 @@ pub fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -> bool 
     let mut saw_tab_group = false;
     let mut saw_toolbar = false;
     for _ in 0..12 {
+        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores
+        // the value on it.
         unsafe { element.set_messaging_timeout(0.15) };
         match string_attribute(&element, "AXRole").as_deref() {
             Some("AXWindow") => {
@@ -383,21 +423,23 @@ fn has_title_bar(window: &AXUIElement) -> bool {
 
 /// Fit the window inside `bounds` with a 40 pt margin, centered.
 /// Minimize a window: what's left when it can't go where it belongs.
-pub fn minimize(target: WindowTarget) -> bool {
+pub(crate) fn minimize(target: WindowTarget) -> bool {
     window_element(target).is_some_and(|w| set_minimized(&w, true))
 }
 
 /// Whether a window element is minimized to the Dock.
-pub fn is_minimized(window: &AXUIElement) -> bool {
+pub(crate) fn is_minimized(window: &AXUIElement) -> bool {
+    // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the
+    // value on it.
     unsafe { window.set_messaging_timeout(0.25) };
     attribute(window, "AXMinimized")
-        .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
         .unwrap_or(false)
 }
 
 /// The windows Accessibility lists for `pid`, by id, and whether each is
 /// minimized. Blocking.
-pub fn windows_minimized(pid: i32) -> Vec<(u32, bool)> {
+pub(crate) fn windows_minimized(pid: i32) -> Vec<(u32, bool)> {
     elements_attribute(&application(pid), "AXWindows")
         .iter()
         .filter_map(|w| window_id(w).map(|id| (id, is_minimized(w))))
@@ -407,7 +449,7 @@ pub fn windows_minimized(pid: i32) -> Vec<(u32, bool)> {
 /// Minimized state for each window id in `wanted` that Accessibility lists
 /// for `pid`, reading `AXWindows` once and querying `AXMinimized` only for
 /// the first matching element of each requested id.
-pub fn windows_minimized_for(
+pub(crate) fn windows_minimized_for(
     pid: i32,
     wanted: &std::collections::HashSet<u32>,
 ) -> std::collections::HashMap<u32, bool> {
@@ -443,14 +485,14 @@ pub(super) fn collect_minimized_for<T>(
 }
 
 /// Minimize a window element, or bring it back from the Dock.
-pub fn set_minimized(window: &AXUIElement, minimized: bool) -> bool {
+pub(crate) fn set_minimized(window: &AXUIElement, minimized: bool) -> bool {
     set_attribute(window, "AXMinimized", CFBoolean::new(minimized))
 }
 
 /// Like `set_minimized`, returning `None` if `still_valid()` turns false before
 /// or while waiting for the App Turn so no `AXMinimized` write fires past
 /// cancellation.
-pub fn set_minimized_if(
+pub(crate) fn set_minimized_if(
     window: &AXUIElement,
     minimized: bool,
     still_valid: impl Fn() -> bool,
@@ -466,7 +508,7 @@ pub fn set_minimized_if(
 /// Press the window's close button. The app may still keep it open, for
 /// example to ask about unsaved changes.
 /// Whether the window shows a sheet, such as one asking whether to save.
-pub fn has_sheet(target: WindowTarget) -> bool {
+pub(crate) fn has_sheet(target: WindowTarget) -> bool {
     window_element(target).is_some_and(|window| {
         elements_attribute(&window, "AXChildren")
             .iter()
@@ -474,7 +516,7 @@ pub fn has_sheet(target: WindowTarget) -> bool {
     })
 }
 
-pub fn close(target: WindowTarget) -> Result<(), MoveError> {
+pub(crate) fn close(target: WindowTarget) -> Result<(), MoveError> {
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     let button = element_attribute(&window, "AXCloseButton").ok_or(MoveError::Rejected)?;
     if perform(&button, "AXPress") {
@@ -484,8 +526,8 @@ pub fn close(target: WindowTarget) -> Result<(), MoveError> {
     }
 }
 
-/// The file a window shows, from its AXDocument URL, with symlinks resolved.
-pub fn document_path(window: &AXUIElement) -> Option<std::path::PathBuf> {
+/// The file a window shows, from its `AXDocument` URL, with symlinks resolved.
+pub(crate) fn document_path(window: &AXUIElement) -> Option<std::path::PathBuf> {
     string_attribute(window, "AXDocument")
         .and_then(|url| file_url_path(&url))
         .and_then(|p| std::fs::canonicalize(p).ok())

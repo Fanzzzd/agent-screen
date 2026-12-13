@@ -1,6 +1,6 @@
 use super::ffi::{application, element_attribute, elements_attribute, string_attribute};
 use super::focus::{
-    FocusedElementOwner, ResetOnDrop, resolve_focused_window_or_sheet,
+    AttachedSheet, FocusedElementOwner, ResetOnDrop, resolve_focused_window_or_sheet,
     strict_enclosing_window_id_walk, strict_owner_walk,
 };
 use super::menus::{Cancel, cancel_walk, collect_new_window_entries, shortcut};
@@ -154,28 +154,48 @@ mod batch_tests {
         // When AXFocusedWindow names host 10, but AXFocusedUIElement lives in
         // sheet 99, the sheet ID wins instead of being hidden by host 10.
         assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Window(99), Some(10), None),
+            resolve_focused_window_or_sheet(
+                FocusedElementOwner::Window(99),
+                Some(10),
+                AttachedSheet::None
+            ),
             Some(99)
         );
         // When AXFocusedUIElement sits in an unreadable sheet (or AX errored),
         // never fall back to host 10.
         assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Unresolved, Some(10), None),
+            resolve_focused_window_or_sheet(
+                FocusedElementOwner::Unresolved,
+                Some(10),
+                AttachedSheet::None
+            ),
             None
         );
         // When no AXFocusedUIElement exists, an attached sheet on the focused
         // window still takes precedence over the host window.
         assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), Some(Some(99))),
+            resolve_focused_window_or_sheet(
+                FocusedElementOwner::Absent,
+                Some(10),
+                AttachedSheet::Sheet(Some(99))
+            ),
             Some(99)
         );
         assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), Some(None)),
+            resolve_focused_window_or_sheet(
+                FocusedElementOwner::Absent,
+                Some(10),
+                AttachedSheet::Sheet(None)
+            ),
             None
         );
         // With no focused element and no attached sheet, return the focused window.
         assert_eq!(
-            resolve_focused_window_or_sheet(FocusedElementOwner::Absent, Some(10), None),
+            resolve_focused_window_or_sheet(
+                FocusedElementOwner::Absent,
+                Some(10),
+                AttachedSheet::None
+            ),
             Some(10)
         );
     }
