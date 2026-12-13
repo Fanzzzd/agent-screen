@@ -67,6 +67,8 @@ Fixes #123
 
 CI checks the title on every pull request. The branch's commit messages become the squash commit's body, so write them in the same form. The maintainer may tidy the message when merging.
 
+From a fork, keep **Allow edits by maintainers** checked on your pull request. When a small fix is all that stands between it and a merge, the maintainer may push it to your branch, and the pull request still merges as yours. Only you can set the box, and GitHub offers it only on a fork in your personal account, so open the pull request from a personal fork rather than an organization's. See [Allowing changes to a pull request branch created from a fork](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/allowing-changes-to-a-pull-request-branch-created-from-a-fork).
+
 The pull request template asks what changed and why, how you checked it, and whether it has a changeset. For a bug fix, show the repro failing before the fix and passing after it, with the command and the end of its output. Name the e2e scripts you ran.
 
 ### Before and after

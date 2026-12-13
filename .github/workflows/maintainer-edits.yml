@@ -1,0 +1,56 @@
+# When a pull request from a fork doesn't allow edits by maintainers,
+# this asks its author, once, to tick the box. With it on, the
+# maintainer can push small fixes to the contributor's branch and the
+# pull request still merges as theirs. Only the author can set it, and
+# GitHub offers it only on forks owned by a person; CONTRIBUTING.md,
+# Commits and pull requests, says what to do from an organization's fork.
+name: Maintainer edits
+
+# pull_request_target runs this file from the base branch with a token
+# that can write. The job reads only the event's fields and posts a
+# comment through gh: it never checks out or runs the pull request's code.
+on:  # zizmor: ignore[dangerous-triggers] comments through gh; never checks out or runs the pull request's code
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  ask:
+    if: >-
+      github.event.pull_request.head.repo.full_name != github.repository &&
+      github.event.pull_request.maintainer_can_modify == false &&
+      !endsWith(github.event.pull_request.user.login, '[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask the author to allow edits by maintainers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+          marker='<!-- maintainer-edits -->'
+          # A reopened pull request keeps its comments: ask only once.
+          asked="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq "[.[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"$marker\")))] | length" \
+            | awk '{ n += $1 } END { print n + 0 }')"
+          if ((asked > 0)); then
+            echo "Already asked on #$PR_NUMBER."
+            exit 0
+          fi
+          body="$(mktemp)"
+          cat > "$body" <<MSG
+          $marker
+          Thanks for the pull request, @$AUTHOR!
+
+          Could you tick **Allow edits by maintainers** in the sidebar of this pull request? Then, if a small fix is all that stands between it and a merge, the maintainer can push it to your branch, and the pull request still merges as yours.
+
+          If your fork belongs to an organization, GitHub doesn't offer the box. Open the pull request from a fork in your personal account instead.
+
+          How to tick it: [Allowing changes to a pull request branch created from a fork](https://docs.github.com/en/pull-requests/how-tos/work-with-forks/allowing-changes-to-a-pull-request-branch-created-from-a-fork).
+          MSG
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@"$body" > /dev/null
+          echo "Asked @$AUTHOR on #$PR_NUMBER."
