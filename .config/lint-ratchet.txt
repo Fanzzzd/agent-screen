@@ -1646,7 +1646,7 @@
 8 clippy::redundant_closure_for_method_calls apps/macos/src/mac/display/policy.rs
 2 clippy::redundant_closure_for_method_calls apps/macos/src/mac/display/unmirror.rs
 5 clippy::redundant_closure_for_method_calls apps/macos/src/mac/hang.rs
-3 clippy::redundant_closure_for_method_calls apps/macos/src/mac/ime/idle.rs
+1 clippy::redundant_closure_for_method_calls apps/macos/src/mac/ime/idle.rs
 11 clippy::redundant_closure_for_method_calls apps/macos/src/mac/input/forwarder.rs
 7 clippy::redundant_closure_for_method_calls apps/macos/src/mac/input/probe.rs
 2 clippy::redundant_closure_for_method_calls apps/macos/src/mac/input/routing.rs
@@ -2546,8 +2546,8 @@
 7 unreachable_pub apps/macos/src/mac/real_input/direct.rs
 2 unreachable_pub apps/macos/src/mac/real_input/gestures.rs
 1 unreachable_pub apps/macos/src/mac/real_input/menu.rs
-54 unreachable_pub apps/macos/src/mac/real_input/mod.rs
-18 unreachable_pub apps/macos/src/mac/real_input/observer.rs
+53 unreachable_pub apps/macos/src/mac/real_input/mod.rs
+17 unreachable_pub apps/macos/src/mac/real_input/observer.rs
 8 unreachable_pub apps/macos/src/mac/real_input/restore.rs
 3 unreachable_pub apps/macos/src/mac/recording/lifecycle.rs
 14 unreachable_pub apps/macos/src/mac/recording/mod.rs

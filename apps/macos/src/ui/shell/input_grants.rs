@@ -2,6 +2,18 @@ use super::{DEBUG_TICK_OFF, Shell};
 use gpui::Context;
 use std::time::{Duration, Instant};
 
+/// What a grant opens on, read off the main thread: the user's event count,
+/// their saved front, then the tap's live check last (`Shell::snapshot_holds`).
+fn snapshot() -> (
+    crate::mac::real_input::Saved,
+    Option<crate::mac::real_input::ObserverToken>,
+    u64,
+) {
+    use crate::mac::real_input;
+    let seq = real_input::user_input_seq();
+    (real_input::save(), real_input::observer_token(), seq)
+}
+
 impl Shell {
     /// In Auto or YOLO, open a grant for the requests that wait, once the
     /// mode's rule allows: in Auto when the hands are At Rest, in YOLO once
@@ -60,19 +72,13 @@ impl Shell {
                 .await;
             let decision = autonomy::decide(mode, Crossing::RealInput, Subject::default(), &hands);
             let saved = match decision {
-                // The tap's live check runs last, off the main thread: a
-                // grant opens only while it still vouches for the observer.
-                Decision::Go => Some(
-                    cx.background_executor()
-                        .spawn(async { (real_input::save(), real_input::observer_token()) })
-                        .await,
-                ),
+                Decision::Go => Some(cx.background_executor().spawn(async { snapshot() }).await),
                 _ => None,
             };
             let _ = this.update(cx, |shell, cx| {
                 shell.mode_opening = false;
                 let sample_ms = agent_screen_model::user_activity::WAITING_SAMPLE_MS;
-                let Some((saved, observed)) = saved else {
+                let Some((saved, observed, seq)) = saved else {
                     let wait = match decision {
                         Decision::WaitHands(busy) => Some(ModeWait::Hands(busy)),
                         _ => None,
@@ -107,10 +113,7 @@ impl Shell {
                     shell.relook_mode(sample_ms, cx);
                     return;
                 }
-                // The observer may have gone during those reads, or its
-                // tap was off in WindowServer: no glow, no real input.
-                if observed.is_none() || real_input::vouched_observer_token() != observed {
-                    shell.mode_blocked(Blocker::Observer, cx);
+                if !shell.snapshot_holds(observed, seq, cx) {
                     return;
                 }
                 // Armed hold first: without it no grant opens.
@@ -149,6 +152,39 @@ impl Shell {
 
     /// A blocker stopped the mode's attempt: report it, and try again once
     /// its retry time has passed.
+    /// Whether a grant may open on the snapshot taken off the main thread:
+    /// the live check's `observed` token and the user's event count `seq`
+    /// when the front was saved. If not, wait or look again.
+    fn snapshot_holds(
+        &mut self,
+        observed: Option<crate::mac::real_input::ObserverToken>,
+        seq: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::mac::real_input;
+        use agent_screen_model::tap_health::{Snapshot, snapshot_holds};
+        match snapshot_holds(
+            observed.as_ref(),
+            real_input::vouched_observer_token().as_ref(),
+            seq,
+            real_input::user_input_seq(),
+        ) {
+            Snapshot::Holds => true,
+            // The observer may have gone during those reads, or its tap
+            // was off in WindowServer: no glow, no real input.
+            Snapshot::Unwatched => {
+                self.mode_blocked(agent_screen_model::autonomy::Blocker::Observer, cx);
+                false
+            }
+            // The saved front may no longer be the user's: save it again.
+            Snapshot::Touched => {
+                log::info!("autonomy: the user touched while the front was saved");
+                self.relook_mode(agent_screen_model::user_activity::WAITING_SAMPLE_MS, cx);
+                false
+            }
+        }
+    }
+
     pub(super) fn mode_blocked(
         &mut self,
         blocker: agent_screen_model::autonomy::Blocker,

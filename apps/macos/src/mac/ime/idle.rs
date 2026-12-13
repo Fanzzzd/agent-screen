@@ -83,17 +83,32 @@ fn untapped_hid_idle() -> f64 {
 
 /// Compute the user's pre-post idle duration BEFORE a Keyboard Borrow key's
 /// final lock-free Stop / user-touch check so acquiring `POSTED` and reading
-/// CoreGraphics idle counters never run AFTER Stop was already checked.
+/// CoreGraphics idle counters never run AFTER Stop was already checked. Judged
+/// as `user_idle` judges, so a user event the tap missed since its last check
+/// isn't stored as idle time.
 pub(super) fn prepare_post_idle() -> f64 {
-    let history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-    let raw = raw_hid_idle();
-    let now = Instant::now();
     let untapped = untapped_hid_idle();
-    match crate::mac::real_input::cached_observer_tapped_idle(raw) {
-        Some(tapped) => tapped.min(untapped),
+    let history = POSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    idle_with(&history).min(untapped)
+}
+
+/// The user's idle seconds from the observer and the HID timer, with
+/// `history` locked so no post lands between reading the timer and the
+/// posts' ages, which are measured from the same instant.
+fn idle_with(history: &PostedHistory) -> f64 {
+    let now = Instant::now();
+    let raw = raw_hid_idle();
+    let (posts, n) = history.snapshot(now);
+    let posts = &posts[..n];
+    match crate::mac::real_input::observer_tapped_idle(raw) {
+        Some((tapped, check_age)) => {
+            agent_screen_model::tap_health::idle_since_check(tapped, check_age, raw, posts)
+        }
         None => {
-            let (posts, n) = history.snapshot(now);
-            resolve_user_idle(raw, None, &posts[..n]).min(untapped)
+            let seen = crate::mac::real_input::observer_user_idle();
+            resolve_user_idle(raw, seen, posts)
         }
     }
 }
@@ -120,21 +135,9 @@ pub fn note_posted() {
 /// `POSTED` when the observer isn't watching yet, or no recent check off
 /// the main thread vouches for its tap; the user's events it saw still count.
 pub fn user_idle() -> f64 {
-    let raw = raw_hid_idle();
     let untapped = untapped_hid_idle();
-    if let Some((tapped, check_age)) = crate::mac::real_input::observer_tapped_idle(raw) {
-        let history = POSTED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (posts, n) = history.snapshot(Instant::now());
-        let idle =
-            agent_screen_model::tap_health::idle_since_check(tapped, check_age, raw, &posts[..n]);
-        return idle.min(untapped);
-    }
-    let history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-    let raw = raw_hid_idle();
-    let now = Instant::now();
-    let (posts, n) = history.snapshot(now);
-    let seen = crate::mac::real_input::observer_user_idle();
-    resolve_user_idle(raw, seen, &posts[..n]).min(untapped)
+    let history = POSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    idle_with(&history).min(untapped)
 }

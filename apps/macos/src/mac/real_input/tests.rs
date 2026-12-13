@@ -115,6 +115,12 @@ fn observer_lifecycle_preserves_early_events_and_invalidates_tokens_across_outag
     // stalled tap thread processes `TapDisabledByTimeout`.
     assert_eq!(observer_token_with(&obs, || true), Some(tok5));
     assert_eq!(observer_token_with(&obs, || false), None);
+    // ... and ends the span there, so every cached check of it is void
+    // before the tap's thread hears of the disable.
+    assert!(!obs.watching());
+    assert_eq!(obs.token(), None);
+    let prep = obs.begin_enable();
+    assert!(obs.publish_enabled(prep, true, 3_900_000));
 
     // Disable + recovery occurring during `tap_enabled()` changes the
     // epoch and must return None rather than a stale token.
@@ -125,6 +131,60 @@ fn observer_lifecycle_preserves_early_events_and_invalidates_tokens_across_outag
         true
     });
     assert_eq!(tok_raced, None);
+
+    // A check that found the old span's tap off and finishes after a
+    // recovery leaves the new span alone.
+    let recovered = obs.token().expect("watching after recovery");
+    let stale = observer_token_with(&obs, || {
+        obs.disable();
+        let prep = obs.begin_enable();
+        assert!(obs.publish_enabled(prep, true, 4_100_000));
+        false
+    });
+    assert_eq!(stale, None);
+    assert!(obs.watching());
+    assert_ne!(obs.token(), Some(recovered));
+    let live = obs.token().expect("the recovered span stays");
+    assert_eq!(observer_token_with(&obs, || true), Some(live));
+}
+
+#[test]
+fn overlapping_checks_in_either_order_never_trust_a_tap_found_off() {
+    use agent_screen_model::tap_health::{Check, Health};
+    let obs = ObserverState::new();
+    let health = std::sync::Mutex::new(Health::new());
+    let prep = obs.begin_enable();
+    assert!(obs.publish_enabled(prep, true, 1_000_000));
+    let tok = obs.token().expect("watching");
+
+    // Check 1 begins first but finds the tap off last; check 2 said
+    // enabled in between. Check 1's answer is dropped as older, yet the
+    // span it ended voids check 2's.
+    health.lock().unwrap().record(
+        2,
+        Some(Check {
+            token: tok,
+            at_us: 1_100_000,
+        }),
+    );
+    assert_eq!(observer_token_with(&obs, || false), None);
+    health.lock().unwrap().record(1, None);
+    assert_eq!(vouched_check(&obs, &health, 1_200_000), None);
+
+    // The other order: the "off" answer lands first and stays.
+    let prep = obs.begin_enable();
+    assert!(obs.publish_enabled(prep, true, 2_000_000));
+    let tok = obs.token().expect("watching again");
+    assert_eq!(observer_token_with(&obs, || false), None);
+    health.lock().unwrap().record(4, None);
+    health.lock().unwrap().record(
+        3,
+        Some(Check {
+            token: tok,
+            at_us: 2_000_000,
+        }),
+    );
+    assert_eq!(vouched_check(&obs, &health, 2_100_000), None);
 }
 
 #[test]

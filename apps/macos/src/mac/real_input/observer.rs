@@ -122,6 +122,21 @@ impl ObserverState {
             .is_ok()
     }
 
+    /// Mark the observer disabled for `token`'s span only: a live check that
+    /// found the tap off says so before the tap's thread hears of it, and a
+    /// check that finishes after a recovery leaves the new span alone. True
+    /// when it ended the span.
+    pub(super) fn disable_span(&self, token: ObserverToken) -> bool {
+        self.state
+            .compare_exchange(
+                token.0,
+                (token.0 & !1).wrapping_add(2),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
     /// Mark the observer disabled and advance its epoch.
     pub(super) fn disable(&self) {
         let _ = self
@@ -303,6 +318,11 @@ pub(super) fn observer_token_with(
 ) -> Option<ObserverToken> {
     let before = state.token()?;
     if !tap_enabled() {
+        // WindowServer turned the tap off: end the span now rather than
+        // when the tap's thread hears of it, as its own disable would.
+        if state.disable_span(before) {
+            observer_ended_by_check();
+        }
         return None;
     }
     let after = state.token()?;
@@ -328,13 +348,6 @@ pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<(f64, f64)> {
     let tapped = OBSERVER.tapped_idle_at(raw_hid_secs, now)?;
     let age = std::time::Duration::from_micros(now.saturating_sub(check.at_us));
     Some((tapped, age.as_secs_f64()))
-}
-
-/// Lock-free variant of `observer_tapped_idle` (no `CGEventTapIsEnabled` IPC)
-/// used by `ime::note_posted` right before `CGEvent::post` so key posting
-/// never inserts a live tap IPC after `send_keys`'s final touch check.
-pub fn cached_observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
-    OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
 }
 
 pub(super) fn observed_idle(watching: bool, last_us: u64, now_us: u64) -> Option<f64> {
@@ -369,6 +382,17 @@ fn notify_user_took_input() {
 
 fn observer_disabled() {
     OBSERVER.disable();
+    end_armed_grant();
+}
+
+/// A live check ended the observer's span: as a tap disable does, it ends
+/// an armed grant.
+fn observer_ended_by_check() {
+    log::warn!("input queue: the observer's tap was off in WindowServer");
+    end_armed_grant();
+}
+
+fn end_armed_grant() {
     if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
         notify_user_took_input();
     }

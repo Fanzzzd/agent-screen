@@ -13,9 +13,9 @@ mod observer;
 mod restore;
 pub use menu::pick_menu_item;
 pub use observer::{
-    ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
-    note_user_input, note_user_touch, observer_enabled, observer_tapped_idle, observer_token,
-    recover_observer, user_event_at, user_input_seq, watch, watching,
+    ObserverToken, debug_down, debug_is_down, debug_observer_timeout, note_user_input,
+    note_user_touch, observer_enabled, observer_tapped_idle, observer_token, recover_observer,
+    user_event_at, user_input_seq, watch, watching,
 };
 
 pub use buttons::{
