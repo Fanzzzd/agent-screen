@@ -32,16 +32,11 @@ pub(super) async fn report_context(
             .collect();
         (ids, labels)
     });
-    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    let (automatic, consent, aerospace) = shell
-        .update(cx, |shell, _| {
-            (
-                shell.reports.automatic,
-                shell.reports.consent,
-                shell.aerospace_running(),
-            )
-        })
-        .map_err(|e| ControlError::failed(e.to_string()))?;
+    let crate::control::ui_bridge::ReportContextSnapshot {
+        automatic,
+        consent,
+        aerospace,
+    } = crate::control::ui_bridge::report_context(cx)?;
     let (titles, log, (name, who)) = cx
         .background_executor()
         .spawn(async move {
@@ -106,10 +101,7 @@ pub(super) async fn file_report(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value
         Some("relay") => Via::Relay,
         _ => Via::Form,
     };
-    let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
-    let filed = shell
-        .update(cx, |shell, cx| shell.file_report(filing, via, cx))
-        .map_err(|e| ControlError::failed(e.to_string()))?;
+    let filed = crate::control::ui_bridge::file_report(filing, via, cx)?;
     Ok(match filed {
         Filed::Off => json!({ "status": "off" }),
         Filed::Send => json!({ "status": "send" }),
@@ -137,9 +129,7 @@ pub(super) async fn reset_permissions(
             "resetPermissions needs the user's confirmation",
         )),
         SocketReset::Ask => {
-            if let Some(shell) = crate::ui::shell::current() {
-                let _ = shell.update(cx, |shell, cx| shell.ask_reset_in_settings(cx));
-            }
+            crate::control::ui_bridge::ask_reset_in_settings(cx);
             Ok(json!({ "status": "confirm" }))
         }
         SocketReset::Run => {
@@ -164,10 +154,8 @@ pub(super) fn agent_ready(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, Cont
     // in the UI's language.
     let client = p
         .string("client")
-        .unwrap_or_else(|| crate::ui::shell::UNNAMED_CLIENT.into());
-    if let Some(shell) = crate::ui::shell::current() {
-        let _ = shell.update(cx, |shell, cx| shell.agent_ready(client, cx));
-    }
+        .unwrap_or_else(|| crate::control::ui_bridge::UNNAMED_CLIENT.into());
+    crate::control::ui_bridge::agent_ready(client, cx);
     Ok(json!({}))
 }
 

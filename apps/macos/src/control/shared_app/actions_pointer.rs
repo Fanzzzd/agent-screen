@@ -385,8 +385,7 @@ impl Watcher {
         cx: &AsyncApp,
     ) -> Self {
         let count_hold = crate::control::agent::hold_change_counting(id);
-        let display =
-            crate::ui::stream::global().and_then(|s| s.read_with(cx, |s, _| s.latest(id)));
+        let display = crate::control::ui_bridge::stream_latest(id, cx);
         let pressed = ax::Sendable(pressed.get().clone());
         let page = off(cx, move || beside::page(target, pressed.get())).await;
         Watcher {

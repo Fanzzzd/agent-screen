@@ -315,7 +315,5 @@ async fn borrow_wait(mode: autonomy::Mode, cx: &mut AsyncApp) -> bool {
 /// Show the Red Glow as the facts now call for, at once. Whether every
 /// user screen shows it; false without a UI.
 pub(crate) fn sync_glow(cx: &mut AsyncApp) -> bool {
-    crate::ui::shell::current()
-        .and_then(|shell| shell.update(cx, |shell, cx| shell.sync_glow(cx)).ok())
-        .unwrap_or(false)
+    crate::control::ui_bridge::sync_glow(cx)
 }

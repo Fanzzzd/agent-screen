@@ -44,6 +44,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/control/server/**", &[]),
     ("apps/macos/src/control/shared_app/**", &[AgentInput]),
     ("apps/macos/src/control/turn/**", &[WindowAccess, Windows]),
+    ("apps/macos/src/control/ui_bridge.rs", &[]),
     ("apps/macos/src/control/values/**", &[Elements]),
     ("apps/macos/src/mac/mod.rs", &[]),
     ("apps/macos/src/mac/activity.rs", &[Autonomy]),

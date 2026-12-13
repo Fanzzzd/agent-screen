@@ -2,8 +2,58 @@ use crate::input::{Outcome, RUNNING, YOU_ACTED, finish_sign, open_sign, script_n
 use crate::screen::{finish_sighting, start_sighting};
 use crate::{bundle_debug, manifest, prebuild_tools, sign_step};
 use anyhow::{Context, Result};
+use std::io::Write;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicIsize, Ordering};
+
+/// Write one formatted line to stdout for E2E harness output without tripping
+/// workspace-wide `clippy::print_stdout`.
+pub fn write_stdout_line(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stdout(), "{args}").ok();
+}
+
+/// Write formatted text (no trailing newline) to stdout for E2E harness output.
+pub fn write_stdout(args: std::fmt::Arguments<'_>) {
+    let mut out = std::io::stdout();
+    let _ = out.write_fmt(args).ok();
+    let _ = out.flush().ok();
+}
+
+/// Write one formatted line to stderr for E2E harness output without tripping
+/// workspace-wide `clippy::print_stderr`.
+pub fn write_stderr_line(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{args}").ok();
+}
+
+/// Print a line to stdout from an E2E harness binary.
+#[macro_export]
+macro_rules! e2e_println {
+    () => {
+        $crate::write_stdout_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stdout_line(format_args!($($arg)*))
+    };
+}
+
+/// Print to stdout without a trailing newline from an E2E harness binary.
+#[macro_export]
+macro_rules! e2e_print {
+    ($($arg:tt)*) => {
+        $crate::write_stdout(format_args!($($arg)*))
+    };
+}
+
+/// Print a line to stderr from an E2E harness binary.
+#[macro_export]
+macro_rules! e2e_eprintln {
+    () => {
+        $crate::write_stderr_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stderr_line(format_args!($($arg)*))
+    };
+}
 
 static FAILURES: AtomicIsize = AtomicIsize::new(0);
 pub(super) static PASSES: AtomicIsize = AtomicIsize::new(0);

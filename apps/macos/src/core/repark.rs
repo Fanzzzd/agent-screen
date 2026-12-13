@@ -228,7 +228,7 @@ impl Core {
                             let ser = d.record_serial(wid)?;
                             Some((owner_id, d.lifetime, ser, d.handing_over_serial(wid)))
                         });
-                        let reopen_token = crate::control::agent::reopened_token(*target);
+                        let reopen_token = super::hooks::reopened_token(*target);
                         let from = raw_windows
                             .iter()
                             .find(|w| w.target == *target)
@@ -299,7 +299,7 @@ impl Core {
                                                 )
                                             })
                                             && guard.reopen_token.is_none_or(|t| {
-                                                crate::control::agent::reopened_can_return(
+                                                super::hooks::reopened_can_return(
                                                     target, t,
                                                 )
                                             })

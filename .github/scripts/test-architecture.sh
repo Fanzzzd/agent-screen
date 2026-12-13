@@ -79,4 +79,13 @@ printf '1 mac->ui apps/macos/src/mac/c.rs\n' > "$tmp/base.txt"
 printf '1 mac->ui apps/macos/src/mac/c.rs\n1 mac->ui apps/macos/src/mac/d.rs\n' > "$tmp/r.txt"
 expect "adding an entry against the base fails" fail run --base-ratchet "$tmp/base.txt"
 
+: > "$tmp/r.txt"
+mkdir -p "$src/control/agent" "$src/control/debug"
+printf 'fn d() { crate::ui::shell::current(); }\n' > "$src/control/debug/surfaces.rs"
+printf 'fn v() { crate::ui::shell::current(); }\n' > "$src/control/debug_visual.rs"
+expect "control/debug test harness may reach ui" pass run
+
+printf 'fn a() { crate::ui::shell::current(); }\n' > "$src/control/agent/mod.rs"
+expect "production control/agent naming ui fails" fail run
+
 exit "$failed"

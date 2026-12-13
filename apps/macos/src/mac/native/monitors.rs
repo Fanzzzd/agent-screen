@@ -281,6 +281,12 @@ pub fn watch_screens() {
     keep(observer);
 }
 
+static REOPEN_PID_ACTIVATED: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
+
+pub(crate) fn set_reopen_pid_activated_hook(hook: fn(i32)) {
+    REOPEN_PID_ACTIVATED.get_or_init(|| hook);
+}
+
 /// Count the system's front app changing, even for a moment, as when an
 /// app starts: each change takes key status from the windows Agent Screen
 /// focused in background apps, so input forwarders focus them again.
@@ -304,7 +310,9 @@ pub fn watch_activations() {
         let previous = crate::mac::input::front();
         crate::mac::input::note_activation(pid);
         if let Some(pid) = pid {
-            crate::control::agent::note_reopen_pid_activated(pid);
+            if let Some(hook) = REOPEN_PID_ACTIVATED.get() {
+                hook(pid);
+            }
             crate::mac::launch_front::activated(pid, bundle.as_deref(), previous);
             send(Native::Activated {
                 pid,

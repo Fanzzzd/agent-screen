@@ -109,7 +109,7 @@ thread_local! {
 /// The running shell, for debug control methods.
 /// The name kept for a client that didn't say its name. It is stored and
 /// logged as is; the UI shows it through `shown_client`.
-pub const UNNAMED_CLIENT: &str = "An agent";
+pub const UNNAMED_CLIENT: &str = crate::control::ui_bridge::UNNAMED_CLIENT;
 
 /// A client's name as the UI shows it, in the UI's language.
 pub fn shown_client(name: &str) -> String {

@@ -166,9 +166,9 @@ impl Core {
         cx: &mut Context<Self>,
     ) {
         use agent_screen_model::transit::{Dest, ReturnCause, dest};
-        let Some(shell) = crate::ui::shell::current() else {
+        if !super::hooks::ui_ready() {
             return;
-        };
+        }
         if targets.is_empty() {
             return;
         }
@@ -245,8 +245,7 @@ impl Core {
                             continue;
                         }
                         crate::transit::Sent::Home(back) => {
-                            let Ok(task) = shell
-                                .update(cx, |shell, cx| shell.send_home(target, to, Some(*back), cx))
+                            let Some(task) = super::hooks::send_home(target, to, Some(*back), cx)
                             else {
                                 let _ = this.update(cx, |core, _| {
                                     core.end_returning_handover(id, from_lifetime, window);
@@ -263,9 +262,8 @@ impl Core {
                         crate::transit::Sent::Failed => {}
                     }
                 }
-                let Ok(task) = shell.update(cx, |shell, cx| {
-                    shell.send_home_if_there(target, id, Some(given), cx)
-                }) else {
+                let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), cx)
+                else {
                     let _ = this.update(cx, |core, _| {
                         core.end_returning_handover(id, from_lifetime, window);
                     });
@@ -513,10 +511,9 @@ impl Core {
                     // A window that left the display meanwhile for no
                     // display at all goes back (#319). The Shell moves
                     // windows; it may be the caller, so after this update.
-                    if !on && let Some(shell) = crate::ui::shell::current() {
+                    if !on && super::hooks::ui_ready() {
                         cx.defer(move |cx| {
-                            let _ =
-                                shell.update(cx, |shell, cx| shell.put_back_stranded(display, cx));
+                            super::hooks::put_back_stranded(display, cx);
                         });
                     }
                 }
@@ -525,11 +522,11 @@ impl Core {
                 // replacement request cancels a stale deferred Hand Over (#414).
                 Effect::HandOver { display, target } => {
                     let req_seq = self.window_request_seq.get(&display).copied();
-                    if let Some(shell) = crate::ui::shell::current() {
+                    if super::hooks::ui_ready() {
                         cx.defer(move |cx| {
-                            let _ = shell.update(cx, |shell, cx| {
-                                shell.hand_over_with_seq(target, None, display, false, req_seq, cx)
-                            });
+                            super::hooks::hand_over_with_seq(
+                                target, None, display, false, req_seq, cx,
+                            );
                         });
                     }
                 }

@@ -100,8 +100,10 @@ FORBIDDEN: Dict[str, Set[str]] = {
     "state": RUNTIME,
     "try_once": RUNTIME,
     "transit": {"ui"},
-    # Runtime: the shared Core and the control socket serve the UI, never
-    # the other way round.
+    # Runtime: the shared Core and production control socket serve the UI,
+    # never the other way round. `control/debug` (ADR 0036 test-only UI
+    # inspection & preview hooks) sits above `ui` by design and is routed as
+    # its own module in `module_of`.
     "core": {"ui", "control"},
     "control": {"ui"},
 }
@@ -146,6 +148,8 @@ def grouped_heads(text: str, start: int) -> List[str]:
 
 def module_of(rel: str) -> str:
     inner = rel[len(APP_SRC) + 1 :]
+    if inner.startswith("control/debug/") or inner == "control/debug_visual.rs":
+        return "control/debug"
     head = inner.split("/", 1)[0]
     return head[:-3] if head.endswith(".rs") else head
 

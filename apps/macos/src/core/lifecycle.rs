@@ -337,8 +337,8 @@ impl Core {
             if let Some(forwarder) = self.forwarders.get(&id) {
                 forwarder.stop_agent(true);
             }
-            crate::control::agent::release_hold(id);
-            crate::control::agent::forget_display(id);
+            super::hooks::release_hold(id);
+            super::hooks::forget_display(id);
             stop_recording(id, cx);
             if !enters_review {
                 // Physical User Displays detach cleanly without Review Display,
@@ -363,18 +363,18 @@ impl Core {
             }
             self.kept_catches.retain(|(display, _)| *display != id);
             for (to, pids) in handed {
-                crate::control::agent::catch_again(cx.entity(), to, pids, cx);
+                super::hooks::catch_again(cx.entity(), to, pids, cx);
             }
             // A window it took on a visit goes back, and one a session
             // waits for goes on, instead of home (ADR 0030).
-            let moving = crate::control::turn::display_ended(self, id);
+            let moving = super::hooks::display_ended_turn(self, id);
             if !moving.is_empty() {
                 let core = cx.entity();
-                cx.spawn(async move |_, cx| crate::control::turn::kick(&core, cx))
+                cx.spawn(async move |_, cx| super::hooks::kick_turn(&core, cx))
                     .detach();
             }
             self.return_handovers(id, &moving, cx);
-            crate::control::turn::reconcile_ended_handovers(self, cx);
+            super::hooks::reconcile_ended_handovers(self, cx);
         }
         cx.notify();
         schedule_sweep(cx);
@@ -394,7 +394,7 @@ impl Core {
             forwarder.stop_agent(stop);
         }
         if stop {
-            crate::control::agent::release_hold(id);
+            super::hooks::release_hold(id);
         }
     }
 
@@ -472,7 +472,7 @@ impl Core {
         stop_recording(id, cx);
         // Here too, not only in `finished`: a call that was waiting as
         // the display ended may have kept one since. A Spare has none.
-        crate::control::agent::forget_display(id);
+        super::hooks::forget_display(id);
         // Asked now, while the display still has its session: the probe is
         // from before, and the user may have changed the side since.
         let old = self.old_side();
@@ -656,7 +656,7 @@ impl Core {
                 };
                 for w in closed {
                     log::info!("transit: window {w} closed or its app quit");
-                    crate::control::agent::forget_reopened(w);
+                    super::hooks::forget_reopened(w);
                     core.displays.forget_on(t, w);
                     core.displays.transit.leave(w);
                     cx.notify();

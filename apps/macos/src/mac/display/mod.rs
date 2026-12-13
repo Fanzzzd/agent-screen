@@ -33,6 +33,14 @@ use unmirror::{
 };
 pub use unmirror::{native_pixels, restore_mode};
 
+use std::sync::OnceLock;
+
+static PARK_FILLERS: OnceLock<fn(&[u32])> = OnceLock::new();
+
+pub(crate) fn set_park_fillers_hook(hook: fn(&[u32])) {
+    PARK_FILLERS.get_or_init(|| hook);
+}
+
 pub struct VirtualDisplay {
     pub id: u32,
     /// Keeps the display alive; macOS removes it when this is released.
@@ -640,7 +648,9 @@ fn park_owned(
             let unit = release_on_user(made, landed, before_screens);
             return Err(NotMade::OnUser { unit });
         }
-        crate::core::park_fillers(&ids);
+        if let Some(park) = PARK_FILLERS.get() {
+            park(&ids);
+        }
         if tuck_away_restoring(id, &ids, before, &arriving)
             && tucked(id, &ids, &arriving)
             && fillers

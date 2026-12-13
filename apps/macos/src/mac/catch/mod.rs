@@ -13,7 +13,13 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::new_window;
 use agent_screen_model::new_window::{ACTION_WINDOW, Listing, Role, Seen};
 use objc2_application_services::AXError;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+static REOPEN_USER_INPUT: OnceLock<fn(Towards)> = OnceLock::new();
+
+pub(crate) fn set_reopen_user_input_hook(hook: fn(Towards)) {
+    REOPEN_USER_INPUT.get_or_init(|| hook);
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -155,7 +161,9 @@ fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
 
 /// Note a click or key press of the user's outside Agent Screen.
 pub fn user_acted(towards: Towards) {
-    crate::control::agent::note_reopen_user_input(towards);
+    if let Some(hook) = REOPEN_USER_INPUT.get() {
+        hook(towards);
+    }
     let now = std::time::Instant::now();
     if matches!(towards, Towards::Window(..) | Towards::Unknown) {
         *lock(&LAST_FOCUS_PRESS) = Some(now);

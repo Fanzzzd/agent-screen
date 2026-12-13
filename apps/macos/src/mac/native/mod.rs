@@ -16,6 +16,7 @@ pub use appearance::{accent, debug_appearance, watch_colors};
 #[cfg(debug_assertions)]
 pub use appearance::{backing_scale, draws_dark, forced_appearance, set_appearance};
 pub use glow::{GlowProbe, GlowShown, glow_hold_breath, glow_probe, screen_names, show_glow};
+pub(crate) use monitors::set_reopen_pid_activated_hook;
 pub use monitors::{
     forget_screens, mouse_location, primary_height, report_mouse, screens, watch_activations,
     watch_mouse, watch_screens,

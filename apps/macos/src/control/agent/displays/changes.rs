@@ -93,17 +93,15 @@ pub(in crate::control::agent) fn watch_for_changes(
     id: DisplayId,
     cx: &mut AsyncApp,
 ) {
-    let Some(streams) = crate::ui::stream::global() else {
+    if !crate::control::ui_bridge::stream_available() {
         return;
-    };
+    }
     let size = core
         .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
         .unwrap_or(DEFAULT_SIZE);
     let px = change_pixels(size);
-    streams.update(cx, |s, cx| {
-        s.want(id, "agent-warm", 30, px, cx);
-        s.want(id, "agent", 30, px, cx);
-    });
+    crate::control::ui_bridge::stream_want(id, "agent-warm", 30, px, cx);
+    crate::control::ui_bridge::stream_want(id, "agent", 30, px, cx);
     let at = Instant::now();
     ACTION_BASE
         .lock()
@@ -117,7 +115,6 @@ pub(in crate::control::agent) fn watch_for_changes(
     // (for example, direct control-socket `click`): stop CPU luma scanning
     // after 2 s once no settle wait or in-flight press check holds counting,
     // while keeping `"agent-warm"` alive for 30 s.
-    let streams_weak = streams.downgrade();
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -135,7 +132,7 @@ pub(in crate::control::agent) fn watch_for_changes(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id);
-                    let _ = streams_weak.update(cx, |s, cx| s.want(id, "agent", 0, (0, 0), cx));
+                    crate::control::ui_bridge::stream_want(id, "agent", 0, (0, 0), cx);
                     break;
                 }
             }
@@ -204,15 +201,14 @@ pub(in crate::control::agent) fn safety_timer_step(
 /// Keep the display's capture stream warm for 30 s without holding `"agent"`
 /// CPU luma counting active between settles.
 fn keep_counting(id: DisplayId, cx: &mut AsyncApp) {
-    let Some(streams) = crate::ui::stream::global() else {
+    if !crate::control::ui_bridge::stream_available() {
         return;
-    };
+    }
     let wanted = Instant::now();
     AGENT_ACTIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, wanted);
-    let streams = streams.downgrade();
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor()
             .timer(Duration::from_secs(30))
@@ -221,25 +217,23 @@ fn keep_counting(id: DisplayId, cx: &mut AsyncApp) {
         if active.get(&id).copied() == Some(wanted) {
             active.remove(&id);
             drop(active);
-            let _ = streams.update(cx, |s, cx| s.want(id, "agent-warm", 0, (0, 0), cx));
+            crate::control::ui_bridge::stream_want(id, "agent-warm", 0, (0, 0), cx);
         }
     })
     .detach();
 }
 
 async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
-    let Some(streams) = crate::ui::stream::global() else {
+    if !crate::control::ui_bridge::stream_available() {
         cx.background_executor()
             .timer(Duration::from_millis(350))
             .await;
         return;
-    };
+    }
     let px = change_pixels(size);
-    let latest = streams.update(cx, |s, cx| {
-        s.want(id, "agent-warm", 30, px, cx);
-        s.want(id, "agent", 30, px, cx);
-        s.latest(id)
-    });
+    crate::control::ui_bridge::stream_want(id, "agent-warm", 30, px, cx);
+    crate::control::ui_bridge::stream_want(id, "agent", 30, px, cx);
+    let latest = crate::control::ui_bridge::stream_latest(id, cx);
     let hold = hold_change_counting(id);
     let start = Instant::now();
     // The stream has been counting since the action, so no change after it
@@ -286,7 +280,7 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
-        streams.update(cx, |s, cx| s.want(id, "agent", 0, (0, 0), cx));
+        crate::control::ui_bridge::stream_want(id, "agent", 0, (0, 0), cx);
     }
     keep_counting(id, cx);
 }

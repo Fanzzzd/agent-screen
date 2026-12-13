@@ -65,6 +65,143 @@ Usage:
   AgentScreen --version     print compiled package/build metadata (older-build fallback)
 ";
 
+/// Register downward callbacks at the composition root so `mac`, `core`, and
+/// production `control` never depend upward on higher layers (`ARCHITECTURE.md`).
+fn register_layer_hooks() {
+    mac::display::set_park_fillers_hook(core::park_fillers);
+    mac::catch::set_reopen_user_input_hook(control::agent::note_reopen_user_input);
+    mac::native::set_reopen_pid_activated_hook(control::agent::note_reopen_pid_activated);
+
+    core::hooks::set_control_hooks(core::hooks::ControlHooks {
+        release_hold: control::agent::release_hold,
+        forget_display: control::agent::forget_display,
+        catch_again: control::agent::catch_again,
+        display_ended_turn: control::turn::display_ended,
+        kick_turn: control::turn::kick,
+        reconcile_ended_handovers: control::turn::reconcile_ended_handovers,
+        forget_reopened: control::agent::forget_reopened,
+        reopened_token: control::agent::reopened_token,
+        reopened_can_return: control::agent::reopened_can_return,
+    });
+
+    core::hooks::set_ui_hooks(core::hooks::UiHooks {
+        is_ready: || ui::shell::current().is_some(),
+        send_home: |target, id, given, cx| {
+            ui::shell::current()?
+                .update(cx, |shell, cx| shell.send_home(target, id, given, cx))
+                .ok()
+        },
+        send_home_if_there: |target, id, given, cx| {
+            ui::shell::current()?
+                .update(cx, |shell, cx| {
+                    shell.send_home_if_there(target, id, given, cx)
+                })
+                .ok()
+        },
+        put_back_stranded: |display, cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) =
+                    shell.update(cx, |shell, cx| shell.put_back_stranded(display, cx))
+            {
+                log::debug!("put_back_stranded skipped: {error}");
+            }
+        },
+        hand_over_with_seq: |target, frame, display, gave, req_seq, cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, |shell, cx| {
+                    shell.hand_over_with_seq(target, frame, display, gave, req_seq, cx);
+                })
+            {
+                log::debug!("hand_over_with_seq skipped: {error}");
+            }
+        },
+    });
+
+    control::ui_bridge::set_ui_bridge(build_ui_bridge());
+}
+
+fn build_ui_bridge() -> control::ui_bridge::UiBridge {
+    control::ui_bridge::UiBridge {
+        agent_resumed: |id, why, cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, |shell, cx| shell.agent_resumed(id, why, cx))
+            {
+                log::debug!("agent_resumed skipped: {error}");
+            }
+        },
+        send_home: |target, id, given, cx| {
+            let shell = ui::shell::current()
+                .ok_or_else(|| control::server::ControlError::failed("no UI"))?;
+            shell
+                .update(cx, |shell, cx| shell.send_home(target, id, given, cx))
+                .map_err(|e| control::server::ControlError::failed(e.to_string()))
+        },
+        ui_available: || ui::shell::current().is_some(),
+        sync_glow: |cx| {
+            ui::shell::current()
+                .and_then(|shell| shell.update(cx, ui::shell::Shell::sync_glow).ok())
+                .unwrap_or(false)
+        },
+        capture_works: |cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, ui::shell::Shell::capture_works)
+            {
+                log::debug!("capture_works skipped: {error}");
+            }
+        },
+        setup_for_agent: |state, cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, |shell, cx| shell.setup_for_agent(state, cx))
+            {
+                log::debug!("setup_for_agent skipped: {error}");
+            }
+        },
+        report_context: |cx| {
+            let shell = ui::shell::current()
+                .ok_or_else(|| control::server::ControlError::failed("no UI"))?;
+            shell
+                .update(cx, |shell, _| control::ui_bridge::ReportContextSnapshot {
+                    automatic: shell.reports.automatic,
+                    consent: shell.reports.consent,
+                    aerospace: shell.aerospace_running(),
+                })
+                .map_err(|e| control::server::ControlError::failed(e.to_string()))
+        },
+        file_report: |filing, via, cx| {
+            let shell = ui::shell::current()
+                .ok_or_else(|| control::server::ControlError::failed("no UI"))?;
+            shell
+                .update(cx, |shell, cx| shell.file_report(filing, via, cx))
+                .map_err(|e| control::server::ControlError::failed(e.to_string()))
+        },
+        ask_reset_in_settings: |cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, ui::shell::Shell::ask_reset_in_settings)
+            {
+                log::debug!("ask_reset_in_settings skipped: {error}");
+            }
+        },
+        agent_ready: |client, cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, |shell, cx| shell.agent_ready(client, cx))
+            {
+                log::debug!("agent_ready skipped: {error}");
+            }
+        },
+        stream_available: || ui::stream::global().is_some(),
+        stream_want: |id, who, fps, px, cx| {
+            let Some(streams) = ui::stream::global() else {
+                return false;
+            };
+            streams.update(cx, |s, cx| s.want(id, who, fps, px, cx));
+            true
+        },
+        stream_latest: |id, cx| {
+            ui::stream::global().and_then(|s| s.read_with(cx, |s, _| s.latest(id)))
+        },
+    }
+}
+
 /// The arguments as text, with U+FFFD for bytes that aren't UTF-8:
 /// std::env::args panics on such an argument, before the CLI can say what
 /// is wrong with it.
@@ -398,6 +535,7 @@ fn main() {
         // the user through System Settings directly.
         mac::permissions::screen_recording_at_launch();
         mac::ax::set_global_timeout();
+        register_layer_hooks();
         let core = cx.new(|_| core::Core::new());
         core::watch_alerts(core.clone(), cx);
         core::watch_colorsync(core.clone(), cx);

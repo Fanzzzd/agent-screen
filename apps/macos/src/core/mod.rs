@@ -3,6 +3,7 @@
 
 mod autonomy;
 mod handover;
+pub(crate) mod hooks;
 mod lifecycle;
 mod phones;
 mod repark;

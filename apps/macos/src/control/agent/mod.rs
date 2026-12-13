@@ -433,19 +433,14 @@ async fn permitted(cx: &mut AsyncApp) -> Result<(), ControlError> {
             .await;
         if works {
             crate::mac::permissions::NEEDS_REOPEN.store(false, Ordering::Relaxed);
-            if let Some(shell) = crate::ui::shell::current() {
-                let _ = shell.update(cx, |shell, cx| shell.capture_works(cx));
-            }
+            crate::control::ui_bridge::capture_works(cx);
             reopen = false;
         }
     }
     if missing.is_empty() && !reopen {
         return Ok(());
     }
-    if let Some(shell) = crate::ui::shell::current() {
-        let state = (missing.clone(), reopen);
-        let _ = shell.update(cx, |shell, cx| shell.setup_for_agent(state, cx));
-    }
+    crate::control::ui_bridge::setup_for_agent((missing.clone(), reopen), cx);
     if missing.is_empty() {
         return Err(ControlError::with_code(
             "permission",

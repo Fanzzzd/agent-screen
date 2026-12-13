@@ -77,9 +77,7 @@ pub(super) fn resume_control(
                 id,
                 json!({ "action": "agentResumed", "signal": signal.tag(), "reason": why }),
             );
-            if let Some(shell) = crate::ui::shell::current() {
-                let _ = shell.update(cx, |shell, cx| shell.agent_resumed(id, why, cx));
-            }
+            crate::control::ui_bridge::agent_resumed(id, why, cx);
             Ok(json!({ "resumed": true, "signal": signal.tag() }))
         }
         Err(refused) => {
@@ -311,7 +309,9 @@ pub(super) async fn window_access(
                     ));
                 }
             };
-            let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
+            if !crate::control::ui_bridge::ui_available() {
+                return Err(ControlError::failed("no UI"));
+            }
             let mut returned = Vec::new();
             let mut stuck = Vec::new();
             // One at a time, each after the input queued before it.
@@ -334,11 +334,7 @@ pub(super) async fn window_access(
                     Err(e) if !all => return Err(ControlError::not_found(e)),
                     Err(_) => continue,
                 };
-                let task = shell
-                    .update(cx, |shell, cx| {
-                        shell.send_home(given.target, id, Some(given), cx)
-                    })
-                    .map_err(|e| ControlError::failed(e.to_string()))?;
+                let task = crate::control::ui_bridge::send_home(given.target, id, Some(given), cx)?;
                 if !task.await {
                     if !all {
                         return Err(ControlError::failed(format!(
