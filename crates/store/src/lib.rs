@@ -60,8 +60,8 @@ pub enum Scope {
 impl Scope {
     pub fn as_str(self) -> &'static str {
         match self {
-            Scope::Instance => "instance",
-            Scope::Machine => "machine",
+            Self::Instance => "instance",
+            Self::Machine => "machine",
         }
     }
 }
@@ -93,11 +93,11 @@ pub enum Health {
 impl Health {
     pub fn as_str(self) -> &'static str {
         match self {
-            Health::Missing => "missing",
-            Health::Ok => "ok",
-            Health::Recovered => "recovered",
-            Health::Volatile => "volatile",
-            Health::Unreadable => "unreadable",
+            Self::Missing => "missing",
+            Self::Ok => "ok",
+            Self::Recovered => "recovered",
+            Self::Volatile => "volatile",
+            Self::Unreadable => "unreadable",
         }
     }
 }
@@ -125,9 +125,9 @@ thread_local! {
 struct InJob;
 
 impl InJob {
-    fn enter() -> InJob {
+    fn enter() -> Self {
         IN_JOB.with(|f| f.set(true));
-        InJob
+        Self
     }
 }
 
@@ -156,12 +156,12 @@ impl Store {
     /// `dir`. Opens nothing yet, so it never fails. An instance named
     /// `default` is not the user's app: it has its own database, as it has
     /// its own socket.
-    pub fn open(dir: &Path, instance: Option<&str>) -> Store {
+    pub fn open(dir: &Path, instance: Option<&str>) -> Self {
         let name = match instance {
             Some(instance) => format!("state-{instance}.sqlite3"),
             None => "state.sqlite3".to_string(),
         };
-        Store {
+        Self {
             instance: Part::disk(Scope::Instance, dir, dir.join(name), instance),
             machine: Part::disk(Scope::Machine, dir, dir.join("machine.sqlite3"), instance),
             label: seal::instance_label(instance),
@@ -170,8 +170,8 @@ impl Store {
     }
 
     /// Databases in memory, for tests.
-    pub fn open_in_memory() -> Store {
-        Store {
+    pub fn open_in_memory() -> Self {
+        Self {
             instance: Part::memory(Scope::Instance),
             machine: Part::memory(Scope::Machine),
             label: "memory".into(),
@@ -250,13 +250,14 @@ impl Store {
             Some(seal) => sealer.check(&self.domain::<R>(), text.as_bytes(), &seal),
         };
         match why {
-            Check::Good => match R::decode(&text) {
-                Some(record) => Sealed::Good(record),
-                None => {
+            Check::Good => {
+                if let Some(record) = R::decode(&text) {
+                    Sealed::Good(record)
+                } else {
                     log::warn!("store: sealed {} can't be read", R::KEY);
                     Sealed::Missing
                 }
-            },
+            }
             why => Sealed::Rejected { why, raw: text },
         }
     }

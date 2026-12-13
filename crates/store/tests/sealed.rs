@@ -5,12 +5,13 @@
 
 use agent_screen_store::{Check, FileSealer, Record, Scope, Sealed, Sealer, Store};
 use rusqlite::Connection;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("as-sealed-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).expect("the scratch folder is created under the temp dir");
     dir
 }
 
@@ -21,7 +22,7 @@ impl Record for Grant {
     const KEY: &'static str = "grant";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        Some(Grant(text.into()))
+        Some(Self(text.into()))
     }
     fn encode(&self) -> String {
         self.0.clone()
@@ -29,7 +30,7 @@ impl Record for Grant {
 }
 
 fn db(dir: &std::path::Path) -> Connection {
-    Connection::open(dir.join("state-t.sqlite3")).unwrap()
+    Connection::open(dir.join("state-t.sqlite3")).expect("the test database opens")
 }
 
 fn row(dir: &std::path::Path) -> (String, Option<Vec<u8>>) {
@@ -39,7 +40,7 @@ fn row(dir: &std::path::Path) -> (String, Option<Vec<u8>>) {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .unwrap()
+        .expect("the grant row exists")
 }
 
 fn put_row(dir: &std::path::Path, value: &str, seal: Option<&[u8]>) {
@@ -49,7 +50,7 @@ fn put_row(dir: &std::path::Path, value: &str, seal: Option<&[u8]>) {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, seal = excluded.seal",
             rusqlite::params![value, seal],
         )
-        .unwrap();
+        .expect("the grant row is written");
 }
 
 fn rejected(why: Check, raw: &str) -> Sealed<Grant> {
@@ -78,13 +79,12 @@ fn a_sealed_record_round_trips_and_a_new_handle_reads_it() {
         Sealed::Good(Grant("auto".into()))
     );
     assert!(again.dump().scopes[0].rows.iter().any(|r| r.sealed));
-    use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(sealer.path())
         .unwrap()
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn a_hand_edited_value_is_forged() {
         store.get_sealed::<Grant>(&sealer),
         rejected(Check::Forged, "yolo")
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn a_row_without_a_seal_is_unsealed() {
     assert!(store.put_sealed(&Grant("auto".into()), &sealer));
     assert!(store.put(&Grant("auto".into())));
     assert_eq!(row(&dir).1, None);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn an_older_sealed_row_put_back_is_stale() {
         store.get_sealed::<Grant>(&sealer),
         rejected(Check::Stale, "auto")
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn a_taken_record_is_gone_and_never_good_again() {
         rejected(Check::Stale, "ticket")
     );
     assert_eq!(store.take_sealed::<Grant>(&sealer), Sealed::Missing);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A sealer of another alg over the same key file, as the Keychain's
@@ -201,7 +201,7 @@ fn a_seal_of_another_alg_is_rejected_both_ways() {
         store.get_sealed::<Grant>(&file),
         rejected(Check::Forged, "auto")
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn without_a_key_nothing_is_sealed_or_checked() {
     assert!(!store.put_sealed(&Grant("auto".into()), &keyless));
     assert_eq!(row(&dir).0, "ask");
     assert!(!keyless.retire("named:t/grant"));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn a_lost_key_forges_every_seal_and_instances_never_share_seals() {
         store.get_sealed::<Grant>(&sealer),
         rejected(Check::Forged, &value)
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A sealer whose key reads but whose counter can't be kept.
@@ -307,7 +307,7 @@ impl Record for Other {
     const KEY: &'static str = "other";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        Some(Other(text.into()))
+        Some(Self(text.into()))
     }
     fn encode(&self) -> String {
         self.0.clone()
@@ -362,7 +362,7 @@ fn retiring_a_sealed_record_removes_it_and_voids_every_copy() {
     let keyless = FileSealer::open(&blocked, Some("t"));
     assert!(!store.retire_sealed::<Grant>(&keyless));
     assert_eq!(grant_row(&dir), None);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

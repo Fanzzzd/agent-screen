@@ -73,34 +73,42 @@ impl Report {
 pub fn online() -> BTreeSet<String> {
     let mut ids = [0u32; 64];
     let mut count = 0u32;
-    unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &mut count) };
-    ids[..count as usize]
+    // SAFETY: `ids` holds 64 `u32`s, the capacity passed as `max`, and `count`
+    // is a valid `u32` out-parameter; both outlive the call.
+    unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
+    ids[..(count as usize).min(ids.len())]
         .iter()
         .filter_map(|&display| {
+            // SAFETY: takes a plain display ID; returns a +1 retained UUID or null.
             let id = unsafe { CGDisplayCreateUUIDFromDisplayID(display) };
             if id.is_null() {
                 return None;
             }
+            // SAFETY: `id` is non-null and owned by us (Create rule), so the
+            // wrapper takes over the one retain and releases it on drop.
             let id = unsafe { CFUUID::wrap_under_create_rule(id) };
-            let text = unsafe {
-                CFString::wrap_under_create_rule(CFUUIDCreateString(
-                    std::ptr::null(),
-                    id.as_concrete_TypeRef(),
-                ))
-            };
+            // SAFETY: `id` is a live CFUUID and a null allocator selects the
+            // default one; the result is a +1 retained CFString or null.
+            let text = unsafe { CFUUIDCreateString(std::ptr::null(), id.as_concrete_TypeRef()) };
+            if text.is_null() {
+                return None;
+            }
+            // SAFETY: `text` is non-null and owned by us (Create rule).
+            let text = unsafe { CFString::wrap_under_create_rule(text) };
             Some(text.to_string().to_ascii_uppercase())
         })
         .collect()
 }
 
-/// Unregister, giving up after `UNREGISTER_LIMIT`: SimpleDisplay saw the
+/// Unregister, giving up after `UNREGISTER_LIMIT`: `SimpleDisplay` saw the
 /// call hang for good in its authorization step. The call then keeps
 /// running on its thread until the helper exits.
 fn unregister(uuid: &str) -> Result<bool, String> {
     let (done, wait) = std::sync::mpsc::channel();
     let id = uuid.to_string();
     std::thread::spawn(move || {
-        let _ = done.send(unregister_now(&id));
+        // The receiver is gone once the wait timed out; nobody needs the answer.
+        done.send(unregister_now(&id)).ok();
     });
     wait.recv_timeout(UNREGISTER_LIMIT).map_err(|_| {
         format!(
@@ -112,20 +120,27 @@ fn unregister(uuid: &str) -> Result<bool, String> {
 
 fn unregister_now(uuid: &str) -> bool {
     let text = CFString::new(uuid);
+    // SAFETY: `text` is a live CFString and a null allocator selects the
+    // default one; the result is a +1 retained CFUUID or null.
     let id = unsafe { CFUUIDCreateFromString(std::ptr::null(), text.as_concrete_TypeRef()) };
     if id.is_null() {
         return false;
     }
+    // SAFETY: `id` is non-null and owned by us (Create rule).
     let id = unsafe { CFUUID::wrap_under_create_rule(id) };
+    // SAFETY: `kColorSyncDisplayDeviceClass` is a constant CFString exported by
+    // ColorSync, and `id` is a live CFUUID for the duration of the call.
     unsafe { ColorSyncUnregisterDevice(kColorSyncDisplayDeviceClass, id.as_concrete_TypeRef()) }
 }
 
 fn open_no_follow(path: &str, flags: i32, mode: u32) -> Result<File, String> {
     let c = CString::new(path).map_err(|e| e.to_string())?;
+    // SAFETY: `c` is a NUL-terminated C string that outlives the call.
     let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode) };
     if fd < 0 {
         return Err(format!("{path}: {}", std::io::Error::last_os_error()));
     }
+    // SAFETY: `fd` is a freshly opened, valid descriptor that nothing else owns.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -136,17 +151,24 @@ pub fn lock() -> Result<File, String> {
     if meta.uid() != 0 || !meta.is_file() {
         return Err(format!("{LOCK} isn't root's"));
     }
+    // SAFETY: `file` owns a valid open descriptor for the duration of the call.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(format!("lock: {}", std::io::Error::last_os_error()));
     }
     Ok(file)
 }
 
+/// The folder holding the registry.
+fn registry_dir() -> &'static Path {
+    Path::new(REGISTRY)
+        .parent()
+        .expect("REGISTRY is an absolute path with a parent folder")
+}
+
 /// The registry's folder and file must be root's and writable by no one
 /// else, and no link.
 fn check_paths() -> Result<(), String> {
-    let dir = Path::new(REGISTRY).parent().unwrap();
-    for path in [dir, Path::new(REGISTRY)] {
+    for path in [registry_dir(), Path::new(REGISTRY)] {
         let meta =
             std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
@@ -221,26 +243,25 @@ fn write_over(
     value
         .to_writer_binary(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let dir = Path::new(REGISTRY).parent().unwrap();
     let mut name = [0u8; 8];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut name))
         .map_err(|e| e.to_string())?;
-    let hex = name
+    let hex: String = name
         .iter()
-        .fold(String::with_capacity(name.len() * 2), |mut out, b| {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{b:02x}");
-            out
-        });
-    let temp = dir.join(format!(".agent-screen-{hex}"));
-    let temp = temp.to_str().unwrap().to_string();
+        .flat_map(|b| [b >> 4, b & 0xf])
+        .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
+        .collect();
+    let temp = format!("{}/.agent-screen-{hex}", registry_dir().display());
+    let mode = libc::mode_t::try_from(mode).map_err(|e| format!("mode {mode:o}: {e}"))?;
     let mut file = open_no_follow(&temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
     let result = (|| {
         file.write_all(&bytes).map_err(|e| e.to_string())?;
-        if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0
-            || unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0
-        {
+        let fd = file.as_raw_fd();
+        // SAFETY: `file` owns the valid open descriptor `fd` for both calls.
+        let owned = unsafe { libc::fchown(fd, uid, gid) } == 0;
+        // SAFETY: as above, `fd` is still open and owned by `file`.
+        if !owned || unsafe { libc::fchmod(fd, mode) } != 0 {
             return Err(format!("owner: {}", std::io::Error::last_os_error()));
         }
         file.sync_all().map_err(|e| e.to_string())?;
@@ -256,7 +277,8 @@ fn write_over(
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {
-        let _ = std::fs::remove_file(&temp);
+        // Best-effort cleanup: the write's own error is what gets reported.
+        std::fs::remove_file(&temp).ok();
     }
     result
 }

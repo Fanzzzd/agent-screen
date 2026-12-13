@@ -5,7 +5,7 @@ use crate::part::{prune_set_aside, quarantine, set_aside_exists};
 #[test]
 fn markers_match_without_case() {
     let dir = std::env::temp_dir().join(format!("as-store-icase-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("State-Work.sqlite3.corrupt-3.marker"), b"").unwrap();
     assert!(set_aside_exists(&dir.join("state-work.sqlite3")));
@@ -14,7 +14,7 @@ fn markers_match_without_case() {
     prune_set_aside(&dir.join("state-work.sqlite3"), 3);
     assert!(!dir.join("State-Work.sqlite3.corrupt-1").exists());
     assert!(dir.join("State-Work.sqlite3.corrupt-3.marker").exists());
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -51,7 +51,7 @@ fn health_reports_the_worst_database() {
 #[test]
 fn a_failed_set_aside_still_leaves_a_mark_and_the_earlier_copy() {
     let dir = std::env::temp_dir().join(format!("as-store-mark-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("state.sqlite3");
     std::fs::write(&path, b"garbage").unwrap();
@@ -82,7 +82,7 @@ fn a_failed_set_aside_still_leaves_a_mark_and_the_earlier_copy() {
         .collect();
     left.sort();
     assert_eq!(left, ["state.sqlite3.corrupt-42.marker"]);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

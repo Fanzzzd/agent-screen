@@ -128,7 +128,7 @@ fn import_legacy(conn: &Connection, legacy: &[Legacy], import: Import) -> rusqli
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or_else(now_ms, |d| d.as_millis() as i64);
+            .map_or_else(now_ms, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         let text = match serde_json::from_str::<Value>(&text) {
             Ok(list @ Value::Array(_)) if file.stamp => {
                 json!({ "savedMs": at, "displays": list }).to_string()
