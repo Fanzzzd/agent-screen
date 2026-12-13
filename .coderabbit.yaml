@@ -1,0 +1,71 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit allows this repo one review an hour. It reviews a pull
+# request's first push only; ask for later reviews with
+# `@coderabbitai review`.
+language: en-US
+
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    auto_incremental_review: false
+    drafts: false
+  path_filters:
+    - "!**/target/**"
+    - "!vendor/**"
+    - "!rust/**"
+    - "!bench/**"
+  path_instructions:
+    - path: "apps/macos/src/mac/**"
+      instructions: >-
+        Agent Screen never takes the user's pointer, keyboard or focus
+        (CLAUDE.md, Constraints). Agent input goes to the target process
+        through SkyLight (ADR 0001); flag any new cursor warp, app activation
+        or window raise on the user's screen unless it runs under the Input
+        Queue (ADR 0013), Keyboard Borrow (ADR 0008) or what the Autonomy Mode
+        permits (ADR 0025, ADR 0032).
+    - path: "apps/macos/src/{lifecycle.rs,core/lifecycle.rs,mac/display/**,control/agent/displays.rs,control/agent/displays/**,control/agent/user_display.rs,control/agent/takeover.rs,phone/**}"
+      instructions: >-
+        Displays are addressed by the handle create_display or use_display
+        returns, never bound to the connection (ADR 0002, ADR 0032, ADR 0033).
+        An ended display with windows becomes a Review Display, and a Takeover
+        ends only when the user hands control back or after a checked Done
+        Signal (ADR 0004, ADR 0027).
+    - path: "crates/model/**"
+      instructions: >-
+        Domain rules only: flag any macOS or OS call here. Every new or
+        changed rule needs a unit test in this crate.
+    - path: "crates/store/**"
+      instructions: >-
+        App state is a Record in the SQLite store (ADR 0035). Flag any new
+        JSON state file, path helper or hand-rolled lock outside the store.
+    - path: "{apps/macos/src/autonomy.rs,apps/macos/src/core/autonomy.rs,crates/model/src/autonomy/**,crates/store/src/seal.rs}"
+      instructions: >-
+        Settings that grant agents more (Autonomy Mode, Allow agents on your
+        screens, No restrictions) are sealed records (ADR 0036). Unsealed,
+        stale or forged rows must load as Ask, and no CLI or debug method
+        outside the e2e instance may write them.
+    - path: "apps/macos/src/ui/**"
+      instructions: >-
+        UI copy goes through t("English", "中文") or tf!(...) at the call
+        site, with both languages every time. Text sent to agents and log
+        lines stay English only.
+    - path: "{apps/macos/src/control/debug/**,apps/macos/src/control/mod.rs,crates/model/src/debug_gate.rs}"
+      instructions: >-
+        Test-only debug* control methods sit behind debug_methods(). Each new
+        method needs an entry in debug_gate::METHODS with its Reach, and each
+        new UI surface a debugShow entry (ADR 0036); an unlisted one answers
+        only on the e2e instance.
+
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      - files: "docs/adr/0001-*.md,docs/adr/0008-*.md,docs/adr/0013-*.md,docs/adr/0025-*.md"
+        applyTo: "apps/macos/src/mac/**"
+      - files: "docs/adr/0002-*.md,docs/adr/0004-*.md,docs/adr/0027-*.md,docs/adr/0032-*.md,docs/adr/0033-*.md"
+        applyTo: "apps/macos/src/lifecycle.rs,apps/macos/src/core/**,apps/macos/src/mac/display/**,apps/macos/src/control/agent/**,apps/macos/src/phone/**"
+      - files: "docs/adr/0035-*.md"
+        applyTo: "crates/store/**"
+      - files: "docs/adr/0036-*.md"
+        applyTo: "crates/store/src/seal.rs,crates/model/src/autonomy/**,crates/model/src/debug_gate.rs,apps/macos/src/autonomy.rs,apps/macos/src/control/debug/**"
