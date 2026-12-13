@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.53 (2026-12-13)
+
+### Fixes
+
+- When the display limit refuses an agent a new display, the agent now hears what holds the room and what frees it. Before, it heard only to keep working on a display it had, though it had none, and agents gave up and asked you to turn on access to your own screens. Now the refusal says how many displays other agents are using or are being made, that a display frees its room when its agent ends it with no window left on it, names each Review Display waiting for you, and tells the agent to try again in a few minutes. When Smooth Display Changes is not set up, it says how many displays would fit with it, so the agent can tell you the one step that raises the limit.
+- Agent Screen could freeze its menu bar, Viewer and cards for a fraction of a second while macOS was busy. Before, every few seconds the main thread asked WindowServer whether the input observer was still on, to tell whether you had left the mouse and keyboard alone long enough to tidy spare displays, and waited for the answer. Now a background thread asks a few times a second, and the tidy reads its last answer.
+- The Viewer no longer shows a thin line above its card. On macOS 26 a 1-pt line ran across the Viewer's whole window, 8 points above the card's top edge: gray in Dark Mode, light gray in Light Mode. Now only the card, its outline and its shadow show.
+- When `place_window`'s `timeout_seconds` ran out while the window was moving to your display, or had just arrived, the call answered `window_pending` as if the window were still with another session. Now it says the window is arriving, gives its `window_id`, and asks you to call `place_window` again with that `window_id` and your other arguments in a few seconds, also when you asked by app name. That call returns once the window is yours and applies any frame you asked for, or puts you back in line if the move failed.
+
 ## 0.1.52 (2026-12-13)
 
 ### Features
