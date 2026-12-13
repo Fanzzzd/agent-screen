@@ -181,7 +181,7 @@ fn write_direct(line: &str) {
     if debug_switch()
         && let Some(path) = debug_file_path()
     {
-        DebugFile::new(path).write(line.as_bytes());
+        DebugFile::new(path).write_once(line.as_bytes());
     }
 }
 
@@ -274,10 +274,34 @@ impl DebugFile {
         self.file.as_mut()
     }
 
+    /// Writes `buf`, a batch, to the file the path names now: a log
+    /// deleted, or moved and replaced, since the last batch gets a new
+    /// file before this batch, not after it went to the old one.
     fn write(&mut self, buf: &[u8]) {
+        if !self.names_open_file() {
+            self.file = None;
+        }
         if let Some(file) = self.open() {
             file.write_all(buf).ok();
         }
+    }
+
+    /// Whether the path still names the open file, true with none open.
+    fn names_open_file(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Some(file) = &self.file else { return true };
+        match (file.metadata(), std::fs::metadata(&self.path)) {
+            (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+            _ => false,
+        }
+    }
+
+    /// One write on the calling thread, as during a panic or after one,
+    /// rotated as a batch is: an app that lives on after a panic off the
+    /// main thread writes every line this way.
+    fn write_once(mut self, buf: &[u8]) {
+        self.write(buf);
+        self.rotate_if_full();
     }
 
     /// Sizes the open file, not the path: a log deleted or moved while the
@@ -465,10 +489,50 @@ mod logger_tests {
         tee.write_all(b"before\n").unwrap();
         tee.flush().unwrap();
         std::fs::remove_file(&path).unwrap();
-        tee.flush().unwrap();
         tee.write_all(b"after\n").unwrap();
         tee.flush().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn debug_file_follows_a_log_moved_and_replaced() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-screen-logger-{}-replaced-file",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.join("app.log");
+        let mut tee = Tee {
+            out: Vec::new(),
+            file: Some(DebugFile::with_limit(path.clone(), 1024)),
+        };
+        tee.write_all(b"before\n").unwrap();
+        tee.flush().unwrap();
+        let moved = dir.join("moved.log");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        tee.write_all(b"after\n").unwrap();
+        tee.flush().unwrap();
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "before\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn direct_writes_rotate_the_debug_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-screen-logger-{}-direct-file",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.join("app.log");
+        for line in ["first line here\n", "second\n", "third\n"] {
+            DebugFile::with_limit(path.clone(), 16).write_once(line.as_bytes());
+        }
+        let old = std::fs::read_to_string(path.with_extension("old")).unwrap();
+        assert_eq!(old, "first line here\nsecond\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
         std::fs::remove_dir_all(&dir).ok();
     }
 
