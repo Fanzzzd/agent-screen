@@ -6,59 +6,9 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// A tag with its quoted attributes, and one attribute in it: name, then an optional quoted or bare value.
-const TAG = /<[A-Za-z][^\s/>]*(?:[^>"']|"[^"]*"|'[^']*')*>/g;
-const ATTRIBUTE = /(\s+)([^\s"'>/=]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+)))?/g;
-// Attributes that hold one URL, and the srcset family that holds a list of them.
-const URL_ATTRIBUTES = /^(src|href|poster|content|data-[\w-]+)$/i;
-const SRCSET_ATTRIBUTES = /^(srcset|imagesrcset)$/i;
-// A versioned asset: the whole path, so /styles.css never matches /styles.css.map.
-const ASSET_PATH = /^(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)$/;
-
-// Calls rewrite(name, value) for each attribute of each tag, with the value as written (entities kept).
-// A string it returns replaces the value, written in double quotes; null keeps the attribute as it was.
-// Text between tags, a blog post's escaped code included, is never touched.
-export function rewriteAttributes(html, rewrite) {
-  return html.replace(TAG, (tag) => {
-    const name = /^<[^\s/>]*/.exec(tag)[0];
-    const rest = tag.slice(name.length).replace(ATTRIBUTE, (all, space, attr, eq, double, single, bare) => {
-      if (eq === undefined) return all;
-      const next = rewrite(attr, double ?? single ?? bare);
-      return next == null ? all : `${space}${attr}${eq}"${next.replace(/"/g, "&quot;")}"`;
-    });
-    return name + rest;
-  });
-}
-
-// Maps each URL of a srcset value through fn and keeps the descriptors (1x, 640w), commas and spacing.
-// As the HTML standard reads it: a URL runs to the next whitespace, a comma at its end ends the
-// candidate, and otherwise its descriptors run to the next comma. Commas inside a URL stay in it.
-export function mapSrcset(value, fn) {
-  let out = "";
-  let i = 0;
-  while (i < value.length) {
-    const gap = /^[\s,]*/.exec(value.slice(i))[0];
-    out += gap;
-    i += gap.length;
-    if (i >= value.length) break;
-    const run = /^\S+/.exec(value.slice(i))[0];
-    i += run.length;
-    const commas = /,*$/.exec(run)[0];
-    out += fn(run.slice(0, run.length - commas.length)) + commas;
-    if (commas) continue;
-    const descriptors = /^[^,]*/.exec(value.slice(i))[0];
-    out += descriptors;
-    i += descriptors.length;
-  }
-  return out;
-}
-
-// The URL with ?v= set when it names a versioned asset on this site, as a path or as https://agentscreen.app/...
-function versionUrl(url, versionOf) {
-  const m = /^(\s*)(https:\/\/agentscreen\.app)?(\/[^?#\s]*)(\?[^#]*)?(#.*)?$/s.exec(url);
-  if (!m || !ASSET_PATH.test(m[3])) return url;
-  return `${m[1]}${m[2] ?? ""}${m[3]}${withVersion(m[4], versionOf(m[3]))}${m[5] ?? ""}`;
-}
+// An asset path counts only when the URL ends right after it or goes on with a query or fragment,
+// so /styles.css never matches /styles.css.map. The query stops before any #fragment, which stays as it was.
+const ASSET_URL = /(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)(?=$|["'?#\s>])(\?[^"'\s>#]*)?/g;
 
 // Sets v= in the query, in place when it is there, appended otherwise, and keeps every other parameter.
 export function withVersion(query, version) {
@@ -77,20 +27,8 @@ export function withVersion(query, version) {
 }
 
 // Rewrites every asset URL in one HTML string; versionOf(path) gives the hash for a path such as /styles.css.
-// URLs count in URL attributes, in each srcset candidate, and as https://agentscreen.app strings in JSON-LD.
 export function versionUrls(html, versionOf) {
-  const attributes = rewriteAttributes(html, (name, value) => {
-    if (SRCSET_ATTRIBUTES.test(name)) {
-      const next = mapSrcset(value, (url) => versionUrl(url, versionOf));
-      return next === value ? null : next;
-    }
-    if (!URL_ATTRIBUTES.test(name)) return null;
-    const next = versionUrl(value, versionOf);
-    return next === value ? null : next;
-  });
-  return attributes.replace(/(<script type="application\/ld\+json">)([\s\S]*?)(<\/script>)/g, (all, open, json, close) =>
-    open + json.replace(/"(https:\/\/agentscreen\.app\/[^"\s]*)"/g, (_, url) => `"${versionUrl(url, versionOf)}"`) + close,
-  );
+  return html.replace(ASSET_URL, (_, path, query) => `${path}${withVersion(query, versionOf(path))}`);
 }
 
 function collectHtml(dir, out = []) {

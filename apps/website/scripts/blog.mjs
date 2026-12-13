@@ -525,15 +525,21 @@ export function updateLlms(text, posts) {
 export function build(srcDir, pubDir) {
   const posts = loadPosts(srcDir);
   const hashes = new Map();
-  const versionOf = (path) => {
+  // The same ?v= hashes version-media.mjs writes, so its --check agrees with this one.
+  const versionOf = (rel) => (path) => {
     if (!hashes.has(path)) {
-      const bytes = readFileSync(join(pubDir, path.slice(1)));
+      let bytes;
+      try {
+        bytes = readFileSync(join(pubDir, path.slice(1)));
+      } catch {
+        throw new Error(`${rel} names ${path}, which is not in public/. Add the file, or link another site's URL without that path.`);
+      }
       hashes.set(path, createHash("sha256").update(bytes).digest("hex").slice(0, 10));
     }
     return hashes.get(path);
   };
   const files = new Map();
-  const html = (rel, text) => files.set(rel, versionUrls(text, versionOf));
+  const html = (rel, text) => files.set(rel, versionUrls(text, versionOf(rel)));
   html("blog/index.html", renderIndex(posts));
   for (const post of posts) html(`blog/${post.slug}/index.html`, renderPost(post));
   files.set("blog/rss.xml", renderRss(posts));

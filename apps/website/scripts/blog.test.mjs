@@ -17,7 +17,6 @@ import {
   writtenDate,
 } from "./blog.mjs";
 import { updateLlmsTxt } from "./set-release-version.mjs";
-import { mapSrcset, versionUrls } from "./version-media.mjs";
 import worker from "../src/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -265,7 +264,7 @@ function trickyBlog() {
   const src = mkdtempSync(join(tmpdir(), "blog-tricky-"));
   writeFileSync(
     join(src, "new-post.md"),
-    '---\ntitle: "Costs $& more ## not a heading"\ndescription: "Uses $1 and ## Install too"\npublished: 2026-03-01\n---\n![Output of `ls`](/og.png)\n\n[rel](other/) [abs](https://e.com/) [frag](#x) [ext](https://e.com/media/photo.png)\n\n```\n<link href="/styles.css">\n```\n\n<p><a href = "#setup">s</a> <img src=\'/og.png\' alt=""> <a href=rel/>r</a></p>\n',
+    '---\ntitle: "Costs $& more ## not a heading"\ndescription: "Uses $1 and ## Install too"\npublished: 2026-03-01\n---\n![Output of `ls`](/og.png)\n\n[rel](other/) [abs](https://e.com/) [frag](#x)\n\n```\n<link href="/styles.css">\n```\n\n<p><a href = "#setup">s</a> <img src=\'/og.png\' alt=""> <a href=rel/>r</a></p>\n',
   );
   writeFileSync(
     join(src, "old-post.md"),
@@ -296,9 +295,8 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   assert.ok(!rss.includes("<p>") && !rss.includes("&lt;p&gt;"));
   const xmllint = spawnSync("xmllint", ["--noout", "-"], { input: rss });
   if (!xmllint.error) assert.equal(xmllint.status, 0, String(xmllint.stderr));
-  // Another site's /media/ URL and a path in code keep no ?v=.
+  // A path written in code keeps no ?v=.
   const page = readFileSync(join(pub, "blog/new-post/index.html"), "utf8");
-  assert.ok(page.includes('href="https://e.com/media/photo.png"'));
   assert.ok(page.includes("&lt;link href=&quot;/styles.css&quot;&gt;"));
   assert.match(page, /<img src="\/og\.png\?v=[0-9a-f]{10}"/);
   // A release after the first post leaves the blog's llms.txt lines alone, so --check still passes.
@@ -313,29 +311,6 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   assert.equal(run("--check").status, 0, String(run("--check").stderr));
 });
 
-test("versionUrls versions this site's assets in attributes, srcset and JSON-LD, and nothing else", () => {
-  const html = [
-    '<img srcset=" /media/a.webp 1x, https://agentscreen.app/media/b.webp?v=old 2x" src=/media/c.webp alt="a > b /og.png" data-x=\'/og.png?v=old\'>',
-    "<code>&lt;link href=&quot;/styles.css&quot;&gt; url=&#39;/media/e.png&#39;</code>",
-    '<a href="https://e.com/media/p.png">x</a> <a href="https://e.com/redirect?target=/og.png">r</a>',
-    '<meta content="/og.png?crop=10,20,30,40"> <link href="/styles.css.map">',
-    '<script type="application/ld+json">{"image": "https://agentscreen.app/og.png?v=old"}</script> "https://agentscreen.app/og.png"',
-  ].join("\n");
-  assert.equal(
-    versionUrls(html, () => "H"),
-    [
-      '<img srcset=" /media/a.webp?v=H 1x, https://agentscreen.app/media/b.webp?v=H 2x" src="/media/c.webp?v=H" alt="a > b /og.png" data-x="/og.png?v=H">',
-      "<code>&lt;link href=&quot;/styles.css&quot;&gt; url=&#39;/media/e.png&#39;</code>",
-      '<a href="https://e.com/media/p.png">x</a> <a href="https://e.com/redirect?target=/og.png">r</a>',
-      '<meta content="/og.png?crop=10,20,30,40&v=H"> <link href="/styles.css.map">',
-      '<script type="application/ld+json">{"image": "https://agentscreen.app/og.png?v=H"}</script> "https://agentscreen.app/og.png"',
-    ].join("\n"),
-  );
-  // Pages already versioned stay byte for byte.
-  const once = versionUrls(html, () => "H");
-  assert.equal(versionUrls(once, () => "H"), once);
-});
-
 test("inline keeps alt text and apostrophes in links as written", () => {
   assert.equal(
     inline("![Example with href=/start](/og.png) [read](https://example.org/O'Brien)"),
@@ -343,15 +318,10 @@ test("inline keeps alt text and apostrophes in links as written", () => {
   );
 });
 
-test("mapSrcset reads candidates as the HTML standard does", () => {
-  const mark = (url) => `[${url}]`;
-  assert.equal(mapSrcset("/media/a.webp, /media/b.webp 2x", mark), "[/media/a.webp], [/media/b.webp] 2x");
-  assert.equal(mapSrcset(" /a.webp?x=1,2 1x,/b.webp 640w", mark), " [/a.webp?x=1,2] 1x,[/b.webp] 640w");
-  assert.equal(mapSrcset("data:image/png;base64,AAA 1x, /c.webp", mark), "[data:image/png;base64,AAA] 1x, [/c.webp]");
-});
-
-test("an unquoted URL with a query keeps its whole value", () => {
-  assert.equal(versionUrls("<img src=/og.png?v=old&w=2 alt=x>", () => "H"), '<img src="/og.png?v=H&w=2" alt=x>');
+test("a post that names a missing asset fails with the page named", () => {
+  const src = mkdtempSync(join(tmpdir(), "blog-asset-"));
+  writeFileSync(join(src, "pic.md"), "---\ntitle: T\ndescription: d\npublished: 2026-02-03\n---\n![x](/media/missing.webp)\n");
+  assert.throws(() => build(src, tempPublic()), /blog\/pic\/index\.html names \/media\/missing\.webp, which is not in public\//);
 });
 
 test("a title or description with an XML-forbidden character fails with the file named", () => {
