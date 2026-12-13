@@ -17,8 +17,7 @@ pub(crate) mod video;
 
 use crate::phone::driver::{Changed, PhoneDriver, PhoneError};
 use crate::phone::setup::{SetupAction, SetupPlan, plan_for_coredevice_stage};
-use crate::phone::window_input::ScrollPhase;
-use crate::phone::{ActionOutput, DirectInput, PhoneAction, PhoneShot, ios_mirroring};
+use crate::phone::{ActionOutput, DirectInput, PhoneAction, PhoneShot, ScrollPhase, ios_mirroring};
 use agent_screen_model::ios_coredevice::{
     CdFailure, CdStage, InstalledDdi, missing_required_services,
 };

@@ -6,7 +6,7 @@
 
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan, plan_for_route};
-use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, frame, window_input};
+use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, frame, window};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, base_caps};
 use agent_screen_model::phone_tree::{PhoneNode, PhoneTree};
@@ -21,7 +21,7 @@ struct TestPhones {
     last_keys: HashMap<PhoneId, Vec<String>>,
     /// Direct pointer and scroll events each synthetic phone received.
     last_direct: HashMap<PhoneId, Vec<String>>,
-    /// Optional stand-in window target checked by `window_input::guard`.
+    /// Optional stand-in window target checked by `window::guard`.
     windows: HashMap<PhoneId, crate::model::WindowTarget>,
     /// Optional forced failure reason returned by every action/direct input.
     failures: HashMap<PhoneId, String>,
@@ -181,7 +181,7 @@ impl PhoneDriver for SyntheticDriver {
     fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
         let (window, fail) = test_phone_setup(&info.id);
         if let Some(window) = window {
-            window_input::guard(window).map_err(PhoneError::refused)?;
+            window::guard(window).map_err(PhoneError::refused)?;
         }
         if let Some(fail) = fail {
             return Err(PhoneError::refused(fail));
@@ -211,7 +211,7 @@ impl PhoneDriver for SyntheticDriver {
         if let Some(window) = window
             && matches!(input, DirectInput::PointerDown { .. })
         {
-            window_input::guard(window).map_err(PhoneError::refused)?;
+            window::guard(window).map_err(PhoneError::refused)?;
         }
         if let Some(fail) = fail {
             return Err(PhoneError::refused(fail));

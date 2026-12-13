@@ -7,9 +7,8 @@
 
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan, plan_for_simulator};
-use super::{
-    ActionOutput, DirectInput, PhoneAction, PhoneShot, frame, viewer_input, window_input, xcode,
-};
+use super::window::{self, PhoneWindow};
+use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, frame, xcode};
 use crate::mac::windows;
 use crate::model::Rect;
 use agent_screen_model::phone::{
@@ -234,17 +233,32 @@ fn sim_content_rect(win: &windows::Window) -> Rect {
     )
 }
 
-/// Return the live `Simulator.app` window target, full bounds, and content rect
-/// (excluding the macOS titlebar) for zero-latency Viewer input forwarding,
-/// distinguishing missing windows, ambiguous matches, and unavailable peer checks.
-pub fn window_and_content_checked(
-    udid: &str,
-    device_name: &str,
-    os_version: Option<&str>,
-) -> Result<(crate::model::WindowTarget, Rect, Rect), SimulatorWindowError> {
-    let win = find_simulator_window(udid, device_name, os_version)?;
-    let content = sim_content_rect(&win);
-    Ok((win.target, win.bounds, content))
+fn sim_phone_window(win: &windows::Window, info: &PhoneInfo) -> PhoneWindow {
+    PhoneWindow {
+        target: win.target,
+        bounds: win.bounds,
+        content: sim_content_rect(win),
+        screen: info.screen_size,
+    }
+}
+
+/// The live `Simulator.app` window of `info` (content excludes the macOS
+/// titlebar) for zero-latency Viewer input forwarding. Looked up live, never
+/// cached, so opening or booting a second same-name simulator refuses new
+/// ambiguous Viewer input immediately.
+pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
+    let win = find_simulator_window(&info.serial, &info.name, info.os_version.as_deref())
+        .map_err(|err| match err {
+            SimulatorWindowError::NotFound => "phone window not available for direct input".into(),
+            SimulatorWindowError::Ambiguous(count) => format!(
+                "refused to route input: {count} Simulator.app windows or booted simulators match {:?}",
+                info.name
+            ),
+            SimulatorWindowError::PeersUnavailable => {
+                "refused to route input: could not verify booted simulators via simctl".into()
+            }
+        })?;
+    Ok(sim_phone_window(&win, info))
 }
 
 /// Return `(window_id, (width_pt, height_pt))` of the matching `Simulator.app`
@@ -357,31 +371,24 @@ pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, S
                     }
                 },
             )?;
-            let content = sim_content_rect(&win);
-            let screen = info.screen_size;
-            let to_window = |p| window_input::phone_to_window_point(p, screen, content);
-            let swipe = |from, to, ms| {
-                window_input::swipe(win.target, win.bounds, to_window(from), to_window(to), ms)
-            };
+            let phone = sim_phone_window(&win, info);
+            let screen = phone.screen;
             match action {
-                PhoneAction::Tap(at) => window_input::tap(win.target, win.bounds, to_window(*at))?,
-                PhoneAction::DoubleTap(at) => {
-                    window_input::double_tap(win.target, win.bounds, to_window(*at))?;
-                }
+                PhoneAction::Tap(at) => phone.tap(*at)?,
+                PhoneAction::DoubleTap(at) => phone.double_tap(*at)?,
                 PhoneAction::LongPress { at, duration_ms } => {
-                    let hold = duration_ms.unwrap_or(700);
-                    window_input::long_press(win.target, win.bounds, to_window(*at), hold)?;
+                    phone.long_press(*at, duration_ms.unwrap_or(700))?;
                 }
                 PhoneAction::Swipe {
                     from,
                     to,
                     duration_ms,
-                } => swipe(*from, *to, duration_ms.unwrap_or(300))?,
+                } => phone.swipe(*from, *to, duration_ms.unwrap_or(300))?,
                 PhoneAction::Scroll(scroll) => {
                     let (from, to, dur) = scroll.to_swipe(5, screen);
-                    swipe(from, to, dur)?;
+                    phone.swipe(from, to, dur)?;
                 }
-                PhoneAction::Type(text) => window_input::type_text(win.target, win.bounds, text)?,
+                PhoneAction::Type(text) => phone.type_text(text)?,
                 PhoneAction::Key(key) => {
                     let key = *key;
                     match simulator_key(key) {
@@ -397,16 +404,11 @@ pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, S
                             if shift {
                                 raw_flags |= CGEventFlags::MaskShift.0;
                             }
-                            window_input::key_chord(
-                                win.target,
-                                win.bounds,
-                                keycode,
-                                CGEventFlags(raw_flags),
-                            )?;
+                            phone.key_chord(keycode, CGEventFlags(raw_flags))?;
                         }
                         Some(SimKey::EdgeBack) => {
                             let (start, end) = ios_edge_back_path(screen);
-                            swipe(start, end, 240)?;
+                            phone.swipe(start, end, 240)?;
                             note = Some("Performed iOS edge-back swipe.".into());
                         }
                         None => {
@@ -474,7 +476,7 @@ impl PhoneDriver for IosSimDriver {
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
-        viewer_input::dispatch_window_direct(info, input).map_err(PhoneError::failed)
+        window::live_input(info, input, || phone_window(info)).map_err(PhoneError::failed)
     }
 
     fn release(&self, _id: &PhoneId) {}

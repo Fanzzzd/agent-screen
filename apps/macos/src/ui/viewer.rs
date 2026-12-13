@@ -13,7 +13,7 @@ use crate::mac::viewer_input;
 use crate::model::{DisplayId, Fate};
 use crate::phone::setup::{SetupPlan, SetupTone};
 use crate::phone::stream::{PhoneFrame, PhoneStreamNotice, PhoneStreams};
-use crate::phone::{DirectInput, window_input::ScrollPhase};
+use crate::phone::{DirectInput, ScrollPhase};
 use agent_screen_model::phone::{
     PhoneId, PhoneKey, PointerAction, ViewerPointer, classify_gesture, map_viewer_point,
 };

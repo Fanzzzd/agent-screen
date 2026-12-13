@@ -6,7 +6,8 @@
 
 use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan, plan_for_mirroring};
-use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, exec, viewer_input, window_input};
+use super::window::{self, PhoneWindow};
+use super::{ActionOutput, DirectInput, PhoneAction, PhoneShot, exec};
 use crate::mac::{screenshot, windows};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::phone::{
@@ -17,9 +18,10 @@ use agent_screen_model::phone_caps::{
 };
 use agent_screen_model::phone_tree::PhoneTree;
 use objc2_core_graphics::CGEventFlags;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 const APP_PATH: &str = "/System/Applications/iPhone Mirroring.app";
 const BUNDLE_ID: &str = "com.apple.ScreenContinuity";
@@ -237,11 +239,38 @@ fn require_window() -> Result<windows::Window, String> {
     })
 }
 
-/// Return the live iPhone Mirroring window target, full window bounds, and
-/// cropped display content rect for zero-latency Viewer pointer/scroll forwarding.
-pub fn window_and_content() -> Option<(WindowTarget, Rect, Rect)> {
-    let win = find_mirroring_window()?;
-    Some((win.target, win.bounds, global_content_rect(win.bounds)))
+/// The live iPhone Mirroring window for zero-latency Viewer pointer/scroll
+/// forwarding, cropped to the phone's display. A lookup is reused for
+/// 300 ms so a Viewer event stream skips the window list.
+pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
+    type Cached = (WindowTarget, Rect, Rect, Instant);
+    static CACHE: OnceLock<Mutex<HashMap<PhoneId, Cached>>> = OnceLock::new();
+    let cache = || {
+        CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let now = Instant::now();
+    let found = cache()
+        .get(&info.id)
+        .copied()
+        .filter(|&(.., at)| now.duration_since(at) < Duration::from_millis(300));
+    let (target, bounds, content) = if let Some((target, bounds, content, _)) = found {
+        (target, bounds, content)
+    } else {
+        let win = find_mirroring_window()
+            .ok_or_else(|| "phone window not available for direct input".to_string())?;
+        let content = global_content_rect(win.bounds);
+        cache().insert(info.id.clone(), (win.target, win.bounds, content, now));
+        (win.target, win.bounds, content)
+    };
+    Ok(PhoneWindow {
+        target,
+        bounds,
+        content,
+        screen: info.screen_size,
+    })
 }
 
 /// Return `(window_id, local_source_rect)` so `PhoneStreams` can attach a
@@ -279,9 +308,7 @@ pub fn ui_tree() -> Result<PhoneTree, String> {
 
 pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
     let win = require_window()?;
-    let target: WindowTarget = win.target;
-    let bounds = win.bounds;
-    let content = global_content_rect(bounds);
+    let content = global_content_rect(win.bounds);
     let screen = (
         content.width.round().max(1.0) as u32,
         content.height.round().max(1.0) as u32,
@@ -293,22 +320,23 @@ pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, S
     };
     let mut note = None;
 
-    let to_window = |p| window_input::phone_to_window_point(p, screen, content);
+    let phone = PhoneWindow {
+        target: win.target,
+        bounds: win.bounds,
+        content,
+        screen,
+    };
     match action {
-        PhoneAction::Tap(at) => window_input::tap(target, bounds, to_window(*at))?,
-        PhoneAction::DoubleTap(at) => window_input::double_tap(target, bounds, to_window(*at))?,
+        PhoneAction::Tap(at) => phone.tap(*at)?,
+        PhoneAction::DoubleTap(at) => phone.double_tap(*at)?,
         PhoneAction::LongPress { at, duration_ms } => {
-            let hold = duration_ms.unwrap_or(700);
-            window_input::long_press(target, bounds, to_window(*at), hold)?;
+            phone.long_press(*at, duration_ms.unwrap_or(700))?;
         }
         PhoneAction::Swipe {
             from,
             to,
             duration_ms,
-        } => {
-            let (p1, p2) = (to_window(*from), to_window(*to));
-            window_input::swipe(target, bounds, p1, p2, duration_ms.unwrap_or(300))?;
-        }
+        } => phone.swipe(*from, *to, duration_ms.unwrap_or(300))?,
         PhoneAction::Scroll(scroll) => {
             let center = scroll
                 .at
@@ -316,15 +344,9 @@ pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, S
             // Continuous phased scroll-wheel events scroll lists and switch
             // pages cleanly without ever grabbing Home Screen icons.
             let amount = scroll.amount.unwrap_or(5);
-            window_input::scroll_burst(
-                target,
-                bounds,
-                to_window(center),
-                scroll.direction,
-                amount,
-            )?;
+            phone.scroll_burst(center, scroll.direction, amount)?;
         }
-        PhoneAction::Type(text) => window_input::type_text(target, bounds, text)?,
+        PhoneAction::Type(text) => phone.type_text(text)?,
         PhoneAction::Key(key) => {
             let key = *key;
             // macOS iPhone Mirroring View menu items (⌘1 Home, ⌘2 App Switcher,
@@ -332,21 +354,16 @@ pub fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, S
             // the background across all macOS languages, falling back to key_chord.
             match mirroring_key(key) {
                 Some(MirrorKey::MenuShortcut { shortcut, keycode }) => {
-                    if !window_input::press_menu_shortcut(target, shortcut, 0) {
-                        window_input::key_chord(
-                            target,
-                            bounds,
-                            keycode,
-                            CGEventFlags::MaskCommand,
-                        )?;
+                    if !phone.press_menu_shortcut(shortcut, 0) {
+                        phone.key_chord(keycode, CGEventFlags::MaskCommand)?;
                     }
                 }
                 Some(MirrorKey::KeyCode(keycode)) => {
-                    window_input::key_chord(target, bounds, keycode, CGEventFlags::empty())?;
+                    phone.key_chord(keycode, CGEventFlags::empty())?;
                 }
                 Some(MirrorKey::EdgeBack) => {
                     let (start, end) = ios_edge_back_path(screen);
-                    window_input::swipe(target, bounds, to_window(start), to_window(end), 240)?;
+                    phone.swipe(start, end, 240)?;
                     note = Some("Performed iOS edge-back swipe.".into());
                 }
                 None => {
@@ -418,7 +435,7 @@ impl PhoneDriver for IosMirroringDriver {
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
-        viewer_input::dispatch_window_direct(info, input).map_err(PhoneError::failed)
+        window::live_input(info, input, || phone_window(info)).map_err(PhoneError::failed)
     }
 
     fn release(&self, _id: &PhoneId) {}
@@ -476,8 +493,8 @@ mod tests {
         assert_eq!(s1x, (428, 930));
         assert_eq!(s2x, (856, 1860));
 
-        let pt1x = window_input::phone_to_window_point((107.0, 232.5), s1x, content);
-        let pt2x = window_input::phone_to_window_point((214.0, 465.0), s2x, content);
+        let pt1x = window::phone_to_window_point((107.0, 232.5), s1x, content);
+        let pt2x = window::phone_to_window_point((214.0, 465.0), s2x, content);
         assert!((pt1x.0 - pt2x.0).abs() < 1e-6);
         assert!((pt1x.1 - pt2x.1).abs() < 1e-6);
     }

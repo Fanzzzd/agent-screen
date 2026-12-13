@@ -8,7 +8,7 @@ use super::driver::{Changed, PhoneDriver, PhoneError};
 use super::setup::{SetupAction, SetupPlan};
 use super::{
     ActionOutput, ActionRequest, DirectInput, PhoneAction, PhoneShot, android, ios_cd,
-    ios_mirroring, ios_sim, ios_usb, remote, synthetic, viewer_input, wda,
+    ios_mirroring, ios_sim, ios_usb, remote, synthetic, viewer_input, wda, window,
 };
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, PointerMode};
@@ -182,6 +182,23 @@ pub fn open_iphone_mirroring() -> Result<(), String> {
 /// Restart the local ADB server from UI setup controls.
 pub fn restart_adb() -> Result<(), String> {
     android::restart_server()
+}
+
+/// How a window-backed phone's macOS window is looked up (iPhone Mirroring,
+/// iOS Simulator), so the Viewer's scroll worker resolves it once per
+/// trackpad gesture; `None` for every other route.
+pub(crate) fn phone_window_lookup(route: PhoneRoute) -> Option<window::FindWindow> {
+    match route {
+        PhoneRoute::IphoneMirroring => Some(ios_mirroring::phone_window),
+        PhoneRoute::IosSimulator => Some(ios_sim::phone_window),
+        _ => None,
+    }
+}
+
+/// Lift the Viewer press a window-backed phone `phone_id` still holds, if
+/// any. Runs on the phone's Viewer input queue.
+pub(crate) fn lift_held_press(phone_id: &str) {
+    window::release_held_press(phone_id);
 }
 
 /// Stop active leases, held presses, and cached connections when `phone_id` is
