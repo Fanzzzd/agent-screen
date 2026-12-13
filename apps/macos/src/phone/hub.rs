@@ -104,6 +104,24 @@ pub(crate) fn media_busy(info: &PhoneInfo) -> bool {
     ios_cd::media_busy(info)
 }
 
+/// Why `info` is no longer ready by its route's own state, as after a
+/// capture on a USB iPhone whose tunnel died (#452); `None` while ready or
+/// for a route that keeps no such state. No I/O: reads what the last
+/// operation left.
+pub(crate) fn not_ready_note(info: &PhoneInfo) -> Option<String> {
+    match info.route {
+        PhoneRoute::IosCoreDevice => ios_cd::not_ready_note(&info.serial),
+        PhoneRoute::IosUsbPending
+        | PhoneRoute::Adb
+        | PhoneRoute::AdbEndpoint
+        | PhoneRoute::IosWda
+        | PhoneRoute::IosWdaEndpoint
+        | PhoneRoute::IphoneMirroring
+        | PhoneRoute::IosSimulator
+        | PhoneRoute::Synthetic => None,
+    }
+}
+
 /// Whether the Viewer streams pointer events live to `info` instead of
 /// classifying press..release gestures locally.
 pub(crate) fn takes_direct(info: &PhoneInfo) -> bool {

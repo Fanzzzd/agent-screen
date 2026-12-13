@@ -10,7 +10,9 @@ use crate::core::Core;
 use crate::model::{DisplayId, DisplayKind, Owner};
 use crate::phone;
 use agent_screen_model::access;
-use agent_screen_model::phone::{AccessDecision, PhoneInfo, decide_access, owner_matches};
+use agent_screen_model::phone::{
+    AccessDecision, FirstShotFailure, PhoneInfo, decide_access, first_shot_failure, owner_matches,
+};
 use base64::Engine;
 use futures::FutureExt;
 use gpui::{AsyncApp, Entity};
@@ -348,15 +350,43 @@ async fn first_shot(
             }
         }
         Err(err) => {
-            if !target.available && prepares_on_capture(target) {
-                if !already_mine {
+            // The capture is the attach's live check (#452): discovery may
+            // call a phone ready whose USB connection died since.
+            let lost = phone::not_ready_note(target);
+            match first_shot_failure(
+                target.available,
+                prepares_on_capture(target),
+                lost.is_some(),
+                already_mine,
+            ) {
+                FirstShotFailure::Report => out["screenshotError"] = json!(err),
+                FirstShotFailure::Refuse {
+                    detach,
+                    unavailable,
+                } => {
                     core.update(cx, |c, cx| {
-                        c.disconnect_phone(&target.id, false, cx);
+                        if detach {
+                            c.disconnect_phone(&target.id, false, cx);
+                        }
+                        if unavailable
+                            && let Some(note) = &lost
+                            && c.phones.mark_unavailable(&target.id, note)
+                        {
+                            cx.notify();
+                        }
+                    });
+                    return Err(match lost.filter(|_| unavailable) {
+                        Some(note) => with_phones(
+                            ControlError::failed(format!(
+                                "{} is no longer ready, so it was not attached: {note} ({err}). Reconnect or unlock it, then call use_display again.",
+                                target.name
+                            )),
+                            &phones_json(core, cx),
+                        ),
+                        None => ControlError::failed(err),
                     });
                 }
-                return Err(ControlError::failed(err));
             }
-            out["screenshotError"] = json!(err);
         }
     }
     Ok(out)

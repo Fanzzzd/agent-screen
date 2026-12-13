@@ -29,7 +29,7 @@ pub(crate) use hub::{
     caps, debug_state, disconnected, discover_all, mirroring_installed, open_iphone_mirroring,
     reap_leftovers, released, restart_adb, shutdown,
 };
-pub(crate) use hub::{media_busy, secure_overlay};
+pub(crate) use hub::{media_busy, not_ready_note, secure_overlay};
 pub(crate) use hub::{on_surface_opened, run_setup, setup};
 pub(crate) use remote as endpoints;
 pub(crate) use synthetic::is_test_phone;

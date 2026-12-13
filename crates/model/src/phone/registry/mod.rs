@@ -231,6 +231,19 @@ impl Phones {
         self.devices.get_mut(id)
     }
 
+    /// A live check found `id`'s connection gone: list it as not ready with
+    /// `note` until discovery sees it ready again. Returns whether it was
+    /// listed as available.
+    pub fn mark_unavailable(&mut self, id: &str, note: &str) -> bool {
+        let Some(session) = self.devices.get_mut(id) else {
+            return false;
+        };
+        let was = session.info.available;
+        session.info.available = false;
+        session.info.status_note = Some(note.to_string());
+        was
+    }
+
     /// All discovered phones sorted by live/available/name/id, including
     /// dismissed ones.
     fn ordered_all(&self) -> Vec<&PhoneSession> {

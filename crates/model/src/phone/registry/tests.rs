@@ -348,3 +348,38 @@ fn sync_with_grace_evicts_dismissed_phone_immediately_when_absent() {
     assert_eq!(phones.sync_with_grace(vec![], 3), vec![info.id.clone()]);
     assert!(phones.get(&info.id).is_none());
 }
+
+#[test]
+fn a_lost_connection_lists_the_phone_unavailable_until_discovery_sees_it_ready() {
+    // #452: discovery called the iPhone ready, the attach's first
+    // screenshot found its USB connection gone.
+    let mut phones = Phones::default();
+    let info = PhoneInfo {
+        id: ios_usb_id("u1"),
+        platform: PhonePlatform::IosUsb,
+        route: PhoneRoute::IosCoreDevice,
+        name: "iPhone".into(),
+        serial: "u1".into(),
+        os_version: Some("27.0".into()),
+        screen_size: (1206, 2622),
+        available: true,
+        status_note: None,
+        is_physical: true,
+    };
+    assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
+    assert!(phones.mark_unavailable(&info.id, "USB connection lost: gone"));
+    let lost = phones.get(&info.id).expect("still listed");
+    assert!(!lost.info.available);
+    assert_eq!(
+        lost.info.status_note.as_deref(),
+        Some("USB connection lost: gone")
+    );
+    // Marking again reports it was not available; unknown phones are left.
+    assert!(!phones.mark_unavailable(&info.id, "USB connection lost: gone"));
+    assert!(!phones.mark_unavailable("ios-usb:nope", "x"));
+    // The next discovery that sees it ready lists it again.
+    assert!(phones.sync_with_grace(vec![info.clone()], 3).is_empty());
+    let back = phones.get(&info.id).expect("back");
+    assert!(back.info.available);
+    assert!(back.info.status_note.is_none());
+}

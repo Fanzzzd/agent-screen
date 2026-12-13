@@ -9,3 +9,4 @@ USB iPhones on iOS 27 and later now work with no Xcode, WebDriverAgent or Camera
 - When the Viewer closes, the phone's display is released within seconds.
 - iPhones on iOS 18 to 26 keep using WebDriverAgent or iPhone Mirroring. A phone that is both on USB and in iPhone Mirroring shows once, over USB while it is available.
 - Android phones use the `adb` bundled with the app when the Mac has none.
+- When a USB iPhone's connection drops, `use_display` refuses it and lists it as unavailable with the reason, instead of attaching a phone whose taps and screenshots all fail.

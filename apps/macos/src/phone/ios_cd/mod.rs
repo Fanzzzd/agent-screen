@@ -89,6 +89,16 @@ pub(crate) fn is_ready(udid: &str) -> bool {
     })
 }
 
+/// Why `udid` is not ready, read from its session's state, or `None` while
+/// it is ready. After a failed capture this names the lost USB connection
+/// (`fail_transport`) or the stage a reconnect stopped at.
+pub(crate) fn not_ready_note(udid: &str) -> Option<String> {
+    if is_ready(udid) {
+        return None;
+    }
+    Some(status_note(udid).unwrap_or_else(|| "The iPhone is not connected over USB.".into()))
+}
+
 /// Last known real screen or frame dimensions for a ready `CoreDevice` session (`None` until
 /// a screenshot or video frame reports them, so discovery never overwrites real dimensions
 /// with a hardcoded fallback).
