@@ -143,6 +143,17 @@ fn published_client_lists_match_the_registry() {
         .map(|rest| rest[..rest.find('<').unwrap()].to_string())
         .collect();
     assert_same(MCP_CLIENTS, "clients", "install::CLIENTS", &found, &code);
+    // Each Copy button above a command copies that same command.
+    let copied: Vec<String> = page
+        .lines()
+        .filter(|line| line.contains("<span>Install just this client</span>"))
+        .filter_map(|line| line.split("mcp install --client ").nth(1))
+        .map(|rest| rest[..rest.find('"').unwrap()].to_string())
+        .collect();
+    assert_eq!(
+        copied, found,
+        "{MCP_CLIENTS}: the Copy buttons install {copied:?}, but the commands shown are {found:?}"
+    );
 
     let doc = read(CLIENTS_DOC);
     let table = between(CLIENTS_DOC, &doc, "| Client | `--client` id |", "\n\n");
@@ -181,12 +192,20 @@ fn stated_counts(text: &str) -> Vec<(usize, usize, &'static str)> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
+            let before = &line[..start];
             let after = &line[i..];
-            let noun = ["tools", "clients", "Clients"].into_iter().find(|noun| {
-                [" ", " MCP ", " AI "]
-                    .iter()
-                    .any(|gap| after.starts_with(&format!("{gap}{noun}")))
-            });
+            // "the other 13 supported clients" counts the rest, not all.
+            let noun = if before.ends_with("other ") {
+                None
+            } else {
+                ["tools", "clients", "Clients"].into_iter().find(|noun| {
+                    [" ", " MCP ", " AI ", " supported ", " supported MCP "]
+                        .iter()
+                        .any(|gap| after.starts_with(&format!("{gap}{noun}")))
+                        // "Supported clients (14)"
+                        || (before.ends_with(&format!("{noun} (")) && after.starts_with(')'))
+                })
+            };
             if let Some(noun) = noun {
                 let n = line[start..i].parse().unwrap();
                 counts.push((
@@ -264,11 +283,27 @@ fn every_stated_tool_and_client_count_matches_the_code() {
 
 #[test]
 fn stated_counts_skip_versions_and_other_numbers() {
-    let text = "all 20 MCP tools\n14 AI Clients\nv0.1.52 tools\nand 11 other MCP clients\n4 agents\n(18 tools)";
+    let text = "all 20 MCP tools\n14 AI Clients\nv0.1.52 tools\nand 11 other MCP clients\n4 agents\n(18 tools)\n\
+                up to 14 supported clients\nthe other 13 supported clients\nSupported clients (12): a\nversion (3)";
     assert_eq!(
         stated_counts(text),
-        vec![(1, 20, "tools"), (2, 14, "clients"), (6, 18, "tools")]
+        vec![
+            (1, 20, "tools"),
+            (2, 14, "clients"),
+            (6, 18, "tools"),
+            (7, 14, "clients"),
+            (9, 12, "clients"),
+        ]
     );
+}
+
+/// `2026-12-13` as the pages write it: `Dec 13, 2026`.
+fn written_date(iso: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let parts: Vec<usize> = iso.split('-').map(|p| p.parse().unwrap()).collect();
+    format!("{} {}, {}", MONTHS[parts[1] - 1], parts[2], parts[0])
 }
 
 /// Each sitemap `lastmod` is the page's `dateModified`, and the page's
@@ -291,6 +326,12 @@ fn sitemap_dates_match_the_pages() {
             assert_eq!(
                 shown, modified,
                 "{file} shows Updated {shown}, but its dateModified is {modified}"
+            );
+            let text = between(&file, &page[at..], "\">", "</time>");
+            assert_eq!(
+                text,
+                written_date(modified),
+                "{file} shows Updated {text:?}, but its dateModified is {modified}"
             );
         }
     }
