@@ -25,7 +25,126 @@ fn holding(menus: &[Menu]) -> Look<'_> {
         other_hold: false,
         user_input: false,
         since_close: None,
+        opening: false,
+        closing: Why::UserInput,
     }
+}
+
+/// Agent A's menu, still closing, shows in the list while agent B's
+/// right click in Finder waits for its menu: the wait goes on until
+/// Finder's menu shows. From the `CodeRabbit` review of #485.
+#[test]
+fn another_apps_menu_leaves_a_press_waiting() -> Result<(), &'static str> {
+    let opening = Opening::new(FINDER, Some(CURSOR), OWN, 0).ok_or("guard Cursor")?;
+    assert!(opening.waiting(ms(40), Some(CURSOR), &[PREVIEW]));
+    assert!(!opening.waiting(ms(40), Some(CURSOR), &[PREVIEW, FINDER]));
+    // The time limit and a front change still end it.
+    assert!(!opening.waiting(LIST_EVERY, Some(CURSOR), &[PREVIEW]));
+    assert!(!opening.waiting(ms(40), Some(SAFARI), &[PREVIEW]));
+    Ok(())
+}
+
+/// VM benchmark r28: on a loaded Mac Finder listed its right-click menu
+/// about 490 ms after the press, and the guard's looks came up to 76 ms
+/// late. The wait stretches to cover it, and never past `OPENING_MAX`.
+#[test]
+fn a_slow_mac_waits_longer_for_the_menu() -> Result<(), &'static str> {
+    assert_eq!(opening_wait(Duration::ZERO), LIST_EVERY);
+    assert!(opening_wait(ms(76)) >= ms(490));
+    assert_eq!(opening_wait(Duration::from_secs(5)), OPENING_MAX);
+    let mut opening = Opening::new(FINDER, Some(CURSOR), OWN, 0).ok_or("guard Cursor")?;
+    assert!(!opening.waiting(ms(300), Some(CURSOR), &[]));
+    opening.note_delay(ms(76));
+    opening.note_delay(ms(10));
+    assert!(opening.waiting(ms(300), Some(CURSOR), &[]));
+    assert!(!opening.waiting(OPENING_MAX, Some(CURSOR), &[]));
+    Ok(())
+}
+
+/// A hit test that timed out can't rule out a menu button: the click
+/// gets the opening hold. From the `CodeRabbit` review of #485.
+#[test]
+fn an_unanswered_role_read_guards_the_click() {
+    assert!(guards_click(Opener::Menu));
+    assert!(guards_click(Opener::Unknown));
+    assert!(!guards_click(Opener::NotMenu));
+}
+
+/// One agent's menu reached the 10-minute limit while another agent's
+/// opened a moment ago: only the expired one closes, and the guard keeps
+/// holding for the fresh one. From the `CodeRabbit` review of #472.
+#[test]
+fn the_time_limit_closes_only_the_expired_menu() {
+    assert!(closes(Why::Limit, GUARD_MAX));
+    assert!(!closes(Why::Limit, ms(200)));
+    assert!(closes(Why::UserInput, ms(200)));
+    let fresh = [menu(SAFARI, ms(200))];
+    let closing = Look {
+        since_close: Some(ms(100)),
+        closing: Why::Limit,
+        ..holding(&fresh)
+    };
+    assert_eq!(step(closing), Step::KeepForOpening);
+    let both = [menu(FINDER, GUARD_MAX), menu(SAFARI, ms(200))];
+    assert_eq!(
+        step(Look {
+            menus: &both,
+            ..closing
+        }),
+        Step::Keep
+    );
+}
+
+/// An agent's input during the close wait may open a new menu: its app
+/// stays watched after the old menu stayed open. From the `CodeRabbit` review of #472.
+#[test]
+fn input_during_the_close_keeps_its_app_watched() {
+    assert!(!watch_after_timeout(true, ms(100), ms(200)));
+    assert!(watch_after_timeout(true, ms(300), ms(200)));
+    assert!(watch_after_timeout(false, ms(100), ms(200)));
+}
+
+/// Agent A's menu closes while agent B's right click may be opening
+/// another, with no hold of its own. The guard keeps holding until B's
+/// press shows a menu or turns out to open nothing.
+#[test]
+fn a_second_menu_still_opening_keeps_the_guards_hold() {
+    let closed = Look {
+        menus: &[],
+        user_input: true,
+        since_close: Some(ms(100)),
+        opening: true,
+        ..holding(&[])
+    };
+    assert_eq!(step(closed), Step::KeepForOpening);
+    let closed_itself = Look {
+        opening: true,
+        ..holding(&[])
+    };
+    assert_eq!(step(closed_itself), Step::Keep);
+    // Once B's press opened nothing, the hold ends as before.
+    assert_eq!(
+        step(Look {
+            opening: false,
+            ..closed
+        }),
+        Step::Release(End::Closed)
+    );
+    assert_eq!(step(holding(&[])), Step::Release(End::MenuClosed));
+    assert_eq!(
+        after_close(End::NotMenu, true, true, false),
+        Step::KeepForOpening
+    );
+    // A menu that stayed open still ends the hold, dropping its keys.
+    assert_eq!(
+        after_close(End::CloseTimedOut, true, true, false),
+        Step::Release(End::CloseTimedOut)
+    );
+    // Nothing held: nothing to keep.
+    assert_eq!(
+        after_close(End::Closed, false, true, false),
+        Step::Release(End::Closed)
+    );
 }
 
 #[test]
@@ -35,6 +154,42 @@ fn a_menu_in_a_background_app_is_guarded_and_one_in_the_users_app_or_ours_is_not
     assert_eq!(guards(&finder, Some(FINDER), OWN), None);
     assert_eq!(guards(&finder, Some(OWN), OWN), None);
     assert_eq!(guards(&finder, None, OWN), None);
+}
+
+#[test]
+fn a_key_between_the_right_click_and_the_first_menu_snapshot_closes_the_menu()
+-> Result<(), &'static str> {
+    let opening = Opening::new(FINDER, Some(CURSOR), OWN, 41).ok_or("guard Cursor")?;
+    assert!(opening.waiting(ms(8), Some(CURSOR), &[]));
+    // Finder is already tracking. The user's key is held before the
+    // first snapshot showing the menu, so the counter is now 42.
+    assert!(!opening.waiting(ms(110), Some(CURSOR), &[FINDER]));
+    let menus = [menu(FINDER, ms(0))];
+    let look = Look {
+        hold: Hold::Holding {
+            front: opening.front,
+        },
+        user_input: opening.input_from != 42,
+        ..holding(&menus)
+    };
+    assert_eq!(step(look), Step::Close(Why::UserInput));
+    Ok(())
+}
+
+#[test]
+fn an_expected_menu_never_holds_for_itself_or_past_one_window_poll() -> Result<(), &'static str> {
+    for front in [None, Some(FINDER), Some(OWN)] {
+        assert!(Opening::new(FINDER, front, OWN, 0).is_none());
+    }
+    let opening = Opening::new(FINDER, Some(CURSOR), OWN, 0).ok_or("guard Cursor")?;
+    assert!(
+        opening.waiting(ms(1), None, &[]),
+        "a missing front is not a switch"
+    );
+    assert!(!opening.waiting(ms(1), Some(SAFARI), &[]));
+    assert!(!opening.waiting(LIST_EVERY, Some(CURSOR), &[]));
+    assert_eq!(step(holding(&[])), Step::Release(End::MenuClosed));
+    Ok(())
 }
 
 /// The benchmark's interleaving: the agent right-clicks in Finder, the
@@ -79,7 +234,7 @@ fn a_menu_the_agent_closes_itself_ends_the_hold_with_nothing_held() {
 }
 
 #[test]
-fn a_menu_that_wont_close_lets_the_input_go_after_the_wait() {
+fn a_menu_that_wont_close_ends_the_hold_without_replaying_keys() {
     let open = [menu(FINDER, ms(2000))];
     let l = Look {
         user_input: true,
@@ -87,6 +242,42 @@ fn a_menu_that_wont_close_lets_the_input_go_after_the_wait() {
         ..holding(&open)
     };
     assert_eq!(step(l), Step::Release(End::CloseTimedOut));
+    assert_eq!(End::CloseTimedOut.hold_end(), key_hold::End::TimedOut);
+    // A fresh list showing closure wins even at the exact deadline.
+    assert_eq!(step(Look { menus: &[], ..l }), Step::Release(End::Closed));
+    assert_eq!(End::Closed.hold_end(), key_hold::End::HandedBack);
+    assert_eq!(End::NotMenu.hold_end(), key_hold::End::HandedBack);
+}
+
+#[test]
+fn the_next_key_is_guarded_after_a_temporary_stall_but_retries_are_bounded() {
+    let open = [menu(FINDER, ms(1000))];
+    let mut dismissal = Dismissal::default();
+    assert!(dismissal.pending());
+    assert!(dismissal.rearm(open[0].since_open));
+    let released = Look {
+        hold: Hold::None,
+        ..holding(&open)
+    };
+    assert_eq!(step(released), Step::Hold(CURSOR));
+    let next_key = Look {
+        user_input: true,
+        ..holding(&open)
+    };
+    assert_eq!(step(next_key), Step::Close(Why::UserInput));
+    assert!(dismissal.pending());
+    dismissal.accept();
+    assert!(!dismissal.pending());
+    assert!(!dismissal.rearm(ms(1700)));
+    assert!(!Dismissal::default().rearm(GUARD_MAX));
+}
+
+#[test]
+fn checking_for_a_closed_window_never_adds_an_extra_poll_to_the_deadline() {
+    assert_eq!(close_poll(ms(0), true), LOOK_EVERY / 2);
+    assert_eq!(close_poll(ms(0), false), LOOK_EVERY);
+    assert_eq!(close_poll(CLOSE_WAIT.saturating_sub(ms(2)), false), ms(2));
+    assert_eq!(close_poll(CLOSE_WAIT + ms(5), true), Duration::ZERO);
 }
 
 /// An agent may think for minutes with its menu open; with no input of

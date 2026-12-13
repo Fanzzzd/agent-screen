@@ -26,6 +26,7 @@ pub(in crate::control::agent) async fn act(
     id: DisplayId,
     window: WindowTarget,
     action: &str,
+    opens_menu: bool,
     element: &ax::Element,
     value: Option<String>,
     forwarder: crate::mac::input::Forwarder,
@@ -72,13 +73,20 @@ pub(in crate::control::agent) async fn act(
             show_pointer(core, id, c, true, cx);
         }
         let stop_check = forwarder.clone();
+        let pid = window.pid;
         let done = off_main(
             cx,
             Box::new(move |e| {
                 if stop_check.agent_stopped() {
                     return false;
                 }
-                ax::try_action_if(e, name, || !stop_check.agent_stopped()).unwrap_or(false)
+                ax::try_action_if(e, name, || {
+                    if opens_menu && !stop_check.agent_stopped() {
+                        crate::mac::menu_guard::before_menu(pid);
+                    }
+                    !stop_check.agent_stopped()
+                })
+                .unwrap_or(false)
             }),
         )
         .await;

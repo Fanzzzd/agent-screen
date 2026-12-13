@@ -1,6 +1,7 @@
 use super::Button;
 use super::ViewerDragGuard;
 use super::drag::{held, keep_on_display};
+use super::mouse::PointerSource;
 use super::probe::{Probe, inspect_loop};
 use super::routing::hits;
 use super::worker::Worker;
@@ -190,9 +191,7 @@ impl Forwarder {
                 }
                 diagnostics::emit(|| ClickEvent::Grab { held: grabbed });
                 if !grabbed {
-                    w.user_press = true;
-                    let target = w.mouse_down(at, button, clicks, flags);
-                    w.user_press = false;
+                    let target = w.mouse_down(at, button, clicks, flags, PointerSource::Viewer);
                     w.pressed_moved = false;
                     w.last_escape_check = None;
                     w.pressed = target.and_then(|t| held(t, at));
@@ -262,7 +261,7 @@ impl Forwarder {
                     // such as a double click that zooms the window.
                     Some(grab) => {
                         w.grab_watch = false;
-                        w.mouse_down(grab.from(), button, clicks, flags);
+                        w.mouse_down(grab.from(), button, clicks, flags, PointerSource::Viewer);
                         w.mouse_up(grab.from(), button, clicks, flags);
                     }
                     None => {
@@ -280,7 +279,7 @@ impl Forwarder {
     pub fn mouse_moved(&self, to: (f64, f64), flags: CGEventFlags) {
         self.send(move |w| {
             w.drag_guard = None;
-            w.mouse_moved(to, flags);
+            w.mouse_moved(to, flags, PointerSource::Viewer);
         });
     }
 
@@ -293,7 +292,16 @@ impl Forwarder {
         momentum: i64,
         flags: CGEventFlags,
     ) {
-        self.send(move |w| w.scroll(at, delta, continuous, phase, momentum, flags));
+        self.send(move |w| {
+            w.scroll(
+                at,
+                delta,
+                continuous,
+                (phase, momentum),
+                flags,
+                PointerSource::Viewer,
+            );
+        });
     }
 
     pub fn key(&self, code: u16, down: bool, flags: CGEventFlags, within: Rect) {

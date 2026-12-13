@@ -54,9 +54,23 @@ pub enum Carried {
     Nothing,
     /// The new hold's owner ends it too (`owned`): it is asked the same.
     Ask(End),
-    /// The new hold ends at once, as it would had the press come during
-    /// it, rather than holding the press up to its time limit.
+    /// The new hold ends `CARRIED_END_AFTER` later, as it would had the
+    /// press come during it, rather than holding the press up to its time
+    /// limit. Not at once: the agent's menu the old hold guarded may still
+    /// be tracking and take a replayed key until the guard closed it.
     EndNow(End),
+}
+
+/// How long a hold that took over a press waits before it ends: as long
+/// as the menu guard waits for a menu to close.
+pub const CARRIED_END_AFTER: Duration = crate::menu_guard::CLOSE_WAIT;
+
+/// Whether a hold for `app` that takes over a yielding hold for `old_app`
+/// adopts the keys it held. Keys held for another app would replay into
+/// the new front app: they are dropped instead, key downs only, as a
+/// guard's release does when the front moved (`yielding_destination`).
+pub fn adopts(old_app: i32, app: i32) -> bool {
+    old_app == app
 }
 
 /// What carries over to a hold, `owned` or not, from the old hold that
@@ -85,14 +99,60 @@ pub fn is_user_input(kind: Kind) -> bool {
 /// when the app is still in front and that window, if accessibility
 /// names one, is not on an Agent Display; a front hold takes over when
 /// an agent's window takes the focus. Otherwise its key downs are
-/// dropped.
+/// dropped. On a normal release check the front last, as the lookup can
+/// take time.
+///
+/// Any other end, as the `BACKSTOP` when the guard thread stalls or an
+/// abandoned hold, drops key downs only while an agent's menu is listed
+/// (`menu_listed`): they could choose a menu command. With no menu listed
+/// the user's typing goes on to their front app. Never wait for a window
+/// lookup then.
 pub fn yielding_destination(
-    front_is_app: bool,
-    focused_on_agent_display: Option<bool>,
+    why: End,
+    menu_listed: bool,
+    focused_on_agent_display: impl FnOnce() -> Option<bool>,
+    front_is_app: impl FnOnce() -> bool,
 ) -> Destination {
-    match (front_is_app, focused_on_agent_display) {
-        (true, None | Some(false)) => Destination::Send,
-        (true, Some(true)) | (false, _) => Destination::Discard,
+    let send = match why {
+        End::HandedBack => focused_on_agent_display() != Some(true) && front_is_app(),
+        _ => !menu_listed && front_is_app(),
+    };
+    if send {
+        Destination::Send
+    } else {
+        Destination::Discard
+    }
+}
+
+/// Live input can overtake a held batch until the tap sees the batch
+/// again. Only events from this replay count toward catching up.
+#[derive(Debug)]
+pub struct Replay {
+    mark: i64,
+    pending: usize,
+}
+
+impl Replay {
+    pub fn new(mark: i64, count: usize) -> Self {
+        Self {
+            mark,
+            pending: count,
+        }
+    }
+
+    /// Whether a new event must be posted behind input still in flight.
+    pub fn defer(&mut self, mark: i64, from_agent: bool) -> bool {
+        if mark == self.mark {
+            self.pending = self.pending.saturating_sub(1);
+            return false;
+        }
+        !from_agent && self.pending > 0
+    }
+
+    /// A fresh event joined the tail. Its return must be observed too.
+    pub fn queued(&mut self) -> i64 {
+        self.pending = self.pending.saturating_add(1);
+        self.mark
     }
 }
 
@@ -100,6 +160,22 @@ pub fn yielding_destination(
 mod tests {
     use super::*;
     use crate::key_hold::{KeyHold, Seen, Verdict};
+
+    #[test]
+    fn live_keys_can_pass_as_soon_as_the_last_repost_has_returned() {
+        let mut replay = Replay::new(17, 2);
+        assert!(!replay.defer(17, true));
+        assert!(!replay.defer(16, true), "older replay");
+        assert!(replay.defer(0, false));
+        assert_eq!(replay.queued(), 17);
+        assert!(!replay.defer(17, true));
+        assert!(replay.defer(0, false), "the new tail is still in flight");
+        assert!(!replay.defer(17, true));
+        assert!(!replay.defer(0, false), "no more copying live input");
+        assert!(!replay.defer(17, true));
+        assert!(!replay.defer(0, false));
+        assert!(!Replay::new(18, 0).defer(0, false));
+    }
 
     #[test]
     fn a_front_or_launch_hold_takes_over_the_guards_hold_and_nothing_else() {
@@ -181,16 +257,99 @@ mod tests {
     /// window now: nothing names W1, so nothing raises it.
     #[test]
     fn a_guards_hold_sends_to_the_focused_window_without_moving_focus() {
-        assert_eq!(yielding_destination(true, Some(false)), Destination::Send);
+        let release =
+            |front, agent| yielding_destination(End::HandedBack, false, || agent, || front);
+        assert_eq!(release(true, Some(false)), Destination::Send);
         // No focused window, or accessibility didn't say: the keys go
         // where the app takes them, as without the hold.
-        assert_eq!(yielding_destination(true, None), Destination::Send);
-        assert_eq!(yielding_destination(true, Some(true)), Destination::Discard);
-        assert_eq!(yielding_destination(false, None), Destination::Discard);
+        assert_eq!(release(true, None), Destination::Send);
+        assert_eq!(release(true, Some(true)), Destination::Discard);
+        assert_eq!(release(false, None), Destination::Discard);
+        assert_eq!(release(false, Some(false)), Destination::Discard);
+    }
+
+    #[test]
+    fn a_timeout_drops_only_key_downs_without_waiting_for_an_app() {
+        use crate::key_hold::sent_on_discard;
+        let mut queried = false;
+        let to = yielding_destination(
+            End::TimedOut,
+            true,
+            || {
+                queried = true;
+                Some(false)
+            },
+            || true,
+        );
+        assert_eq!(to, Destination::Discard);
+        assert!(!queried);
+        assert!(!sent_on_discard(Kind::KeyDown));
+        for kind in [
+            Kind::KeyUp,
+            Kind::Modifiers,
+            Kind::ModifiersUp,
+            Kind::MouseDown,
+            Kind::MouseUp,
+        ] {
+            assert!(sent_on_discard(kind));
+        }
+    }
+
+    #[test]
+    fn a_front_change_during_the_focus_read_prevents_replay() {
+        let front = std::cell::Cell::new(true);
         assert_eq!(
-            yielding_destination(false, Some(false)),
+            yielding_destination(
+                End::HandedBack,
+                false,
+                || {
+                    front.set(false);
+                    Some(false)
+                },
+                || front.get()
+            ),
             Destination::Discard
         );
+    }
+
+    /// A launch hold for Safari's window takes over the guard's hold of
+    /// Cursor's keys after a Space swipe: Cursor's keys don't go to
+    /// Safari. A press carried over waits for the guard's close.
+    /// From the `CodeRabbit` review of #472.
+    #[test]
+    fn a_takeover_keeps_only_the_same_apps_keys_and_waits_to_end() {
+        assert!(adopts(200, 200));
+        assert!(!adopts(200, 400));
+        assert!(CARRIED_END_AFTER >= crate::menu_guard::CLOSE_WAIT);
+    }
+
+    /// The guard thread stalled past `BACKSTOP` with no menu listed, or
+    /// the hold was abandoned: the user's typing goes on to their app,
+    /// without a window lookup. With a menu listed, key downs drop.
+    #[test]
+    fn a_stalled_guard_without_a_menu_keeps_the_users_typing() {
+        for why in [End::TimedOut, End::Abandoned] {
+            let mut queried = false;
+            let to = yielding_destination(
+                why,
+                false,
+                || {
+                    queried = true;
+                    Some(true)
+                },
+                || true,
+            );
+            assert_eq!(to, Destination::Send);
+            assert!(!queried);
+            assert_eq!(
+                yielding_destination(why, true, || None, || true),
+                Destination::Discard
+            );
+            assert_eq!(
+                yielding_destination(why, false, || None, || false),
+                Destination::Discard
+            );
+        }
     }
 
     /// The guard closes the menus at its next look and waits up to

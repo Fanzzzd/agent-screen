@@ -60,7 +60,7 @@ pub const TAG: i64 = 0x4153_5121;
 /// Whether `EventSourceUserData` marks an event Agent Screen itself posted
 /// or replayed (`real_input::TAG`, `key_hold::TAG`, or `armed_hold::TAG`).
 pub(crate) fn is_agent_screen_tag(mark: i64) -> bool {
-    mark == TAG || mark == super::key_hold::TAG || mark == super::armed_hold::TAG
+    mark == TAG || super::key_hold::is_replay(mark) || mark == super::armed_hold::TAG
 }
 
 /// The app a loan is pressing in, 0 for none. The guard that gives the

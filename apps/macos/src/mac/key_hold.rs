@@ -14,7 +14,7 @@
 
 use crate::model::WindowTarget;
 use agent_screen_model::hold_takeover::{
-    self, BACKSTOP, Carried, Current, Start, yielding_destination,
+    self, BACKSTOP, CARRIED_END_AFTER, Carried, Current, Replay, Start, yielding_destination,
 };
 use agent_screen_model::key_hold::{
     Destination, End, KeyHold, Kind, MAX_HOLD_MS, Seen, Verdict, destination, sent_on_discard,
@@ -32,8 +32,17 @@ use std::time::{Duration, Instant};
 /// Marks the keys this module sends on: "ASKH".
 pub const TAG: i64 = 0x4153_4b48;
 
-/// After a hold, keys still on their way to the tap are sent on behind
-/// the held ones for this long, so none passes ahead of them.
+/// A batch's own marker keeps a previous hold's late events from ending
+/// this drain. The prefix identifies replays to the other taps.
+pub(crate) fn replay_tag(id: u64) -> i64 {
+    (TAG << u32::BITS) | (id.cast_signed() & i64::from(u32::MAX))
+}
+
+pub(crate) fn is_replay(mark: i64) -> bool {
+    mark == TAG || mark >> u32::BITS == TAG
+}
+
+/// Backstop if the tap misses an event, as when mouse drags coalesce.
 const DRAIN: Duration = Duration::from_millis(300);
 
 struct Held(CFRetained<CGEvent>);
@@ -62,9 +71,10 @@ enum State {
         /// input.
         backstop: bool,
     },
-    /// Sending on keys that reach the tap after the hold, until `until`.
+    /// Queue fresh input only behind events still in flight.
     Draining {
         until: Instant,
+        replay: Replay,
     },
 }
 
@@ -263,12 +273,32 @@ fn begin(
                     id: old,
                     hold: old_hold,
                     asked: old_asked,
+                    started: old_started,
                     ..
                 },
             ) => {
-                log::info!("key hold: hold {id} takes over yielding hold {old}");
-                hold = hold.take_over(old_hold);
-                carry = hold_takeover::carried(*old_asked, owned);
+                if hold_takeover::adopts(old_hold.app(), app) {
+                    log::info!("key hold: hold {id} takes over yielding hold {old}");
+                    hold = hold.take_over(old_hold);
+                    carry = hold_takeover::carried(*old_asked, owned);
+                } else {
+                    // Keys held for another app would replay into this
+                    // one: drop their key downs, as a guard's release does
+                    // when the front moved.
+                    log::info!(
+                        "key hold: hold {id} for pid {app} ends yielding hold {old} for pid {} without its keys",
+                        old_hold.app()
+                    );
+                    let held = old_hold.release(End::HandedBack);
+                    let mark = replay_tag(*old);
+                    send_on(
+                        held,
+                        End::HandedBack,
+                        *old_started,
+                        Destination::Discard,
+                        mark,
+                    );
+                }
             }
             _ => {}
         }
@@ -290,11 +320,9 @@ fn begin(
         };
         if let Some(why) = end_now {
             // The user pressed during the hold taken over: end this one
-            // now, as that press would have.
-            let spawned = std::thread::Builder::new()
-                .name("key-hold-end".into())
-                .spawn(move || finish(id, why));
-            if spawned.is_err() {
+            // as that press would have, once the guard could close the
+            // agent's menu (`hold_takeover::CARRIED_END_AFTER`).
+            if !end_after(id, CARRIED_END_AFTER, why) {
                 log::warn!("key hold: couldn't end hold {id} at the press it took over");
             }
         }
@@ -303,22 +331,24 @@ fn begin(
     log::debug!("key hold: holding keys for {app}");
     // However the launch goes, the hold ends in time.
     if let Some(limit) = limit {
-        end_after(id, limit);
+        end_after(id, limit, End::TimedOut);
     }
     Some(Hold { id })
 }
 
-/// End hold `id` after `wait`, if it still goes on then.
-fn end_after(id: u64, wait: Duration) {
+/// End hold `id` for `why` after `wait`, if it still goes on then.
+/// False when the timer couldn't start.
+fn end_after(id: u64, wait: Duration, why: End) -> bool {
     let spawned = std::thread::Builder::new()
         .name("key-hold-limit".into())
         .spawn(move || {
             std::thread::sleep(wait);
-            finish(id, End::TimedOut);
+            finish(id, why);
         });
     if spawned.is_err() {
         log::warn!("key hold: no timer for hold {id}");
     }
+    spawned.is_ok()
 }
 
 /// End hold `id`, if it is still the one going on: make the user's window
@@ -371,38 +401,44 @@ pub fn finish(id: u64, why: End) -> bool {
             let front_is_app = super::input::front() == Some(app);
             destination(front_is_app, user_key, key_on_agent_display)
         }
-        // A yielding hold never moves the focus.
+        // A yielding hold never moves the focus. The deadline must
+        // also work while the guard is stuck in a window lookup.
         None => yielding_destination(
-            super::input::front() == Some(app),
-            focused_on_agent_display(),
+            why,
+            super::menu_guard::menu_listed(),
+            focused_on_agent_display,
+            || super::input::front() == Some(app),
         ),
     };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(&*state, State::Holding { id: current, .. } if *current == id) {
         return false;
     }
-    let next = match to {
-        Destination::Send => State::Draining {
-            until: Instant::now() + DRAIN,
-        },
-        Destination::Discard => State::Idle,
-    };
     let State::Holding {
         mut hold, started, ..
-    } = std::mem::replace(&mut *state, next)
+    } = std::mem::replace(&mut *state, State::Idle)
     else {
         return false;
     };
     let held = hold.release(why);
     let why = hold.ended().unwrap_or(why);
-    send_on(held, why, started, to);
-    if to == Destination::Discard
-        && let Some(Some(tap)) = TAP.get()
-    {
+    let drain = to == Destination::Send && !held.is_empty();
+    let mark = replay_tag(id);
+    let count = held.len();
+    // The tap is waiting on the same lock. Start the drain deadline
+    // after posting, so a slow post can't consume the entire interval.
+    send_on(held, why, started, to, mark);
+    if drain {
+        *state = State::Draining {
+            until: Instant::now() + DRAIN,
+            replay: Replay::new(mark, count),
+        };
+    }
+    if !drain && let Some(Some(tap)) = TAP.get() {
         CGEvent::tap_enable(&tap.0, false);
     }
     drop(state);
-    if to == Destination::Send {
+    if drain {
         end_drain_later();
     }
     true
@@ -434,7 +470,7 @@ fn make_key(user: WindowTarget, until: Instant) -> bool {
 /// Send `held` on, in order, all of it or all but its key downs, and note
 /// what the hold did. Called with the state locked, so input the tap sees
 /// meanwhile waits and goes after.
-fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination) {
+fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination, mark: i64) {
     let sent = to == Destination::Send;
     let key_downs = held.iter().filter(|(k, _)| *k == Kind::KeyDown).count();
     let stats = Stats {
@@ -447,7 +483,7 @@ fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination)
     };
     for (kind, Held(event)) in &held {
         if sent || sent_on_discard(*kind) {
-            CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, TAG);
+            CGEvent::set_integer_value_field(Some(event), CGEventField::EventSourceUserData, mark);
             if matches!(kind, Kind::MouseDown | Kind::MouseUp) {
                 super::real_input::user_buttons_event(event);
             }
@@ -458,9 +494,7 @@ fn send_on(held: Vec<(Kind, Held)>, why: End, started: Instant, to: Destination)
     match (why, sent) {
         (End::HandedBack, true) => log::info!("key hold: {stats:?}"),
         (_, true) => log::warn!("key hold: ended before the hand-back: {stats:?}"),
-        (_, false) => log::warn!(
-            "key hold: the user's window couldn't be made key, so the held key downs were dropped rather than sent to the agent's window: {stats:?}"
-        ),
+        (_, false) => log::warn!("key hold: no safe destination for held key downs: {stats:?}"),
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
 }
@@ -476,7 +510,7 @@ fn end_drain_later() {
 
 fn end_drain() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(*state, State::Draining { until } if Instant::now() >= until) {
+    if matches!(*state, State::Draining { until, .. } if Instant::now() >= until) {
         *state = State::Idle;
         if let Some(Some(tap)) = TAP.get() {
             CGEvent::tap_enable(&tap.0, false);
@@ -568,8 +602,8 @@ unsafe extern "C-unwind" fn seen(
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match &mut *state {
         State::Idle => event.as_ptr(),
-        State::Draining { until } => {
-            if ours || Instant::now() >= *until {
+        State::Draining { until, replay } => {
+            if Instant::now() >= *until || !replay.defer(mark, ours) {
                 return event.as_ptr();
             }
             // Behind the held keys, which went out before it. The observer
@@ -582,7 +616,11 @@ unsafe extern "C-unwind" fn seen(
                 CGEvent::integer_value_field(Some(cg), CGEventField::MouseEventButtonNumber);
             let timestamp = CGEvent::timestamp(Some(cg));
             super::real_input::user_event_at(kind, button_number, timestamp);
-            CGEvent::set_integer_value_field(Some(&copy), CGEventField::EventSourceUserData, TAG);
+            CGEvent::set_integer_value_field(
+                Some(&copy),
+                CGEventField::EventSourceUserData,
+                replay.queued(),
+            );
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&copy));
             std::ptr::null_mut()
         }
@@ -629,8 +667,10 @@ unsafe extern "C-unwind" fn seen(
                 USER_INPUT.fetch_add(1, Ordering::SeqCst);
                 // Bound the user's keys without the menu guard's thread.
                 if *yielding && !*backstop {
-                    *backstop = true;
-                    end_after(*id, BACKSTOP);
+                    super::menu_guard::input_held();
+                    // A timer that failed to start tries again at the
+                    // next input.
+                    *backstop = end_after(*id, BACKSTOP, End::TimedOut);
                 }
             }
             let why = match verdict {

@@ -1565,7 +1565,7 @@
 1 clippy::ptr_as_ptr apps/macos/src/mac/permissions.rs
 2 clippy::ptr_as_ptr apps/macos/src/phone/frame.rs
 1 clippy::ptr_cast_constness apps/macos/src/mac/assist.rs
-4 clippy::ptr_cast_constness apps/macos/src/mac/ax/actions.rs
+3 clippy::ptr_cast_constness apps/macos/src/mac/ax/actions.rs
 8 clippy::ptr_cast_constness apps/macos/src/mac/ax/ffi.rs
 1 clippy::ptr_cast_constness apps/macos/src/mac/ax/menus.rs
 1 clippy::ptr_cast_constness apps/macos/src/mac/ax/text.rs
@@ -2114,11 +2114,11 @@
 1 clippy::undocumented_unsafe_blocks apps/macos/src/mac/armed_hold/mod.rs
 5 clippy::undocumented_unsafe_blocks apps/macos/src/mac/armed_hold/tap.rs
 7 clippy::undocumented_unsafe_blocks apps/macos/src/mac/assist.rs
-15 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/actions.rs
+13 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/actions.rs
 29 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/ffi.rs
 15 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/focus.rs
 2 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/guarded.rs
-10 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/menus.rs
+7 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/menus.rs
 1 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/mod.rs
 3 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/placement.rs
 10 clippy::undocumented_unsafe_blocks apps/macos/src/mac/ax/text.rs
@@ -2520,7 +2520,7 @@
 18 unreachable_pub apps/macos/src/mac/ime/mod.rs
 3 unreachable_pub apps/macos/src/mac/ime/source.rs
 17 unreachable_pub apps/macos/src/mac/input/agent_keys.rs
-5 unreachable_pub apps/macos/src/mac/input/agent_pointer.rs
+3 unreachable_pub apps/macos/src/mac/input/agent_pointer.rs
 6 unreachable_pub apps/macos/src/mac/input/click_target.rs
 7 unreachable_pub apps/macos/src/mac/input/drag.rs
 20 unreachable_pub apps/macos/src/mac/input/forwarder.rs

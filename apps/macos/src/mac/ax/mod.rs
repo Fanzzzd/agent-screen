@@ -12,6 +12,7 @@ mod text;
 mod tree;
 mod window;
 
+pub(crate) use actions::menu_opener_at;
 pub use actions::{
     Action, action_result_if, actions, drag_slider, element_at, on_screen_at,
     open_in_address_field, perform, perform_if, target_at, try_action, try_action_if,
@@ -28,6 +29,7 @@ pub use focus::{
     is_window_or_sheet_focused,
 };
 pub(crate) use focus::{host_window_id, read_focused_window_id, strict_focused_window_or_sheet_id};
+pub(crate) use menus::{Cancel, cancel_menu_until};
 pub use menus::{
     NewWindow, cancel_menu_at, dock_app_at, menu_bar_elements, menu_bar_path, menu_items,
     press_menu_item_at, press_new_window_with, press_reopen_item, submenu,
