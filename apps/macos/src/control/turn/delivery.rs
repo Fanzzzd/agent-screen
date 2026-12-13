@@ -240,7 +240,7 @@ fn timeout_answer<T>(
 fn pending_message(app: &str, w: u32, at: AtTimeout, entries: &[window_turn::Entry]) -> String {
     let mut message = if at == AtTimeout::Arriving {
         format!(
-            "the {app} window (window_id {w}) is being moved to your display now. In about 3 s, call place_window again with the same arguments: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
+            "the {app} window (window_id {w}) is being moved to your display now. In about 3 s, call place_window again with window_id {w} and your other arguments (display, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
         )
     } else {
         format!(
@@ -587,7 +587,7 @@ mod tests {
         let message = timeout_answer(&mut d, "WeCom", 123, 8, 40).unwrap();
         assert!(message.contains("window_id 123"), "{message}");
         assert!(
-            message.contains("call place_window again with the same arguments"),
+            message.contains("call place_window again with window_id 123"),
             "{message}"
         );
         assert!(message.contains("\"w\":456"), "{message}");
@@ -596,5 +596,29 @@ mod tests {
                 .iter()
                 .all(|e| e.ev.is_none())
         );
+    }
+
+    /// Display 8 asked for WeCom by app name and timed out while it was
+    /// arriving. Once the handoff lands, the repeat with the answer's
+    /// window_id takes just its new frame; a repeat by app name would not.
+    #[test]
+    fn a_repeat_by_the_answers_window_id_frames_the_arrived_window() {
+        use agent_screen_model::placement::frame_in_place;
+        let mut d = holder_and_asker();
+        let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
+        let message = timeout_answer(&mut d, "WeCom", 123, 8, 40).unwrap();
+        let id: i64 = message
+            .split("call place_window again with window_id ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .expect(&message);
+        assert!(d.turn_moved_if(123, 8, Why::Done, None, 50, moved.move_token, None));
+        d.finish_transfer(&moved);
+        assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::Arrived);
+        // WeCom is now on display 8 beside a window of its own.
+        let here = [789, 123];
+        assert_eq!(frame_in_place(Some(id), here), Some(123));
+        assert_eq!(frame_in_place(None, here), None);
     }
 }

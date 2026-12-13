@@ -22,7 +22,7 @@ use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, FrameRequest, Origin, WindowTarget};
 use agent_screen_model::access::{Authority, Refusal};
-use agent_screen_model::placement::NamedApp;
+use agent_screen_model::placement::{NamedApp, frame_in_place};
 use agent_screen_model::{access, window_turn};
 use gpui::{AsyncApp, Entity};
 
@@ -61,9 +61,9 @@ pub(in crate::control::agent) async fn place_window_action(
     // A window already on the display only takes its new frame.
     if let Some(wanted) = wanted {
         let here = off(cx, move || {
-            windows::on_display(id)
-                .into_iter()
-                .find(|w| w.target.window_id as i64 == wanted)
+            let on = windows::on_display(id);
+            let framed = frame_in_place(Some(wanted), on.iter().map(|w| w.target.window_id))?;
+            on.into_iter().find(|w| w.target.window_id == framed)
         })
         .await;
         if let Some(window) = here {
