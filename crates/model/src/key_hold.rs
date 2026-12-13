@@ -57,6 +57,9 @@ pub enum Kind {
     KeyUp,
     /// A modifier key's change.
     Modifiers,
+    /// A modifier key's change that leaves none down: the end of a tap of
+    /// a modifier alone, or of a chord.
+    ModifiersUp,
     MouseDown,
     MouseUp,
     MouseDragged,
@@ -158,6 +161,10 @@ impl<E> KeyHold<E> {
         self.held.iter().any(|(kind, _)| *kind == Kind::KeyDown)
     }
 
+    pub fn holds_nothing(&self) -> bool {
+        self.held.is_empty()
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -194,6 +201,20 @@ impl<E> KeyHold<E> {
             true => (Verdict::HoldAndEnd, None),
             false => (Verdict::Hold, None),
         }
+    }
+
+    /// Take over yielding hold `old` (`menu_guard`), which ends handed
+    /// back: what it held comes first in this one, and the releases of its
+    /// presses are held with them, so nothing it held goes out while the
+    /// agent's menu it guarded may still take it.
+    #[must_use]
+    pub fn take_over(mut self, old: &mut Self) -> Self {
+        let pressed = std::mem::take(&mut old.pressed);
+        let mut held = old.release(End::HandedBack);
+        held.append(&mut self.held);
+        self.held = held;
+        self.pressed.extend(pressed);
+        self
     }
 
     /// End the hold, if it is still open, and take what it held, in the
@@ -316,7 +337,10 @@ impl Armed {
                 } else if self.count + 1 == MAX_EVENTS {
                     self.count += 1;
                     ArmedVerdict::HoldAndEnd
-                } else if matches!(kind, Kind::Modifiers | Kind::KeyUp | Kind::MouseUp) {
+                } else if matches!(
+                    kind,
+                    Kind::Modifiers | Kind::ModifiersUp | Kind::KeyUp | Kind::MouseUp
+                ) {
                     // Full and ending: a release, or a modifier change,
                     // is always kept, so no press goes out without the
                     // release that ends it. `MAX_HOLD_MS` bounds them.

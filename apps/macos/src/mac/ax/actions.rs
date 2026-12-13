@@ -1,13 +1,14 @@
 use super::Element;
 use super::ffi::{
     Budget, application, attribute, element_attribute, elements_attribute, pid_of, set_attribute,
-    set_attribute_answer_if, settable, string_attribute, window_id,
+    set_attribute_answer_if, settable, string_attribute, try_string_attribute, window_id,
 };
 use super::guarded::{Outcome, write_action};
 use super::menus::item_name;
 use super::placement::MoveError;
 use super::window::{frame, window_element};
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::menu_guard::Opener;
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType};
 use std::ptr::NonNull;
@@ -309,14 +310,60 @@ pub fn element_at(pid: i32, at: (f64, f64)) -> Option<Element> {
     element_at_in(&application(pid), at)
 }
 
+/// A quick role check for a posted click. A slow app must not delay
+/// every click for the usual accessibility timeout. Use fresh elements
+/// so these short timeouts don't affect a later action. A hit test or
+/// role read that fails or runs out of time is `Unknown`, not a control
+/// that opens no menu.
+pub(crate) fn menu_opener_at(pid: i32, at: (f64, f64)) -> Opener {
+    let budget = Budget(std::time::Instant::now() + std::time::Duration::from_millis(15));
+    let app = application(pid);
+    if !budget.arm(&app) {
+        return Opener::Unknown;
+    }
+    let element = match try_element_at_in(&app, at) {
+        Ok(Some(element)) => element,
+        Ok(None) => return Opener::NotMenu,
+        Err(_) => return Opener::Unknown,
+    };
+    if !budget.arm(&element) {
+        return Opener::Unknown;
+    }
+    match try_string_attribute(&element, "AXRole") {
+        Ok(role)
+            if role
+                .as_deref()
+                .is_some_and(agent_screen_model::shared_app::may_open_menu) =>
+        {
+            Opener::Menu
+        }
+        Ok(_) => Opener::NotMenu,
+        Err(_) => Opener::Unknown,
+    }
+}
+
 /// The element at a global point of `app`, an application element.
 pub(super) fn element_at_in(app: &AXUIElement, at: (f64, f64)) -> Option<Element> {
+    try_element_at_in(app, at).ok().flatten()
+}
+
+/// Keep a failed hit test distinct from a point with no element. A
+/// timeout can't establish that a menu has gone.
+pub(super) fn try_element_at_in(
+    app: &AXUIElement,
+    at: (f64, f64),
+) -> Result<Option<Element>, AXError> {
     let mut raw: *const AXUIElement = std::ptr::null();
+    // SAFETY: the out pointer is writable and remains valid through the call.
     let error =
         unsafe { app.copy_element_at_position(at.0 as f32, at.1 as f32, NonNull::from(&mut raw)) };
-    let raw = NonNull::new(raw as *mut AXUIElement)?;
-    let element = unsafe { CFRetained::from_raw(raw) };
-    (error == AXError::Success).then_some(element)
+    // SAFETY: a non-null Copy result transfers one retain to the caller.
+    let element = NonNull::new(raw.cast_mut()).map(|p| unsafe { CFRetained::from_raw(p) });
+    match error {
+        AXError::Success => Ok(element),
+        AXError::NoValue => Ok(None),
+        _ => Err(error),
+    }
 }
 
 /// What accessibility says is at a global point of app `pid`, for a real

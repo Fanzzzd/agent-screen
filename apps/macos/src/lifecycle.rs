@@ -459,7 +459,7 @@ pub fn flush() -> bool {
 }
 
 /// Local date and time to the millisecond, as the unified log shows it.
-fn now() -> String {
+pub(crate) fn now() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

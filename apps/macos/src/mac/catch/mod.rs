@@ -4,6 +4,7 @@
 //! workspace and lays their windows out around it.
 
 mod observer;
+mod workers;
 
 pub use observer::Catch;
 
@@ -111,8 +112,35 @@ pub fn end_cold_start(display: DisplayId, pid: i32) {
         .retain(|(d, p, _)| !(*d == display && *p == Some(pid)));
 }
 
+/// When an agent last drove a display, or the user one through its viewer.
+static LAST_DRIVEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// When a display was last driven (`agent_acted`), if ever.
+pub(crate) fn last_driven() -> Option<std::time::Instant> {
+    *lock(&LAST_DRIVEN)
+}
+
+/// When the user last pressed something outside Agent Screen that can
+/// move the keyboard focus to a text field: a click, Tab, or a Command
+/// shortcut such as Command-L.
+static LAST_FOCUS_PRESS: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// The user pressed Tab, Shift-Tab or a Command shortcut outside Agent
+/// Screen.
+pub(crate) fn user_pressed_focus_key() {
+    *lock(&LAST_FOCUS_PRESS) = Some(std::time::Instant::now());
+}
+
+/// When the user last clicked, or pressed Tab or a Command shortcut,
+/// outside Agent Screen: the presses that focus a field. Typing into a field already focused does
+/// not.
+pub(crate) fn last_focus_press() -> Option<std::time::Instant> {
+    *lock(&LAST_FOCUS_PRESS)
+}
+
 fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
     let now = std::time::Instant::now();
+    *lock(&LAST_DRIVEN) = Some(now);
     let mut acted = ACTED.lock().unwrap_or_else(|e| e.into_inner());
     acted.retain(|(_, _, until)| *until > now);
     let until = now + span;
@@ -129,6 +157,9 @@ fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
 pub fn user_acted(towards: Towards) {
     crate::control::agent::note_reopen_user_input(towards);
     let now = std::time::Instant::now();
+    if matches!(towards, Towards::Window(..) | Towards::Unknown) {
+        *lock(&LAST_FOCUS_PRESS) = Some(now);
+    }
     let mut input = USER_INPUT.lock().unwrap_or_else(|e| e.into_inner());
     // Kept as long as the launch's watch may ask what came after a
     // window showed.
@@ -282,6 +313,15 @@ pub fn note_ours(pid: i32) {
     let mut ours = lock(&OURS);
     ours.retain(|(p, at)| *p != pid && now.duration_since(*at) <= span);
     ours.push((pid, now));
+}
+
+/// Whether Agent Screen brought `pid` forward itself in the last
+/// `transit::OURS_MS` (`note_ours`).
+pub(crate) fn ours_lately(pid: i32) -> bool {
+    let span = std::time::Duration::from_millis(agent_screen_model::transit::OURS_MS);
+    lock(&OURS)
+        .iter()
+        .any(|&(p, at)| p == pid && at.elapsed() <= span)
 }
 
 /// What brought `pid` to the front, as the Transit Display reads it (rule
@@ -439,7 +479,10 @@ fn timed_targets(
         .into_iter()
         .map(|(at, towards)| {
             let to = match towards {
-                Towards::App(p) => Some(p),
+                // A key that went to an app only because an agent's input
+                // had just brought it to the front was meant for the app
+                // the user had in front (#466).
+                Towards::App(p) => Some(super::launch_front::meant(p, at).unwrap_or(p)),
                 Towards::Window(id, front) => shown
                     .iter()
                     .find(|w| w.target.window_id == id)

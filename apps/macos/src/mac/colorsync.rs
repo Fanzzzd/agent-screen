@@ -251,6 +251,10 @@ pub struct Report {
 
 /// Run the helper. Blocking, up to a few seconds.
 pub fn reclaim() -> Result<Report, String> {
+    // An identity `remember` queued and not yet saved would be dropped.
+    if !crate::state::store().settle(SETTLE_LIMIT) {
+        return Err("identities are still being saved; reclaim waits".into());
+    }
     let mut args = vec![
         "-n".to_string(),
         INSTALLED.to_string(),
@@ -317,15 +321,21 @@ pub fn remember(serial: u32, slot: u32, display: u32) {
     // Every instance writes this record: the user's and a test one adopting
     // displays at once would each write back what it read, and one serial's
     // identity would be lost, so the next reclaim unregisters it (#288).
-    // The store holds the write lock from the read to the write.
-    crate::state::store().update(|Identities(mut all)| {
+    // The store holds the write lock from the read to the write. It runs
+    // on the store's thread: adopting a display runs on the main thread,
+    // and the write may wait seconds for another instance's lock or the
+    // disk. `reclaim` settles it before it reads.
+    crate::state::store().update_later(move |Identities(mut all)| {
         if all.get(&serial.to_string()) == Some(&uuid) {
-            return ((), None);
+            return None;
         }
         all.insert(serial.to_string(), uuid);
-        ((), Some(Identities(all)))
+        Some(Identities(all))
     });
 }
+
+/// How long reclaim waits for identities `remember` queued.
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The identities reclaim keeps.
 fn kept() -> BTreeSet<String> {

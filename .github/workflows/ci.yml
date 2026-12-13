@@ -29,7 +29,7 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # The changeset reminder compares a push with the commit before.
@@ -189,7 +189,7 @@ jobs:
     env:
       CARGO_BUILD_WARNINGS: deny
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Build for the macOS that Info.plist says the app needs, as
@@ -224,6 +224,11 @@ jobs:
         run: .github/scripts/check-lint-ratchet.py
       - run: cargo nextest run --workspace --locked
       - run: cargo test --doc --workspace --locked
+      # Debug-only code (`cfg(debug_assertions)`) must stay out of release
+      # builds; #455 broke the release build and only the push run caught it.
+      - name: Does the app compile without debug assertions?
+        if: github.event_name == 'pull_request'
+        run: cargo check --release --locked -p agent-screen
       # The app says it needs macOS 15. It builds only with the macOS 26
       # SDK, so build the release binary here and start it on 15 below, as
       # release.sh builds it. Pushes only: a pull request's merge runs it.

@@ -122,10 +122,13 @@ pub fn hold_while(
 
 /// Wait while a loan holds `pid`, up to `WAIT_MS`. False when it still
 /// does; on a display's input thread the job's [`job_done`] then says so.
-fn wait_out_loan(pid: i32) -> bool {
+fn wait_out_loan(pid: i32, go: impl Fn() -> bool) -> bool {
     let start = Instant::now();
     let mut held = turns();
     loop {
+        if !go() {
+            return false;
+        }
         let Some(holder) = held.holder(pid).filter(|t| t.what == What::Loan) else {
             return true;
         };
@@ -139,7 +142,7 @@ fn wait_out_loan(pid: i32) -> bool {
             return false;
         }
         held = FREED
-            .wait_timeout(held, left)
+            .wait_timeout(held, left.min(LOOK))
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
@@ -148,11 +151,11 @@ fn wait_out_loan(pid: i32) -> bool {
 /// Before input to `pid` that moves no key focus, as a hover: wait out a
 /// loan only, from any thread. A process refused once in a job is refused
 /// again at once.
-pub fn pass(pid: i32) -> bool {
+pub fn pass(pid: i32, go: impl Fn() -> bool) -> bool {
     if HERE.with(|here| here.borrow().busy.is_some_and(|b| b.pid() == pid)) {
         return false;
     }
-    wait_out_loan(pid)
+    wait_out_loan(pid, go)
 }
 
 #[derive(Default)]
@@ -176,6 +179,13 @@ pub fn bind(display: DisplayId) {
 /// out a loan. False when nothing may go out; the job's [`job_done`] says
 /// why. A process refused once in a job is refused again at once.
 pub fn take(pid: i32, what: What) -> bool {
+    take_while(pid, what, || true)
+}
+
+/// A queued agent press must give way to Takeover, even when another
+/// display keeps the process busy. As in `hold_while`, `go` runs with
+/// the turns locked and must only check a local flag.
+pub(crate) fn take_while(pid: i32, what: What, go: impl Fn() -> bool) -> bool {
     let (display, holding, refused) = HERE.with(|here| {
         let here = here.borrow();
         (
@@ -185,20 +195,21 @@ pub fn take(pid: i32, what: What) -> bool {
         )
     });
     let Some(display) = display else {
-        return wait_out_loan(pid);
+        return wait_out_loan(pid, go);
     };
     if holding {
-        return true;
+        return go();
     }
     if refused {
         return false;
     }
-    match hold(pid, display, what) {
+    match hold_while(pid, display, what, Instant::now(), go) {
         Ok(held) => {
             HERE.with(|here| here.borrow_mut().held.push(held));
             true
         }
-        Err(busy) => {
+        Err(Stop::Cancelled) => false,
+        Err(Stop::Busy(busy)) => {
             note(busy);
             false
         }
@@ -243,6 +254,40 @@ mod tests {
         assert_eq!(job_done(), None);
         assert_eq!(other.join().unwrap(), (true, Some(8)));
         assert_eq!(turns().holder(pid), None);
+    }
+
+    #[test]
+    fn takeover_aborts_a_queued_press_without_marking_the_app_busy() -> Result<(), Busy> {
+        let pid = 101_017;
+        let other = hold(pid, 41, What::Keys)?;
+        bind(42);
+        // The first check passes. Takeover starts while this display
+        // waits for the other display to finish typing.
+        let allowed = std::cell::Cell::new(true);
+        assert!(!take_while(pid, What::Pointer, || allowed.replace(false)));
+        assert_eq!(job_done(), None);
+        assert_eq!(turns().holder(pid).map(|t| t.display), Some(41));
+        drop(other);
+        // The user's Viewer press can still take the turn. An agent
+        // cannot reuse that turn after it has been stopped.
+        assert!(take(pid, What::Pointer));
+        assert!(!take_while(pid, What::Pointer, || false));
+        assert_eq!(job_done(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_queued_hover_or_scroll_stops_during_a_loan() -> Result<(), Busy> {
+        let pid = 101_018;
+        let loan = hold(pid, 51, What::Loan)?;
+        bind(52);
+        let allowed = std::cell::Cell::new(true);
+        assert!(!pass(pid, || allowed.replace(false)));
+        assert_eq!(job_done(), None);
+        drop(loan);
+        assert!(!pass(pid, || false));
+        assert!(pass(pid, || true));
+        Ok(())
     }
 
     #[test]

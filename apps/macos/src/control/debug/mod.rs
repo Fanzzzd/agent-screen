@@ -430,10 +430,17 @@ pub(super) async fn handle(
             .map_err(ControlError::failed)
         }
         // Test hook: a key press of the user's that went to `pid`, as the
-        // global key monitor reports one typed into Spotlight.
+        // global key monitor reports one typed into Spotlight. Without
+        // `pid`, one to whichever app is in front, as the monitor reports
+        // the user's typing.
         "debugUserKey" => {
-            let pid = required!(p.require_int("pid")) as i32;
-            off(cx, move || crate::mac::catch::user_key_to(pid)).await;
+            match p.int("pid") {
+                Some(pid) => {
+                    let pid = pid as i32;
+                    off(cx, move || crate::mac::catch::user_key_to(pid)).await;
+                }
+                None => off(cx, crate::mac::catch::user_pressed_key).await,
+            }
             Ok(json!({}))
         }
         // A panic on the main thread after the reply, as one in an AppKit

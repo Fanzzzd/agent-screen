@@ -71,6 +71,9 @@ bool SSMakeSelfFront(CGWindowID windowID);
 /// Make `pid` WindowServer's front process with `windowID` its key window,
 /// as the user's click on that window would: the front hold's hand-back.
 bool SSSetFrontProcess(pid_t pid, CGWindowID windowID);
+
+// Make `windowID` process `pid`'s key window, as a click on it would.
+bool SSMakeKeyWindow(pid_t pid, CGWindowID windowID);
 int SSFrontPid(void);
 
 /// _AXUIElementGetWindow: the CGWindowID behind an AX window element.

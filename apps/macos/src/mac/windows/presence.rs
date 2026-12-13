@@ -180,8 +180,24 @@ pub(super) fn other_displays(display: DisplayId) -> Vec<Rect> {
         .collect()
 }
 
-/// How many windows each display has, plus which displays have any window
-/// physically intersecting their viewport (`L4`).
+/// How many windows each of `displays` shows, by `filter_on_display`. A
+/// display missing from `online` is left out: macOS didn't list it, or its
+/// list failed, so its count is unknown, not 0 (#453).
+pub(super) fn counts_on(
+    displays: &[DisplayId],
+    windows: &[Window],
+    online: &[(DisplayId, Rect, bool)],
+    owners: &BTreeMap<u32, DisplayId>,
+) -> HashMap<DisplayId, usize> {
+    displays
+        .iter()
+        .filter(|&&id| online.iter().any(|&(o, _, _)| o == id))
+        .map(|&id| (id, filter_on_display(id, windows, online, owners).len()))
+        .collect()
+}
+
+/// How many windows each online display has (`counts_on`), plus which
+/// displays have any window physically intersecting their viewport (`L4`).
 pub fn counts_and_physical(
     displays: &[DisplayId],
 ) -> (HashMap<DisplayId, usize>, HashSet<DisplayId>) {
@@ -191,10 +207,7 @@ pub fn counts_and_physical(
     let windows = all();
     let online = online_display_areas();
     let owners = recorded_owners_snapshot();
-    let counts = displays
-        .iter()
-        .map(|&id| (id, filter_on_display(id, &windows, &online, &owners).len()))
-        .collect();
+    let counts = counts_on(displays, &windows, &online, &owners);
     let physical = super::physically_occupied_displays(displays, &windows, &online);
     (counts, physical)
 }

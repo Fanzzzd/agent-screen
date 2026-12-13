@@ -472,9 +472,14 @@ pub(super) async fn move_pointer(
         None => {}
     }
     guard_agent_point(core, id, point, cx).await?;
-    show_pointer(core, id, point, false, cx)
+    let forwarder = show_pointer(core, id, point, false, cx);
+    forwarder
         .move_to(point)
-        .await;
+        .await
+        .map_err(|stopped| stopped_input(id, "the pointer move", stopped.sent))?;
+    if let Some(busy) = app_busy(core, &forwarder, cx).await {
+        return Err(busy);
+    }
     Ok(Arm::Finish(Ok(json!({}))))
 }
 
@@ -565,7 +570,10 @@ pub(super) async fn scroll(
     }
     guard_agent_point(core, id, point, cx).await?;
     let forwarder = show_pointer(core, id, point, false, cx);
-    forwarder.wheel(point, delta, modifiers).await;
+    forwarder
+        .wheel(point, delta, modifiers)
+        .await
+        .map_err(|stopped| stopped_input(id, "the scroll", stopped.sent))?;
     if let Some(busy) = app_busy(core, &forwarder, cx).await {
         return Err(busy);
     }

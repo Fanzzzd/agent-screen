@@ -114,6 +114,8 @@ Each session only drives its own display. Agents are guided in their use of the 
 
 - **Input and windows.** The first click on an inactive window activates it. Canvas apps and games that filter per-process events may ignore background input. New windows in running apps appear on your screen for about 30 ms before they move. In tests that was 140 ms at most. While the screen is locked, input and screenshots are blocked.
 
+- **Typing while an agent opens a menu.** macOS can send your keys to a menu on another display. Agent Screen briefly holds your input while it closes the menu. If the app stays unresponsive, held keystrokes may be lost to keep them from selecting a menu command.
+
 - **Drags and shared browsers.** Cross-window drags and unsupported web drags wait in the Input Queue ([ADR 0013](docs/adr/0013-user-approved-input-queue.md)). Non-Chrome browsers that you are typing in defer conflicting clicks and keys until you switch away.
 
 - **Spaces, window managers, and setup fixes.** With "Displays have separate Spaces" off, desktop switches move agent windows onto the active Space. See [docs/aerospace.md](docs/aerospace.md) for AeroSpace (yabai is untested). After a display change you can get stutter, and then you run `AgentScreen colorsync setup` ([ADR 0009](docs/adr/0009-colorsync-registry-reclaim.md)). After an update you can get permission errors, and then you run `AgentScreen permissions reset`.

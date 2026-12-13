@@ -8,38 +8,58 @@ use std::time::Duration;
 const STAGE_SESSION: &str = "stage";
 
 impl Shell {
-    pub(super) fn activated(&mut self, pid: i32, previous: Option<i32>, cx: &mut Context<Self>) {
+    pub(super) fn activated(
+        &mut self,
+        pid: i32,
+        previous: Option<i32>,
+        at: std::time::Instant,
+        cx: &mut Context<Self>,
+    ) {
         // The Input Queue's drag brought the app forward, not the user.
         if crate::mac::real_input::holding(pid) {
             return;
         }
-        let in_transit = self
-            .core
-            .read(cx)
-            .displays
-            .transit
-            .windows()
-            .any(|w| w.target.pid == pid);
-        if in_transit {
-            // On the user's gesture its windows on the Transit Display come
-            // home, and no reminder points at where they were (ADR 0031).
-            cx.spawn(async move |this, cx| {
+        let own = std::process::id() as i32;
+        let instance = crate::mac::devtools::is_agents(pid);
+        let displays = &self.core.read(cx).displays;
+        let started = |p: i32| displays.virtual_displays().any(|d| d.started.contains(&p));
+        let agents = instance || started(pid);
+        let previous_agents =
+            previous.is_some_and(|p| started(p) || crate::mac::devtools::is_agents(p));
+        let in_transit = displays.transit.windows().any(|w| w.target.pid == pid);
+
+        // A Finder activation from the agent's Command-N used to both
+        // give the front back and drop Peek over the user's next click.
+        // Use the same decision for the reminder, even for a running app.
+        let decision = if instance {
+            None
+        } else {
+            crate::mac::launch_front::after_input(pid, previous, previous_agents, at)
+        };
+        let after_input = decision.is_some();
+        cx.spawn(async move |this, cx| {
+            // The user's gesture still returns Transit windows immediately.
+            if in_transit {
                 let front = cx
                     .background_executor()
                     .spawn(async move { crate::mac::catch::activation_front(pid) })
                     .await;
-                let _ = this.update(cx, |shell, cx| {
-                    if shell.transit_activated(pid, front, cx).is_empty() {
-                        shell.remind_where(pid, false, cx).detach();
-                    }
-                });
-            })
-            .detach();
-        } else {
-            self.remind_where(pid, false, cx).detach();
+                let sent = this.update(cx, |shell, cx| shell.transit_activated(pid, front, cx));
+                if !sent.is_ok_and(|windows| windows.is_empty()) {
+                    return;
+                }
+            }
+            if let Some(kept) = decision
+                && kept.await.is_err()
+            {
+                return;
+            }
+            let _ = this.update(cx, |shell, cx| shell.remind_where(pid, false, cx).detach());
+        })
+        .detach();
+        if after_input {
+            return;
         }
-        let own = std::process::id() as i32;
-        let instance = crate::mac::devtools::is_agents(pid);
         // Over Agent Screen, as after a Viewer click (#41), only the agents'
         // browser instance gives the front back: the user's next keys would
         // go to the agents' profile.
@@ -48,16 +68,32 @@ impl Shell {
         else {
             return;
         };
-        let agents = instance
-            || self
-                .core
-                .read(cx)
-                .displays
-                .virtual_displays()
-                .any(|d| d.started.contains(&pid));
         if !agents || crate::mac::ime::holding(pid) {
             return;
         }
+        // Never to another agent's app: the front would only move from one
+        // agent's app to the next (`launch_front::return_front_to`).
+        let Some(previous) =
+            agent_screen_model::launch_front::return_front_to(previous, previous_agents)
+        else {
+            log::info!(
+                "pid {pid}, an app on an Agent Display, came to the front after pid {previous}, an agent's app too; no give-back"
+            );
+            return;
+        };
+        // A give-back that comes late, or after another app came to the
+        // front since, as the user's click does, is dropped: `previous` is
+        // stale by then. `previous` itself in front is the give-back taking
+        // hold, which goes on (`launch_front::return_front_stale`).
+        let stale = move || {
+            agent_screen_model::launch_front::return_front_stale(
+                at,
+                std::time::Instant::now(),
+                pid,
+                previous,
+                crate::mac::input::server_front(),
+            ) || crate::mac::catch::user_brought_forward(pid, at)
+        };
         cx.background_executor()
             .spawn(async move {
                 // The agents' browser instance (ADR 0022): the user's launch
@@ -71,7 +107,7 @@ impl Shell {
                         "pid {pid}, the agents' browser instance, came to the front: {decided:?}"
                     );
                     if decided != AgentsActivated::Leave {
-                        crate::mac::ime::return_front(previous);
+                        crate::mac::ime::return_front_unless(previous, stale);
                     }
                     if decided == AgentsActivated::GiveBackAndStartUsers {
                         // It waits for the instance's pages to be decided.
@@ -83,10 +119,17 @@ impl Shell {
                 if used {
                     return;
                 }
+                if stale() {
+                    log::info!(
+                        "pid {pid} came to the front {} ms ago, or another app did since; the front stays",
+                        at.elapsed().as_millis()
+                    );
+                    return;
+                }
                 log::info!(
                     "pid {pid}, an app on an Agent Display, made itself the front app; giving the front back to pid {previous}"
                 );
-                crate::mac::ime::return_front(previous);
+                crate::mac::ime::return_front_unless(previous, stale);
             })
             .detach();
     }

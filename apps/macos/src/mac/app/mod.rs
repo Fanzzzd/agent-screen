@@ -20,6 +20,10 @@ pub use wallpaper::{
     BUILT_IN_PICTURES, choose_wallpaper, custom_wallpaper, forget_screen_names, label_display,
     screen_name, set_custom_wallpaper, wallpaper_choice,
 };
+pub(crate) use wallpaper::{
+    Step, finish_label, forget_labels, forget_screen_name, relabel_display, remember_screen_name,
+    set_new_display, start_label,
+};
 
 pub fn is_running(bundle_id: &str) -> bool {
     !NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id))
@@ -149,6 +153,15 @@ pub fn bundle_id(pid: i32) -> Option<String> {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .and_then(|app| app.bundleIdentifier())
         .map(|id| id.to_string())
+}
+
+/// A running app's executable file name, as `app_mode_loader` for a
+/// browser's web app shim.
+pub(crate) fn executable_name(pid: i32) -> Option<String> {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.executableURL())
+        .and_then(|url| url.lastPathComponent())
+        .map(|name| name.to_string())
 }
 
 /// An app the user named, by name or bundle id, as Window Access keeps it:

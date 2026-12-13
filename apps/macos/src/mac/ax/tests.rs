@@ -3,11 +3,67 @@ use super::focus::{
     FocusedElementOwner, ResetOnDrop, resolve_focused_window_or_sheet,
     strict_enclosing_window_id_walk, strict_owner_walk,
 };
-use super::menus::{collect_new_window_entries, shortcut};
+use super::menus::{Cancel, cancel_walk, collect_new_window_entries, shortcut};
 use super::text::{SelectAllTarget, classify_select_all_focus, select_all_target};
 use super::window::collect_minimized_for;
 use super::{Element, MenuEntry, pick_new_window};
 use objc2_application_services::{AXError, AXUIElement};
+
+#[test]
+fn a_slow_menu_is_never_cached_as_a_non_menu() {
+    let ok = |_: &u8| Ok(());
+    let item = |_: &u8| Ok(Some(String::from("AXMenuItem")));
+    let parent = |_: &u8| Ok(Some(1));
+    let hit = Ok(Some(0_u8));
+    let timeout = AXError::CannotComplete;
+    assert_eq!(
+        cancel_walk(Err(timeout), item, parent, ok),
+        Cancel::Unconfirmed
+    );
+    assert_eq!(
+        cancel_walk(hit, |_| Err(timeout), parent, ok),
+        Cancel::Unconfirmed
+    );
+    assert_eq!(
+        cancel_walk(hit, item, |_| Err(timeout), ok),
+        Cancel::Unconfirmed
+    );
+    assert_eq!(
+        cancel_walk(hit, item, |_| Ok(None), ok),
+        Cancel::Unconfirmed
+    );
+    assert_eq!(cancel_walk(hit, item, parent, ok), Cancel::Unconfirmed);
+    let menu = |n: &u8| {
+        Ok(Some(
+            if *n == 0 { "AXMenuItem" } else { "AXMenu" }.to_owned(),
+        ))
+    };
+    assert_eq!(
+        cancel_walk(hit, menu, parent, |_| Err(timeout)),
+        Cancel::Unconfirmed
+    );
+    assert_eq!(
+        cancel_walk(hit, menu, parent, |_| Err(AXError::ActionUnsupported)),
+        Cancel::Unconfirmed
+    );
+    assert_eq!(cancel_walk(hit, menu, parent, ok), Cancel::Requested);
+}
+
+#[test]
+fn a_non_menu_window_at_the_menu_level_needs_no_cancellation() {
+    let mut called = false;
+    let result = cancel_walk(
+        Ok(Some("AXButton")),
+        |role| Ok(Some((*role).to_owned())),
+        |_| Ok(Some("AXWindow")),
+        |_| {
+            called = true;
+            Ok(())
+        },
+    );
+    assert_eq!(result, Cancel::NotMenu);
+    assert!(!called);
+}
 
 #[cfg(test)]
 mod batch_tests {

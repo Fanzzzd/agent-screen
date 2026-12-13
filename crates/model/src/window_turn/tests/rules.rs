@@ -156,6 +156,64 @@ fn rule_8_first_come_one_place_in_flight_only_and_places_last_120_s() {
     assert!(d.turns.slot(123).unwrap().waiters.is_empty());
 }
 
+// Rule 8, #481: a retry after its place expired is a new arrival, even
+// when prune has not run yet, so it inherits none of its old wait.
+#[test]
+fn rule_8_a_retry_after_the_place_expired_starts_a_new_wait() {
+    let mut d = sessions();
+    let long = || Intent::from_raw(Some("send report"), Some(300));
+    let short = Intent::from_raw(Some("read status"), Some(10));
+    // A (7) holds the window with an operation in flight.
+    d.turns.call_start(7, Some(123), Call::Input, 0);
+    d.turn_join_with_intent(123, 7, 30, "WeCom", 8, long(), 0);
+    d.turns.leave_call(123, 8, 1_000);
+    // 121 s away, then B (8) asks again; C (9) asks a second later.
+    d.turn_join_with_intent(123, 7, 30, "WeCom", 8, long(), 122_000);
+    d.turn_join_with_intent(123, 7, 30, "WeCom", 9, short, 123_000);
+    d.turns.call_end(7, Some(123), Call::Input, 124_000);
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+    assert_eq!(d.turn_next(123, 124_000), Next::To(9, Why::Done));
+    let b = d.turns.slot(123).unwrap().waiters[0].clone();
+    assert_eq!((b.display, b.since_ms), (8, 122_000));
+}
+
+// Rule 8, #481: a place expires one millisecond past PLACE_MS, through
+// Turns::join as well as Displays::turn_join.
+#[test]
+fn rule_8_a_place_expires_one_ms_past_place_ms_without_prune() {
+    let mut t = Turns::default();
+    t.set_turn(7, 123, 30, "WeCom", Turn::Done);
+    t.join(123, 7, 30, "WeCom", 8, 0);
+    t.leave_call(123, 8, 1_000);
+    t.join(123, 7, 30, "WeCom", 8, 1_001 + PLACE_MS);
+    assert_eq!(t.slot(123).unwrap().waiters[0].since_ms, 1_001 + PLACE_MS);
+}
+
+// Rule 8: a retry within PLACE_MS keeps its place and its wait.
+#[test]
+fn rule_8_a_retry_within_120_s_keeps_its_place() {
+    let mut d = sessions();
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+    d.turns.call_start(7, Some(123), Call::Input, 0);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    d.turns.leave_call(123, 8, 1_000);
+    d.turn_join(123, 7, 30, "WeCom", 9, 2_000);
+    d.turn_join(123, 7, 30, "WeCom", 8, 1_000 + PLACE_MS);
+    let line: Vec<_> = d
+        .turns
+        .slot(123)
+        .unwrap()
+        .waiters
+        .iter()
+        .map(|w| (w.display, w.since_ms))
+        .collect();
+    assert_eq!(line, vec![(8, 0), (9, 2_000)]);
+    d.turns
+        .call_end(7, Some(123), Call::Input, 1_000 + PLACE_MS);
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
+    assert_eq!(d.turn_next(123, 1_000 + PLACE_MS), Next::To(8, Why::Done));
+}
+
 // Rule 9: a visit records the session it goes back to, once.
 #[test]
 fn rule_9_a_visit_records_one_from() {

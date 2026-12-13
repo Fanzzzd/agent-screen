@@ -50,33 +50,70 @@ pub(super) fn stamp_routing_using(
 /// Post an event to `pid` in this display's turn at it (ADR 0030): an
 /// event refused the turn is dropped.
 pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) {
+    deliver_if(event, pid, authenticate, || true);
+}
+
+/// The permission check also runs during a wait for another display.
+pub(super) fn deliver_if(
+    event: &CGEvent,
+    pid: i32,
+    authenticate: bool,
+    allowed: impl Fn() -> bool,
+) -> bool {
     let kind = CGEvent::r#type(Some(event));
     let what = match kind {
         CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged => What::Keys,
         // A hover or a wheel tick moves no key focus: it only waits out
         // a loan, which moves the user's own pointer.
         CGEventType::MouseMoved | CGEventType::ScrollWheel => {
-            if !crate::mac::app_turn::pass(pid) {
-                return;
-            }
-            return post_now(event, pid, authenticate);
+            return crate::mac::app_turn::pass(pid, &allowed)
+                && post_now_if(event, pid, authenticate, allowed);
         }
         _ => What::Pointer,
     };
-    if !crate::mac::app_turn::take(pid, what) {
-        log::debug!("input: event for pid {pid} dropped: another display has its turn");
-        return;
+    if !crate::mac::app_turn::take_while(pid, what, &allowed) {
+        log::debug!("input: no turn for pid {pid}, event dropped");
+        return false;
     }
-    post_now(event, pid, authenticate);
+    post_now_if(event, pid, authenticate, allowed)
 }
 
 /// `deliver` with the process's turn already taken.
 pub(super) fn post_now(event: &CGEvent, pid: i32, authenticate: bool) {
+    post_now_if(event, pid, authenticate, || true);
+}
+
+/// Window lookups in `note_input` can wait. Recheck a cancellable
+/// press after them, immediately before posting the event.
+pub(super) fn post_now_if(
+    event: &CGEvent,
+    pid: i32,
+    authenticate: bool,
+    allowed: impl FnOnce() -> bool,
+) -> bool {
     crate::mac::ime::note_posted();
+    // A key or click may make the app activate itself (#466); a hover
+    // doesn't.
+    let kind = CGEvent::r#type(Some(event));
+    if kind != CGEventType::MouseMoved {
+        crate::mac::launch_front::note_input(pid);
+    }
+    // A press may open a menu, which takes the user's keys while it is
+    // open (`menu_guard`).
+    if matches!(
+        kind,
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown
+    ) {
+        crate::mac::menu_guard::after_input(pid);
+    }
+    if !allowed() {
+        return false;
+    }
     stamp_time(event);
     if !unsafe { SSPostEventToPid(pid, event, authenticate) } {
         CGEvent::post_to_pid(pid, Some(event));
     }
+    true
 }
 
 /// Give an event the time it is sent, as hardware input has. A new event's

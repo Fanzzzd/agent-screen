@@ -525,10 +525,14 @@ pub fn user_window_to_remember(focused: Option<u32>, on_agent_display: bool) -> 
 /// When the target is key already, keys reach it without the record, and
 /// after the front app changed the wake click makes its page take clicks
 /// again (electronfront and nativeclick, measured with and without it).
-/// So it goes out only where the app names no key window, as a new window
-/// or an app too busy to answer.
-pub fn focus_record_needed(key: Option<u32>) -> bool {
-    key.is_none()
+/// So it goes out only where the app `answered` and named no key window,
+/// as for a new window. Never where the read failed, as when a busy app
+/// let it time out: the app may have a key window of its own, and a
+/// record on each of an agent's actions made it the active app over the
+/// user's front window again and again (the 10-agent benchmark, Finder
+/// under load). The worker reads again before the next input.
+pub fn focus_record_needed(key: Option<u32>, answered: bool) -> bool {
+    answered && key.is_none()
 }
 
 /// What to do with a remembered user window once the agent's input is

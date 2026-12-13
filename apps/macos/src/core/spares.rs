@@ -346,9 +346,10 @@ impl Core {
     fn make_spare(&mut self, cx: &mut Context<Self>) {
         self.warming = true;
         let size = crate::model::DEFAULT_SIZE;
-        let (serial, name) = self.next_name((size.0 as u32, size.1 as u32));
+        let (serial, name, slot) = self.next_name_held((size.0 as u32, size.1 as u32));
         let others = self.virtual_ids();
         cx.spawn(async move |this, cx| {
+            let _slot = slot;
             let spare_name = name.clone();
             let made = cx
                 .background_executor()
@@ -388,9 +389,20 @@ impl Core {
         .detach();
     }
 
+    /// `next_name`, with a slot that counts the display toward the budget
+    /// while it is being made.
+    pub fn next_name_held(
+        &mut self,
+        size: (u32, u32),
+    ) -> (display::Serial, String, agent_screen_model::budget::Slot) {
+        let (serial, name) = self.next_name(size);
+        let slot = self.making.reserve(serial.get());
+        (serial, name, slot)
+    }
+
     /// The serial and name for the next display, of `size` in points. A
     /// test instance's displays must not pass for the user's.
-    pub fn next_name(&mut self, size: (u32, u32)) -> (display::Serial, String) {
+    fn next_name(&mut self, size: (u32, u32)) -> (display::Serial, String) {
         let instance = agent_screen_mcp::endpoint::instance();
         let first = if instance.is_some() { 10_001 } else { 1 };
         let serial = display::Serial::lease(first, size);
@@ -440,8 +452,10 @@ pub async fn make_display(
     }
     core.update(cx, |c, _| c.count_made());
     // macOS takes 300 to 500 ms to make the display: off the main thread,
-    // so Peek and the Viewer keep drawing meanwhile.
-    let (serial, name) = core.update(cx, |c, _| c.next_name((width, height)));
+    // so Peek and the Viewer keep drawing meanwhile. Its slot counts it
+    // toward the budget till then, and goes when creation returns, made or
+    // not (#477).
+    let (serial, name, _slot) = core.update(cx, |c, _| c.next_name_held((width, height)));
     let others = core.read_with(cx, |c, _| c.virtual_ids());
     let made = cx
         .background_executor()

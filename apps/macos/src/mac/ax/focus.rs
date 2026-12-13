@@ -98,10 +98,15 @@ pub(super) fn strict_enclosing_window_id(element: &Element) -> Option<u32> {
 /// The window an app sends keys to: its focused window. Asked before input,
 /// so a hung app gets 0.1 s, not the usual 1 s.
 pub fn focused_window_id(pid: i32) -> Option<u32> {
+    read_focused_window_id(pid).ok().flatten()
+}
+
+/// `focused_window_id`, telling an app that named no focused window
+/// (`Ok(None)`) from a read that failed, as when it timed out (`Err`).
+pub(crate) fn read_focused_window_id(pid: i32) -> Result<Option<u32>, AXError> {
     let app = application(pid);
     unsafe { app.set_messaging_timeout(0.1) };
-    let window = element_attribute(&app, "AXFocusedWindow")?;
-    window_id(&window)
+    Ok(try_element_attribute(&app, "AXFocusedWindow")?.and_then(|w| window_id(&w)))
 }
 
 /// Whether `element` is a password field, native or on a web page

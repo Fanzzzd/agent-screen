@@ -283,6 +283,13 @@ pub struct Waiter {
 }
 
 impl Waiter {
+    /// Its call returned more than [`PLACE_MS`] ago: the place is gone,
+    /// even before [`Turns::prune`] runs, and a new call is a new arrival
+    /// (ADR 0030, #481).
+    pub fn expired(&self, now_ms: u64) -> bool {
+        !self.in_flight && now_ms.saturating_sub(self.last_call_ms) > PLACE_MS
+    }
+
     /// Whether this waiter qualifies for short-visit priority (`<= 30 s`, #412).
     pub fn is_short_visit(&self) -> bool {
         self.expect_secs

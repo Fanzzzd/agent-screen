@@ -1,5 +1,5 @@
 use super::lanes::{return_home, times_returned, write_frame_unless_returned};
-use super::presence::{filter_on_display, window_belongs_on_display};
+use super::presence::{counts_on, filter_on_display, window_belongs_on_display};
 use super::{Lanes, Window, away_by_app, physically_occupied_displays};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::placement::PutAway;
@@ -296,4 +296,19 @@ fn filter_on_display_uses_recorded_owners_on_virtual_displays_and_geometry_on_us
             );
         }
     }
+}
+
+#[test]
+fn a_display_missing_from_the_active_list_has_no_count() {
+    let online = [(7, Rect::new(2560.0, -800.0, 1280.0, 800.0), true)];
+    let windows = vec![Window {
+        bounds: Rect::new(2660.0, -700.0, 400.0, 300.0),
+        ..window(42, 10)
+    }];
+    let counts = counts_on(&[7, 8], &windows, &online, &BTreeMap::new());
+    assert_eq!(counts.get(&7), Some(&1));
+    // 8 wasn't listed: unknown, never 0 (#453).
+    assert_eq!(counts.get(&8), None);
+    // The active list failed: nothing is known.
+    assert!(counts_on(&[7, 8], &windows, &[], &BTreeMap::new()).is_empty());
 }

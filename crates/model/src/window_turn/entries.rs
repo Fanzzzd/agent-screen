@@ -46,7 +46,7 @@ impl<H> Displays<H> {
                 let others: Vec<&Waiter> = slot
                     .waiters
                     .iter()
-                    .filter(|x| x.display != reader)
+                    .filter(|x| x.display != reader && !x.expired(now_ms))
                     .collect();
                 let mut e = Entry::bare(w, &slot.app, St::of(slot.turn));
                 e.n = others.len();
@@ -78,7 +78,11 @@ impl<H> Displays<H> {
                 e.purpose = slot.purpose.clone();
                 e.eta = slot.eta_secs(now_ms);
                 Some(e)
-            } else if let Some(waiter) = slot.waiters.iter().find(|x| x.display == reader) {
+            } else if let Some(waiter) = slot
+                .waiters
+                .iter()
+                .find(|x| x.display == reader && !x.expired(now_ms))
+            {
                 let mut e = Entry::bare(w, &slot.app, St::Wait);
                 e.peer = self.peer_of(slot.holder);
                 e.pst = Some(self.turn_pst(w, slot, now_ms));

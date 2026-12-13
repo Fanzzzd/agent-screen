@@ -19,7 +19,7 @@ pub use display::Display;
 pub use displays::{Displays, RecordSerialsMap, SpaceEligibleMap};
 pub use geometry::{FrameRequest, Rect, frame_in_shot, shot_scale, usable_area};
 pub use serials::{
-    HELP_STEP_CHARS, HELP_STEPS, SIZE_SLOTS, SerialSizes, heard_apps, help_steps,
+    HELP_STEP_CHARS, HELP_STEPS, SIZE_SLOTS, SerialBook, SerialSizes, heard_apps, help_steps,
     lowest_free_serial,
 };
 pub use types::{

@@ -129,7 +129,13 @@ fn observer_lifecycle_preserves_early_events_and_invalidates_tokens_across_outag
 
 #[test]
 fn observer_ignores_agent_screen_and_hold_replay_tags() {
-    for tag in [TAG, crate::mac::key_hold::TAG, crate::mac::armed_hold::TAG] {
+    for tag in [
+        TAG,
+        crate::mac::key_hold::TAG,
+        crate::mac::key_hold::replay_tag(7),
+        crate::mac::key_hold::replay_tag(u64::MAX),
+        crate::mac::armed_hold::TAG,
+    ] {
         let here = noted_here();
         observe_tap_event(CGEventType::KeyDown, tag);
         assert_eq!(

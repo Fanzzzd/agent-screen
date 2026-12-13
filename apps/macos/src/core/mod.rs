@@ -24,7 +24,7 @@ use crate::mac::windows;
 use crate::model::{DisplayId, Displays, WindowId};
 use crate::numbers::Numbers;
 use agent_screen_model::arrangement::OldSide;
-use agent_screen_model::budget::{ColorState, Keeper, Keeps, MadeLimit};
+use agent_screen_model::budget::{ColorState, Keeper, Keeps, MadeLimit, Making};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
@@ -188,6 +188,9 @@ pub struct Core {
     warming: bool,
     /// When agents' displays were made new, within `MADE_WINDOW`.
     made: MadeLimit,
+    /// Displays being made: they count toward the budget before macOS
+    /// lists them (#477).
+    making: Making,
     reclaim: Reclaim,
     /// The Transit Display is being made: a second return waits for it
     /// (ADR 0031).
@@ -271,6 +274,7 @@ impl Core {
             last_used: None,
             warming: false,
             made: MadeLimit::new(MADE, MADE_WINDOW),
+            making: Making::default(),
             reclaim: Reclaim::default(),
             transit_making: false,
         }
@@ -366,7 +370,15 @@ impl Core {
             records: self.reclaim.records,
             helper_ready: self.reclaim.helper == Some(colorsync::Helper::Ready),
         };
-        let online = crate::mac::cg::online().len();
+        // Displays being made count too, or parallel calls each find room
+        // for one more (#477).
+        let ids = crate::mac::cg::online();
+        let serials: Vec<u32> = ids
+            .iter()
+            .filter(|&&id| crate::mac::cg::is_agent_screen(id))
+            .map(|&id| crate::mac::cg::serial(id))
+            .collect();
+        let online = self.making.counted(ids.len(), &serials);
         // Retiring displays are ended ones that wait for the user to be idle
         // before they go: they cost the budget as much as spares (#286).
         let retiring: Vec<DisplayId> = self.retiring.iter().map(|d| d.id).collect();
@@ -428,13 +440,15 @@ impl Core {
     }
 
     /// The screens changed: give each virtual display its desktop picture where it
-    /// has none yet. One that has it costs a look and is left alone.
+    /// has none yet. One labelled with its picture already is skipped
+    /// without asking macOS (`wallpaper::Labels`).
     pub fn relabel(&self) {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
+        crate::mac::app::forget_labels(&self.virtual_ids());
         for display in self.displays.virtual_displays() {
-            crate::mac::app::label_display(display.id, mtm);
+            crate::mac::app::relabel_display(display.id, mtm);
         }
     }
 
@@ -588,33 +602,63 @@ fn log_sent_home(moved: Vec<String>) {
 /// "+" or an agent. Off the moment it is made, as macOS lists its screen a
 /// little later and takes up to seconds the first time for a serial. A
 /// display still without one after these tries gets it at the next screen
-/// change (`Core::relabel`), as when macOS mirrored it at first.
+/// change (`Core::relabel`), as when macOS mirrored it at first. Asking
+/// macOS which picture the screen shows runs off the main thread: while
+/// it rearranges ten displays that takes up to a second.
 fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
+    use crate::mac::app::Step;
+    crate::mac::app::set_new_display(id, true);
     cx.spawn(async move |this, cx| {
+        let done = |cx: &mut AsyncApp| {
+            cx.update(|_| crate::mac::app::set_new_display(id, false));
+        };
         for attempt in 1..=10 {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
                 .await;
-            let Ok(Some(labelled)) = this.update(cx, |core, _| {
+            let labelling = std::time::Instant::now();
+            let step = this.update(cx, |core, _| {
                 core.displays.get(id)?;
                 let mtm = objc2::MainThreadMarker::new()?;
-                let labelling = std::time::Instant::now();
-                let labelled = crate::mac::app::label_display(id, mtm);
-                log::debug!(
-                    "display {id}: desktop picture {labelled} in {} ms",
-                    labelling.elapsed().as_millis()
-                );
-                Some(labelled)
-            }) else {
+                Some(crate::mac::app::start_label(id, mtm))
+            });
+            let labelled = match step {
+                Ok(Some(Step::Done(labelled))) => Some(labelled),
+                Ok(Some(Step::Look(look))) => {
+                    let (look, wears) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let wears = look.wears();
+                            (look, wears)
+                        })
+                        .await;
+                    this.update(cx, |core, _| {
+                        core.displays.get(id)?;
+                        let mtm = objc2::MainThreadMarker::new()?;
+                        Some(crate::mac::app::finish_label(look, wears, mtm))
+                    })
+                    .ok()
+                    .flatten()
+                }
+                _ => None,
+            };
+            let Some(labelled) = labelled else {
+                done(cx);
                 return;
             };
+            log::debug!(
+                "display {id}: desktop picture {labelled} in {} ms",
+                labelling.elapsed().as_millis()
+            );
             if labelled {
+                done(cx);
                 return;
             }
             if attempt == 10 {
                 log::info!(
                     "display {id}: no desktop picture after 3 s; trying again at the next screen change"
                 );
+                done(cx);
             }
         }
     })

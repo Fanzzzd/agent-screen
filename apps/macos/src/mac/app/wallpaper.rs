@@ -142,22 +142,29 @@ fn built_in_picture(id: &str) -> Option<std::path::PathBuf> {
 
 /// The file the chosen picture is in, for a screen. Agent Screen's own
 /// when the choice's picture can't be had.
-fn chosen_picture(screen: &NSScreen) -> Option<std::path::PathBuf> {
+fn chosen_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathBuf> {
     match wallpaper_choice() {
         Choice::Default => None,
         Choice::BuiltIn(id) => built_in_picture(id),
         Choice::Custom => custom_wallpaper(),
     }
-    .or_else(|| own_picture(screen))
+    .or_else(|| own_picture(screen, display))
 }
 
 /// Agent Screen's own picture for `screen`: drawn at the screen's size
 /// with its name (`display_picture`), kept in the support folder, where it
 /// stays put however the app was opened, from a disk image or a moved
 /// bundle. Drawn once per name, size and language.
-fn own_picture(screen: &NSScreen) -> Option<std::path::PathBuf> {
+fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathBuf> {
     use agent_screen_model::display_picture;
-    let name = screen.localizedName().to_string();
+    // The name asks WindowServer each time; a display keeps its name.
+    let name = PICTURE_NAMES.with(|names| {
+        names
+            .borrow_mut()
+            .entry(display)
+            .or_insert_with(|| screen.localizedName().to_string())
+            .clone()
+    });
     let frame = screen.frame();
     let scale = screen.backingScaleFactor().max(1.0);
     let (width, height) = (
@@ -293,6 +300,96 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
 /// Main thread only (`NSWorkspace.setDesktopImageURL` requires the main
 /// thread).
 pub fn label_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
+    label(display, mtm, |labels, picture| {
+        !labels.wears(display, picture)
+    })
+}
+
+/// `label_display` for a screen change: skips a display that wears its
+/// picture or is new, as its own retries label it (`Labels::due`).
+pub(crate) fn relabel_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
+    label(display, mtm, |labels, picture| labels.due(display, picture))
+}
+
+/// A new display's first labelling runs (`true`) or ended (`false`).
+/// Main thread only.
+pub(crate) fn set_new_display(display: DisplayId, new: bool) {
+    LABELS.with(|l| l.borrow_mut().set_new(display, new));
+}
+
+/// Give `display` its picture when `due` says so; true when it wears it,
+/// or was left alone. Asks macOS on this thread, if it must ask.
+fn label(
+    display: DisplayId,
+    mtm: MainThreadMarker,
+    due: impl Fn(&agent_screen_model::wallpaper::Labels, &str) -> bool,
+) -> bool {
+    match start(display, mtm, due) {
+        Step::Done(labelled) => labelled,
+        Step::Look(look) => {
+            let wears = look.wears();
+            finish(look, wears, mtm)
+        }
+    }
+}
+
+/// What labelling a display takes next (`start_label`).
+pub(crate) enum Step {
+    /// Labelled (`true`), left alone, or not possible yet (`false`).
+    Done(bool),
+    /// macOS must be asked which picture the screen shows: `Look::wears`,
+    /// off the main thread, then `finish_label`.
+    Look(Look),
+}
+
+/// A screen to ask macOS about, and the picture it should show.
+pub(crate) struct Look {
+    display: DisplayId,
+    screen: objc2::rc::Retained<NSScreen>,
+    picture: String,
+    /// `Labels::stamp` when the picture was chosen.
+    stamp: u64,
+}
+
+// SAFETY: objc2 marks `NSScreen` MainThreadOnly, and this overrides it.
+// It relies on AppKit behaviour Apple doesn't document: that
+// `NSWorkspace.desktopImageURLForScreen:` is safe off the main thread, and
+// that a screen which is only retained and read there (its display id)
+// stays valid. `wears` does nothing else with it; `finish` takes the
+// screen back to the main thread to set a picture, and drops it there.
+unsafe impl Send for Look {}
+
+impl Look {
+    /// Whether the screen shows the picture already. Goes to the Dock,
+    /// which takes up to a second while macOS rearranges ten displays:
+    /// call it off the main thread.
+    pub(crate) fn wears(&self) -> bool {
+        let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&self.picture));
+        NSWorkspace::sharedWorkspace()
+            .desktopImageURLForScreen(&self.screen)
+            .is_some_and(|now| now.isEqual(Some(&url)))
+    }
+}
+
+/// `label_display` in steps, for a new display: what `due` and the
+/// labels decide, on the main thread, without asking macOS.
+pub(crate) fn start_label(display: DisplayId, mtm: MainThreadMarker) -> Step {
+    start(display, mtm, |labels, picture| {
+        !labels.wears(display, picture)
+    })
+}
+
+/// The end of `start_label`, on the main thread: `wears` is what
+/// `Look::wears` found.
+pub(crate) fn finish_label(look: Look, wears: bool, mtm: MainThreadMarker) -> bool {
+    finish(look, wears, mtm)
+}
+
+fn start(
+    display: DisplayId,
+    mtm: MainThreadMarker,
+    due: impl Fn(&agent_screen_model::wallpaper::Labels, &str) -> bool,
+) -> Step {
     let Some(screen) = NSScreen::screens(mtm).iter().find(|screen| {
         screen
             .deviceDescription()
@@ -300,30 +397,75 @@ pub fn label_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
             .and_then(|n| n.downcast::<NSNumber>().ok())
             .is_some_and(|n| n.unsignedIntValue() == display)
     }) else {
-        return false;
+        return Step::Done(false);
     };
-    let Some(picture) = chosen_picture(&screen) else {
-        return false;
+    let Some(picture) = chosen_picture(&screen, display) else {
+        return Step::Done(false);
     };
-    let url =
-        objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&picture.to_string_lossy()));
-    // macOS remembers a display's picture by its serial, and serials come
-    // back: setting it again costs up to seconds for nothing.
-    let workspace = NSWorkspace::sharedWorkspace();
-    if workspace
-        .desktopImageURLForScreen(&screen)
-        .is_some_and(|now| now.isEqual(Some(&url)))
-    {
+    let picture = picture.to_string_lossy().into_owned();
+    // Asking macOS goes to the Dock and blocks for up to a second with ten
+    // displays: a display labelled with this picture already is left alone,
+    // and one that wears another picture Agent Screen gave it is not asked.
+    let (due, look_first, stamp) = LABELS.with(|l| {
+        let labels = l.borrow();
+        (
+            due(&labels, &picture),
+            labels.look_first(display),
+            labels.stamp(display),
+        )
+    });
+    if !due {
+        return Step::Done(true);
+    }
+    let look = Look {
+        display,
+        screen,
+        picture,
+        stamp,
+    };
+    if look_first {
+        Step::Look(look)
+    } else {
+        Step::Done(finish(look, false, mtm))
+    }
+}
+
+/// Note that the screen wears its picture, or set it, as `wears` says.
+/// False, to start over, when the display got another picture since
+/// `start` or the choice changed: the user picked one in Settings while
+/// macOS was asked. `setDesktopImageURL` requires the main thread.
+fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
+    let Look {
+        display,
+        screen,
+        picture,
+        stamp,
+    } = look;
+    let stale = LABELS.with(|l| l.borrow().stamp(display)) != stamp
+        || chosen_picture(&screen, display)
+            .is_none_or(|chosen| chosen.to_string_lossy() != picture);
+    if stale {
+        log::debug!("display {display}: picture changed while macOS was asked; starting over");
+        return false;
+    }
+    if wears {
         log::debug!("display {display}: desktop picture already set");
+        LABELS.with(|l| l.borrow_mut().note(display, &picture));
         return true;
     }
+    // macOS remembers a display's picture by its serial, and serials come
+    // back: `Look::wears` saves setting it again, which costs up to seconds.
+    let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&picture));
     let options = objc2_foundation::NSDictionary::new();
+    let workspace = NSWorkspace::sharedWorkspace();
     match unsafe { workspace.setDesktopImageURL_forScreen_options_error(&url, &screen, &options) } {
-        Ok(()) => true,
+        Ok(()) => {
+            LABELS.with(|l| l.borrow_mut().note(display, &picture));
+            true
+        }
         Err(error) => {
             log::warn!(
-                "display {display}: macOS refused the desktop picture {}: {}",
-                picture.display(),
+                "display {display}: macOS refused the desktop picture {picture}: {}",
                 error.localizedDescription()
             );
             false
@@ -331,7 +473,20 @@ pub fn label_display(display: DisplayId, mtm: MainThreadMarker) -> bool {
     }
 }
 
+/// Forget the pictures of displays not in `live` (`Labels::keep_only`).
+/// Main thread only, as `label_display`.
+pub(crate) fn forget_labels(live: &[DisplayId]) {
+    LABELS.with(|l| l.borrow_mut().keep_only(live));
+    PICTURE_NAMES.with(|n| n.borrow_mut().retain(|id, _| live.contains(id)));
+}
+
 thread_local! {
+    /// What `label_display` set or found, per display. Main thread only.
+    static LABELS: std::cell::RefCell<agent_screen_model::wallpaper::Labels> =
+        std::cell::RefCell::default();
+    /// Each display's name for its own picture (`own_picture`).
+    static PICTURE_NAMES: std::cell::RefCell<std::collections::HashMap<DisplayId, String>> =
+        std::cell::RefCell::default();
     static SCREEN_NAMES: std::cell::RefCell<(u64, std::collections::HashMap<DisplayId, String>)> =
         std::cell::RefCell::new((0, std::collections::HashMap::new()));
 }
@@ -340,10 +495,40 @@ pub fn forget_screen_names() {
     SCREEN_NAMES.with(|c| c.borrow_mut().1.clear());
 }
 
+/// The names of this app's virtual displays, each fixed by `setName` when
+/// the display was made (`wallpaper::MadeNames`). Kept across display
+/// changes, which clear `SCREEN_NAMES`: every new display is one, and the
+/// next agent request asked `NSScreen` again on the main thread, 160 ms in
+/// a 10-agent run (#478).
+static MADE_NAMES: std::sync::LazyLock<std::sync::Mutex<agent_screen_model::wallpaper::MadeNames>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn made_names() -> std::sync::MutexGuard<'static, agent_screen_model::wallpaper::MadeNames> {
+    MADE_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `display` was made with `name`, the name macOS shows for its screen
+/// unless another display has it too. Any thread.
+pub(crate) fn remember_screen_name(display: DisplayId, name: &str) {
+    made_names().remember(display, name);
+}
+
+/// `display` is gone. Any thread.
+pub(crate) fn forget_screen_name(display: DisplayId) {
+    made_names().forget(display);
+}
+
 /// The localized name of the screen showing `display`. Main thread only.
-/// Cached per `cg::display_change_stamp()` and cleared on screen parameter
-/// changes to avoid repeated `SLSCopyDisplayInfoDictionary` IPCs.
+/// A display this app made answers from the name it was made with, unless
+/// a live twin shares it (`MadeNames::name`). Others
+/// are cached per `cg::display_change_stamp()` and cleared on screen
+/// parameter changes to avoid repeated `SLSCopyDisplayInfoDictionary` IPCs.
 pub fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> {
+    if let Some(name) = made_names().name(display) {
+        return Some(name.to_owned());
+    }
     let stamp = crate::mac::cg::display_change_stamp();
     if let Some(name) = SCREEN_NAMES.with(|c| {
         let mut cache = c.borrow_mut();

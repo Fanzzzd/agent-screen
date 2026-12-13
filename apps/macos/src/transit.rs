@@ -8,7 +8,7 @@
 
 use crate::core::Core;
 use crate::model::{DEFAULT_SIZE, DisplayId, GivenBack, Home, Origin, WindowTarget};
-use agent_screen_model::transit::{InTransit, Source};
+use agent_screen_model::transit::{AfterSend, InTransit, Source, after_send};
 use agent_screen_store::records::Transit as Setting;
 use gpui::{AsyncApp, Entity};
 use std::time::Duration;
@@ -134,38 +134,71 @@ pub async fn send(
     if !ready {
         return Sent::Failed;
     }
-    if let Err(error) = crate::control::agent::place_and_hold(target, to, cx).await {
-        log::warn!("transit: window {w} didn't reach display {to}: {error}");
-        core.update(cx, |c, cx| {
-            c.displays.forget_on(to, w);
-            cx.notify();
-        });
-        return Sent::Failed;
-    }
+    let placed = crate::control::agent::place_and_hold(target, to, cx)
+        .await
+        .and_then(|()| test_fault());
+    // A failed move can still have put it there: the claim stays until
+    // this check says where it is (#454).
+    let on_to = match &placed {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!("transit: window {w} didn't reach display {to}: {error}");
+            cx.background_executor()
+                .spawn(async move { crate::mac::windows::physically_on_display(to, target) })
+                .await
+        }
+    };
     core.update(cx, |c, cx| {
         cx.notify();
-        if !c.displays.transit.enabled || c.displays.transit.display != Some(to) {
-            log::info!(
-                "transit: window {w} reached display {to} as the setting went off or the display closed"
-            );
-            return c
-                .displays
-                .give_back(to, target)
-                .map_or(Sent::Failed, |back| Sent::Home(Box::new(back)));
+        let still_transit = c.displays.transit.display == Some(to);
+        match after_send(on_to, c.displays.transit.enabled, still_transit) {
+            AfterSend::HomeFromOrigin => {
+                c.displays.forget_on(to, w);
+                Sent::Failed
+            }
+            AfterSend::HomeFromTransit => {
+                log::info!(
+                    "transit: window {w} is on display {to} as the setting went off or the display closed"
+                );
+                c.displays
+                    .give_back(to, target)
+                    .map_or(Sent::Failed, |back| Sent::Home(Box::new(back)))
+            }
+            AfterSend::Wait => {
+                let since_ms = c.elapsed_ms();
+                c.displays.transit.arrive(
+                    to,
+                    InTransit {
+                        target,
+                        home,
+                        from_label: from_label.to_string(),
+                        since_ms,
+                    },
+                );
+                if placed.is_err() {
+                    log::info!("transit: window {w} is on display {to} anyway; it waits there");
+                } else {
+                    log::info!("transit: window {w} waits on display {to}");
+                }
+                Sent::Waits
+            }
         }
-        let since_ms = c.elapsed_ms();
-        c.displays.transit.arrive(
-            to,
-            InTransit {
-                target,
-                home,
-                from_label: from_label.to_string(),
-                since_ms,
-            },
-        );
-        log::info!("transit: window {w} waits on display {to}");
-        Sent::Waits
     })
+}
+
+/// Test builds in the e2e instance with
+/// `AGENTSCREEN_TEST_TRANSIT_PLACE=fail_after_move` fail the first move onto
+/// the Transit Display after the window got there, so a script takes the
+/// path of a move that failed partway (#454).
+fn test_fault() -> Result<(), String> {
+    static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let armed = cfg!(debug_assertions)
+        && std::env::var("AGENTSCREEN_INSTANCE").as_deref() == Ok("e2e")
+        && std::env::var("AGENTSCREEN_TEST_TRANSIT_PLACE").as_deref() == Ok("fail_after_move");
+    if armed && !FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return Err("test fault after the move".into());
+    }
+    Ok(())
 }
 
 /// Last Viewer input timestamp on the Transit Display, mirrored for off-thread

@@ -4,7 +4,9 @@
 //!
 //! 1. Session A takes the first with the user's words and ends its display:
 //!    the window waits on the Transit Display, not on the stage, and one
-//!    Transit Display exists.
+//!    Transit Display exists. The test build fails this first move after
+//!    the window got there (`AGENTSCREEN_TEST_TRANSIT_PLACE`): it still waits
+//!    there and is listed, and step 6 sees that display close (#454).
 //! 2. A's next display takes the second and ends: it joins the same Transit
 //!    Display.
 //! 3. `debugActivated` with `user: true`, as the user's Dock click: the
@@ -48,7 +50,11 @@ fn main() -> ExitCode {
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         let had = swap_record(Some(&Transit { on: false }))?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&tag));
+        let result = start_test_app(&[
+            ("AGENTSCREEN_LANG", "en"),
+            ("AGENTSCREEN_TEST_TRANSIT_PLACE", "fail_after_move"),
+        ])
+        .and_then(|()| test(&tag));
         if let Ok(control) = Control::connect() {
             let _ = control.call("debugActivity", json!({ "clear": true }));
             let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
@@ -210,7 +216,7 @@ fn test(tag: &str) -> Result<()> {
         waits(&state, w1) && state["displayId"].as_u64().is_some_and(|t| on(pid1, w1, t))
     });
     check(
-        "end_display sends it to the Transit Display",
+        "end_display sends it to the Transit Display, though its move failed after it got there",
         waiting,
         state.to_string(),
     );
