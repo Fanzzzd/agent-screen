@@ -4,7 +4,7 @@
 // `node scripts/blog.mjs` writes them; `--check` changes nothing and exits 1 when one is stale.
 // `--src <dir>` and `--public <dir>` point it elsewhere (the tests use them).
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { versionUrls } from "./version-media.mjs";
@@ -193,14 +193,18 @@ export function markdownToHtml(md, file = "post", ids = new Set()) {
     if (list) {
       const ordered = /\d/.test(list[1]);
       const marker = ordered ? /^\d+\.\s+/ : /^[-*]\s+/;
+      const start = ordered ? Number.parseInt(list[1], 10) : 1;
       const items = [];
       while (i < lines.length) {
+        // A blank line between items keeps one list, so 1. 2. 3. with gaps still counts on.
+        if (!lines[i].trim() && items.length && i + 1 < lines.length && marker.test(lines[i + 1])) i++;
         if (marker.test(lines[i])) items.push(lines[i++].replace(marker, ""));
         else if (/^\s+\S/.test(lines[i]) && items.length) items[items.length - 1] += ` ${lines[i++].trim()}`;
         else break;
       }
       const tag = ordered ? "ol" : "ul";
-      out.push(`<${tag}>\n${items.map((item) => `<li>${inline(item)}</li>`).join("\n")}\n</${tag}>`);
+      const open = ordered && start !== 1 ? `<ol start="${start}">` : `<${tag}>`;
+      out.push(`${open}\n${items.map((item) => `<li>${inline(item)}</li>`).join("\n")}\n</${tag}>`);
       continue;
     }
     const para = [];
@@ -519,7 +523,7 @@ export function updateLlms(text, posts) {
   const kept = text.replace(/^## Blog\n[\s\S]*?(?=^## )/m, "");
   if (!posts.length) return kept;
   const section = `## Blog\n\n- [Blog index](${BLOG}) and [RSS feed](${BLOG}rss.xml)\n${posts
-    .map((p) => `- [${p.title}](${p.url}): ${p.description}`)
+    .map((p) => `- [${p.title.replace(/[\\[\]]/g, "\\$&")}](${p.url}): ${p.description}`)
     .join("\n")}\n\n`;
   if (!kept.includes("\n## Install\n")) throw new Error("llms.txt has no ## Install section to put ## Blog before");
   return kept.replace("\n## Install\n", () => `\n${section}## Install\n`);
@@ -605,7 +609,8 @@ function main(argv) {
   );
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Through a symlinked path (/tmp is /private/tmp) too: Node loads the module by its real path.
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   try {
     main(process.argv.slice(2));
   } catch (err) {

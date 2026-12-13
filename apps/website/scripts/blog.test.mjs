@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -375,4 +375,33 @@ test("same-day posts sort by slug the same way in every locale", () => {
     { env: { ...process.env, LANG: "cs_CZ.UTF-8", LC_ALL: "cs_CZ.UTF-8" } },
   );
   assert.equal(String(czech.stdout).trim(), "b2,chrome,codex");
+});
+
+test("ordered lists keep their start number, and blank lines between items keep one list", () => {
+  assert.equal(markdownToHtml("3. Configure\n4. Run"), '<ol start="3">\n<li>Configure</li>\n<li>Run</li>\n</ol>');
+  assert.equal(markdownToHtml("1. a\n\n2. b\n\n3. c"), "<ol>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ol>");
+  assert.equal(markdownToHtml("- a\n\n- b\n\npara"), "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n<p>para</p>");
+});
+
+test("llms.txt link labels escape brackets and backslashes", () => {
+  const llms = updateLlms("# x\n\n## Install\n", [
+    { title: "Using the ⌘] shortcut [beta] \\o/", url: "https://agentscreen.app/blog/k/", description: "d" },
+  ]);
+  assert.ok(llms.includes("- [Using the ⌘\\] shortcut \\[beta\\] \\\\o/](https://agentscreen.app/blog/k/): d"));
+});
+
+test("the scripts run their main through a symlinked path", () => {
+  const dir = mkdtempSync(join(tmpdir(), "blog-link-"));
+  // blog.mjs --check through a symlink still fails on stale output.
+  const pub = tempPublic();
+  symlinkSync(SCRIPT, join(dir, "blog.mjs"));
+  const blog = spawnSync(process.execPath, [join(dir, "blog.mjs"), "--src", FIXTURES, "--public", pub, "--check"]);
+  assert.equal(blog.status, 1);
+  assert.match(String(blog.stderr), /stale/);
+  // version-media.mjs through a symlink runs main, which always prints a line outside --check.
+  // The site is current (CI's check runs first), so this run changes no file.
+  symlinkSync(join(here, "version-media.mjs"), join(dir, "version-media.mjs"));
+  const media = spawnSync(process.execPath, [join(dir, "version-media.mjs")]);
+  assert.equal(media.status, 0, String(media.stderr));
+  assert.match(String(media.stdout), /versions in all HTML files are current/);
 });

@@ -155,3 +155,17 @@ test("applyReleaseVersion writes nothing when the changed page has no dateModifi
   assert.match(readFileSync(join(site, "src/index.js"), "utf8"), /0\.1\.50/);
   assert.match(readFileSync(join(site, "public/sitemap.xml"), "utf8"), /2026-12-10/);
 });
+
+test("set-release-version.mjs runs its main through a symlinked path", async () => {
+  const { mkdtempSync, symlinkSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "release-link-"));
+  symlinkSync(fileURLToPath(new URL("./set-release-version.mjs", import.meta.url)), join(dir, "set-release-version.mjs"));
+  // With no version, main prints its usage and fails; before, a symlinked path skipped main and exited 0.
+  const res = spawnSync(process.execPath, [join(dir, "set-release-version.mjs")]);
+  assert.equal(res.status, 1);
+  assert.match(String(res.stderr), /Usage:/);
+});
