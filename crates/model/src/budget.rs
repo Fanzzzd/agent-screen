@@ -75,6 +75,29 @@ impl ColorState {
         count(online) * (1.0 + records * per_record)
     }
 
+    /// The most displays online this state allows, or None till counted.
+    pub fn most_online(&self) -> Option<usize> {
+        // Each display costs at least 1 ms, so no more than 40 fit.
+        self.records.map(|_| {
+            (1..=64)
+                .take_while(|&n| self.request_ms(n) <= BUDGET_MS)
+                .last()
+                .unwrap_or(0)
+        })
+    }
+
+    /// The most displays online with the helper set up, when that is more
+    /// than now: what the user would gain by setting it up.
+    pub fn more_with_helper(&self) -> Option<usize> {
+        let now = self.most_online()?;
+        let with = Self {
+            helper_ready: true,
+            ..*self
+        }
+        .most_online()?;
+        (with > now).then_some(with)
+    }
+
     /// Whether a display may be added to `online` displays, of which
     /// `retiring` ended displays waiting to go and `spares` spares can be
     /// released. Retiring ones go first: no agent waits for them.
@@ -160,19 +183,136 @@ pub struct Keeper {
     pub keeps: Keeps,
 }
 
+/// What holds the displays online when the color budget refuses one more,
+/// and what would let more fit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Room {
+    /// Agent Displays that agent sessions are using.
+    pub working: usize,
+    /// Review Displays: ended, with windows the user hasn't reviewed.
+    pub review: Vec<Keeper>,
+    /// The displays that would fit online with the `ColorSync` helper set
+    /// up, when it isn't and that is more (`ColorState::more_with_helper`).
+    pub with_helper: Option<usize>,
+    /// Displays being made, for an agent, Peek or a spare, that no
+    /// session holds yet (`Making::pending`).
+    pub making: usize,
+    /// Agent Displays are frozen on the side they parked on before the
+    /// user changed it (ADR 0026): those there go only together.
+    pub frozen: bool,
+}
+
+/// What an Agent Display online holds the room for, as `Room` counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// A live display an agent session owns.
+    Session,
+    /// An ended display: it goes once no window is left on it, or once
+    /// the user finishes reviewing it.
+    Review,
+}
+
+impl Holds {
+    /// What a display that is `ended`, `live` and `owned` by a session
+    /// holds the room for. None for one no session owns, such as Peek's
+    /// or the Transit Display: no session's end frees it.
+    pub fn of(ended: bool, live: bool, owned: bool) -> Option<Self> {
+        if ended {
+            Some(Self::Review)
+        } else if live && owned {
+            Some(Self::Session)
+        } else {
+            None
+        }
+    }
+}
+
+impl Room {
+    /// Count display `id`, known to the user as `label`.
+    pub fn count(&mut self, id: u32, label: String, holds: Holds) {
+        match holds {
+            Holds::Session => self.working += 1,
+            Holds::Review => self.review.push(Keeper {
+                id,
+                label,
+                keeps: Keeps::Review,
+            }),
+        }
+    }
+}
+
+fn reviewing(keeper: &Keeper) -> String {
+    format!(
+        "ask the user to finish reviewing display {} (\"{}\") in Agent Screen",
+        keeper.id, keeper.label
+    )
+}
+
 /// What an agent reads when the color budget refuses its display, with
 /// `online` displays online. When frozen displays would have made room
 /// (`refused.held`), it names each of the `keepers` that hold them there and
 /// what ends that: a Review Display nobody finishes would otherwise refuse
-/// displays for good with nothing an agent could do about it. English only:
-/// agents read it.
-pub fn refusal(online: usize, refused: &Refused, keepers: &[Keeper]) -> String {
+/// displays for good with nothing an agent could do about it. Otherwise it
+/// says what `room` holds and when to try again: ten agents started at
+/// once on a Mac that fit eight Agent Displays, and the two refused gave
+/// up after one retry, telling the user to turn on access to their own
+/// screens. When the `ColorSync` helper would let more fit, it says so: that
+/// is the one step that raises the limit. English only: agents read it.
+pub fn refusal(online: usize, refused: &Refused, keepers: &[Keeper], room: &Room) -> String {
+    let counted = if room.making > 0 {
+        "displays online or being made"
+    } else {
+        "displays online"
+    };
     let why = format!(
-        "This Mac has {online} displays online, and with another, macOS would take longer than it allows to look up their color profiles on every display change, so every app would stutter."
+        "This Mac has {online} {counted}, and with another, macOS would take longer than it allows to look up their color profiles on every display change, so every app would stutter."
     );
     let own = "Keep working on a display you have, or end one you no longer need with end_display.";
+    let helper = room.with_helper.map(|more| {
+        format!(
+            " Agent Screen's ColorSync helper is not set up or needs an update; with it, {more} displays fit online. Tell the user they can set up Smooth Display Changes in Agent Screen Settings, under Agent Displays."
+        )
+    });
+    let helper = helper.as_deref().unwrap_or_default();
     if refused.held.is_empty() {
-        return format!("{why} {own}");
+        let working = match room.working {
+            0 => String::new(),
+            1 => " 1 of them is an Agent Display an agent session is using.".to_string(),
+            n => format!(" {n} of them are Agent Displays agent sessions are using."),
+        };
+        let making = match room.making {
+            0 => String::new(),
+            1 => " 1 of them is still being made.".to_string(),
+            n => format!(" {n} of them are still being made."),
+        };
+        let frees = if room.working + room.making > 0 {
+            " A session's display makes room once the session ends it with end_display or disconnects with no window left on it; one with windows left waits for the user's review."
+        } else {
+            ""
+        };
+        let frozen = if room.frozen {
+            " Displays on the side of the user's screens that Agent Displays parked on before the user changed it go only together, once none there is in use."
+        } else {
+            ""
+        };
+        let review = if room.review.is_empty() {
+            String::new()
+        } else {
+            let steps: Vec<String> = room.review.iter().map(reviewing).collect();
+            let n = room.review.len();
+            let ended = if n == 1 {
+                "1 has ended and goes once no window is left on it".to_string()
+            } else {
+                format!("{n} have ended and go once no window is left on them")
+            };
+            format!(" {ended}; to make room sooner, {}.", steps.join(", and "))
+        };
+        let again = if room.working + room.making + room.review.len() > 0 {
+            " If you have none, call create_display again in a few minutes, once a display has gone."
+        } else {
+            ""
+        };
+        return format!("{why}{working}{making}{frees}{frozen}{review}{helper} {own}{again}");
     }
     let held = match refused.held.len() {
         1 => "1 unused Agent Display would make room, but it waits".to_string(),
@@ -185,10 +325,7 @@ pub fn refusal(online: usize, refused: &Refused, keepers: &[Keeper]) -> String {
                 "end display {} (\"{}\") with end_display if it is yours",
                 k.id, k.label
             ),
-            Keeps::Review => format!(
-                "ask the user to finish reviewing display {} (\"{}\") in Agent Screen",
-                k.id, k.label
-            ),
+            Keeps::Review => reviewing(k),
         })
         .collect();
     let free = if steps.is_empty() {
@@ -198,7 +335,7 @@ pub fn refusal(online: usize, refused: &Refused, keepers: &[Keeper]) -> String {
         format!("To make that room, {}.", steps.join(", and "))
     };
     format!(
-        "{why} {held} on the side of the user's screens that Agent Displays parked on before the user changed it, until no display there is in use. {free} {own}"
+        "{why} {held} on the side of the user's screens that Agent Displays parked on before the user changed it, until no display there is in use. {free}{helper} {own}"
     )
 }
 
@@ -231,6 +368,12 @@ impl Making {
             .filter(|serial| !online_serials.contains(serial))
             .count();
         online + pending
+    }
+
+    /// The displays being made now, online yet or not: each joins a
+    /// session, Peek or the spares only once its creation returns.
+    pub fn pending(&self) -> usize {
+        self.held().len()
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
@@ -270,379 +413,4 @@ pub enum Budget {
 
 #[cfg(test)]
 #[expect(clippy::float_cmp, reason = "exact float equality in budget tests")]
-mod tests {
-    use super::*;
-
-    const WINDOW: Duration = Duration::from_secs(600);
-
-    #[test]
-    fn made_limit_allows_up_to_the_limit() {
-        let start = Instant::now();
-        let mut limit = MadeLimit::new(3, WINDOW);
-        for i in 0..3 {
-            let at = start + Duration::from_secs(i);
-            assert_eq!(limit.allows(at, None), Ok(()));
-            limit.record(at);
-        }
-        let at = start + Duration::from_secs(100);
-        assert_eq!(limit.allows(at, None), Err(Duration::from_secs(500)));
-    }
-
-    #[test]
-    fn made_limit_frees_a_slot_once_the_oldest_leaves_the_window() {
-        let start = Instant::now();
-        let mut limit = MadeLimit::new(2, WINDOW);
-        limit.record(start);
-        limit.record(start + Duration::from_secs(300));
-        assert!(
-            limit
-                .allows(start + Duration::from_secs(600), None)
-                .is_err()
-        );
-        assert_eq!(limit.allows(start + Duration::from_secs(601), None), Ok(()));
-        limit.record(start + Duration::from_secs(601));
-        assert_eq!(
-            limit.allows(start + Duration::from_secs(700), None),
-            Err(Duration::from_secs(200))
-        );
-    }
-
-    #[test]
-    fn made_limit_takes_an_override() {
-        let start = Instant::now();
-        let mut limit = MadeLimit::new(1, WINDOW);
-        limit.record(start);
-        assert!(limit.allows(start, None).is_err());
-        assert_eq!(limit.allows(start, Some(12)), Ok(()));
-    }
-
-    #[test]
-    fn color_budget_allows_before_the_first_count() {
-        let state = ColorState {
-            records: None,
-            helper_ready: false,
-        };
-        assert_eq!(state.allows(100, 0, 0), Budget::Allow);
-    }
-
-    #[test]
-    fn color_budget_allows_while_in_time() {
-        // 4 displays, 10 records, no helper: 4 * (1 + 2) = 12 ms.
-        let state = ColorState {
-            records: Some(10),
-            helper_ready: false,
-        };
-        assert_eq!(state.request_ms(4), 12.0);
-        assert_eq!(state.allows(3, 0, 0), Budget::Allow);
-    }
-
-    #[test]
-    fn color_budget_releases_spares_when_that_is_enough() {
-        // 100 records, no helper: 21 ms a display, so 1 fits and 2 don't.
-        let state = ColorState {
-            records: Some(100),
-            helper_ready: false,
-        };
-        assert_eq!(state.allows(1, 0, 0), Budget::Refuse);
-        assert_eq!(state.allows(1, 0, 1), Budget::Release { spares: true });
-    }
-
-    /// Displays agents already ended used to cost the budget with nothing
-    /// to release them, and `create_display` was refused (#286).
-    #[test]
-    fn color_budget_releases_retiring_displays_first() {
-        // 100 records, no helper: 21 ms a display, so 1 fits and 2 don't.
-        let state = ColorState {
-            records: Some(100),
-            helper_ready: false,
-        };
-        assert_eq!(state.allows(1, 1, 0), Budget::Release { spares: false });
-        assert_eq!(state.allows(1, 1, 1), Budget::Release { spares: false });
-        assert_eq!(state.allows(2, 1, 1), Budget::Release { spares: true });
-        assert_eq!(state.allows(3, 1, 1), Budget::Refuse);
-    }
-
-    #[test]
-    fn color_budget_refuses_when_spares_are_not_enough() {
-        let state = ColorState {
-            records: Some(100),
-            helper_ready: false,
-        };
-        assert_eq!(state.allows(3, 0, 1), Budget::Refuse);
-    }
-
-    #[test]
-    fn helper_makes_records_cheaper() {
-        // 100 records: 21 ms a display without the helper, 6 ms with it.
-        let without = ColorState {
-            records: Some(100),
-            helper_ready: false,
-        };
-        let with = ColorState {
-            helper_ready: true,
-            ..without
-        };
-        assert_eq!(without.allows(2, 0, 0), Budget::Refuse);
-        assert_eq!(with.allows(2, 0, 0), Budget::Allow);
-    }
-
-    #[test]
-    fn color_budget_never_releases_a_frozen_display() {
-        use crate::arrangement::{Role, Screen, Side};
-        use crate::model::Rect;
-        // After a switch to the left, 20 holds a session on the right; the
-        // ended 21 and the spare 22 beside it are frozen with it. 30 is a
-        // spare on the new side.
-        let ours = |id, x, y, order| Screen {
-            id,
-            rect: Rect::new(x, y, 1280., 800.),
-            role: Role::Ours { order },
-        };
-        let screens = [
-            Screen {
-                id: 1,
-                rect: Rect::new(0., 0., 2560., 1440.),
-                role: Role::User,
-            },
-            ours(20, 2560., -800., 1),
-            ours(21, 3840., -800., 2),
-            ours(22, 2560., -1600., 3),
-            ours(30, -1280., -800., 4),
-        ];
-        let old = OldSide::new(&screens, Side::Left, &[20], &[]);
-        // 100 records, no helper: 21 ms a display, so 1 fits and 2 don't.
-        let state = ColorState {
-            records: Some(100),
-            helper_ready: false,
-        };
-        // Five online: freeing the frozen two would not be enough anyway.
-        assert_eq!(
-            state.release_for_one_more(5, &[21], &[22, 30], &old),
-            Err(Refused::default())
-        );
-        // One online: 30 alone makes room; 21 and 22 stay.
-        assert_eq!(
-            state.release_for_one_more(1, &[21], &[22, 30], &old),
-            Ok(vec![30])
-        );
-        // Only frozen ones to release: refused, never released, and the
-        // refusal says they would have made room.
-        assert_eq!(
-            state.release_for_one_more(1, &[21], &[22], &old),
-            Err(Refused { held: vec![21, 22] })
-        );
-        // Once nothing on the old side is busy, they go as before.
-        let thawed = OldSide::new(&screens, Side::Left, &[], &[]);
-        assert_eq!(
-            state.release_for_one_more(1, &[21], &[22], &thawed),
-            Ok(vec![21])
-        );
-        assert_eq!(
-            state.release_for_one_more(1, &[], &[], &old),
-            Err(Refused::default())
-        );
-    }
-
-    #[test]
-    fn a_refusal_at_the_budget_boundary_names_what_holds_the_room() {
-        use crate::arrangement::{Role, Screen, Side};
-        use crate::model::Rect;
-        let ours = |id, x, y, order| Screen {
-            id,
-            rect: Rect::new(x, y, 1280., 800.),
-            role: Role::Ours { order },
-        };
-        // The user switched to the left. On the right, 20 is a Review
-        // Display the user has not finished, and the spare 22 beside it is
-        // frozen with it. 30 has a session on the left.
-        let screens = [
-            Screen {
-                id: 1,
-                rect: Rect::new(0., 0., 2560., 1440.),
-                role: Role::User,
-            },
-            ours(20, 2560., -800., 1),
-            ours(22, 3840., -800., 2),
-            ours(30, -1280., -800., 3),
-        ];
-        let old = OldSide::new(&screens, Side::Left, &[20, 30], &[]);
-        // 45 records, no helper: 10 ms a display against 40 ms. The four
-        // online fit exactly; a fifth doesn't, unless one goes first.
-        let state = ColorState {
-            records: Some(45),
-            helper_ready: false,
-        };
-        assert_eq!(state.request_ms(4), BUDGET_MS);
-        assert!(state.request_ms(5) > BUDGET_MS);
-        // Releasing the spare 22 would make the room, as it did before the
-        // freeze. It stays, and the refusal carries it.
-        assert_eq!(
-            state.allows(4, 0, 1),
-            Budget::Release { spares: true },
-            "without the freeze the spare goes and the display is made"
-        );
-        let refused = state
-            .release_for_one_more(4, &[], &[22], &old)
-            .expect_err("the frozen spare is not released");
-        assert_eq!(refused, Refused { held: vec![22] });
-        // The agent hears which display to have finished, by its handle.
-        assert_eq!(old.busy_ids(), vec![20]);
-        let text = refusal(
-            4,
-            &refused,
-            &[Keeper {
-                id: 20,
-                label: "Claude · build".into(),
-                keeps: Keeps::Review,
-            }],
-        );
-        assert!(
-            text.contains(
-                "ask the user to finish reviewing display 20 (\"Claude · build\") in Agent Screen"
-            ),
-            "{text}"
-        );
-        assert!(text.contains("1 unused Agent Display would make room"));
-        assert!(text.contains("end one you no longer need with end_display"));
-        assert!(
-            text.replace("Claude · build", "").is_ascii(),
-            "English only: {text}"
-        );
-        // The user finishes the review: 20 is gone, 22 thaws and makes room.
-        let left = [screens[0], screens[2], screens[3]];
-        let after = OldSide::new(&left, Side::Left, &[30], &[]);
-        assert!(!after.frozen(22));
-        assert_eq!(
-            state.release_for_one_more(3, &[], &[22], &after),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            state.release_for_one_more(4, &[], &[22], &after),
-            Ok(vec![22])
-        );
-    }
-
-    #[test]
-    fn a_refusal_names_each_keeper_and_what_ends_it() {
-        let held = Refused { held: vec![21, 22] };
-        let text = refusal(
-            6,
-            &held,
-            &[
-                Keeper {
-                    id: 20,
-                    label: "Codex · docs".into(),
-                    keeps: Keeps::Session,
-                },
-                Keeper {
-                    id: 23,
-                    label: "Claude · build".into(),
-                    keeps: Keeps::Review,
-                },
-            ],
-        );
-        assert!(text.starts_with("This Mac has 6 displays online"));
-        assert!(text.contains("2 unused Agent Displays would make room, but they wait"));
-        assert!(text.contains(
-            "To make that room, end display 20 (\"Codex · docs\") with end_display if it is yours, and ask the user to finish reviewing display 23 (\"Claude · build\") in Agent Screen."
-        ));
-        // Only stray windows, or nothing counted yet, keep the side: no
-        // display to name, and Agent Screen releases it by itself.
-        let text = refusal(6, &held, &[]);
-        assert!(text.contains("call create_display again in a minute"));
-        // Nothing frozen would have helped: the refusal is as it was.
-        assert_eq!(
-            refusal(6, &Refused::default(), &[]),
-            "This Mac has 6 displays online, and with another, macOS would take longer than it allows to look up their color profiles on every display change, so every app would stutter. Keep working on a display you have, or end one you no longer need with end_display."
-        );
-    }
-
-    /// 45 records, no helper: 10 ms a display, so 4 displays online fit
-    /// and a fifth doesn't.
-    fn four_fit() -> ColorState {
-        ColorState {
-            records: Some(45),
-            helper_ready: false,
-        }
-    }
-
-    /// Parallel `create_display` calls each passed the budget before any
-    /// of their displays was online, and a run ended with 10 Agent Displays
-    /// plus the main screen (#477).
-    #[test]
-    fn displays_being_made_count_toward_the_budget() {
-        let state = four_fit();
-        let making = Making::default();
-        // The main screen alone: 3 Agent Displays fit beside it.
-        let slots: Vec<Slot> = (1..=3)
-            .map(|serial| {
-                assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Allow);
-                making.reserve(serial)
-            })
-            .collect();
-        assert_eq!(making.counted(1, &[]), 4);
-        assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Refuse);
-        drop(slots);
-        assert_eq!(making.counted(1, &[]), 1);
-    }
-
-    /// The limit counts every display online, the main screen included.
-    #[test]
-    fn the_main_screen_counts_toward_the_budget() {
-        let state = four_fit();
-        let making = Making::default();
-        let _first = making.reserve(1);
-        let _second = making.reserve(2);
-        // Main screen plus two being made: one more fits.
-        assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Allow);
-        // With a second user screen it doesn't.
-        assert_eq!(state.allows(making.counted(2, &[]), 0, 0), Budget::Refuse);
-    }
-
-    #[test]
-    fn a_failed_creation_releases_its_slot() {
-        let state = four_fit();
-        let making = Making::default();
-        let _held: Vec<Slot> = (1..=2).map(|serial| making.reserve(serial)).collect();
-        let failed = making.reserve(3);
-        assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Refuse);
-        // macOS made nothing; the slot goes with the attempt.
-        drop(failed);
-        assert_eq!(making.counted(1, &[]), 3);
-        assert_eq!(state.allows(making.counted(1, &[]), 0, 0), Budget::Allow);
-    }
-
-    /// macOS lists a display before its creation returns: it counts once.
-    #[test]
-    fn a_display_online_while_being_made_counts_once() {
-        let making = Making::default();
-        let _slot = making.reserve(7);
-        assert_eq!(making.counted(1, &[]), 2);
-        assert_eq!(making.counted(2, &[7]), 2);
-        // Another instance's display, of another serial, counts on its own.
-        assert_eq!(making.counted(3, &[10_007]), 4);
-    }
-
-    #[test]
-    fn reservations_from_many_threads_all_count_and_all_release() {
-        let making = Making::default();
-        let barrier = Arc::new(std::sync::Barrier::new(10));
-        let threads: Vec<_> = (0..10u32)
-            .map(|serial| {
-                let (making, barrier) = (making.clone(), barrier.clone());
-                std::thread::spawn(move || {
-                    let slot = making.reserve(serial);
-                    barrier.wait();
-                    let seen = making.counted(1, &[]);
-                    barrier.wait();
-                    drop(slot);
-                    seen
-                })
-            })
-            .collect();
-        for thread in threads {
-            assert_eq!(thread.join().ok(), Some(11));
-        }
-        assert_eq!(making.counted(1, &[]), 1);
-    }
-}
+mod tests;

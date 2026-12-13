@@ -326,7 +326,9 @@ impl OldSide {
         }
     }
 
-    fn busy(&self) -> bool {
+    /// Displays are parked on the old side and one there is in use, has
+    /// windows or is not probed yet: they are frozen.
+    pub fn busy(&self) -> bool {
         !self.parked.is_empty()
             && (self.unprobed || !self.in_use.is_empty() || !self.with_windows.is_empty())
     }
