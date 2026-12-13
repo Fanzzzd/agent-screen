@@ -646,7 +646,7 @@
 3 clippy::doc_markdown crates/model/src/arrangement/mod.rs
 1 clippy::doc_markdown crates/model/src/arrangement/tests/mod.rs
 1 clippy::doc_markdown crates/model/src/bring_out.rs
-7 clippy::doc_markdown crates/model/src/budget.rs
+6 clippy::doc_markdown crates/model/src/budget.rs
 9 clippy::doc_markdown crates/model/src/claims.rs
 7 clippy::doc_markdown crates/model/src/connect_policy.rs
 4 clippy::doc_markdown crates/model/src/cursor_guard.rs
