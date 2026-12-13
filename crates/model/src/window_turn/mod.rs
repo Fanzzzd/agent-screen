@@ -42,7 +42,7 @@ mod displays;
 mod entries;
 mod turns;
 
-pub use turns::{Saved, Turns, avail, avail_with_promise};
+pub use turns::{Look, Saved, Turns, avail, avail_with_promise};
 
 /// A holder with no call on a window for this long has stopped using it.
 pub const IDLE_MS: u64 = 30_000;
@@ -329,6 +329,14 @@ pub struct Slot {
     /// Monotonic token for the active move so stale transfer cleanup cannot
     /// clear a newer turn slot's `moving` flag after Take Back.
     move_token: Option<u64>,
+    /// Moves of the window this slot has seen: Window Turn transfers and
+    /// placements between one session's displays. A window lookup that
+    /// spans a move can miss a window that was off screen for it (#501,
+    /// #502).
+    moves: u64,
+    /// The token of the placement between one session's displays that
+    /// runs now (`Turns::placing_within`), until it lands or rolls back.
+    placing: Option<u64>,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
@@ -352,6 +360,8 @@ impl Slot {
             moving_to: None,
             moving_short_visit: false,
             move_token: None,
+            moves: 0,
+            placing: None,
             from_key: None,
         }
     }
@@ -365,6 +375,7 @@ impl Slot {
             && self.from_key.is_none()
             && self.waiters.is_empty()
             && !self.moving
+            && self.placing.is_none()
     }
 
     /// Remaining seconds until the holder's yield promise matures, if any (#412).

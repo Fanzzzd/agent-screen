@@ -114,7 +114,7 @@ impl<H> Displays<H> {
             d.given.remove(&target.window_id);
             to_serial = d.bump_record_serial(target.window_id);
         }
-        self.turns.moved_within(target.window_id, from, to);
+        let placing = self.turns.placing_within(target.window_id, from, to);
         self.publish_recorded_owners();
         Ok(Moved {
             from,
@@ -126,7 +126,16 @@ impl<H> Displays<H> {
             target,
             record,
             before_to,
+            placing,
         })
+    }
+
+    /// The window `move_between` moved landed on `to`, or the placement
+    /// ended without `undo_move`: window lookups may start again (#501).
+    pub fn placed(&mut self, moved: &Moved) {
+        if let Some(token) = moved.placing {
+            self.turns.placed(moved.target.window_id, token);
+        }
     }
 
     /// Whether the user took window `window` back or made it, on `from`, `to`,
@@ -171,6 +180,7 @@ impl<H> Displays<H> {
     /// since (#413).
     pub fn undo_move(&mut self, moved: Moved) {
         let window = moved.target.window_id;
+        self.placed(&moved);
         let to_same = self
             .get(moved.to)
             .is_some_and(|d| d.lifetime == moved.to_lifetime);

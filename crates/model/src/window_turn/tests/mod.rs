@@ -2,6 +2,7 @@ use super::*;
 use crate::model::{DisplayId, Displays, Disposition, EndReason, Origin, Owner, WindowTarget};
 
 mod entries;
+mod lookups;
 mod negotiation;
 mod restart;
 mod rules;

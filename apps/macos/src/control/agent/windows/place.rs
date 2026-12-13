@@ -568,6 +568,9 @@ pub(in crate::control::agent) async fn place_window_action(
         let ended_err = core.update(cx, |c, cx| {
             let same_lt = same_lifetime_in(c, id, initial);
             let same_live = initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt));
+            if let Some(moved) = moved.as_ref() {
+                c.displays.placed(moved);
+            }
             if same_lt && !physically_on_id {
                 match moved {
                     Some(moved) => c.displays.undo_move(moved),
@@ -588,6 +591,9 @@ pub(in crate::control::agent) async fn place_window_action(
         return Err(ControlError::failed(format!(
             "could not move the window: {e}"
         )));
+    }
+    if let Some(moved) = moved.as_ref() {
+        core.update(cx, |c, _| c.displays.placed(moved));
     }
     ensure_same_live(cx)?;
     frame_window(core, id, initial, window.target, asked, cx).await
