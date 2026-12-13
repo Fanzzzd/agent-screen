@@ -17,6 +17,8 @@ import {
   writtenDate,
 } from "./blog.mjs";
 import { updateLlmsTxt } from "./set-release-version.mjs";
+import { versionUrls } from "./version-media.mjs";
+import { createHash } from "node:crypto";
 import worker from "../src/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -127,7 +129,7 @@ test("a post page carries canonical, OG, JSON-LD and visible dates that agree", 
   assert.ok(page.includes('<meta property="og:type" content="article">'));
   assert.ok(page.includes('<meta property="og:title" content="Placeholder: older post">'));
   assert.match(page, /<link rel="stylesheet" href="\/styles\.css\?v=[0-9a-f]{10}">/);
-  assert.match(page, /<img src="\/og\.png\?v=[0-9a-f]{10}"/);
+  assert.ok(page.includes('<img src="diagram.png" alt="Fixture image"'));
   assert.ok(!/https?:\/\/(?!agentscreen\.app|github\.com|example\.com|schema\.org)[^"\s<]+\.(js|css|woff2?)\b/.test(page));
   const ld = JSON.parse(between(page, '<script type="application/ld+json">', "</script>"));
   const types = ld["@graph"].map((n) => n["@type"]);
@@ -215,11 +217,16 @@ test("--check fails on stale output, the build fixes it, and removed posts go aw
   mkdirSync(join(pub, "blog/hand-made"));
   writeFileSync(join(pub, "blog/hand-made/index.html"), "<p>mine</p>");
   assert.equal(run("--check").status, 1);
-  execFileSync(process.execPath, [SCRIPT, "--src", FIXTURES, "--public", pub]);
+  // The build removes generated pages only, and names every file it did not write instead of deleting it.
+  const built = run();
+  assert.equal(built.status, 1);
+  assert.match(String(built.stderr), /blog\/gone-with-file\/chart\.png, blog\/hand-made\/index\.html/);
   assert.ok(!existsSync(join(pub, "blog/gone")));
   assert.ok(!existsSync(join(pub, "blog/gone-with-file/index.html")));
   assert.ok(existsSync(join(pub, "blog/gone-with-file/chart.png")));
   assert.ok(existsSync(join(pub, "blog/hand-made/index.html")));
+  // The fixture's asset was copied beside its page.
+  assert.ok(readFileSync(join(pub, "blog/placeholder-older/diagram.png")).equals(readFileSync(join(FIXTURES, "placeholder-older/diagram.png"))));
 });
 
 test("the fixtures stay out of the real site", () => {
@@ -264,8 +271,10 @@ function trickyBlog() {
   const src = mkdtempSync(join(tmpdir(), "blog-tricky-"));
   writeFileSync(
     join(src, "new-post.md"),
-    '---\ntitle: "Costs $& more ## not a heading"\ndescription: "Uses $1 and ## Install too"\npublished: 2026-03-01\n---\n![Output of `ls`](/og.png)\n\n[rel](other/) [abs](https://e.com/) [frag](#x)\n\n```\n<link href="/styles.css">\n```\n\n<p><a href = "#setup">s</a> <img src=\'/og.png\' alt=""> <a href=rel/>r</a></p>\n',
+    '---\ntitle: "Costs $& more ## not a heading"\ndescription: "Uses $1 and ## Install too"\npublished: 2026-03-01\n---\n![Output of `ls`](shot.png)\n\n[rel](./shot.png?raw=1) [abs](https://e.com/) [frag](#x) [site](/mcp-clients/)\n\n```\n<link href="/styles.css">\n```\n\n<p><a href = "#setup">s</a> <img src=\'shot.png\' alt=""> <a href=shot.png>r</a></p>\n',
   );
+  mkdirSync(join(src, "new-post"));
+  writeFileSync(join(src, "new-post", "shot.png"), "png bytes");
   writeFileSync(
     join(src, "old-post.md"),
     "---\ntitle: \"Current release: 0.1.52\"\ndescription: This file describes release 0.1.52 (2026-12-13).\npublished: 2026-01-01\nupdated: 2026-03-03\n---\nBody.\n",
@@ -295,10 +304,11 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   assert.ok(!rss.includes("<p>") && !rss.includes("&lt;p&gt;"));
   const xmllint = spawnSync("xmllint", ["--noout", "-"], { input: rss });
   if (!xmllint.error) assert.equal(xmllint.status, 0, String(xmllint.stderr));
-  // A path written in code keeps no ?v=.
+  // The body stays as written, and its asset sits beside the page.
   const page = readFileSync(join(pub, "blog/new-post/index.html"), "utf8");
   assert.ok(page.includes("&lt;link href=&quot;/styles.css&quot;&gt;"));
-  assert.match(page, /<img src="\/og\.png\?v=[0-9a-f]{10}"/);
+  assert.ok(page.includes('<img src="shot.png" alt="Output of ls"'));
+  assert.equal(readFileSync(join(pub, "blog/new-post/shot.png"), "utf8"), "png bytes");
   // A release after the first post leaves the blog's llms.txt lines alone, so --check still passes.
   writeFileSync(join(pub, "llms.txt"), updateLlmsTxt(readFileSync(join(pub, "llms.txt"), "utf8"), "9.9.9", "2026-12-31"));
   const released = readFileSync(join(pub, "llms.txt"), "utf8");
@@ -318,10 +328,73 @@ test("inline keeps alt text and apostrophes in links as written", () => {
   );
 });
 
-test("a post that names a missing asset fails with the page named", () => {
-  const src = mkdtempSync(join(tmpdir(), "blog-asset-"));
-  writeFileSync(join(src, "pic.md"), "---\ntitle: T\ndescription: d\npublished: 2026-02-03\n---\n![x](/media/missing.webp)\n");
-  assert.throws(() => build(src, tempPublic()), /blog\/pic\/index\.html names \/media\/missing\.webp, which is not in public\//);
+// One post in its own source folder, with optional assets beside it.
+function onePost(body, { assets = {}, front = "" } = {}) {
+  const src = mkdtempSync(join(tmpdir(), "blog-rule-"));
+  writeFileSync(join(src, "pic.md"), `---\ntitle: T\ndescription: d\npublished: 2026-02-03\n${front}---\n${body}\n`);
+  if (Object.keys(assets).length) mkdirSync(join(src, "pic"));
+  for (const [name, bytes] of Object.entries(assets)) writeFileSync(join(src, "pic", name), bytes);
+  return src;
+}
+
+test("rule 1: relative URLs in a body must name a file in the post's folder", () => {
+  assert.equal(loadPosts(onePost("![d](diagram.png) [pdf](./notes.pdf#p2)", { assets: { "diagram.png": "x", "notes.pdf": "y" } })).length, 1);
+  assert.throws(() => loadPosts(onePost("![d](missing.png)")), /pic\.md: the body names missing\.png, which is not a file in blog\/pic\//);
+  assert.throws(() => loadPosts(onePost("[up](../other/)")), /the body names \.\.\/other\//);
+  assert.throws(() => loadPosts(onePost('<img srcset="a.png 1x, b.png 2x">', { assets: { "a.png": "x" } })), /names b\.png/);
+  assert.throws(() => loadPosts(onePost("x", { assets: { "图.png": "x" } })), /图\.png: name assets with ASCII/);
+  const nested = onePost("x", { assets: { "a.png": "x" } });
+  mkdirSync(join(nested, "pic", "sub"));
+  assert.throws(() => loadPosts(nested), /no subfolders/);
+  const orphan = onePost("x");
+  mkdirSync(join(orphan, "lost"));
+  assert.throws(() => loadPosts(orphan), /lost: an asset folder with no lost\.md/);
+  // Absolute, root-relative and fragment URLs are not checked.
+  assert.equal(loadPosts(onePost("[a](https://e.com/x) [b](/mcp-clients/) [c](#top) [m](mailto:a@b.c)")).length, 1);
+});
+
+test("rule 2: a body, title or description with text version-media.mjs would rewrite fails, code included", () => {
+  for (const body of [
+    "![x](/media/hero.webp)",
+    "Run `curl -O https://agentscreen.app/styles.css -s` first.",
+    "```\nGET /og.png?size=2 HTTP/1.1\n```",
+    "[mirror](https://example.org/styles.css?v=4)",
+    "See /analytics.js for the events.",
+  ]) {
+    assert.throws(() => loadPosts(onePost(body)), /pic\.md: the body names \/(media\/hero\.webp|styles\.css|og\.png|analytics\.js), which version-media\.mjs would rewrite/, body);
+  }
+  const title = mkdtempSync(join(tmpdir(), "blog-rule-"));
+  writeFileSync(join(title, "t.md"), "---\ntitle: Why /og.png matters\ndescription: d\npublished: 2026-02-03\n---\nx\n");
+  assert.throws(() => loadPosts(title), /t\.md: title names \/og\.png/);
+  // The same paths written another way pass and stay as written.
+  for (const body of [
+    "<p>Edit /styles<wbr>.css by hand.</p>",
+    "Edit `/styles.css` by hand.",
+    "`/media/ hero.webp`",
+    "the /media/ folder",
+    "[css](https://example.org/styles.css.map)",
+  ]) {
+    assert.equal(loadPosts(onePost(body)).length, 1, body);
+  }
+});
+
+test("rule 3: only the page chrome is versioned, in the form version-media.mjs keeps", () => {
+  const pub = tempPublic();
+  const { files } = build(onePost("Write `/styles.css`, then ![d](diagram.png).", { assets: { "diagram.png": "x" } }), pub);
+  const page = files.get("blog/pic/index.html");
+  assert.match(page, /<link rel="stylesheet" href="\/styles\.css\?v=[0-9a-f]{10}">/);
+  assert.match(page, /<script defer src="\/analytics\.js\?v=[0-9a-f]{10}"><\/script>/);
+  assert.ok(page.includes("Write <code>/styles.css</code>, then"));
+  assert.ok(page.includes('<img src="diagram.png"'));
+  // version-media.mjs, unchanged, finds nothing to change in any generated page.
+  const hash = (path) => createHash("sha256").update(readFileSync(join(pub, path.slice(1)))).digest("hex").slice(0, 10);
+  for (const [rel, text] of files) if (rel.endsWith(".html")) assert.equal(versionUrls(text, hash), text, rel);
+});
+
+test("draft must be a boolean", () => {
+  assert.throws(() => loadPosts(onePost("x", { front: 'draft: "true"\n' })), /draft must be true or false/);
+  assert.throws(() => loadPosts(onePost("x", { front: "draft: true # later\n" })), /draft must be true or false/);
+  assert.deepEqual(loadPosts(onePost("x", { front: "draft: true\n" })), []);
 });
 
 test("a title or description with an XML-forbidden character fails with the file named", () => {

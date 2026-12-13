@@ -212,6 +212,71 @@ export function markdownToHtml(md, file = "post", ids = new Set()) {
   return out.join("\n");
 }
 
+const ASSET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+// The files in blog/<slug>/, the post's images and downloads: name -> absolute path.
+// Plain ASCII names only, no subfolders, and never index.html, which is the page.
+export function loadAssets(dir) {
+  const assets = new Map();
+  if (!existsSync(dir)) return assets;
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const path = join(dir, entry.name);
+    if (entry.name === ".DS_Store") continue;
+    if (!entry.isFile()) throw new Error(`${path}: a post's asset folder holds files only, no subfolders`);
+    if (!ASSET_NAME.test(entry.name) || entry.name === "index.html") {
+      throw new Error(`${path}: name assets with ASCII letters, digits, dots, hyphens and underscores, and not index.html`);
+    }
+    assets.set(entry.name, path);
+  }
+  return assets;
+}
+
+// The URLs the tags of a post's HTML name in src, href, poster and srcset.
+function referencedUrls(html) {
+  const urls = [];
+  const attr = /\s(src|href|poster|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
+  // Real tags only: escaped code (&lt;a href=...&gt;) is text.
+  const tags = html.match(/<[A-Za-z](?:[^>"']|"[^"]*"|'[^']*')*>/g) ?? [];
+  for (const m of tags.join(" ").matchAll(attr)) {
+    const value = (m[2] ?? m[3] ?? m[4]).replace(/&amp;/g, "&");
+    if (m[1].toLowerCase() === "srcset") {
+      for (const candidate of value.split(",")) if (candidate.trim()) urls.push(candidate.trim().split(/\s+/)[0]);
+    } else urls.push(value);
+  }
+  return urls;
+}
+
+// A post's body is never versioned, so it must hold nothing version-media.mjs would rewrite,
+// and each relative URL must name a file in the post's asset folder.
+function checkPost(file, slug, html, assets, data) {
+  const fields = [
+    ["the body", html],
+    ["title", esc(data.title)],
+    ["description", esc(data.description)],
+  ];
+  for (const [what, text] of fields) {
+    const hits = [];
+    // The trailing quote stands for the end of an attribute, where the title and description also land.
+    versionUrls(`${text}"`, (path) => {
+      hits.push(path);
+      return "";
+    });
+    if (hits.length) {
+      throw new Error(
+        `${file}: ${what} names ${[...new Set(hits)].join(", ")}, which version-media.mjs would rewrite. ` +
+          "Write the path another way (a space or <wbr> inside it), or link the file with a relative name from the post's folder.",
+      );
+    }
+  }
+  for (const url of referencedUrls(html)) {
+    if (/^([a-z][a-z0-9+.-]*:|\/|#|\?)/i.test(url)) continue;
+    const name = url.replace(/^\.\//, "").replace(/[?#].*$/, "");
+    if (!assets.has(name)) {
+      throw new Error(`${file}: the body names ${url}, which is not a file in blog/${slug}/. Put it there, or use a URL that starts with /.`);
+    }
+  }
+}
+
 // Reads every <slug>.md and <slug>.html in `srcDir`, newest first. Drafts (draft: true) stay out.
 export function loadPosts(srcDir) {
   if (!existsSync(srcDir)) return [];
@@ -223,6 +288,9 @@ export function loadPosts(srcDir) {
     const file = join(srcDir, name);
     if (!SLUG.test(slug)) throw new Error(`${file}: the file name must be a slug like my-first-post.${ext}`);
     const { data, body } = parseFrontMatter(readFileSync(file, "utf8"), file);
+    if ("draft" in data && typeof data.draft !== "boolean") {
+      throw new Error(`${file}: draft must be true or false, not ${JSON.stringify(data.draft)}`);
+    }
     if (data.draft === true) continue;
     for (const key of ["title", "description", "published"]) {
       if (typeof data[key] !== "string" || !data[key]) throw new Error(`${file}: front matter needs ${key}`);
@@ -245,6 +313,9 @@ export function loadPosts(srcDir) {
     }
     if (updated < data.published) throw new Error(`${file}: updated ${updated} is before published ${data.published}`);
     if (posts.some((p) => p.slug === slug)) throw new Error(`${file}: another post already uses the slug ${slug}`);
+    const html = ext === "md" ? markdownToHtml(body, file) : body.trim();
+    const assets = loadAssets(join(srcDir, slug));
+    checkPost(file, slug, html, assets, data);
     posts.push({
       slug,
       title: data.title,
@@ -253,8 +324,15 @@ export function loadPosts(srcDir) {
       updated,
       url: `${BLOG}${slug}/`,
       source: name,
-      html: ext === "md" ? markdownToHtml(body, file) : body.trim(),
+      html,
+      assets,
     });
+  }
+  // An asset folder needs its post.
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.isDirectory() && !posts.some((p) => p.slug === entry.name) && !existsSync(join(srcDir, `${entry.name}.md`)) && !existsSync(join(srcDir, `${entry.name}.html`))) {
+      throw new Error(`${join(srcDir, entry.name)}: an asset folder with no ${entry.name}.md or ${entry.name}.html beside it`);
+    }
   }
   // Plain code-unit order, so every machine's locale sorts the same.
   const order = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
@@ -539,24 +617,39 @@ export function build(srcDir, pubDir) {
     return hashes.get(path);
   };
   const files = new Map();
-  const html = (rel, text) => files.set(rel, versionUrls(text, versionOf(rel)));
+  // Only the chrome is versioned: the body goes in after, so its text stays as written.
+  const BODY = "\u0000body\u0000";
+  const html = (rel, text, body = "") =>
+    files.set(rel, versionUrls(text, versionOf(rel)).replace(BODY, () => body));
   html("blog/index.html", renderIndex(posts));
-  for (const post of posts) html(`blog/${post.slug}/index.html`, renderPost(post));
+  for (const post of posts) {
+    html(`blog/${post.slug}/index.html`, renderPost({ ...post, html: BODY }), post.html);
+    for (const [name, path] of post.assets) files.set(`blog/${post.slug}/${name}`, readFileSync(path));
+  }
   files.set("blog/rss.xml", renderRss(posts));
   files.set("sitemap.xml", updateSitemap(readFileSync(join(pubDir, "sitemap.xml"), "utf8"), posts));
   files.set("llms.txt", updateLlms(readFileSync(join(pubDir, "llms.txt"), "utf8"), posts));
-  // A generated post page whose source is gone goes too.
+  // A generated post page whose source is gone goes too. Any other file in public/blog/ that the
+  // blog didn't write is listed, never deleted: the author moves it into blog/<slug>/ or trashes it.
+  const strays = [];
   const blogDir = join(pubDir, "blog");
   if (existsSync(blogDir)) {
     for (const entry of readdirSync(blogDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        if (!files.has(`blog/${entry.name}`)) strays.push(`blog/${entry.name}`);
+        continue;
+      }
       const index = join(blogDir, entry.name, "index.html");
       const rel = `blog/${entry.name}/index.html`;
-      if (entry.isDirectory() && !files.has(rel) && existsSync(index) && readFileSync(index, "utf8").includes(MARK)) {
-        files.set(rel, null);
+      const generated = existsSync(index) && readFileSync(index, "utf8").includes(MARK);
+      if (!files.has(rel) && generated) files.set(rel, null);
+      for (const name of readdirSync(join(blogDir, entry.name))) {
+        const file = `blog/${entry.name}/${name}`;
+        if (!files.has(file) && name !== ".DS_Store") strays.push(file);
       }
     }
   }
-  return { posts, files };
+  return { posts, files, strays: strays.filter((f) => files.get(f) !== null) };
 }
 
 function main(argv) {
@@ -568,12 +661,12 @@ function main(argv) {
   const srcDir = arg("--src", join(here, "../blog"));
   const pubDir = arg("--public", join(here, "../public"));
   const check = argv.includes("--check");
-  const { posts, files } = build(srcDir, pubDir);
+  const { posts, files, strays } = build(srcDir, pubDir);
   const stale = [];
   for (const [rel, content] of files) {
     const path = join(pubDir, rel);
-    const before = existsSync(path) ? readFileSync(path, "utf8") : null;
-    if (before === content) continue;
+    const before = existsSync(path) ? readFileSync(path) : null;
+    if (before === null ? content === null : content !== null && before.equals(Buffer.from(content))) continue;
     stale.push(rel);
     if (check) continue;
     if (content === null) {
@@ -586,6 +679,13 @@ function main(argv) {
     }
   }
   const where = relative(process.cwd(), pubDir) || ".";
+  if (strays.length) {
+    console.error(
+      `These files in ${where} are no post's page or asset: ${strays.join(", ")}. ` +
+        "Move each into apps/website/blog/<slug>/ beside its post, or trash it.",
+    );
+    process.exit(1);
+  }
   if (check && stale.length) {
     console.error(`The blog's generated files are stale in ${where}: ${stale.join(", ")}. Run: node apps/website/scripts/blog.mjs`);
     process.exit(1);
