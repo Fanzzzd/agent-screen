@@ -1,6 +1,9 @@
 use super::super::Shell;
+use super::super::setup_permissions::ListScan;
+use crate::core::Core;
 use crate::mac::assist;
 use crate::mac::permissions;
+use crate::model::Display;
 use gpui::{App, AppContext, AsyncApp, WeakEntity};
 use std::time::Duration;
 
@@ -48,16 +51,16 @@ pub(super) fn spawn_permission_watcher(checked: WeakEntity<Shell>, cx: &mut App)
                                 && s.front
                                 && !s.has_sheet =>
                         {
-                            Some(s.pid.and_then(assist::inspect_screen_recording_list))
+                            ListScan::Done(s.pid.and_then(assist::inspect_screen_recording_list))
                         }
-                        _ => None,
+                        _ => ListScan::Skipped,
                     };
                     (now, settings, list_scan)
                 })
                 .await;
             if checked
                 .update(cx, |shell, cx| {
-                    shell.check_permissions(now, settings, list_scan, cx)
+                    shell.check_permissions(now, settings, list_scan, cx);
                 })
                 .is_err()
             {
@@ -114,9 +117,9 @@ pub(super) fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) 
                     // Display, whose windows' apps may quit or close them.
                     let displays = &shell.core.read(cx).displays;
                     if displays.transit.display.is_some()
-                        || displays.list.iter().any(|d| d.is_ended())
+                        || displays.list.iter().any(Display::is_ended)
                     {
-                        shell.core.update(cx, |core, cx| core.sweep_ended(cx));
+                        shell.core.update(cx, Core::sweep_ended);
                     }
                     // The front app on the display can change any time.
                     shell.refresh_menu_bar(cx);

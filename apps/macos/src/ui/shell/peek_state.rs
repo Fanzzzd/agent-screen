@@ -172,7 +172,7 @@ impl PeekState {
     // Hover, and the intent that follows it.
 
     pub(super) fn now(&self) -> u64 {
-        self.clock.elapsed().as_millis() as u64
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Whether the icon was newly entered.

@@ -11,19 +11,50 @@ use std::time::{Duration, Instant};
 
 impl Shell {
     /// The display the Viewer shows, open or not.
-    pub fn viewer_display(&self) -> Option<DisplayId> {
+    pub(crate) fn viewer_display(&self) -> Option<DisplayId> {
         self.viewer_display
     }
 
-    pub fn open_viewer(&mut self, id: DisplayId, by: By, cx: &mut Context<Self>) {
+    pub(crate) fn open_viewer(&mut self, id: DisplayId, by: By, cx: &mut Context<Self>) {
         self.open_viewer_from(id, None, by, cx);
+    }
+
+    /// Where the Viewer card of `w` by `h` opens in `visible`: keep the top
+    /// edge and center where the user left it, as long as a screen of theirs
+    /// is still there; else centered.
+    fn viewer_card_frame(&self, w: f64, h: f64, visible: NSRect) -> NSRect {
+        let resting = self.resting.and_then(|r| {
+            let card = rect(
+                r.origin.x + r.size.width / 2.0 - w / 2.0,
+                r.origin.y + r.size.height - h,
+                w,
+                h,
+            );
+            let center = (
+                r.origin.x + r.size.width / 2.0,
+                r.origin.y + r.size.height / 2.0,
+            );
+            self.user_screens()
+                .into_iter()
+                .find(|(frame, _)| contains(*frame, center))
+                .map(|(_, visible)| keep_inside(card, visible))
+        });
+        match resting {
+            Some(frame) => frame,
+            None => rect(
+                (visible.origin.x + (visible.size.width - w) / 2.0).round(),
+                (visible.origin.y + (visible.size.height - h) / 2.0).round(),
+                w,
+                h,
+            ),
+        }
     }
 
     /// Open the Viewer on a display. It grows out of `from`, or out of the
     /// menu bar icon. Only the user's switch away from a Takeover is a
     /// Done Signal there; the Viewer coming back withdraws one, whoever
     /// opens it, since the user may be watching again (ADR 0027).
-    pub fn open_viewer_from(
+    pub(crate) fn open_viewer_from(
         &mut self,
         id: DisplayId,
         from: Option<NSRect>,
@@ -60,10 +91,7 @@ impl Shell {
             }
         }
         self.core.update(cx, |core, cx| {
-            if core
-                .displays
-                .note_viewer_back(id, std::time::Instant::now())
-            {
+            if core.displays.note_viewer_back(id, Instant::now()) {
                 log::info!("display {id}: the user is back; the Control Request goes");
                 cx.notify();
             }
@@ -86,20 +114,7 @@ impl Shell {
             .and_then(|peek| peek.read_with(cx, |p, _| p.counts.get(&id).copied()).ok())
             .flatten()
             .unwrap_or(0);
-        let _ = viewer.update(cx, |viewer, _, cx| {
-            if viewer.sheet.as_ref().is_some_and(|s| s.display != id) {
-                viewer.sheet = None;
-            }
-            if viewer.display != Some(id) {
-                viewer.switches += 1;
-                viewer.menu_bar = None;
-            }
-            viewer.phone = None;
-            viewer.display = Some(id);
-            viewer.count = count;
-            viewer.drop_target = false;
-            cx.notify();
-        });
+        show_display(&viewer, id, count, cx);
         viewer_input::show(Some((id, forwarder)));
 
         let Some((_, visible)) = self.host_screen() else {
@@ -110,33 +125,7 @@ impl Shell {
             // Switching displays: the card stays where the user dragged it.
             self.remember_resting(&window);
         }
-        // Keep the top edge and center where the user left the card, as
-        // long as a screen of theirs is still there.
-        let resting = self.resting.and_then(|r| {
-            let card = rect(
-                r.origin.x + r.size.width / 2.0 - w / 2.0,
-                r.origin.y + r.size.height - h,
-                w,
-                h,
-            );
-            let center = (
-                r.origin.x + r.size.width / 2.0,
-                r.origin.y + r.size.height / 2.0,
-            );
-            self.user_screens()
-                .into_iter()
-                .find(|(frame, _)| contains(*frame, center))
-                .map(|(_, visible)| keep_inside(card, visible))
-        });
-        let frame = match resting {
-            Some(frame) => frame,
-            None => rect(
-                (visible.origin.x + (visible.size.width - w) / 2.0).round(),
-                (visible.origin.y + (visible.size.height - h) / 2.0).round(),
-                w,
-                h,
-            ),
-        };
+        let frame = self.viewer_card_frame(w, h, visible);
         self.viewer_generation += 1;
         if self.viewer_open {
             native::set_frame_later(&window, frame);
@@ -176,11 +165,12 @@ impl Shell {
             .update(cx, |s, cx| s.want(id, "viewer", 60, pixels(size), cx));
         self.refresh_menu_bar(cx);
         if let Some(peek) = self.peek.handle() {
-            let _ = peek.update(cx, |peek, _, cx| {
+            peek.update(cx, |peek, _, cx| {
                 peek.active = Some(id);
                 peek.active_phone = None;
                 cx.notify();
-            });
+            })
+            .ok();
         }
     }
 
@@ -198,10 +188,7 @@ impl Shell {
     ) {
         let how = agent_screen_model::takeover_end::Departure::of(by == By::User, switched);
         self.core.update(cx, |core, cx| {
-            if core
-                .displays
-                .note_viewer_left(id, std::time::Instant::now(), how)
-            {
+            if core.displays.note_viewer_left(id, Instant::now(), how) {
                 log::info!("display {id}: the user left the Viewer in a Takeover; asking them");
                 cx.notify();
             }
@@ -213,7 +200,7 @@ impl Shell {
     /// Tests: each floating panel, by name, with its whole window and its
     /// card in global top-left points, whether it shows, and whether
     /// WindowServer draws its shadow and outline.
-    pub fn debug_panels(&self) -> serde_json::Value {
+    pub(crate) fn debug_panels(&self) -> serde_json::Value {
         let top_left = |f: NSRect| {
             let top = native::primary_height() - f.origin.y - f.size.height;
             serde_json::json!([f.origin.x, top, f.size.width, f.size.height])
@@ -250,21 +237,24 @@ impl Shell {
 
     /// Collapse the Viewer. A Takeover stays: only 让 … 继续 hands the
     /// display back. The user's collapse is a Done Signal there.
-    pub fn close_viewer(&mut self, by: By, cx: &mut Context<Self>) {
+    pub(crate) fn close_viewer(&mut self, by: By, cx: &mut Context<Self>) {
         self.close_picker(false, cx);
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
-        let _ = viewer.update(cx, |viewer, _, cx| {
-            viewer.sheet = None;
-            cx.notify();
-        });
+        viewer
+            .update(cx, |viewer, _, cx| {
+                viewer.sheet = None;
+                cx.notify();
+            })
+            .ok();
         if let Some(peek) = self.peek.handle() {
-            let _ = peek.update(cx, |peek, _, cx| {
+            peek.update(cx, |peek, _, cx| {
                 peek.active = None;
                 peek.active_phone = None;
                 cx.notify();
-            });
+            })
+            .ok();
         }
         if !self.viewer_open {
             return;
@@ -317,15 +307,17 @@ impl Shell {
 
     pub(super) fn set_morphing(&self, morphing: bool, cx: &mut Context<Self>) {
         if let Some((viewer, _)) = &self.viewer {
-            let _ = viewer.update(cx, |viewer, _, cx| {
-                if viewer.morphing != morphing {
-                    viewer.morphing = morphing;
-                    if !morphing {
-                        viewer.landed += 1;
+            viewer
+                .update(cx, |viewer, _, cx| {
+                    if viewer.morphing != morphing {
+                        viewer.morphing = morphing;
+                        if !morphing {
+                            viewer.landed += 1;
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-            });
+                })
+                .ok();
         }
     }
 
@@ -346,12 +338,12 @@ impl Shell {
     }
 
     /// The user's first input takes the display over from its agent.
-    pub fn user_input(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn user_input(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         self.core.update(cx, |core, cx| core.take_over(id, cx));
     }
 
     /// The header's main button: step in, hand back, or review.
-    pub fn primary(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn primary(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         let Some((ended, takeover)) = self
             .core
             .read(cx)
@@ -373,7 +365,7 @@ impl Shell {
 
     /// Open the display that asked for help, ready to operate. No-op for
     /// displays that do not support Takeover (e.g. physical User Displays).
-    pub fn open_for_help(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn open_for_help(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         if !self
             .core
             .read(cx)
@@ -387,4 +379,29 @@ impl Shell {
         self.open_viewer(id, By::User, cx);
         self.user_input(id, cx);
     }
+}
+
+/// The Viewer shows display `id`, which has `count` windows.
+fn show_display(
+    viewer: &gpui::WindowHandle<Viewer>,
+    id: DisplayId,
+    count: usize,
+    cx: &mut Context<Shell>,
+) {
+    viewer
+        .update(cx, |viewer, _, cx| {
+            if viewer.sheet.as_ref().is_some_and(|s| s.display != id) {
+                viewer.sheet = None;
+            }
+            if viewer.display != Some(id) {
+                viewer.switches += 1;
+                viewer.menu_bar = None;
+            }
+            viewer.phone = None;
+            viewer.display = Some(id);
+            viewer.count = count;
+            viewer.drop_target = false;
+            cx.notify();
+        })
+        .ok();
 }

@@ -1,14 +1,15 @@
-use super::{Shell, shown_client};
+use super::{Shell, open_with, shown_client};
 use crate::i18n::t;
 use crate::mac::native;
 use crate::ui::setup;
 use gpui::{AppContext, Context};
+use std::ffi::OsStr;
 
 /// `Shell::agents_busy` for a Connect of every detected client.
 const ALL_CLIENTS: &str = "all";
 
 /// Where the Agents section reads and writes clients' configs: the home
-/// AGENTSCREEN_AGENTS_HOME names in a build with test hooks, so a test
+/// `AGENTSCREEN_AGENTS_HOME` names in a build with test hooks, so a test
 /// never touches the user's configs; otherwise this user's.
 fn agents_env() -> agent_screen_mcp::install::Env {
     use agent_screen_mcp::install::Env;
@@ -48,7 +49,7 @@ impl Shell {
     /// Every agent client's state, off the main thread: Claude Code's
     /// config holds every project's history and can be large. Runs when
     /// Settings opens and after each Connect or Disconnect.
-    pub(super) fn probe_agents(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn probe_agents(cx: &mut Context<Self>) {
         cx.spawn(async move |shell, cx| {
             let probed = cx
                 .background_spawn(async {
@@ -59,25 +60,29 @@ impl Shell {
                         .collect::<Vec<_>>()
                 })
                 .await;
-            let _ = shell.update(cx, |shell, cx| {
-                use agent_screen_mcp::install::State;
-                shell.registered = probed
-                    .iter()
-                    .filter(|(_, _, state)| *state == State::Connected)
-                    .map(|(client, _, _)| client.name)
-                    .collect();
-                shell.agents = Some(
-                    probed
-                        .into_iter()
-                        .filter(|(_, detected, state)| *detected || *state != State::NotConnected)
-                        .map(|(client, _, state)| (client, state))
-                        .collect(),
-                );
-                shell.push_setup(cx);
-                if std::mem::take(&mut shell.connect_after_probe) {
-                    shell.connect_client(None, cx);
-                }
-            });
+            shell
+                .update(cx, |shell, cx| {
+                    use agent_screen_mcp::install::State;
+                    shell.registered = probed
+                        .iter()
+                        .filter(|(_, _, state)| *state == State::Connected)
+                        .map(|(client, _, _)| client.name)
+                        .collect();
+                    shell.agents = Some(
+                        probed
+                            .into_iter()
+                            .filter(|(_, detected, state)| {
+                                *detected || *state != State::NotConnected
+                            })
+                            .map(|(client, _, state)| (client, state))
+                            .collect(),
+                    );
+                    shell.push_setup(cx);
+                    if std::mem::take(&mut shell.connect_after_probe) {
+                        shell.connect_client(None, cx);
+                    }
+                })
+                .ok();
         })
         .detach();
     }
@@ -85,9 +90,9 @@ impl Shell {
     /// Connect: register the MCP server with `id`'s client, or with
     /// every detected client not connected yet, then read the states
     /// again. A failure shows under its row; nothing asks in a modal.
-    pub fn connect_client(&mut self, id: Option<&'static str>, cx: &mut Context<Self>) {
+    pub(crate) fn connect_client(&mut self, id: Option<&'static str>, cx: &mut Context<Self>) {
         use agent_screen_mcp::install::{self, Options, State};
-        if self.agents_busy.is_some() || self.agents_preview.is_some() {
+        if self.agents_busy.is_some() || self.previews.agents.is_some() {
             return;
         }
         let clients: Vec<&'static install::Client> = match id {
@@ -130,19 +135,21 @@ impl Shell {
                         .collect()
                 })
                 .await;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.agents_busy = None;
-                shell.agent_errors.extend(failed);
-                shell.probe_agents(cx);
-            });
+            shell
+                .update(cx, |shell, cx| {
+                    shell.agents_busy = None;
+                    shell.agent_errors.extend(failed);
+                    Self::probe_agents(cx);
+                })
+                .ok();
         })
         .detach();
     }
 
     /// Disconnect: take Agent Screen's entry out of `id`'s config.
-    pub fn disconnect_client(&mut self, id: &'static str, cx: &mut Context<Self>) {
+    pub(crate) fn disconnect_client(&mut self, id: &'static str, cx: &mut Context<Self>) {
         use agent_screen_mcp::install;
-        if self.agents_busy.is_some() || self.agents_preview.is_some() {
+        if self.agents_busy.is_some() || self.previews.agents.is_some() {
             return;
         }
         let Some(client) = install::client(id) else {
@@ -161,26 +168,29 @@ impl Shell {
                         .collect()
                 })
                 .await;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.agents_busy = None;
-                shell.agent_errors.extend(failed);
-                shell.probe_agents(cx);
-            });
+            shell
+                .update(cx, |shell, cx| {
+                    shell.agents_busy = None;
+                    shell.agent_errors.extend(failed);
+                    Self::probe_agents(cx);
+                })
+                .ok();
         })
         .detach();
     }
 
     /// Show the config file of a client whose config can't be read.
-    pub fn reveal_config(&self, id: &'static str) {
+    #[expect(
+        clippy::unused_self,
+        reason = "the setup window calls it on the Shell it was told through"
+    )]
+    pub(crate) fn reveal_config(&self, id: &'static str) {
         if let Some(client) = agent_screen_mcp::install::client(id) {
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg("-R")
-                .arg(client.config(&agents_env()))
-                .spawn();
+            open_with(&[OsStr::new("-R"), client.config(&agents_env()).as_os_str()]);
         }
     }
 
-    pub fn copy_snippet(
+    pub(crate) fn copy_snippet(
         &mut self,
         kind: agent_screen_mcp::install::Snippet,
         cx: &mut Context<Self>,
@@ -191,7 +201,7 @@ impl Shell {
         self.push_setup(cx);
     }
 
-    pub fn copy_test_prompt(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn copy_test_prompt(&mut self, cx: &mut Context<Self>) {
         native::copy(setup::TEST_PROMPT());
         self.prompt_copied = true;
         self.push_setup(cx);
@@ -241,7 +251,7 @@ impl Shell {
         setup::Prompt::Hidden
     }
 
-    pub fn last_agent_ready(&self) -> Option<String> {
+    pub(crate) fn last_agent_ready(&self) -> Option<String> {
         self.agents_ready()
     }
 
@@ -256,7 +266,7 @@ impl Shell {
     }
 
     /// An agent's MCP server listed the tools: setup worked on its side.
-    pub fn agent_ready(&mut self, client: String, cx: &mut Context<Self>) {
+    pub(crate) fn agent_ready(&mut self, client: String, cx: &mut Context<Self>) {
         log::info!("{client} loaded the tools");
         native::remember_tools_loaded(&client);
         self.tools_last = native::tools_last_loaded();

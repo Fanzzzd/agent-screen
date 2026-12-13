@@ -1,4 +1,4 @@
-use super::{AutonomyItems, Shell, shown_client};
+use super::{AutonomyItems, Shell, open_with, shown_client};
 use crate::i18n::t;
 use crate::mac::aerospace;
 use crate::mac::native::{self, MenuAction};
@@ -22,21 +22,22 @@ impl Shell {
     /// overflowing ones, and while an app on an Agent Display is frontmost,
     /// macOS draws the icon in that display's menu bar.
     /// Which picture the menu bar icon shows.
-    pub fn icon_state(&self) -> &'static str {
+    pub(crate) fn icon_state(&self) -> &'static str {
         self.icon.state()
     }
 
-    pub fn icon_tint(&self) -> Option<&'static str> {
+    pub(crate) fn icon_tint(&self) -> Option<&'static str> {
         self.icon.tint()
     }
 
     /// The update the icon's tooltip names, for `debugIcon`.
-    pub fn icon_update(&self) -> Option<String> {
+    pub(crate) fn icon_update(&self) -> Option<String> {
         self.icon.update()
     }
 
-    pub(super) fn status_menu(&self, cx: &App) {
-        let menu = native::Menu::new("Agent Screen");
+    /// The menu's top: what setup is missing, an AeroSpace conflict, and
+    /// whether an agent has loaded the tools.
+    fn status_menu_setup(&self, menu: &native::Menu) {
         let missing = self.permissions.missing();
         if !missing.is_empty() {
             let names: Vec<&str> = missing.iter().map(|p| p.name()).collect();
@@ -99,6 +100,11 @@ impl Shell {
             },
         };
         menu.separator();
+    }
+
+    pub(super) fn status_menu(&self, cx: &App) {
+        let menu = native::Menu::new("Agent Screen");
+        self.status_menu_setup(&menu);
         let core = self.core.read(cx);
         let ordered = peek::ordered(core);
         let user_displays: Vec<_> = core.displays.user_displays().collect();
@@ -174,15 +180,15 @@ impl Shell {
         self.icon.pop_up(menu.into_native());
     }
 
-    pub(super) fn menu(&mut self, action: MenuAction, cx: &mut Context<Self>) {
-        match action {
+    pub(super) fn menu(&mut self, action: &MenuAction, cx: &mut Context<Self>) {
+        match *action {
             MenuAction::CreateDisplay => self.create_display(cx),
             MenuAction::AddDevice => self.open_device_card(cx),
             MenuAction::AllowNewDisplays => crate::mac::display::allow_new_displays(),
             MenuAction::OpenSettings => self.open_setup(cx),
             MenuAction::OpenRecordings => self.open_recordings(cx),
             MenuAction::OpenDisplays => self.open_displays(None, true, cx),
-            MenuAction::ReportProblem => self.report_problem(cx),
+            MenuAction::ReportProblem => Self::report_problem(cx),
             MenuAction::OpenReported { index } => {
                 if let Some(report) = self.reports.reported().nth(index) {
                     crate::reports::open(&report.url);
@@ -198,7 +204,7 @@ impl Shell {
             }
             MenuAction::StopAutonomy => self.stop_autonomy(crate::autonomy::Source::Menu, cx),
             MenuAction::ChooseAutonomy { mode } => {
-                self.choose_autonomy(mode, crate::autonomy::Source::Menu, cx)
+                self.choose_autonomy(mode, crate::autonomy::Source::Menu, cx);
             }
             MenuAction::ToggleUserDisplays => {
                 let on = !crate::autonomy::user_displays();
@@ -234,9 +240,7 @@ impl Shell {
                     t("Open Config", "打开配置"),
                 );
                 if go && let Some(config) = aerospace::config_path() {
-                    let _ = std::process::Command::new("/usr/bin/open")
-                        .arg(config)
-                        .spawn();
+                    open_with(&[config.as_os_str()]);
                 }
             }
             MenuAction::IgnoreInAeroSpace => self.ignore_in_aerospace(cx),
@@ -343,7 +347,7 @@ impl Shell {
         menu.separator();
     }
 
-    pub fn autonomy_items(&self, cx: &App) -> AutonomyItems {
+    pub(crate) fn autonomy_items(&self, cx: &App) -> AutonomyItems {
         use agent_screen_model::autonomy::Mode;
         let autonomy = &self.core.read(cx).autonomy;
         let current = autonomy.mode();

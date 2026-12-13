@@ -1,4 +1,5 @@
 use super::Shell;
+use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, WindowTarget};
 use gpui::{App, Context};
@@ -19,7 +20,7 @@ impl Shell {
         if crate::mac::real_input::holding(pid) {
             return;
         }
-        let own = std::process::id() as i32;
+        let own = super::own_pid();
         let instance = crate::mac::devtools::is_agents(pid);
         let displays = &self.core.read(cx).displays;
         let started = |p: i32| displays.virtual_displays().any(|d| d.started.contains(&p));
@@ -54,7 +55,8 @@ impl Shell {
             {
                 return;
             }
-            let _ = this.update(cx, |shell, cx| shell.remind_where(pid, false, cx).detach());
+            this.update(cx, |shell, cx| shell.remind_where(pid, false, cx).detach())
+                .ok();
         })
         .detach();
         if after_input {
@@ -138,7 +140,7 @@ impl Shell {
     /// user's gesture, its windows waiting on the Transit Display go home,
     /// each with one Accessibility move, as Take Back sends it. Agent Screen
     /// activates and raises nothing. Returns the windows sent.
-    pub fn transit_activated(
+    pub(crate) fn transit_activated(
         &mut self,
         pid: i32,
         front: agent_screen_model::transit::Front,
@@ -167,7 +169,7 @@ impl Shell {
                 log::info!(
                     "transit: window {window_id} went home on the user's activation: {home}"
                 );
-                core.update(cx, |core, cx| core.sweep_ended(cx));
+                core.update(cx, Core::sweep_ended);
             })
             .detach();
         }
@@ -176,7 +178,7 @@ impl Shell {
 
     /// The Transit Display's setting, as Settings' row turns it (ADR
     /// 0031). Off sends every window waiting there home first.
-    pub fn set_transit(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_transit(&mut self, on: bool, cx: &mut Context<Self>) {
         crate::transit::save(on);
         let t = self.core.read(cx).displays.transit.display;
         let waiting: Vec<WindowTarget> = self
@@ -201,7 +203,7 @@ impl Shell {
                         "transit: window {} went home as the setting went off: {home}",
                         target.window_id
                     );
-                    core.update(cx, |core, cx| core.sweep_ended(cx));
+                    core.update(cx, Core::sweep_ended);
                 })
                 .detach();
             }
@@ -218,7 +220,7 @@ impl Shell {
         let Some(display) = self.viewer.as_ref().and(self.viewer_display) else {
             return;
         };
-        if crate::mac::input::front() != Some(std::process::id() as i32) {
+        if crate::mac::input::front() != Some(super::own_pid()) {
             return;
         }
         let now = std::time::Instant::now();
@@ -248,7 +250,7 @@ impl Shell {
                 // it meanwhile. A list of windows takes a few ms, for at
                 // most 10 s after a key typed into a launcher.
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(16))
+                    .timer(Duration::from_millis(16))
                     .await;
                 let Ok(Some((d, until))) = this.read_with(cx, |shell, _| shell.launch_here) else {
                     return;
@@ -278,10 +280,11 @@ impl Shell {
                     }
                     if opened.is_none() {
                         opened = Some(window.target.pid);
-                        let _ = this.update(cx, |shell, _| {
+                        this.update(cx, |shell, _| {
                             shell.launch_here =
                                 Some((display, std::time::Instant::now() + Duration::from_secs(2)));
-                        });
+                        })
+                        .ok();
                     }
                     log::info!(
                         "window {} of {} opened from the launcher: to display {display}",
@@ -294,12 +297,15 @@ impl Shell {
                     let target = window.target;
                     cx.background_executor()
                         .spawn(async move {
-                            let _ = ax::move_into(target, cg::display_bounds(display));
+                            if let Err(error) = ax::move_into(target, cg::display_bounds(display)) {
+                                log::info!("transit: the window did not move: {error:?}");
+                            }
                         })
                         .await;
-                    let _ = this.update(cx, |shell, cx| {
-                        shell.hand_over(window.target, Some(window.bounds), display, false, cx)
-                    });
+                    this.update(cx, |shell, cx| {
+                        shell.hand_over(window.target, Some(window.bounds), display, false, cx);
+                    })
+                    .ok();
                 }
             }
         })
@@ -310,7 +316,7 @@ impl Shell {
     /// it as session `stage` on an isolated instance, and the agent hasn't
     /// ended it. None for anything else.
     #[cfg(debug_assertions)]
-    pub fn stage_display(&self, cx: &App) -> Option<DisplayId> {
+    pub(crate) fn stage_display(&self, cx: &App) -> Option<DisplayId> {
         let id = self.test_stage(cx)?;
         let core = self.core.read(cx);
         core.displays

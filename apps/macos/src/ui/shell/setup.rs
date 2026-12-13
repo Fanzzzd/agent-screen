@@ -1,5 +1,6 @@
 use super::bootstrap::leave_dock;
 use super::{Shell, shown_client};
+use crate::core::Core;
 use crate::i18n::t;
 use crate::mac::permissions::{self, Permission};
 use crate::mac::{assist, notify, update};
@@ -13,11 +14,11 @@ impl Shell {
     /// Permissions on and no restart pending, as Settings shows them: its
     /// panes rather than the setup.
     pub(super) fn setup_ready(&self) -> bool {
-        !self.setup_preview && self.permissions.complete() && !self.restart
+        !self.previews.setup && self.permissions.complete() && !self.restart
     }
 
     /// Open Settings at `pane`.
-    pub fn show_setup_pane(
+    pub(crate) fn show_setup_pane(
         &mut self,
         pane: agent_screen_model::settings::Pane,
         cx: &mut Context<Self>,
@@ -25,12 +26,14 @@ impl Shell {
         self.open_setup(cx);
         self.push_setup(cx);
         if let Some(handle) = self.setup {
-            let _ = handle.update(cx, |setup, _, cx| setup.show_pane(pane, cx));
+            handle
+                .update(cx, |setup, _, cx| setup.show_pane(pane, cx))
+                .ok();
         }
     }
 
     /// Escape in Settings: an open question closes first, then the window.
-    pub fn setup_escape(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn setup_escape(&mut self, cx: &mut Context<Self>) {
         use agent_screen_model::settings::{Escape, escape};
         let open = self.confirm.is_some()
             || self.reset != setup::ResetStep::Idle
@@ -53,15 +56,15 @@ impl Shell {
     /// Settings' Restart to Update…: installs at once, or while agents use
     /// displays asks first in place; `anyway` is that question's Restart
     /// Anyway. A preview never installs.
-    pub fn settings_restart(&mut self, anyway: bool, cx: &mut Context<Self>) {
+    pub(crate) fn settings_restart(&mut self, anyway: bool, cx: &mut Context<Self>) {
         use agent_screen_model::settings::Confirm;
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
-        if !anyway && (agents > 0 || self.update_preview) {
+        if !anyway && (agents > 0 || self.previews.update) {
             self.open_confirm(Confirm::Restart, cx);
             return;
         }
         self.confirm = None;
-        if self.update_preview {
+        if self.previews.update {
             log::info!("update: preview, nothing installed");
             self.push_setup(cx);
             return;
@@ -72,11 +75,11 @@ impl Shell {
 
     /// Settings came to the front: fixes made in System Settings, Finder
     /// or a config file show without a click.
-    pub fn settings_became_key(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn settings_became_key(&mut self, cx: &mut Context<Self>) {
         notify::check();
-        self.core.update(cx, |core, cx| core.read_uc(cx));
-        self.probe_agents(cx);
-        self.check_aerospace(cx);
+        self.core.update(cx, Core::read_uc);
+        Self::probe_agents(cx);
+        Self::check_aerospace(cx);
     }
 
     /// Whether a window that puts Agent Screen in the Dock is open:
@@ -85,7 +88,7 @@ impl Shell {
         self.setup.is_some() || self.recordings.is_some() || self.displays.is_some()
     }
 
-    pub fn open_setup(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_setup(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.setup
             && handle
                 .update(cx, |_, window, _| window.activate_window())
@@ -125,8 +128,8 @@ impl Shell {
             Ok(handle) => {
                 self.setup = Some(handle);
                 self.push_setup(cx);
-                self.probe_agents(cx);
-                self.check_aerospace(cx);
+                Self::probe_agents(cx);
+                Self::check_aerospace(cx);
                 cx.activate(true);
             }
             Err(error) => log::info!("setup window: {error}"),
@@ -135,7 +138,11 @@ impl Shell {
 
     /// An agent's call failed for want of `state`'s permissions or a
     /// reopen: show the setup window, once per state, so closing it sticks.
-    pub fn setup_for_agent(&mut self, state: (Vec<Permission>, bool), cx: &mut Context<Self>) {
+    pub(crate) fn setup_for_agent(
+        &mut self,
+        state: (Vec<Permission>, bool),
+        cx: &mut Context<Self>,
+    ) {
         if self.setup_shown_for.as_ref() == Some(&state) {
             return;
         }
@@ -148,12 +155,14 @@ impl Shell {
         }
     }
 
-    pub fn close_setup(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_setup(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.setup.take() {
             // After this update: closing it tells `window_closed`, which
             // needs the shell.
             cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                handle
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
             });
         }
         self.forget_setup(cx);
@@ -163,16 +172,16 @@ impl Shell {
     /// previews, an open confirmation or reset, a copied snippet.
     pub(super) fn forget_setup(&mut self, cx: &mut Context<Self>) {
         self.perm_wait.clear();
-        self.setup_preview = false;
-        if self.location_preview {
-            self.location_preview = false;
+        self.previews.setup = false;
+        if self.previews.location {
+            self.previews.location = false;
             self.moving = setup::MoveStep::Idle;
         }
-        self.reset_preview = false;
+        self.previews.reset = false;
         self.reset = setup::ResetStep::Idle;
-        self.agents_preview = None;
-        self.update_preview = false;
-        self.notifications_preview = false;
+        self.previews.agents = None;
+        self.previews.update = false;
+        self.previews.notifications = false;
         self.confirm = None;
         self.snippet_copied = None;
         assist::hide();
@@ -187,7 +196,7 @@ impl Shell {
         self.settings_displays_of(self.core.read(cx))
     }
 
-    pub(super) fn settings_displays_of(&self, core: &crate::core::Core) -> Vec<setup::LiveDisplay> {
+    pub(super) fn settings_displays_of(&self, core: &Core) -> Vec<setup::LiveDisplay> {
         use crate::ui::status::{Kind, Status};
         // Status picks colors from a palette; Settings picks its own by
         // the window's appearance, so only which color matters here.
@@ -215,8 +224,55 @@ impl Shell {
             .collect()
     }
 
+    /// The Agents pane's rows, and the prompt to test them with.
+    fn setup_agents(&mut self, ready: bool) -> setup::Agents {
+        let rows = match self.previews.agents {
+            Some(surface) => Some(setup::preview_rows(surface)),
+            None => self.agent_rows(),
+        };
+        let configured = rows
+            .iter()
+            .flatten()
+            .any(|r| matches!(r.pill, setup::Pill::Live | setup::Pill::Configured));
+        let prompt = match self.previews.agents {
+            Some("setup-agents-prompt") => setup::Prompt::Waiting {
+                copied: self.prompt_copied,
+            },
+            Some("setup-agents-prompt-done") => setup::Prompt::Done("Claude Code".into()),
+            Some(_) => setup::Prompt::Hidden,
+            None => self.test_prompt(ready, configured),
+        };
+        setup::Agents {
+            rows,
+            busy: self.agents_busy,
+            copied: self.snippet_copied,
+            prompt,
+            prompt_copied: self.prompt_copied,
+        }
+    }
+
+    /// Settings' Updates section, and Restart's confirmation dropped once no
+    /// update waits.
+    fn setup_update_state(&mut self, cx: &Context<Self>) -> setup::UpdateState {
+        let update_state = setup::UpdateState {
+            available: update::available() || self.previews.update,
+            pending: if self.previews.update {
+                Some("0.2.0".into())
+            } else {
+                update::pending()
+            },
+            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)),
+        };
+        if update_state.pending.is_none()
+            && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)
+        {
+            self.confirm = None;
+        }
+        update_state
+    }
+
     pub(super) fn push_setup(&mut self, cx: &mut Context<Self>) {
-        let (status, waiting, restart) = if self.setup_preview {
+        let (status, waiting, restart) = if self.previews.setup {
             let none = permissions::Status {
                 screen: false,
                 accessibility: false,
@@ -225,12 +281,12 @@ impl Shell {
         } else {
             (self.permissions, self.perm_wait.permission, self.restart)
         };
-        let stuck_reason = if self.setup_preview {
-            self.preview_stuck
+        let stuck_reason = if self.previews.setup {
+            self.previews.stuck
         } else {
             self.perm_wait.stuck.reason()
         };
-        let had_missing_before = !self.setup_preview && self.had_missing_before();
+        let had_missing_before = !self.previews.setup && self.had_missing_before();
         let agent = self.agents_ready();
         let earlier = self
             .tools_last
@@ -238,31 +294,9 @@ impl Shell {
             .map(|(client, at)| (shown_client(client), crate::i18n::day(*at)));
         let Some(handle) = self.setup else { return };
         let ready = status.complete() && !restart;
-        let rows = match self.agents_preview {
-            Some(surface) => Some(setup::preview_rows(surface)),
-            None => self.agent_rows(),
-        };
-        let configured = rows
-            .iter()
-            .flatten()
-            .any(|r| matches!(r.pill, setup::Pill::Live | setup::Pill::Configured));
-        let prompt = match self.agents_preview {
-            Some("setup-agents-prompt") => setup::Prompt::Waiting {
-                copied: self.prompt_copied,
-            },
-            Some("setup-agents-prompt-done") => setup::Prompt::Done("Claude Code".into()),
-            Some(_) => setup::Prompt::Hidden,
-            None => self.test_prompt(ready, configured),
-        };
-        let agents = setup::Agents {
-            rows,
-            busy: self.agents_busy,
-            copied: self.snippet_copied,
-            prompt,
-            prompt_copied: self.prompt_copied,
-        };
+        let agents = self.setup_agents(ready);
         let registered = self.registered.clone();
-        let notifications = if self.notifications_preview {
+        let notifications = if self.previews.notifications {
             notify::Auth::Denied
         } else {
             self.notifications
@@ -282,7 +316,7 @@ impl Shell {
         let update_channel = update::channel();
         let reports_on = self.reports.automatic;
         let transit_on = self.core.read(cx).displays.transit.enabled;
-        let temporary = if self.location_preview {
+        let temporary = if self.previews.location {
             Some(agent_screen_model::location::Temporary::DiskImage)
         } else {
             self.location.temporary()
@@ -293,20 +327,7 @@ impl Shell {
             let a = &self.core.read(cx).autonomy;
             (a.mode(), a.setting.user_displays, a.setting.unrestricted)
         };
-        let update_state = setup::UpdateState {
-            available: update::available() || self.update_preview,
-            pending: if self.update_preview {
-                Some("0.2.0".into())
-            } else {
-                update::pending()
-            },
-            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)),
-        };
-        if update_state.pending.is_none()
-            && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)
-        {
-            self.confirm = None;
-        }
+        let update_state = self.setup_update_state(cx);
         let confirm = self.confirm;
         self.settings_displays = self.settings_displays(cx);
         let displays = self.settings_displays.clone();
@@ -354,7 +375,9 @@ impl Shell {
 
     pub(super) fn activate_setup_window(&self, cx: &mut Context<Self>) {
         if let Some(handle) = self.setup {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            handle
+                .update(cx, |_, window, _| window.activate_window())
+                .ok();
             cx.activate(true);
         }
     }

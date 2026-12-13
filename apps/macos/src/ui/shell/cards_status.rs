@@ -1,10 +1,11 @@
-use super::{Shell, offset, rect};
+use super::{Shell, offset, open_with, rect};
 use crate::i18n::t;
 use crate::mac::native;
 use crate::mac::update;
 use crate::ui::cards;
 use agent_screen_model::report::{Filed, Filing, Via};
 use gpui::Context;
+use std::ffi::OsStr;
 use std::time::Duration;
 
 /// The repository's bug report form, which asks for the diagnostics.
@@ -76,7 +77,7 @@ impl Shell {
             self.crash_card_shown = false;
             return;
         };
-        if !self.crash_preview {
+        if !self.previews.crash {
             crate::crash::mark_shown();
         }
         let (w, h) = (
@@ -104,11 +105,11 @@ impl Shell {
     /// off the main thread, waits on the Bug Report Card for the user to
     /// review. Nothing leaves the Mac before Open on GitHub there. A
     /// preview's report opens nothing.
-    pub fn report_crash(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn report_crash(&mut self, cx: &mut Context<Self>) {
         let Some(record) = self.crash.take() else {
             return;
         };
-        let preview = std::mem::take(&mut self.crash_preview);
+        let preview = std::mem::take(&mut self.previews.crash);
         if !preview {
             crate::crash::resolve();
         }
@@ -119,21 +120,22 @@ impl Shell {
                 .background_executor()
                 .spawn(async move { crate::crash::filing(&record, aerospace) })
                 .await;
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 let id = shell.reports.queue(filing);
                 if preview {
-                    shell.report_previews.insert(id);
+                    shell.previews.reports.insert(id);
                 }
                 log::info!("a crash report waits on the Bug Report Card");
                 shell.sync_card(cx);
-            });
+            })
+            .ok();
         })
         .detach();
     }
 
     /// Dismiss on the crash card: the crash goes unreported.
-    pub fn dismiss_crash(&mut self, cx: &mut Context<Self>) {
-        if self.crash.take().is_some() && !std::mem::take(&mut self.crash_preview) {
+    pub(crate) fn dismiss_crash(&mut self, cx: &mut Context<Self>) {
+        if self.crash.take().is_some() && !std::mem::take(&mut self.previews.crash) {
             crate::crash::resolve();
         }
         self.sync_card(cx);
@@ -150,23 +152,28 @@ impl Shell {
             Some(("apps/macos/src/ui/shell.rs", 1, 1)),
             "",
         ));
-        self.crash_preview = true;
+        self.previews.crash = true;
         self.sync_card(cx);
     }
 
     /// The crash card for `debugCard`.
-    pub fn debug_crash(&self) -> serde_json::Value {
+    pub(crate) fn debug_crash(&self) -> serde_json::Value {
         serde_json::json!({
             "shown": self.crash_card_shown,
             "pending": self.crash.is_some(),
-            "preview": self.crash_preview,
-            "record": self.crash.as_ref().map(|r| r.to_json()),
+            "preview": self.previews.crash,
+            "record": self.crash.as_ref().map(agent_screen_model::crash::Record::to_json),
         })
     }
 
     /// An agent filed a bug report with `report_issue` (ADR 0024). It waits
     /// on the Bug Report Card: nothing opens until the user clicks.
-    pub fn file_report(&mut self, filing: Filing, via: Via, cx: &mut Context<Self>) -> Filed {
+    pub(crate) fn file_report(
+        &mut self,
+        filing: Filing,
+        via: Via,
+        cx: &mut Context<Self>,
+    ) -> Filed {
         let filed = self.reports.file(filing, via, crate::reports::now_ms());
         match &filed {
             Filed::Waiting(_) => log::info!("a bug report waits on the card"),
@@ -181,8 +188,8 @@ impl Shell {
     /// Open on GitHub on the card: the user's click opens this report's
     /// form, and only this one. A preview's report opens nothing and gives
     /// no consent.
-    pub fn allow_report(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.report_previews.remove(&id) {
+    pub(crate) fn allow_report(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.previews.reports.remove(&id) {
             self.reports.decline(id);
         } else {
             let relay = agent_screen_mcp::report::relay_on();
@@ -197,23 +204,23 @@ impl Shell {
     }
 
     /// Not Now on the card: the report goes unsent.
-    pub fn decline_report(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.report_previews.remove(&id);
+    pub(crate) fn decline_report(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.previews.reports.remove(&id);
         self.reports.decline(id);
         self.sync_card(cx);
     }
 
     /// Show Report or Hide Report on the card.
-    pub fn toggle_report_details(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_report_details(&mut self, cx: &mut Context<Self>) {
         self.report_expanded = !self.report_expanded;
         self.sync_card(cx);
     }
 
     /// The setting: off drops what waits and sends nothing more.
-    pub fn set_reports_automatic(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_reports_automatic(&mut self, on: bool, cx: &mut Context<Self>) {
         self.reports.set_automatic(on);
         if !on {
-            self.report_previews.clear();
+            self.previews.reports.clear();
         }
         crate::reports::save(&self.reports);
         self.sync_card(cx);
@@ -230,11 +237,11 @@ impl Shell {
                 "computer left_click 点击 [window title] 里的按钮无反应",
             )
             .into(),
-            fingerprint: format!("agentscreen-preview-{}", self.report_previews.len()),
+            fingerprint: format!("agentscreen-preview-{}", self.previews.reports.len()),
             url: String::new(),
             body: PREVIEW_BODY.into(),
         });
-        self.report_previews.insert(id);
+        self.previews.reports.insert(id);
         self.sync_card(cx);
     }
 
@@ -267,11 +274,12 @@ impl Shell {
             return;
         }
         let was = self.report_shown.clone();
-        self.report_shown = want.clone();
-        let _ = card.update(cx, |card, _, cx| {
-            card.shown = want.clone();
+        self.report_shown.clone_from(&want);
+        card.update(cx, |card, _, cx| {
+            card.shown.clone_from(&want);
             cx.notify();
-        });
+        })
+        .ok();
         let Some(want) = want else {
             native::order_out(&window);
             return;
@@ -316,7 +324,7 @@ impl Shell {
 
     /// The Bug Report Card for `debugCard`: the report it shows, how many
     /// wait, the setting and the consent.
-    pub fn debug_reports(&self) -> serde_json::Value {
+    pub(crate) fn debug_reports(&self) -> serde_json::Value {
         serde_json::json!({
             "shown": self.report_shown.as_ref().map(|s| s.id),
             "agent": self.report_shown.as_ref().map(|s| s.agent.clone()),
@@ -363,7 +371,7 @@ impl Shell {
     }
 
     /// Restart to Update, or Restart Anyway, on the Update card.
-    pub fn update_restart(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn update_restart(&mut self, cx: &mut Context<Self>) {
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
         if self.update_notice.restart(agents) {
             log::info!("update: the user chose Restart to Update on the card");
@@ -373,7 +381,7 @@ impl Shell {
     }
 
     /// Later on the Update card: the menu keeps offering the update.
-    pub fn update_later(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn update_later(&mut self, cx: &mut Context<Self>) {
         self.update_notice.dismiss();
         self.sync_card(cx);
     }
@@ -405,12 +413,13 @@ impl Shell {
                 warn: (self.update_notice.warned() && agents > 0).then_some(agents),
             });
         let want = shown.is_some();
-        let _ = card.update(cx, |card, _, cx| {
+        card.update(cx, |card, _, cx| {
             if card.shown != shown {
                 card.shown = shown;
                 cx.notify();
             }
-        });
+        })
+        .ok();
         if want == self.update_card_shown {
             return;
         }
@@ -447,7 +456,7 @@ impl Shell {
 
     /// The Update card and its update for `debugCard` and
     /// `debugUpdateState`.
-    pub fn debug_update(&self) -> serde_json::Value {
+    pub(crate) fn debug_update(&self) -> serde_json::Value {
         serde_json::json!({
             "shown": self.update_card_shown,
             "showing": self.update_notice.showing(),
@@ -458,9 +467,9 @@ impl Shell {
 
     /// A preview of the Update card for `debugShow`: a made-up update of
     /// `version` that never restarts the app.
-    pub fn preview_update(&mut self, version: String, cx: &mut Context<Self>) {
-        update::debug_ready(version.clone());
-        self.update_notice.show(&version);
+    pub(crate) fn preview_update(&mut self, version: &str, cx: &mut Context<Self>) {
+        update::debug_ready(version.to_string());
+        self.update_notice.show(version);
         self.sync_card(cx);
     }
 
@@ -493,19 +502,21 @@ impl Shell {
                     return;
                 };
                 if update::pending().is_none() {
-                    let _ = this.update(cx, |shell, cx| {
+                    this.update(cx, |shell, cx| {
                         shell.watching_updates = false;
                         shell.sync_card(cx);
-                    });
+                    })
+                    .ok();
                     return;
                 }
                 if gate.check(in_use) {
                     log::info!("update: no display is in use, so it installs");
                     update::install();
-                    let _ = this.update(cx, |shell, cx| {
+                    this.update(cx, |shell, cx| {
                         shell.watching_updates = false;
                         shell.sync_card(cx);
-                    });
+                    })
+                    .ok();
                     return;
                 }
             }
@@ -517,7 +528,7 @@ impl Shell {
     /// read-only diagnostics on the clipboard and open the issue form. It
     /// reads only build and connection metadata, starts nothing and uploads
     /// nothing; the user pastes and submits it.
-    pub(super) fn report_problem(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn report_problem(cx: &mut Context<Self>) {
         let go = native::confirm(
             t("Report a Problem", "报告问题"),
             t(
@@ -546,9 +557,7 @@ impl Shell {
                 Err(error) => format!("diagnostics unavailable: {error}"),
             };
             native::copy(&text);
-            let _ = std::process::Command::new("/usr/bin/open")
-                .arg(REPORT_FORM)
-                .spawn();
+            open_with(&[OsStr::new(REPORT_FORM)]);
         })
         .detach();
     }

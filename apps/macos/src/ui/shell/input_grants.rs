@@ -67,7 +67,7 @@ impl Shell {
                 ),
                 _ => None,
             };
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 shell.mode_opening = false;
                 let sample_ms = agent_screen_model::user_activity::WAITING_SAMPLE_MS;
                 let Some(saved) = saved else {
@@ -97,9 +97,7 @@ impl Shell {
                 // In Auto the decision read the monitor's last sample: a
                 // touch since, read now, with nothing awaited before the
                 // observer arms, keeps the grant shut.
-                if mode == agent_screen_model::autonomy::Mode::Auto
-                    && activity::idle_ms_now() < hands.rest_ms()
-                {
+                if mode == autonomy::Mode::Auto && activity::idle_ms_now() < hands.rest_ms() {
                     log::info!("autonomy: the user touched after the sample; no grant yet");
                     shell.set_mode_wait(Some(ModeWait::Hands(Busy::Active)), cx);
                     shell.relook_mode(sample_ms, cx);
@@ -140,7 +138,8 @@ impl Shell {
                 shell.glow.reset_lead();
                 shell.drive_queue(cx);
                 shell.sync_card(cx);
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -198,10 +197,11 @@ impl Shell {
             cx.background_executor()
                 .timer(Duration::from_millis(ms))
                 .await;
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 shell.mode_relook = false;
                 shell.drive_queue(cx);
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -250,7 +250,7 @@ impl Shell {
                 ..Subject::default()
             };
             let decision = autonomy::decide(mode, Crossing::FrontHold, subject, &hands);
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 shell.front_opening = false;
                 if decision != Decision::Go || crate::autonomy::mode() != mode {
                     return;
@@ -259,7 +259,8 @@ impl Shell {
                     return;
                 }
                 crate::control::front_hold::by_mode(shell.core.clone(), display, app, mode, cx);
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -345,7 +346,7 @@ impl Shell {
                     }
                 })
                 .await;
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 log::info!(
                     "autonomy: the grant the mode opened ended{}",
                     if touched { " at the user's touch" } else { "" }
@@ -359,7 +360,8 @@ impl Shell {
                     cx.notify();
                 });
                 shell.drive_queue(cx);
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -368,7 +370,7 @@ impl Shell {
     /// `debugAutonomy`.
     /// The front app saved at the open grant's start, put back as it ends:
     /// for `debugAutonomy`.
-    pub fn saved_front(&self) -> Option<i32> {
+    pub(crate) fn saved_front(&self) -> Option<i32> {
         self.real_saved.and_then(|s| s.front)
     }
 }
