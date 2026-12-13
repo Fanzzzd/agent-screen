@@ -204,8 +204,7 @@ fn number(value: f64) -> Retained<AnyObject> {
 fn fade(layer: &objc2_quartz_core::CALayer, from: f64, to: f64, seconds: f64, key: &str) {
     use objc2_quartz_core::{CABasicAnimation, CAMediaTiming};
     let animation = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
-    // SAFETY: `number(..)` is an `NSNumber`, which `CABasicAnimation` takes as an opacity value,
-    // and the setters retain it.
+    // SAFETY: `number(..)` is an `NSNumber`, which `CABasicAnimation` takes as an opacity value, and the setters retain it.
     unsafe {
         animation.setFromValue(Some(&number(from)));
         animation.setToValue(Some(&number(to)));
@@ -216,8 +215,7 @@ fn fade(layer: &objc2_quartz_core::CALayer, from: f64, to: f64, seconds: f64, ke
 
 /// What `layer` shows now, mid-animation too.
 fn shown_opacity(layer: &objc2_quartz_core::CALayer) -> f64 {
-    // SAFETY: `presentationLayer` takes no arguments, only reads the layer's rendered copy, and
-    // returns nil when there is none.
+    // SAFETY: `presentationLayer` takes no arguments, only reads the layer's rendered copy, and returns nil when there is none.
     let now = unsafe { layer.presentationLayer() };
     f64::from(now.as_deref().unwrap_or(layer).opacity())
 }
@@ -256,8 +254,7 @@ fn breathe(pulse: &objc2_quartz_core::CALayer, delay: f64) {
         CABasicAnimation, CAMediaTiming, CAMediaTimingFunction, kCAMediaTimingFunctionEaseInEaseOut,
     };
     let breath = CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
-    // SAFETY: `number(..)` is an `NSNumber`, which `CABasicAnimation` takes as an opacity value,
-    // and the setters retain it.
+    // SAFETY: `number(..)` is an `NSNumber`, which `CABasicAnimation` takes as an opacity value, and the setters retain it.
     unsafe {
         breath.setFromValue(Some(&number(glow::LIVE.pulse)));
         breath.setToValue(Some(&number(glow::BREATH_LOW)));
@@ -265,8 +262,7 @@ fn breathe(pulse: &objc2_quartz_core::CALayer, delay: f64) {
     breath.setDuration(glow::BREATH_S / 2.0);
     breath.setAutoreverses(true);
     breath.setRepeatCount(f32::INFINITY);
-    // SAFETY: `kCAMediaTimingFunctionEaseInEaseOut` is an immutable constant Core Animation
-    // initialises at load.
+    // SAFETY: `kCAMediaTimingFunctionEaseInEaseOut` is an immutable constant Core Animation initialises at load.
     breath.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(unsafe {
         kCAMediaTimingFunctionEaseInEaseOut
     })));
@@ -299,8 +295,7 @@ fn build_glow(
             false,
         )
     };
-    // SAFETY: `window` is a live `NSWindow`; with `false` the `Retained` handle alone owns it, so
-    // AppKit never releases it on close.
+    // SAFETY: `window` is a live `NSWindow`; with `false` the `Retained` handle alone owns it, so AppKit never releases it on close.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -348,8 +343,7 @@ fn build_glow(
     let u = glow::scale(frame.size.width, frame.size.height);
     for band in glow::BANDS.iter().rev() {
         let (width, radius) = band.at(u);
-        // SAFETY: `outline` is a live path, the null transform is the identity, and the width and
-        // limits are plain numbers.
+        // SAFETY: `outline` is a live path, the null transform is the identity, and the width and limits are plain numbers.
         let path = unsafe {
             CGPath::new_copy_by_stroking_path(
                 Some(&outline),
@@ -368,8 +362,7 @@ fn build_glow(
         cast.setShadowOffset(CGSize::new(0.0, 0.0));
         bloom.addSublayer(&cast);
     }
-    // SAFETY: `glass()` returns a live layer, which the masked layer retains, and the masked layer
-    // is live.
+    // SAFETY: `glass()` returns a live layer, which the masked layer retains, and the masked layer is live.
     unsafe { bloom.setMask(Some(&glass())) };
     // The bands hold only low frequencies: drawn once, at a pixel a point,
     // so the breathing animates one opacity and never draws them again.
@@ -391,8 +384,7 @@ fn build_glow(
     let white = NSColor::colorWithWhite_alpha(1.0, glow::HAIRLINE_ALPHA).CGColor();
     rims.addSublayer(&stroke(&white, glow::hairline_stroke()));
     rims.addSublayer(&stroke(&red, glow::rim_stroke()));
-    // SAFETY: `glass()` returns a live layer, which the masked layer retains, and the masked layer
-    // is live.
+    // SAFETY: `glass()` returns a live layer, which the masked layer retains, and the masked layer is live.
     unsafe { rims.setMask(Some(&glass())) };
     root.addSublayer(&pulse);
     root.addSublayer(&rims);
@@ -459,8 +451,7 @@ pub(crate) fn glow_probe() -> Vec<GlowProbe> {
                 if s.shape.notch.is_some() {
                     rays.push(("notch", (w / 2.0, 0.0), (0.0, 1.0)));
                 }
-                // SAFETY: `s.outline` is a live path, the null transform is the identity, and the
-                // point is plain numbers.
+                // SAFETY: `s.outline` is a live path, the null transform is the identity, and the point is plain numbers.
                 let inside = |(x, y): (f64, f64)| unsafe {
                     objc2_core_graphics::CGPath::contains_point(
                         Some(&s.outline),
@@ -620,8 +611,7 @@ fn edge_path(
     let outline = outline(shape);
     let none = std::ptr::null();
     let start = up(outline.start);
-    // SAFETY: `path` is a live mutable path, `none` is the documented null
-    // transform, and the coordinates are plain finite numbers.
+    // SAFETY: `path` is a live mutable path, `none` is the documented null transform, and the coordinates are plain finite numbers.
     unsafe { CGMutablePath::move_to_point(Some(&path), none, start.0, start.1) };
     for segment in outline.segments {
         match segment {

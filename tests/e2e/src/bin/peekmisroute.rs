@@ -19,8 +19,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, e2e_eprintln, e2e_println, instance, json, run, sh_lenient, sleep_ms,
-    start_test_app, stop_test_app, tool,
+    Control, check, e2e_println, instance, json, run_e2e_app, sh_lenient, sleep_ms, tool,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -28,19 +27,13 @@ use serde_json::Value;
 const KEY: &str = "peekmisroute";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[
+    run_e2e_app(
+        &[
             ("AGENTSCREEN_LANG", "en"),
             ("AGENTSCREEN_TEST_MISROUTE", "1"),
-        ])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+        ],
+        test,
+    )
 }
 
 fn stream(control: &Control, id: u64) -> Result<Value> {

@@ -1,6 +1,7 @@
 //! Loopback-only, read-only HTTP server for previewing live Agent Displays in a
 //! local browser (`127.0.0.1:<port>/d/<token>`), see Web Preview in `CONTEXT.md` (ADR 0019).
 
+use agent_screen_model::sync::LockExt as _;
 mod encode;
 mod feed;
 mod http;
@@ -60,8 +61,7 @@ unsafe extern "C" {
 
 fn random_token_bytes() -> [u8; TOKEN_BYTES] {
     let mut out = [0u8; TOKEN_BYTES];
-    // SAFETY: the pointer and length describe `out`, which is writable for
-    // exactly that many bytes.
+    // SAFETY: the pointer and length describe `out`, which is writable for exactly that many bytes.
     unsafe { arc4random_buf(out.as_mut_ptr().cast(), out.len()) };
     out
 }
@@ -181,7 +181,6 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     Ok(events_rx)
 }
 
-/// `points` as pixels on a 2x display.
 fn doubled(points: f64) -> u32 {
     crate::num::trunc_u32(points * 2.0)
 }
@@ -195,10 +194,7 @@ pub(crate) fn register_display(
 ) -> Option<String> {
     let state = SERVER.get()?;
     let pixels = (doubled(points.0), doubled(points.1));
-    let mut reg = state
-        .registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = state.registry.locked();
     if let Some(old_feed) = reg.feeds.remove(&display) {
         old_feed.expire();
         state
@@ -217,10 +213,7 @@ pub(crate) fn expire_display(display: DisplayId) {
     let Some(state) = SERVER.get() else {
         return;
     };
-    let mut reg = state
-        .registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = state.registry.locked();
     let _ = reg.tokens.expire(display);
     if let Some(feed) = reg.feeds.remove(&display) {
         feed.expire();
@@ -233,10 +226,7 @@ pub(crate) fn expire_display(display: DisplayId) {
 
 pub(crate) fn preview_url(display: DisplayId) -> Option<String> {
     let state = SERVER.get()?;
-    let reg = state
-        .registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reg = state.registry.locked();
     reg.tokens.url_of(display, state.port)
 }
 
@@ -254,10 +244,7 @@ pub(crate) fn debug_status() -> Value {
             "feedGeneration": Value::Null,
         });
     };
-    let reg = state
-        .registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reg = state.registry.locked();
     let active_clients: usize = reg
         .feeds
         .values()

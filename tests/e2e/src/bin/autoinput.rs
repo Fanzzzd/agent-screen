@@ -40,9 +40,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_screen_tests::{
-    Control, Holder, Value, allow_on_your_screen, at_rest, check, hid, hidclick_app, instance,
-    json, locked, probe, put_back_autonomy, run, set_autonomy_file, skip, sleep_ms, start_test_app,
-    stop_test_app, tool_app_as, wait_glow, watch_glow,
+    Control, Holder, Value, allow_on_your_screen, at_rest, check, e2e_only_main, e2e_println, hid,
+    hidclick_app, json, locked, probe, put_back_autonomy, run, set_autonomy_file, skip, sleep_ms,
+    start_test_app, stop_test_app, tool_app_as, wait_glow, watch_glow,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -50,72 +50,70 @@ const KEY: &str = "autoinput";
 const GUARD_BUNDLE: &str = "app.agentscreen.e2e.autoguardclick";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip("the screen is locked, and this test moves the real pointer");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "keyholder",
-            240_000,
-            "the stand-in for your front app, on your screen on purpose",
-        );
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
-        let pointer = hid(&["where"])?;
-        let front = probe(&["frontpid"])?;
-        // The keys it posts are typed as keys, not into an input method.
-        let source = agent_screen_tests::plain_keyboard();
-        let mut pids = Vec::new();
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
-            let control = Control::connect()?;
-            let made = control.call(
+    e2e_only_main(|| {
+        if locked() {
+            skip("the screen is locked, and this test moves the real pointer");
+        }
+        run(|| {
+            allow_on_your_screen(
+                "keyholder",
+                240_000,
+                "the stand-in for your front app, on your screen on purpose",
+            );
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
+            let pointer = hid(&["where"])?;
+            let front = probe(&["frontpid"])?;
+            // The keys it posts are typed as keys, not into an input method.
+            let source = agent_screen_tests::plain_keyboard();
+            let mut pids = Vec::new();
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+                let control = Control::connect()?;
+                let made = control.call(
                 "createDisplay",
                 json!({ "sessionKey": KEY, "title": "Auto input", "width": 1280, "height": 800 }),
             )?;
-            let id = made["displayId"].clone();
-            let result = test(&control, &id, &mut pids);
-            control.call("debugActivity", json!({ "clear": true })).ok();
-            control
-                .call(
-                    "debugAutonomy",
-                    json!({ "holdFails": false, "observerDown": false, "tickOff": false }),
-                )
-                .ok();
-            control
-                .call("debugShow", json!({ "surface": "autonomy-ask" }))
-                .ok();
-            control
-                .call(
-                    "inputQueue",
-                    json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-                )
-                .ok();
-            for pid in &pids {
-                std::process::Command::new("/bin/kill")
-                    .arg(pid.to_string())
-                    .status()
+                let id = made["displayId"].clone();
+                let result = test(&control, &id, &mut pids);
+                control.call("debugActivity", json!({ "clear": true })).ok();
+                control
+                    .call(
+                        "debugAutonomy",
+                        json!({ "holdFails": false, "observerDown": false, "tickOff": false }),
+                    )
                     .ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                    .ok();
+                control
+                    .call(
+                        "inputQueue",
+                        json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                    )
+                    .ok();
+                for pid in &pids {
+                    std::process::Command::new("/bin/kill")
+                        .arg(pid.to_string())
+                        .status()
+                        .ok();
+                }
+                control
+                    .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                    .ok();
+                result
+            });
+            let at: Vec<&str> = pointer.split_whitespace().collect();
+            if let [x, y] = at[..] {
+                hid(&["warp", x, y]).ok();
             }
-            control
-                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-                .ok();
+            if probe(&["frontpid"]).unwrap_or_default() != front {
+                probe(&["activate", front.trim()]).ok();
+            }
+            agent_screen_tests::restore_input_source(source);
+            stop_test_app();
+            put_back_autonomy(before);
             result
-        });
-        let at: Vec<&str> = pointer.split_whitespace().collect();
-        if let [x, y] = at[..] {
-            hid(&["warp", x, y]).ok();
-        }
-        if probe(&["frontpid"]).unwrap_or_default() != front {
-            probe(&["activate", front.trim()]).ok();
-        }
-        agent_screen_tests::restore_input_source(source);
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+        })
     })
 }
 
@@ -454,7 +452,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     if injected["kept"] != true {
         // Without the hold's own handler there is no safe way to press a
         // key: these checks don't run, and no key went out.
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "skip: the user's key during a mode's loan: {}; sent no key",
             injected["refused"]
         );

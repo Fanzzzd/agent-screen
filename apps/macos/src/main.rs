@@ -128,8 +128,6 @@ Usage:
   AgentScreen --version     print compiled package/build metadata (older-build fallback)
 ";
 
-/// Register downward callbacks at the composition root so `mac`, `core`, and
-/// production `control` never depend upward on higher layers (`ARCHITECTURE.md`).
 fn register_layer_hooks() {
     mac::display::set_park_fillers_hook(core::park_fillers);
     mac::catch::set_reopen_user_input_hook(control::agent::note_reopen_user_input);
@@ -416,8 +414,6 @@ fn app_menu(cx: &mut App) {
     }]);
 }
 
-/// A subcommand that doesn't start the app: its exit code, or `None` to go
-/// on to start it.
 fn cli() -> Option<i32> {
     match std::env::args().nth(1).as_deref() {
         Some("--help" | "-h" | "help") => Some(cli_out!("{USAGE}").map_or_else(|c| c, |()| 0)),
@@ -464,8 +460,6 @@ fn cli() -> Option<i32> {
     }
 }
 
-/// `AgentScreen mcp ...`: the exit code of the client config commands or
-/// of the stdio pipe, or `None` when this isn't an `mcp` command.
 fn mcp_cli() -> Option<i32> {
     // `AgentScreen mcp status | install | uninstall`: the agent clients'
     // configs, read and edited by the registry in `install`.
@@ -506,8 +500,6 @@ fn mcp_cli() -> Option<i32> {
     None
 }
 
-/// What a panic does: the log keeps it, and the app puts back what it
-/// changed outside itself.
 fn install_panic_hook() {
     // A panic in an AppKit callback can't unwind and aborts the app, and
     // the crash report keeps no message: the log keeps it, and where.
@@ -541,7 +533,6 @@ fn install_panic_hook() {
     }));
 }
 
-/// Route the logger, and say when the debug switches are on.
 fn start_logging() {
     log::set_logger(&logger::Logger).ok();
     log::set_max_level(log::LevelFilter::Debug);
@@ -560,7 +551,6 @@ fn start_logging() {
     }
 }
 
-/// What the last launch left behind, put right before this one starts.
 fn clean_up_after_last_launch() {
     // An app that died making a display left new displays extending.
     mac::display::restore_connect_policy();
@@ -610,7 +600,6 @@ fn main() {
     logger::enter_direct_mode();
 }
 
-/// Everything the app starts once its event loop runs.
 fn start_app(cx: &mut App) {
     // Displays an abort removed fall between this line and the last
     // one before it.
@@ -639,7 +628,6 @@ fn start_app(cx: &mut App) {
     start_control_socket(core, cx);
 }
 
-/// Serve the web preview, and answer its feeds' subscriptions.
 fn start_web_preview(cx: &mut App) {
     match web::start() {
         Ok(mut web_events) => {
@@ -679,8 +667,6 @@ fn start_web_preview(cx: &mut App) {
     }
 }
 
-/// Listen on the control socket, and hand each request to the agent
-/// handlers.
 fn start_control_socket(core: gpui::Entity<core::Core>, cx: &mut App) {
     match server::start() {
         Ok(mut events) => {

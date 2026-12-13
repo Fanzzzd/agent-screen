@@ -19,25 +19,23 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, check, e2e_eprintln, instance, json, out, probe, quit_app, run, running,
-    skip, sleep_ms, start_test_app, stop_test_app,
+    Control, McpClient, check, e2e_main, json, out, probe, quit_app, run, running, skip, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, anyhow, bail};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running, and may be the user's");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        quit_app("Calculator");
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running, and may be the user's");
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test();
+            quit_app("Calculator");
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -286,7 +284,6 @@ fn stream_has_want(stream: Option<&serde_json::Value>, who: &str) -> bool {
         .is_some_and(|wants| wants.iter().any(|w| w.as_str() == Some(who)))
 }
 
-/// The running app, the MCP client and the display under test.
 struct Rig<'a> {
     control: &'a Control,
     client: &'a McpClient,
@@ -295,7 +292,6 @@ struct Rig<'a> {
     token: String,
 }
 
-/// Makes the display and checks `preview_url` names the loopback port in `web-e2e.json`.
 fn open_preview<'a>(control: &'a Control, client: &'a McpClient) -> Result<Rig<'a>> {
     let made = client.call(
         "create_display",
@@ -330,7 +326,6 @@ fn open_preview<'a>(control: &'a Control, client: &'a McpClient) -> Result<Rig<'
     })
 }
 
-/// Before any HTTP client connects, the warm stream runs without encoding.
 fn check_idle_without_clients(rig: &Rig) -> Result<()> {
     let control = rig.control;
     sleep_ms(300);
@@ -350,7 +345,6 @@ fn check_idle_without_clients(rig: &Rig) -> Result<()> {
     Ok(())
 }
 
-/// A wrong token returns the same 404 on every route, and its page is returned for comparison.
 fn check_wrong_token_404(rig: &Rig) -> Result<HttpResponse> {
     let port = rig.port;
     let wrong = "00000000000000000000000000000000";
@@ -368,7 +362,6 @@ fn check_wrong_token_404(rig: &Rig) -> Result<HttpResponse> {
     Ok(wrong_page)
 }
 
-/// The preview page carries the CSP header and localized read-only text.
 fn check_preview_page(rig: &Rig) -> Result<()> {
     let port = rig.port;
     let token = &rig.token;
@@ -394,7 +387,6 @@ fn check_preview_page(rig: &Rig) -> Result<()> {
     Ok(())
 }
 
-/// Connects to `/stream`, opens and moves Calculator, and checks at least 3 downscaled JPEG parts arrive. Returns the first and last part paths and Calculator's window id.
 fn check_stream_parts(rig: &Rig, mjpeg: &MjpegClient) -> Result<(PathBuf, PathBuf, u64)> {
     let control = rig.control;
     let client = rig.client;
@@ -467,7 +459,6 @@ fn check_stream_parts(rig: &Rig, mjpeg: &MjpegClient) -> Result<(PathBuf, PathBu
     Ok((first_path, last_path, calc.window_id))
 }
 
-/// A one-off `/frame.jpg` and later `/stream` frames differ from the first part once Calculator opened.
 fn check_frame_changes(rig: &Rig, first_path: &Path, last_path: &Path) -> Result<()> {
     let port = rig.port;
     let token = &rig.token;
@@ -501,7 +492,6 @@ fn check_frame_changes(rig: &Rig, first_path: &Path, last_path: &Path) -> Result
     Ok(())
 }
 
-/// A small typing change in Calculator reaches `/stream` even below the settle heuristic.
 fn check_small_change(rig: &Rig, mjpeg: &MjpegClient, last_path: &Path) -> Result<()> {
     let client = rig.client;
     let id = rig.id;
@@ -547,7 +537,6 @@ fn check_small_change(rig: &Rig, mjpeg: &MjpegClient, last_path: &Path) -> Resul
     Ok(())
 }
 
-/// Disconnecting the last client drops the `"web"` want and stops encoding.
 fn check_disconnect_drops_want(rig: &Rig, mjpeg: MjpegClient, window_id: u64) -> Result<()> {
     let control = rig.control;
     let client = rig.client;
@@ -597,7 +586,6 @@ fn check_disconnect_drops_want(rig: &Rig, mjpeg: MjpegClient, window_id: u64) ->
     Ok(())
 }
 
-/// Polling `/frame.jpg` with no `/stream` open reuses one grace feed generation.
 fn check_poll_reuses_feed(rig: &Rig) -> Result<()> {
     let control = rig.control;
     let port = rig.port;
@@ -624,7 +612,6 @@ fn check_poll_reuses_feed(rig: &Rig) -> Result<()> {
     Ok(())
 }
 
-/// `end_display` cuts an open `/stream`, and the old URL then answers like a wrong token.
 fn check_end_display(rig: &Rig, wrong_page: &HttpResponse) -> Result<()> {
     let client = rig.client;
     let id = rig.id;

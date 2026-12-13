@@ -51,8 +51,6 @@ fn passed_note(keys: &str, kind: PopupKind) -> String {
     }
 }
 
-/// A closed select the page's pipe can't reach: Chromium searches it by its
-/// typed letters, or the keys are refused.
 fn unpiped_kind(facts: &PopupFacts) -> Result<PopupKind, ControlError> {
     match web_select(
         facts.engine,
@@ -71,7 +69,6 @@ fn unpiped_kind(facts: &PopupFacts) -> Result<PopupKind, ControlError> {
     }
 }
 
-/// Why the choice was not made, said to the agent.
 fn page_choice_error(choice: PageChoice, title: &str, display: u32) -> ControlError {
     match choice {
         PageChoice::NotSelect => ControlError::failed(format!(

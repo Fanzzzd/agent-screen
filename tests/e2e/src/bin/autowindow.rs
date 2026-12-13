@@ -22,9 +22,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, Value, check, field_app, instance, json, open_user_stage,
-    put_back_autonomy, run, set_autonomy_file, sh_lenient, sign_step, sleep_ms, start_test_app,
-    stop_test_app, tool_app_as,
+    Control, McpClient, ToolResult, answer_window_soon as answer_soon, check, field_app, json,
+    open_user_stage, put_back_autonomy, run_e2e_only, set_autonomy_file, sh_lenient, sign_step,
+    sleep_ms, start_test_app, stop_test_app, tool_app_as,
 };
 use anyhow::{Context, Result};
 
@@ -32,11 +32,7 @@ use anyhow::{Context, Result};
 const GUARD_BUNDLE: &str = "app.agentscreen.e2e.autoguard";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         // A fresh instance reads the file at launch.
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
@@ -83,17 +79,6 @@ fn give_to_user(stage: &Control, stage_id: u64, window: u64) -> Result<()> {
         json!({ "displayId": stage_id, "windowId": window }),
     )?;
     Ok(())
-}
-
-/// Answer the card on display `id` once it shows, as its button would.
-fn answer_soon(id: u64, give: bool) -> std::thread::JoinHandle<Result<Value>> {
-    std::thread::spawn(move || {
-        sleep_ms(800);
-        Control::connect()?.call(
-            "debugAnswerWindow",
-            json!({ "displayId": id, "give": give }),
-        )
-    })
 }
 
 fn on_stage(stage: &Control, stage_id: u64, window: u64) -> Result<bool> {

@@ -22,9 +22,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, field_app, fixture, instance, json, kill_ours,
-    locked, our_binary, out, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, Value, allow_on_your_screen, check, e2e_only_main, e2e_println, field_app, fixture,
+    json, kill_ours, locked, our_binary, out, probe, put_back_autonomy, run, set_autonomy_file,
+    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -32,58 +32,56 @@ const KEY: &str = "autofront";
 const PINYIN: &str = "com.apple.inputmethod.SCIM.ITABC";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip("the screen is locked, and this test uses the real keyboard");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            120_000,
-            "the harness's user window stands in for your own browser window, on your screen on purpose",
-        );
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
-        let front = probe(&["frontpid"])?;
-        let source = probe(&["source"])?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
-            let control = Control::connect()?;
-            let made = control.call(
+    e2e_only_main(|| {
+        if locked() {
+            skip("the screen is locked, and this test uses the real keyboard");
+        }
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                120_000,
+                "the harness's user window stands in for your own browser window, on your screen on purpose",
+            );
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
+            let front = probe(&["frontpid"])?;
+            let source = probe(&["source"])?;
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+                let control = Control::connect()?;
+                let made = control.call(
                 "createDisplay",
                 json!({ "sessionKey": KEY, "title": "Auto front", "width": 1280, "height": 800 }),
             )?;
-            let id = made["displayId"].clone();
-            agent_screen_tests::countdown();
-            let result = borrow(&control, &id).and_then(|()| front_request(&control, &id));
-            control.call("debugActivity", json!({ "clear": true })).ok();
-            control
-                .call("debugShow", json!({ "surface": "autonomy-ask" }))
-                .ok();
-            control
-                .call(
-                    "inputQueue",
-                    json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-                )
-                .ok();
-            kill_ours(our_binary("Field"));
-            quit_harness();
-            control
-                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-                .ok();
+                let id = made["displayId"].clone();
+                agent_screen_tests::countdown();
+                let result = borrow(&control, &id).and_then(|()| front_request(&control, &id));
+                control.call("debugActivity", json!({ "clear": true })).ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                    .ok();
+                control
+                    .call(
+                        "inputQueue",
+                        json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                    )
+                    .ok();
+                kill_ours(our_binary("Field"));
+                quit_harness();
+                control
+                    .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                    .ok();
+                result
+            });
+            if probe(&["source"]).unwrap_or_default() != source {
+                probe(&["source", source.trim()]).ok();
+            }
+            if probe(&["frontpid"]).unwrap_or_default() != front {
+                probe(&["activate", front.trim()]).ok();
+            }
+            stop_test_app();
+            put_back_autonomy(before);
             result
-        });
-        if probe(&["source"]).unwrap_or_default() != source {
-            probe(&["source", source.trim()]).ok();
-        }
-        if probe(&["frontpid"]).unwrap_or_default() != front {
-            probe(&["activate", front.trim()]).ok();
-        }
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+        })
     })
 }
 
@@ -201,7 +199,7 @@ fn front_request(control: &Control, id: &Value) -> Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| out().join("Electron.app"));
     if !electron.exists() {
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "skip the front request: no Electron.app; copy one to target/e2e or set E2E_ELECTRON"
         );
         return Ok(());

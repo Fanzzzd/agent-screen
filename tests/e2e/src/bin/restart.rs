@@ -12,28 +12,26 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, allow_on_your_screen, check, cut, debug_pid, e2e_eprintln, e2e_println,
-    instance, json, kill_ours, listening, our_binary, out, pid_of, run, running, sh_lenient,
-    sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, McpClient, allow_on_your_screen, check, cut, debug_pid, e2e_eprintln, e2e_main,
+    e2e_println, instance, json, kill_ours, listening, our_binary, out, pid_of, run, running,
+    sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let field = out().join("Field.app");
-    if !field.exists() {
-        e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&field);
-        kill_ours(our_binary("Field"));
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let field = out().join("Field.app");
+        if !field.exists() {
+            e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(&field);
+            kill_ours(our_binary("Field"));
+            stop_test_app();
+            result
+        })
     })
 }
 

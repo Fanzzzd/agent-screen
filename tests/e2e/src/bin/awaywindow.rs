@@ -23,17 +23,16 @@
 //! a time. `E2E_AWAY_CASES=hidden,pinned` runs only those cases, for a run on
 //! code that would show the window on your screen in the others.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, Shown, check, field_app, instance, json, out, put_back_autonomy, run,
-    set_autonomy_file, sh, sh_lenient, sign_step, sleep_ms, snapshot, start_test_app,
-    stop_test_app, watch_shown,
+    McpClient, Shown, check, e2e_println, field_app, json, open_field_bg, out, put_back_autonomy,
+    read_field_file as read, run_e2e, set_autonomy_file, sh_lenient, sign_step, sleep_ms, snapshot,
+    start_test_app, stop_test_app, watch_shown,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
-/// One way Field starts, and what `place_window` should do with it.
 struct Case {
     name: &'static str,
     /// `FIELD_AWAY`: "minimize" or "hide".
@@ -99,11 +98,7 @@ const CASES: &[Case] = &[
 ];
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         // Ask mode: a put-away window comes with no card. A fresh instance
         // reads the mode at launch.
         stop_test_app();
@@ -157,7 +152,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
             }
             client.tool("place_window", args)
         })?;
-        agent_screen_tests::e2e_println!("     {name}: {}", describe(&shown));
+        e2e_println!("     {name}: {}", describe(&shown));
         check(
             &format!("{name}: the front app stays {front:?}"),
             snapshot().front == front,
@@ -233,7 +228,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
                 }
                 sleep_ms(100);
             }
-            agent_screen_tests::e2e_println!("     home: {}", describe(&shown));
+            e2e_println!("     home: {}", describe(&shown));
             check(
                 "home: the window is back in the Dock at its old frame",
                 after == "1 0" && frame_after == frame,
@@ -266,50 +261,15 @@ fn start_field(case: &Case) -> Result<(u64, PathBuf)> {
     for ext in ["txt.away", "txt.awayframe"] {
         std::fs::remove_file(state.with_extension(ext)).ok();
     }
-    let mut args: Vec<String> = ["-n", "-g", "-j"].map(String::from).to_vec();
     let mut env = vec![
         format!("FIELD_AWAY={}", case.away),
         format!("FIELD_OUT={}", state.display()),
         "FIELD_LIFETIME_MS=60000".into(),
     ];
     env.extend(case.env.iter().map(ToString::to_string));
-    for e in env {
-        args.push("--env".into());
-        args.push(e);
-    }
-    args.push(out().join("Field.app").display().to_string());
-    args.push("--args".into());
-    args.push(marker.clone());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    sh("/usr/bin/open", &refs)?;
-    let pid = pid_of(&marker)?;
+    let pid = open_field_bg(&env, &marker)?;
     read(&state.with_extension("txt.away"))?;
     Ok((pid, state))
-}
-
-/// The pid of the Field started with `marker` among its arguments.
-fn pid_of(marker: &str) -> Result<u64> {
-    for _ in 0..50 {
-        let found = sh_lenient("/usr/bin/pgrep", &["-f", "--", marker]);
-        if let Some(pid) = found.lines().next().and_then(|l| l.trim().parse().ok()) {
-            return Ok(pid);
-        }
-        sleep_ms(100);
-    }
-    bail!("Field with {marker} didn't start")
-}
-
-/// What Field wrote to `file`, once it has, trimmed.
-fn read(file: &Path) -> Result<String> {
-    for _ in 0..50 {
-        if let Ok(text) = std::fs::read_to_string(file)
-            && !text.trim().is_empty()
-        {
-            return Ok(text.trim().to_string());
-        }
-        sleep_ms(100);
-    }
-    bail!("Field wrote no {}", file.display())
 }
 
 fn describe(shown: &[Shown]) -> String {

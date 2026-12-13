@@ -16,8 +16,8 @@ use std::process::{Command, ExitCode};
 
 use agent_screen_tests::kill_ours;
 use agent_screen_tests::{
-    Control, count_usize, f64_from_usize, fixture, json, out, quit_profile, run, running_headed,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, count_usize, e2e_println, f64_from_usize, fixture, json, out, quit_profile, run,
+    running_headed, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 
@@ -79,7 +79,7 @@ fn sample(label: &str, seconds: u64) -> Result<()> {
     let output = Command::new("/bin/sh").args(["-c", &script]).output()?;
     let lag: serde_json::Value =
         serde_json::from_str(lagging.join().unwrap_or_default().trim()).unwrap_or_default();
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "{label}: {}; other app late: max {} ms, {} times over 50 ms, {} ms in all",
         String::from_utf8_lossy(&output.stdout).trim(),
         lag["max"],
@@ -160,7 +160,7 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
             )?;
             times.push(started.elapsed().as_millis());
         }
-        agent_screen_tests::e2e_println!("windowState {label}: {times:?} ms");
+        e2e_println!("windowState {label}: {times:?} ms");
         Ok(())
     };
     time_state("with no recording")?;
@@ -216,7 +216,7 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
             .copied()
             .unwrap_or(0)
     };
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "agent steps while all work: {} steps, median {} ms, p90 {} ms, max {} ms",
         steps.len(),
         at(0.5),

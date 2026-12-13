@@ -11,6 +11,7 @@
 
 use crate::model::DisplayId;
 use agent_screen_model::app_turn::{Enter, Turn, Turns, WAIT_MS, What};
+use agent_screen_model::sync::LockExt as _;
 use std::cell::RefCell;
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -19,9 +20,7 @@ static TURNS: Mutex<Turns> = Mutex::new(Turns::new());
 static FREED: Condvar = Condvar::new();
 
 fn turns() -> MutexGuard<'static, Turns> {
-    TURNS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    TURNS.locked()
 }
 
 fn now_ms() -> u64 {

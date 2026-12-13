@@ -22,27 +22,25 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, Value, allow_on_your_screen, check, instance, json, out, pid_of, run,
-    sh_lenient, sleep_ms, start_test_app, stop_test_app,
+    Control, McpClient, Value, allow_on_your_screen, check, dock_icon, e2e_eprintln, e2e_main,
+    json, out, pid_of, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if !out().join("Field.app").exists() {
-        agent_screen_tests::e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        quit_field();
-        let result = test();
-        quit_field();
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if !out().join("Field.app").exists() {
+            e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            quit_field();
+            let result = test();
+            quit_field();
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -80,31 +78,6 @@ fn peek_rings(peek: &Value, id: u64) -> bool {
     peek["displayId"].as_u64() == Some(id)
         && peek["app"] == "Field"
         && peek["windows"].as_u64().unwrap_or(0) >= 1
-}
-
-/// The middle of the Dock icon named `name`, in global points, as the
-/// Dock's accessibility tree says.
-fn dock_icon(name: &str) -> Option<(f64, f64)> {
-    let script = format!(
-        r#"import AppKit
-let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first!
-let app = AXUIElementCreateApplication(dock.processIdentifier)
-func get(_ e: AXUIElement, _ a: String) -> AnyObject? {{ var v: AnyObject?; AXUIElementCopyAttributeValue(e, a as CFString, &v); return v }}
-for list in (get(app, "AXChildren") as? [AXUIElement]) ?? [] {{
-  for item in (get(list, "AXChildren") as? [AXUIElement]) ?? [] where (get(item, "AXTitle") as? String) == "{name}" {{
-    var p = CGPoint.zero; var s = CGSize.zero
-    AXValueGetValue(get(item, "AXPosition") as! AXValue, .cgPoint, &p)
-    AXValueGetValue(get(item, "AXSize") as! AXValue, .cgSize, &s)
-    print(p.x + s.width / 2, p.y + s.height / 2); exit(0)
-  }}
-}}"#
-    );
-    let out = sh_lenient("/usr/bin/swift", &["-e", &script]);
-    let v: Vec<f64> = out
-        .split_whitespace()
-        .filter_map(|p| p.parse().ok())
-        .collect();
-    (v.len() == 2).then(|| (v[0], v[1]))
 }
 
 fn clicked(control: &Control, at: (f64, f64)) -> Result<(Vec<u64>, Value)> {

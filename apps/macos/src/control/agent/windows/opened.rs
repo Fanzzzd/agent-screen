@@ -7,6 +7,7 @@ use crate::core::Core;
 use crate::mac::{cg, windows};
 use crate::model::{DisplayId, Rect};
 use agent_screen_model::new_window;
+use agent_screen_model::sync::LockExt as _;
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
@@ -52,9 +53,7 @@ fn read_windows(acted: Instant, cx: &AsyncApp) -> (Readings, gpui::Task<()>) {
             // deadline isn't taken as seen before it.
             let read = Instant::now();
             let next = {
-                let mut scan = seen
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut scan = seen.locked();
                 scan.observe(read, shown);
                 scan.next_reading(read)
             };
@@ -77,8 +76,6 @@ pub(in crate::control::agent) fn same_action(id: DisplayId, acted: Instant) -> b
     })
 }
 
-/// The apps the user took back and the windows they may have opened or
-/// took back: not the agent's to adopt.
 fn user_owned(
     c: &mut Core,
     id: DisplayId,
@@ -162,11 +159,7 @@ pub(in crate::control::agent) async fn adopt_opened(
         let mut b = b.borrow_mut();
         let a = b.get_mut(&id).filter(|a| a.scan.acted() == acted)?;
         a.scan.observe(read, shown.iter().copied());
-        a.scan.absorb(
-            &a.readings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        a.scan.absorb(&a.readings.locked());
         Some(a.scan.clone())
     }) else {
         return;

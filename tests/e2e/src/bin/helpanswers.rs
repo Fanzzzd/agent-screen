@@ -25,15 +25,16 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, card_of, check, debug_pid, field_app, instance, json,
-    now_ms, open_user_stage, out, run, sh_lenient, sleep_ms, start_test_app,
+    Control, Frame, McpClient, capture, card_of, check, debug_pid, e2e_eprintln, e2e_println,
+    field_app, instance, json, now_ms, open_user_stage, out, run, sh_lenient, sleep_ms,
+    start_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("set AGENTSCREEN_INSTANCE");
+        e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -146,7 +147,7 @@ fn test(
             &format!("helpanswers-{lang}-card"),
             [s.x, s.y, s.width, s.height],
         )?;
-        agent_screen_tests::e2e_println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     let painted = stage.call("debugCard", json!({}))?;
     let width = painted["width"].as_f64().unwrap_or(0.0);
@@ -194,7 +195,7 @@ fn test(
             &format!("helpanswers-{lang}-reply"),
             [s.x, s.y, s.width, s.height],
         )?;
-        agent_screen_tests::e2e_println!("     reply field: {}", file.display());
+        e2e_println!("     reply field: {}", file.display());
     }
     let painted = stage.call("debugCard", json!({}))?;
     check(
@@ -281,7 +282,7 @@ fn test(
             &format!("helpanswers-{lang}-reply-long"),
             [s.x, s.y, s.width, s.height],
         )?;
-        agent_screen_tests::e2e_println!("     long reply: {}", file.display());
+        e2e_println!("     long reply: {}", file.display());
     }
     show("card-reply-cancel")?;
     let painted = stage.call("debugCard", json!({}))?;

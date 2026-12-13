@@ -12,6 +12,7 @@
 //! this module's, and pass. Grants the user opened with Allow keep the
 //! listen-only observer and no hold.
 
+use agent_screen_model::sync::LockExt as _;
 mod delivery;
 mod replay;
 mod tap;
@@ -36,9 +37,8 @@ pub(crate) const TAG: i64 = 0x4153_4148;
 
 struct Held(CFRetained<CGEvent>);
 
-// SAFETY: a CGEvent is a CoreFoundation object. Each `Held` is owned by one
-// holder at a time, and is only moved between the tap and release threads under
-// `STATE`.
+// SAFETY: a CGEvent is a CoreFoundation object. Each `Held` is owned by one holder at a time, and is only moved between
+// the tap and release threads under `STATE`.
 unsafe impl Send for Held {}
 
 /// One event queued in `State::Armed` or `State::Draining`.
@@ -159,9 +159,7 @@ pub(crate) struct Stats {
 static LAST: Mutex<Option<Stats>> = Mutex::new(None);
 
 pub(crate) fn last() -> Option<Stats> {
-    *LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    *LAST.locked()
 }
 
 /// `debugAutonomy holdFails`, the e2e instance only: `start` fails as if
@@ -189,8 +187,7 @@ pub(crate) fn debug_key(keycode: u16) -> bool {
         let Some(event) = CGEvent::new_keyboard_event(None, keycode, down) else {
             return kept;
         };
-        // SAFETY: `seen` reads the event and keeps a copy of what it holds;
-        // the proxy and context are unused.
+        // SAFETY: `seen` reads the event and keeps a copy of what it holds; the proxy and context are unused.
         let passed = unsafe {
             seen(
                 std::ptr::null_mut(),
@@ -207,9 +204,7 @@ pub(crate) fn debug_key(keycode: u16) -> bool {
 }
 
 fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    STATE.locked()
 }
 
 /// Arm the hold for a grant `mode` opened. False when the tap can't be

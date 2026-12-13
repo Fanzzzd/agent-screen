@@ -5,177 +5,201 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new(name: &str) -> Self {
-        let path = PathBuf::from("/tmp").join(format!("as-{name}-{}", std::process::id()));
-        std::fs::create_dir(&path).expect("create the fixture home directory");
-        Self(path)
-    }
-    fn listener(&self) -> tokio::net::UnixListener {
-        #[cfg(target_os = "macos")]
-        let base = self.0.join("Library/Application Support/Agent Screen");
-        #[cfg(not(target_os = "macos"))]
-        let base = self.0.join("agent-screen");
-        std::fs::create_dir_all(&base).expect("create the app socket directory");
-        tokio::net::UnixListener::bind(base.join("control-queue.sock"))
-            .expect("bind the fake app socket")
-    }
-    fn child(&self) -> Client {
-        Client(
-            Command::new(env!("CARGO_BIN_EXE_agent-screen-mcp"))
-                .arg("--v1")
-                .env("HOME", &self.0)
-                .env("XDG_RUNTIME_DIR", &self.0)
-                .env("AGENTSCREEN_INSTANCE", "queue")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("start agent-screen-mcp"),
-        )
-    }
-}
-impl Drop for Fixture {
+struct CleanupDir(PathBuf);
+impl Drop for CleanupDir {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).ok();
     }
 }
-struct Client(Child);
-impl Drop for Client {
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.0.kill().ok();
         self.0.wait().ok();
     }
 }
 
-/// The app's side: answers the control methods the queue tests call, and
-/// returns every call it got besides the greeting.
-async fn serve_queue(listener: tokio::net::UnixListener) -> Vec<Value> {
-    let (stream, _) = listener.accept().await.expect("accept the pipe");
-    let (read, mut write) = stream.into_split();
-    let mut lines = BufReader::new(read).lines();
-    let mut calls = Vec::new();
-    while let Some(line) = lines.next_line().await.expect("read a request line") {
-        let request: Value = serde_json::from_str(&line).expect("the host writes JSON lines");
-        let method = request["method"].as_str().expect("a request has a method");
-        if method != "agentReady" {
-            calls.push(request.clone());
+struct Mcp {
+    input: ChildStdin,
+    output: std::io::BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Mcp {
+    fn request(&mut self, method: &str, params: &Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        writeln!(self.input, "{req}").expect("write MCP request");
+        let mut line = String::new();
+        self.output.read_line(&mut line).expect("read MCP reply");
+        serde_json::from_str(&line).expect("the host writes JSON lines")
+    }
+
+    fn call(&mut self, name: &str, arguments: &Value) -> Value {
+        self.request("tools/call", &json!({"name":name,"arguments":arguments}))
+    }
+}
+
+async fn run_session<H, C>(name: &'static str, mut handle: H, client_fn: C) -> Vec<Value>
+where
+    H: FnMut(&str, &Value) -> Result<Value, (&'static str, &'static str)> + Send + 'static,
+    C: FnOnce(&mut Mcp) + Send + 'static,
+{
+    let home = PathBuf::from("/tmp").join(format!("as-{name}-{}", std::process::id()));
+    std::fs::create_dir(&home).expect("create the fixture home directory");
+    let _dir = CleanupDir(home.clone());
+    #[cfg(target_os = "macos")]
+    let sock_dir = home.join("Library/Application Support/Agent Screen");
+    #[cfg(not(target_os = "macos"))]
+    let sock_dir = home.join("agent-screen");
+    std::fs::create_dir_all(&sock_dir).expect("create the app socket directory");
+    let listener =
+        UnixListener::bind(sock_dir.join("control-queue.sock")).expect("bind the fake app socket");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept the pipe");
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut calls = Vec::new();
+        while let Some(line) = lines.next_line().await.expect("read a request line") {
+            let req: Value = serde_json::from_str(&line).expect("the host writes JSON lines");
+            let method = req["method"].as_str().expect("a request has a method");
+            let reply = if method == "agentReady" {
+                json!({"id": req["id"], "result": {}})
+            } else {
+                calls.push(req.clone());
+                match handle(method, &req) {
+                    Ok(res) => json!({"id": req["id"], "result": res}),
+                    Err((code, msg)) => {
+                        json!({"id": req["id"], "error": {"code": code, "message": msg}})
+                    }
+                }
+            };
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write the reply");
         }
-        let result = match method {
-            "agentReady" => json!({}),
+        calls
+    });
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_agent-screen-mcp"))
+            .arg("--v1")
+            .env("HOME", &home)
+            .env("XDG_RUNTIME_DIR", &home)
+            .env("AGENTSCREEN_INSTANCE", "queue")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start agent-screen-mcp"),
+    );
+    tokio::task::spawn_blocking(move || {
+        let mut mcp = Mcp {
+            input: child.0.stdin.take().expect("child stdin"),
+            output: std::io::BufReader::new(child.0.stdout.take().expect("child stdout")),
+            next_id: 1,
+        };
+        mcp.request(
+            "initialize",
+            &json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":format!("{name}-test"),"version":"1"}}),
+        );
+        writeln!(mcp.input, "{}", json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .expect("write initialized notification");
+        client_fn(&mut mcp);
+        drop(mcp);
+        assert!(child.0.wait().expect("wait for MCP child").success());
+    })
+    .await
+    .expect("MCP client task");
+    server.await.expect("mock server task")
+}
+
+fn assert_err_text(reply: &Value, expected: &str) {
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .expect("reply text");
+    assert!(text.contains(expected), "{reply}");
+}
+
+fn methods(calls: &[Value]) -> Vec<&str> {
+    calls
+        .iter()
+        .map(|r| r["method"].as_str().expect("request method"))
+        .collect()
+}
+
+#[tokio::test]
+async fn queue_status_and_drag_failure_never_imply_execution() {
+    let calls = run_session(
+        "queue",
+        |method, req| match method {
             "inputQueue" => {
-                let action = request["params"]["action"].as_str().expect("an action");
+                let action = req["params"]["action"].as_str().expect("an action");
                 let state = match action {
                     "request" => "queued",
                     "wait" => "approved",
                     "withdraw" => "stopped",
                     _ => "none",
                 };
-                json!({"executorAvailable":true,"grantActive":action=="wait","requests":[{"requestId":42,"state":state}],"note":"Approval does not execute the action."})
+                Ok(json!({"executorAvailable":true,"grantActive":action=="wait","requests":[{"requestId":42,"state":state}],"note":"Approval does not execute the action."}))
             }
-            "drag" if request["params"]["realInput"] == true => {
-                let reply = json!({"id":request["id"],"error":{"code":"input_pending","message":"requestId 42; no drag sent; waiting for user approval"}});
-                write
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .expect("write the reply");
-                continue;
+            "drag" if req["params"]["realInput"] == true => {
+                Err(("input_pending", "requestId 42; no drag sent; waiting for user approval"))
             }
-            "drag" => json!({"route":"accessibility"}),
-            "click" if request["params"]["realInput"] == true => {
-                let reply = json!({"id":request["id"],"error":{"code":"input_pending","message":"The click at (10, 20) waits for the user to allow their pointer. No click was sent, not on the background route either."}});
-                write
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .expect("write the reply");
-                continue;
+            "drag" => Ok(json!({"route": "accessibility"})),
+            "click" if req["params"]["realInput"] == true => Err((
+                "input_pending",
+                "The click at (10, 20) waits for the user to allow their pointer. No click was sent, not on the background route either.",
+            )),
+            "screenshot" => Ok(json!({"width":800,"height":600,"data":"","mimeType":"image/png"})),
+            // Keep the isolated listener alive even for a regression,
+            // so no failed mock request can launch the installed app.
+            _ => Err(("failed", "unexpected mock control call")),
+        },
+        |mcp| {
+            let tools = mcp.request("tools/list", &json!({}));
+            assert!(tools["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "input_queue"));
+            for action in ["request", "wait", "withdraw", "done"] {
+                let mut args = json!({"display_id":7,"action":action,"request_id":42,"operation":"drag-1","reason":"Move a card","timeout_seconds":0});
+                if action == "done" {
+                    args.as_object_mut().unwrap().remove("request_id");
+                }
+                let res = mcp.call("input_queue", &args);
+                assert_ne!(res["result"]["isError"], true, "{res}");
+                assert_eq!(res["result"]["structuredContent"]["executorAvailable"], true);
+                if action == "wait" {
+                    assert_eq!(res["result"]["structuredContent"]["requests"][0]["state"], "approved");
+                }
             }
-            "screenshot" => json!({"width":800,"height":600,"data":"","mimeType":"image/png"}),
-            _ => {
-                // Keep the isolated listener alive even for a regression,
-                // so no failed mock request can launch the installed app.
-                let reply = json!({"id":request["id"],"error":{"code":"failed","message":"unexpected mock control call"}});
-                write
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .expect("write the reply");
-                continue;
-            }
-        };
-        let reply = json!({"id":request["id"],"result":result});
-        write
-            .write_all(format!("{reply}\n").as_bytes())
-            .await
-            .expect("write the reply");
-    }
-    calls
-}
-
-#[tokio::test]
-async fn queue_status_and_drag_failure_never_imply_execution() {
-    let fixture = Fixture::new("queue");
-    let listener = fixture.listener();
-    let server = tokio::spawn(serve_queue(listener));
-    let mut client = fixture.child();
-    tokio::task::spawn_blocking(move || {
-        let mut input = client.0.stdin.take().unwrap();
-        let mut output = std::io::BufReader::new(client.0.stdout.take().unwrap());
-        let mut exchange = |request: Value| -> Value {
-            writeln!(input,"{request}").unwrap();
-            if request.get("id").is_none() { return Value::Null; }
-            let mut line=String::new(); output.read_line(&mut line).unwrap(); serde_json::from_str(&line).expect("the host writes JSON lines")
-        };
-        exchange(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"queue-test","version":"1"}}}));
-        exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        let tools=exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-        assert!(tools["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"]=="input_queue"));
-        let tool=|id, name, arguments| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
-        for (index, action) in ["request","wait","withdraw","done"].into_iter().enumerate() {
-            let mut arguments=json!({"display_id":7,"action":action,"request_id":42,"operation":"drag-1","reason":"Move a card","timeout_seconds":0});
-            if action=="done" { arguments.as_object_mut().unwrap().remove("request_id"); }
-            let result=exchange(tool(index+3,"input_queue",arguments));
-            assert_ne!(result["result"]["isError"],true,"{result}");
-            assert_eq!(result["result"]["structuredContent"]["executorAvailable"],true);
-            if action=="wait" { assert_eq!(result["result"]["structuredContent"]["requests"][0]["state"],"approved"); }
-        }
-        let invalid=exchange(tool(7,"input_queue",json!({"display_id":7,"action":"request"})));
-        assert_eq!(invalid["result"]["isError"],true);
-        // done forgets the session's requests; it is refused with a request
-        // id before reaching the app, so it cannot succeed and then fail.
-        let done=exchange(tool(11,"input_queue",json!({"display_id":7,"action":"done","request_id":42})));
-        assert_eq!(done["result"]["isError"],true,"done with request_id must be refused: {done}");
-        let drag=|real| json!({"display_id":7,"action":"left_click_drag","start_coordinate":[10,20],"coordinate":[30,40],"real_input":real});
-        let pending=exchange(tool(8,"computer",drag(true)));
-        assert_eq!(pending["result"]["isError"],true,"{pending}");
-        assert!(pending["result"]["content"][0]["text"].as_str().unwrap().contains("no drag sent"));
-        let changed=exchange(tool(9,"computer",drag(false)));
-        assert_ne!(changed["result"]["isError"],true,"{changed}");
-        assert!(changed["result"]["content"][0]["text"].as_str().unwrap().contains("Input route: accessibility"));
-        // A click asks for the user's pointer and, while it waits, sends
-        // nothing: no background click, no screenshot.
-        let click=exchange(tool(10,"computer",json!({"display_id":7,"action":"double_click","coordinate":[10,20],"real_input":true})));
-        assert_eq!(click["result"]["isError"],true,"{click}");
-        assert!(click["result"]["content"][0]["text"].as_str().unwrap().contains("No click was sent"));
-        let invalid=exchange(tool(12,"computer",json!({"display_id":7,"action":"scroll","coordinate":[10,20],"real_input":true})));
-        assert_eq!(invalid["result"]["isError"],true);
-        // A real right click's menu would close when the user's app comes
-        // back: refused before anything reaches the app.
-        let right=exchange(tool(13,"computer",json!({"display_id":7,"action":"right_click","coordinate":[10,20],"real_input":true})));
-        assert_eq!(right["result"]["isError"],true,"{right}");
-        assert!(right["result"]["content"][0]["text"].as_str().unwrap().contains("show_menu"),"{right}");
-        drop(input); assert!(client.0.wait().unwrap().success());
-    }).await.unwrap();
-    let calls = server.await.unwrap();
-    let methods: Vec<_> = calls
-        .iter()
-        .map(|r| r["method"].as_str().unwrap())
-        .collect();
+            assert_eq!(mcp.call("input_queue", &json!({"display_id":7,"action":"request"}))["result"]["isError"], true);
+            // done forgets the session's requests; it is refused with a request
+            // id before reaching the app, so it cannot succeed and then fail.
+            let done = mcp.call("input_queue", &json!({"display_id":7,"action":"done","request_id":42}));
+            assert_eq!(done["result"]["isError"], true, "done with request_id must be refused: {done}");
+            let drag = |real| json!({"display_id":7,"action":"left_click_drag","start_coordinate":[10,20],"coordinate":[30,40],"real_input":real});
+            assert_err_text(&mcp.call("computer", &drag(true)), "no drag sent");
+            let changed = mcp.call("computer", &drag(false));
+            assert_ne!(changed["result"]["isError"], true, "{changed}");
+            assert!(changed["result"]["content"][0]["text"].as_str().unwrap().contains("Input route: accessibility"));
+            // A click asks for the user's pointer and, while it waits, sends
+            // nothing: no background click, no screenshot.
+            assert_err_text(&mcp.call("computer", &json!({"display_id":7,"action":"double_click","coordinate":[10,20],"real_input":true})), "No click was sent");
+            assert_eq!(mcp.call("computer", &json!({"display_id":7,"action":"scroll","coordinate":[10,20],"real_input":true}))["result"]["isError"], true);
+            // A real right click's menu would close when the user's app comes
+            // back: refused before anything reaches the app.
+            assert_err_text(&mcp.call("computer", &json!({"display_id":7,"action":"right_click","coordinate":[10,20],"real_input":true})), "show_menu");
+        },
+    )
+    .await;
     assert_eq!(
-        methods,
+        methods(&calls),
         [
             "inputQueue",
             "inputQueue",
@@ -201,81 +225,34 @@ async fn queue_status_and_drag_failure_never_imply_execution() {
 /// any other action is refused before it reaches the app.
 #[tokio::test]
 async fn a_pending_menu_press_is_reported_without_a_fallback() {
-    let fixture = Fixture::new("menu");
-    let listener = fixture.listener();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept the pipe");
-        let (read, mut write) = stream.into_split();
-        let mut lines = BufReader::new(read).lines();
-        let mut calls = Vec::new();
-        while let Some(line) = lines.next_line().await.expect("read a request line") {
-            let request: Value = serde_json::from_str(&line).expect("the host writes JSON lines");
-            let method = request["method"]
-                .as_str()
-                .expect("a request has a method")
-                .to_string();
-            if method != "agentReady" {
-                calls.push(request.clone());
-            }
-            let reply = if method == "elementAction" {
-                json!({"id":request["id"],"error":{"code":"input_pending","message":"Go > Previous view needs a real click. No click was sent, and the item was not pressed through accessibility either."}})
-            } else if method == "agentReady" {
-                json!({"id":request["id"],"result":{}})
-            } else {
-                json!({"id":request["id"],"error":{"code":"failed","message":"unexpected mock control call"}})
+    let calls = run_session(
+        "menu",
+        |method, _| match method {
+            "elementAction" => Err((
+                "input_pending",
+                "Go > Previous view needs a real click. No click was sent, and the item was not pressed through accessibility either.",
+            )),
+            _ => Err(("failed", "unexpected mock control call")),
+        },
+        |mcp| {
+            let tools = mcp.request("tools/list", &json!({}));
+            let act = tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "act_on_element")
+                .unwrap();
+            assert_eq!(act["inputSchema"]["properties"]["real_input"]["type"], "boolean");
+            let call = |mcp: &mut Mcp, action, real| {
+                mcp.call("act_on_element", &json!({"display_id":7,"window_id":8,"element":9,"action":action,"real_input":real}))
             };
-            write
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .expect("write the reply");
-        }
-        calls
-    });
-    let mut client = fixture.child();
-    tokio::task::spawn_blocking(move || {
-        let mut input = client.0.stdin.take().unwrap();
-        let mut output = std::io::BufReader::new(client.0.stdout.take().unwrap());
-        let mut exchange = |request: Value| -> Value {
-            writeln!(input, "{request}").unwrap();
-            if request.get("id").is_none() {
-                return Value::Null;
-            }
-            let mut line = String::new();
-            output.read_line(&mut line).unwrap();
-            serde_json::from_str(&line).expect("the host writes JSON lines")
-        };
-        exchange(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"menu-test","version":"1"}}}));
-        exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        let tools = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
-        let act = tools["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "act_on_element")
-            .unwrap();
-        assert_eq!(act["inputSchema"]["properties"]["real_input"]["type"], "boolean");
-        let call = |id, action, real| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"act_on_element","arguments":{"display_id":7,"window_id":8,"element":9,"action":action,"real_input":real}}});
-        let pending = exchange(call(3, "press", json!(true)));
-        assert_eq!(pending["result"]["isError"], true, "{pending}");
-        assert!(pending["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("No click was sent"));
-        let refused = exchange(call(4, "focus", json!(true)));
-        assert_eq!(refused["result"]["isError"], true, "{refused}");
-        let wrong = exchange(call(5, "press", json!("yes")));
-        assert_eq!(wrong["result"]["isError"], true, "{wrong}");
-        drop(input);
-        assert!(client.0.wait().unwrap().success());
-    })
-    .await
-    .unwrap();
-    let calls = server.await.unwrap();
-    let methods: Vec<_> = calls
-        .iter()
-        .map(|r| r["method"].as_str().unwrap())
-        .collect();
-    assert_eq!(methods, ["elementAction"]);
+            assert_err_text(&call(mcp, "press", json!(true)), "No click was sent");
+            assert_eq!(call(mcp, "focus", json!(true))["result"]["isError"], true);
+            assert_eq!(call(mcp, "press", json!("yes"))["result"]["isError"], true);
+        },
+    )
+    .await;
+    assert_eq!(methods(&calls), ["elementAction"]);
     assert_eq!(calls[0]["params"]["action"], "press");
     assert_eq!(calls[0]["params"]["realInput"], true);
 }

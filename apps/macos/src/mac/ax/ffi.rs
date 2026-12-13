@@ -5,26 +5,24 @@ use super::menus::MENU_NAMES;
 use super::tree::web_area;
 use super::window::window_element;
 use crate::model::WindowTarget;
+use agent_screen_model::sync::LockExt as _;
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 use std::ptr::NonNull;
 
 unsafe extern "C" {
-    /// _`AXUIElementGetWindow`, through the shim: the `CGWindowID` behind an AX window.
     fn SSAXWindowID(element: &AXUIElement, out: *mut u32) -> bool;
 }
 
 pub(crate) fn is_trusted() -> bool {
-    // SAFETY: `AXIsProcessTrusted` takes no arguments and only reads this process's accessibility
-    // grant.
+    // SAFETY: `AXIsProcessTrusted` takes no arguments and only reads this process's accessibility grant.
     unsafe { objc2_application_services::AXIsProcessTrusted() }
 }
 
 /// Wait at most 1 s for any app to answer, not the default 6 s. Set on
 /// the system-wide element, the timeout applies to every element.
 pub(crate) fn set_global_timeout() {
-    // SAFETY: `AXUIElementCreateSystemWide` returns an owned element, and setting its messaging
-    // timeout only stores the value on it.
+    // SAFETY: `AXUIElementCreateSystemWide` returns an owned element, and setting its messaging timeout only stores the value on it.
     unsafe { AXUIElement::new_system_wide().set_messaging_timeout(1.0) };
 }
 
@@ -43,11 +41,9 @@ pub(crate) fn focused_app_pid() -> Option<i32> {
 /// An app's root element. A busy or modal app would otherwise hold each call
 /// for 6 s.
 pub(crate) fn application(pid: i32) -> Element {
-    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without
-    // messaging the app.
+    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without messaging the app.
     let app = unsafe { AXUIElement::new_application(pid) };
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(1.0) };
     app
 }
@@ -55,14 +51,12 @@ pub(crate) fn application(pid: i32) -> Element {
 pub(crate) fn attribute(element: &AXUIElement, name: &str) -> Option<CFRetained<CFType>> {
     let name = CFString::from_str(name);
     let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX
-    // writes an owned CFType into it on success.
+    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
     let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
     if error != AXError::Success || value.is_null() {
         return None;
     }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which
-    // the `CFRetained` now releases.
+    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
     Some(unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) })
 }
 
@@ -79,8 +73,7 @@ pub(crate) fn try_element_attribute(
 ) -> Result<Option<Element>, AXError> {
     let name = CFString::from_str(name);
     let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX
-    // writes an owned CFType into it on success.
+    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
     let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
     if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
         || (error == AXError::Success && value.is_null())
@@ -90,8 +83,7 @@ pub(crate) fn try_element_attribute(
     if error != AXError::Success {
         return Err(error);
     }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which
-    // the `CFRetained` now releases.
+    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
     let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
     value
         .downcast::<AXUIElement>()
@@ -114,8 +106,7 @@ pub(crate) fn try_elements_attribute(
 ) -> Result<Vec<Element>, AXError> {
     let name = CFString::from_str(name);
     let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX
-    // writes an owned CFType into it on success.
+    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
     let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
     if error == AXError::NoValue || error == AXError::Success && value.is_null() {
         return Ok(Vec::new());
@@ -123,8 +114,7 @@ pub(crate) fn try_elements_attribute(
     if error != AXError::Success {
         return Err(error);
     }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which
-    // the `CFRetained` now releases.
+    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
     let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
     Ok(elements(&value))
 }
@@ -158,8 +148,7 @@ pub(super) fn try_string_attribute(
 ) -> Result<Option<String>, AXError> {
     let name = CFString::from_str(name);
     let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX
-    // writes an owned CFType into it on success.
+    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
     let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
     if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
         || (error == AXError::Success && value.is_null())
@@ -169,8 +158,7 @@ pub(super) fn try_string_attribute(
     if error != AXError::Success {
         return Err(error);
     }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which
-    // the `CFRetained` now releases.
+    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
     let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
     value
         .downcast_ref::<CFString>()
@@ -222,13 +210,11 @@ pub(crate) fn try_string_attribute_until(
         return StringRead::Unavailable;
     }
     let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX
-    // writes an owned CFType into it on success.
+    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
     let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
     if std::time::Instant::now() >= deadline {
         if error == AXError::Success && !value.is_null() {
-            // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there,
-            // which the `CFRetained` now releases.
+            // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
             let _ = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
         }
         return StringRead::Unavailable;
@@ -241,8 +227,7 @@ pub(crate) fn try_string_attribute_until(
     if error != AXError::Success {
         return StringRead::Unavailable;
     }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which
-    // the `CFRetained` now releases.
+    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
     let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
     match value.downcast_ref::<CFString>() {
         Some(s) => StringRead::Text(s.to_string()),
@@ -254,8 +239,7 @@ pub(crate) fn try_string_attribute_until(
 pub(crate) fn settable(element: &AXUIElement, name: &str) -> bool {
     let name = CFString::from_str(name);
     let mut settable: u8 = 0;
-    // SAFETY: `name` is a live CFString and `settable` a live local byte that AX writes a Boolean
-    // into.
+    // SAFETY: `name` is a live CFString and `settable` a live local byte that AX writes a Boolean into.
     let error = unsafe { element.is_attribute_settable(&name, NonNull::from(&mut settable)) };
     error == AXError::Success && settable != 0
 }
@@ -287,8 +271,7 @@ pub(super) fn set_computed_attribute_if<T: AsRef<CFType>>(
     let name = CFString::from_str(name);
     guarded(element, || {
         let value = compute()?;
-        // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone
-        // app only makes the request return an error.
+        // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app only makes the request return an error.
         Some(unsafe { element.set_attribute_value(&name, value.as_ref()) })
     })
     .succeeded()
@@ -321,8 +304,7 @@ pub(super) fn set_attribute_answer_if(
 
 pub(crate) fn window_id(element: &AXUIElement) -> Option<u32> {
     let mut id = 0u32;
-    // SAFETY: `element` is a live reference and `id` a live local; the shim writes a window id
-    // only when it returns true.
+    // SAFETY: `element` is a live reference and `id` a live local; the shim writes a window id only when it returns true.
     unsafe { SSAXWindowID(element, &raw mut id) }.then_some(id)
 }
 
@@ -342,9 +324,7 @@ pub(crate) fn ensure_web_tree(target: WindowTarget) {
 pub(super) fn ask_for_web_tree(pid: i32, window: &AXUIElement) {
     static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
     {
-        let mut asked = ASKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut asked = ASKED.locked();
         if asked.contains(&pid) {
             return;
         }
@@ -394,9 +374,7 @@ const WEB_TREE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 pub(super) fn publish_once(pid: i32) -> bool {
     // Known: whether it is a web app, and whether to ask it again.
     let known = {
-        let mut published = PUBLISHED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut published = PUBLISHED.locked();
         published.iter_mut().find(|(p, _)| *p == pid).map(|(_, p)| {
             let again = p.web
                 && !p.set
@@ -412,9 +390,7 @@ pub(super) fn publish_once(pid: i32) -> bool {
         Some((web, false)) => return web,
         Some((_, true)) => {
             if publish_web_tree(pid, REPUBLISH_TIMEOUT) {
-                let mut published = PUBLISHED
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut published = PUBLISHED.locked();
                 if let Some((_, p)) = published.iter_mut().find(|(p, _)| *p == pid) {
                     // Its page tree comes up from now.
                     p.set = true;
@@ -427,9 +403,7 @@ pub(super) fn publish_once(pid: i32) -> bool {
     }
     let set = publish_web_tree(pid, 1.0);
     let now = std::time::Instant::now();
-    let mut published = PUBLISHED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut published = PUBLISHED.locked();
     if let Some((_, p)) = published.iter().find(|(p, _)| *p == pid) {
         return p.web;
     }
@@ -461,9 +435,7 @@ fn chromium(bundle: &std::path::Path) -> bool {
 }
 
 pub(super) fn web_tree_ready(pid: i32) {
-    let mut published = PUBLISHED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut published = PUBLISHED.locked();
     if let Some((_, p)) = published.iter_mut().find(|(p, _)| *p == pid) {
         p.ready = true;
     }
@@ -472,9 +444,7 @@ pub(super) fn web_tree_ready(pid: i32) {
 /// Whether `pid` is a Chromium or Electron app whose page tree may not be
 /// up yet: asked for less than `WEB_TREE_WAIT` ago and not seen since.
 pub(super) fn web_tree_pending(pid: i32) -> bool {
-    let published = PUBLISHED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let published = PUBLISHED.locked();
     published
         .iter()
         .find(|(p, _)| *p == pid)
@@ -487,8 +457,7 @@ pub(super) fn web_tree_pending(pid: i32) -> bool {
 /// no `AXPress` either way (`diapress`, #222).
 fn publish_web_tree(pid: i32, timeout: f32) -> bool {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(timeout) };
     set_attribute(&app, "AXManualAccessibility", CFBoolean::new(true))
         || (crate::mac::app::bundle_of(pid).is_some_and(|b| crate::mac::app::handles_web(&b))
@@ -527,8 +496,7 @@ impl Budget {
         if left.is_zero() {
             return false;
         }
-        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores
-        // the value on it.
+        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { element.set_messaging_timeout(left.as_secs_f32().max(0.01)) };
         true
     }
@@ -555,12 +523,10 @@ pub(super) fn try_attribute(
 ) -> Result<Option<CFRetained<CFType>>, AXError> {
     let name = CFString::from_str(name);
     let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX
-    // writes an owned CFType into it on success.
+    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
     let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
     match error {
-        // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there,
-        // which the `CFRetained` now releases.
+        // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
         AXError::Success if !value.is_null() => Ok(Some(unsafe {
             CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut()))
         })),
@@ -660,8 +626,7 @@ pub(super) fn multiple_values_result(
         return Err(AXError::Failure);
     }
     let array: CFRetained<CFArray> =
-        // SAFETY: `raw` was checked non-null above, and AX wrote an owned (+1) CFArray there,
-        // which the `CFRetained` now releases.
+        // SAFETY: `raw` was checked non-null above, and AX wrote an owned (+1) CFArray there, which the `CFRetained` now releases.
         unsafe { CFRetained::from_raw(NonNull::new_unchecked(raw.cast_mut())) };
     // SAFETY: `CFArray<T>` is a typed view of the same object for every `T`, and AX array
     // attributes hold CFTypes; the view lives no longer than the array it borrows.

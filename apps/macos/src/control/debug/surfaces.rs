@@ -131,7 +131,6 @@ pub(super) async fn debug_show(
     Ok(json!({}))
 }
 
-/// The previews of the stage, a display's turn line and an action waiting for the user.
 fn on_stage_or_waiting(
     core: &Entity<Core>,
     connection: u64,
@@ -187,7 +186,33 @@ fn on_stage_or_waiting(
     Ok(None)
 }
 
-/// The Input Queue previews: requests that never run, only show.
+fn submit_preview(
+    core: &Entity<Core>,
+    connection: u64,
+    id: DisplayId,
+    (op, reason): (String, &str),
+    detach: bool,
+    cx: &mut AsyncApp,
+    build: impl FnOnce(&Core) -> Option<agent_screen_model::input_queue::Plan>,
+) -> Result<(), ControlError> {
+    core.update(cx, |c, cx| {
+        let owner = c
+            .input_queue
+            .owner(id, connection)
+            .map_err(ControlError::invalid)?;
+        let plan = build(c);
+        let request = c
+            .input_queue
+            .submit(owner, op, reason.into(), plan)
+            .map_err(ControlError::invalid)?;
+        if detach {
+            c.input_queue.detach(request);
+        }
+        cx.notify();
+        Ok(())
+    })
+}
+
 fn queue_previews(
     core: &Entity<Core>,
     connection: u64,
@@ -218,72 +243,6 @@ fn queue_previews(
         }
     }
     if surface == "input-queue-menu" {
-        preview_menu_item(core, connection, p, id, cx)?;
-    }
-    if matches!(surface, "input-queue-drags" | "input-queue-running") {
-        preview_drags(core, connection, p, id, cx)?;
-    }
-    // A click with `presses` (1 to 3, default 1) in `app`'s window
-    // `title` (default WeCom, Chats), on a chat list's row. Its
-    // call never waits, so it never runs, even allowed.
-    if surface == "input-queue-click" {
-        let presses = p.int("presses").unwrap_or(1);
-        core.update(cx, |c, cx| -> Result<(), ControlError> {
-            let owner = c
-                .input_queue
-                .owner(id, connection)
-                .map_err(ControlError::invalid)?;
-            let plan = preview_click(cg::display_bounds(id), presses, p, c.input_queue.now());
-            let request = c
-                .input_queue
-                .submit(
-                    owner,
-                    format!("preview-click:{id}"),
-                    "Preview a click that needs the real pointer".into(),
-                    Some(agent_screen_model::input_queue::Plan::Click(plan)),
-                )
-                .map_err(ControlError::invalid)?;
-            c.input_queue.detach(request);
-            cx.notify();
-            Ok(())
-        })?;
-    }
-    // Allow itself, through the shell, comes after this.
-    if matches!(surface, "input-queue" | "input-queue-approved") {
-        core.update(cx, |c, cx| -> Result<(), ControlError> {
-            let owner = c
-                .input_queue
-                .owner(id, connection)
-                .map_err(ControlError::invalid)?;
-            c.input_queue
-                .submit(
-                    owner,
-                    format!("preview:{id}"),
-                    "Preview a queued drag on this display".into(),
-                    None,
-                )
-                .map_err(ControlError::invalid)?;
-            cx.notify();
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-/// The card for a menu item an Electron app needs a real click for. Its
-/// call never waits, so the request never runs.
-fn preview_menu_item(
-    core: &Entity<Core>,
-    connection: u64,
-    p: &Args<'_>,
-    id: DisplayId,
-    cx: &mut AsyncApp,
-) -> Result<(), ControlError> {
-    core.update(cx, |c, cx| -> Result<(), ControlError> {
-        let owner = c
-            .input_queue
-            .owner(id, connection)
-            .map_err(ControlError::invalid)?;
         let item = agent_screen_model::input_queue::MenuItem {
             target: WindowTarget {
                 pid: 0,
@@ -293,26 +252,65 @@ fn preview_menu_item(
             app: p.string("app").unwrap_or_else(|| "Slack".into()),
             path: vec![(4, "Go".into()), (1, "Back".into())],
         };
-        let request = c
-            .input_queue
-            .submit(
-                owner,
+        submit_preview(
+            core,
+            connection,
+            id,
+            (
                 format!("preview-menu:{id}"),
-                "Preview a menu item that needs a real click".into(),
-                Some(agent_screen_model::input_queue::Plan::MenuItem(item)),
-            )
-            .map_err(ControlError::invalid)?;
-        c.input_queue.detach(request);
-        cx.notify();
-        Ok(())
-    })?;
+                "Preview a menu item that needs a real click",
+            ),
+            true,
+            cx,
+            |_| Some(agent_screen_model::input_queue::Plan::MenuItem(item)),
+        )?;
+    }
+    if matches!(surface, "input-queue-drags" | "input-queue-running") {
+        preview_drags(core, connection, p, id, cx)?;
+    }
+    // A click with `presses` (1 to 3, default 1) in `app`'s window
+    // `title` (default WeCom, Chats), on a chat list's row. Its
+    // call never waits, so it never runs, even allowed.
+    if surface == "input-queue-click" {
+        let presses = p.int("presses").unwrap_or(1);
+        submit_preview(
+            core,
+            connection,
+            id,
+            (
+                format!("preview-click:{id}"),
+                "Preview a click that needs the real pointer",
+            ),
+            true,
+            cx,
+            |c| {
+                Some(agent_screen_model::input_queue::Plan::Click(preview_click(
+                    cg::display_bounds(id),
+                    presses,
+                    p,
+                    c.input_queue.now(),
+                )))
+            },
+        )?;
+    }
+    // Allow itself, through the shell, comes after this.
+    if matches!(surface, "input-queue" | "input-queue-approved") {
+        submit_preview(
+            core,
+            connection,
+            id,
+            (
+                format!("preview:{id}"),
+                "Preview a queued drag on this display",
+            ),
+            false,
+            cx,
+            |_| None,
+        )?;
+    }
     Ok(())
 }
 
-/// Drags across a board on the display, `count` of them (1 to 3, default
-/// 3): one request, whose call never waits, so it never runs, even
-/// allowed, and the rest shown after it, then a click with `presses` when
-/// given. `input-queue-running` allows it and shows the second as running.
 fn preview_drags(
     core: &Entity<Core>,
     connection: u64,
@@ -389,7 +387,6 @@ fn preview_drags(
     Ok(())
 }
 
-/// Settings panes and what a click in them changes, without opening Settings.
 fn settings_surfaces(
     core: &Entity<Core>,
     id: DisplayId,
@@ -502,7 +499,6 @@ fn settings_surfaces(
     Ok(None)
 }
 
-/// A Window Request or real input waiting for the user, and its buttons.
 fn waiting_surfaces(
     core: &Entity<Core>,
     p: &Args<'_>,
@@ -580,7 +576,6 @@ fn waiting_surfaces(
     Ok(None)
 }
 
-/// The card of a Window Request for no real window.
 async fn window_request_card(
     core: &Entity<Core>,
     p: &Args<'_>,
@@ -629,7 +624,6 @@ async fn window_request_card(
     Ok(None)
 }
 
-/// The change a Settings click makes to the Autonomy Mode, as the user would.
 fn apply_autonomy(
     shell: &mut crate::ui::shell::Shell,
     change: AutonomyChange,

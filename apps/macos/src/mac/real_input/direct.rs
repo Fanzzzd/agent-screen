@@ -2,15 +2,15 @@ use super::buttons::{LEFT, OTHER, RIGHT};
 
 use super::restore::cursor_location;
 use super::{
-    AFTER_RELEASE, DragPhase, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_INPUT, STEP_GAP,
-    TAG, inputs_busy, secure_blocked, touched,
+    AFTER_RELEASE, DragPhase, HOVER, Outcome, PRESS_HOLD, Poster, Release, STEP_GAP, TAG,
+    begin_poster, begin_session, secure_blocked, touched,
 };
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
-    CGEventType, CGMouseButton, CGScrollEventUnit,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventTapLocation, CGEventType,
+    CGMouseButton, CGScrollEventUnit,
 };
 use std::thread;
 use std::time::Duration;
@@ -28,6 +28,32 @@ impl Drop for ReleaseKey {
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&self.event));
         }
     }
+}
+
+fn press_chord(
+    source: &CGEventSource,
+    chord: crate::keychord::KeyChord,
+    started: bool,
+) -> Result<ReleaseKey, Outcome> {
+    let flags = crate::mac::input::flags(chord.modifiers);
+    let make = |down, err| {
+        let Some(event) = CGEvent::new_keyboard_event(Some(source), chord.code, down) else {
+            return Err(Outcome::fail(started, err));
+        };
+        CGEvent::set_flags(Some(&event), flags);
+        CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, TAG);
+        Ok(event)
+    };
+    let up = make(false, "the release key event could not be created")?;
+    let mut release = ReleaseKey {
+        event: up,
+        pressed: false,
+    };
+    let down = make(true, "the key event could not be created")?;
+    crate::mac::ime::note_posted();
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down));
+    release.pressed = true;
+    Ok(release)
 }
 
 pub(super) fn direct_button(
@@ -67,18 +93,9 @@ pub(crate) fn direct_click(
     flags: CGEventFlags,
     go: impl Fn() -> bool,
 ) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
-    };
-    let poster = Poster {
-        source: Some(source),
-        flags,
+    let (_session, poster) = match begin_poster(flags) {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     let allowed = || go() && !touched() && !secure_blocked();
     if !allowed() {
@@ -89,17 +106,8 @@ pub(crate) fn direct_click(
     let mut pressed = false;
     for event in click.events() {
         if !allowed() {
-            let why = if touched() {
-                "the user moved the mouse or pressed a key"
-            } else {
-                "the approval ended"
-            };
             drop(release.take());
-            return if pressed {
-                Outcome::Stopped(why)
-            } else {
-                Outcome::Refused(why)
-            };
+            return Outcome::interrupted(pressed);
         }
         match event {
             Event::Move => {
@@ -110,12 +118,10 @@ pub(crate) fn direct_click(
             }
             Event::Down(state) => {
                 let Some(event) = poster.mouse(up, at, button, state) else {
-                    let why = "the release event could not be created before pressing";
-                    return if pressed {
-                        Outcome::Stopped(why)
-                    } else {
-                        Outcome::Refused(why)
-                    };
+                    return Outcome::fail(
+                        pressed,
+                        "the release event could not be created before pressing",
+                    );
                 };
                 let held = release.insert(Release {
                     event,
@@ -124,11 +130,7 @@ pub(crate) fn direct_click(
                     button: bit,
                 });
                 if !Poster::send(poster.mouse(down, at, button, state)) {
-                    return if pressed {
-                        Outcome::Stopped("the press could not be created")
-                    } else {
-                        Outcome::Refused("the press could not be created")
-                    };
+                    return Outcome::fail(pressed, "the press could not be created");
                 }
                 held.pressed = true;
                 pressed = true;
@@ -145,18 +147,9 @@ pub(crate) fn direct_click(
 
 /// Direct pointer move to global point `at` on a physical User Display.
 pub(crate) fn direct_move(at: (f64, f64), flags: CGEventFlags, go: impl Fn() -> bool) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
-    };
-    let poster = Poster {
-        source: Some(source),
-        flags,
+    let (_session, poster) = match begin_poster(flags) {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     if !(go() && !touched() && !secure_blocked()) {
         return Outcome::Refused("the approval ended before the move");
@@ -188,18 +181,9 @@ pub(crate) fn direct_drag(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     verify_safe_release: impl Fn((f64, f64)) -> bool,
 ) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
-    };
-    let poster = Poster {
-        source: Some(source),
-        flags,
+    let (_session, poster) = match begin_poster(flags) {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     let allowed =
         |pt: (f64, f64), phase: DragPhase| go_at(pt, phase) && !touched() && !secure_blocked();
@@ -304,14 +288,9 @@ pub(crate) fn direct_scroll(
     flags: CGEventFlags,
     go: impl Fn() -> bool,
 ) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
+    let (_session, source) = match begin_session() {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     let poster = Poster {
         source: Some(source.clone()),
@@ -354,14 +333,9 @@ pub(crate) fn direct_scroll(
 /// Direct Unicode text typing into whatever currently has focus on the
 /// user's screen.
 pub(crate) fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
+    let (_session, source) = match begin_session() {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     let allowed = || go() && !touched() && !secure_blocked();
     if !allowed() {
@@ -370,16 +344,7 @@ pub(crate) fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
     let mut sent = 0usize;
     for ch in text.chars() {
         if !allowed() {
-            let why = if touched() {
-                "the user moved the mouse or pressed a key"
-            } else {
-                "the approval ended"
-            };
-            return if sent > 0 {
-                Outcome::Stopped(why)
-            } else {
-                Outcome::Refused(why)
-            };
+            return Outcome::interrupted(sent > 0);
         }
         let special = match ch {
             '\n' | '\r' => Some(36u16),
@@ -396,8 +361,7 @@ pub(crate) fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
             };
             CGEvent::set_flags(Some(&event), CGEventFlags::empty());
             if special.is_none() {
-                // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code
-                // units, which CoreGraphics copies into the event before returning.
+                // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code units, which CoreGraphics copies into the event before returning.
                 unsafe {
                     CGEvent::keyboard_set_unicode_string(
                         Some(&event),
@@ -420,58 +384,22 @@ pub(crate) fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
 /// Direct key chord sequence into whatever currently has focus on the user's
 /// screen.
 pub(crate) fn direct_key(chords: &[crate::keychord::KeyChord], go: impl Fn() -> bool) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
+    let (_session, source) = match begin_session() {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     let allowed = || go() && !touched() && !secure_blocked();
     if !allowed() {
         return Outcome::Refused("the approval ended before the key press");
     }
-    for (sent, chord) in chords.iter().enumerate() {
+    for (sent, &chord) in chords.iter().enumerate() {
         if !allowed() {
-            let why = if touched() {
-                "the user moved the mouse or pressed a key"
-            } else {
-                "the approval ended"
-            };
-            return if sent > 0 {
-                Outcome::Stopped(why)
-            } else {
-                Outcome::Refused(why)
-            };
+            return Outcome::interrupted(sent > 0);
         }
-        let flags = crate::mac::input::flags(chord.modifiers);
-        let Some(up_event) = CGEvent::new_keyboard_event(Some(&source), chord.code, false) else {
-            return if sent > 0 {
-                Outcome::Stopped("the release key event could not be created")
-            } else {
-                Outcome::Refused("the release key event could not be created")
-            };
+        let release = match press_chord(&source, chord, sent > 0) {
+            Ok(release) => release,
+            Err(out) => return out,
         };
-        CGEvent::set_flags(Some(&up_event), flags);
-        CGEvent::set_integer_value_field(Some(&up_event), CGEventField::EventSourceUserData, TAG);
-        let mut release = ReleaseKey {
-            event: up_event,
-            pressed: false,
-        };
-        let Some(down_event) = CGEvent::new_keyboard_event(Some(&source), chord.code, true) else {
-            return if sent > 0 {
-                Outcome::Stopped("the key event could not be created")
-            } else {
-                Outcome::Refused("the key event could not be created")
-            };
-        };
-        CGEvent::set_flags(Some(&down_event), flags);
-        CGEvent::set_integer_value_field(Some(&down_event), CGEventField::EventSourceUserData, TAG);
-        crate::mac::ime::note_posted();
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down_event));
-        release.pressed = true;
         thread::sleep(Duration::from_millis(12));
         drop(release);
         thread::sleep(Duration::from_millis(12));
@@ -486,37 +414,18 @@ pub(crate) fn direct_hold_key(
     duration_ms: u64,
     go: impl Fn() -> bool,
 ) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
+    let (_session, source) = match begin_session() {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     let allowed = || go() && !touched() && !secure_blocked();
     if !allowed() {
         return Outcome::Refused("the approval ended before the key hold");
     }
-    let flags = crate::mac::input::flags(chord.modifiers);
-    let Some(up_event) = CGEvent::new_keyboard_event(Some(&source), chord.code, false) else {
-        return Outcome::Refused("the release key event could not be created");
+    let release = match press_chord(&source, chord, false) {
+        Ok(release) => release,
+        Err(out) => return out,
     };
-    CGEvent::set_flags(Some(&up_event), flags);
-    CGEvent::set_integer_value_field(Some(&up_event), CGEventField::EventSourceUserData, TAG);
-    let mut release = ReleaseKey {
-        event: up_event,
-        pressed: false,
-    };
-    let Some(down_event) = CGEvent::new_keyboard_event(Some(&source), chord.code, true) else {
-        return Outcome::Refused("the key event could not be created");
-    };
-    CGEvent::set_flags(Some(&down_event), flags);
-    CGEvent::set_integer_value_field(Some(&down_event), CGEventField::EventSourceUserData, TAG);
-    crate::mac::ime::note_posted();
-    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&down_event));
-    release.pressed = true;
     let deadline = std::time::Instant::now()
         + Duration::from_millis(duration_ms.min(agent_screen_model::direct_input::MAX_HOLD_MS));
     let mut stopped = None;

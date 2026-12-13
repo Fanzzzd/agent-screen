@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, f64_from_u64, instance, json, put_back_autonomy, run, set_autonomy_file,
+    Control, check, e2e_only_main, f64_from_u64, json, put_back_autonomy, run, set_autonomy_file,
     sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::Result;
@@ -52,27 +52,25 @@ fn serials(adb: &str) -> Vec<String> {
 }
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let Some(adb) = adb() else {
-        skip("adb isn't installed");
-    };
-    let serials = serials(&adb);
-    if serials.is_empty() {
-        skip("no Android phone or emulator is connected");
-    }
-    run(|| {
-        stop_test_app();
-        let before = set_autonomy_file(&json!({
-            "mode": "ask", "protected": [],
-        }))?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")])
-            .and_then(|()| serials.iter().try_for_each(|s| test(&adb, s)));
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+    e2e_only_main(|| {
+        let Some(adb) = adb() else {
+            skip("adb isn't installed");
+        };
+        let serials = serials(&adb);
+        if serials.is_empty() {
+            skip("no Android phone or emulator is connected");
+        }
+        run(|| {
+            stop_test_app();
+            let before = set_autonomy_file(&json!({
+                "mode": "ask", "protected": [],
+            }))?;
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")])
+                .and_then(|()| serials.iter().try_for_each(|s| test(&adb, s)));
+            stop_test_app();
+            put_back_autonomy(before);
+            result
+        })
     })
 }
 

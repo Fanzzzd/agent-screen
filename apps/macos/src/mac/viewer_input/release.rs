@@ -6,6 +6,7 @@ use crate::mac::click_diagnostics::Click;
 use crate::mac::input::{Button, Forwarder};
 use crate::mac::native::Native;
 use crate::mac::{cg, native};
+use agent_screen_model::sync::LockExt as _;
 use objc2_app_kit::{NSEvent, NSEventType};
 use objc2_core_graphics::CGEventFlags;
 use std::collections::VecDeque;
@@ -431,10 +432,7 @@ fn release_lost_press_inner(
 ) {
     let outcome = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
-            let current = PRIVATE_GATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .epoch;
+            let current = PRIVATE_GATE.locked().epoch;
             if current != epoch {
                 return Ok(None);
             }

@@ -93,15 +93,12 @@ pub(in crate::control::agent) async fn place_window_action(
     }
 }
 
-/// What the user's word and the agent's patience say about a window that is
-/// not the agent's yet.
 struct Consent {
     words: Option<String>,
     timeout: Option<f64>,
     intent: window_turn::Intent,
 }
 
-/// One `place_window` call.
 struct Place<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -137,7 +134,6 @@ impl Place<'_> {
         frame_window(self.core, self.id, self.initial, target, self.asked, cx).await
     }
 
-    /// Like `framed`, for a window that came with a reply of its own.
     async fn framed_into(
         &self,
         mut reply: Placed,
@@ -149,8 +145,6 @@ impl Place<'_> {
         Ok(reply)
     }
 
-    /// A window already on the display only takes its new frame; its own
-    /// window out of sight comes back first.
     async fn own_window(&mut self, cx: &mut AsyncApp) -> Result<Option<Placed>, ControlError> {
         let (id, Some(wanted)) = (self.id, self.wanted) else {
             return Ok(None);
@@ -391,8 +385,6 @@ impl Place<'_> {
         })
     }
 
-    /// No window of the agent's, no stray: another session's, the user's,
-    /// one put away, or none at all.
     async fn ask_for_other(&mut self, consent: &Consent, cx: &mut AsyncApp) -> Reply {
         // Any other window is the user's until they hand it over.
         let mut candidates = self.candidates(cx).await;
@@ -498,9 +490,6 @@ impl Place<'_> {
         Err(ControlError::not_found(message))
     }
 
-    /// One of the user's windows goes to the agent: a grant the user gave
-    /// takes the first window it covers, the Autonomy Mode decides, and else
-    /// the user is asked for the front one.
     async fn hand_over_one(
         &self,
         candidates: Vec<(windows::Window, Option<String>)>,
@@ -560,8 +549,6 @@ impl Place<'_> {
         }
     }
 
-    /// The window goes over by the user's word, a grant, or their answer on
-    /// a card.
     async fn handed_over(
         &self,
         theirs: windows::Window,
@@ -657,8 +644,6 @@ impl Place<'_> {
         }
     }
 
-    /// A window this display recorded before keeps that record if it can't
-    /// be placed: it stays a stray either way.
     async fn place_stray(&self, window: windows::Window, cx: &mut AsyncApp) -> Reply {
         let (core, id, initial) = (self.core, self.id, self.initial);
         self.ensure_same_live(cx)?;
@@ -745,7 +730,6 @@ impl Place<'_> {
         Ok((None, serial))
     }
 
-    /// The error for a stray that could not be placed, with its claim undone.
     async fn undo_failed_place(
         &self,
         target: WindowTarget,
@@ -780,7 +764,6 @@ impl Place<'_> {
     }
 }
 
-/// How a window the user's hand gave over comes back to `place_window`.
 enum Handed {
     /// Still to be given its frame.
     Window(Placed),
@@ -788,7 +771,6 @@ enum Handed {
     Final(Placed),
 }
 
-/// What the Autonomy Mode left to the user's card for a window.
 #[derive(Default)]
 struct Asking {
     note: Option<crate::autonomy::CardNote>,

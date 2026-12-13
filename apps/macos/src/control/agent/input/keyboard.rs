@@ -190,7 +190,6 @@ pub(in crate::control::agent) async fn key_action(
     Ok(Arm::Finish(pressed))
 }
 
-/// A key press on a User Display waits in the Input Queue for the user.
 async fn queue_user_keys(
     core: &Entity<Core>,
     connection: u64,
@@ -234,7 +233,6 @@ async fn queue_user_keys(
     ))
 }
 
-/// One `key` call's keys, pressed one by one on a background app.
 struct KeyRun<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -244,8 +242,6 @@ struct KeyRun<'a> {
 }
 
 impl KeyRun<'_> {
-    /// An error `pressed` keys in: what went out is said, so a retry
-    /// presses only the rest.
     fn partial(&self, pressed: usize, e: ControlError) -> ControlError {
         match pressed {
             0 => e,
@@ -256,8 +252,6 @@ impl KeyRun<'_> {
         }
     }
 
-    /// Presses the `pressed`th chord. Some(changed): it went beside the
-    /// user's window and reports whether anything changed.
     async fn press(
         &self,
         pressed: usize,
@@ -323,7 +317,6 @@ impl KeyRun<'_> {
         }
     }
 
-    /// Cmd+A through accessibility. True: it selected, so no key goes out.
     async fn select_all(&self, cx: &mut AsyncApp) -> Result<bool, ControlError> {
         let (id, forwarder) = (self.id, self.forwarder);
         if forwarder.agent_stopped() {

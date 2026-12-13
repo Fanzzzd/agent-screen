@@ -9,7 +9,6 @@ pub mod host;
 pub mod install;
 pub mod ledger;
 pub mod line;
-mod lock;
 pub mod pipe;
 pub mod process;
 pub mod report;

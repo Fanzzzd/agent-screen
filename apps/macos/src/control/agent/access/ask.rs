@@ -137,7 +137,6 @@ async fn after_hand_over(
 
 type Initial = Option<(crate::model::DisplayKind, u64)>;
 
-/// A Window Request in progress: what stays fixed while its card is up.
 struct Ask<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -153,7 +152,6 @@ struct Ask<'a> {
     live_held: bool,
 }
 
-/// The window's app and the user's hands, as one read off the main thread.
 #[derive(Clone)]
 struct Reading {
     bundle: Option<String>,
@@ -181,7 +179,6 @@ enum WaitEvent {
     Timeout,
 }
 
-/// What the card does after the mode or the user's activity changed.
 enum Wake {
     /// The request ends here with this answer.
     Early(Asked),
@@ -191,14 +188,11 @@ enum Wake {
     Unchanged,
 }
 
-/// How the wait on the card ended.
 enum Waited {
     Resolved(Resolution),
     Early(Asked),
 }
 
-/// Re-evaluates mode and `unrestricted` in the same update that withdraws
-/// the card.
 enum WakeAction {
     Go,
     WaitInAuto,
@@ -206,7 +200,6 @@ enum WakeAction {
 }
 
 impl Ask<'_> {
-    /// Seconds left of the request's own timeout, at least one.
     fn remaining(&self) -> f64 {
         self.until
             .saturating_duration_since(Instant::now())
@@ -269,14 +262,12 @@ impl Ask<'_> {
         }
     }
 
-    /// The hands as they are now: `unrestricted` is re-read.
     fn live_hands(reading: &Reading) -> agent_screen_model::user_activity::Hands {
         let mut hands = reading.hands;
         hands.unrestricted = crate::autonomy::unrestricted();
         hands
     }
 
-    /// Withdraw this display's own card of `request`; whether it was.
     fn withdraw(
         &self,
         c: &mut Core,
@@ -293,7 +284,6 @@ impl Ask<'_> {
         withdrew
     }
 
-    /// Opens the card, or says the mode already settles the request.
     fn open(
         &self,
         c: &mut Core,
@@ -356,8 +346,6 @@ impl Ask<'_> {
         Ok(Open::Card(request, answer, watch, watch_unlock))
     }
 
-    /// Waits for the user's answer, the timeout, or a change of mode that
-    /// settles the request without them.
     async fn wait(
         &self,
         cx: &mut AsyncApp,
@@ -430,8 +418,6 @@ impl Ask<'_> {
         }
     }
 
-    /// The mode changed or the screen may have unlocked: does the card
-    /// still stand?
     async fn on_wake(
         &self,
         cx: &mut AsyncApp,
@@ -527,8 +513,6 @@ impl Ask<'_> {
         WakeAction::KeepCard(still_ours && still_locked)
     }
 
-    /// Records the user's Keep for the window, unless a newer request
-    /// replaced this one.
     fn keep(&self, cx: &mut AsyncApp) {
         self.core.update(cx, |c, _| {
             if c.is_current_window_request(self.id, self.seq) {
@@ -537,8 +521,6 @@ impl Ask<'_> {
         });
     }
 
-    /// What the answer means: `Some` ends the request, `None` goes on to
-    /// wait for the handover to land.
     async fn after_resolution(
         &self,
         resolution: Resolution,
@@ -606,8 +588,6 @@ impl Ask<'_> {
         }
     }
 
-    /// The Handover moves the window off the main thread; wait until it is
-    /// on the display.
     async fn await_handover(&self, cx: &mut AsyncApp) -> Result<Asked, ControlError> {
         let (id, target, app) = (self.id, self.target, &self.app);
         for _ in 0..30 {

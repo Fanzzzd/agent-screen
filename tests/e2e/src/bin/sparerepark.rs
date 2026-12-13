@@ -15,17 +15,12 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, e2e_eprintln, e2e_println, instance, json, run, sh, sleep_ms, start_test_app,
-    stop_test_app, tool,
+    Control, check, e2e_println, json, run_e2e, sh, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test();
         // Quitting releases the spare, wherever it is.

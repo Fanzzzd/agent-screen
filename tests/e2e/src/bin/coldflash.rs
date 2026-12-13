@@ -12,8 +12,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, env_usize, json, out, quit_profile, run, running_headed, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, e2e_println, env_usize, json, out, quit_profile, run, running_headed, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -56,7 +56,7 @@ fn test() -> Result<()> {
         );
         match launched {
             Ok(l) if l["window"]["windowId"].is_u64() => placed += 1,
-            other => agent_screen_tests::e2e_println!("run {run}: no window: {other:?}"),
+            other => e2e_println!("run {run}: no window: {other:?}"),
         }
         quit_profile(&profile());
         sleep_ms(500);

@@ -225,7 +225,6 @@ pub(super) async fn window_access(
     Ok(status)
 }
 
-/// The parsed `window_access` request.
 struct AccessAsk<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -246,7 +245,6 @@ impl AccessAsk<'_> {
         })
     }
 
-    /// Grant access to some apps or all of them.
     async fn grant(&self, cx: &mut AsyncApp) -> Result<Map<String, Value>, ControlError> {
         let Self {
             core,
@@ -307,7 +305,6 @@ impl AccessAsk<'_> {
         Ok(extra)
     }
 
-    /// Revoke access to some apps or all of them.
     async fn revoke(&self, cx: &mut AsyncApp) -> Result<Map<String, Value>, ControlError> {
         let Self {
             core,
@@ -356,7 +353,6 @@ impl AccessAsk<'_> {
         Ok(extra)
     }
 
-    /// Return windows handed over to this display.
     async fn give_back(&self, cx: &mut AsyncApp) -> Result<Map<String, Value>, ControlError> {
         let Self {
             core, id, p, all, ..

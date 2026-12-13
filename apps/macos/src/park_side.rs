@@ -68,7 +68,6 @@ pub(crate) fn recommended_in(diagnoses: &[Diagnosis]) -> Option<Side> {
     agent_screen_model::uc::recommended_side(diagnoses)
 }
 
-/// The made-up peer of a test build on the e2e instance.
 #[derive(Clone, Copy)]
 enum TestPeer {
     Absent,
@@ -84,8 +83,6 @@ impl TestPeer {
     }
 }
 
-/// The test peer the environment names, if this is a test build on the e2e
-/// instance.
 fn test_peer() -> Option<TestPeer> {
     if !cfg!(debug_assertions) || agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e") {
         return None;

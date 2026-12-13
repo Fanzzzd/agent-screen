@@ -1,8 +1,12 @@
+use crate::LockExt as _;
 use crate::input::{Outcome, RUNNING, YOU_ACTED, finish_sign, open_sign, script_name};
 use crate::screen::{finish_sighting, start_sighting};
-use crate::{bundle_debug, manifest, prebuild_tools, sign_step};
+use crate::{
+    bundle_debug, instance, manifest, out, prebuild_tools, sign_step, start_test_app, stop_test_app,
+};
 use anyhow::{Context, Result};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -61,8 +65,7 @@ pub(super) static FIRST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::M
 
 fn note_failure(label: &str) {
     FIRST_FAILURE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .locked()
         .get_or_insert_with(|| label.to_string());
 }
 
@@ -185,10 +188,7 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
         }
     }
     finish_sighting();
-    if let Some(at) = *YOU_ACTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
+    if let Some(at) = *YOU_ACTED.locked() {
         e2e_println!(
             "note: you used the mouse or keyboard {at} s into the run; a failure may come from that"
         );
@@ -203,4 +203,82 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
         finish_sign(Outcome::Passed);
         ExitCode::SUCCESS
     }
+}
+
+/// Require `AGENTSCREEN_INSTANCE` to be set before running `body`.
+pub fn e2e_main(body: impl FnOnce() -> ExitCode) -> ExitCode {
+    if instance().is_none() {
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        return ExitCode::FAILURE;
+    }
+    body()
+}
+
+/// Require `AGENTSCREEN_INSTANCE=e2e` before running `body`.
+pub fn e2e_only_main(body: impl FnOnce() -> ExitCode) -> ExitCode {
+    if instance().as_deref() != Some("e2e") {
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        return ExitCode::FAILURE;
+    }
+    body()
+}
+
+/// Require `AGENTSCREEN_INSTANCE` to be set, printing the reminder and
+/// returning `ExitCode::FAILURE` otherwise.
+pub fn run_e2e(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    e2e_main(|| run(body))
+}
+
+/// Require `AGENTSCREEN_INSTANCE=e2e` specifically, then run `body`.
+pub fn run_e2e_only(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    e2e_only_main(|| run(body))
+}
+
+/// Start the test app with `env`, run `body`, and stop the test app afterwards.
+pub fn with_test_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> Result<()> {
+    start_test_app(env)?;
+    let result = body();
+    stop_test_app();
+    result
+}
+
+/// Start the test app with `env`, run `body` under `run`, and stop the app.
+pub fn run_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run(|| with_test_app(env, body))
+}
+
+/// Start the English test app under `run` and stop it afterwards.
+pub fn run_en(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_app(&[("AGENTSCREEN_LANG", "en")], body)
+}
+
+/// Require `AGENTSCREEN_INSTANCE`, start the test app with `env`, run `body`, and stop it.
+pub fn run_e2e_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_e2e(|| with_test_app(env, body))
+}
+
+/// Require `AGENTSCREEN_INSTANCE`, start the English test app, run `body`, and stop it.
+pub fn run_e2e_en(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_e2e_app(&[("AGENTSCREEN_LANG", "en")], body)
+}
+
+/// Require `AGENTSCREEN_INSTANCE=e2e`, start the test app with `env`, run `body`, and stop it.
+pub fn run_e2e_only_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_e2e_only(|| with_test_app(env, body))
+}
+
+/// Require `AGENTSCREEN_INSTANCE=e2e`, start the English test app, run `body`, and stop it.
+pub fn run_e2e_only_en(body: impl FnOnce() -> Result<()>) -> ExitCode {
+    run_e2e_only_app(&[("AGENTSCREEN_LANG", "en")], body)
+}
+
+/// Resolve `E2E_ELECTRON` or `target/e2e/Electron.app`, skipping the test if absent.
+pub fn require_electron() -> PathBuf {
+    let electron = std::env::var("E2E_ELECTRON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| out().join("Electron.app"));
+    if !electron.exists() {
+        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
+    }
+    electron
 }

@@ -13,12 +13,10 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Tap(pub(super) CFRetained<CFMachPort>);
 
-// SAFETY: a mach port is a kernel object, and enabling or disabling a tap
-// works from any thread.
+// SAFETY: a mach port is a kernel object, and enabling or disabling a tap works from any thread.
 unsafe impl Send for Tap {}
 
-// SAFETY: see `Send`; the port is only enabled, disabled or queried through
-// thread-safe CoreGraphics calls.
+// SAFETY: see `Send`; the port is only enabled, disabled or queried through thread-safe CoreGraphics calls.
 unsafe impl Sync for Tap {}
 
 /// Made at the first hold that can make it: a refused tap is tried again
@@ -34,7 +32,6 @@ pub(super) fn tap_still_enabled() -> bool {
 /// thread starting beside it (#342).
 static INSTALLING: crate::try_once::InFlight<Tap> = crate::try_once::InFlight::new();
 
-/// Whether a failed install was already logged.
 static SAID: AtomicBool = AtomicBool::new(false);
 
 /// The tap, on a thread of its own, disabled until a hold starts.
@@ -61,9 +58,8 @@ pub(super) fn install() -> Option<Tap> {
         std::thread::Builder::new()
             .name("armed-hold".into())
             .spawn(move || {
-                // SAFETY: `seen` has the callback signature `CGEventTapCallBack`
-                // wants and only reads the event it is handed. The user-info
-                // pointer is null because `seen` ignores it.
+                // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and only reads the event it is
+                // handed. The user-info pointer is null because `seen` ignores it.
                 let tap = unsafe {
                     CGEvent::tap_create(
                         CGEventTapLocation::HIDEventTap,
@@ -85,8 +81,7 @@ pub(super) fn install() -> Option<Tap> {
                     ready.made(None);
                     return;
                 };
-                // SAFETY: `kCFRunLoopCommonModes` is a process-lifetime CoreFoundation
-                // constant, only read here.
+                // SAFETY: `kCFRunLoopCommonModes` is a process-lifetime CoreFoundation constant, only read here.
                 run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
                 CGEvent::tap_enable(&tap, false);
                 ready.made(Some(Tap(tap)));
@@ -208,8 +203,7 @@ pub(super) unsafe extern "C-unwind" fn seen(
         }
         return event.as_ptr();
     }
-    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that
-    // stays alive and unaliased for the duration of the callback.
+    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that stays alive and unaliased for the duration of the callback.
     let cg = unsafe { event.as_ref() };
     if handle_seen_with(kind, cg, crate::mac::real_input::held_user_buttons) {
         std::ptr::null_mut()
@@ -353,10 +347,6 @@ pub(super) fn handle_seen_with(
     }
 }
 
-/// Queue a copy of `cg` behind what `held` already buffers, as one the user
-/// sent before (`post_expiry` false) or after the hold's limit. A release or
-/// modifier change always queues, so it can't pass a held press; other
-/// events queue only while there is room. False when nothing was queued.
 fn queue_copy(
     held: &mut Vec<Queued>,
     input: Kind,
@@ -444,8 +434,6 @@ fn seen_draining(
     false
 }
 
-/// A tap event while armed past the hold's limit, or with the tap failed:
-/// whether it is swallowed.
 fn seen_armed_past_limit(
     borrow: bool,
     held: &mut Vec<Queued>,

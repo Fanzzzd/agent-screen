@@ -11,8 +11,7 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Rect, capture, check, e2e_eprintln, instance, json, open_stage, probe, run, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, Rect, capture, check, json, open_stage, probe, run_e2e_en, sleep_ms,
 };
 use anyhow::{Context, Result};
 
@@ -20,16 +19,7 @@ use anyhow::{Context, Result};
 const SAME: i64 = 12;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 /// Unit number of every online display.

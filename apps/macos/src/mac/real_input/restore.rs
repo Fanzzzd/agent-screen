@@ -1,6 +1,7 @@
 use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::CGEvent;
 use std::sync::atomic::Ordering;
@@ -31,8 +32,7 @@ pub(crate) fn save() -> Saved {
     let window = theirs.and_then(crate::mac::ax::focused_window_id);
     let main = theirs.and_then(|pid| {
         let app = crate::mac::ax::application(pid);
-        // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain
-        // float; the call only configures this element's messaging timeout.
+        // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain float; the call only configures this element's messaging timeout.
         unsafe { app.set_messaging_timeout(0.1) };
         crate::mac::ax::window_id(&*crate::mac::ax::element_attribute(&app, "AXMainWindow")?)
     });
@@ -119,8 +119,7 @@ fn restore_with(saved: Saved, touched: fn() -> bool) {
     if touched() {
         return;
     }
-    // SAFETY: both calls take plain values and only move and reattach the cursor,
-    // as the loan's end must (ADR 0025).
+    // SAFETY: both calls take plain values and only move and reattach the cursor, as the loan's end must (ADR 0025).
     unsafe {
         CGWarpMouseCursorPosition(CGPoint::new(saved.pointer.0, saved.pointer.1));
         CGAssociateMouseAndMouseCursorPosition(true);
@@ -180,8 +179,7 @@ fn already_forward(target: WindowTarget) -> bool {
         return false;
     }
     let app = crate::mac::ax::application(target.pid);
-    // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain
-    // float; the call only configures this element's messaging timeout.
+    // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain float; the call only configures this element's messaging timeout.
     unsafe { app.set_messaging_timeout(0.1) };
     let Some(main_id) = crate::mac::ax::element_attribute(&app, "AXMainWindow")
         .and_then(|w| crate::mac::ax::window_id(&w))
@@ -198,8 +196,7 @@ fn write_main(target: WindowTarget) {
     let key = objc2_core_foundation::CFString::from_static_str("AXMain");
     let yes = objc2_core_foundation::CFBoolean::new(true);
     if let Some(window) = crate::mac::ax::host_window_element(target) {
-        // SAFETY: `window` is a live AXUIElement, and the key and value are live
-        // CoreFoundation objects borrowed for the call.
+        // SAFETY: `window` is a live AXUIElement, and the key and value are live CoreFoundation objects borrowed for the call.
         unsafe { window.set_attribute_value(&key, yes) };
     }
 }
@@ -208,8 +205,7 @@ fn write_front(pid: i32) {
     crate::mac::catch::note_ours(pid);
     let key = objc2_core_foundation::CFString::from_static_str("AXFrontmost");
     let yes = objc2_core_foundation::CFBoolean::new(true);
-    // SAFETY: the application element lives for the statement, and the key and value
-    // are live CoreFoundation objects borrowed for the call.
+    // SAFETY: the application element lives for the statement, and the key and value are live CoreFoundation objects borrowed for the call.
     unsafe { crate::mac::ax::application(pid).set_attribute_value(&key, yes) };
 }
 
@@ -345,9 +341,7 @@ pub(crate) fn debug_forward(
             while watcher.load(Ordering::Relaxed) {
                 let off = crate::mac::cg::window_bounds(target.window_id) != before;
                 if off && !away {
-                    let mut m = moved
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut m = moved.locked();
                     m.0.get_or_insert_with(|| crate::num::elapsed_ms(start));
                     m.1 += 1;
                 }
@@ -377,9 +371,7 @@ pub(crate) fn debug_forward(
     if let Some(front) = front.filter(|&p| p != target.pid) {
         write_front(front);
     }
-    let (moved_at, trips) = *moved
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (moved_at, trips) = *moved.locked();
     Ok(serde_json::json!({
         "before": before.map(|r| [r.x, r.y, r.width, r.height]),
         "after": after.map(|r| [r.x, r.y, r.width, r.height]),

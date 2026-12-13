@@ -13,20 +13,13 @@
 
 use crate::i18n::t;
 use agent_screen_model::autonomy::{self, Kept, Mode, Setting};
+use agent_screen_model::sync::LockExt as _;
 use agent_screen_store::{Check, Sealed};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-/// The guard of `mutex`, also after a thread panicked holding it: these
-/// settings stay readable.
-fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// The mode now, for threads that can't read `Core`: the event taps, the
 /// monitor, diagnostics.
@@ -108,18 +101,18 @@ static NOTICE_PREVIEW: Mutex<Option<SealNotice>> = Mutex::new(None);
 
 /// What the seal said at launch, for `debugAutonomy`.
 pub(crate) fn seal_status() -> SealStatus {
-    locked(&SEAL).unwrap_or(SealStatus::Missing)
+    SEAL.locked().unwrap_or(SealStatus::Missing)
 }
 
 /// The notice Settings shows this launch, if any.
 pub(crate) fn seal_notice() -> Option<SealNotice> {
-    let preview = *locked(&NOTICE_PREVIEW);
-    preview.or_else(|| *locked(&NOTICE))
+    let preview = *NOTICE_PREVIEW.locked();
+    preview.or_else(|| *NOTICE.locked())
 }
 
 /// Show `notice` in Settings in place of the real one, for a preview.
 pub(crate) fn preview_seal_notice(notice: Option<SealNotice>) {
-    *locked(&NOTICE_PREVIEW) = notice;
+    *NOTICE_PREVIEW.locked() = notice;
 }
 
 /// The setting at launch, what its seal said, and whether a rejected
@@ -196,7 +189,7 @@ impl Unsaved {
 }
 
 fn unsaved() -> std::sync::MutexGuard<'static, Unsaved> {
-    locked(&UNSAVED)
+    UNSAVED.locked()
 }
 
 /// Save `setting`, change `change`, unless a later change came since,
@@ -209,7 +202,7 @@ fn unsaved() -> std::sync::MutexGuard<'static, Unsaved> {
 /// lands. The save stays queued for `drain_saves`, which writes Ask, or
 /// voids again when it still can't.
 fn save(setting: &Setting, change: u64) -> bool {
-    let _turn = locked(&SAVING);
+    let _turn = SAVING.locked();
     if CHANGE.load(Ordering::Acquire) != change {
         return true;
     }
@@ -245,7 +238,7 @@ fn save_soon(setting: Setting, change: u64) {
             if finished.recv_timeout(STOP_SAVE_WAIT).is_err() {
                 log::warn!("autonomy: the save is still waiting for the store");
             }
-            let mut pending = locked(&PENDING);
+            let mut pending = PENDING.locked();
             pending.retain(|h| !h.is_finished());
             pending.push(handle);
         }
@@ -257,7 +250,7 @@ fn save_soon(setting: Setting, change: u64) {
 /// the latest change none of them saved, so a Stop just before the quit is
 /// what the next launch reads.
 pub(crate) fn drain_saves() {
-    let pending = std::mem::take(&mut *locked(&PENDING));
+    let pending = std::mem::take(&mut *PENDING.locked());
     for handle in pending {
         handle.join().ok();
     }
@@ -303,13 +296,13 @@ pub(crate) fn unrestricted() -> bool {
 /// Whether `bundle` is on the Protected App list (ignoring `unrestricted`),
 /// callable from any thread.
 pub(crate) fn is_protected_raw(bundle: Option<&str>) -> bool {
-    let added = locked(&ADDED).clone();
+    let added = ADDED.locked().clone();
     autonomy::protected(bundle, &clients(), &added)
 }
 
 /// Whether `window` is currently Kept, callable from any thread.
 pub(crate) fn is_kept_now(window: u32) -> bool {
-    locked(&KEPT).contains(&window)
+    KEPT.locked().contains(&window)
 }
 
 /// Live off-thread check that an automatic Review Display transfer is still
@@ -356,7 +349,7 @@ pub(crate) fn user_window_allowed_now(window: u32, bundle: Option<&str>, in_tran
 /// `get_diagnostics`' `autonomy`: the mode, the switches, and how long
 /// since the last change.
 pub(crate) fn diagnostics() -> Value {
-    let snapshot = locked(&SNAPSHOT).clone();
+    let snapshot = SNAPSHOT.locked().clone();
     match snapshot {
         Some(s) => json!({
             "mode": s.mode.as_str(),
@@ -398,7 +391,7 @@ pub(crate) fn client_connected(connection: u64, parent_pid: i32) {
             log::info!(
                 "autonomy: the client of pipe connection {connection} runs in {bundle}, which no mode acts on"
             );
-            locked(&CLIENTS).insert(connection, bundle);
+            CLIENTS.locked().insert(connection, bundle);
         }
         None => log::info!(
             "autonomy: the client of pipe connection {connection} runs in no app with a bundle id"
@@ -407,19 +400,19 @@ pub(crate) fn client_connected(connection: u64, parent_pid: i32) {
 }
 
 pub(crate) fn client_closed(connection: u64) {
-    locked(&CLIENTS).remove(&connection);
+    CLIENTS.locked().remove(&connection);
 }
 
 /// The apps the connected sessions' clients run in.
 pub(crate) fn clients() -> BTreeSet<String> {
-    locked(&CLIENTS).values().cloned().collect()
+    CLIENTS.locked().values().cloned().collect()
 }
 
 /// Whether the app of process `pid` is on the Protected Apps list, ignoring
 /// the `unrestricted` override. Any thread.
 pub(crate) fn is_protected_pid_raw(pid: i32) -> bool {
     let bundle = crate::mac::app::bundle_id(pid);
-    let added = locked(&ADDED).clone();
+    let added = ADDED.locked().clone();
     autonomy::protected(bundle.as_deref(), &clients(), &added)
 }
 
@@ -551,7 +544,7 @@ pub(crate) struct Autonomy {
 impl Autonomy {
     pub(crate) fn load() -> Self {
         let (setting, seal, granted) = load_setting();
-        *locked(&SEAL) = Some(seal);
+        *SEAL.locked() = Some(seal);
         let mut autonomy = Self {
             setting,
             kept: Kept::default(),
@@ -564,7 +557,7 @@ impl Autonomy {
             seal.as_str()
         );
         if let SealStatus::Rejected(why) = seal {
-            *locked(&NOTICE) = notice_for(why, granted);
+            *NOTICE.locked() = notice_for(why, granted);
             // Without the key nothing can be sealed: the next change tries.
             if why != Check::NoKey {
                 autonomy.commit(
@@ -584,8 +577,8 @@ impl Autonomy {
         MODE.store(encode(self.mode()), Ordering::Release);
         USER_DISPLAYS.store(self.setting.user_displays, Ordering::Release);
         UNRESTRICTED.store(self.setting.unrestricted, Ordering::Release);
-        locked(&ADDED).clone_from(&self.setting.protected);
-        *locked(&SNAPSHOT) = Some(Snapshot {
+        ADDED.locked().clone_from(&self.setting.protected);
+        *SNAPSHOT.locked() = Some(Snapshot {
             mode: self.mode(),
             user_displays: self.setting.user_displays,
             unrestricted: self.setting.unrestricted,
@@ -707,14 +700,14 @@ impl Autonomy {
     pub(crate) fn keep(&mut self, window: u32) {
         if window != 0 {
             self.kept.keep(window);
-            locked(&KEPT).insert(window);
+            KEPT.locked().insert(window);
         }
     }
 
     /// The user handed it over themselves, or their words named it.
     pub(crate) fn release(&mut self, window: u32) {
         self.kept.release(window);
-        locked(&KEPT).remove(&window);
+        KEPT.locked().remove(&window);
     }
 
     /// `get_diagnostics`' shape, from the main thread.

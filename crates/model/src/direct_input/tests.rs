@@ -112,7 +112,6 @@ fn element() -> TargetExpectation {
     }
 }
 
-/// Whether `target` verifies against `seen`, with the Allow lift on or off.
 fn passes(target: TargetExpectation, seen: &LiveObservation, unrestricted: bool) -> bool {
     verify_execution(area(), target, seen, Lift::setting(unrestricted)).is_ok()
 }
@@ -224,7 +223,6 @@ const ALLOWED: Lift = Lift {
     user_allowed: true,
 };
 
-/// Whether `target` verifies against `seen` under the user's Allow.
 fn allowed_passes(target: TargetExpectation, seen: &LiveObservation) -> bool {
     verify_execution(area(), target, seen, ALLOWED).is_ok()
 }

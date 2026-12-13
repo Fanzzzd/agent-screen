@@ -14,16 +14,13 @@ use std::io::{BufRead, BufReader};
 use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, instance, json, now_millis, now_ms, run, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, e2e_main, e2e_println, json, now_millis, now_ms, run, sleep_ms, start_test_app,
+    stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(test)
+    e2e_main(|| run(test))
 }
 
 fn test() -> Result<()> {
@@ -88,7 +85,7 @@ fn test() -> Result<()> {
     ] {
         let (ca, ca_max, ca_n) = sum(from, to, "ca");
         let (main, main_max, main_n) = sum(from, to, "main");
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "{what}: Core Animation stood still {ca} ms in {ca_n} stops (longest {ca_max}), main-thread animation {main} ms in {main_n} (longest {main_max})"
         );
     }

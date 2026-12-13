@@ -489,8 +489,7 @@ impl Worker {
         // AppKit routes a scroll by its location in the window, and drops it
         // when that point misses: give it relative to the window that draws it.
         let local = hit.scroll_location(at, routed);
-        // SAFETY: `event` is a live CGEvent borrowed for the call, and the point is
-        // passed by value; the native side checks SkyLight's symbols.
+        // SAFETY: `event` is a live CGEvent borrowed for the call, and the point is passed by value; the native side checks SkyLight's symbols.
         unsafe { SSEventSetWindowLocation(&event, CGPoint::new(local.0, local.1)) };
         deliver_if(&event, hit.target.pid, false, || source.allowed())
     }

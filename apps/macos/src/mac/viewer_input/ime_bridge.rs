@@ -326,8 +326,7 @@ fn discard_in_input_context() {
             return;
         };
         if let Some(context) = input_context(window) {
-            // SAFETY: `context` is the live NSTextInputContext of the Viewer's view;
-            // `discardMarkedText` takes no arguments and returns nothing.
+            // SAFETY: `context` is the live NSTextInputContext of the Viewer's view; `discardMarkedText` takes no arguments and returns nothing.
             let _: () = unsafe { objc2::msg_send![context, discardMarkedText] };
         }
     });
@@ -582,12 +581,10 @@ fn watch_commands(window: &NSWindow) {
             return;
         }
         if let Some(Some(original)) = ORIGINAL.get() {
-            // SAFETY: `original` is the address of the view's own
-            // `doCommandBySelector:` implementation, which `watch_commands`
-            // stored from `set_implementation`, so it has the `Command` signature.
+            // SAFETY: `original` is the address of the view's own `doCommandBySelector:` implementation, which
+            // `watch_commands` stored from `set_implementation`, so it has the `Command` signature.
             let original: Command = unsafe { std::mem::transmute::<usize, Command>(*original) };
-            // SAFETY: AppKit called `noted` with the receiver, selector and
-            // argument of that very message, and `original` is its implementation.
+            // SAFETY: AppKit called `noted` with the receiver, selector and argument of that very message, and `original` is its implementation.
             unsafe { original(this, cmd, selector) };
         }
     }
@@ -596,11 +593,9 @@ fn watch_commands(window: &NSWindow) {
         let method = view
             .class()
             .instance_method(objc2::sel!(doCommandBySelector:))?;
-        // SAFETY: `Imp` is the untyped form of an implementation pointer; `noted`
-        // has the `(id, SEL, SEL)` signature `doCommandBySelector:` expects.
+        // SAFETY: `Imp` is the untyped form of an implementation pointer; `noted` has the `(id, SEL, SEL)` signature `doCommandBySelector:` expects.
         let ours: Imp = unsafe { std::mem::transmute::<Command, Imp>(noted) };
-        // SAFETY: the replacement has the method's signature (see above), and the
-        // old implementation is kept in `ORIGINAL` and called through.
+        // SAFETY: the replacement has the method's signature (see above), and the old implementation is kept in `ORIGINAL` and called through.
         let original = unsafe { method.set_implementation(ours) };
         Some(original as usize)
     });
@@ -616,9 +611,8 @@ fn run_script(window: &NSWindow, script: Script, characters: &str) {
         Script::InsertCommand(text) => text_input(window, &text, true).map(|()| {
             let view = window.firstResponder();
             if let Some(view) = view {
-                // SAFETY: `view` is the Viewer window's live first responder, retained
-                // for this call. `doCommandBySelector:` is NSResponder's NSTextInputClient
-                // method taking one SEL and returning void.
+                // SAFETY: `view` is the Viewer window's live first responder, retained for this call.
+                // `doCommandBySelector:` is NSResponder's NSTextInputClient method taking one SEL and returning void.
                 unsafe {
                     let () =
                         objc2::msg_send![&*view, doCommandBySelector: objc2::sel!(insertNewline:)];
@@ -666,8 +660,7 @@ pub(super) fn caret_on_image(
 /// own text views do with modifier changes.
 pub(super) fn input_method_sees(window: &NSWindow, event: &NSEvent) {
     if let Some(context) = input_context(window) {
-        // SAFETY: `context` is the live NSTextInputContext of the Viewer's view;
-        // `handleEvent:` takes an `NSEvent` and returns BOOL.
+        // SAFETY: `context` is the live NSTextInputContext of the Viewer's view; `handleEvent:` takes an `NSEvent` and returns BOOL.
         let _: bool = unsafe { objc2::msg_send![context, handleEvent: event] };
     }
 }
@@ -682,8 +675,7 @@ pub(crate) fn input_context_current() -> bool {
     let Some(ours) = input_context(window) else {
         return false;
     };
-    // SAFETY: `currentInputContext` is a class method taking no arguments and
-    // returning an NSTextInputContext or nil.
+    // SAFETY: `currentInputContext` is a class method taking no arguments and returning an NSTextInputContext or nil.
     let current: *mut objc2::runtime::AnyObject =
         unsafe { objc2::msg_send![objc2::class!(NSTextInputContext), currentInputContext] };
     std::ptr::eq(current.cast_const(), ours)
@@ -692,10 +684,8 @@ pub(crate) fn input_context_current() -> bool {
 /// The input context of the Viewer's view, GPUI's.
 fn input_context(window: &NSWindow) -> Option<&objc2::runtime::AnyObject> {
     let view = window.firstResponder()?;
-    // SAFETY: `inputContext` takes no arguments and returns an NSTextInputContext
-    // or nil, on any NSView-like responder; a responder without it is not a view.
+    // SAFETY: `inputContext` takes no arguments and returns an NSTextInputContext or nil, on any NSView-like responder; a responder without it is not a view.
     let context: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![&*view, inputContext] };
-    // SAFETY: `context` is nil or an input context the view owns, valid while
-    // `window` (and so the view) is, which the returned lifetime ties to.
+    // SAFETY: `context` is nil or an input context the view owns, valid while `window` (and so the view) is, which the returned lifetime ties to.
     unsafe { context.as_ref() }
 }

@@ -25,84 +25,56 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, click_card_button, debug_pid, e2e_eprintln, hid, hidclick_app, instance,
-    json, locked, probe, run, skip, sleep_ms, start_test_app,
+    Control, Point, Value, check, click_card_button, cursor, debug_pid, e2e_main, hid,
+    hidclick_app, json, locked, probe, run, skip, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 
 const KEY: &str = "realclick";
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
-}
-
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn CGEventGetLocation(event: *mut std::ffi::c_void) -> Point;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
 }
 
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(object: *mut std::ffi::c_void);
-}
-
-fn cursor() -> Point {
-    // SAFETY: the event comes from `CGEventCreate` and is read and released
-    // exactly once, before it can be used again; a null source asks for the
-    // combined session state.
-    unsafe {
-        let event = CGEventCreate(std::ptr::null());
-        let at = CGEventGetLocation(event);
-        CFRelease(event);
-        at
-    }
-}
-
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip("the screen is locked, and this test moves the real pointer");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": KEY, "title": "Real click", "width": 1280, "height": 800 }),
-        )?;
-        let id = made["displayId"].clone();
-        let mut pid = None;
-        let pointer = cursor();
-        let front = probe(&["frontpid"])?;
-        let result = test(&control, &id, &mut pid);
-        if let Some(pid) = pid {
-            std::process::Command::new("/bin/kill")
-                .arg(pid.to_string())
-                .status()
+    e2e_main(|| {
+        if locked() {
+            skip("the screen is locked, and this test moves the real pointer");
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": KEY, "title": "Real click", "width": 1280, "height": 800 }),
+            )?;
+            let id = made["displayId"].clone();
+            let mut pid = None;
+            let pointer = cursor();
+            let front = probe(&["frontpid"])?;
+            let result = test(&control, &id, &mut pid);
+            if let Some(pid) = pid {
+                std::process::Command::new("/bin/kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .ok();
+            }
+            control
+                .call(
+                    "inputQueue",
+                    json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                )
                 .ok();
-        }
-        control
-            .call(
-                "inputQueue",
-                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-            )
-            .ok();
-        control
-            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-            .ok();
-        hid(&["warp", &pointer.x.to_string(), &pointer.y.to_string()]).ok();
-        if probe(&["frontpid"])? != front {
-            probe(&["activate", front.trim()])?;
-        }
-        result
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            hid(&["warp", &pointer.x.to_string(), &pointer.y.to_string()]).ok();
+            if probe(&["frontpid"])? != front {
+                probe(&["activate", front.trim()])?;
+            }
+            result
+        })
     })
 }
 
@@ -115,8 +87,6 @@ fn seen(title: &str, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// What the steps share: the control socket, the display, the fixture's
-/// window and the middle of its button.
 struct Fixture<'a> {
     control: &'a Control,
     id: &'a Value,
@@ -124,8 +94,6 @@ struct Fixture<'a> {
     middle: (i64, i64),
 }
 
-/// Where the user's front app and pointer were before a real click, which
-/// `Fixture::put_back` checks they return to.
 struct Home {
     front: String,
     pointer: Point,
@@ -158,7 +126,6 @@ impl Fixture<'_> {
         )
     }
 
-    /// Shows one of the approval card's surfaces, as the user's click would.
     fn show(&self, surface: &str) -> Result<()> {
         self.control.call(
             "debugShow",
@@ -167,7 +134,6 @@ impl Fixture<'_> {
         Ok(())
     }
 
-    /// A click the user answers from the card while the call waits.
     fn answered(
         &self,
         surface: &str,
@@ -186,7 +152,6 @@ impl Fixture<'_> {
         Ok((asked, call.wait()))
     }
 
-    /// The approval ends by itself and the user's front app and pointer come back.
     fn put_back(&self, home: &Home, what: &str) -> Result<()> {
         let mut queue = self.status()?;
         for _ in 0..30 {
@@ -262,8 +227,6 @@ fn test(control: &Control, id: &Value, pid: &mut Option<i64>) -> Result<()> {
     changed_target_clicks_nothing(&fx, &home, pid.context("the fixture's pid")?)
 }
 
-/// Red: the background click reaches the button, but the HID system
-/// doesn't read its button down. Returns the fixture's title afterwards.
 fn background_click_stays_red(fx: &Fixture) -> Result<String> {
     let middle = fx.middle;
     let posted = fx.control.call(
@@ -282,9 +245,6 @@ fn background_click_stays_red(fx: &Fixture) -> Result<String> {
     Ok(after)
 }
 
-/// Open a grant with no executable action, then disable the real tap
-/// through the same handler as `TapDisabledByTimeout`. Recovery must
-/// leave this grant revoked; only the fresh Allow later may execute.
 fn observer_timeout_keeps_grant_revoked(fx: &Fixture) -> Result<()> {
     let control = fx.control;
     control.call(
@@ -327,7 +287,6 @@ fn observer_timeout_keeps_grant_revoked(fx: &Fixture) -> Result<()> {
     Ok(())
 }
 
-/// Green: the same click with the user's pointer, once allowed.
 fn allowed_click_runs_with_real_pointer(fx: &Fixture, after: &str) -> Result<Home> {
     let control = fx.control;
     let middle = fx.middle;
@@ -371,7 +330,6 @@ fn allowed_click_runs_with_real_pointer(fx: &Fixture, after: &str) -> Result<Hom
     Ok(home)
 }
 
-/// A double click, allowed: one double click, two real presses.
 fn allowed_double_click(fx: &Fixture, home: &Home) -> Result<()> {
     let middle = fx.middle;
     let before = fx.title()?;
@@ -391,12 +349,6 @@ fn allowed_double_click(fx: &Fixture, home: &Home) -> Result<()> {
     fx.put_back(home, "the double click")
 }
 
-/// Allowed ahead with `input_queue`'s request, as an agent does before a
-/// press: the press made while the approval lasts starts at once, not
-/// at the app's next once-a-second check. Three rounds, as that check's
-/// phase is random: its wait, the request's turnMs, stays under 250 ms
-/// only a quarter of the time. The run itself is left out, as bringing
-/// the window forward takes 0.5 to 1 s under AeroSpace.
 fn click_during_approval_starts_at_once(fx: &Fixture, home: &Home) -> Result<()> {
     let control = fx.control;
     let middle = fx.middle;
@@ -440,9 +392,6 @@ fn click_during_approval_starts_at_once(fx: &Fixture, home: &Home) -> Result<()>
     Ok(())
 }
 
-/// A right click with the user's pointer is refused at once: the menu it
-/// opened would close when the user's front app came back. So is a
-/// Control-held left click, which opens the same menu.
 fn refused_clicks(fx: &Fixture) -> Result<()> {
     let control = fx.control;
     let middle = fx.middle;
@@ -484,7 +433,6 @@ fn refused_clicks(fx: &Fixture) -> Result<()> {
     Ok(())
 }
 
-/// A click, declined: nothing is sent at all.
 fn declined_click_sends_nothing(fx: &Fixture) -> Result<()> {
     let middle = fx.middle;
     let before = fx.title()?;
@@ -502,9 +450,6 @@ fn declined_click_sends_nothing(fx: &Fixture) -> Result<()> {
     Ok(())
 }
 
-/// A click whose target changed while the user decided: the fixture
-/// turns white, as a list that reordered under the point. Allowed, the
-/// loan clicks nothing and tells the agent to look again.
 fn changed_target_clicks_nothing(fx: &Fixture, home: &Home, fixture: i64) -> Result<()> {
     let middle = fx.middle;
     let before = fx.title()?;

@@ -21,6 +21,7 @@
 //! build keeps its key in a file, and never calls Security.framework.
 //! The key is never logged.
 
+use agent_screen_model::sync::LockExt as _;
 use agent_screen_store::seal::{KeyState, Sealer};
 use agent_screen_store::{Check, seal};
 use core_foundation::array::{CFArray, CFArrayRef};
@@ -155,12 +156,10 @@ fn owned(ptr: *const c_void) -> Option<CFType> {
     (!ptr.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(ptr.cast()) })
 }
 
-/// A dictionary entry of `name` and `value`.
 fn entry(name: CFString, value: impl TCFType) -> (CFString, CFType) {
     (name, value.into_CFType())
 }
 
-/// Delete `item` from its keychain.
 fn delete(item: &CFType) -> OSStatus {
     counted();
     // SAFETY: `item` is a live SecKeychainItem that `item.as_CFTypeRef()` points at.
@@ -170,9 +169,8 @@ fn delete(item: &CFType) -> OSStatus {
 /// The team identifier this process's code signature names: a Developer
 /// ID release's. Ad-hoc and unsigned builds name none.
 pub(crate) fn team_id() -> Option<String> {
-    // SAFETY: each call gets a valid out-pointer to a local; `code` and `info`
-    // are checked non-null and wrapped under the create rule, and `code` is a
-    // live SecCode when it is passed on.
+    // SAFETY: each call gets a valid out-pointer to a local; `code` and `info` are checked non-null and wrapped under
+    // the create rule, and `code` is a live SecCode when it is passed on.
     unsafe {
         let mut code: SecCodeRef = std::ptr::null_mut();
         counted();
@@ -213,9 +211,7 @@ impl NoInteraction {
     /// None when interaction can't be read or turned off: no keychain call
     /// then, since one might show a dialog or leave the switch changed.
     fn new() -> Option<Self> {
-        let turn = KEYCHAIN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let turn = KEYCHAIN.locked();
         let mut was = 1u8;
         // SAFETY: `was` is a valid local out-pointer; `KEYCHAIN` is held throughout.
         unsafe {
@@ -589,8 +585,7 @@ impl KeychainSealer {
         let mut length = 0u32;
         let mut data: *mut c_void = std::ptr::null_mut();
         counted();
-        // SAFETY: `item` is live; the null class and attribute pointers skip those
-        // outputs; `length` and `data` are valid out-pointers.
+        // SAFETY: `item` is live; the null class and attribute pointers skip those outputs; `length` and `data` are valid out-pointers.
         let status = unsafe {
             SecKeychainItemCopyContent(
                 item.as_CFTypeRef().cast_mut(),

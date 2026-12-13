@@ -299,7 +299,6 @@ impl Scrub {
     }
 }
 
-/// A `[width, height]` pair under `key`, if it is a valid size.
 fn size_in(value: &serde_json::Value, key: &str) -> Option<Size> {
     let pair = value[key].as_array()?;
     if pair.len() != 2 {

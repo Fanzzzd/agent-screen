@@ -93,8 +93,7 @@ pub(super) fn write_attribute(
     allowed: impl FnOnce() -> bool,
 ) -> Outcome {
     let name = CFString::from_str(name);
-    // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app
-    // only makes the request return an error.
+    // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app only makes the request return an error.
     guarded_if(element, allowed, || unsafe {
         element.set_attribute_value(&name, value)
     })
@@ -107,8 +106,7 @@ pub(super) fn write_action(
     allowed: impl FnOnce() -> bool,
 ) -> Outcome {
     let action = CFString::from_str(action);
-    // SAFETY: the action name is a live CFString and the element is live; a busy or gone app only
-    // makes the request return an error.
+    // SAFETY: the action name is a live CFString and the element is live; a busy or gone app only makes the request return an error.
     guarded_if(element, allowed, || unsafe {
         element.perform_action(&action)
     })

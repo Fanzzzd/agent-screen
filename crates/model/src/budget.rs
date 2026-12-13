@@ -6,6 +6,7 @@
 //! `BUDGET_MS`.
 
 use crate::arrangement::OldSide;
+use crate::sync::LockExt as _;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -377,9 +378,7 @@ impl Making {
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.locked()
     }
 }
 

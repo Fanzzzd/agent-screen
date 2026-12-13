@@ -15,19 +15,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, field_app, instance, json, kill_ours, our_binary, out, probe, run, sh_lenient,
-    skip, sleep_ms, start_test_app, stop_test_app,
+    Control, check, field_app, json, kill_ours, our_binary, out, probe, run_e2e, sh_lenient, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 const PINYIN: &str = "com.apple.inputmethod.SCIM.ITABC";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let mut waited = 0;
         while idle() < 3.0 {
             if waited > 60 {

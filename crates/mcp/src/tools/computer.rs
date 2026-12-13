@@ -37,8 +37,6 @@ pub(super) async fn computer(a: &Args<'_>, control: &Control) -> Result<Vec<Valu
     request.follow_up(done).await
 }
 
-/// What an action told the app's reply: how it went in, and for how long
-/// the app waited on the user.
 #[derive(Default)]
 struct Done {
     /// What the app said about how an action went in, as beside the user's
@@ -55,7 +53,6 @@ enum Step {
     Reply(Vec<Value>),
 }
 
-/// A `computer` call with every argument checked, before anything runs.
 struct Request<'a> {
     a: &'a Args<'a>,
     control: &'a Control,
@@ -121,12 +118,10 @@ impl<'a> Request<'a> {
         })
     }
 
-    /// Whether the app waits for the display to settle after the action.
     fn settles(&self) -> bool {
         self.action != "screenshot"
     }
 
-    /// The call's parameters with the intent the session declared.
     fn with_intent(&self, mut params: Value) -> Value {
         if let Some(p) = &self.purpose {
             params["purpose"] = json!(p);
@@ -312,7 +307,6 @@ impl<'a> Request<'a> {
         Ok(Step::Done(Done::default()))
     }
 
-    /// Type text or press keys, through the app's `type` or `key` method.
     async fn keyboard(&self, method: &str) -> Result<Step, ControlError> {
         let mut params = json!({
             "displayId": self.display,
@@ -335,9 +329,6 @@ impl<'a> Request<'a> {
         Ok(Step::Reply(vec![text(format!("Waited {seconds} s."))]))
     }
 
-    /// After an action the app waits until the display stops changing, so
-    /// the screenshot shows the result: no fixed delay, up to 1.5 s. Without
-    /// a screenshot it still waits, so the next call sees the result too.
     async fn follow_up(&self, done: Done) -> Result<Vec<Value>, ControlError> {
         let display = self.display;
         let settle = self.settles();
@@ -396,7 +387,6 @@ impl<'a> Request<'a> {
     }
 }
 
-/// The input route the app used, when it said.
 fn route_of(result: &Object) -> Option<String> {
     result
         .get("route")

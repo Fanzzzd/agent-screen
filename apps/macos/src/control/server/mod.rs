@@ -18,6 +18,7 @@ use agent_screen_mcp::AppLink;
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
+use agent_screen_model::sync::LockExt as _;
 use futures::channel::{mpsc, oneshot};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -251,9 +252,7 @@ pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
                 .collect(),
         })
         .collect();
-    let mut seen = seen
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = seen.locked();
     if *seen != live {
         ledger.sync(&live);
         *seen = live;
@@ -330,12 +329,8 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     Ok(rx)
 }
 
-/// The connected MCP processes; a panic elsewhere never poisons the map.
 fn lock_peers(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u64, Peer>> {
-    shared
-        .peers
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    shared.peers.locked()
 }
 
 /// End the MCP processes on the socket whose client exited, and log each

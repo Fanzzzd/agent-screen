@@ -29,7 +29,6 @@ const SHADOW_MARGIN: f64 = 40.0;
 const SETTLE_GAP: Duration = Duration::from_millis(120);
 /// How long a picture may take to settle.
 const SETTLE_LIMIT: Duration = Duration::from_secs(3);
-/// Pixels per point of every snapshot: the stage must be `HiDPI`.
 const SCALE: f64 = 2.0;
 
 /// Handle `method` if it is one of these. `None` for any other method.

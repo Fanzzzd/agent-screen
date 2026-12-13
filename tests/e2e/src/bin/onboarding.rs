@@ -21,7 +21,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, Frame, capture, check, debug_app, debug_pid, e2e_eprintln, e2e_println, instance,
-    json, out, run, sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
+    json, out, run, sh_lenient, sleep_ms, stop_test_app, windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -40,14 +40,14 @@ fn main() -> ExitCode {
         stop_test_app();
         let (tccutil, open) = stand_ins(&dir)?;
         let home = agents_home(&dir)?;
-        start_test_app(&[
-            ("AGENTSCREEN_TCCUTIL", path(&tccutil)),
-            ("AGENTSCREEN_OPEN", path(&open)),
-            ("AGENTSCREEN_AGENTS_HOME", path(&home)),
-        ])?;
-        let result = test(&dir);
-        stop_test_app();
-        result
+        with_test_app(
+            &[
+                ("AGENTSCREEN_TCCUTIL", path(&tccutil)),
+                ("AGENTSCREEN_OPEN", path(&open)),
+                ("AGENTSCREEN_AGENTS_HOME", path(&home)),
+            ],
+            || test(&dir),
+        )
     })
 }
 

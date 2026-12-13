@@ -333,7 +333,6 @@ async fn via_window_turn(
     Ok((reply, false))
 }
 
-/// YOLO moves a Review Display's window itself, with no card.
 async fn take_review_by_mode(
     core: &Entity<Core>,
     id: DisplayId,

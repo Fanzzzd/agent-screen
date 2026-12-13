@@ -153,7 +153,6 @@ pub(super) async fn settle_window(
     no_window(attempt, pending, waiting, asked_at, cx).await
 }
 
-/// What the launch has seen while it waited for its window.
 #[derive(Default)]
 struct Waiting {
     /// A window the busy app still couldn't describe when the launch gave
@@ -169,7 +168,6 @@ struct Waiting {
     gave_up: bool,
 }
 
-/// What a window the busy app couldn't describe came to.
 enum UndescribedStep {
     /// The launch doesn't give up meanwhile.
     Wait,
@@ -221,8 +219,6 @@ async fn undescribed_step(
     }
 }
 
-/// The window answering a launch was found: place it, hand focus back,
-/// and answer.
 async fn place_found(
     a: &LaunchAttempt<'_>,
     pending: &mut PendingWindow,
@@ -352,9 +348,6 @@ async fn place_found(
     })
 }
 
-/// A hold that ended before the window came, on a click or its time limit,
-/// left the window free to take the user's keys: hold them again until the
-/// hand-back.
 async fn hold_keys_again(a: &LaunchAttempt<'_>, pending: &mut PendingWindow, cx: &mut AsyncApp) {
     if let Some(user) = a.user_window
         && a.asked_for_window
@@ -374,8 +367,6 @@ async fn hold_keys_again(a: &LaunchAttempt<'_>, pending: &mut PendingWindow, cx:
     }
 }
 
-/// Places the window on the display, through the reopen watch when the
-/// app was reopened.
 async fn place_on_display(
     a: &LaunchAttempt<'_>,
     pending: &mut PendingWindow,
@@ -423,7 +414,6 @@ async fn place_on_display(
     placed
 }
 
-/// Raises the agents' window until it is in front at its middle.
 async fn raise_agents_window(target: crate::model::WindowTarget, cx: &mut AsyncApp) {
     let front = off(cx, move || {
         // `placed.bounds` is relative to the display.
@@ -448,8 +438,6 @@ async fn raise_agents_window(target: crate::model::WindowTarget, cx: &mut AsyncA
     );
 }
 
-/// The next step of a background reopen when no window came. True: the
-/// reopen gives up.
 async fn next_reopen_step(
     a: &LaunchAttempt<'_>,
     pending: &mut PendingWindow,
@@ -526,9 +514,6 @@ async fn next_reopen_step(
     }
 }
 
-/// The error for a running app that opened no new window, so a URL waiting
-/// for it was not opened: it would add a tab to whatever window the user
-/// has in front.
 fn url_not_opened(name: &str, turns: Option<window_turn::Entry>) -> ControlError {
     let mut text = match &turns {
         Some(turn) => format!(
@@ -546,7 +531,6 @@ fn url_not_opened(name: &str, turns: Option<window_turn::Entry>) -> ControlError
     ControlError::failed(text)
 }
 
-/// The error for a window the app made but was too busy to describe.
 fn too_busy_to_describe(name: &str, url_waits: bool) -> ControlError {
     ControlError::failed(format!(
         "{name} made a new window but was too busy to say what it is within {} s{}. Agent Screen moves that window onto this display once {name} answers, unless the user acts in {name} first: call list_windows in a few seconds, then act in it",
@@ -559,8 +543,6 @@ fn too_busy_to_describe(name: &str, url_waits: bool) -> ControlError {
     ))
 }
 
-/// No window of Agent Screen's came: answer with why, and keep watching
-/// for a late one.
 async fn no_window(
     attempt: LaunchAttempt<'_>,
     mut pending: PendingWindow,

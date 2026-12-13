@@ -106,7 +106,6 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
     reply_takes_keyboard(stage, pid, &saved, &agent_conn, agent_id, stage_id)
 }
 
-/// What the Field window wrote to `saved`, up to the first tab.
 fn read_field(saved: &std::path::Path) -> String {
     std::fs::read_to_string(saved)
         .unwrap_or_default()
@@ -116,8 +115,6 @@ fn read_field(saved: &std::path::Path) -> String {
         .to_string()
 }
 
-/// The Viewer on the agent's display, beside the user's app. Moves Field
-/// to the stage's left edge and returns the point of its text view.
 fn place_field_beside_viewer(
     stage: &Control,
     agent_id: u64,
@@ -163,7 +160,6 @@ fn place_field_beside_viewer(
     Ok(text_at)
 }
 
-/// The user's app in front, typing.
 fn type_before_card(saved: &std::path::Path, field_pid: i64, text_at: (f64, f64)) -> Result<()> {
     let read = || read_field(saved);
     sign_step("click Field, type / 点按 Field 并输入");
@@ -188,8 +184,6 @@ fn type_before_card(saved: &std::path::Path, field_pid: i64, text_at: (f64, f64)
     Ok(())
 }
 
-/// The stage asks for help, as a new MCP server does, and the Reply field
-/// takes the keyboard until Escape.
 fn reply_takes_keyboard(
     stage: &Control,
     pid: u32,

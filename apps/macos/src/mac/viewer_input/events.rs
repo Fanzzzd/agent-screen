@@ -14,6 +14,7 @@ use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::mac::input::{Button, Forwarder};
 use crate::mac::native::Native;
 use crate::mac::{cg, click_diagnostics as diagnostics, menubar_height, native};
+use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::viewer_keys;
 use agent_screen_model::viewer_keys::{Route, Secrecy, Source};
 use objc2::MainThreadMarker;
@@ -26,7 +27,6 @@ pub(super) fn flags(event: &NSEvent) -> CGEventFlags {
     CGEventFlags(event.modifierFlags().0 as u64)
 }
 
-/// `NSEventPhase` to `CGScrollPhase`.
 fn scroll_phase(phase: NSEventPhase) -> i64 {
     if phase.contains(NSEventPhase::Began) {
         1
@@ -43,7 +43,6 @@ fn scroll_phase(phase: NSEventPhase) -> i64 {
     }
 }
 
-/// `NSEventPhase` to `CGMomentumScrollPhase`.
 fn momentum_phase(phase: NSEventPhase) -> i64 {
     if phase.contains(NSEventPhase::Began) {
         1
@@ -181,10 +180,7 @@ pub(super) fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     // unrelated local mouse-up never cancels a live Viewer drag or menu press.
     if is_release(event.r#type()) {
         if !handled {
-            let epoch = PRIVATE_GATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .epoch;
+            let epoch = PRIVATE_GATE.locked().epoch;
             release_lost_press_matching(epoch, event_button(event));
         } else {
             drop_list_hold();
@@ -280,8 +276,6 @@ enum After {
     Sees(Retained<NSWindow>, Retained<NSEvent>),
 }
 
-/// The Viewer an event is for: its window, what it shows, and where the
-/// events go.
 struct Viewer {
     window: Retained<NSWindow>,
     content: [f64; 4],
@@ -290,7 +284,6 @@ struct Viewer {
 }
 
 impl Viewer {
-    /// The point of `event` on the shown display, in its global points.
     fn remote(&self, event: &NSEvent, clamp: bool, s: &State) -> Option<(f64, f64)> {
         remote(
             event,
@@ -360,7 +353,6 @@ fn handle_in(
     })
 }
 
-/// A press on the picture. False when it isn't one for the display.
 fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -> bool {
     let Viewer {
         window,
@@ -429,7 +421,6 @@ fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -
     true
 }
 
-/// A drag of the pressed button.
 fn mouse_dragged(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
     let Some(pressed) = s.pressed else {
         return false;
@@ -445,7 +436,6 @@ fn mouse_dragged(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
     true
 }
 
-/// The release of the pressed button.
 fn mouse_up(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
     let Some(pressed) = s.pressed else {
         return false;
@@ -483,7 +473,6 @@ fn mouse_up(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
     true
 }
 
-/// Motion over the picture, which AppKit gets too.
 fn mouse_moved(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
     if s.pressed.is_none()
         && let Some(at) = view.remote(event, false, s)
@@ -520,7 +509,6 @@ fn scrolled(s: &State, event: &NSEvent, view: &Viewer) -> bool {
     true
 }
 
-/// A key press: held, sent to the target, or through the input context.
 fn key_down(s: &mut State, event: &NSEvent, view: Viewer, after: &mut Option<After>) -> bool {
     let code = event.keyCode();
     let Viewer {
@@ -586,7 +574,6 @@ fn key_up(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
     true
 }
 
-/// A modifier change.
 fn flags_changed(s: &mut State, event: &NSEvent, view: Viewer, after: &mut Option<After>) -> bool {
     let source = source_now();
     let secrecy = routing_secrecy(&view.forwarder);

@@ -14,33 +14,23 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, e2e_eprintln, e2e_println, fixture, instance, json,
-    now_ms, out, run, skip, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, allow_on_your_screen, check, e2e_main, e2e_println, fixture, json, now_ms,
+    parse_fronts as fronts, require_electron, run, sleep_ms, tool, with_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            800,
-            "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&electron);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                800,
+                "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
+            );
+            with_test_app(&[("AGENTSCREEN_LANG", "en")], || test(&electron))
+        })
     })
 }
 
@@ -57,23 +47,6 @@ fn harness_windows(control: &Control, id: &Value) -> Result<Vec<Value>> {
         .unwrap_or_default())
 }
 
-/// The apps that came to the front: (epoch ms, pid, name).
-fn fronts(output: &str) -> Vec<(u128, i64, String)> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, ' ');
-            Some((
-                parts.next()?.parse().ok()?,
-                parts.next()?.parse().ok()?,
-                parts.next().unwrap_or_default().to_string(),
-            ))
-        })
-        .collect()
-}
-
-/// macOS reports the activation after the app made it, so the user's app
-/// comes back a moment later: allow that, not seconds.
 const LONGEST_MS: u128 = 300;
 
 #[expect(

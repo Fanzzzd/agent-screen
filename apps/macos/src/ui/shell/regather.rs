@@ -6,7 +6,6 @@ use window::{Flow, Subject};
 
 mod window;
 
-/// What a regather finds of a window's record on a live display.
 enum RegatherRecord {
     /// A newer regather started: this one stops.
     Superseded,
@@ -157,7 +156,6 @@ impl Shell {
         }
     }
 
-    /// `target`'s record on live display `id`, as of regather `generation`.
     fn regather_record(
         &self,
         generation: u64,

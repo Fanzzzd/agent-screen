@@ -36,7 +36,6 @@ pub(super) struct Look {
     pub(super) on_hidden_space: bool,
 }
 
-/// What the reopen record says before a window is put back.
 #[derive(Clone, Copy)]
 struct Reopen {
     token: Option<u64>,
@@ -51,8 +50,6 @@ enum UsersReopenCheck {
     Abort,
 }
 
-/// True when the user used the app of the reopened `target` since its
-/// reopen `token`.
 async fn user_took(cx: &AsyncApp, target: WindowTarget, token: u64) -> bool {
     cx.background_executor()
         .spawn(async move { reopened_user_took_for(target, Some(token)) })
@@ -75,9 +72,6 @@ impl Subject<'_> {
             .flatten()
     }
 
-    /// The window is still recorded here, this regather is the latest, the
-    /// reopen `token` still lets it return, and no hand-over or newer
-    /// placement changed the record from `serial`.
     fn returnable(&self, shell: &Shell, token: u64, serial: Option<u64>, cx: &App) -> bool {
         let window = self.window();
         shell.regather_owns(self.generation, self.id, self.target, cx) == Some(true)
@@ -90,7 +84,6 @@ impl Subject<'_> {
                 .is_some_and(|d| !d.is_handing_over(window) && d.record_serial(window) == serial)
     }
 
-    /// The window stays with the user: its record goes from the display.
     fn keep_with_user(&self, shell: &mut Shell, cx: &mut Context<Shell>) {
         let (id, target) = (self.id, self.target);
         shell.core.update(cx, |core, cx| {
@@ -301,9 +294,6 @@ impl Subject<'_> {
             .unwrap_or(UsersReopenCheck::Abort)
     }
 
-    /// Move the window home unless a Take Back came in its lane, and read
-    /// where the move left it at once: home now and on the user's screen at
-    /// a later pass, its app moved it away.
     async fn move_back(
         &self,
         cx: &AsyncApp,
@@ -329,8 +319,6 @@ impl Subject<'_> {
             .await
     }
 
-    /// A move failed: when the user used the reopened window's app, take it
-    /// off the display. True when the window stayed with the user.
     async fn keep_if_user_took(&self, cx: &mut AsyncApp, reopen: Reopen) -> bool {
         let (id, target, window) = (self.id, self.target, self.window());
         let (Some(tok), Some(ser), Some(lt)) = (reopen.token, reopen.serial, reopen.lifetime)
@@ -457,8 +445,6 @@ impl Subject<'_> {
     }
 }
 
-/// Whether the put-back may still go on inside the move lane: the record is
-/// as it was, and a reopened window the user took stays where it is.
 fn may_put_back(
     id: DisplayId,
     target: WindowTarget,

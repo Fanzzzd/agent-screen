@@ -5,6 +5,7 @@
 //! carries `TAG`, which tells it from the user's own input: while armed,
 //! any untagged mouse or key event is the user taking control back.
 
+use agent_screen_model::sync::LockExt as _;
 mod buttons;
 mod direct;
 mod gestures;
@@ -86,9 +87,7 @@ unsafe extern "C" {
 /// Watch for the user's own input from now on, or stop. Either clears a
 /// touch from an earlier grant.
 pub(crate) fn arm(on: bool) {
-    let _guard = POINTER_OWNERSHIP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = POINTER_OWNERSHIP.locked();
     TOUCHED.store(false, Ordering::SeqCst);
     ARMED.store(on, Ordering::SeqCst);
 }
@@ -113,9 +112,7 @@ pub(crate) fn in_use() -> bool {
 /// (armed grant, holding loan, or detached YOLO mouse). Returns `None` if an
 /// Input Loan already owns the pointer.
 pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
-    let _guard = POINTER_OWNERSHIP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = POINTER_OWNERSHIP.locked();
     if in_use() {
         return None;
     }
@@ -148,11 +145,8 @@ pub(crate) fn is_ours(event: &NSEvent) -> bool {
 /// can't bend a drag's path, or attach it again (ADR 0025). Whether
 /// WindowServer took it.
 pub(crate) fn associate_mouse(connected: bool) -> bool {
-    let _guard = POINTER_OWNERSHIP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // SAFETY: a plain bool in; the call only attaches or detaches the cursor from
-    // the mouse, under `POINTER_OWNERSHIP`.
+    let _guard = POINTER_OWNERSHIP.locked();
+    // SAFETY: a plain bool in; the call only attaches or detaches the cursor from the mouse, under `POINTER_OWNERSHIP`.
     let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 };
     if ok {
         DETACHED.store(!connected, Ordering::SeqCst);
@@ -169,6 +163,63 @@ pub(crate) enum Outcome {
     Refused(&'static str),
     /// Stopped partway; the button the loan pressed was let go.
     Stopped(&'static str),
+}
+
+impl Outcome {
+    fn fail(started: bool, why: &'static str) -> Self {
+        if started {
+            Self::Stopped(why)
+        } else {
+            Self::Refused(why)
+        }
+    }
+
+    fn interrupted(started: bool) -> Self {
+        Self::fail(
+            started,
+            if touched() {
+                "the user moved the mouse or pressed a key"
+            } else {
+                "the approval ended"
+            },
+        )
+    }
+}
+
+fn begin_session() -> Result<
+    (
+        std::sync::MutexGuard<'static, ()>,
+        CFRetained<CGEventSource>,
+    ),
+    Outcome,
+> {
+    let Ok(session) = SESSION_INPUT.try_lock() else {
+        return Err(Outcome::Refused(
+            "another operation holds the session's keyboard or pointer",
+        ));
+    };
+    if let Some(why) = inputs_busy() {
+        return Err(Outcome::Refused(why));
+    }
+    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return Err(Outcome::Refused(
+            "the input event source could not be created",
+        ));
+    };
+    Ok((session, source))
+}
+
+fn begin_poster(
+    flags: CGEventFlags,
+) -> Result<(std::sync::MutexGuard<'static, ()>, Poster), Outcome> {
+    let (session, source) = begin_session()?;
+    Ok((
+        session,
+        Poster {
+            source: Some(source),
+            flags,
+        },
+    ))
 }
 
 struct Poster {
@@ -259,9 +310,7 @@ struct Holding;
 
 impl Holding {
     fn new(pid: i32) -> Self {
-        let _guard = POINTER_OWNERSHIP
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = POINTER_OWNERSHIP.locked();
         HOLDING.store(pid, Ordering::SeqCst);
         Self
     }
@@ -269,9 +318,7 @@ impl Holding {
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        let _guard = POINTER_OWNERSHIP
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = POINTER_OWNERSHIP.locked();
         HOLDING.store(0, Ordering::SeqCst);
     }
 }
@@ -287,8 +334,7 @@ fn inputs_busy() -> Option<&'static str> {
     }
     let held = user_button_down()
         || (0..3).any(|button| {
-            // SAFETY: plain enum and integer arguments; the call only reads the
-            // session's button state.
+            // SAFETY: plain enum and integer arguments; the call only reads the session's button state.
             unsafe { CGEventSourceButtonState(CGEventSourceStateID::CombinedSessionState, button) }
         })
         // SAFETY: a plain enum argument; the call only reads the session's modifier flags.
@@ -330,9 +376,6 @@ pub(crate) enum DragPhase {
     Release,
 }
 
-/// Send Escape to the drag's source app `src_pid` to end its drag session,
-/// only while it is still the user's untouched front app and `can_escape`
-/// allows it, as checked before and again after the events are made.
 fn press_escape(poster: &Poster, src_pid: i32, can_escape: &impl Fn() -> bool) {
     let may_press = || {
         !touched()
@@ -357,8 +400,6 @@ fn press_escape(poster: &Poster, src_pid: i32, can_escape: &impl Fn() -> bool) {
     }
 }
 
-/// How many steps cover `distance` at one per `per_step` points, from `min`
-/// to `max`.
 fn step_count(distance: f64, per_step: f64, min: u32, max: u32) -> u32 {
     let raw = (distance / per_step).ceil();
     if raw.is_nan() {

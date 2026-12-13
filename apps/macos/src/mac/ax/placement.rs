@@ -231,8 +231,7 @@ pub(crate) fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
 /// process's input gate itself, as a real-input loan does.
 pub(crate) fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
     let write = |name: &str, value: Option<CFRetained<AXValue>>| {
-        // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone
-        // app only makes the request return an error.
+        // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app only makes the request return an error.
         value.is_some_and(|v| unsafe {
             window.set_attribute_value(&CFString::from_str(name), &v) == AXError::Success
         })
@@ -320,8 +319,7 @@ pub(crate) fn set_frame_repark_if(
         return Ok(());
     }
     let app = application(target.pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(timeout_secs) };
     let list = try_elements_attribute(&app, "AXWindows").map_err(|err| {
         if err == AXError::CannotComplete {
@@ -332,8 +330,7 @@ pub(crate) fn set_frame_repark_if(
     })?;
     let mut found = None;
     for w in list {
-        // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the
-        // value on it.
+        // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { w.set_messaging_timeout(timeout_secs) };
         if window_id(&w) == Some(target.window_id) {
             found = Some(w);

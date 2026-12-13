@@ -18,25 +18,23 @@ use std::thread;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, e2e_eprintln, e2e_println, env_count, instance, json, now_ms, out, probe, run,
+    Control, e2e_main, e2e_println, env_count, instance, json, now_ms, out, probe, run,
     running_headed, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool, try_osa,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running_headed("Calculator") {
-        skip("Calculator is running; quit it to measure");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = measure();
-        drop(try_osa("tell application \"Calculator\" to quit"));
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running_headed("Calculator") {
+            skip("Calculator is running; quit it to measure");
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = measure();
+            drop(try_osa("tell application \"Calculator\" to quit"));
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -68,7 +66,6 @@ fn log_path() -> std::path::PathBuf {
     ))
 }
 
-/// Every timing taken so far, in milliseconds, by measure.
 #[derive(Default)]
 struct Samples {
     fresh: Vec<f64>,
@@ -83,8 +80,6 @@ struct Samples {
     quiet_steps: Vec<f64>,
 }
 
-/// One round: create, end, reuse, launch Calculator, then click, screenshot,
-/// step and read window state on it, and end the display.
 fn measure_round(control: &Control, round: usize, samples: &mut Samples) -> Result<()> {
     let key = format!("perf-{round}");
     // A size no spare has, so the display is new.

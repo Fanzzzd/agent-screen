@@ -143,8 +143,6 @@ pub(super) async fn settle_screenshot(
     Ok(result)
 }
 
-/// The `region` of a zoom, in display points, as `[x0, y0, x1, y1]` in
-/// screenshot pixels inside the `pixels`-sized picture.
 fn zoom_region(p: &Args<'_>, scale: f64, pixels: (f64, f64)) -> Result<Option<Rect>, ControlError> {
     Ok(match p.0.get("region").and_then(Value::as_array) {
         Some(r) => {

@@ -13,17 +13,13 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, allow_on_your_screen, check, e2e_eprintln, field_app, instance, json, run,
-    sh_lenient, sleep_ms, start_test_app, stop_test_app,
+    McpClient, allow_on_your_screen, check, field_app, json, run_e2e, sh_lenient, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         allow_on_your_screen(
             "Field",
             200,

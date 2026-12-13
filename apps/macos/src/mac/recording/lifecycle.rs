@@ -8,6 +8,7 @@ use super::state::Finishing;
 use super::{Done, LONGEST, PartialFiles, RECORDINGS, StartTicket, folder};
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback::{self, Size};
+use agent_screen_model::sync::LockExt as _;
 use screencapturekit::prelude::*;
 use screencapturekit::recording_output::{
     RecordingCallbacks, SCRecordingOutput, SCRecordingOutputCodec, SCRecordingOutputConfiguration,
@@ -76,10 +77,7 @@ pub(crate) fn start_reserved(
     let start_mark = began.clone();
     let callbacks = RecordingCallbacks::new()
         .on_start(move || {
-            start_mark
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_insert_with(Instant::now);
+            start_mark.locked().get_or_insert_with(Instant::now);
         })
         .on_fail(move |error| {
             log::warn!("recording of display {id} failed: {error}");
@@ -166,15 +164,12 @@ pub(crate) fn start_reserved(
     Ok((video, timeline, codec))
 }
 
-/// Close an unfinished timeline and remove it, keeping `partial` from
-/// removing the video before the stream is cleaned up.
 fn abandon_timeline(writer: BufWriter<std::fs::File>, partial: &mut PartialFiles, timeline: &Path) {
     drop(writer);
     partial.keep();
     super::discard(timeline);
 }
 
-/// The names of a recording's video, sound and timeline files in `folder`.
 fn file_names(
     folder: &Path,
     label: &str,
@@ -207,8 +202,6 @@ fn file_names(
     ))
 }
 
-/// The pixel size to record display `id` at, whose bounds in points are
-/// `width` by `height`.
 fn capture_pixels(id: DisplayId, width: f64, height: f64) -> (u32, u32) {
     let points = (crate::num::trunc_u32(width), crate::num::trunc_u32(height));
     // Test builds may record at one pixel per point, to compare the cost.
@@ -218,8 +211,6 @@ fn capture_pixels(id: DisplayId, width: f64, height: f64) -> (u32, u32) {
     crate::mac::cg::pixel_size(id).unwrap_or(points)
 }
 
-/// The recording output's configuration for `video`, and the codec it
-/// records with.
 fn output_configuration(
     video: &Path,
 ) -> Result<(SCRecordingOutputConfiguration, &'static str), String> {
@@ -250,8 +241,6 @@ fn output_configuration(
     Ok((configured, codec))
 }
 
-/// Create the timeline file, arm cleanup immediately after creation, and write
-/// its metadata line.
 fn open_timeline(
     timeline: &Path,
     video: &Path,
@@ -288,8 +277,6 @@ fn open_timeline(
     Ok((writer, partial))
 }
 
-/// Stop the recording of display `id` that `token` names after `LONGEST`, if
-/// it is still going: a forgotten recording must not run forever.
 fn stop_when_forgotten(id: DisplayId, token: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(LONGEST);
@@ -354,16 +341,6 @@ fn discard(recording: Recording) {
     super::discard(&timeline);
 }
 
-/// Stop and detach `sound` on its own background thread, and return the slot
-/// its outcome is handed over in.
-///
-/// Start stopping/detaching sound in parallel on its own background thread
-/// WITHOUT joining before video/timeline finalization: a slow video stop
-/// never delays sound teardown, AND a stalled sound stop can never block
-/// video completion or the timeline footer. Uses an explicit `SoundHandoff`
-/// state under a mutex so a stop completing right at timeout NEVER leaks
-/// `.sound.mov` (either `finish` claims it or the worker hands it to
-/// `defer_unlink_after_terminal` before releasing `stop_guard`).
 fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
     // Stop the sound follower immediately BEFORE spawning so even if
     // thread creation fails, the follower exits and releases its stream
@@ -379,19 +356,13 @@ fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
     let spawned = std::thread::Builder::new()
         .name("recording-sound-stop".into())
         .spawn(move || {
-            let Some((sound, stop_guard)) = worker_sound
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            else {
+            let Some((sound, stop_guard)) = worker_sound.locked().take() else {
                 return;
             };
             let stopped = stop_sound_stream(sound);
             let (lock, cv) = &*worker_slot;
             let abandoned = {
-                let mut state = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut state = lock.locked();
                 if let SoundHandoff::Abandoned = *state {
                     Some(stopped)
                 } else {
@@ -409,18 +380,12 @@ fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
             drop(stop_guard);
         });
     if spawned.is_err() {
-        if let Some((sound, stop_guard)) = sound_box
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+        if let Some((sound, stop_guard)) = sound_box.locked().take() {
             // Defer `stop_sound_stream` until AFTER video teardown (inside
             // `claim_sound_handoff`) because `remove_recording_output` can
             // block waiting on the sound writer's terminal callback.
             let (lock, cv) = &*slot;
-            *lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = SoundHandoff::Inline(sound);
+            *lock.locked() = SoundHandoff::Inline(sound);
             cv.notify_all();
             drop(stop_guard);
         }
@@ -431,8 +396,6 @@ fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
     slot
 }
 
-/// Wait for the video's terminal callback, dropping `stream` and `output`
-/// on the way, and say how it went and how many seconds were recorded.
 fn wait_for_video(
     finished: &mpsc::Receiver<Result<(), String>>,
     stream: SCStream,
@@ -440,10 +403,7 @@ fn wait_for_video(
     began: &Mutex<Option<Instant>>,
     last_clock: f64,
 ) -> (Result<Result<(), String>, mpsc::RecvTimeoutError>, f64) {
-    let started = began
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some();
+    let started = began.locked().is_some();
     // Video always gets the full shutdown deadline (never cut short at 115 s
     // by the audio mux reserve) so a late-finishing video still produces a
     // complete MP4 + timeline footer (and still muxes with an already-ready
@@ -478,19 +438,14 @@ fn wait_for_video(
     (video_wait, seconds)
 }
 
-/// Seconds of video recorded so far, once the first frame is in.
 fn recorded_seconds(began: &Mutex<Option<Instant>>, output: &SCRecordingOutput) -> Option<f64> {
-    (*began
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+    (*began.locked())?;
     output
         .recorded_duration()
         .as_seconds()
         .filter(|t| t.is_finite() && *t >= 0.0)
 }
 
-/// Join the sound into the video, if its stop produced anything: the apps
-/// heard, the apps left out, and why there is no sound, if so.
 fn finish_sound_handoff(
     handoff: Option<SoundHandoffSlot>,
     video: &Path,
@@ -558,9 +513,7 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
                 .shutdown_deadline()
                 .is_some_and(|dl| Instant::now() >= dl);
             if !shutdown_expired {
-                let video_began = *began
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let video_began = *began.locked();
                 let sound_problem = if sound_handoff.is_some() {
                     Some("waiting for the video to finish before merging sound".into())
                 } else {
@@ -604,9 +557,7 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
     };
     let complete = !timeline_failed && problem.is_none();
     write_timeline_footer(&mut writer, &video, seconds, complete);
-    let video_began = *began
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let video_began = *began.locked();
     let (heard, left_out, sound_problem) =
         finish_sound_handoff(sound_handoff, &video, video_began, problem.is_none());
     log::info!(
@@ -634,8 +585,7 @@ fn chrono_like_stamp() -> String {
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     // SAFETY: `tm` is a C struct of integers (and a pointer on macOS); all-zero is valid.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: `now` and `tm` are valid locals; `localtime_r` is thread-safe and
-    // writes only to `tm`.
+    // SAFETY: `now` and `tm` are valid locals; `localtime_r` is thread-safe and writes only to `tm`.
     unsafe { libc::localtime_r(&raw const now, &raw mut tm) };
     format!(
         "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
@@ -651,10 +601,7 @@ fn chrono_like_stamp() -> String {
 /// Add a line to display `id`'s timeline, if it is being recorded:
 /// `event` with `t`, the seconds into the video.
 fn clock(recording: &Recording) -> Option<f64> {
-    (*recording
-        .began
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+    (*recording.began.locked())?;
     recording
         .output
         .recorded_duration()

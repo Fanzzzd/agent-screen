@@ -30,15 +30,16 @@
 //!
 //! Brings Dia forward at most twice, a few seconds each. Makes 1 display.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use agent_screen_model::sync::LockExt as _;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, Value, check, cut, fronts_during, instance, json, probe, round_i64, run, sh_lenient,
-    skip, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, check, cut, e2e_eprintln, e2e_main, e2e_println, exact_pid, focused_window,
+    front_pid, fronts_during, json, mark_log as mark, probe, round_i64, run, said_reply as said,
+    seen_event as seen, serve_agent_page, sh_lenient, since_events as since, skip, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 
@@ -78,88 +79,87 @@ const PRESSED: [(&str, &str); 3] = [
 ];
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if std::env::var("E2E_DIA").as_deref() != Ok("1") {
-        skip("Dia is your own browser: set E2E_DIA=1 to let the script bring it forward");
-    }
-    let Some(dia) = dia_pid() else {
-        skip("Dia isn't running");
-    };
-    let log: Log = Arc::default();
-    let port = match serve(log.clone()) {
-        Ok(port) => port,
-        Err(e) => {
-            agent_screen_tests::e2e_eprintln!("no loopback server: {e:#}");
-            return ExitCode::FAILURE;
+    e2e_main(|| {
+        if std::env::var("E2E_DIA").as_deref() != Ok("1") {
+            skip("Dia is your own browser: set E2E_DIA=1 to let the script bring it forward");
         }
-    };
-    run(|| {
-        let original = front_pid().context("no front app")?;
-        let yours = if original == dia {
-            finder_pid().context("Dia is in front and Finder isn't running")?
-        } else {
-            original
+        let Some(dia) = exact_pid("Dia") else {
+            skip("Dia isn't running");
         };
-        let workspace = aerospace_workspace();
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let found = enhanced(&control, dia, None, None)?;
-        let was = found["enhanced"].as_bool();
-        agent_screen_tests::e2e_println!(
-            "     Dia {dia}: AXManualAccessibility {}, AXEnhancedUserInterface {}",
-            found["manual"],
-            found["enhanced"]
-        );
-        control.call("debugFrontWait", json!({ "ms": 1500 }))?;
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": KEY, "title": "Dia press", "width": 1280, "height": 800 }),
-        )?;
-        let id = made["displayId"].clone();
-        let mut opened = None;
-        let result = test(&control, &id, dia, yours, port, &log, &mut opened);
-        // The attribute back as the script found it, your app back in
-        // front, then only the script's window closes, on the display.
-        let back = enhanced(&control, dia, Some(was.unwrap_or(false)), None);
-        let now = back.as_ref().ok().and_then(|v| v["enhanced"].as_bool());
-        check(
-            "Dia's AXEnhancedUserInterface is back to the value the script found",
-            now.unwrap_or(false) == was.unwrap_or(false),
-            format!("found {was:?}, now {now:?}"),
-        );
-        if front_pid() != Some(original) {
-            probe(&["activate", &original.to_string()]).ok();
-            sleep_ms(500);
-        }
-        if let Some(window) = opened {
-            let said = probe(&["close", &dia.to_string(), &window.to_string()]).unwrap_or_default();
-            sleep_ms(1000);
-            check(
-                "the script closes the Dia window it opened, on the display",
-                said.trim() == "closed",
-                said.trim(),
+        let log: Log = Arc::default();
+        let port = match serve_agent_page(AGENT_PAGE, log.clone()) {
+            Ok(port) => port,
+            Err(e) => {
+                e2e_eprintln!("no loopback server: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        };
+        run(|| {
+            let original = front_pid().context("no front app")?;
+            let yours = if original == dia {
+                exact_pid("Finder").context("Dia is in front and Finder isn't running")?
+            } else {
+                original
+            };
+            let workspace = aerospace_workspace();
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let found = enhanced(&control, dia, None, None)?;
+            let was = found["enhanced"].as_bool();
+            e2e_println!(
+                "     Dia {dia}: AXManualAccessibility {}, AXEnhancedUserInterface {}",
+                found["manual"],
+                found["enhanced"]
             );
-        }
-        control.call("debugFrontWait", json!({ "ms": 0 })).ok();
-        control
-            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-            .ok();
-        stop_test_app();
-        check(
-            "the app you were in is in front again",
-            front_pid() == Some(original),
-            format!("front {:?}, yours {original}", front_pid()),
-        );
-        let after = aerospace_workspace();
-        check(
-            "AeroSpace's focused workspace is the one you had",
-            after == workspace,
-            format!("before {workspace:?}, after {after:?}"),
-        );
-        result
+            control.call("debugFrontWait", json!({ "ms": 1500 }))?;
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": KEY, "title": "Dia press", "width": 1280, "height": 800 }),
+            )?;
+            let id = made["displayId"].clone();
+            let mut opened = None;
+            let result = test(&control, &id, dia, yours, port, &log, &mut opened);
+            // The attribute back as the script found it, your app back in
+            // front, then only the script's window closes, on the display.
+            let back = enhanced(&control, dia, Some(was.unwrap_or(false)), None);
+            let now = back.as_ref().ok().and_then(|v| v["enhanced"].as_bool());
+            check(
+                "Dia's AXEnhancedUserInterface is back to the value the script found",
+                now.unwrap_or(false) == was.unwrap_or(false),
+                format!("found {was:?}, now {now:?}"),
+            );
+            if front_pid() != Some(original) {
+                probe(&["activate", &original.to_string()]).ok();
+                sleep_ms(500);
+            }
+            if let Some(window) = opened {
+                let said =
+                    probe(&["close", &dia.to_string(), &window.to_string()]).unwrap_or_default();
+                sleep_ms(1000);
+                check(
+                    "the script closes the Dia window it opened, on the display",
+                    said.trim() == "closed",
+                    said.trim(),
+                );
+            }
+            control.call("debugFrontWait", json!({ "ms": 0 })).ok();
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            stop_test_app();
+            check(
+                "the app you were in is in front again",
+                front_pid() == Some(original),
+                format!("front {:?}, yours {original}", front_pid()),
+            );
+            let after = aerospace_workspace();
+            check(
+                "AeroSpace's focused workspace is the one you had",
+                after == workspace,
+                format!("before {workspace:?}, after {after:?}"),
+            );
+            result
+        })
     })
 }
 
@@ -205,18 +205,18 @@ fn test(
     };
     let tree0 = tree(control, id, window)?;
     let lines: Vec<&str> = tree0.lines().filter(|l| l.contains("\"press ")).collect();
-    agent_screen_tests::e2e_println!("     the page's elements: {lines:?}");
+    e2e_println!("     the page's elements: {lines:?}");
 
     // Step 4: what Dia lists with AXManualAccessibility alone.
     let base = enhanced(control, dia, None, Some(window))?;
     let base_actions = page_actions(&base);
-    agent_screen_tests::e2e_println!("     actions before: {base_actions:?}");
+    e2e_println!("     actions before: {base_actions:?}");
     let base_press = presses(&base_actions);
 
     // Step 5: AXEnhancedUserInterface on.
     let started = Instant::now();
     let on = enhanced(control, dia, Some(true), Some(window))?;
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     set on: answered {}, now {}",
         on["answered"],
         on["enhanced"]
@@ -226,7 +226,7 @@ fn test(
         sleep_ms(200);
         on_actions = page_actions(&enhanced(control, dia, None, Some(window))?);
     }
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     actions after {} ms: {on_actions:?}",
         started.elapsed().as_millis()
     );
@@ -237,7 +237,7 @@ fn test(
             .any(|(l, a)| l == label && a.iter().any(|a| a == "AXPress"))
     };
     let listed = lists("press button") && lists("press link");
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     Dia takes AXEnhancedUserInterface: {took}; the button and the link list AXPress with it: {listed} ({base_press} pressable before, {} after)",
         presses(&on_actions)
     );
@@ -270,7 +270,7 @@ fn test(
         } else {
             "posted click"
         };
-        agent_screen_tests::e2e_println!("     press {label}: {route}, page {page:?}");
+        e2e_println!("     press {label}: {route}, page {page:?}");
         fired.push((label, route, clicked, route == expected));
     }
     let press_fires = fired.len() == PRESSED.len()
@@ -290,7 +290,7 @@ fn test(
     let mut beside = false;
     if user_window == window {
         leave_dia(yours);
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "     steps 7 and 4.3 skipped: Dia focused the script's window, so it has no window of yours to work beside (your Dia windows on screen: {})",
             yours_before.len()
         );
@@ -309,13 +309,10 @@ fn test(
             reply
         })?;
         let page = since(log, from);
-        let focus = focus
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let focus = focus.locked().clone();
         leave_dia(yours);
         withdraw(control, id, &clicked);
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "     click beside your window: {}",
             cut(&said(&clicked), 400)
         );
@@ -370,14 +367,14 @@ fn test(
         let page = since(log, from);
         withdraw(control, id, &picked);
         withdraw(control, id, &typed);
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "     field click: {} | type: {} | page {page:?}",
             cut(&said(&picked), 300),
             cut(&said(&typed), 300)
         );
         let through_value = typed.as_ref().is_ok_and(|v| v["route"] == "accessibility")
             && page.iter().any(|e| e == "input f abc");
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "     4.3: type in Dia's field beside your window {}",
             if through_value {
                 "went in through AXValue"
@@ -397,23 +394,21 @@ fn test(
                 "x": 40, "y": 40, "width": 900, "height": 640 }),
     );
     let place_ms = placed_at.elapsed().as_millis();
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     place_window with it set: {place_ms} ms, {}",
         cut(&said(&placed), 200)
     );
     let cpu_on = cpu_seconds(Duration::from_secs(10));
     enhanced(control, dia, Some(false), None)?;
     let cpu_off = cpu_seconds(Duration::from_secs(10));
-    agent_screen_tests::e2e_println!(
-        "     Dia CPU over 10 s: set {cpu_on:.2} s, unset {cpu_off:.2} s"
-    );
+    e2e_println!("     Dia CPU over 10 s: set {cpu_on:.2} s, unset {cpu_off:.2} s");
     let after: Vec<_> = frames(dia).into_iter().filter(|f| f.0 != window).collect();
     check(
         "your Dia windows' frames are unchanged",
         after == yours_before,
         format!("before {yours_before:?}, after {after:?}"),
     );
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     Phase C probe (AXPress listed, press fires, click beside your window): {}",
         match (listed, beside) {
             (false, _) => "FAIL, Dia lists no AXPress",
@@ -524,9 +519,7 @@ fn sample_focus(
         let started = Instant::now();
         while started.elapsed() < span {
             let w = focused_window(dia);
-            into.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(w);
+            into.locked().push(w);
             sleep_ms(10);
         }
     })
@@ -568,32 +561,6 @@ fn aerospace_workspace() -> String {
     sh_lenient("aerospace", &["list-workspaces", "--focused"])
         .trim()
         .to_string()
-}
-
-fn dia_pid() -> Option<i32> {
-    sh_lenient("/usr/bin/pgrep", &["-x", "Dia"])
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse().ok())
-}
-
-fn finder_pid() -> Option<i32> {
-    sh_lenient("/usr/bin/pgrep", &["-x", "Finder"])
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse().ok())
-}
-
-fn front_pid() -> Option<i32> {
-    probe(&["frontpid"]).ok()?.trim().parse().ok()
-}
-
-/// Dia's focused window, as Accessibility names it, 0 for none.
-fn focused_window(pid: i32) -> u64 {
-    probe(&["focused", &pid.to_string()])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
 }
 
 /// Dia's on-screen windows' records, by id.
@@ -656,7 +623,6 @@ fn element(tree: &str, label: &str) -> Result<(String, (i64, i64))> {
     Ok((line.to_string(), (x.trim().parse()?, y.trim().parse()?)))
 }
 
-/// The number `get_window_state` gives the element labelled `label`.
 fn number(tree: &str, label: &str) -> Result<u64> {
     let (line, _) = element(tree, label)?;
     line.trim_start()
@@ -677,106 +643,4 @@ fn request_number(reply: &Result<Value>) -> Option<u64> {
         .next()?
         .parse()
         .ok()
-}
-
-/// An answer, or the error's text.
-fn said(reply: &Result<Value>) -> String {
-    match reply {
-        Ok(v) => v.to_string(),
-        Err(e) => format!("error: {e}"),
-    }
-}
-
-fn mark(log: &Log) -> usize {
-    log.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len()
-}
-
-fn since(log: &Log, from: usize) -> Vec<String> {
-    log.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)[from..]
-        .to_vec()
-}
-
-/// Wait up to `ms` for the page to report `event` after `from`.
-fn seen(log: &Log, from: usize, event: &str, ms: u64) -> bool {
-    let started = Instant::now();
-    loop {
-        if since(log, from).iter().any(|e| e == event) {
-            return true;
-        }
-        if started.elapsed() > Duration::from_millis(ms) {
-            return false;
-        }
-        sleep_ms(100);
-    }
-}
-
-/// Serve the agent's page on a free loopback port, logging what it says.
-fn serve(log: Log) -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("bind")?;
-    let port = listener.local_addr()?.port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let log = log.clone();
-            std::thread::spawn(move || {
-                answer(stream, &log).ok();
-            });
-        }
-    });
-    Ok(port)
-}
-
-fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut first = String::new();
-    reader.read_line(&mut first)?;
-    let mut line = String::new();
-    while reader.read_line(&mut line)? > 2 {
-        line.clear();
-    }
-    let path = first.split_whitespace().nth(1).unwrap_or("/");
-    let body = match path.split_once('?') {
-        Some(("/log", query)) => {
-            let event = query.strip_prefix("e=").unwrap_or_default();
-            log.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(decode(event));
-            String::new()
-        }
-        _ if path == "/agent" => AGENT_PAGE.to_string(),
-        _ => String::new(),
-    };
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-    Ok(())
-}
-
-/// A query value, percent-decoded.
-fn decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-            }
-            b'+' => out.push(b' '),
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }

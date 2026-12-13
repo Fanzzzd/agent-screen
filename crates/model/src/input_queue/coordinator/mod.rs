@@ -424,7 +424,6 @@ fn compact_front_operation(operation: &str) -> String {
     format!("{header}{prefix}")
 }
 
-/// SHA-256's round constants.
 const K: [u32; 64] = [
     0x428a_2f98,
     0x7137_4491,

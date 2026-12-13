@@ -229,8 +229,6 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
     placed
 }
 
-/// A reopened window the user took while the agent's move failed: once the
-/// window is positively back on a physical User Display, it stays with them.
 struct ReturnedReopen {
     target: WindowTarget,
     id: DisplayId,
@@ -243,7 +241,6 @@ struct ReturnedReopen {
 }
 
 impl ReturnedReopen {
-    /// True when the window stays with the user.
     async fn to_user(&self, core: &Entity<Core>, cx: &mut AsyncApp) -> bool {
         let Self {
             target,

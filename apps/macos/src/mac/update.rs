@@ -15,6 +15,7 @@
 //! development bundle, runs without updates.
 
 use super::native::{self, MenuAction, Native};
+use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::update::Channel;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
@@ -94,8 +95,7 @@ define_class!(
                 d.borrow()
                     .as_ref()
                     .map_or(Bool::NO, |inner| {
-                        // SAFETY: `-respondsToSelector:` takes a SEL and
-                        // returns BOOL; `inner` is Sparkle's live driver.
+                        // SAFETY: `-respondsToSelector:` takes a SEL and returns BOOL; `inner` is Sparkle's live driver.
                         unsafe { msg_send![&**inner, respondsToSelector: sel] }
                     })
             })
@@ -107,9 +107,7 @@ define_class!(
                 d.borrow()
                     .as_ref()
                     .map_or(Bool::NO, |inner| {
-                        // SAFETY: `-conformsToProtocol:` takes a Protocol
-                        // object and returns BOOL; `inner` is Sparkle's live
-                        // driver.
+                        // SAFETY: `-conformsToProtocol:` takes a Protocol object and returns BOOL; `inner` is Sparkle's live driver.
                         unsafe { msg_send![&**inner, conformsToProtocol: protocol] }
                     })
             })
@@ -147,10 +145,8 @@ define_class!(
             ACTIVE_ITEM_NIGHTLY.with(|f| f.set(item_is_nightly(item)));
             STANDARD_DRIVER.with(|d| {
                 if let Some(inner) = d.borrow().as_ref() {
-                    // SAFETY: forwards the call Sparkle made to us with the
-                    // same arguments, to the standard driver that
-                    // implements `-showUpdateFoundWithAppcastItem:state:reply:`
-                    // and returns void.
+                    // SAFETY: forwards the call Sparkle made to us with the same arguments, to the standard driver that
+                    // implements `-showUpdateFoundWithAppcastItem:state:reply:` and returns void.
                     unsafe {
                         let () = msg_send![
                             &**inner,
@@ -174,10 +170,8 @@ define_class!(
             }
             STANDARD_DRIVER.with(|d| {
                 if let Some(inner) = d.borrow().as_ref() {
-                    // SAFETY: forwards the call Sparkle made to us, with the
-                    // same reply block, to the standard driver, which
-                    // implements `-showReadyToInstallAndRelaunch:` and
-                    // returns void.
+                    // SAFETY: forwards the call Sparkle made to us, with the same reply block, to the standard driver,
+                    // which implements `-showReadyToInstallAndRelaunch:` and returns void.
                     unsafe {
                         let () = msg_send![&**inner, showReadyToInstallAndRelaunch: reply];
                     }
@@ -239,10 +233,8 @@ define_class!(
                 let domain = NSString::from_str("com.fanzzzd.AgentScreen.update");
                 let message =
                     NSString::from_str("Skipped a Nightly build after switching to Stable.");
-                // SAFETY: `NSLocalizedDescriptionKey` is a Foundation constant
-                // string, valid for the process; `error` is non-null (checked)
-                // and is Sparkle's NSError out-parameter, which this callback
-                // may write once.
+                // SAFETY: `NSLocalizedDescriptionKey` is a Foundation constant string, valid for the process; `error`
+                // is non-null (checked) and is Sparkle's NSError out-parameter, which this callback may write once.
                 unsafe {
                     let info: Retained<NSDictionary<NSString, AnyObject>> =
                         NSDictionary::from_slices(
@@ -419,9 +411,7 @@ pub(crate) fn feed() -> String {
 
 /// The update channel the user picked in Settings, Stable without one.
 pub(crate) fn channel() -> Channel {
-    let mut cached = CHANNEL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cached = CHANNEL.locked();
     *cached.get_or_insert_with(load_channel)
 }
 
@@ -433,9 +423,7 @@ pub(crate) fn channel() -> Channel {
 /// False when `channel` was already the one.
 pub(crate) fn set_channel(channel: Channel) -> bool {
     {
-        let mut cached = CHANNEL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cached = CHANNEL.locked();
         if *cached.get_or_insert_with(load_channel) == channel {
             return false;
         }
@@ -502,8 +490,7 @@ pub(crate) fn start() {
             return;
         };
         // Sparkle, signed with the app, from its own Frameworks folder.
-        // SAFETY: loads Sparkle from this app's own signed Frameworks folder,
-        // on the main thread; its initialisers have no preconditions of ours.
+        // SAFETY: loads Sparkle from this app's own signed Frameworks folder, on the main thread; its initialisers have no preconditions of ours.
         if !unsafe { bundle.load() } {
             log::warn!("update: couldn't load {path}");
             return;
@@ -574,9 +561,8 @@ fn start_updater() -> bool {
         return false;
     };
     let host = NSBundle::mainBundle();
-    // SAFETY: `+alloc` gives an uninitialised SPUStandardUserDriver, which
-    // `-initWithHostBundle:delegate:` consumes with an NSBundle and a nil
-    // delegate and returns initialised, or nil.
+    // SAFETY: `+alloc` gives an uninitialised SPUStandardUserDriver, which `-initWithHostBundle:delegate:` consumes
+    // with an NSBundle and a nil delegate and returns initialised, or nil.
     let standard: Option<Retained<AnyObject>> = unsafe {
         let allocated: Allocated<AnyObject> = msg_send![driver_class, alloc];
         msg_send![
@@ -588,8 +574,7 @@ fn start_updater() -> bool {
     let Some(standard) = standard else {
         return false;
     };
-    // SAFETY: `UserDriver` is defined in this file and inherits `NSObject`,
-    // whose `-init` takes no arguments.
+    // SAFETY: `UserDriver` is defined in this file and inherits `NSObject`, whose `-init` takes no arguments.
     let user_driver: Retained<UserDriver> = unsafe { msg_send![UserDriver::alloc(), init] };
     // SAFETY: as for `UserDriver`, with `Delegate`.
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
@@ -597,9 +582,8 @@ fn start_updater() -> bool {
     // forwarded protocol checks during init see it.
     STANDARD_DRIVER.with(|d| *d.borrow_mut() = Some(standard));
     // SAFETY: `+alloc` gives an uninitialised SPUUpdater, which
-    // `-initWithHostBundle:applicationBundle:userDriver:delegate:` consumes with
-    // two NSBundles, an SPUUserDriver and an SPUUpdaterDelegate object, and
-    // returns initialised, or nil.
+    // `-initWithHostBundle:applicationBundle:userDriver:delegate:` consumes with two NSBundles, an SPUUserDriver and an
+    // SPUUpdaterDelegate object, and returns initialised, or nil.
     let updater: Option<Retained<AnyObject>> = unsafe {
         let allocated: Allocated<AnyObject> = msg_send![updater_class, alloc];
         msg_send![
@@ -614,8 +598,7 @@ fn start_updater() -> bool {
         STANDARD_DRIVER.with(|d| *d.borrow_mut() = None);
         return false;
     };
-    // SAFETY: `-startUpdater:` takes an optional NSError** (null here) and
-    // returns BOOL.
+    // SAFETY: `-startUpdater:` takes an optional NSError** (null here) and returns BOOL.
     let started: Bool =
         unsafe { msg_send![&*updater, startUpdater: std::ptr::null_mut::<*mut NSError>()] };
     if !started.as_bool() {
@@ -632,8 +615,7 @@ fn start_updater() -> bool {
     // through the scheduled check still hears of a release at launch.
     let every =
         f64::from(u32::try_from(agent_screen_model::update::CHECK_EVERY_SECS).unwrap_or(u32::MAX));
-    // SAFETY: `-setUpdateCheckInterval:` takes an NSTimeInterval (double) and
-    // returns void.
+    // SAFETY: `-setUpdateCheckInterval:` takes an NSTimeInterval (double) and returns void.
     let () = unsafe { msg_send![&*updater, setUpdateCheckInterval: every] };
     UPDATER.with(|u| *u.borrow_mut() = Some(updater));
     USER_DRIVER.with(|u| *u.borrow_mut() = Some(user_driver));
@@ -668,8 +650,7 @@ pub(crate) fn check() {
 pub(crate) fn check_in_background() {
     UPDATER.with(|u| {
         if let Some(updater) = u.borrow().as_ref() {
-            // SAFETY: `-checkForUpdatesInBackground` takes no arguments and
-            // returns void.
+            // SAFETY: `-checkForUpdatesInBackground` takes no arguments and returns void.
             let () = unsafe { msg_send![&**updater, checkForUpdatesInBackground] };
         }
     });

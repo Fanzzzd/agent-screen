@@ -29,7 +29,6 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// The `q` quantile (0 to 1) of the sorted `took`, in ms.
 fn quantile(took: &[Duration], q: f64) -> f64 {
     #[expect(
         clippy::cast_possible_truncation,
@@ -90,7 +89,6 @@ fn versus(label: &str, rounds: usize, mut before: impl FnMut(), mut after: impl 
     );
 }
 
-/// The window-list and frame queries that need no particular window.
 fn bench_listings() {
     time("cg::on_screen_ids (OnScreenOnly ids)", rounds(), || {
         std::hint::black_box(cg::on_screen_ids());
@@ -147,7 +145,6 @@ fn bench_listings() {
     );
 }
 
-/// The queries about one window and its process.
 fn bench_front_window(t: WindowTarget, mid: (f64, f64)) {
     time("cg::windows_of(pid) (OptionAll)", rounds(), || {
         std::hint::black_box(cg::windows_of(t.pid));
@@ -201,7 +198,6 @@ fn bench_front_window(t: WindowTarget, mid: (f64, f64)) {
     });
 }
 
-/// The cost of finding and putting away the windows an app has off screen.
 fn bench_away(normal: &[cg::WindowInfo]) {
     // The app with the most normal windows off screen: what put_away pays
     // for an app the agent names.

@@ -251,9 +251,6 @@ pub(crate) async fn key(
     }
 }
 
-/// For a Return that will press something: the watcher and its reading
-/// from before the key, so the press's effect can be told after. None when
-/// no press is watched.
 async fn press_watch(
     id: DisplayId,
     b: Beside,
@@ -291,12 +288,8 @@ async fn press_watch(
     Ok(Some((watcher, before)))
 }
 
-/// What the key's accessibility write did: how, the selection to keep and
-/// the action taken, with the field's label.
 type Written = ((String, Option<Selection>, Option<ax::Action>), String);
 
-/// The key write's outcome, the element, the focus guard it used, and
-/// whether the guard was checked already.
 type KeyWrite = (
     Result<Result<Written, WriteError>, ControlError>,
     ax::Sendable,
@@ -304,9 +297,6 @@ type KeyWrite = (
     bool,
 );
 
-/// The key's accessibility write, run off the main thread: what it did,
-/// the element and focus guard it used, and whether the guard was checked
-/// already.
 fn write_key(
     id: DisplayId,
     b: Beside,

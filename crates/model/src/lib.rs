@@ -91,6 +91,7 @@ pub mod shared_app;
 pub mod spaces;
 pub mod spares;
 pub mod substitute;
+pub mod sync;
 pub mod takeover_end;
 pub mod tcc_reset;
 pub mod transit;

@@ -31,9 +31,9 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, check, command, debug_pid, e2e_eprintln, e2e_println, field_app, hid, instance, json,
-    kill_ours, locked, now_ms, our_binary, out, own_input_now, probe, run, sign_step, skip,
-    sleep_ms, start_test_app, stop_test_app, tool, wait_for_idle,
+    Control, check, command, debug_pid, e2e_main, e2e_println, field_app, hid, json, kill_ours,
+    locked, now_ms, our_binary, out, own_input_now, probe, run, sign_step, skip, sleep_ms,
+    start_test_app, stop_test_app, tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -47,56 +47,53 @@ const RETURN: u16 = 36;
 const ESCAPE: u16 = 53;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let source = probe(&["source"]).unwrap_or_default();
-    let pinyin = source.to_lowercase().contains("pinyin")
-        || source.starts_with("com.apple.inputmethod.SCIM");
-    if !pinyin {
-        skip(&format!(
-            "select a pinyin input method (WeType or Pinyin - Simplified) first; the input source is {source}"
-        ));
-    }
-    if locked() {
-        skip("the screen is locked, and this test types with the real keyboard");
-    }
-    run(|| {
-        let field = field_app()?;
-        // A fresh app, so its log is this run's.
-        stop_test_app();
-        let log = std::env::var("E2E_LOG")
-            .unwrap_or_else(|_| out().join("viewerwetype-app.log").display().to_string());
-        // SAFETY: the script is still single-threaded here: no thread that
-        // reads the environment has started yet.
-        unsafe { std::env::set_var("E2E_LOG", &log) };
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let pointer = hid(&["where"])?;
-        let front = probe(&["frontpid"])?;
-        let mut typed = false;
-        let result = test(&control, &field, &source, &mut typed);
-        // A composition left in the Viewer, or anywhere the keys went, is
-        // cancelled, so no letter stays typed.
-        let left = control.call("debugViewer", json!({})).ok();
-        let composing = left.as_ref().is_none_or(|v| v["marked"].is_string());
-        if typed && (result.is_err() || composing) {
-            hid(&["key", &ESCAPE.to_string()]).ok();
+    e2e_main(|| {
+        let source = probe(&["source"]).unwrap_or_default();
+        let pinyin = source.to_lowercase().contains("pinyin")
+            || source.starts_with("com.apple.inputmethod.SCIM");
+        if !pinyin {
+            skip(&format!(
+                "select a pinyin input method (WeType or Pinyin - Simplified) first; the input source is {source}"
+            ));
         }
-        control
-            .call("debugShow", json!({ "surface": "collapse" }))
-            .ok();
-        kill_ours(our_binary("Field"));
-        if let Some((x, y)) = pointer.split_once(' ') {
-            hid(&["warp", x, y]).ok();
+        if locked() {
+            skip("the screen is locked, and this test types with the real keyboard");
         }
-        if probe(&["frontpid"])? != front {
-            probe(&["activate", front.trim()])?;
-        }
-        e2e_println!("     the app's log: {log}");
-        stop_test_app();
-        result
+        run(|| {
+            let field = field_app()?;
+            // A fresh app, so its log is this run's.
+            stop_test_app();
+            let log = std::env::var("E2E_LOG")
+                .unwrap_or_else(|_| out().join("viewerwetype-app.log").display().to_string());
+            // SAFETY: the script is still single-threaded here: no thread that reads the environment has started yet.
+            unsafe { std::env::set_var("E2E_LOG", &log) };
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let pointer = hid(&["where"])?;
+            let front = probe(&["frontpid"])?;
+            let mut typed = false;
+            let result = test(&control, &field, &source, &mut typed);
+            // A composition left in the Viewer, or anywhere the keys went, is
+            // cancelled, so no letter stays typed.
+            let left = control.call("debugViewer", json!({})).ok();
+            let composing = left.as_ref().is_none_or(|v| v["marked"].is_string());
+            if typed && (result.is_err() || composing) {
+                hid(&["key", &ESCAPE.to_string()]).ok();
+            }
+            control
+                .call("debugShow", json!({ "surface": "collapse" }))
+                .ok();
+            kill_ours(our_binary("Field"));
+            if let Some((x, y)) = pointer.split_once(' ') {
+                hid(&["warp", x, y]).ok();
+            }
+            if probe(&["frontpid"])? != front {
+                probe(&["activate", front.trim()])?;
+            }
+            e2e_println!("     the app's log: {log}");
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -193,13 +190,10 @@ fn parse(file: &Path) -> Typed {
     typed
 }
 
-/// The Viewer's state.
 fn viewer(control: &Control) -> Value {
     control.call("debugViewer", json!({})).unwrap_or_default()
 }
 
-/// What the cases share: the app, Field's line file, where the Viewer shows
-/// Field's text and the input method under test.
 struct Bench<'a> {
     control: &'a Control,
     saved: PathBuf,
@@ -215,7 +209,6 @@ impl Bench<'_> {
         viewer(self.control)
     }
 
-    /// Field's line: its text, and the text its own text view has marked.
     fn read(&self) -> (String, String) {
         let line = std::fs::read_to_string(&self.saved).unwrap_or_default();
         let mut parts = line.split('\t').map(str::to_string);
@@ -226,7 +219,6 @@ impl Bench<'_> {
     }
 }
 
-/// What one case typed and left behind.
 struct Run {
     before: Value,
     after: Value,
@@ -238,7 +230,6 @@ struct Run {
     typed: Typed,
 }
 
-/// The words typed and picked, in order.
 fn cases() -> [Case; 4] {
     [
         Case {
@@ -268,8 +259,6 @@ fn cases() -> [Case; 4] {
     ]
 }
 
-/// Click if the case asks, check the Viewer is ready to take keys, and read
-/// Field's text before them. Returns the Viewer's state, its route count and Field's text.
 fn prepare_case(b: &Bench, case: &Case) -> Result<(Value, usize, String)> {
     let name = case.name;
     if case.click {
@@ -319,7 +308,6 @@ fn prepare_case(b: &Bench, case: &Case) -> Result<(Value, usize, String)> {
     Ok((before, routes_before, text_before))
 }
 
-/// Type the case with `imetype`, watching Field and the Viewer meanwhile.
 fn type_case(
     b: &Bench,
     index: usize,
@@ -399,7 +387,6 @@ fn type_case(
     })
 }
 
-/// Every key reached the Viewer, letters went to the input method, and the pick sent its text.
 fn check_routes(case: &Case, run: &Run) {
     let name = case.name;
     let (before, after, routes_before) = (&run.before, &run.after, run.routes_before);
@@ -454,7 +441,6 @@ fn check_routes(case: &Case, run: &Run) {
     );
 }
 
-/// Field got the candidate's Chinese text and never held a letter.
 fn check_field_text(case: &Case, run: &Run) {
     let name = case.name;
     let (before, after) = (&run.before, &run.after);
@@ -500,8 +486,6 @@ fn check_field_text(case: &Case, run: &Run) {
     );
 }
 
-/// The input method's candidate window stayed up, never showed on the Agent
-/// Display, sat at the caret and did not jump.
 fn check_candidates(b: &Bench, case: &Case, run: &Run) {
     let name = case.name;
     let (before, typed, caret) = (&run.before, &run.typed, run.caret);

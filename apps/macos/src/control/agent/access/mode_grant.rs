@@ -16,7 +16,6 @@ use gpui::{AsyncApp, Entity};
 use serde_json::{Map, json};
 use std::time::Instant;
 
-/// What stays fixed while a mode grant re-resolves a request.
 struct Grant<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -51,7 +50,6 @@ impl Grant<'_> {
         ended_during_lifetime(self.core, self.id, self.initial, cx)
     }
 
-    /// The request goes on, waiting its turn for the holder.
     fn take_turn(&self) -> Asked {
         Asked::TakeTurn {
             remaining: self.remaining(),
@@ -85,7 +83,6 @@ impl Grant<'_> {
         }
     }
 
-    /// A user's window the mode now lets the agent take, or not.
     async fn users_window(
         &self,
         window: windows::Window,
@@ -115,8 +112,6 @@ impl Grant<'_> {
         }
     }
 
-    /// The take failed: the request ends with `err`, unless the mode or the
-    /// window changed meanwhile and asking again is right.
     async fn users_window_failed(
         &self,
         err: ControlError,
@@ -163,7 +158,6 @@ impl Grant<'_> {
         }
     }
 
-    /// A window a Review Display holds, which YOLO may take.
     async fn review_holder(&self, holder: Held, cx: &mut AsyncApp) -> Result<Asked, ControlError> {
         let (core, id, initial, target, app) =
             (self.core, self.id, self.initial, self.target, self.app);

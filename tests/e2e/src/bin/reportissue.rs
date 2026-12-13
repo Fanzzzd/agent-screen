@@ -18,6 +18,7 @@
     reason = "window frames are whole points read back from the system, so exact equality is the check"
 )]
 
+use agent_screen_model::sync::LockExt as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -63,11 +64,7 @@ impl Mock {
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
                 state.requests.fetch_add(1, Ordering::SeqCst);
-                state
-                    .paths
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(path.clone());
+                state.paths.locked().push(path.clone());
                 let body = if path.starts_with("/search/issues") {
                     if state.duplicate.load(Ordering::SeqCst) {
                         json!({ "items": [{ "number": 52, "state": "open", "title": "known", "html_url": "https://github.com/Fanzzzd/agent-screen/issues/52" }] })
@@ -153,7 +150,6 @@ fn report(error: &str) -> Value {
     })
 }
 
-/// The test app, the MCP client and the mock, with the card's readers.
 struct Rig<'a> {
     control: &'a Control,
     client: &'a McpClient,
@@ -184,7 +180,6 @@ impl Rig<'_> {
             .collect()
     }
 
-    /// The first report waits for the user, leaks nothing and shows on the card.
     fn check_first_report(&self) -> Result<()> {
         check("no card before a report", self.card().is_none(), "");
         let first = self
@@ -206,10 +201,7 @@ impl Rig<'_> {
             format!(
                 "{} requests: {:?}",
                 self.mock.count(),
-                self.mock
-                    .paths
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                self.mock.paths.locked()
             ),
         );
         let leaked: Vec<&str> = ["hunter2", "Payroll", "10.0.0.5", "ghp_abc123"]
@@ -270,7 +262,6 @@ impl Rig<'_> {
         Ok(())
     }
 
-    /// Later reports queue, one click opens one form, duplicates and Turn Off.
     fn check_later_reports(&self) -> Result<()> {
         let second = self
             .client

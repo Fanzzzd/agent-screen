@@ -29,8 +29,7 @@ pub(super) fn save_front() -> SavedFront {
     let window = theirs.and_then(ax::focused_window_id);
     let main = theirs.and_then(|p| {
         let app = ax::application(p);
-        // SAFETY: `app` is a live AX application element; the call only sets a
-        // timeout on it.
+        // SAFETY: `app` is a live AX application element; the call only sets a timeout on it.
         unsafe { app.set_messaging_timeout(0.1) };
         ax::window_id(&*ax::element_attribute(&app, "AXMainWindow")?)
     });
@@ -349,11 +348,8 @@ pub(super) fn give_back(
     confirmed
 }
 
-/// The front app, the focused app and the focused window, as one read.
 type FocusRead = (Option<i32>, Option<i32>, Option<u32>);
 
-/// One hand-back of the user's front app and windows, and the hold's budget
-/// it must keep inside.
 struct HandBack<'a> {
     saved: SavedFront,
     target: WindowTarget,
@@ -372,10 +368,6 @@ impl HandBack<'_> {
         (self.cancelled)()
     }
 
-    /// Keep hand-back focus writes strictly inside the armed hold's 3 s limit
-    /// (`MAX_HOLD_MS`). Once the watchdog expires the hold back to `Idle` (or
-    /// tap fails), `HoldBudget::Ended` returns `None` so hand-back never
-    /// invents a fresh AX/activation budget after releasing the user's input.
     fn hold_deadline(&self, margin_ms: u64, fallback: Duration) -> Option<Instant> {
         let Some(id) = self.hold_id else {
             return Some(Instant::now() + fallback);
@@ -390,17 +382,11 @@ impl HandBack<'_> {
         }
     }
 
-    /// Whether the hold's budget, less `margin_ms`, is already spent.
     fn hold_spent(&self, margin_ms: u64, fallback: Duration) -> bool {
         self.hold_deadline(margin_ms, fallback)
             .is_none_or(|dl| !restore_allowed(self.hold_id, dl))
     }
 
-    /// Non-blocking `WindowServer` focus restore first when we know the user's
-    /// window (or non-blocking `NSRunningApplication` activation when the
-    /// window is unknown or `give_front` didn't switch apps), registering
-    /// `catch::note_ours` BEFORE checking `restore_allowed` inside
-    /// `give_front_if`/`activate_if`.
     fn put_front_back(&self, front: i32, deadline: Instant) {
         let (target, hold_id) = (self.target, self.hold_id);
         if let Some(win) = self
@@ -538,7 +524,6 @@ impl HandBack<'_> {
         }
     }
 
-    /// The final read of the front and the focus, after the replay settles.
     fn read_focus(&self) -> FocusRead {
         let (saved, target) = (self.saved, self.target);
         if self.cancelled() {

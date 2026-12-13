@@ -186,7 +186,6 @@ pub(in crate::control::agent) async fn transfer_window_inner(
     Ok(reply)
 }
 
-/// What stays fixed while a window moves between two displays.
 struct Xfer<'a> {
     core: &'a Entity<Core>,
     from: DisplayId,
@@ -202,13 +201,11 @@ struct Xfer<'a> {
     w: u32,
 }
 
-/// Whether a turn waiter is moving and, if so, the app's bundle id.
 enum TurnBundle {
     None,
     Waiter(Option<String>),
 }
 
-/// What the move checks off-thread before it starts.
 struct Prep {
     stranded_from_lt: Option<u64>,
     stranded_review: bool,
@@ -217,7 +214,6 @@ struct Prep {
     move_auth: Option<MoveAuth>,
 }
 
-/// The records the move started with.
 struct Begun {
     moved: agent_screen_model::held::Transfer,
     record: Option<crate::model::Record>,
@@ -227,8 +223,6 @@ struct Begun {
 }
 
 impl Xfer<'_> {
-    /// A transfer that committed on an ended `to` already took the window
-    /// from the holder: its held input goes with it.
     fn release_holder(&self, from_lifetime: u64, release_from: bool, cx: &mut AsyncApp) {
         let Self { core, from, w, .. } = *self;
         if release_from {
@@ -245,7 +239,6 @@ impl Xfer<'_> {
         }
     }
 
-    /// The window is the asker's now.
     fn stop_holders_input(&self, from_lifetime: u64, cx: &mut AsyncApp) {
         let Self { core, from, w, .. } = *self;
         // The window is the asker's now: the original holder's drag in it, held or
@@ -278,8 +271,6 @@ impl Xfer<'_> {
         }
     }
 
-    /// The reads that come before the move: the holder's input ends, and
-    /// the window's app and the user's hands are read.
     async fn prepare(&self, cx: &mut AsyncApp) -> Result<Prep, ControlError> {
         let Self {
             core,
@@ -356,7 +347,6 @@ impl Xfer<'_> {
         })
     }
 
-    /// Claim the window on the main thread: the records move in one step.
     fn begin(
         &self,
         c: &mut Core,
@@ -470,8 +460,6 @@ impl Xfer<'_> {
             .map_err(ControlError::failed)
     }
 
-    /// The placement failed with `e`: take the move back. `Ok` hands the
-    /// records back when the window is on the display anyway.
     async fn unwind(
         &self,
         e: &str,
@@ -565,8 +553,6 @@ impl Xfer<'_> {
         )))
     }
 
-    /// The window is on `to`: record the move, or undo it if the display
-    /// ended or a newer turn took the window meanwhile.
     fn commit(
         &self,
         c: &mut Core,

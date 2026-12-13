@@ -42,8 +42,7 @@ pub(crate) fn watch_mouse() {
         | NSEventMask::LeftMouseDragged
         | NSEventMask::LeftMouseUp;
     let global =
-        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the
-        // call.
+        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         RcBlock::new(move |event: NonNull<NSEvent>| report_mouse(unsafe { event.as_ref() }));
     if let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global) {
         keep(monitor);
@@ -52,8 +51,7 @@ pub(crate) fn watch_mouse() {
     // windows from an agent's. Events posted to a pid never reach these.
     let user = RcBlock::new(|event: NonNull<NSEvent>| {
         use crate::mac::catch::Towards;
-        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the
-        // call.
+        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         let event = unsafe { event.as_ref() };
         if crate::mac::real_input::is_ours(event) {
             return;
@@ -118,8 +116,7 @@ pub(crate) fn watch_mouse() {
         keep(monitor);
     }
     let local = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the
-        // call.
+        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         let ev = unsafe { event.as_ref() };
         if crate::mac::real_input::is_ours(ev) {
             return std::ptr::null_mut();
@@ -128,8 +125,7 @@ pub(crate) fn watch_mouse() {
         event.as_ptr()
     });
     if let Some(monitor) =
-        // SAFETY: the handler returns the event it was given or null, as the local monitor
-        // contract allows, and AppKit retains the handler.
+        // SAFETY: the handler returns the event it was given or null, as the local monitor contract allows, and AppKit retains the handler.
         unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) }
     {
         keep(monitor);
@@ -151,15 +147,13 @@ pub(crate) fn watch_mouse() {
         | NSEventMask::KeyUp
         | NSEventMask::FlagsChanged;
     let self_guard = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the
-        // call.
+        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         if crate::mac::real_input::is_ours(unsafe { event.as_ref() }) {
             return std::ptr::null_mut();
         }
         event.as_ptr()
     });
-    // SAFETY: the handler returns the event it was given or null, as the local monitor contract
-    // allows, and AppKit retains the handler.
+    // SAFETY: the handler returns the event it was given or null, as the local monitor contract allows, and AppKit retains the handler.
     if let Some(monitor) = unsafe {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(self_block_mask, &self_guard)
     } {
@@ -316,11 +310,9 @@ pub(crate) fn watch_activations() {
     // The notification names the app, so no question goes to WindowServer;
     // frontmostApplication asks it synchronously and can wait seconds.
     let block = RcBlock::new(|note: NonNull<objc2_foundation::NSNotification>| {
-        // SAFETY: AppKit passes the handler a non-null pointer to the `NSNotification` that
-        // outlives the call.
+        // SAFETY: AppKit passes the handler a non-null pointer to the `NSNotification` that outlives the call.
         let app = unsafe { note.as_ref() }.userInfo().and_then(|info| {
-            // SAFETY: an immutable constant the framework initialises at load; reading it has no
-            // other effect.
+            // SAFETY: an immutable constant the framework initialises at load; reading it has no other effect.
             info.objectForKey(unsafe { objc2_app_kit::NSWorkspaceApplicationKey })
         });
         let app = app.and_then(|app| app.downcast::<NSRunningApplication>().ok());

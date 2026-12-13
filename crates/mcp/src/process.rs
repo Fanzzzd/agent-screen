@@ -20,8 +20,7 @@ pub fn identity(pid: i64) -> Option<Identity> {
     // SAFETY: proc_bsdinfo is plain C data, for which all-zero bytes are a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
-    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`, which is
-    // exactly `size` bytes long, and the pointer stays valid for the call.
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`, which is exactly `size` bytes long, and the pointer stays valid for the call.
     let read =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
     if read != size {
@@ -29,8 +28,7 @@ pub fn identity(pid: i64) -> Option<Identity> {
     }
     let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let capacity = u32::try_from(path.len()).ok()?;
-    // SAFETY: proc_pidpath writes at most `capacity` bytes into `path`, which
-    // holds that many, and the pointer stays valid for the call.
+    // SAFETY: proc_pidpath writes at most `capacity` bytes into `path`, which holds that many, and the pointer stays valid for the call.
     let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), capacity) };
     let length = usize::try_from(length).ok().filter(|n| *n > 0)?;
     Some(Identity {
@@ -51,9 +49,8 @@ pub fn boot_time() -> Option<SystemTime> {
     // SAFETY: timeval is plain C data, for which all-zero bytes are a valid value.
     let mut boot: libc::timeval = unsafe { std::mem::zeroed() };
     let mut size = size_of::<libc::timeval>();
-    // SAFETY: `mib` names two levels, as the count says; sysctl writes at most
-    // `size` bytes into `boot`, which is that large, and updates `size`. No new
-    // value is passed in (null pointer, zero length).
+    // SAFETY: `mib` names two levels, as the count says; sysctl writes at most `size` bytes into `boot`, which is that
+    // large, and updates `size`. No new value is passed in (null pointer, zero length).
     let result = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),

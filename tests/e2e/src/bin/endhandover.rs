@@ -23,25 +23,24 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, check, field_app, instance, json, kill_ours, login_app, open_user_stage,
-    our_binary, out, probe, run, sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, McpClient, check, e2e_main, field_app, json, kill_ours, login_app, open_user_stage,
+    our_binary, out, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
+    window_on_display as on, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let tag = format!("--endhandover-{}", std::process::id());
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        field_app()?;
-        let login = login_app()?;
-        let result = test(&tag, login.to_str().context("Login's path")?);
-        end_fixtures(&tag);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let tag = format!("--endhandover-{}", std::process::id());
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            field_app()?;
+            let login = login_app()?;
+            let result = test(&tag, login.to_str().context("Login's path")?);
+            end_fixtures(&tag);
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -50,27 +49,6 @@ fn end_fixtures(tag: &str) {
     sh_lenient("/usr/bin/pkill", &["-TERM", "-f", "--", tag]);
     kill_ours(our_binary("Login"));
     sleep_ms(500);
-}
-
-/// The stage's bounds in global points.
-fn bounds_of(display: u64) -> Result<[f64; 4]> {
-    let b: Vec<f64> = probe(&["bounds", &display.to_string()])?
-        .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    anyhow::ensure!(b.len() == 4, "no bounds for display {display}");
-    Ok([b[0], b[1], b[2], b[3]])
-}
-
-/// Whether window `window` of `pid` has its center on display `display`.
-fn on(pid: u32, window: u64, display: u64) -> bool {
-    let Ok([x, y, w, h]) = bounds_of(display) else {
-        return false;
-    };
-    windows_of(pid).into_iter().any(|f| {
-        let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
-        f.id == window && cx >= x && cy >= y && cx < x + w && cy < y + h
-    })
 }
 
 fn test(tag: &str, login: &str) -> Result<()> {

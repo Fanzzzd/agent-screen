@@ -21,6 +21,7 @@ use agent_screen_model::input_front::{
     self, AfterInput, Brought, FOCUS_SETTLES, GiveBackEnd, Inputs, Taken,
 };
 use agent_screen_model::launch_front::{self, ACTIVATE_AFTER, GIVE_BACK, Guards};
+use agent_screen_model::sync::LockExt as _;
 use futures::channel::oneshot;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -47,7 +48,7 @@ type Kept = oneshot::Sender<()>;
 /// runs: no give-back then means the app stays in front
 /// (`input_front::remind_after`).
 fn wait_for_give_back(pid: i32, kept: Kept) {
-    let mut giving = lock(&GIVING);
+    let mut giving = GIVING.locked();
     if let Some((_, waiting)) = giving.iter_mut().find(|(p, _)| *p == pid) {
         waiting.push(kept);
         return;
@@ -56,10 +57,6 @@ fn wait_for_give_back(pid: i32, kept: Kept) {
     if input_front::remind_after(GiveBackEnd::NotTried, super::input::is_front(pid)) {
         kept.send(()).ok();
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A launch of the running app `pid`, guarded until it drops and
@@ -71,13 +68,13 @@ pub(crate) struct Guard {
 /// Guard a launch of the running app `pid` from now.
 pub(crate) fn guard(pid: i32) -> Guard {
     Guard {
-        id: lock(&GUARDS).begin(pid, Instant::now()),
+        id: GUARDS.locked().begin(pid, Instant::now()),
     }
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        lock(&GUARDS).end(self.id, Instant::now());
+        GUARDS.locked().end(self.id, Instant::now());
     }
 }
 
@@ -91,7 +88,7 @@ impl Drop for Guard {
 /// actions' times.
 pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
     let now = Instant::now();
-    let launch = lock(&GUARDS).since(pid, now);
+    let launch = GUARDS.locked().since(pid, now);
     let (why, since) = match launch {
         Some(since) => (Why::Launch, since),
         None if launch_front::is_system_panel(bundle, &test_panel()) => {
@@ -120,7 +117,7 @@ pub(crate) fn after_input(
 ) -> Option<oneshot::Receiver<()>> {
     let (since, _) = last_input(pid, at)?;
     let (kept, decision) = oneshot::channel();
-    if lock(&GUARDS).since(pid, at).is_some() {
+    if GUARDS.locked().since(pid, at).is_some() {
         // The launch's give-back started first, from the activation's
         // monitor: wait for its end.
         wait_for_give_back(pid, kept);
@@ -153,7 +150,7 @@ fn start(pid: i32, previous: Option<i32>, mut why: Why, since: Instant, now: Ins
         return;
     };
     {
-        let mut giving = lock(&GIVING);
+        let mut giving = GIVING.locked();
         if giving.iter().any(|(p, _)| *p == pid) {
             drop(giving);
             if let Some(kept) = kept {
@@ -175,7 +172,7 @@ fn start(pid: i32, previous: Option<i32>, mut why: Why, since: Instant, now: Ins
         }
     );
     if input {
-        lock(&TAKEN).begin(pid, before, since);
+        TAKEN.locked().begin(pid, before, since);
     }
     std::thread::spawn(move || {
         let to = match &why {
@@ -207,17 +204,17 @@ fn start(pid: i32, previous: Option<i32>, mut why: Why, since: Instant, now: Ins
                 }
             };
             if input {
-                lock(&TAKEN).end(pid, Instant::now());
+                TAKEN.locked().end(pid, Instant::now());
             }
             end
         } else {
             if input {
-                lock(&TAKEN).cancel(pid, since);
+                TAKEN.locked().cancel(pid, since);
             }
             GiveBackEnd::Kept
         };
         let waiting = {
-            let mut giving = lock(&GIVING);
+            let mut giving = GIVING.locked();
             let at = giving.iter().position(|(p, _)| *p == pid);
             at.map(|at| giving.swap_remove(at).1).unwrap_or_default()
         };
@@ -253,22 +250,22 @@ pub(crate) fn note_input(pid: i32) {
     let now = Instant::now();
     // Not under the lock: WindowServer can be slow, and the main thread
     // reads `INPUTS` on every activation.
-    let needs = lock(&INPUTS).needs_list(pid, now);
+    let needs = INPUTS.locked().needs_list(pid, now);
     let list = needs.then(|| Arc::new(super::cg::all_ids()));
-    lock(&INPUTS).note(pid, now, list);
+    INPUTS.locked().note(pid, now, list);
 }
 
 /// The agent's input an activation of `pid` at `at` may be the doing of,
 /// with the windows there were before it (`input_front::Inputs::before`).
 fn last_input(pid: i32, at: Instant) -> Option<(Instant, Arc<HashSet<u32>>)> {
-    lock(&INPUTS).before(pid, at)
+    INPUTS.locked().before(pid, at)
 }
 
 /// The app a key of the user's that went to `pid` at `at` was meant for,
 /// when `pid` held the front then by an agent's doing
 /// (`input_front::Taken::meant`).
 pub(crate) fn meant(pid: i32, at: Instant) -> Option<i32> {
-    lock(&TAKEN).meant(pid, at)
+    TAKEN.locked().meant(pid, at)
 }
 
 /// Who gets the front back from `pid`, which came to the front at

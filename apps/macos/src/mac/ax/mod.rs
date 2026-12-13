@@ -64,8 +64,7 @@ pub(crate) type Element = CFRetained<AXUIElement>;
 /// from any thread, and its calls block on the target app, so they belong
 /// off the main thread.
 pub(crate) struct Sendable(pub Element);
-// SAFETY: an AX element is a thread-safe CF object, and the AX API may be called from any thread
-// (see the type's doc); `Sendable` holds nothing else.
+// SAFETY: an AX element is a thread-safe CF object, and the AX API may be called from any thread (see the type's doc); `Sendable` holds nothing else.
 unsafe impl Send for Sendable {}
 
 impl Sendable {

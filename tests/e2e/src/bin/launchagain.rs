@@ -8,37 +8,30 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, fixture, instance, json, out, run, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, e2e_main, e2e_println, fixture, json, require_electron,
+    run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::Result;
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            800,
-            "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let mut pids = Vec::new();
-        let result = test(&electron, &mut pids);
-        for pid in pids {
-            kill(pid);
-        }
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                800,
+                "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
+            );
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let mut pids = Vec::new();
+            let result = test(&electron, &mut pids);
+            for pid in pids {
+                kill(pid);
+            }
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -84,7 +77,7 @@ fn test(electron: &std::path::Path, pids: &mut Vec<i64>) -> Result<()> {
     if let Some(pid) = again.as_ref().ok().and_then(|a| a["pid"].as_i64()) {
         pids.push(pid);
     }
-    agent_screen_tests::e2e_println!("second launch in {took} ms: {again:?}");
+    e2e_println!("second launch in {took} ms: {again:?}");
     let error = again
         .as_ref()
         .err()

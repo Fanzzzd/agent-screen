@@ -224,7 +224,6 @@ impl Shell {
             .collect()
     }
 
-    /// The Agents pane's rows, and the prompt to test them with.
     fn setup_agents(&mut self, ready: bool) -> setup::Agents {
         let rows = match self.previews.agents {
             Some(surface) => Some(setup::preview_rows(surface)),
@@ -251,8 +250,6 @@ impl Shell {
         }
     }
 
-    /// Settings' Updates section, and Restart's confirmation dropped once no
-    /// update waits.
     fn setup_update_state(&mut self, cx: &Context<Self>) -> setup::UpdateState {
         let update_state = setup::UpdateState {
             available: update::available() || self.previews.update,

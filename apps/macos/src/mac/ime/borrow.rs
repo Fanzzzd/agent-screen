@@ -289,11 +289,8 @@ pub(super) fn sleep_watching(
     stop_check()
 }
 
-/// What a borrow step hands `type_keys` when the borrow ends there: an
-/// outcome, or why nothing was typed.
 type Early = Result<BorrowOutcome, String>;
 
-/// What admission found before anything of the user's was touched.
 struct Admitted {
     baseline: BorrowBaseline,
     clock: Instant,
@@ -307,7 +304,6 @@ fn cancelled_outcome() -> BorrowOutcome {
     }
 }
 
-/// Stop and the Autonomy Mode, which must hold until the keys go.
 fn still_allowed(mode: agent_screen_model::autonomy::Mode) -> Result<(), Early> {
     if let Some(why) = stop_signal() {
         return Err(Ok(BorrowOutcome {
@@ -323,8 +319,6 @@ fn still_allowed(mode: agent_screen_model::autonomy::Mode) -> Result<(), Early> 
     Ok(())
 }
 
-/// Admit the borrow and read what it needs, before touching focus or arming
-/// a hold. `Err` ends `type_keys` with that result.
 fn admit(
     keys: &[KeyChord],
     source: Option<&str>,
@@ -420,8 +414,6 @@ pub(crate) fn type_keys(
     Ok(borrow.type_and_hand_back(keys))
 }
 
-/// One `type_keys` call from the hold to the hand-back: what it must give
-/// back, and how it learns that it must stop.
 struct Borrow {
     target: WindowTarget,
     hold_id: Option<u64>,
@@ -454,7 +446,6 @@ impl Borrow {
         check_setup_stop(&mut self.mac(None), self.watch).map(SetupStop::Reason)
     }
 
-    /// The stop check the target's wake click runs with.
     fn wake_stop(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
         let (clock, target, hold_id) = (self.clock, self.target, self.hold_id);
         let (enforced_mode, watch) = (self.enforced_mode, self.watch);
@@ -485,7 +476,6 @@ impl Borrow {
         }
     }
 
-    /// Give back the user's front app and windows, and the source.
     fn give_back(&self) -> bool {
         give_back(
             self.saved,
@@ -496,7 +486,6 @@ impl Borrow {
         )
     }
 
-    /// The borrow ends with `typed` after the hand-back.
     fn ended(&self, typed: Typed) -> BorrowOutcome {
         BorrowOutcome {
             typed,
@@ -504,8 +493,6 @@ impl Borrow {
         }
     }
 
-    /// Release the hold, and the front if it is confirmed back, before
-    /// anything of the user's moved.
     fn release_early(&self, is_cancelled: bool) -> bool {
         if is_cancelled {
             if let Some(id) = self.hold_id {
@@ -521,7 +508,6 @@ impl Borrow {
         }
     }
 
-    /// The borrow ends at `why` before anything of the user's moved.
     fn stopped_early(&self, why: SetupStop) -> BorrowOutcome {
         let confirmed = self.release_early(matches!(why, SetupStop::Cancelled));
         BorrowOutcome {
@@ -530,8 +516,6 @@ impl Borrow {
         }
     }
 
-    /// Switch the source, bring the target's window forward and key, and wait
-    /// until it, and the source, have taken the keys. `Err` ends the borrow.
     fn prepare(
         &mut self,
         wanted: Option<&Source>,
@@ -554,8 +538,6 @@ impl Borrow {
         Ok(())
     }
 
-    /// The source first: switching in the agent's app would commit what its
-    /// input method still holds from the last call.
     fn switch_source(&mut self, wanted: Option<&Source>) -> Result<(), Early> {
         let Some(wanted) = wanted else {
             return Ok(());
@@ -576,8 +558,6 @@ impl Borrow {
         Ok(())
     }
 
-    /// The agent's app comes to the front, its window key, the pointer
-    /// where it is.
     fn front_target(&self) -> Result<(), Early> {
         let target = self.target;
         let application = ax::application(target.pid);
@@ -601,12 +581,6 @@ impl Borrow {
         Ok(())
     }
 
-    /// Keys go to whichever app and window have keyboard focus. Wait for the
-    /// app to take global focus first, run `wake()` (with live stop/hold
-    /// cancellation) so windows that need a titlebar click to become key (file
-    /// panels, background windows, windows returning from a prior hand-back)
-    /// can become key, then require the exact target window (both PID and
-    /// window) to own focus before sending any key.
     fn wait_for_focus(
         &self,
         wake: impl FnOnce(std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
@@ -664,8 +638,6 @@ impl Borrow {
         }
     }
 
-    /// A source just selected takes the app's keys only once the input
-    /// method has set up there: until then, a first letter goes in raw.
     fn wait_for_source(&self) -> Result<(), Early> {
         let Some((_, id)) = self.switched_to.as_ref() else {
             return Ok(());
@@ -700,7 +672,6 @@ impl Borrow {
         }
     }
 
-    /// Send the keys, then give the user's front app and windows back.
     fn type_and_hand_back(&self, keys: &[KeyChord]) -> BorrowOutcome {
         let typed = send_keys(
             &mut self.mac(CGEventSource::new(CGEventSourceStateID::Private)),

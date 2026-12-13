@@ -1,4 +1,5 @@
 use super::*;
+use agent_screen_model::sync::LockExt as _;
 
 use super::super::delivery::{finish_matching, finish_with};
 use super::super::tap::{handle_seen_with, handle_tap_disabled_with};
@@ -11,9 +12,7 @@ use std::time::Instant;
 
 #[test]
 fn armed_held_button_accounting_runs_under_state_lock() {
-    let _serial = TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = TEST_LOCK.locked();
     reset_test_state();
 
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -67,9 +66,7 @@ fn armed_held_button_accounting_runs_under_state_lock() {
 
 #[test]
 fn draining_held_button_accounting_runs_under_state_lock() {
-    let _serial = TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = TEST_LOCK.locked();
     reset_test_state();
 
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -140,9 +137,7 @@ fn draining_held_button_accounting_runs_under_state_lock() {
 
 #[test]
 fn a_held_key_counts_as_the_users_input() {
-    let _serial = TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = TEST_LOCK.locked();
     reset_test_state();
     // The observer never sees a key the hold swallows: a Keyboard
     // Borrow reads the count to know the user came back.
@@ -161,9 +156,7 @@ fn a_held_key_counts_as_the_users_input() {
 
 #[test]
 fn a_key_dropped_from_a_full_hold_counts_as_the_users_input() {
-    let _serial = TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = TEST_LOCK.locked();
     reset_test_state();
     let mut armed = Armed::new();
     let mut at = 0;
@@ -182,9 +175,7 @@ fn a_key_dropped_from_a_full_hold_counts_as_the_users_input() {
 
 #[test]
 fn agent_screens_own_event_is_not_the_users_input() {
-    let _serial = TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = TEST_LOCK.locked();
     reset_test_state();
     arm(Mode::Auto, Armed::new(), Vec::new());
     let noted = crate::mac::real_input::noted_here();
@@ -207,9 +198,7 @@ fn agent_screens_own_event_is_not_the_users_input() {
 
 #[test]
 fn tap_reenable_failure_immediately_marks_hold_inactive() {
-    let _serial = TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = TEST_LOCK.locked();
     reset_test_state();
     let id = arm(Mode::Yolo, Armed::new(), Vec::new());
     let mut active_checked_under_lock = false;
@@ -261,9 +250,7 @@ fn tap_reenable_failure_immediately_marks_hold_inactive() {
 
 #[test]
 fn hold_active_and_tap_disabled_reject_draining_hold() {
-    let _serial = TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = TEST_LOCK.locked();
     reset_test_state();
     let id = arm(
         Mode::Yolo,

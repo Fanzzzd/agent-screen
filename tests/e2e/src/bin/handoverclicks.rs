@@ -47,15 +47,17 @@
 //! Needs Chrome not running: it starts Chrome on its own profile in /tmp,
 //! never yours. Makes 1 display.
 
+use agent_screen_model::sync::LockExt as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, e2e_eprintln, e2e_println, instance, json,
-    out, probe, profile_pids, quit_profile, run, running_headed, sh_lenient, skip, sleep_ms,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, json,
+    mark_log as mark, out, percent_decode as decode, probe, profile_pids, quit_profile, run,
+    running_headed, said_reply as said, sh_lenient, since_events as since, skip, sleep_ms,
     start_test_app, stop_test_app, trunc_i64,
 };
 use anyhow::{Context, Result};
@@ -162,40 +164,8 @@ fn serve(log: Log) -> Result<u16> {
     Ok(port)
 }
 
-fn decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("20");
-                out.push(u8::from_str_radix(hex, 16).unwrap_or(b' '));
-                i += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn mark(log: &Log) -> usize {
-    held(log).len()
-}
-
-fn since(log: &Log, from: usize) -> Vec<String> {
-    held(log)[from..].to_vec()
+    m.locked()
 }
 
 /// The page's events since `from` once `done` says they're all in, or
@@ -217,21 +187,21 @@ fn profile() -> PathBuf {
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running_headed("Google Chrome") {
-        skip("Chrome is running; quit it so a Chrome on a throwaway profile can play your browser");
-    }
-    let log: Log = Arc::default();
-    run(|| {
-        let port = serve(log.clone())?;
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(port, &log);
-        quit_profile(&profile());
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running_headed("Google Chrome") {
+            skip(
+                "Chrome is running; quit it so a Chrome on a throwaway profile can play your browser",
+            );
+        }
+        let log: Log = Arc::default();
+        run(|| {
+            let port = serve(log.clone())?;
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(port, &log);
+            quit_profile(&profile());
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -329,8 +299,7 @@ fn start_stand_in(dir: &std::path::Path) -> Result<(std::process::Child, Pipe)> 
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: the hook runs between fork and exec and calls only `dup2`, which is
-    // async-signal-safe, on fds this function made and still holds open.
+    // SAFETY: the hook runs between fork and exec and calls only `dup2`, which is async-signal-safe, on fds this function made and still holds open.
     unsafe {
         command.pre_exec(move || {
             if libc::dup2(child_in, 3) < 0 || libc::dup2(child_out, 4) < 0 {
@@ -367,13 +336,6 @@ fn hidden_window(pid: i32) -> Option<u64> {
         .filter(|w| w["layer"].as_i64() == Some(0) && w["width"].as_f64().unwrap_or(0.0) > 400.0)
         .max_by_key(|w| trunc_i64(w["width"].as_f64().unwrap_or(0.0)))
         .and_then(|w| w["id"].as_u64())
-}
-
-fn said(reply: &Result<Value>) -> String {
-    match reply {
-        Ok(v) => cut(&v.to_string(), 300),
-        Err(e) => format!("error: {}", cut(&e.to_string(), 300)),
-    }
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear scenario")]

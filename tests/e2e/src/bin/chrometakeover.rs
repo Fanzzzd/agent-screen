@@ -19,18 +19,17 @@
 //! starts first on a throwaway profile, on the display. Makes 2 displays,
 //! the stage and the Agent Display.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use agent_screen_model::sync::LockExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use agent_screen_tests::{
-    Control, check, cut, instance, json, open_stage, out, probe, quit_profile, run, running_headed,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, trunc_i64, wait_for_unlocked,
-    windows_of,
+    Control, agents_profile_dir, bounds_of as bounds, check, cut, e2e_eprintln, e2e_main,
+    e2e_println, json, open_stage, out, quit_profile, read_http_path, run, running_headed,
+    serve_loopback, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, trunc_i64,
+    wait_for_unlocked, windows_of, write_html_ok,
 };
 use anyhow::{Context, Result};
 
@@ -50,53 +49,14 @@ fn pids() -> Vec<u32> {
 
 /// The test instance's profile for the agents' instance (ADR 0022).
 fn agents_profile() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    Path::new(&home)
-        .join("Library/Application Support/Agent Screen")
-        .join(format!(
-            "Browser Profiles ({})",
-            instance().unwrap_or_default()
-        ))
-        .join(BUNDLE)
+    agents_profile_dir(BUNDLE)
 }
 
 fn serve() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("bind")?;
-    let port = listener.local_addr()?.port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            std::thread::spawn(move || {
-                answer(stream).ok();
-            });
-        }
-    });
-    Ok(port)
-}
-
-fn answer(mut stream: TcpStream) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    while reader.read_line(&mut line)? > 2 {
-        line.clear();
-    }
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{PAGE}",
-        PAGE.len()
-    )?;
-    Ok(())
-}
-
-/// A display's global bounds: x, y, width, height.
-fn bounds(id: u64) -> Result<[f64; 4]> {
-    let said = probe(&["bounds", &id.to_string()])?;
-    let v: Vec<f64> = said
-        .split_whitespace()
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    v.try_into()
-        .map_err(|_| anyhow::anyhow!("no bounds in {said:?}"))
+    serve_loopback(|mut stream| {
+        let _ = read_http_path(&stream)?;
+        write_html_ok(&mut stream, PAGE)
+    })
 }
 
 type Frame = [f64; 4];
@@ -136,9 +96,7 @@ impl Watch {
             while !s.load(Ordering::SeqCst) {
                 let now = frame_of(pid, window);
                 if last != Some(now) {
-                    v.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((began.elapsed().as_millis(), now));
+                    v.locked().push((began.elapsed().as_millis(), now));
                     last = Some(now);
                 }
                 sleep_ms(50);
@@ -156,46 +114,41 @@ impl Watch {
         if let Some(t) = self.thread.take() {
             t.join().ok();
         }
-        self.seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.seen.locked().clone()
     }
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if !agent_screen_model::agent_browser::verified(BUNDLE) {
-        skip("Chrome isn't on agent_browser::VERIFIED");
-    }
-    if !wait_for_unlocked() {
-        return ExitCode::FAILURE;
-    }
-    let stand_in = !running_headed(APP);
-    let port = match serve() {
-        Ok(port) => port,
-        Err(e) => {
-            agent_screen_tests::e2e_eprintln!("no loopback server: {e:#}");
+    e2e_main(|| {
+        if !agent_screen_model::agent_browser::verified(BUNDLE) {
+            skip("Chrome isn't on agent_browser::VERIFIED");
+        }
+        if !wait_for_unlocked() {
             return ExitCode::FAILURE;
         }
-    };
-    let profile = agents_profile();
-    let user_profile = out().join("chrometakeover-user-profile");
-    run(|| {
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_NO_SHARED_FALLBACK", "1"),
-        ])?;
-        let result = test(stand_in, port, &user_profile);
-        quit_profile(&profile);
-        if stand_in {
-            quit_profile(&user_profile);
-        }
-        stop_test_app();
-        result
+        let stand_in = !running_headed(APP);
+        let port = match serve() {
+            Ok(port) => port,
+            Err(e) => {
+                e2e_eprintln!("no loopback server: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let profile = agents_profile();
+        let user_profile = out().join("chrometakeover-user-profile");
+        run(|| {
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_NO_SHARED_FALLBACK", "1"),
+            ])?;
+            let result = test(stand_in, port, &user_profile);
+            quit_profile(&profile);
+            if stand_in {
+                quit_profile(&user_profile);
+            }
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -243,7 +196,7 @@ fn test(stand_in: bool, port: u16, user_profile: &Path) -> Result<()> {
     // Settled: the page loaded and the window stopped moving.
     sleep_ms(2000);
     let start = frame_of(pid, window).context("no frame for the agents' window")?;
-    agent_screen_tests::e2e_println!("display {display:?}, agents' window {window} at {start:?}");
+    e2e_println!("display {display:?}, agents' window {window} at {start:?}");
     check(
         "the agents' window starts inside the display",
         inside(start, display),
@@ -423,7 +376,7 @@ fn round(
     );
     if let Some(f) = end.filter(|f| !inside(*f, display)) {
         // Put it back for the next round, as place_window would.
-        agent_screen_tests::e2e_println!("putting window {window} back from {f:?}");
+        e2e_println!("putting window {window} back from {f:?}");
         control.call(
             "debugMoveWindow",
             json!({ "pid": pid, "windowId": window, "x": start[0], "y": start[1] }),

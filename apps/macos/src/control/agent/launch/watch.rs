@@ -384,8 +384,6 @@ pub(in crate::control::agent) async fn watch_late_document(
     (shown_already, true)
 }
 
-/// `settle` for a window the catch left to the agent. Nobody waits for the
-/// outcome, so a failure is logged.
 async fn place_logged(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) {
     if let Err(e) = settle(core, target, id, cx).await {
         log::debug!(
@@ -396,9 +394,6 @@ async fn place_logged(core: &Entity<Core>, target: WindowTarget, id: DisplayId, 
     }
 }
 
-/// The windows of the app that came after the launch, each with what is
-/// known of it: where it is, how the app described it, its role. Every
-/// window's facts are read before any role, which asks a busy app.
 fn late_windows(
     pid: i32,
     id: DisplayId,
@@ -449,7 +444,6 @@ fn late_windows(
         .collect()
 }
 
-/// A late window of an app being watched through its cold start.
 struct ColdStart<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -457,8 +451,6 @@ struct ColdStart<'a> {
 }
 
 impl ColdStart<'_> {
-    /// Decides what a late window is, and places it, leaves it or marks it
-    /// the user's.
     async fn judge(
         &self,
         late: (windows::Window, On, Seen, Instant, Role),

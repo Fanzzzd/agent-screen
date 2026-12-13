@@ -13,19 +13,15 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    McpClient, ToolResult, check, e2e_eprintln, e2e_println, instance, json, kill_ours, out, run,
-    running, skip, sleep_ms, start_test_app, stop_test_app, watch_app,
+    McpClient, ToolResult, check, e2e_println, json, kill_ours, out, run_e2e, running, skip,
+    sleep_ms, start_test_app, stop_test_app, watch_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         if running("Watch") {
             skip("a Watch app is already running");
         }
@@ -187,7 +183,6 @@ fn test(app: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// A hidden window ends the wait as hidden and comes back; a closed one ends it as closed.
 fn check_hide_and_close(
     client: &McpClient,
     id: u64,

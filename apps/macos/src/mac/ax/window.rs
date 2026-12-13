@@ -19,8 +19,7 @@ use std::ptr::NonNull;
 pub(crate) fn host_window_element(target: WindowTarget) -> Option<Element> {
     let mut el = window_or_sheet(target)?;
     for _ in 0..16 {
-        // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores the
-        // value on it.
+        // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { el.set_messaging_timeout(0.1) };
         if pid_of(&el) == Some(target.pid)
             && string_attribute(&el, "AXRole").as_deref() == Some("AXWindow")
@@ -50,8 +49,7 @@ pub(crate) fn is_minimized_or_fullscreen(target: WindowTarget) -> bool {
     let Some(w) = window_element(target) else {
         return false;
     };
-    // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on
-    // it.
+    // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { w.set_messaging_timeout(0.1) };
     let flag = |name: &str| {
         attribute(&w, name)
@@ -67,8 +65,7 @@ pub(crate) fn is_minimized_or_fullscreen(target: WindowTarget) -> bool {
 /// doesn't answer within 0.15 s.
 pub(crate) fn is_main(target: WindowTarget) -> Option<bool> {
     let window = host_window_element(target)?;
-    // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the
-    // value on it.
+    // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { window.set_messaging_timeout(0.15) };
     attribute(&window, "AXMain").and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
 }
@@ -88,8 +85,7 @@ pub(crate) fn make_main_if(target: WindowTarget, allowed: impl FnOnce() -> bool)
 fn point_value(value: &CFType) -> Option<CGPoint> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut point = CGPoint::default();
-    // SAFETY: the AXValue holds a `CGPoint`, and the out-pointer is a live local of the matching
-    // struct, so the call writes only that many bytes.
+    // SAFETY: the AXValue holds a `CGPoint`, and the out-pointer is a live local of the matching struct, so the call writes only that many bytes.
     unsafe {
         value.value(
             AXValueType::CGPoint,
@@ -102,8 +98,7 @@ fn point_value(value: &CFType) -> Option<CGPoint> {
 pub(super) fn size_value(value: &CFType) -> Option<CGSize> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut size = CGSize::default();
-    // SAFETY: the AXValue holds a `CGSize`, and the out-pointer is a live local of the matching
-    // struct, so the call writes only that many bytes.
+    // SAFETY: the AXValue holds a `CGSize`, and the out-pointer is a live local of the matching struct, so the call writes only that many bytes.
     unsafe {
         value.value(
             AXValueType::CGSize,
@@ -127,8 +122,7 @@ pub(crate) fn frame(element: &AXUIElement) -> Option<Rect> {
 }
 
 pub(super) fn ax_value<T>(kind: AXValueType, value: &T) -> Option<CFRetained<AXValue>> {
-    // SAFETY: `value` is a live reference to the struct that `kind` describes, and `AXValueCreate`
-    // copies it.
+    // SAFETY: `value` is a live reference to the struct that `kind` describes, and `AXValueCreate` copies it.
     unsafe { AXValue::new(kind, NonNull::from(value).cast::<c_void>()) }
 }
 
@@ -196,15 +190,13 @@ pub(crate) fn is_standard_window(target: WindowTarget) -> bool {
 /// Cmd+N window as a confirmed modal dialog.
 pub(crate) fn window_is_standard(target: WindowTarget) -> Option<bool> {
     let app = application(target.pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.15) };
     let windows = try_elements_attribute(&app, "AXWindows").ok()?;
     let w = windows
         .into_iter()
         .find(|w| window_id(w) == Some(target.window_id))?;
-    // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on
-    // it.
+    // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { w.set_messaging_timeout(0.15) };
     match try_string_attribute(&w, "AXSubrole") {
         Ok(Some(subrole)) => Some(subrole == "AXStandardWindow"),
@@ -227,16 +219,14 @@ pub(crate) struct QuickWindow {
 /// number it doesn't give is left out.
 pub(crate) fn windows_quick(pid: i32) -> Option<Vec<QuickWindow>> {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.15) };
     let windows = try_elements_attribute(&app, "AXWindows").ok()?;
     Some(
         windows
             .into_iter()
             .filter_map(|w| {
-                // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores
-                // the value on it.
+                // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on it.
                 unsafe { w.set_messaging_timeout(0.15) };
                 Some(QuickWindow {
                     id: window_id(&w)?,
@@ -268,8 +258,7 @@ fn sheet_element(target: WindowTarget) -> Option<Element> {
         .bounds;
     let (x, y) = bounds.mid();
     let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into
-    // it, and the coordinates are plain numbers.
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
     let error = unsafe {
         application(target.pid).copy_element_at_position(
             crate::num::to_f32(x),
@@ -278,8 +267,7 @@ fn sheet_element(target: WindowTarget) -> Option<Element> {
         )
     };
     let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
-    // pointer, which the `CFRetained` now releases.
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
     let mut element = unsafe { CFRetained::from_raw(raw) };
     if error != AXError::Success {
         return None;
@@ -340,14 +328,12 @@ pub(crate) fn belongs(
     };
     let owner_window = values[1]
         .downcast_ref::<AXUIElement>()
-        // SAFETY: `w` is a live reference, so the pointer is non-null and valid; `retain` takes
-        // its own reference.
+        // SAFETY: `w` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
         .map(|w| unsafe { CFRetained::retain(NonNull::from(w)) });
     if owner_window.is_some_and(|owner| owner == window) {
         return Some(true);
     }
-    // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes
-    // its own reference.
+    // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
     let element = unsafe { CFRetained::retain(NonNull::from(element)) };
     // Some web elements expose only AXParent. Both must name this live window.
     Some(agent_screen_model::tree::within(element, &window, |e| {
@@ -368,8 +354,7 @@ pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -
         return false;
     }
     let app = application(target.pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.15) };
     let Some(mut element) = element_at_in(&app, at) else {
         return false;
@@ -377,8 +362,7 @@ pub(crate) fn on_title_bar(target: WindowTarget, bounds: Rect, at: (f64, f64)) -
     let mut saw_tab_group = false;
     let mut saw_toolbar = false;
     for _ in 0..12 {
-        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores
-        // the value on it.
+        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { element.set_messaging_timeout(0.15) };
         match string_attribute(&element, "AXRole").as_deref() {
             Some("AXWindow") => {
@@ -429,8 +413,7 @@ pub(crate) fn minimize(target: WindowTarget) -> bool {
 
 /// Whether a window element is minimized to the Dock.
 pub(crate) fn is_minimized(window: &AXUIElement) -> bool {
-    // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the
-    // value on it.
+    // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { window.set_messaging_timeout(0.25) };
     attribute(window, "AXMinimized")
         .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))

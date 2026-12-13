@@ -7,6 +7,7 @@
 //! Also here: the e2e instance's override of the sample (`debugActivity`),
 //! and the lock, sleep and session observers that end a grant or a
 //! Keyboard Borrow. They leave the Autonomy Mode alone.
+use agent_screen_model::sync::LockExt as _;
 // The crossings that read it arrive in the next commits.
 
 use agent_screen_model::user_activity::{Hands, SAMPLE_MS, Sample, Tracker, WAITING_SAMPLE_MS};
@@ -23,7 +24,6 @@ pub(crate) fn now_ms() -> u64 {
     crate::num::elapsed_ms(*EPOCH)
 }
 
-/// Milliseconds since the user's last input, as the system reports it.
 fn user_idle_ms() -> u64 {
     crate::num::trunc_u64(super::ime::user_idle() * 1000.0)
 }
@@ -63,9 +63,7 @@ static WAKE: LazyLock<(Mutex<()>, std::sync::Condvar)> =
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    STATE.locked()
 }
 
 /// Start the monitor: Auto was chosen, or the app launched in Auto. It
@@ -98,9 +96,7 @@ pub(crate) fn start() {
                 };
                 {
                     let (lock, wake) = &*WAKE;
-                    let guard = lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let guard = lock.locked();
                     // Woken early or timed out: either way the loop samples.
                     drop(wake.wait_timeout(guard, Duration::from_millis(period)));
                 }
@@ -455,8 +451,7 @@ unsafe extern "C" {
 fn modifier_held() -> bool {
     use agent_screen_model::autonomy::{FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT};
     // kCGEventSourceStateHIDSystemState.
-    // SAFETY: `CGEventSourceFlagsState` takes a state ID by value and
-    // returns the current modifier flags; it has no pointer arguments.
+    // SAFETY: `CGEventSourceFlagsState` takes a state ID by value and returns the current modifier flags; it has no pointer arguments.
     let flags = unsafe { CGEventSourceFlagsState(1) };
     flags & (FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND) != 0
 }
@@ -537,13 +532,11 @@ fn display_sleep_pids() -> BTreeSet<i32> {
     use objc2::rc::Retained;
     use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
     let mut raw: *const std::ffi::c_void = std::ptr::null();
-    // SAFETY: `raw` is a valid out-pointer; on success IOKit stores a +1
-    // CFDictionary there, and `raw` is only used when the call succeeded.
+    // SAFETY: `raw` is a valid out-pointer; on success IOKit stores a +1 CFDictionary there, and `raw` is only used when the call succeeded.
     if unsafe { IOPMCopyAssertionsByProcess(&raw mut raw) } != 0 || raw.is_null() {
         return BTreeSet::new();
     }
-    // SAFETY: a +1 CFDictionary of pid (CFNumber) to an array of assertion
-    // dictionaries, toll-free bridged.
+    // SAFETY: a +1 CFDictionary of pid (CFNumber) to an array of assertion dictionaries, toll-free bridged.
     let Some(dict) = (unsafe { Retained::from_raw(raw as *mut NSDictionary<NSNumber, NSArray>) })
     else {
         return BTreeSet::new();
@@ -585,22 +578,19 @@ pub(crate) fn watch_session() {
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
     for (name, why) in [
         (
-            // SAFETY: an AppKit constant that is initialised when the
-            // framework loads and never mutated.
+            // SAFETY: an AppKit constant that is initialised when the framework loads and never mutated.
             unsafe { objc2_app_kit::NSWorkspaceWillSleepNotification },
             "the Mac is going to sleep",
         ),
         (
-            // SAFETY: an AppKit constant that is initialised when the
-            // framework loads and never mutated.
+            // SAFETY: an AppKit constant that is initialised when the framework loads and never mutated.
             unsafe { objc2_app_kit::NSWorkspaceSessionDidResignActiveNotification },
             "the session was switched out",
         ),
     ] {
         let block =
             RcBlock::new(move |_: NonNull<NSNotification>| send(Native::SessionPaused(why)));
-        // SAFETY: the block takes the notification pointer AppKit passes and
-        // captures only `why`, a `'static` str; AppKit copies the block.
+        // SAFETY: the block takes the notification pointer AppKit passes and captures only `why`, a `'static` str; AppKit copies the block.
         let observer = unsafe {
             workspace.addObserverForName_object_queue_usingBlock(
                 Some(name),
@@ -617,8 +607,7 @@ pub(crate) fn watch_session() {
     let block = RcBlock::new(|_: NonNull<NSNotification>| {
         send(Native::SessionPaused("the screen locked"));
     });
-    // SAFETY: the block takes the notification pointer the center passes and
-    // captures nothing; the center copies the block.
+    // SAFETY: the block takes the notification pointer the center passes and captures nothing; the center copies the block.
     let observer = unsafe {
         distributed.addObserverForName_object_queue_usingBlock(
             Some(&locked),

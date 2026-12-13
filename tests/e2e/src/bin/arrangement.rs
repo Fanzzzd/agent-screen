@@ -11,22 +11,13 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, run, same_pt, sh, sleep_ms, start_test_app, stop_test_app,
+    Control, check, create_display_default as create, json, run_e2e_en, same_pt, sh, sleep_ms,
     trunc_u64,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,15 +64,6 @@ print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin
             })
         })
         .collect())
-}
-
-fn create(control: &Control, key: &str) -> Result<u64> {
-    control.call(
-        "createDisplay",
-        json!({ "sessionKey": key, "title": key, "width": 1280, "height": 800 }),
-    )?["displayId"]
-        .as_u64()
-        .context("display id")
 }
 
 fn test() -> Result<()> {

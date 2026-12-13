@@ -49,7 +49,6 @@ pub(in crate::control::agent) fn guard_placed_with(
         .detach();
 }
 
-/// What one look at the guarded window found.
 enum Look {
     /// No longer ours, or gone: the watch ends.
     Over,
@@ -117,7 +116,6 @@ impl Guard {
         }
     }
 
-    /// Whether the window is still the display's and still on it.
     async fn look(&self, cx: &mut AsyncApp) -> Look {
         let (target, id) = (self.target, self.id);
         let (request_seq, reopen_token) = (self.request_seq, self.reopen_token);
@@ -185,8 +183,6 @@ impl Guard {
         }
     }
 
-    /// Places the window that left the display again. True when the watch
-    /// ends.
     async fn put_back(&self, cx: &mut AsyncApp) -> bool {
         let (target, id) = (self.target, self.id);
         if !self.core.read_with(cx, |c, _| self.still_ours(c)) {

@@ -21,6 +21,7 @@
 //! The answer routes them; when the wait runs out they go as keys. Held
 //! keys belong to a generation too, and a drop discards them.
 
+use agent_screen_model::sync::LockExt as _;
 mod events;
 mod ime_bridge;
 mod inject;
@@ -188,12 +189,9 @@ fn report_input(s: &mut State) {
 fn set_pressed(s: &mut State, pressed: Option<PressedButton>) {
     s.pressed = pressed;
     s.pressed_epoch = pressed.map(|_| {
-        TAKEN_EPOCH.with(Cell::get).unwrap_or_else(|| {
-            PRIVATE_GATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .epoch
-        })
+        TAKEN_EPOCH
+            .with(Cell::get)
+            .unwrap_or_else(|| PRIVATE_GATE.locked().epoch)
     });
     report_input(s);
 }
@@ -376,10 +374,9 @@ pub(super) fn window_at<'a>(address: usize) -> Option<&'a NSWindow> {
     if address == 0 {
         return None;
     }
-    // SAFETY: a non-zero `address` is the one `attach` stored from a live
-    // `&NSWindow` on the main thread. The Viewer window lives as long as
-    // the app and every caller runs on the main thread, so the pointer
-    // stays valid and is only used for AppKit calls there.
+    // SAFETY: a non-zero `address` is the one `attach` stored from a live `&NSWindow` on the main thread. The Viewer
+    // window lives as long as the app and every caller runs on the main thread, so the pointer stays valid and is only
+    // used for AppKit calls there.
     Some(unsafe { &*(address as *const NSWindow) })
 }
 
@@ -519,8 +516,7 @@ pub(crate) fn install() {
             event.as_ptr()
         }
     });
-    // SAFETY: the block takes and returns what AppKit's local-monitor handler
-    // signature requires, and runs on the main thread; AppKit copies the block.
+    // SAFETY: the block takes and returns what AppKit's local-monitor handler signature requires, and runs on the main thread; AppKit copies the block.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     if let Some(monitor) = monitor {
         native::keep_monitor(monitor);
@@ -542,10 +538,7 @@ pub(crate) fn install() {
         if private_press() && button.number <= 2 {
             return;
         }
-        let epoch = PRIVATE_GATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .epoch;
+        let epoch = PRIVATE_GATE.locked().epoch;
         release_lost_press_matching(epoch, Some(button));
     });
     if let Some(monitor) =

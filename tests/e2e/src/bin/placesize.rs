@@ -13,17 +13,13 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, ToolResult, check, e2e_eprintln, field_app, instance, json, kill_ours, our_binary,
-    run, sleep_ms, start_test_app, stop_test_app,
+    McpClient, ToolResult, check, field_app, json, kill_ours, our_binary, run_e2e, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let field = field_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test(&field.to_string_lossy());
@@ -33,7 +29,6 @@ fn main() -> ExitCode {
     })
 }
 
-/// The `window` frame `place_window` returned, as [x, y, width, height].
 fn frame(result: &ToolResult) -> Option<[f64; 4]> {
     let w = result.get("window");
     Some([

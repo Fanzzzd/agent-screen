@@ -45,8 +45,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, child_window_app, e2e_eprintln, instance, json,
-    kill_ours, login_app, open_user_stage, our_binary, out, probe, run, sleep_ms, start_test_app,
+    Control, allow_on_your_screen, check, child_window_app, e2e_only_main, json, kill_ours,
+    login_app, open_user_stage, our_binary, out, probe, run, sleep_ms, start_test_app,
     stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
@@ -72,31 +72,29 @@ fn app_log() -> PathBuf {
 }
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    // SAFETY: set before any thread starts.
-    unsafe { std::env::set_var("E2E_LOG", app_log()) };
-    run(|| {
-        allow_on_your_screen(
-            "ChildWindow",
-            4000,
-            "its child window opens on the main screen, as an app that centers a new window does, before Agent Screen brings it to the display",
-        );
-        // A fresh instance: one left running would be used as it is, with
-        // neither this log nor this idle time.
-        stop_test_app();
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_IDLE_SECS", "1000000"),
-        ])?;
-        let result = test();
-        kill_ours(our_binary("Login"));
-        kill_ours(our_binary("ChildWindow"));
-        sleep_ms(500);
-        stop_test_app();
-        result
+    e2e_only_main(|| {
+        // SAFETY: set before any thread starts.
+        unsafe { std::env::set_var("E2E_LOG", app_log()) };
+        run(|| {
+            allow_on_your_screen(
+                "ChildWindow",
+                4000,
+                "its child window opens on the main screen, as an app that centers a new window does, before Agent Screen brings it to the display",
+            );
+            // A fresh instance: one left running would be used as it is, with
+            // neither this log nor this idle time.
+            stop_test_app();
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_IDLE_SECS", "1000000"),
+            ])?;
+            let result = test();
+            kill_ours(our_binary("Login"));
+            kill_ours(our_binary("ChildWindow"));
+            sleep_ms(500);
+            stop_test_app();
+            result
+        })
     })
 }
 

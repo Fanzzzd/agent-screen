@@ -75,6 +75,7 @@ pub(crate) fn set(lang: Lang) -> bool {
 /// to end, and the language goes back to the default when this one ends.
 #[cfg(test)]
 pub(crate) fn set_for_test(lang: Lang) {
+    use agent_screen_model::sync::LockExt as _;
     use std::sync::{Mutex, MutexGuard};
     static PINNED: Mutex<()> = Mutex::new(());
     struct Pin(
@@ -95,9 +96,7 @@ pub(crate) fn set_for_test(lang: Lang) {
     PIN.with(|pin| {
         let mut pin = pin.borrow_mut();
         if pin.is_none() {
-            *pin = Some(Pin(PINNED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)));
+            *pin = Some(Pin(PINNED.locked()));
         }
     });
     set(lang);
@@ -167,8 +166,7 @@ pub(crate) fn day(seconds: f64) -> String {
     let seconds = seconds as libc::time_t;
     // SAFETY: `libc::tm` is plain integers (and a pointer), valid when zeroed.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers come from live locals of the right types, and
-    // localtime_r writes only through `tm`.
+    // SAFETY: both pointers come from live locals of the right types, and localtime_r writes only through `tm`.
     unsafe { libc::localtime_r(&raw const seconds, &raw mut tm) };
     let month = usize::try_from(tm.tm_mon.clamp(0, 11)).unwrap_or(0);
     match lang() {

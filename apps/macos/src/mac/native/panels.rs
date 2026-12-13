@@ -35,22 +35,19 @@ pub(crate) fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
         let follow = |_: &NSEvent| follow_pointer(NSEvent::mouseLocation());
         let mask =
             NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
-        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the
-        // call.
+        // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
         let global = RcBlock::new(move |event: NonNull<NSEvent>| follow(unsafe { event.as_ref() }));
         if let Some(monitor) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global)
         {
             keep(monitor);
         }
         let local = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives
-            // the call.
+            // SAFETY: AppKit passes the handler a non-null pointer to an `NSEvent` that outlives the call.
             follow(unsafe { event.as_ref() });
             event.as_ptr()
         });
         if let Some(monitor) =
-            // SAFETY: the handler returns the event it was given or null, as the local monitor
-            // contract allows, and AppKit retains the handler.
+            // SAFETY: the handler returns the event it was given or null, as the local monitor contract allows, and AppKit retains the handler.
             unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) }
         {
             keep(monitor);
@@ -177,8 +174,7 @@ pub(crate) fn set_keyable(window: &NSWindow, keyable: bool) {
         Some(builder.register())
     });
     if let Some(class) = class {
-        // SAFETY: `window` is a live `NSWindow`, and `class` subclasses its own class and adds
-        // only methods, no ivars, so the object's layout is unchanged.
+        // SAFETY: `window` is a live `NSWindow`, and `class` subclasses its own class and adds only methods, no ivars, so the object's layout is unchanged.
         unsafe {
             object_setClass(
                 std::ptr::from_ref::<NSWindow>(window).cast_mut().cast(),
@@ -225,8 +221,7 @@ pub(crate) fn set_keyable_while_typing(window: &NSWindow) {
         Some(builder.register())
     });
     if let Some(class) = class {
-        // SAFETY: `window` is a live `NSWindow`, and `class` subclasses its own class and adds
-        // only methods, no ivars, so the object's layout is unchanged.
+        // SAFETY: `window` is a live `NSWindow`, and `class` subclasses its own class and adds only methods, no ivars, so the object's layout is unchanged.
         unsafe {
             object_setClass(
                 std::ptr::from_ref::<NSWindow>(window).cast_mut().cast(),
@@ -314,8 +309,7 @@ pub(crate) fn intercept_terminate(mtm: MainThreadMarker, hold: impl Fn() -> bool
     let name = std::ffi::CString::new(name).expect("class name");
     let class = AnyClass::get(&name).or_else(|| {
         let mut builder = ClassBuilder::new(&name, base)?;
-        // SAFETY: `should_terminate` has the `(id, SEL, id) -> NSUInteger` shape of
-        // `applicationShouldTerminate:`, and the class is not registered yet.
+        // SAFETY: `should_terminate` has the `(id, SEL, id) -> NSUInteger` shape of `applicationShouldTerminate:`, and the class is not registered yet.
         unsafe {
             builder.add_method(
                 sel!(applicationShouldTerminate:),
@@ -325,8 +319,7 @@ pub(crate) fn intercept_terminate(mtm: MainThreadMarker, hold: impl Fn() -> bool
         Some(builder.register())
     });
     if let Some(class) = class {
-        // SAFETY: `delegate` is a live object, and `class` subclasses its own class and adds only
-        // a method, no ivars, so the object's layout is unchanged.
+        // SAFETY: `delegate` is a live object, and `class` subclasses its own class and adds only a method, no ivars, so the object's layout is unchanged.
         unsafe {
             object_setClass(
                 std::ptr::from_ref::<AnyObject>(delegate).cast_mut().cast(),
@@ -403,8 +396,7 @@ pub(crate) fn front_anchor() -> Option<u32> {
                     false,
                 )
             };
-            // SAFETY: `window` is a live `NSWindow`; with `false` the `Retained` handle alone owns
-            // it, so AppKit never releases it on close.
+            // SAFETY: `window` is a live `NSWindow`; with `false` the `Retained` handle alone owns it, so AppKit never releases it on close.
             unsafe { window.setReleasedWhenClosed(false) };
             window.setOpaque(false);
             window.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -460,16 +452,14 @@ fn run_animation(
 ) {
     use objc2_quartz_core::{CAMediaTimingFunction, kCAMediaTimingFunctionEaseIn};
     let changes = RcBlock::new(move |context: NonNull<NSAnimationContext>| {
-        // SAFETY: AppKit passes the changes block a non-null pointer to its `NSAnimationContext`,
-        // which outlives the call.
+        // SAFETY: AppKit passes the changes block a non-null pointer to its `NSAnimationContext`, which outlives the call.
         let context = unsafe { context.as_ref() };
         context.setDuration(seconds);
         let timing = match curve {
             Curve::Settle => CAMediaTimingFunction::functionWithControlPoints(0.16, 1.0, 0.3, 1.0),
             Curve::Spring => CAMediaTimingFunction::functionWithControlPoints(0.34, 1.4, 0.64, 1.0),
             Curve::EaseIn => {
-                // SAFETY: `kCAMediaTimingFunctionEaseInEaseOut` is an immutable constant Core
-                // Animation initialises at load.
+                // SAFETY: `kCAMediaTimingFunctionEaseInEaseOut` is an immutable constant Core Animation initialises at load.
                 CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseIn })
             }
         };
@@ -484,7 +474,6 @@ fn run_animation(
     }
 }
 
-/// Whether any side of `margin` is not zero.
 fn has_margin(margin: [f64; 4]) -> bool {
     margin.iter().any(|side| side.abs() > 0.0)
 }
@@ -512,8 +501,7 @@ pub(crate) fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curv
         seconds,
         curve,
         move || {
-            // SAFETY: `animator` takes no arguments and returns the window's animation proxy, an
-            // `NSWindow` the `Retained` result retains.
+            // SAFETY: `animator` takes no arguments and returns the window's animation proxy, an `NSWindow` the `Retained` result retains.
             let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
             animator.setFrame_display(frame, true);
         },
@@ -527,8 +515,7 @@ pub(crate) fn animate_alpha(window: &NSWindow, alpha: f64, seconds: f64, curve: 
         seconds,
         curve,
         move || {
-            // SAFETY: `animator` takes no arguments and returns the window's animation proxy, an
-            // `NSWindow` the `Retained` result retains.
+            // SAFETY: `animator` takes no arguments and returns the window's animation proxy, an `NSWindow` the `Retained` result retains.
             let animator: Retained<NSWindow> = unsafe { msg_send![&window, animator] };
             animator.setAlphaValue(alpha);
         },

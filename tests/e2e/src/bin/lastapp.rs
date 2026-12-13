@@ -10,28 +10,26 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, check, cut, instance, json, out, pid_of, run, sh_lenient, sleep_ms, start_test_app,
-    stop_test_app,
+    McpClient, check, cut, e2e_eprintln, e2e_main, json, out, pid_of, run, sh_lenient, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let field = out().join("Field.app");
-    if !field.exists() {
-        agent_screen_tests::e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&field);
-        // This checkout's Field only: another's may be running.
-        let _ = sh_lenient("/usr/bin/pkill", &["-f", &binary()]);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let field = out().join("Field.app");
+        if !field.exists() {
+            e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(&field);
+            // This checkout's Field only: another's may be running.
+            let _ = sh_lenient("/usr/bin/pkill", &["-f", &binary()]);
+            stop_test_app();
+            result
+        })
     })
 }
 

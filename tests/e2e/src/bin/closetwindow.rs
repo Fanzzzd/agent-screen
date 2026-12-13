@@ -18,8 +18,9 @@
 use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
-    Control, McpClient, allow_on_your_screen, check, field_app, instance, json, kill_ours,
-    our_binary, out, run, sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app, tool,
+    McpClient, allow_on_your_screen, answer_window_soon as answer_soon, check, e2e_main,
+    e2e_println, field_app, json, kill_ours, our_binary, out, run, sh_lenient, sign_step, sleep_ms,
+    start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result, bail};
 
@@ -27,34 +28,20 @@ use anyhow::{Context, Result, bail};
 const HIDDEN: &str = "e2e-closet";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if sh_lenient("aerospace", &["list-workspaces", "--focused"]).is_empty() {
-        agent_screen_tests::e2e_println!("skipped: AeroSpace isn't running");
-        return ExitCode::SUCCESS;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        field_app()?;
-        kill_ours(our_binary("Field"));
-        let result = test();
-        kill_ours(our_binary("Field"));
-        stop_test_app();
-        result
-    })
-}
-
-/// Answer the display's Window Request once it shows, as the card's
-/// button would.
-fn answer_soon(display: u64, give: bool) -> std::thread::JoinHandle<Result<serde_json::Value>> {
-    std::thread::spawn(move || {
-        sleep_ms(800);
-        Control::connect()?.call(
-            "debugAnswerWindow",
-            json!({ "displayId": display, "give": give }),
-        )
+    e2e_main(|| {
+        if sh_lenient("aerospace", &["list-workspaces", "--focused"]).is_empty() {
+            e2e_println!("skipped: AeroSpace isn't running");
+            return ExitCode::SUCCESS;
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            field_app()?;
+            kill_ours(our_binary("Field"));
+            let result = test();
+            kill_ours(our_binary("Field"));
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -138,9 +125,7 @@ fn test() -> Result<()> {
     // display; stock AeroSpace tucks them into a corner of a screen.
     let closet = sh_lenient(tool("onscreen")?, &["closet"]);
     if closet.is_empty() {
-        agent_screen_tests::e2e_println!(
-            "     no closet display: this AeroSpace hides windows in a screen corner"
-        );
+        e2e_println!("     no closet display: this AeroSpace hides windows in a screen corner");
     } else {
         let field: Vec<&str> = closet.lines().filter(|l| l.contains("\"Field\"")).collect();
         check(
@@ -173,7 +158,7 @@ fn test() -> Result<()> {
         json!({ "display_id": id, "app": "app.agentscreen.e2e.field" }),
     )?;
     let answered = answer.join().expect("answer thread");
-    agent_screen_tests::e2e_println!("     answer: {answered:?}");
+    e2e_println!("     answer: {answered:?}");
     check(
         "the app's bundle id finds its window in another workspace, and the user is asked",
         refused.is_error && refused.text().contains("declined"),
@@ -187,7 +172,7 @@ fn test() -> Result<()> {
         json!({ "display_id": id, "app": path.to_string_lossy() }),
     )?;
     let answered = answer.join().expect("answer thread");
-    agent_screen_tests::e2e_println!("     answer: {answered:?}");
+    e2e_println!("     answer: {answered:?}");
     check(
         "the app's .app path finds its window too",
         by_path.is_error && by_path.text().contains("declined"),
@@ -206,7 +191,7 @@ fn test() -> Result<()> {
         json!({ "display_id": id, "window_id": window }),
     )?;
     let answered = answer.join().expect("answer thread");
-    agent_screen_tests::e2e_println!("     answer: {answered:?}");
+    e2e_println!("     answer: {answered:?}");
     check(
         "a window in another workspace comes over when the user hands it over",
         !placed.is_error,

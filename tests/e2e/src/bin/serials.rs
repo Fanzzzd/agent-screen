@@ -12,23 +12,11 @@
 
 use std::process::ExitCode;
 
-use agent_screen_tests::{
-    Control, check, e2e_eprintln, instance, json, probe, run, sleep_ms, start_test_app,
-    stop_test_app,
-};
+use agent_screen_tests::{Control, check, json, probe, run_e2e_en, sleep_ms};
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 fn create(control: &Control, key: &str, width: u32, height: u32) -> Result<u64> {

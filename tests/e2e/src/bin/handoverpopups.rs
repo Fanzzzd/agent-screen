@@ -66,41 +66,38 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, Holder, McpClient, ToolResult, Value, allow_on_your_screen, at_rest, check,
-    e2e_eprintln, e2e_println, hid, instance, json, kill_ours, locked, our_binary, probe,
-    put_back_autonomy, run, set_autonomy_file, sleep_ms, start_test_app, stop_test_app,
-    tool_app_as,
+    e2e_only_main, e2e_println, hid, json, kill_ours, locked, our_binary, probe, put_back_autonomy,
+    run, set_autonomy_file, sleep_ms, start_test_app, stop_test_app, tool_app_as,
 };
 use anyhow::{Context, Result, ensure};
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let part = std::env::var("HANDOVERPOPUPS_PART").unwrap_or_default();
-    let (part_a, mut part_b) = (part != "b", part != "a");
-    if part_b && locked() {
-        e2e_println!("skip: part B moves the real pointer, and the screen is locked");
-        part_b = false;
-    }
-    run(|| {
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [] }))?;
-        let result =
-            start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(part_a, part_b));
-        if let Ok(control) = Control::connect() {
-            control.call("debugActivity", json!({ "clear": true })).ok();
-            control
-                .call("debugShow", json!({ "surface": "autonomy-ask" }))
-                .ok();
+    e2e_only_main(|| {
+        let part = std::env::var("HANDOVERPOPUPS_PART").unwrap_or_default();
+        let (part_a, mut part_b) = (part != "b", part != "a");
+        if part_b && locked() {
+            e2e_println!("skip: part B moves the real pointer, and the screen is locked");
+            part_b = false;
         }
-        for name in ["Popups", "PopupsCursor"] {
-            kill_ours(our_binary(name));
-        }
-        sleep_ms(500);
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+        run(|| {
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [] }))?;
+            let result =
+                start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(part_a, part_b));
+            if let Ok(control) = Control::connect() {
+                control.call("debugActivity", json!({ "clear": true })).ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                    .ok();
+            }
+            for name in ["Popups", "PopupsCursor"] {
+                kill_ours(our_binary(name));
+            }
+            sleep_ms(500);
+            stop_test_app();
+            put_back_autonomy(before);
+            result
+        })
     })
 }
 
@@ -151,7 +148,6 @@ impl Fixture {
         })
     }
 
-    /// The main window on the agent's display, as `list_windows` gives it.
     fn main(&self, client: &McpClient, id: u64) -> Result<agent_screen_tests::Window> {
         client
             .call("list_windows", json!({ "display_id": id }))?

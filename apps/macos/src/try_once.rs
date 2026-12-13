@@ -3,6 +3,7 @@
 //! the refusal for the life of the process. A made one is kept, and two
 //! attempts never run at once.
 
+use agent_screen_model::sync::LockExt as _;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -30,10 +31,7 @@ impl<T> TryOnce<T> {
         if let Some(made) = self.made.get() {
             return Some(made);
         }
-        let _making = self
-            .making
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _making = self.making.locked();
         if let Some(made) = self.made.get() {
             return Some(made);
         }
@@ -65,11 +63,7 @@ pub(crate) struct Report<T: 'static>(&'static InFlight<T>);
 impl<T> Report<T> {
     /// The attempt is over: `made` waits for a caller, or nothing did.
     pub(crate) fn made(self, made: Option<T>) {
-        let mut slot = self
-            .0
-            .slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self.0.slot.locked();
         *slot = match made {
             Some(made) => Slot::Made(made),
             None => Slot::Idle,
@@ -94,27 +88,18 @@ impl<T> InFlight<T> {
         timeout: Duration,
         start: impl FnOnce(Report<T>) -> bool,
     ) -> Option<T> {
-        let mut slot = self
-            .slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self.slot.locked();
         if matches!(*slot, Slot::Idle) {
             *slot = Slot::Running;
             drop(slot);
             if !start(Report(self)) {
-                let mut slot = self
-                    .slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = self.slot.locked();
                 if matches!(*slot, Slot::Running) {
                     *slot = Slot::Idle;
                 }
                 return None;
             }
-            slot = self
-                .slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot = self.slot.locked();
         }
         let (mut slot, _) = self
             .done

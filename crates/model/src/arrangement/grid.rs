@@ -511,7 +511,6 @@ pub(super) fn shares_edge(a: &Rect, b: &Rect) -> bool {
             && overlap(a.x, a.max_x(), b.x, b.max_x()))
 }
 
-/// `n` as a float; a display count never nears `u32::MAX`.
 fn count_f64(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }

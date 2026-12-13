@@ -29,10 +29,9 @@
 use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
-    Control, Rect, allow_on_your_screen, check, e2e_eprintln, e2e_println, hid, instance, json,
-    kill_ours, let_continue, on_screen, open_user_stage, our_binary, out, qt_list_app, run,
-    sh_lenient, sign_step, skip, sleep_ms, start_test_app, stop_test_app, window_titled,
-    windows_of,
+    Control, Rect, allow_on_your_screen, check, e2e_println, hid, json, kill_ours, let_continue,
+    on_screen, open_user_stage, our_binary, out, qt_list_app, run_e2e, sh_lenient, sign_step, skip,
+    sleep_ms, start_test_app, stop_test_app, window_titled, windows_of,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -40,11 +39,7 @@ use serde_json::Value;
 const KEY: &str = "viewerqt";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let Some(app) = qt_list_app()? else {
             skip("no PySide6 for the Qt list; see the line above");
         };
@@ -404,7 +399,6 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// A real click on a Qt result with another app in front picks it, and the Viewer takes the keys.
 fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
     let mode = list.mode;
     let label = |what: &str| format!("{mode}: {what}");

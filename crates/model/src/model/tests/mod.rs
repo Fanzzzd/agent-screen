@@ -27,7 +27,6 @@ fn displays() -> Displays<()> {
     d
 }
 
-/// Claim and confirm, as `place_window` does around the move.
 fn over(
     d: &mut Displays<()>,
     id: DisplayId,

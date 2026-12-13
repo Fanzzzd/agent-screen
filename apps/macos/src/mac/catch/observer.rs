@@ -1,8 +1,9 @@
 use super::workers::{self, Lease};
-use super::{acted_recently, end_cold_start, lock, seen, user_acted_recently};
+use super::{acted_recently, end_cold_start, seen, user_acted_recently};
 use crate::mac::{ax, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::new_window::{Owner, Seen};
+use agent_screen_model::sync::LockExt as _;
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::CFString;
 use std::ffi::c_void;
@@ -42,9 +43,8 @@ pub(crate) struct Catch {
     lease: Option<Lease>,
 }
 
-// SAFETY: the observer is created, used and torn down only on the app's
-// worker (`Lease::ask` and `run`), and the `target` pointer is read from other
-// threads only through `Catch::target`, whose fields are atomics and mutexes.
+// SAFETY: the observer is created, used and torn down only on the app's worker (`Lease::ask` and `run`), and the
+// `target` pointer is read from other threads only through `Catch::target`, whose fields are atomics and mutexes.
 unsafe impl Send for Catch {}
 
 /// A window an app made without describing it yet.
@@ -169,9 +169,8 @@ impl Catch {
         let (observer, target) = lease
             .ask(move || {
                 let mut observer: Observer = std::ptr::null_mut();
-                // SAFETY: `created` is an `extern "C"` function with the callback
-                // signature AX expects, and `observer` is a live slot the call
-                // writes the new observer into.
+                // SAFETY: `created` is an `extern "C"` function with the callback signature AX expects, and `observer`
+                // is a live slot the call writes the new observer into.
                 if unsafe { AXObserverCreate(pid, created, &raw mut observer) } != 0
                     || observer.is_null()
                 {
@@ -196,10 +195,9 @@ impl Catch {
                 }));
                 let app = ax::application(pid);
                 let name = CFString::from_static_str("AXWindowCreated");
-                // SAFETY: `observer` was just created and is non-null; `app` and
-                // `name` are live CF objects for the call; `target` is the boxed
-                // `Target` the callback receives as its `refcon`, and it stays
-                // allocated until `tear_down`.
+                // SAFETY: `observer` was just created and is non-null; `app` and `name` are live CF objects for the
+                // call; `target` is the boxed `Target` the callback receives as its `refcon`, and it stays allocated
+                // until `tear_down`.
                 let added = unsafe {
                     AXObserverAddNotification(
                         observer,
@@ -209,18 +207,16 @@ impl Catch {
                     )
                 };
                 if added != 0 {
-                    // SAFETY: the observer was never put on the run loop, so
-                    // releasing it ends its only reference; `target` came from
-                    // `Box::into_raw` above and nothing else holds it now.
+                    // SAFETY: the observer was never put on the run loop, so releasing it ends its only reference;
+                    // `target` came from `Box::into_raw` above and nothing else holds it now.
                     unsafe {
                         CFRelease(observer);
                         drop(Box::from_raw(target));
                     }
                     return None;
                 }
-                // SAFETY: this runs on the app's worker thread, whose run loop
-                // is current; `observer` is live and its run-loop source and
-                // the default-mode constant are valid for the call.
+                // SAFETY: this runs on the app's worker thread, whose run loop is current; `observer` is live and its
+                // run-loop source and the default-mode constant are valid for the call.
                 unsafe {
                     CFRunLoopAddSource(
                         CFRunLoopGetCurrent(),
@@ -239,12 +235,10 @@ impl Catch {
         })
     }
 
-    /// The shared state the observer's callback works on.
     fn target(&self) -> &Target {
-        // SAFETY: `target` comes from `Box::into_raw` in `start_with` and is
-        // freed only by `tear_down`, which `stop` and `drop` run after they
-        // end this `Catch`; so it is allocated for as long as `&self` lives.
-        // Its fields are atomics and mutexes, so sharing it is sound.
+        // SAFETY: `target` comes from `Box::into_raw` in `start_with` and is freed only by `tear_down`, which `stop`
+        // and `drop` run after they end this `Catch`; so it is allocated for as long as `&self` lives. Its fields are
+        // atomics and mutexes, so sharing it is sound.
         unsafe { &*self.target }
     }
 
@@ -255,12 +249,12 @@ impl Catch {
 
     /// Windows the user made in the app.
     pub(crate) fn skipped(&self) -> Vec<u32> {
-        lock(&self.target().skipped).clone()
+        self.target().skipped.locked().clone()
     }
 
     /// Windows left where they opened, nobody's for sure.
     pub(crate) fn undecided(&self) -> Vec<u32> {
-        lock(&self.target().undecided).clone()
+        self.target().undecided.locked().clone()
     }
 
     /// Let a launch of the same app take its window alone.
@@ -275,12 +269,12 @@ impl Catch {
     /// The first window the app made that it couldn't describe as it
     /// showed, which a launch's catch would have taken.
     pub(crate) fn undescribed(&self) -> Option<Undescribed> {
-        *lock(&self.target().undescribed)
+        *self.target().undescribed.locked()
     }
 
     /// The window id of the last window taken, if any.
     pub(crate) fn taken(&self) -> Option<u32> {
-        *lock(&self.target().taken)
+        *self.target().taken.locked()
     }
 
     /// Shared pause flag so an off-thread New Window press can unpause right
@@ -300,17 +294,16 @@ impl Catch {
             let target = self.target();
             target.paused.store(true, Ordering::Release);
             let (lock_flag, cvar) = &*target.stopped;
-            *lock(lock_flag) = true;
+            *lock_flag.locked() = true;
             cvar.notify_all();
         }
         let (observer, target) = (self.observer as usize, self.target as usize);
         std::mem::forget(self);
         let (tx, rx) = futures::channel::oneshot::channel();
         lease.run(move || {
-            // SAFETY: this runs on the app's worker, `stop` took `self` so
-            // nothing else will tear this pair down or touch the target.
+            // SAFETY: this runs on the app's worker, `stop` took `self` so nothing else will tear this pair down or touch the target.
             let boxed = unsafe { tear_down(observer, target) };
-            let followers = std::mem::take(&mut *lock(&boxed.followers));
+            let followers = std::mem::take(&mut *boxed.followers.locked());
             drop(boxed);
             // `stop` may have been dropped before the teardown ran, which
             // leaves nobody to tell.
@@ -345,25 +338,16 @@ impl Drop for Catch {
         };
         let (observer, target) = (self.observer as usize, self.target as usize);
         lease.run(move || {
-            // SAFETY: this runs on the app's worker, and a dropped `Catch`
-            // leaves nothing else to tear this pair down or touch the target.
+            // SAFETY: this runs on the app's worker, and a dropped `Catch` leaves nothing else to tear this pair down or touch the target.
             drop(unsafe { tear_down(observer, target) });
         });
     }
 }
 
-/// Take the observer off the worker's run loop, release it, and take the
-/// target back from its raw form.
-///
-/// # Safety
-/// Call on the worker that added the observer's run-loop source, once, with
-/// the `observer` and `target` addresses of the same `Catch`, which must not
-/// be used afterwards.
 unsafe fn tear_down(observer: usize, target: usize) -> Box<Target> {
     let observer = observer as Observer;
-    // SAFETY: per the contract, `observer` is the live observer whose source
-    // is on this thread's run loop in default mode, so removing the source
-    // and dropping the observer's only reference are both valid.
+    // SAFETY: per the contract, `observer` is the live observer whose source is on this thread's run loop in default
+    // mode, so removing the source and dropping the observer's only reference are both valid.
     unsafe {
         CFRunLoopRemoveSource(
             CFRunLoopGetCurrent(),
@@ -372,18 +356,14 @@ unsafe fn tear_down(observer: usize, target: usize) -> Box<Target> {
         );
         CFRelease(observer);
     }
-    // SAFETY: per the contract, `target` is the address `Box::into_raw` gave
-    // in `start_with`, now unshared, and the observer that held it as its
-    // callback context was just released.
+    // SAFETY: per the contract, `target` is the address `Box::into_raw` gave in `start_with`, now unshared, and the
+    // observer that held it as its callback context was just released.
     unsafe { Box::from_raw(target as *mut Target) }
 }
 
-/// A launch's catch that would take a window the app has not described yet:
-/// the launch takes it once the app describes it, rather than give up
-/// waiting.
 fn note_undescribed(target: &Target, window: &AXUIElement) {
-    let mut undescribed = lock(&target.undescribed);
-    let mut left = lock(&target.left);
+    let mut undescribed = target.undescribed.locked();
+    let mut left = target.left.locked();
     if undescribed.is_none() {
         let (keeps, after) = agent_screen_model::launch::keep_undescribed(
             target.kept.load(Ordering::Relaxed),
@@ -408,10 +388,9 @@ extern "C" fn created(
     if element.is_null() || refcon.is_null() {
         return;
     }
-    // SAFETY: AX delivers the window element it was notified about, non-null
-    // (checked above) and live for this callback. `refcon` is the `Target`
-    // that `start_with` registered, which stays allocated until `tear_down`
-    // runs on this same worker, after which no callback fires.
+    // SAFETY: AX delivers the window element it was notified about, non-null (checked above) and live for this
+    // callback. `refcon` is the `Target` that `start_with` registered, which stays allocated until `tear_down` runs on
+    // this same worker, after which no callback fires.
     let (window, target) = unsafe { (&*element, &*refcon.cast::<Target>()) };
     if target.paused.load(Ordering::Acquire) {
         return;
@@ -468,7 +447,7 @@ extern "C" fn created(
                     ax::window_id(window)
                 );
                 if let Some(id) = ax::window_id(window) {
-                    lock(&target.skipped).push(id);
+                    target.skipped.locked().push(id);
                 }
                 return;
             }
@@ -479,7 +458,7 @@ extern "C" fn created(
                     ax::window_id(window)
                 );
                 if let Some(id) = ax::window_id(window) {
-                    lock(&target.undecided).push(id);
+                    target.undecided.locked().push(id);
                     if ax::frame(window).is_some_and(|f| target.bounds.contains(f.mid())) {
                         crate::mac::claims::claim(id, target.display);
                     }
@@ -491,7 +470,7 @@ extern "C" fn created(
     // A window that doesn't name its document yet may be the file's: look
     // again when its title changes, as it does once the file loads.
     if let Some(document) = &target.document {
-        if lock(&target.taken).is_some() {
+        if target.taken.locked().is_some() {
             return;
         }
         match ax::document_path(window) {
@@ -499,16 +478,15 @@ extern "C" fn created(
             Some(_) => return,
             None => {
                 let name = CFString::from_static_str("AXTitleChanged");
-                // SAFETY: `observer` is the one delivering this callback, `window`
-                // is live for it, `name` outlives the call and `refcon` is the
-                // same `Target` as above.
+                // SAFETY: `observer` is the one delivering this callback, `window` is live for it, `name` outlives the
+                // call and `refcon` is the same `Target` as above.
                 unsafe { AXObserverAddNotification(observer, window, &raw const *name, refcon) };
                 return;
             }
         }
     }
-    let (taken, left) = take(*lock(&target.left));
-    *lock(&target.left) = left;
+    let (taken, left) = take(*target.left.locked());
+    *target.left.locked() = left;
     if !taken {
         log::info!(
             "catch: pid {} made another window, {:?}, after the one Agent Screen asked for; left where it is",
@@ -517,7 +495,7 @@ extern "C" fn created(
         );
         return;
     }
-    *lock(&target.taken) = ax::window_id(window);
+    *target.taken.locked() = ax::window_id(window);
     let moved = ax::move_element_into(window, target.bounds).is_ok();
     log::debug!("catch: a new window, moved onto the display: {moved}");
     // AeroSpace registers the window a moment later, in the user's focused
@@ -535,7 +513,7 @@ extern "C" fn created(
         screen,
         Arc::clone(&target.stopped),
     ) {
-        let mut followers = lock(&target.followers);
+        let mut followers = target.followers.locked();
         followers.retain(|h| !h.is_finished());
         followers.push(handle);
     }
@@ -551,7 +529,7 @@ fn follow_aerospace_unless(
     screen: String,
     stopped: Arc<(Mutex<bool>, Condvar)>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let is_stopped = |signal: &(Mutex<bool>, Condvar)| *lock(&signal.0);
+    let is_stopped = |signal: &(Mutex<bool>, Condvar)| *signal.0.locked();
     let id = target.window_id;
     // With ignored-monitors, AeroSpace leaves the window alone.
     if is_stopped(&stopped) || crate::mac::aerospace::ignores_now() {
@@ -568,7 +546,7 @@ fn follow_aerospace_unless(
                     let check = Arc::clone(&stopped);
                     if let Err(error) =
                         windows::place_for_agent_if(target, display, Some(&screen), move || {
-                            !*lock(&check.0)
+                            !*check.0.locked()
                         })
                     {
                         log::debug!("catch: moving window {id} after AeroSpace: {error}");
@@ -577,7 +555,7 @@ fn follow_aerospace_unless(
                 log::debug!("catch: AeroSpace first had window {id} on {monitor}");
                 return;
             }
-            let guard = lock(&stopped.0);
+            let guard = stopped.0.locked();
             let (guard, _) = stopped
                 .1
                 .wait_timeout_while(guard, std::time::Duration::from_millis(wait), |s| !*s)

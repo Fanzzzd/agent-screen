@@ -51,10 +51,6 @@ pub(super) fn wait_typeahead(stopped: &std::sync::atomic::AtomicBool) -> bool {
     !stopped.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Everything a pop-up's keys need before the first goes out: its window on
-/// the display and its app's key window, the button its app's focused element.
-/// The pid the keys go to, the button's own pid, and when the focus check
-/// began, or how it ended.
 fn ready_popup_button(
     w: &mut Worker,
     target: WindowTarget,
@@ -138,8 +134,6 @@ fn ready_popup_button(
     Ok((key_pid, element_pid, asked))
 }
 
-/// Whether `element` is its app's focused element, as the app or as the
-/// `ExtensionKit` service hosting it (`element_pid`).
 fn button_focused(
     target: WindowTarget,
     element: &crate::mac::ax::Sendable,
@@ -300,9 +294,8 @@ impl Forwarder {
                     .filter_map(|down| {
                         let event = CGEvent::new_keyboard_event(w.source.as_deref(), 0, down)?;
                         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
-                        // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16
-                        // code units, which CoreGraphics copies into the event before
-                        // returning.
+                        // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code units, which
+                        // CoreGraphics copies into the event before returning.
                         unsafe {
                             CGEvent::keyboard_set_unicode_string(
                                 Some(&event),

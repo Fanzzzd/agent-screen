@@ -22,30 +22,27 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, capture, check, cut_stage, debug_pid, e2e_eprintln, e2e_println, instance,
-    json, now_ms, open_stage, out, record_stage, run, sleep_ms, start_test_app, stop_test_app,
-    windows_of,
+    Control, Frame, capture, check, cut_stage, debug_pid, e2e_main, e2e_println, json, now_ms,
+    open_stage, out, record_stage, run, sleep_ms, windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    // The test app's log, where Peek notes each width it draws at.
-    let log = out().join("peekanim-app.log");
-    // SAFETY: set before any thread starts.
-    unsafe { std::env::set_var("E2E_LOG", &log) };
-    run(|| {
-        // No spares made meanwhile: the display "+" makes is new.
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_IDLE_SECS", "1000000"),
-        ])?;
-        let result = test(&log);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        // The test app's log, where Peek notes each width it draws at.
+        let log = out().join("peekanim-app.log");
+        // SAFETY: set before any thread starts.
+        unsafe { std::env::set_var("E2E_LOG", &log) };
+        run(|| {
+            // No spares made meanwhile: the display "+" makes is new.
+            with_test_app(
+                &[
+                    ("AGENTSCREEN_LANG", "en"),
+                    ("AGENTSCREEN_IDLE_SECS", "1000000"),
+                ],
+                || test(&log),
+            )
+        })
     })
 }
 
@@ -150,8 +147,6 @@ fn newest_display() -> Option<u64> {
         .ok()
 }
 
-/// Peek's window, from the frames read while the tile shrank out, never
-/// widens again once it has shrunk.
 fn check_window_never_widens(frames: &[(u128, Frame)], asked: u128) {
     let sized: Vec<(u128, f64)> = frames.iter().map(|(t, w)| (t - asked, w.width)).collect();
     let mut changes = sized.clone();
@@ -169,8 +164,6 @@ fn check_window_never_widens(frames: &[(u128, Frame)], asked: u128) {
     );
 }
 
-/// The Peek screenshot after the dismiss, hover off, and the stage clip cut
-/// around the widest the window was.
 fn finish(
     control: &Control,
     pid: u32,

@@ -14,8 +14,7 @@ unsafe extern "C" {
 pub(crate) fn facts() -> Facts {
     let mode = SSSpaceManagementMode();
     let mut buffer = vec![0 as std::ffi::c_char; 4096];
-    // SAFETY: `buffer` is writable for the `size` bytes passed, and the shim
-    // writes at most that many.
+    // SAFETY: `buffer` is writable for the `size` bytes passed, and the shim writes at most that many.
     let count = unsafe {
         SSManagedDisplayIdentifiers(
             buffer.as_mut_ptr(),
@@ -23,10 +22,8 @@ pub(crate) fn facts() -> Facts {
         )
     };
     let entries = (count >= 0).then(|| {
-        // SAFETY: `buffer` was zero-filled and the shim writes a
-        // NUL-terminated string within it (a count of 0 or more means it
-        // wrote), so the pointer starts a valid C string inside `buffer`,
-        // which outlives `text`.
+        // SAFETY: `buffer` was zero-filled and the shim writes a NUL-terminated string within it (a count of 0 or more
+        // means it wrote), so the pointer starts a valid C string inside `buffer`, which outlives `text`.
         let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
         if count == 0 {
             Vec::new()

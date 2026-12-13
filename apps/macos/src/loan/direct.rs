@@ -192,8 +192,6 @@ fn pointer_step_ok(
     })
 }
 
-/// Where a drag ends: the window or desktop under the drop when it was
-/// verified, which a release must still match.
 #[derive(Clone, Copy)]
 struct Destination {
     at: (f64, f64),
@@ -214,8 +212,6 @@ impl Destination {
         }
     }
 
-    /// Whether letting go at `p` drops nothing on the destination and
-    /// nothing protected.
     fn is_safe_abort_point(&self, p: (f64, f64)) -> bool {
         // Re-sample the live destination window on every check so a
         // window moving onto `p` during the scan can never pass.
@@ -239,10 +235,6 @@ impl Destination {
         }
     }
 
-    /// The first safe point of a 5x5 grid over `rect`. Two passes: first an
-    /// empty desktop point (a fast CG-only check), then the first verified
-    /// non-destination unprotected point, without caching a stale candidate
-    /// across subsequent hit tests.
     fn scan_rect(&self, rect: Rect) -> Option<(f64, f64)> {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return None;
@@ -265,8 +257,6 @@ impl Destination {
         grid().find(|&p| p != self.at && self.is_safe_abort_point(p))
     }
 
-    /// Where to put a pointer down that a failed drag must release: the
-    /// start, else where it is now, else a safe point on any display.
     fn find_abort_point(
         &self,
         display: DisplayId,
@@ -299,7 +289,6 @@ impl Destination {
     }
 }
 
-/// One direct action's loan: where it runs and what its request approved.
 struct Run<'a> {
     display: DisplayId,
     area: Rect,
@@ -332,7 +321,6 @@ impl Run<'_> {
         )
     }
 
-    /// The refusal when `live` doesn't match what the request approved.
     fn refusal(&self, expectation: TargetExpectation, live: &LiveObservation) -> Option<Outcome> {
         verify_execution(self.direct_area, expectation, live, lift(self.user_allowed))
             .err()
@@ -352,8 +340,6 @@ impl Run<'_> {
         )
     }
 
-    /// A click, move or scroll at `at`: verified first, then rechecked at
-    /// every step `act` takes.
     fn pointer(&self, at: (f64, f64), act: impl FnOnce(&dyn Fn() -> bool) -> Outcome) -> Outcome {
         let live = self.observe(Some(at), None, None, false);
         let expectation = TargetExpectation::Pointer {
@@ -381,8 +367,6 @@ impl Run<'_> {
         }) && !real_input::touched()
     }
 
-    /// Typing or keys: verified against the app in front, then rechecked at
-    /// every step `act` takes.
     fn keyboard(&self, act: impl FnOnce(&dyn Fn() -> bool) -> Outcome) -> Outcome {
         let target_pid = self.target_pids.map(|p| p.host);
         let live = self.observe(None, None, None, true);
@@ -396,8 +380,6 @@ impl Run<'_> {
         act(&|| self.keyboard_step_ok(verified_front))
     }
 
-    /// Whether a drag's pointer at `pt` still matches what the request
-    /// approved, for the phase it is in.
     fn drag_step_ok(
         &self,
         from: (f64, f64),
@@ -467,7 +449,6 @@ impl Run<'_> {
         })
     }
 
-    /// Whether the app the drag starts in may be dragged from.
     fn source_allowed(&self, source_pid: Option<i32>, source_pids: Option<EndpointPids>) -> bool {
         let Some(src_pid) = source_pid else {
             return false;

@@ -100,8 +100,7 @@ pub(crate) fn read_stored() -> Stored {
         CFString::new(CONFIGURATION_ID),
     ]);
     let domain = CFString::new(DOMAIN);
-    // SAFETY: `keys` and `domain` are live CF objects for the call, and the two
-    // user/host constants are CFPreferences' own immortal string constants.
+    // SAFETY: `keys` and `domain` are live CF objects for the call, and the two user/host constants are CFPreferences' own immortal string constants.
     let raw = unsafe {
         CFPreferencesCopyMultiple(
             keys.as_concrete_TypeRef(),
@@ -113,8 +112,7 @@ pub(crate) fn read_stored() -> Stored {
     if raw.is_null() {
         return Stored::default();
     }
-    // SAFETY: `raw` is non-null (checked) and +1 owned (Copy function), as the
-    // create rule needs.
+    // SAFETY: `raw` is non-null (checked) and +1 owned (Copy function), as the create rule needs.
     let dict: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_create_rule(raw) };
     let data = |key: &str| {
         dict.find(CFString::new(key))
@@ -122,8 +120,7 @@ pub(crate) fn read_stored() -> Stored {
     };
     let configuration = data(CONFIGURATION).map(|bytes| match create_with_data(bytes, 0) {
         Ok((list, _)) => {
-            // SAFETY: `create_with_data` returns a +1 owned property list on
-            // success, as the create rule needs.
+            // SAFETY: `create_with_data` returns a +1 owned property list on success, as the create rule needs.
             let list = unsafe { CFPropertyList::wrap_under_create_rule(list) };
             let mut budget = MAX_ITEMS;
             tree(&list, 0, &mut budget)
@@ -167,8 +164,7 @@ fn tree(value: &CFPropertyList, depth: usize, budget: &mut usize) -> Plist {
             a.get_all_values()
                 .into_iter()
                 .map(|v| {
-                    // SAFETY: `v` is a live element of the array `a`, which
-                    // outlives this call; the get rule retains it.
+                    // SAFETY: `v` is a live element of the array `a`, which outlives this call; the get rule retains it.
                     let item = unsafe { CFPropertyList::wrap_under_get_rule(v) };
                     tree(&item, depth + 1, budget)
                 })
@@ -181,8 +177,7 @@ fn tree(value: &CFPropertyList, depth: usize, budget: &mut usize) -> Plist {
             keys.into_iter()
                 .zip(values)
                 .filter_map(|(k, v)| {
-                    // SAFETY: `k` is a live key of the dictionary `d`, which
-                    // outlives this call; the get rule retains it.
+                    // SAFETY: `k` is a live key of the dictionary `d`, which outlives this call; the get rule retains it.
                     let key = unsafe { CFPropertyList::wrap_under_get_rule(k) }
                         .downcast::<CFString>()?
                         .to_string();

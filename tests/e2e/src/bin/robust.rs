@@ -90,7 +90,6 @@ impl Robust {
         self.client.tool("list_windows", args)
     }
 
-    /// The display's windows of `app`; fails when `list_windows` lists none.
     fn windows_of(&self, app: &str) -> Result<Vec<Window>> {
         Ok(self
             .list(false)?
@@ -119,7 +118,6 @@ impl Robust {
         )
     }
 
-    /// An empty display: every screenshot succeeds, small, with no wallpaper.
     fn empty_display_screenshots(&self) -> Result<()> {
         let display_id = self.display_id;
         let mut sizes = Vec::new();
@@ -163,9 +161,6 @@ impl Robust {
         Ok(())
     }
 
-    /// `TextEdit` from not running: a document window on the agent's display.
-    /// Every window `TextEdit` makes in the cold start's 30 s from here is the
-    /// agent's (ADR 0007).
     fn cold_start_launch(&self) -> Result<Option<Window>> {
         let (first_flash, launched) = watch_flash("TextEdit", || self.launch("TextEdit"))?;
         check(
@@ -194,7 +189,6 @@ impl Robust {
         Ok(window)
     }
 
-    /// Typing and shortcuts reach a background document, and a takeover stops them.
     fn document_typing(&self, window: &Window, textarea_value: &Regex) -> Result<()> {
         let id = window.window_id;
         let doc_text = |id: u64| -> Result<String> {
@@ -237,8 +231,6 @@ impl Robust {
         Ok(())
     }
 
-    /// The user takes over in the middle of a long type: it stops there,
-    /// and the agent hears how far it got.
     fn takeover_stops_typing(&self) -> Result<()> {
         let client = &self.client;
         let display_id = self.display_id;
@@ -269,7 +261,6 @@ impl Robust {
         Ok(())
     }
 
-    /// The same for a held key and a drag: both let go when the user steps in.
     fn takeover_releases_hold_and_drag(&self, window: &Window) -> Result<()> {
         let client = &self.client;
         let display_id = self.display_id;
@@ -306,7 +297,6 @@ impl Robust {
         Ok(())
     }
 
-    /// Two sessions launching the same app at once each get their own window.
     fn concurrent_launches(&self) -> Result<()> {
         let client = &self.client;
         let display_id = self.display_id;
@@ -362,7 +352,6 @@ impl Robust {
         Ok(())
     }
 
-    /// Launched again while running, then a file and a file URL opened in it.
     fn relaunch_and_open_files(&self, temporary: &mut Vec<String>) -> Result<()> {
         let client = &self.client;
         let display_id = self.display_id;
@@ -428,7 +417,6 @@ impl Robust {
         Ok(())
     }
 
-    /// Copy and paste between two documents, through accessibility.
     fn copy_between_documents(&self) -> Result<()> {
         let client = &self.client;
         let display_id = self.display_id;
@@ -472,8 +460,6 @@ impl Robust {
         Ok(())
     }
 
-    /// `set_value` on a button fails, `place_window` takes only strays of the
-    /// session's apps, and a second Calculator launch makes no window.
     fn set_value_and_strays(&self) -> Result<()> {
         let client = &self.client;
         let display_id = self.display_id;
@@ -547,9 +533,6 @@ impl Robust {
         Ok(())
     }
 
-    /// Window ownership: a window the agent's action opens goes to the display;
-    /// one that opens with no action near it stays put, and the agent may
-    /// place it.
     fn window_ownership(&self, cold_start: Instant) -> Result<()> {
         let client = &self.client;
         let display_id = self.display_id;
@@ -638,8 +621,6 @@ impl Robust {
         Ok(())
     }
 
-    /// The user takes a `TextEdit` window back: `TextEdit` is theirs from then on.
-    /// A window they make next stays on their screen and isn't a stray.
     fn user_take_back(&self) -> Result<()> {
         let client = &self.client;
         let display_id = self.display_id;

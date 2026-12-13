@@ -43,7 +43,6 @@ fn win(pid: i32, window_id: u32) -> WindowTarget {
     WindowTarget { pid, window_id }
 }
 
-/// A window with no hosted content, at `layer`.
 fn hit(host: WindowTarget, target: WindowTarget, bounds: Rect, layer: i64) -> Hit {
     Hit {
         host,

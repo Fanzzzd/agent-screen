@@ -209,8 +209,7 @@ fn watcher() {
 fn watching() {
     // The looks must come on time while the Mac is busy, as during a
     // build: a late one is a pop-up missed.
-    // SAFETY: sets the calling thread's own QoS class; the arguments are a valid class
-    // and a zero relative priority, and nothing is shared with other threads.
+    // SAFETY: sets the calling thread's own QoS class; the arguments are a valid class and a zero relative priority, and nothing is shared with other threads.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
@@ -276,8 +275,7 @@ fn thread_cpu() -> Duration {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: `&raw mut time` points to a live, writable `timespec`, and the clock id
-    // is a valid per-thread CPU-time clock.
+    // SAFETY: `&raw mut time` points to a live, writable `timespec`, and the clock id is a valid per-thread CPU-time clock.
     let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
     if status != 0 {
         return Duration::ZERO;
@@ -288,7 +286,6 @@ fn thread_cpu() -> Duration {
     )
 }
 
-/// The user's front app as one look of the watcher read it.
 #[derive(Clone, Copy)]
 enum FrontRead {
     /// No watch had asked for it before the read.

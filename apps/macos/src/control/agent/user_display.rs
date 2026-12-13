@@ -359,8 +359,6 @@ pub(super) async fn use_display(
     }))
 }
 
-/// The purpose and expected duration the call carries, once the display it
-/// types into is still the user's live display.
 fn checked_intent(
     core: &Entity<Core>,
     binding: &DisplayBinding,
@@ -373,9 +371,6 @@ fn checked_intent(
     Ok((purpose, expect_secs))
 }
 
-/// Where a drag's end lands, and whether only the user's Allow runs the
-/// input: a Protected App target (a drag's destination included) or a macOS
-/// prompt on screen.
 async fn direct_endpoints(
     drag_to: Option<(f64, f64)>,
     target_pids: Option<agent_screen_model::direct_input::EndpointPids>,

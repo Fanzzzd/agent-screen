@@ -218,7 +218,6 @@ pub(in crate::control::agent) async fn wait_for_change(
     Ok(wait.finished(&progress, outcome, cx))
 }
 
-/// What a wait for change has seen so far.
 struct Progress {
     watch: agent_screen_model::watch::Watch,
     from_agent: bool,
@@ -227,7 +226,6 @@ struct Progress {
     unanswered: u32,
 }
 
-/// The display and window a wait for change watches.
 struct ChangeWait<'a> {
     core: &'a Entity<Core>,
     connection: u64,
@@ -238,8 +236,6 @@ struct ChangeWait<'a> {
 }
 
 impl ChangeWait<'_> {
-    /// Folds one read into the watch. Some: a condition fired, which ends
-    /// the wait with this reply.
     async fn fired(
         &self,
         progress: &mut Progress,
@@ -286,7 +282,6 @@ impl ChangeWait<'_> {
         })))
     }
 
-    /// The reply of a wait that ran out of time.
     fn finished(&self, progress: &Progress, outcome: &str, cx: &mut AsyncApp) -> Value {
         let watch = &progress.watch;
         json!({
@@ -309,7 +304,6 @@ impl ChangeWait<'_> {
         (self.started.elapsed().as_secs_f64() * 10.0).round() / 10.0
     }
 
-    /// A User Display's pid read needs the user's leave each time.
     async fn authorize(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
         if self.binding.kind == crate::model::DisplayKind::User {
             authorize_user_display_pid_read(self.core, self.binding, self.target.pid, cx).await?;
@@ -317,8 +311,6 @@ impl ChangeWait<'_> {
         Ok(())
     }
 
-    /// The connection or the display ending ends the wait: an error for
-    /// the first, the reply for the second.
     async fn display_state(&self, cx: &mut AsyncApp) -> Result<Option<Value>, ControlError> {
         let (core, id, connection) = (self.core, self.id, self.connection);
         let lifetime = self.binding.lifetime;
@@ -347,7 +339,6 @@ impl ChangeWait<'_> {
         })))
     }
 
-    /// The window going away, on a visit or for good, ends the wait.
     async fn window_state(&self, cx: &mut AsyncApp) -> Result<Option<Value>, ControlError> {
         let (core, id, target) = (self.core, self.id, self.target);
         let window_id = target.window_id;

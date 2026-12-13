@@ -253,7 +253,6 @@ pub fn file_drag_apps() -> Result<(PathBuf, PathBuf)> {
     ))
 }
 
-/// A tool as an app named `name`, so `launch_app` takes it.
 fn swift_app(tool_name: &str, name: &str) -> Result<PathBuf> {
     swift_app_as(tool_name, name, tool_name)
 }

@@ -1,6 +1,7 @@
 use super::{active_displays, cf, display_bounds, rect, window_display_role};
 use crate::model::{Rect, WindowTarget};
 use crate::num::{buffer_len_u32, nonneg, own_pid};
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
     CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreate,
@@ -23,7 +24,6 @@ fn window_ids(option: CGWindowListOption) -> std::collections::HashSet<u32> {
     ordered_ids(option).into_iter().collect()
 }
 
-/// The ids `CGWindowListCreate` lists for `option`, front to back.
 fn ordered_ids(option: CGWindowListOption) -> Vec<u32> {
     let Some(list) = CGWindowListCreate(option, 0) else {
         return Vec::new();
@@ -32,10 +32,8 @@ fn ordered_ids(option: CGWindowListOption) -> Vec<u32> {
     let count = unsafe { cf::CFArrayGetCount(&list) };
     (0..count)
         .filter_map(|i| {
-            // SAFETY: `i` is below the array's count, so it is in range. The
-            // array holds the CGWindowIDs themselves as pointer-sized values,
-            // not CFNumber objects, so the value is read as an integer and
-            // never dereferenced.
+            // SAFETY: `i` is below the array's count, so it is in range. The array holds the CGWindowIDs themselves as
+            // pointer-sized values, not CFNumber objects, so the value is read as an integer and never dereferenced.
             let raw = unsafe { cf::CFArrayGetValueAtIndex(&list, i) } as usize;
             u32::try_from(raw).ok()
         })
@@ -351,16 +349,13 @@ pub(crate) fn is_remote_view_service(pid: i32) -> bool {
     use std::collections::HashMap;
     use std::sync::Mutex;
     static KNOWN: Mutex<Option<HashMap<i32, bool>>> = Mutex::new(None);
-    let mut known = KNOWN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut known = KNOWN.locked();
     let known = known.get_or_insert_with(HashMap::new);
     if let Some(&remote) = known.get(&pid) {
         return remote;
     }
     let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: `path` is writable for the `buffersize` bytes passed; the call
-    // writes at most that many and returns how many, or 0 or less on failure.
+    // SAFETY: `path` is writable for the `buffersize` bytes passed; the call writes at most that many and returns how many, or 0 or less on failure.
     let n =
         unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), buffer_len_u32(path.len())) };
     let Some(n) = nonneg(n).filter(|&n| n > 0) else {
@@ -545,9 +540,8 @@ fn list_raw(
     // SAFETY: `list` is a live CFArray that this function holds.
     let count = unsafe { cf::CFArrayGetCount(&list) };
     for i in 0..count {
-        // SAFETY: `i` is below the array's count, so it is in range. Each
-        // entry is a CFDictionary borrowed from `list`, which this function
-        // keeps alive past every use of `info` in the iteration.
+        // SAFETY: `i` is below the array's count, so it is in range. Each entry is a CFDictionary borrowed from `list`,
+        // which this function keeps alive past every use of `info` in the iteration.
         let info = unsafe { cf::CFArrayGetValueAtIndex(&list, i) };
         let Some((pid, window_id, layer, bounds)) = entry(info) else {
             continue;
@@ -556,11 +550,8 @@ fn list_raw(
     }
 }
 
-/// The pid, id, layer and bounds in one window-info dictionary, None for one
-/// without a pid or id.
 fn entry(info: cf::Ref) -> Option<(i32, u32, i64, Rect)> {
-    // SAFETY: `info` is a live window-info CFDictionary, as `list_raw` lends
-    // it, and the keys are CoreGraphics constants.
+    // SAFETY: `info` is a live window-info CFDictionary, as `list_raw` lends it, and the keys are CoreGraphics constants.
     let (pid, window_id, layer, dict) = unsafe {
         (
             cf::int(info, cf::kCGWindowOwnerPID),
@@ -573,31 +564,24 @@ fn entry(info: cf::Ref) -> Option<(i32, u32, i64, Rect)> {
     let window_id = u32::try_from(window_id?).ok()?;
     let mut r = CGRect::default();
     if !dict.is_null() {
-        // SAFETY: `dict` is non-null and borrowed from `info`; `r` is a live
-        // `CGRect` the call fills in, and stays zeroed if `dict` is no rect.
+        // SAFETY: `dict` is non-null and borrowed from `info`; `r` is a live `CGRect` the call fills in, and stays zeroed if `dict` is no rect.
         unsafe { cf::CGRectMakeWithDictionaryRepresentation(dict, &raw mut r) };
     }
     Some((pid, window_id, layer, rect(r)))
 }
 
-/// The window's alpha, 1 when the entry has none.
 fn alpha_of(info: cf::Ref) -> f64 {
-    // SAFETY: only called with a window-info dictionary `list_raw` lends its
-    // callback, which stays alive for the call; the key is a CG constant.
+    // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
     unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0)
 }
 
-/// The name of the app that owns the window.
 fn owner_of(info: cf::Ref) -> String {
-    // SAFETY: only called with a window-info dictionary `list_raw` lends its
-    // callback, which stays alive for the call; the key is a CG constant.
+    // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
     unsafe { cf::string(info, cf::kCGWindowOwnerName) }
 }
 
-/// The window's title, empty when the app gives none.
 fn title_of(info: cf::Ref) -> String {
-    // SAFETY: only called with a window-info dictionary `list_raw` lends its
-    // callback, which stays alive for the call; the key is a CG constant.
+    // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
     unsafe { cf::string(info, cf::kCGWindowName) }
 }
 

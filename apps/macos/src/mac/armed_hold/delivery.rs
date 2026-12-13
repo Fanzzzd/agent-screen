@@ -4,6 +4,7 @@ use super::replay::send_with;
 use super::tap::{TAP, tap_still_enabled};
 use super::{LAST, Queued, State, Stats, state};
 use agent_screen_model::key_hold::Kind;
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_graphics::{CGEvent, CGEventTapLocation};
 use std::time::{Duration, Instant};
 
@@ -130,9 +131,6 @@ pub(super) fn finish_matching_with_clock(
     )
 }
 
-/// Move `State::Armed` into `State::Draining` under the lock: the hold being
-/// finished, how long it has run in milliseconds, and when its drain must end.
-/// `Err` when there is no armed hold of `only_id` to finish.
 fn take_armed_for_drain(
     only_id: Option<u64>,
     confirmed: bool,
@@ -320,9 +318,7 @@ pub(super) fn finish_matching_with_hooks(
             "armed hold: off; the user's window couldn't be confirmed key, so the held key downs were dropped rather than sent to the agent's window: {stats:?}"
         );
     }
-    *LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
+    *LAST.locked() = Some(stats);
     FinishOutcome {
         took_armed: true,
         confirmed: still_confirmed,

@@ -25,17 +25,13 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, e2e_eprintln, e2e_println, instance, json, park_side_file, run, sh,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, Value, check, create_display_default as create, e2e_println, json, park_side_file,
+    run_e2e, sh, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test().and_then(|()| auto());
         // Right again, whatever happened, for the scripts after this one.
@@ -174,15 +170,6 @@ fn auto() -> Result<()> {
         back.to_string(),
     );
     Ok(())
-}
-
-fn create(control: &Control, key: &str) -> Result<u64> {
-    control.call(
-        "createDisplay",
-        json!({ "sessionKey": key, "title": key, "width": 1280, "height": 800 }),
-    )?["displayId"]
-        .as_u64()
-        .context("display id")
 }
 
 /// Touching along a segment of positive length, not just at a corner.

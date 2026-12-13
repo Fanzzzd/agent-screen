@@ -8,6 +8,7 @@
 //! from where windows are.
 
 use agent_screen_model::claims::{AfterLeaving, Claims, Publication, after_leaving};
+use agent_screen_model::sync::LockExt as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,7 @@ fn path() -> std::path::PathBuf {
 /// Preserve the desired state and retry while its file snapshot is dirty.
 /// Production callers stay best-effort: publication failures only log.
 fn change(apply: impl FnOnce(&mut Claims) -> bool) {
-    let mut claims = CLAIMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut claims = CLAIMS.locked();
     if let Err(error) = claims.publish(false, apply, write) {
         log::warn!("claims: could not write {}: {error}", path().display());
     }
@@ -82,9 +81,7 @@ pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> bool {
 
 /// The display a window is claimed for, if it is claimed.
 pub(crate) fn display_of(window: u32) -> Option<u32> {
-    let claims = CLAIMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let claims = CLAIMS.locked();
     claims.desired().display_of(window)
 }
 
@@ -104,9 +101,7 @@ pub(crate) fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() 
     loop {
         let online = online();
         let claimed = {
-            let claims = CLAIMS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let claims = CLAIMS.locked();
             claims.desired().claimed_bounds(&online)
         };
         let frame = super::cg::window_bounds(window);
@@ -149,9 +144,7 @@ pub(crate) fn claim(window: u32, display: u32) {
 /// claim file now names it there. False when the display isn't claimed or
 /// the file couldn't be written.
 pub(crate) fn claim_confirmed(window: u32, display: u32) -> bool {
-    let mut claims = CLAIMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut claims = CLAIMS.locked();
     if let Err(error) = claims.publish(false, |c| c.claim(window, display), write) {
         log::warn!("claims: could not write {}: {error}", path().display());
         return false;
@@ -169,9 +162,7 @@ pub(crate) fn release(window: u32) {
 /// Write the claim file again as it is: AeroSpace refreshes when its
 /// directory changes, reading the claims first.
 pub(crate) fn touch() {
-    let claims = CLAIMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let claims = CLAIMS.locked();
     let published = claims.published().clone();
     if !published.is_empty()
         && let Err(error) = write(&published)
@@ -216,9 +207,7 @@ pub(crate) fn sweep_dead() {
 /// Write the claims again, after a panic the app lived through removed
 /// the file: AeroSpace would lay out the agents' windows as the user's.
 pub(crate) fn republish() {
-    let mut claims = CLAIMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut claims = CLAIMS.locked();
     if let Err(error) = claims.publish(true, |_| false, write) {
         log::warn!("claims: could not write {}: {error}", path().display());
     }

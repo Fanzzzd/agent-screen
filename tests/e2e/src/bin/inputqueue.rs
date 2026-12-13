@@ -27,17 +27,13 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Frame, Value, capture, card_of, check, click_card_button, debug_pid, hid, instance,
-    json, probe, run, same_pt, sh_lenient, sleep_ms, start_test_app, tool, windows_of,
+    Control, Frame, Value, capture, card_of, check, click_card_button, debug_pid, e2e_println, hid,
+    json, probe, run_e2e, same_pt, sh_lenient, sleep_ms, start_test_app, tool, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let pid = debug_pid().context("no test app")?;
         let control = Control::connect()?;
@@ -236,7 +232,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &asking {
         let file = capture("inputqueue-ask", [c.x, c.y, c.width, c.height])?;
-        agent_screen_tests::e2e_println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
 
     // An action waiting for you to leave an app, as well: the card gets a
@@ -256,7 +252,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &with_line {
         let file = capture("inputqueue-waiting", [c.x, c.y, c.width, c.height])?;
-        agent_screen_tests::e2e_println!("     card with a waiting line: {}", file.display());
+        e2e_println!("     card with a waiting line: {}", file.display());
     }
     let all = control.call(
         "inputQueue",
@@ -322,11 +318,11 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &granted {
         let file = capture("inputqueue-granted", [c.x, c.y, c.width, c.height])?;
-        agent_screen_tests::e2e_println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     if let Some(b) = &shown {
         let file = capture("inputqueue-bar", [b.x, b.y, b.width, b.height])?;
-        agent_screen_tests::e2e_println!("     bar: {}", file.display());
+        e2e_println!("     bar: {}", file.display());
     }
     // The Red Glow at the main screen's top-left corner and top middle,
     // where a built-in display has its rounded corner and its notch.
@@ -337,7 +333,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     if let [w, _] = main[..] {
         let corner = capture("inputqueue-edge-corner", [0.0, 0.0, 80.0, 60.0])?;
         let notch = capture("inputqueue-edge-notch", [w / 2.0 - 150.0, 0.0, 300.0, 60.0])?;
-        agent_screen_tests::e2e_println!("     edge: {} {}", corner.display(), notch.display());
+        e2e_println!("     edge: {} {}", corner.display(), notch.display());
     }
 
     // Nothing runs, so the grant idles out after 30 seconds.
@@ -451,7 +447,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &menu {
         let file = capture("inputqueue-menu", [c.x, c.y, c.width, c.height])?;
-        agent_screen_tests::e2e_println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     show("input-queue-decline")?;
 
@@ -477,7 +473,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &click {
         let file = capture("inputqueue-click", [c.x, c.y, c.width, c.height])?;
-        agent_screen_tests::e2e_println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     show("input-queue-decline")?;
 
@@ -527,7 +523,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &many {
         let file = capture("inputqueue-many", [c.x, c.y, c.width, c.height])?;
-        agent_screen_tests::e2e_println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     show("input-queue-decline")?;
     control.call(
@@ -547,7 +543,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &running {
         let file = capture("inputqueue-running", [c.x, c.y, c.width, c.height])?;
-        agent_screen_tests::e2e_println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     show("input-bar-stop")?;
     Ok(())

@@ -24,9 +24,9 @@ use std::process::ExitCode;
 
 use agent_screen_model::glow::{self, CONTRACT, FOLLOW, Glow};
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, debug_pid, hid, hidclick_app, instance, json,
-    kill_ours, locked, our_binary, out, probe, run, same_pt, sh, skip, sleep_ms, start_test_app,
-    stop_test_app, windows_of,
+    Control, Value, allow_on_your_screen, check, debug_pid, e2e_println, hid, hidclick_app, json,
+    kill_ours, locked, our_binary, out, probe, run_e2e, same_pt, sh, skip, sleep_ms,
+    start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -34,11 +34,7 @@ use base64::Engine;
 const KEY: &str = "glow";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         if locked() {
             skip("the screen is locked");
         }
@@ -190,7 +186,7 @@ fn judge(label: &str, reply: &Value, state: Glow, screens: usize) {
             screen["alpha"]["centre"].as_f64() == Some(0.0),
             screen["alpha"]["centre"].to_string(),
         );
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "     {name}, scale {}:\n{}",
             screen["scale"],
             table.join("\n")

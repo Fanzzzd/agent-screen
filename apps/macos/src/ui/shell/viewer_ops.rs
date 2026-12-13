@@ -19,9 +19,6 @@ impl Shell {
         self.open_viewer_from(id, None, by, cx);
     }
 
-    /// Where the Viewer card of `w` by `h` opens in `visible`: keep the top
-    /// edge and center where the user left it, as long as a screen of theirs
-    /// is still there; else centered.
     fn viewer_card_frame(&self, w: f64, h: f64, visible: NSRect) -> NSRect {
         let resting = self.resting.and_then(|r| {
             let card = rect(
@@ -381,7 +378,6 @@ impl Shell {
     }
 }
 
-/// The Viewer shows display `id`, which has `count` windows.
 fn show_display(
     viewer: &gpui::WindowHandle<Viewer>,
     id: DisplayId,

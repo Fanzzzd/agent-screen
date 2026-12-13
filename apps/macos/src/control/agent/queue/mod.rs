@@ -39,8 +39,6 @@ pub(super) async fn input_queue_action(
     input_queue_action_as(core, connection, p, false, cx).await
 }
 
-/// What an `input_queue` action does to the session's requests; the
-/// request it then waits on or reports, if any.
 fn apply_action(
     core: &Entity<Core>,
     id: DisplayId,

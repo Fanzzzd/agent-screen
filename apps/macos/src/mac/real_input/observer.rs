@@ -4,6 +4,7 @@ use super::buttons::user_buttons_at;
 use super::is_agent_screen_tag;
 use crate::mac::native;
 use crate::mac::native::Native;
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -240,8 +241,7 @@ pub(crate) fn user_input_seq() -> u64 {
 /// Two equal tokens prove no disable or recovery occurred between the two reads.
 pub(crate) fn observer_token() -> Option<ObserverToken> {
     observer_token_with(&OBSERVER, || {
-        TAP.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        TAP.locked()
             .as_ref()
             .is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
     })
@@ -300,8 +300,7 @@ pub(crate) fn debug_is_down() -> bool {
 
 struct SendablePort(CFRetained<CFMachPort>);
 
-// SAFETY: `CFMachPort` is thread-safe for `CGEventTapEnable` and
-// `CGEventTapIsEnabled`. The port is retained here for the life of the app.
+// SAFETY: `CFMachPort` is thread-safe for `CGEventTapEnable` and `CGEventTapIsEnabled`. The port is retained here for the life of the app.
 unsafe impl Send for SendablePort {}
 
 static TAP: std::sync::Mutex<Option<SendablePort>> = std::sync::Mutex::new(None);
@@ -321,9 +320,7 @@ fn observer_disabled() {
 
 /// Actual tap health.
 pub(crate) fn observer_enabled() -> bool {
-    let tap = TAP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tap = TAP.locked();
     tap.as_ref().is_some_and(|p| CGEvent::tap_is_enabled(&p.0))
 }
 
@@ -334,10 +331,7 @@ pub(crate) fn recover_observer() {
     if watching() || debug_is_down() {
         return;
     }
-    let has_tap = TAP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some();
+    let has_tap = TAP.locked().is_some();
     // Before Accessibility a key tap makes macOS ask for Input Monitoring:
     // the launch's guard holds here too (#342).
     if !has_tap && !crate::mac::ax::is_trusted() {
@@ -351,9 +345,7 @@ pub(crate) fn recover_observer() {
     if !has_tap {
         // At most every 5 s: each try spawns the tap's thread.
         static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-        let mut tried = TRIED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tried = TRIED.locked();
         if tried.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
             RECOVERING.store(false, Ordering::Release);
             return;
@@ -378,9 +370,7 @@ pub(crate) fn recover_observer() {
         .name("agent-screen-tap-recover".into())
         .spawn(|| {
             let published = {
-                let tap = TAP
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let tap = TAP.locked();
                 match tap.as_ref() {
                     Some(p) => {
                         let preparing = OBSERVER.begin_enable();
@@ -405,11 +395,7 @@ pub(crate) fn recover_observer() {
 /// E2E-only control hook: disable the real tap and take its timeout path.
 /// The control handler gates this behind `debug_methods` and the e2e instance.
 pub(crate) fn debug_observer_timeout() {
-    if let Some(p) = TAP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-    {
+    if let Some(p) = TAP.locked().as_ref() {
         CGEvent::tap_enable(&p.0, false);
     }
     observer_disabled();
@@ -466,13 +452,10 @@ pub(super) fn observe_tap_event(kind: CGEventType, mark: i64) {
     observe_tap_event_at(kind, mark, default_button_number(kind), 0);
 }
 
-/// One install at a time.
 static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Whether the observer's missing tap was already logged.
 static UNAVAILABLE_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Seconds in `us` microseconds.
 fn micros_to_secs(us: u64) -> f64 {
     std::time::Duration::from_micros(us).as_secs_f64()
 }
@@ -492,8 +475,7 @@ unsafe extern "C-unwind" fn seen(
         observer_disabled();
         return event.as_ptr();
     }
-    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that
-    // stays alive and unaliased for the duration of the callback.
+    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that stays alive and unaliased for the duration of the callback.
     let cg = unsafe { event.as_ref() };
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let button_number =
@@ -508,14 +490,8 @@ pub(crate) fn watch() {
     if !crate::mac::ax::is_trusted() {
         return;
     }
-    let _one = INSTALL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if TAP
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
-    {
+    let _one = INSTALL.locked();
+    if TAP.locked().is_some() {
         return;
     }
     let kinds = [
@@ -541,9 +517,8 @@ pub(crate) fn watch() {
     let spawned = thread::Builder::new()
         .name("agent-screen-input-watch".into())
         .spawn(move || {
-            // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and
-            // only reads the event it is handed. The user-info pointer is null because
-            // `seen` ignores it.
+            // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and only reads the event it is
+            // handed. The user-info pointer is null because `seen` ignores it.
             let Some(tap) = (unsafe {
                 CGEvent::tap_create(
                     CGEventTapLocation::HIDEventTap,
@@ -570,14 +545,12 @@ pub(crate) fn watch() {
                 ready_tx.send(()).ok();
                 return;
             };
-            // SAFETY: `kCFRunLoopCommonModes` is a process-lifetime CoreFoundation
-            // constant, only read here.
+            // SAFETY: `kCFRunLoopCommonModes` is a process-lifetime CoreFoundation constant, only read here.
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
             let preparing = OBSERVER.begin_enable();
             CGEvent::tap_enable(&tap, true);
             let enabled = CGEvent::tap_is_enabled(&tap);
-            *TAP.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(SendablePort(tap));
+            *TAP.locked() = Some(SendablePort(tap));
             OBSERVER.publish_enabled(preparing, enabled, now_us());
             ready_tx.send(()).ok();
             CFRunLoop::run();

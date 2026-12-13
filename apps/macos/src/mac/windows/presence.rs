@@ -2,6 +2,7 @@ use super::{Window, all, why_away_on};
 use crate::mac::cg;
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::presence::{ClosedMarks, Presence};
+use agent_screen_model::sync::LockExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
@@ -392,9 +393,7 @@ pub(crate) fn held_off_screen(
     }
     let on = cg::on_screen_ids();
     {
-        let mut closed = CLOSED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut closed = CLOSED.locked();
         held.retain(|w, _| !closed.skip(*w, on.contains(w)));
     }
     let looked: Vec<(u32, Option<Window>, WindowTarget, Presence)> = held
@@ -409,9 +408,7 @@ pub(crate) fn held_off_screen(
         })
         .collect();
     {
-        let mut closed = CLOSED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut closed = CLOSED.locked();
         for (w, _, _, presence) in &looked {
             closed.note(*w, *presence);
         }

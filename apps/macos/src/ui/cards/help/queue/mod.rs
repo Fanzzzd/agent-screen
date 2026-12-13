@@ -105,7 +105,6 @@ impl HelpCard {
         self.running_card(root, &view, parts, theme)
     }
 
-    /// The card while the agent asks: the reason, the requests and Allow.
     fn asking_card(
         &self,
         root: gpui::Stateful<gpui::Div>,
@@ -208,7 +207,6 @@ impl HelpCard {
         )
     }
 
-    /// The card during a grant: the step that runs, or the idle clock, and Stop.
     fn running_card(
         &self,
         root: gpui::Stateful<gpui::Div>,
@@ -285,7 +283,6 @@ impl HelpCard {
     }
 }
 
-/// What the card's request cards share, built before the phase splits.
 struct QueueParts {
     title: String,
     label: String,
@@ -294,7 +291,6 @@ struct QueueParts {
     zh: bool,
 }
 
-/// Why the agent asks: the request itself, or what the batch has in common.
 fn approval_reason(view: &QueueView, count: usize) -> String {
     match (count, view.kind()) {
         (0 | 1, _) => view.items.first().map(one_reason).unwrap_or_default(),
@@ -313,7 +309,6 @@ fn approval_reason(view: &QueueView, count: usize) -> String {
     }
 }
 
-/// What Allow does and for how long, or why it is unavailable.
 fn approval_scope(can_approve: bool, count: usize, zh: bool, theme: &Theme) -> gpui::Div {
     if can_approve {
         let (strong, rest) = if count > 1 {

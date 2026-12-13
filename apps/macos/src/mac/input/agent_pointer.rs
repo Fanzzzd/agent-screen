@@ -15,7 +15,6 @@ pub(crate) struct Interrupted {
     pub(crate) sent: bool,
 }
 
-/// How many moves a drag takes from its press to the drop.
 const DRAG_STEPS: i32 = 20;
 
 impl Forwarder {

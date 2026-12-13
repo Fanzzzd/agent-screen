@@ -55,7 +55,6 @@ pub(crate) struct ReportCard {
     pub shown: Option<Shown>,
 }
 
-/// The card's question, counting the reports waiting behind it.
 fn title_text(more: usize) -> String {
     if more > 0 {
         tf!(
@@ -68,7 +67,6 @@ fn title_text(more: usize) -> String {
     }
 }
 
-/// What filing the report does and what it leaves unredacted.
 fn privacy_note(relay: bool) -> &'static str {
     if relay {
         t(

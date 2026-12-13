@@ -31,19 +31,15 @@ use std::process::ExitCode;
 mod electron;
 
 use agent_screen_tests::{
-    Control, capture, check, e2e_eprintln, e2e_println, field_app, fixture, instance, json,
-    kill_ours, open_stage, our_binary, out, run, sleep_ms, start_test_app, stop_test_app,
+    Control, capture, check, e2e_println, field_app, fixture, json, kill_ours, open_stage,
+    our_binary, out, run_e2e, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use electron::{electron_field, routes, routes_after, secure_found};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let field = field_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test(&field);
@@ -66,8 +62,6 @@ struct Field {
     pin: String,
 }
 
-/// What the script knows of the Viewer test: the display, Field's window
-/// and the files Field writes.
 struct Ime<'a> {
     control: &'a Control,
     key: &'a str,
@@ -117,7 +111,6 @@ impl Ime<'_> {
         self.viewer()["marked"].as_str().map(str::to_string)
     }
 
-    /// Field once the file holds it; Field writes its line ten times a second.
     fn read(&self) -> Field {
         sleep_ms(400);
         let line = std::fs::read_to_string(&self.saved).unwrap_or_default();
@@ -132,7 +125,6 @@ impl Ime<'_> {
         }
     }
 
-    /// Field once it holds what is wanted, within 2 s; for text on its way.
     fn until(&self, want: &dyn Fn(&Field) -> bool) -> Field {
         let mut now = self.read();
         for _ in 0..8 {
@@ -144,8 +136,6 @@ impl Ime<'_> {
         now
     }
 
-    /// A key typed with `source`, the input method doing `ime` with it:
-    /// what the key came to.
     fn typed_key(&self, code: u16, characters: &str, source: &str, ime: &str) -> String {
         let mut key =
             json!({ "kind": "key", "code": code, "characters": characters, "source": source });
@@ -160,7 +150,6 @@ impl Ime<'_> {
         reply.map_or_else(|e| e.to_string(), |r| r["route"].to_string())
     }
 
-    /// The marked text once it is `want`, or as it is after 2 s.
     fn until_marked(&self, want: Option<&str>) -> Option<String> {
         for _ in 0..40 {
             if self.marked().as_deref() == want {
@@ -171,8 +160,6 @@ impl Ime<'_> {
         self.marked()
     }
 
-    /// The user clicks Field's text in the Viewer with a keyboard layout: a
-    /// Takeover, and no lookup of the focus.
     fn click_looks_nothing_up(&self) -> Result<()> {
         let Self { key, id, .. } = *self;
         // The user clicks Field's text in the Viewer with a keyboard layout: a
@@ -200,9 +187,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// With an input method, the user clicks the field and types at once,
-    /// before the click's lookup can answer: the letter waits for it, then
-    /// pinyin marks it, and Field gets nothing.
     fn first_letter_composes(&self) -> Result<()> {
         // With an input method, the user clicks the field and types at once,
         // before the click's lookup can answer: the letter waits for it, then
@@ -233,9 +217,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// The marked text and the input method's candidates sit at Field's
-    /// caret, at the start of its first line: under the title bar, not at
-    /// the click lower down.
     fn caret_under_title_bar(&self) -> Result<()> {
         let width = self.width;
         let height = self.height;
@@ -275,7 +256,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// Return commits 你好: Field gets it as text; a plain layout sends keys.
     fn commit_and_plain_layout(&self) {
         // Return commits 你好: Field gets it as text.
         let routed = self.typed_key(36, "\r", "inputMethod", "insert:你好");
@@ -313,9 +293,6 @@ impl Ime<'_> {
         );
     }
 
-    /// The agent asks for the display back while the user composes, and the
-    /// user lets it continue on the card: the composition is dropped, at
-    /// once and for good.
     fn hand_back_drops_composition(&self) -> Result<()> {
         let Self { key, id, .. } = *self;
         // The agent asks for the display back while the user composes, and the
@@ -371,7 +348,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// The next word composes without waiting; Korean and click commits.
     fn next_composition(&self) -> Result<()> {
         self.typed_key(4, "h", "inputMethod", "mark:h");
         let routed = self.typed_key(49, " ", "inputMethod", "insert:好");
@@ -416,8 +392,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// Field's password field, typed into at once after the click: the
-    /// letter waits for the lookup, then skips the input method.
     fn password_field(&self) -> Result<()> {
         // Field's password field, typed into at once after the click: the
         // letter waits for the lookup, then skips the input method.
@@ -449,9 +423,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// A view that takes keys but holds no text, as a game: pinyin passes
-    /// its letters through, and they arrive as keys, keycodes and all, as
-    /// do arrows and shortcuts.
     fn key_view(&self) -> Result<()> {
         // A view that takes keys but holds no text, as a game: pinyin passes
         // its letters through, and they arrive as keys, keycodes and all, as
@@ -493,7 +464,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// Return held down in the key view as the Takeover ends.
     fn held_return_at_takeover_end(&self) -> Result<()> {
         let Self { key, id, .. } = *self;
         // Return held down in the key view: its press goes as the key and may
@@ -539,8 +509,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// Shift right after a click into the key view waits with the keys, so
-    /// the target gets Shift, the letter and Shift's release in order.
     fn shift_waits_with_keys(&self) -> Result<()> {
         // Shift right after a click into the key view waits with the keys, so
         // the target gets Shift, the letter and Shift's release in order.
@@ -564,8 +532,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// Field moves its focus to the password field by itself while the
-    /// user composes: the composition is dropped, never committed.
     fn focus_turns_password(&self) -> Result<()> {
         let saved = &self.saved;
         // Field moves its focus to the password field by itself while the
@@ -601,8 +567,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// Tab from the text view into the password field, then typing at once,
-    /// before any lookup answers: every letter goes to the field as a key.
     fn tab_into_password(&self) -> Result<()> {
         // Tab from the text view into the password field, then typing at once,
         // before any lookup answers: every letter goes to the field as a key.
@@ -637,8 +601,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// A form that advances on a commit moves its focus to a PIN field; the
-    /// next letter goes as a key, never composed.
     fn commit_moves_focus(&self) -> Result<()> {
         // Field turns secure input on while its password field has the
         // keyboard, and input methods are off everywhere then: leave it.
@@ -676,7 +638,6 @@ impl Ime<'_> {
         Ok(())
     }
 
-    /// What the wait for the lookup costs.
     fn report_costs(&self) {
         let moves = &self.moves;
         // What the wait for the lookup costs.

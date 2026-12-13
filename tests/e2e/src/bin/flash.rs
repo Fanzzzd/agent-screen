@@ -8,8 +8,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, env_count, env_is, in_test_app, instance, json, now_ms, quit_discarding, run,
-    running, sh, skip, sleep_ms, tool, wait_for_idle, watch_flash,
+    McpClient, e2e_println, env_count, env_is, in_test_app, instance, json, now_ms,
+    quit_discarding, run, running, sh, skip, sleep_ms, tool, wait_for_idle, watch_flash,
 };
 use anyhow::{Context, Result};
 
@@ -26,7 +26,7 @@ fn main() -> ExitCode {
         let mut sorted = times.clone();
         sorted.sort_unstable();
         let all: Vec<String> = times.iter().map(i64::to_string).collect();
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "flash ms: median {}, max {}, over 34: {}/{} ({})",
             json!(sorted.get(sorted.len() / 2)),
             json!(sorted.last()),

@@ -26,8 +26,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, fixture, instance, json, out, run,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, fixture, json, out,
+    require_electron, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -36,43 +36,36 @@ const B: &str = "appturn-b";
 const A_TITLE: &str = "Turn A";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            1500,
-            "the harness's new window shows on your screen until the launch's catch moves it",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let log = out().join("appturn.log");
-        std::fs::remove_file(&log).ok();
-        let mut pid = None;
-        let mut displays = Vec::new();
-        let result = test(&control, &electron, &log, &mut pid, &mut displays);
-        // Only the instance this script started.
-        if let Some(pid) = pid {
-            std::process::Command::new("/bin/kill")
-                .arg(pid.to_string())
-                .status()
-                .ok();
-        }
-        for (key, id) in displays {
-            control
-                .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
-                .ok();
-        }
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                1500,
+                "the harness's new window shows on your screen until the launch's catch moves it",
+            );
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let log = out().join("appturn.log");
+            std::fs::remove_file(&log).ok();
+            let mut pid = None;
+            let mut displays = Vec::new();
+            let result = test(&control, &electron, &log, &mut pid, &mut displays);
+            // Only the instance this script started.
+            if let Some(pid) = pid {
+                std::process::Command::new("/bin/kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .ok();
+            }
+            for (key, id) in displays {
+                control
+                    .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+                    .ok();
+            }
+            stop_test_app();
+            result
+        })
     })
 }
 

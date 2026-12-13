@@ -1,9 +1,9 @@
 use super::come_forward;
 use super::gestures::{Abort, click};
-use super::{Holding, Outcome, Poster, SESSION_INPUT, inputs_busy, secure_blocked, touched};
+use super::{Holding, Outcome, Poster, begin_poster, secure_blocked, touched};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press;
-use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType};
+use objc2_core_graphics::{CGEventFlags, CGEventType};
 use std::thread;
 use std::time::Duration;
 
@@ -37,8 +37,7 @@ fn close_menu(title: &crate::mac::ax::Element) {
     }
     let cancel = objc2_core_foundation::CFString::from_static_str("AXCancel");
     // The loan holds the process's input gate, so this skips it.
-    // SAFETY: `menu` is a live AXUIElement, and `cancel` is a live CFString borrowed
-    // for the call.
+    // SAFETY: `menu` is a live AXUIElement, and `cancel` is a live CFString borrowed for the call.
     let error = unsafe { menu.perform_action(&cancel) };
     log::info!("input queue: closed the menu with AXCancel ({error:?})");
 }
@@ -80,9 +79,6 @@ fn title_there(pid: i32, name: &str, at: (f64, f64)) -> bool {
     ok
 }
 
-/// Wait for the menu bar to show the app's title `name` at `at`. The menu bar
-/// shows the app in front. It may also hide until the pointer reaches the top
-/// of the screen.
 fn wait_for_title(
     pid: i32,
     name: &str,
@@ -108,7 +104,6 @@ fn wait_for_title(
     }
 }
 
-/// Wait for menu level `depth` to open on `area`: its frame, or why not.
 fn wait_for_menu(
     menu: &crate::mac::ax::Element,
     area: Rect,
@@ -160,22 +155,13 @@ pub(crate) fn pick_menu_item(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
+    let (_session, poster) = match begin_poster(CGEventFlags(0)) {
+        Ok(v) => v,
+        Err(out) => return out,
     };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
     if path.len() < 2 {
         return Outcome::Refused("the item is not in a menu of the app's menu bar");
     }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
-    };
-    let poster = Poster {
-        source: Some(source),
-        flags: CGEventFlags(0),
-    };
     let pid = target.pid;
     let front = || crate::mac::app::frontmost_pid() == Some(pid);
     let allowed = |at| go(at) && !touched() && !secure_blocked();

@@ -39,7 +39,6 @@ fn a_process_started_here_has_quit_only_once_it_ends() {
 
 use super::*;
 
-/// A Mac with these app bundles, and these in `LaunchServices`.
 struct Mac {
     bundles: Vec<&'static str>,
     ids: Vec<(&'static str, &'static str)>,

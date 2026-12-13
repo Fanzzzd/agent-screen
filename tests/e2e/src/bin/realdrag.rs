@@ -18,23 +18,14 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, debug_pid, e2e_eprintln, fixture, instance, json, out, run, sh_lenient,
-    skip, sleep_ms, start_test_app, tool, windows_of,
+    Control, Point, Value, check, cursor, debug_pid, e2e_main, fixture, harness_window as harness,
+    json, require_electron, run, sh_lenient, sleep_ms, start_test_app, tool, windows_of,
 };
 use anyhow::{Context, Result};
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
-}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
-    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn CGEventGetLocation(event: *mut std::ffi::c_void) -> Point;
     fn CGEventCreateMouseEvent(
         source: *const std::ffi::c_void,
         kind: u32,
@@ -49,23 +40,10 @@ unsafe extern "C" {
     fn CFRelease(object: *mut std::ffi::c_void);
 }
 
-fn cursor() -> Point {
-    // SAFETY: the event comes from `CGEventCreate` and is read and released
-    // exactly once, before it can be used again; a null source asks for the
-    // combined session state.
-    unsafe {
-        let event = CGEventCreate(std::ptr::null());
-        let at = CGEventGetLocation(event);
-        CFRelease(event);
-        at
-    }
-}
-
 /// An untagged pointer move, as the user's own mouse makes.
 fn nudge() {
     let at = cursor();
-    // SAFETY: the event is created here, posted once and released once; a
-    // null source means the combined session state.
+    // SAFETY: the event is created here, posted once and released once; a null source means the combined session state.
     unsafe {
         let event = CGEventCreateMouseEvent(
             std::ptr::null(),
@@ -82,51 +60,35 @@ fn nudge() {
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let pid = debug_pid().context("no test app")?;
-        let control = Control::connect()?;
-        let key = "realdrag";
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": key, "title": "Real drag", "width": 1280, "height": 800 }),
-        )?;
-        let id = made["displayId"].clone();
-        let result = test(&control, key, &id, pid, &electron);
-        sh_lenient(
-            "/usr/bin/pkill",
-            &["-f", fixture("electron").to_str().unwrap_or_default()],
-        );
-        control
-            .call(
-                "inputQueue",
-                json!({ "sessionKey": key, "displayId": id, "action": "done" }),
-            )
-            .ok();
-        control
-            .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
-            .ok();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let pid = debug_pid().context("no test app")?;
+            let control = Control::connect()?;
+            let key = "realdrag";
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": key, "title": "Real drag", "width": 1280, "height": 800 }),
+            )?;
+            let id = made["displayId"].clone();
+            let result = test(&control, key, &id, pid, &electron);
+            sh_lenient(
+                "/usr/bin/pkill",
+                &["-f", fixture("electron").to_str().unwrap_or_default()],
+            );
+            control
+                .call(
+                    "inputQueue",
+                    json!({ "sessionKey": key, "displayId": id, "action": "done" }),
+                )
+                .ok();
+            control
+                .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+                .ok();
+            result
+        })
     })
-}
-
-fn harness(control: &Control, id: &Value) -> Result<Option<Value>> {
-    let list = control.call("listWindows", json!({ "displayId": id }))?;
-    Ok(list["windows"].as_array().and_then(|w| {
-        w.iter()
-            .find(|w| w["app"].as_str() == Some("Electron") && w["kind"] == "window")
-            .cloned()
-    }))
 }
 
 fn seen(window: &Value, key: &str) -> i64 {
@@ -180,8 +142,6 @@ fn approved_drag(
     Ok((call.wait(), shown))
 }
 
-/// What each drag step needs: the control socket, the session key, the
-/// display, the app's pid and the splitter's middle.
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
     control: &'a Control,
@@ -250,7 +210,6 @@ fn test(
     user_move_stops_drag(&cx)
 }
 
-/// An approved drag runs with the user's pointer and shows the Red Glow.
 fn approved_drag_follows(cx: &Ctx) -> Result<()> {
     let Ctx {
         control,
@@ -277,9 +236,6 @@ fn approved_drag_follows(cx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// The user's own move takes the approval back. Nothing puts the
-/// pointer back for them, but it doesn't stay on the Agent Display,
-/// where they couldn't see it.
 fn user_move_takes_approval_back(cx: &Ctx) -> Result<()> {
     let Ctx {
         control,
@@ -306,7 +262,6 @@ fn user_move_takes_approval_back(cx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Another approval: when the session is done, the pointer goes back.
 fn second_drag_and_done(cx: &Ctx) -> Result<()> {
     let Ctx {
         control,
@@ -348,12 +303,6 @@ fn second_drag_and_done(cx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Take control back during an actual held-button sequence, not just
-/// during the grace period after it. The whole drag takes a fraction of
-/// a second, so watch the pointer rather than the page: it jumps to the
-/// press point, rests there through the press, and its next move is the
-/// drag's first, with the button down. Move at once; the page's down
-/// count then shows the press reached it.
 fn user_move_stops_drag(cx: &Ctx) -> Result<()> {
     let Ctx {
         control,

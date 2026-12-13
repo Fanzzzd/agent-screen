@@ -17,7 +17,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, kill_ours, menu_choice_app, our_binary, out, run, sh, sleep_ms,
+    Control, check, json, kill_ours, menu_choice_app, our_binary, out, run_e2e, sh, sleep_ms,
     start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -35,11 +35,7 @@ enum Outcome {
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let fixture = menu_choice_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test(&fixture);

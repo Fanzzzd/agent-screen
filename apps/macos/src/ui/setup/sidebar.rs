@@ -13,8 +13,6 @@ use gpui::{
     Role, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, svg,
 };
 
-/// The pane's badge in the sidebar: a dot, or the count of what needs
-/// the user.
 fn nav_mark(mark: rules::Mark, theme: &Theme) -> Option<AnyElement> {
     match mark {
         rules::Mark::None => None,

@@ -15,9 +15,9 @@
 //! it: a pid macOS gave to another process since, maybe one of the user's
 //! apps, is never adopted.
 
-use crate::lock::LockExt;
 use crate::process::{self, Identity};
 use agent_screen_model::model::DisplayKind;
+use agent_screen_model::sync::LockExt;
 use agent_screen_store::{Record, Scope, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -113,7 +113,6 @@ impl Default for Made {
     }
 }
 
-/// An app `launch_app` started, and its process when it started.
 #[derive(Clone, Serialize, Deserialize)]
 struct Started {
     pid: i64,

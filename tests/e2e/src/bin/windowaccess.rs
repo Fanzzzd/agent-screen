@@ -26,42 +26,40 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, ToolResult, Value, capture, check, debug_pid, e2e_eprintln,
-    e2e_println, field_app, instance, json, open_user_stage, out, probe, run, sh_lenient, sleep_ms,
-    start_test_app, stop_test_app, windows_of,
+    Control, Frame, McpClient, ToolResult, Value, answer_window_soon as answer_soon, capture,
+    check, debug_pid, e2e_eprintln, e2e_main, e2e_println, field_app, json, open_user_stage, out,
+    probe, run, sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let lang = std::env::var("AGENTSCREEN_LANG").unwrap_or_else(|_| "en".into());
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", &lang)])?;
-        field_app()?;
-        let tag = format!("--windowaccess-{}", std::process::id());
-        let result = test(&lang, &tag);
-        Control::connect()
-            .and_then(|c| c.call("debugShow", json!({ "surface": "hide" })))
-            .ok();
-        Control::connect()
-            .and_then(|c| c.call("debugShow", json!({ "surface": "collapse" })))
-            .ok();
-        // Ended in `test` before the displays; this catches a run that
-        // failed before getting there. With one still running, the test app
-        // and its stage stay up.
-        if end_fixtures(&tag) {
-            stop_test_app();
-        } else {
-            check(
-                "the script's Field fixtures quit",
-                false,
-                "a Field started with this run's tag is still running; the test app is left running",
-            );
-        }
-        result
+    e2e_main(|| {
+        let lang = std::env::var("AGENTSCREEN_LANG").unwrap_or_else(|_| "en".into());
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", &lang)])?;
+            field_app()?;
+            let tag = format!("--windowaccess-{}", std::process::id());
+            let result = test(&lang, &tag);
+            Control::connect()
+                .and_then(|c| c.call("debugShow", json!({ "surface": "hide" })))
+                .ok();
+            Control::connect()
+                .and_then(|c| c.call("debugShow", json!({ "surface": "collapse" })))
+                .ok();
+            // Ended in `test` before the displays; this catches a run that
+            // failed before getting there. With one still running, the test app
+            // and its stage stay up.
+            if end_fixtures(&tag) {
+                stop_test_app();
+            } else {
+                check(
+                    "the script's Field fixtures quit",
+                    false,
+                    "a Field started with this run's tag is still running; the test app is left running",
+                );
+            }
+            result
+        })
     })
 }
 
@@ -80,18 +78,6 @@ fn end_fixtures(tag: &str) -> bool {
     sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", tag]);
     sleep_ms(500);
     !left()
-}
-
-/// Answer the display's Window Request once it shows, as the card's
-/// button would.
-fn answer_soon(display: u64, give: bool) -> std::thread::JoinHandle<Result<Value>> {
-    std::thread::spawn(move || {
-        sleep_ms(800);
-        Control::connect()?.call(
-            "debugAnswerWindow",
-            json!({ "displayId": display, "give": give }),
-        )
-    })
 }
 
 /// A window's frame in global points, from the window server.
@@ -317,7 +303,6 @@ impl Steps<'_> {
         Ok(())
     }
 
-    /// App-scoped grant, paused by a Takeover, resumed by the hand-back.
     fn grant_and_takeover(&self) -> Result<()> {
         let Self {
             client,
@@ -391,7 +376,6 @@ impl Steps<'_> {
         Ok(())
     }
 
-    /// The user's Revoke leaves the Handover; return all sends it home.
     fn revoke_and_return(&self) -> Result<()> {
         let Self {
             stage,
@@ -456,7 +440,6 @@ impl Steps<'_> {
         Ok(())
     }
 
-    /// Granting its app, or all apps, again doesn't cover a returned window.
     fn regrants_keep_exclusion(&self) -> Result<()> {
         let Self {
             client,
@@ -499,7 +482,6 @@ impl Steps<'_> {
         Ok(())
     }
 
-    /// One instruction for that window takes it and clears the exclusion.
     fn explicit_instruction(&self) -> Result<()> {
         let Self { client, window, .. } = *self;
         client.call(
@@ -532,7 +514,6 @@ impl Steps<'_> {
         Ok(())
     }
 
-    /// The user's Take Back: home again, excluded again, and a card next time.
     fn take_back(&self) -> Result<()> {
         let Self {
             stage,
@@ -610,7 +591,6 @@ impl Steps<'_> {
         Ok(())
     }
 
-    /// Cross-session contention and dead-session expiry (#189).
     fn contention_and_expiry(&self) -> Result<()> {
         let Self {
             stage,

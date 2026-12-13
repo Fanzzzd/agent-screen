@@ -25,17 +25,13 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, check, instance, json, kill_ours, login_app, open_user_stage, our_binary,
-    run, sleep_ms, start_test_app, stop_test_app,
+    Control, McpClient, check, json, kill_ours, login_app, open_user_stage, our_binary, run_e2e,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let login = login_app()?;
         let result = test(login.to_str().context("Login's path")?);

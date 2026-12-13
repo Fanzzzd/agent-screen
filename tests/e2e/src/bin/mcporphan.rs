@@ -14,22 +14,13 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, check, cut, debug_app, instance, json, pid_i32, run, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, McpClient, check, cut, debug_app, e2e_println, instance, json, pid_i32, run_e2e_en,
+    sleep_ms,
 };
 use anyhow::{Context, Result, anyhow};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 /// A shell that starts `AgentScreen mcp ARGS` on the shell's own stdin,
@@ -159,7 +150,7 @@ fn test() -> Result<()> {
     let log_before = log_text();
     orphan.kill_shell();
     sleep_ms(200);
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     the v1 process's parent is now {}",
         parent_of(orphan.server)
     );

@@ -30,7 +30,6 @@ pub(super) async fn get_window_state(
     Ok(Output::Content(content))
 }
 
-/// Ids that tell the app's waits apart, so a cancel names the one to stop.
 static NEXT_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(super) async fn wait_for_change(
@@ -199,9 +198,6 @@ pub(super) async fn act_on_element(
     noted(read_after_action(control, display, window, scope, &result, need_image).await)
 }
 
-/// What `act_on_element` shows once the action ran and the display settled:
-/// the window's state, or why it can't be read, said so the agent does not
-/// repeat an action that already took effect.
 async fn read_after_action(
     control: &Control,
     display: i64,
@@ -472,7 +468,6 @@ pub(super) fn wait_output(
     }
 }
 
-/// The parts of a `wait_for_change` reply that `fired` and `timed_out` share.
 struct Wait<'a> {
     reply: &'a Object,
     window: i64,

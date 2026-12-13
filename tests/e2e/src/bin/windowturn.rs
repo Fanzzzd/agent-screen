@@ -27,12 +27,13 @@
 //! none of the user's windows moves.
 
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, Value, allow_on_your_screen, check, e2e_eprintln, field_app,
-    instance, json, out, pid_of, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient,
-    sign_step, sleep_ms, start_test_app, stop_test_app, tool_app_as, windows_of,
+    Control, McpClient, ToolResult, Value, allow_on_your_screen, answer_window_soon as answer_soon,
+    check, e2e_only_main, field_app, json, out, pid_of, put_back_autonomy, run, set_autonomy_file,
+    sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app, tool_app_as,
+    window_on_display as on, within,
 };
 use anyhow::{Context, Result};
 
@@ -40,69 +41,32 @@ use anyhow::{Context, Result};
 const GUARD_BUNDLE: &str = "app.agentscreen.e2e.turnguard";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let tag = format!("--windowturn-{}", std::process::id());
-    run(|| {
-        // A fresh instance reads the file at launch.
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")])
-            .and_then(|()| field_app().map(|_| ()))
-            .and_then(|()| test(&tag));
-        // Field goes before the app quits: a window left on a display the
-        // quit removes would show on the user's screen until Field ends.
-        sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", &tag]);
-        for name in ["field", "guard"] {
-            let pattern = format!("{}-{name}", tag.trim_start_matches('-'));
-            for _ in 0..30 {
-                if pid_of(&pattern).is_none() {
-                    break;
+    e2e_only_main(|| {
+        let tag = format!("--windowturn-{}", std::process::id());
+        run(|| {
+            // A fresh instance reads the file at launch.
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")])
+                .and_then(|()| field_app().map(|_| ()))
+                .and_then(|()| test(&tag));
+            // Field goes before the app quits: a window left on a display the
+            // quit removes would show on the user's screen until Field ends.
+            sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", &tag]);
+            for name in ["field", "guard"] {
+                let pattern = format!("{}-{name}", tag.trim_start_matches('-'));
+                for _ in 0..30 {
+                    if pid_of(&pattern).is_none() {
+                        break;
+                    }
+                    sleep_ms(100);
                 }
-                sleep_ms(100);
             }
-        }
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+            stop_test_app();
+            put_back_autonomy(before);
+            result
+        })
     })
-}
-
-/// A display's bounds in global points.
-fn bounds_of(display: u64) -> Result<[f64; 4]> {
-    let b: Vec<f64> = probe(&["bounds", &display.to_string()])?
-        .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    anyhow::ensure!(b.len() == 4, "no bounds for display {display}");
-    Ok([b[0], b[1], b[2], b[3]])
-}
-
-/// Whether window `window` of `pid` has its center on display `display`.
-fn on(pid: u32, window: u64, display: u64) -> bool {
-    let Ok([x, y, w, h]) = bounds_of(display) else {
-        return false;
-    };
-    windows_of(pid).into_iter().any(|f| {
-        let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
-        f.id == window && cx >= x && cy >= y && cx < x + w && cy < y + h
-    })
-}
-
-/// Whether `test` turns true within `seconds`.
-fn within(seconds: u64, mut test: impl FnMut() -> bool) -> bool {
-    let until = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        if test() {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        sleep_ms(250);
-    }
 }
 
 /// The reply's `turns`: a key of an object reply, or the `turns: [...]`
@@ -148,7 +112,6 @@ fn settled(window: u64, holder: u64) -> bool {
         })
 }
 
-/// Every Window Turn slot the app holds.
 fn slots() -> Vec<Value> {
     Control::connect()
         .and_then(|c| c.call("debugTurn", json!({})))
@@ -157,19 +120,6 @@ fn slots() -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Answer display `display`'s Window Request once it shows, as the card's
-/// buttons do.
-fn answer_soon(display: u64, give: bool) -> std::thread::JoinHandle<Result<Value>> {
-    std::thread::spawn(move || {
-        sleep_ms(800);
-        Control::connect()?.call(
-            "debugAnswerWindow",
-            json!({ "displayId": display, "give": give }),
-        )
-    })
-}
-
-/// Two sessions, their displays and the one Field window they take turns at.
 struct Scene<'a> {
     tag: &'a str,
     holder: &'a McpClient,
@@ -180,7 +130,6 @@ struct Scene<'a> {
     pid: u32,
 }
 
-/// A launches Field and reads it; B waits for it with no card showing.
 fn hold_and_wait<'a>(
     tag: &'a str,
     holder: &'a McpClient,
@@ -266,7 +215,6 @@ fn hold_and_wait<'a>(
     })
 }
 
-/// A says free and B takes it at once.
 fn free_and_take(scene: &Scene) -> Result<()> {
     let holder = scene.holder;
     let asker = scene.asker;
@@ -312,7 +260,6 @@ fn free_and_take(scene: &Scene) -> Result<()> {
     Ok(())
 }
 
-/// B says done and the window goes back to A.
 fn done_goes_back(scene: &Scene) -> Result<()> {
     let holder = scene.holder;
     let asker = scene.asker;
@@ -347,7 +294,6 @@ fn done_goes_back(scene: &Scene) -> Result<()> {
     Ok(())
 }
 
-/// With the idle line at 2 s, B takes it again and the window goes back to A.
 fn idle_goes_back(scene: &Scene) -> Result<()> {
     let asker = scene.asker;
     let a = scene.a;
@@ -380,7 +326,6 @@ fn idle_goes_back(scene: &Scene) -> Result<()> {
     Ok(())
 }
 
-/// Dismissing B's display sends the window back to A, and B's next display inherits no turn.
 fn dismiss_sends_back(scene: &mut Scene) -> Result<()> {
     let holder = scene.holder;
     let asker = scene.asker;
@@ -443,7 +388,6 @@ fn dismiss_sends_back(scene: &mut Scene) -> Result<()> {
     Ok(())
 }
 
-/// The user's Take Back leaves Field's window with no turn, and nothing brings it back.
 fn take_back_ends_turn(scene: &Scene) -> Result<()> {
     let tag = scene.tag;
     let holder = scene.holder;
@@ -506,7 +450,6 @@ fn take_back_ends_turn(scene: &Scene) -> Result<()> {
     Ok(())
 }
 
-/// A Protected App's window still asks on a card, and Hand Over moves it.
 fn protected_app_keeps_card(scene: &Scene) -> Result<()> {
     let tag = scene.tag;
     let holder = scene.holder;

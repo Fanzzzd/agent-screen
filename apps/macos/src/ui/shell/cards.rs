@@ -338,8 +338,6 @@ impl Shell {
         self.open_reply_draft(cx);
     }
 
-    /// Fade the Help Card in under the menu bar icon, `w` by `h` points and
-    /// inside `screen`. Returns its frame.
     fn drop_card(&self, window: Retained<NSWindow>, screen: NSRect, w: f64, h: f64) -> NSRect {
         let anchor = self.anchor();
         let (mid, top) = (
@@ -359,7 +357,6 @@ impl Shell {
         frame
     }
 
-    /// Show the Help Card for a phone's access, Control or Help Request.
     fn show_phone_card(
         &mut self,
         card: &WindowHandle<HelpCard>,

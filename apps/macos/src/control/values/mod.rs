@@ -194,8 +194,6 @@ fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// What a readback must show for an insert to count as applied, from what
-/// the field held and had selected before the write.
 struct Expected<'a> {
     needle: &'a str,
     replacement: Option<String>,
@@ -235,7 +233,6 @@ impl<'a> Expected<'a> {
         }
     }
 
-    /// Whether `text` read back, with `before` readable, shows the insert.
     fn confirms(&self, before: &str, text: &str, matched_before: bool) -> bool {
         // When replacing a known non-empty pre-write selection,
         // require exact (or newline-normalized) match against

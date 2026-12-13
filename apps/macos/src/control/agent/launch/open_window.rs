@@ -140,7 +140,6 @@ pub(super) async fn open_window(
     .await
 }
 
-/// What the reopen of a windowless app left to settle.
 #[derive(Default)]
 struct ReopenState {
     watch: Option<ReopenWatchGuard>,
@@ -154,7 +153,6 @@ struct ReopenState {
     refusal: Option<&'static str>,
 }
 
-/// How a reopen of a windowless app went.
 enum Reopened {
     /// A window of it came onto the display.
     Launched(Box<Launched>),
@@ -164,8 +162,6 @@ enum Reopened {
     NotHandled,
 }
 
-/// An app that opened no new window may have none at all: bring a window
-/// it put away onto the display, or reopen it.
 async fn reopen_windowless(
     attempt: &mut LaunchAttempt<'_>,
     reason: &'static str,
@@ -306,8 +302,6 @@ async fn reopen_windowless(
     })
 }
 
-/// Another window of the app on this display takes the URL, as the app
-/// has no new window to give.
 async fn open_url_in_window(
     attempt: &LaunchAttempt<'_>,
     window: windows::Window,
@@ -369,8 +363,6 @@ async fn open_url_in_window(
     })
 }
 
-/// The answer for an app that opened no window and was not reopened: the
-/// URL goes to its window on the display, or the reason, with who holds it.
 async fn no_window_reply(
     attempt: &LaunchAttempt<'_>,
     stop: RunningWindowStop,
@@ -460,7 +452,6 @@ async fn no_window_reply(
     }
 }
 
-/// How bringing a put-away window onto the display went.
 enum Recovered {
     Launched(Box<Launched>),
     /// The window needs the user's word.
@@ -525,7 +516,6 @@ async fn recover_put_away(
     Ok(Recovered::Nothing)
 }
 
-/// What the displays' records say about reopening an app's windows.
 struct Records {
     still_live: bool,
     vetoed: bool,
@@ -534,13 +524,6 @@ struct Records {
     stale: Vec<(DisplayId, u32)>,
 }
 
-/// Display records, read only: a live display's record of a window on
-/// screen, or a hand-over in flight, stops the reopen. Any other record of
-/// a window the reopen may show again is stale (WeChat never destroys its
-/// closed main window): it stays as it is until the reopened window is
-/// claimed, which carries its Origin and Home over. A Kept Window or one
-/// the user took back that the reopen would show again needs the user's
-/// word.
 fn read_records(
     core: &Entity<Core>,
     id: DisplayId,

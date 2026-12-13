@@ -172,8 +172,6 @@ pub(crate) fn start(core: &Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<
     Ok(shell)
 }
 
-/// Open a card panel that never takes the keyboard: its buttons leave the
-/// user's app in front.
 fn open_keyless_card<V: gpui::Render + 'static>(
     cx: &mut App,
     what: &str,

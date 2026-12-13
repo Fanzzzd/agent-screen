@@ -1,5 +1,6 @@
 use crate::i18n::t;
 use crate::model::DisplayId;
+use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::wallpaper::Choice;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSScreen, NSWorkspace};
@@ -210,11 +211,9 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
     else {
         return false;
     };
-    // SAFETY: `alloc()` gives a fresh object that `init` consumes. A null
-    // planes pointer makes the rep allocate its own pixel buffer. 8 bits for
-    // each of 4 samples with alpha is a valid RGBA layout in the device RGB
-    // colour space, and 0 for bytes-per-row and bits-per-pixel lets AppKit
-    // work them out.
+    // SAFETY: `alloc()` gives a fresh object that `init` consumes. A null planes pointer makes the rep allocate its own
+    // pixel buffer. 8 bits for each of 4 samples with alpha is a valid RGBA layout in the device RGB colour space, and
+    // 0 for bytes-per-row and bits-per-pixel lets AppKit work them out.
     let Some(rep) = (unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
@@ -263,24 +262,20 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
             };
             let color = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, alpha);
             let (font, color): (&AnyObject, &AnyObject) = (&font, &color);
-            // SAFETY: the two statics are AppKit's attribute-name constants,
-            // initialised when the framework loads and never mutated.
+            // SAFETY: the two statics are AppKit's attribute-name constants, initialised when the framework loads and never mutated.
             let keys: [&NSAttributedStringKey; 2] =
                 unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
             NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(&keys, &[font, color])
         };
-        // SAFETY: `text` is a valid NSString and the dictionary maps AppKit's
-        // font and colour attribute names to an NSFont and an NSColor, as the
-        // call requires.
+        // SAFETY: `text` is a valid NSString and the dictionary maps AppKit's font and colour attribute names to an
+        // NSFont and an NSColor, as the call requires.
         let measured = unsafe { text.sizeWithAttributes(Some(&attributes(size))) };
         let size = display_picture::fit(size, measured.width, layout.max_width);
         let attributes = attributes(size);
-        // SAFETY: as for `measured`: a valid NSString and font and colour
-        // attributes.
+        // SAFETY: as for `measured`: a valid NSString and font and colour attributes.
         let fitted = unsafe { text.sizeWithAttributes(Some(&attributes)) };
-        // SAFETY: `context` was made current above and stays current until
-        // `restoreGraphicsState`, so there is a context to draw into; the
-        // attributes are as for `measured`.
+        // SAFETY: `context` was made current above and stays current until `restoreGraphicsState`, so there is a
+        // context to draw into; the attributes are as for `measured`.
         unsafe {
             text.drawAtPoint_withAttributes(
                 NSPoint::new(
@@ -304,8 +299,7 @@ fn draw_picture(name: &str, width: u32, height: u32, path: &Path) -> bool {
     );
     context.flushGraphics();
     NSGraphicsContext::restoreGraphicsState_class();
-    // SAFETY: the empty properties dictionary is valid for PNG, and `rep` is a
-    // fully initialised bitmap representation.
+    // SAFETY: the empty properties dictionary is valid for PNG, and `rep` is a fully initialised bitmap representation.
     let Some(png) = (unsafe {
         rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }) else {
@@ -372,12 +366,10 @@ pub(crate) struct Look {
     stamp: u64,
 }
 
-// SAFETY: objc2 marks `NSScreen` MainThreadOnly, and this overrides it.
-// It relies on AppKit behaviour Apple doesn't document: that
-// `NSWorkspace.desktopImageURLForScreen:` is safe off the main thread, and
-// that a screen which is only retained and read there (its display id)
-// stays valid. `wears` does nothing else with it; `finish` takes the
-// screen back to the main thread to set a picture, and drops it there.
+// SAFETY: objc2 marks `NSScreen` MainThreadOnly, and this overrides it. It relies on AppKit behaviour Apple doesn't
+// document: that `NSWorkspace.desktopImageURLForScreen:` is safe off the main thread, and that a screen which is only
+// retained and read there (its display id) stays valid. `wears` does nothing else with it; `finish` takes the screen
+// back to the main thread to set a picture, and drops it there.
 unsafe impl Send for Look {}
 
 impl Look {
@@ -479,9 +471,8 @@ fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
     let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&picture));
     let options = objc2_foundation::NSDictionary::new();
     let workspace = NSWorkspace::sharedWorkspace();
-    // SAFETY: `url` is a file URL, `screen` a live NSScreen and `options` an
-    // empty dictionary, as the call takes. It must run on the main thread,
-    // where `finish` is run (`NSWorkspace.setDesktopImageURL` requires it).
+    // SAFETY: `url` is a file URL, `screen` a live NSScreen and `options` an empty dictionary, as the call takes. It
+    // must run on the main thread, where `finish` is run (`NSWorkspace.setDesktopImageURL` requires it).
     match unsafe { workspace.setDesktopImageURL_forScreen_options_error(&url, &screen, &options) } {
         Ok(()) => {
             LABELS.with(|l| l.borrow_mut().note(display, &picture));
@@ -528,9 +519,7 @@ static MADE_NAMES: std::sync::LazyLock<std::sync::Mutex<agent_screen_model::wall
     std::sync::LazyLock::new(Default::default);
 
 fn made_names() -> std::sync::MutexGuard<'static, agent_screen_model::wallpaper::MadeNames> {
-    MADE_NAMES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    MADE_NAMES.locked()
 }
 
 /// `display` was made with `name`, the name macOS shows for its screen

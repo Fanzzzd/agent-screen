@@ -40,13 +40,10 @@ extern "C" fn collect(
 ) -> bool {
     use core_foundation::base::CFType;
     use core_foundation::dictionary::CFDictionary;
-    // SAFETY: `ids` is the `&mut BTreeSet<String>` that `count_records`
-    // passed to `ColorSyncIterateDeviceProfiles`, which hands it back
-    // unchanged and calls this callback synchronously, so it is live and
-    // not aliased.
+    // SAFETY: `ids` is the `&mut BTreeSet<String>` that `count_records` passed to `ColorSyncIterateDeviceProfiles`,
+    // which hands it back unchanged and calls this callback synchronously, so it is live and not aliased.
     let ids = unsafe { &mut *ids.cast::<BTreeSet<String>>() };
-    // SAFETY: ColorSync passes a valid CFDictionary that lives for the call;
-    // the get rule retains it for the wrapper's lifetime.
+    // SAFETY: ColorSync passes a valid CFDictionary that lives for the call; the get rule retains it for the wrapper's lifetime.
     let info: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(info) };
     let class = info
         .find(CFString::new("DeviceClass"))
@@ -57,9 +54,8 @@ extern "C" fn collect(
             .find(CFString::new("DeviceID"))
             .and_then(|v| v.downcast::<CFUUID>())
     {
-        // SAFETY: `CFUUIDCreateString` takes the default allocator (null) and
-        // a valid CFUUID, and returns a +1 CFString, which the create rule
-        // takes ownership of.
+        // SAFETY: `CFUUIDCreateString` takes the default allocator (null) and a valid CFUUID, and returns a +1
+        // CFString, which the create rule takes ownership of.
         let text = unsafe {
             CFString::wrap_under_create_rule(CFUUIDCreateString(
                 std::ptr::null(),
@@ -75,9 +71,7 @@ extern "C" fn collect(
 /// to a second with many records; the helper reports it without that.
 pub(crate) fn count_records() -> usize {
     let mut ids: BTreeSet<String> = BTreeSet::new();
-    // SAFETY: `collect` matches the callback type, and the `ids` pointer
-    // it receives stays valid because the iteration finishes before this
-    // call returns.
+    // SAFETY: `collect` matches the callback type, and the `ids` pointer it receives stays valid because the iteration finishes before this call returns.
     unsafe { ColorSyncIterateDeviceProfiles(collect, (&raw mut ids).cast::<c_void>()) };
     ids.len()
 }
@@ -124,14 +118,12 @@ pub(crate) fn helper() -> Helper {
 
 /// This user's short name, from the system rather than the environment.
 fn user() -> Option<String> {
-    // SAFETY: `getpwuid` takes a uid and returns null or a pointer to a
-    // static passwd record; it is read at once, on this thread.
+    // SAFETY: `getpwuid` takes a uid and returns null or a pointer to a static passwd record; it is read at once, on this thread.
     let entry = unsafe { libc::getpwuid(libc::getuid()) };
     if entry.is_null() {
         return None;
     }
-    // SAFETY: `entry` is non-null (checked above) and its `pw_name` is a
-    // NUL-terminated string in the same static record.
+    // SAFETY: `entry` is non-null (checked above) and its `pw_name` is a NUL-terminated string in the same static record.
     let name = unsafe { std::ffi::CStr::from_ptr((*entry).pw_name) };
     Some(name.to_str().ok()?.to_string())
 }
@@ -141,7 +133,6 @@ fn shell_word(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// `text` inside an `AppleScript` string.
 fn applescript_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
 }
@@ -307,18 +298,14 @@ pub(crate) fn reclaim() -> Result<Report, String> {
 
 /// The display's identity, as ColorSync's registry names it.
 pub(crate) fn uuid_of(display: u32) -> Option<String> {
-    // SAFETY: `CGDisplayCreateUUIDFromDisplayID` takes a display ID by
-    // value and returns a +1 CFUUIDRef or null.
+    // SAFETY: `CGDisplayCreateUUIDFromDisplayID` takes a display ID by value and returns a +1 CFUUIDRef or null.
     let id = unsafe { CGDisplayCreateUUIDFromDisplayID(display) };
     if id.is_null() {
         return None;
     }
-    // SAFETY: `id` is non-null (checked above) and +1 owned, as the create
-    // rule requires.
+    // SAFETY: `id` is non-null (checked above) and +1 owned, as the create rule requires.
     let id = unsafe { CFUUID::wrap_under_create_rule(id) };
-    // SAFETY: `CFUUIDCreateString` takes the default allocator (null) and a
-    // valid CFUUID, and returns a +1 CFString, which the create rule takes
-    // ownership of.
+    // SAFETY: `CFUUIDCreateString` takes the default allocator (null) and a valid CFUUID, and returns a +1 CFString, which the create rule takes ownership of.
     let text = unsafe {
         CFString::wrap_under_create_rule(CFUUIDCreateString(
             std::ptr::null(),

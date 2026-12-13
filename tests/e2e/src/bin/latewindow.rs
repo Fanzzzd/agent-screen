@@ -22,8 +22,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, ToolResult, Value, Window, allow_on_your_screen, check, debug_pid, instance, json,
-    kill_ours, late_window_app, our_binary, run, sleep_ms, start_test_app, stop_test_app,
+    McpClient, ToolResult, Value, Window, allow_on_your_screen, check, debug_pid, e2e_println,
+    json, kill_ours, late_window_app, our_binary, run_e2e, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -32,11 +32,7 @@ use anyhow::{Context, Result};
 const CASES: [(u64, bool); 3] = [(0, false), (1500, false), (1500, true)];
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let app = late_window_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         kill_ours(our_binary("LateWindow"));
@@ -68,7 +64,7 @@ fn test(app: &str) -> Result<()> {
     let made = client.call("create_display", json!({ "width": 1280, "height": 800 }))?;
     let id = made.display_id().context("display id")?;
     for (busy, flush) in CASES {
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "main thread busy for {busy} ms as the main window opens, shown first: {flush}"
         );
         if flush {
@@ -94,7 +90,7 @@ fn test(app: &str) -> Result<()> {
         kill_ours(our_binary("LateWindow"));
         sleep_ms(500);
     }
-    agent_screen_tests::e2e_println!("hidden after its window showed");
+    e2e_println!("hidden after its window showed");
     hidden_app_stays_hidden(&client, id, app)?;
     kill_ours(our_binary("LateWindow"));
     sleep_ms(500);

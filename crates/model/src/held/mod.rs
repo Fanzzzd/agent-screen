@@ -269,7 +269,6 @@ impl<H> Displays<H> {
         self.transfer_inner(from, to, target, true)
     }
 
-    /// Display `to` and the asker's other displays hold `window` again.
     fn retake_given(
         &mut self,
         to: DisplayId,
@@ -295,8 +294,6 @@ impl<H> Displays<H> {
         }
     }
 
-    /// Whether the window can move from `from` to `to` now, and if so
-    /// whether `from` is a stranded Review Display giving it up.
     fn check_transfer(
         &self,
         from: DisplayId,

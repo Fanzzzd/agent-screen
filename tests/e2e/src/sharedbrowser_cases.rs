@@ -294,7 +294,6 @@ fn menus(pid: &str) -> usize {
     open.len()
 }
 
-/// The number `get_window_state` gives the element labelled `label`.
 fn number(tree: &str, label: &str) -> Result<u64> {
     let (line, _) = element(tree, label)?;
     line.trim_start()

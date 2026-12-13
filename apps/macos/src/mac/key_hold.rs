@@ -19,6 +19,7 @@ use agent_screen_model::hold_takeover::{
 use agent_screen_model::key_hold::{
     Destination, End, KeyHold, Kind, MAX_HOLD_MS, Seen, Verdict, destination, sent_on_discard,
 };
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -46,9 +47,8 @@ pub(crate) fn is_replay(mark: i64) -> bool {
 const DRAIN: Duration = Duration::from_millis(300);
 
 struct Held(CFRetained<CGEvent>);
-// SAFETY: a CGEvent is a CoreFoundation object. Each `Held` is owned by one
-// holder at a time, and is only moved between the tap and release threads under
-// `STATE`.
+// SAFETY: a CGEvent is a CoreFoundation object. Each `Held` is owned by one holder at a time, and is only moved between
+// the tap and release threads under `STATE`.
 unsafe impl Send for Held {}
 
 enum State {
@@ -108,17 +108,13 @@ pub(crate) struct Stats {
 static LAST: Mutex<Option<Stats>> = Mutex::new(None);
 
 pub(crate) fn last() -> Option<Stats> {
-    *LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    *LAST.locked()
 }
 
 struct Tap(CFRetained<CFMachPort>);
-// SAFETY: a mach port is a kernel object, and enabling or disabling a tap
-// works from any thread.
+// SAFETY: a mach port is a kernel object, and enabling or disabling a tap works from any thread.
 unsafe impl Send for Tap {}
-// SAFETY: see `Send`; the port is only enabled, disabled or queried through
-// thread-safe CoreGraphics calls.
+// SAFETY: see `Send`; the port is only enabled, disabled or queried through thread-safe CoreGraphics calls.
 unsafe impl Sync for Tap {}
 static TAP: OnceLock<Option<Tap>> = OnceLock::new();
 
@@ -142,17 +138,14 @@ impl Hold {
     /// hold or the time limit.
     pub(crate) fn holding(&self) -> bool {
         matches!(
-            &*STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &*STATE.locked(),
             State::Holding { id, .. } if *id == self.id
         )
     }
 
     /// What it holds, for an owner that ends it itself.
     pub(crate) fn status(&self) -> Status {
-        match &*STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
+        match &*STATE.locked() {
             State::Holding {
                 id, hold, asked, ..
             } if *id == self.id => Status::Holding {
@@ -175,8 +168,7 @@ impl Hold {
 pub(crate) fn holds(id: u64) -> bool {
     matches!(
         &*STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
+            .locked(),
         State::Holding { id: current, .. } if *current == id
     )
 }
@@ -185,9 +177,7 @@ pub(crate) fn holds(id: u64) -> bool {
 /// launch's, beside which a yielding one can't start.
 pub(crate) fn other_holding() -> bool {
     matches!(
-        &*STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        &*STATE.locked(),
         State::Holding {
             yielding: false,
             ..
@@ -263,9 +253,7 @@ fn begin(
     let tap = TAP.get_or_init(install).as_ref()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     {
-        let mut state = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = STATE.locked();
         let mut hold = match also {
             Some(other) => KeyHold::new(app).also(other),
             None => KeyHold::new(app),
@@ -370,9 +358,7 @@ fn end_after(id: u64, wait: Duration, why: End) -> bool {
 /// when the hold had ended already, or another call ended it first.
 pub(crate) fn finish(id: u64, why: End) -> bool {
     let (user, app) = {
-        let mut state = STATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = STATE.locked();
         match &mut *state {
             // The menu guard's hold took nothing: there is no window to
             // make key, nor input to send, when the front moved on.
@@ -425,9 +411,7 @@ pub(crate) fn finish(id: u64, why: End) -> bool {
             || super::input::front() == Some(app),
         ),
     };
-    let mut state = STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = STATE.locked();
     if !matches!(&*state, State::Holding { id: current, .. } if *current == id) {
         return false;
     }
@@ -513,12 +497,9 @@ fn send_on(held: &[(Kind, Held)], why: End, started: Instant, to: Destination, m
         (_, true) => log::warn!("key hold: ended before the hand-back: {stats:?}"),
         (_, false) => log::warn!("key hold: no safe destination for held key downs: {stats:?}"),
     }
-    *LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
+    *LAST.locked() = Some(stats);
 }
 
-/// Run `work` on a thread of its own; a thread that can't start is logged.
 fn spawn_named(name: &str, work: impl FnOnce() + Send + 'static) {
     if let Err(why) = std::thread::Builder::new().name(name.into()).spawn(work) {
         log::warn!("key hold: could not start {name}: {why}");
@@ -533,9 +514,7 @@ fn end_drain_later() {
 }
 
 fn end_drain() {
-    let mut state = STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = STATE.locked();
     if matches!(*state, State::Draining { until, .. } if Instant::now() >= until) {
         *state = State::Idle;
         if let Some(Some(tap)) = TAP.get() {
@@ -566,9 +545,8 @@ fn install() -> Option<Tap> {
     let spawned = std::thread::Builder::new()
         .name("key-hold".into())
         .spawn(move || {
-            // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and
-            // only reads the event it is handed. The user-info pointer is null because
-            // `seen` ignores it.
+            // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and only reads the event it is
+            // handed. The user-info pointer is null because `seen` ignores it.
             let tap = unsafe {
                 CGEvent::tap_create(
                     CGEventTapLocation::HIDEventTap,
@@ -591,8 +569,7 @@ fn install() -> Option<Tap> {
                 ready.send(None).ok();
                 return;
             };
-            // SAFETY: `kCFRunLoopDefaultMode` is a process-lifetime CoreFoundation
-            // constant, only read here.
+            // SAFETY: `kCFRunLoopDefaultMode` is a process-lifetime CoreFoundation constant, only read here.
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
             CGEvent::tap_enable(&tap, false);
             ready.send(Some(Tap(tap))).ok();
@@ -619,25 +596,17 @@ unsafe extern "C-unwind" fn seen(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        let holding = !matches!(
-            *STATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            State::Idle
-        );
+        let holding = !matches!(*STATE.locked(), State::Idle);
         if holding && let Some(Some(tap)) = TAP.get() {
             CGEvent::tap_enable(&tap.0, true);
         }
         return event.as_ptr();
     }
-    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that
-    // stays alive and unaliased for the duration of the callback.
+    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that stays alive and unaliased for the duration of the callback.
     let cg = unsafe { event.as_ref() };
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let ours = super::real_input::is_agent_screen_tag(mark);
-    let mut state = STATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = STATE.locked();
     match &mut *state {
         State::Idle => event.as_ptr(),
         State::Draining { until, replay } => {

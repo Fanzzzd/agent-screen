@@ -269,8 +269,6 @@ impl Shell {
     }
 }
 
-/// This AeroSpace can't ignore displays: offer Agent Screen's build, with
-/// the commands to install it on the clipboard.
 fn explain_aerospace_build(why: &str) {
     let commands = "brew tap fanzzzd/agent-screen
 brew trust fanzzzd/agent-screen

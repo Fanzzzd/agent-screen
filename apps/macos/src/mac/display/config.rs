@@ -43,8 +43,7 @@ impl Config {
     /// Begin a change. The `CGError` when CoreGraphics refuses.
     pub(super) fn begin() -> Result<Self, i32> {
         let mut config = std::ptr::null_mut();
-        // SAFETY: `config` is a live slot the call writes the new
-        // configuration reference into.
+        // SAFETY: `config` is a live slot the call writes the new configuration reference into.
         let code = unsafe { CGBeginDisplayConfiguration(&raw mut config) };
         if code == 0 {
             Ok(Self(config))
@@ -55,23 +54,20 @@ impl Config {
 
     /// Move a display's origin, in global points.
     pub(super) fn origin(&mut self, display: u32, x: i32, y: i32) -> i32 {
-        // SAFETY: `self.0` is the live configuration `begin` returned and
-        // neither completed nor cancelled yet; the arguments are plain values.
+        // SAFETY: `self.0` is the live configuration `begin` returned and neither completed nor cancelled yet; the arguments are plain values.
         unsafe { CGConfigureDisplayOrigin(self.0, display, x, y) }
     }
 
     /// Make `display` mirror `master`, or stop mirroring when `master` is 0.
     pub(super) fn mirror_of(&mut self, display: u32, master: u32) -> i32 {
-        // SAFETY: `self.0` is the live configuration `begin` returned and
-        // neither completed nor cancelled yet; the arguments are plain values.
+        // SAFETY: `self.0` is the live configuration `begin` returned and neither completed nor cancelled yet; the arguments are plain values.
         unsafe { CGConfigureDisplayMirrorOfDisplay(self.0, display, master) }
     }
 
     /// Set a display's mode.
     pub(super) fn mode(&mut self, display: u32, mode: ModeRef<'_>) -> i32 {
-        // SAFETY: `self.0` is the live configuration `begin` returned; `mode`
-        // is a live display mode its owner keeps for the call, and null
-        // options ask for none.
+        // SAFETY: `self.0` is the live configuration `begin` returned; `mode` is a live display mode its owner keeps
+        // for the call, and null options ask for none.
         unsafe { CGConfigureDisplayWithDisplayMode(self.0, display, mode.raw, std::ptr::null()) }
     }
 
@@ -79,8 +75,7 @@ impl Config {
     /// `PERMANENTLY`).
     pub(super) fn complete(mut self, option: u32) -> i32 {
         let config = std::mem::replace(&mut self.0, std::ptr::null_mut());
-        // SAFETY: `config` is the live configuration `begin` returned; taking
-        // it out of `self` means `drop` will not cancel it a second time.
+        // SAFETY: `config` is the live configuration `begin` returned; taking it out of `self` means `drop` will not cancel it a second time.
         unsafe { CGCompleteDisplayConfiguration(config, option) }
     }
 
@@ -92,8 +87,7 @@ impl Config {
     fn cancel_open(&mut self) {
         let config = std::mem::replace(&mut self.0, std::ptr::null_mut());
         if !config.is_null() {
-            // SAFETY: `config` is the live configuration `begin` returned and
-            // was not completed, since `complete` nulls the pointer.
+            // SAFETY: `config` is the live configuration `begin` returned and was not completed, since `complete` nulls the pointer.
             unsafe { CGCancelDisplayConfiguration(config) };
         }
     }
@@ -108,15 +102,13 @@ impl Drop for Config {
 /// A display mode CoreGraphics gave, released when dropped.
 pub(super) struct Mode(*const c_void);
 
-// SAFETY: CoreGraphics display modes are immutable reference-counted
-// objects, which any thread may use and release.
+// SAFETY: CoreGraphics display modes are immutable reference-counted objects, which any thread may use and release.
 unsafe impl Send for Mode {}
 
 impl Mode {
     /// The mode a display runs now, None when it has none.
     pub(super) fn current(display: u32) -> Option<Self> {
-        // SAFETY: the call takes a display id and returns a retained mode or
-        // null; the copy rule makes this `Mode` its owner.
+        // SAFETY: the call takes a display id and returns a retained mode or null; the copy rule makes this `Mode` its owner.
         let raw = unsafe { CGDisplayCopyDisplayMode(display) };
         (!raw.is_null()).then_some(Self(raw))
     }
@@ -132,8 +124,7 @@ impl Mode {
 
 impl Drop for Mode {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is a non-null mode this value owns (copy rule),
-        // released exactly once here.
+        // SAFETY: `self.0` is a non-null mode this value owns (copy rule), released exactly once here.
         unsafe { CGDisplayModeRelease(self.0) };
     }
 }
@@ -183,9 +174,7 @@ pub(super) struct ModeList(CFArrayRef);
 impl ModeList {
     /// A display's modes, None when CoreGraphics has none to list.
     pub(super) fn of(display: u32) -> Option<Self> {
-        // SAFETY: the option key is a CoreGraphics constant CFString, valid
-        // for the life of the process; the get rule retains it for the
-        // wrapper.
+        // SAFETY: the option key is a CoreGraphics constant CFString, valid for the life of the process; the get rule retains it for the wrapper.
         let key = unsafe {
             core_foundation::string::CFString::wrap_under_get_rule(
                 kCGDisplayShowDuplicateLowResolutionModes,
@@ -196,8 +185,7 @@ impl ModeList {
             key,
             core_foundation::boolean::CFBoolean::true_value(),
         )]);
-        // SAFETY: `options` is a live CFDictionary for the call; the copy
-        // rule hands back an owned CFArray of modes, or null.
+        // SAFETY: `options` is a live CFDictionary for the call; the copy rule hands back an owned CFArray of modes, or null.
         let modes = unsafe {
             CGDisplayCopyAllDisplayModes(display, options.as_concrete_TypeRef().cast::<c_void>())
         };
@@ -214,9 +202,8 @@ impl ModeList {
     /// The modes, borrowed from the list.
     pub(super) fn iter(&self) -> impl Iterator<Item = ModeRef<'_>> {
         (0..self.len()).filter_map(|i| {
-            // SAFETY: `i` is below the array's count, and the entry is a
-            // CGDisplayMode borrowed from the array (get rule), which the
-            // returned `ModeRef` keeps borrowed.
+            // SAFETY: `i` is below the array's count, and the entry is a CGDisplayMode borrowed from the array (get
+            // rule), which the returned `ModeRef` keeps borrowed.
             let raw = unsafe { CFArrayGetValueAtIndex(self.0, isize::try_from(i).ok()?) };
             Some(ModeRef {
                 raw,
@@ -228,8 +215,7 @@ impl ModeList {
 
 impl Drop for ModeList {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is a CFArray this value owns (copy rule), released
-        // exactly once here.
+        // SAFETY: `self.0` is a CFArray this value owns (copy rule), released exactly once here.
         unsafe { CFRelease(self.0.cast::<c_void>()) };
     }
 }

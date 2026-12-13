@@ -15,9 +15,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Rect, check, debug_pid, dropdown_app, e2e_eprintln, e2e_println, hid, instance, json,
-    kill_ours, let_continue, on_screen, open_user_stage, our_binary, out, run, sign_step, sleep_ms,
-    start_test_app, stop_test_app, window_titled, windows_of,
+    Control, Rect, check, debug_pid, dropdown_app, e2e_println, hid, json, kill_ours, let_continue,
+    on_screen, open_user_stage, our_binary, out, run_e2e, sign_step, sleep_ms, start_test_app,
+    stop_test_app, window_titled, windows_of,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -28,11 +28,7 @@ const ROW: f64 = 50.0;
 const INSET: f64 = 40.0;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         // AGENTSCREEN_NO_PRIVATE_PRESS=1 leaves the tap out, to see this fail.
         let off = std::env::var("AGENTSCREEN_NO_PRIVATE_PRESS").unwrap_or_default();
         start_test_app(&[
@@ -173,7 +169,6 @@ fn test() -> Result<()> {
     Ok(())
 }
 
-/// A press closes an open Give menu on the stage and never reaches the display under it.
 fn check_give_menu(
     control: &Control,
     id: u64,

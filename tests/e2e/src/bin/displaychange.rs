@@ -15,25 +15,23 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, capture, check, debug_pid, instance, json, now_ms, open_stage, out, pixel, run,
-    sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, capture, check, debug_pid, e2e_main, e2e_println, instance, json, now_ms, open_stage,
+    out, pixel, run, sleep_ms, windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    // The test app's own log, where GPUI says when it skipped a draw.
-    let app_log = out().join("displaychange-app.log");
-    // SAFETY: set before any thread starts.
-    unsafe { std::env::set_var("E2E_LOG", &app_log) };
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en"), ("AGENTSCREEN_LOG_ALL", "1")])?;
-        let result = test(&app_log);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        // The test app's own log, where GPUI says when it skipped a draw.
+        let app_log = out().join("displaychange-app.log");
+        // SAFETY: set before any thread starts.
+        unsafe { std::env::set_var("E2E_LOG", &app_log) };
+        run(|| {
+            with_test_app(
+                &[("AGENTSCREEN_LANG", "en"), ("AGENTSCREEN_LOG_ALL", "1")],
+                || test(&app_log),
+            )
+        })
     })
 }
 
@@ -114,7 +112,7 @@ fn test(app_log: &Path) -> Result<()> {
         .iter()
         .filter(|l| l.contains("Drawable") || l.contains("semaphore"))
         .count();
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     main thread waited for a drawable {waited} times, of {} stalls",
         stalls.len()
     );

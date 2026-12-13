@@ -5,6 +5,7 @@
 //! main thread on it deadlocks until AX times out. A stuck CLI is killed
 //! after 5 s.
 
+use agent_screen_model::sync::LockExt as _;
 #[cfg(test)]
 mod tests;
 
@@ -323,15 +324,10 @@ pub(crate) struct Layout {
 
 static REMEMBERED: std::sync::Mutex<Option<Layout>> = std::sync::Mutex::new(None);
 
-/// The remembered layout. A panic while it was held leaves the layout intact,
-/// so a poisoned lock is still safe to read.
 fn remembered() -> std::sync::MutexGuard<'static, Option<Layout>> {
-    REMEMBERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    REMEMBERED.locked()
 }
 
-/// Remember `now`, merged over what was kept before.
 fn keep(now: Layout) {
     let mut remembered = remembered();
     *remembered = Some(merged(remembered.take(), now));
@@ -461,9 +457,7 @@ fn read_ignoring(display_exists: bool) -> Option<Ignoring> {
         super::app::running_pid(&bundle).unwrap_or(0),
         path.and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()),
     );
-    let mut loaded = LOADED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut loaded = LOADED.locked();
     // Asking AeroSpace makes it refresh every window, which takes a second
     // under load and stalls it meanwhile. With no Agent Display online it
     // would list none whatever its config, so the file decides; once one
@@ -504,9 +498,7 @@ fn contains(binary: &std::path::Path, needle: &'static [u8]) -> bool {
     )>;
     static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(Vec::new());
     let modified = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
-    let mut seen = SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = SEEN.locked();
     if let Some(modified) = modified
         && let Some((.., answer)) = seen
             .iter()

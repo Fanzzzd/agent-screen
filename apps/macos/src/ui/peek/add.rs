@@ -112,8 +112,6 @@ pub(super) fn reminder(
         )
 }
 
-/// One of Peek's "+" tiles: its element id (also its hover group), its
-/// name, its mark and whether the keyboard focus is on it.
 struct AddTile {
     id: &'static str,
     label: &'static str,
@@ -123,7 +121,6 @@ struct AddTile {
 
 type OnPress = Box<dyn Fn(&mut gpui::App) + 'static>;
 
-/// A "+" button that shares a narrow column with the other.
 fn narrow_button(tile: &AddTile, theme: &Theme, on_press: OnPress) -> gpui::Stateful<gpui::Div> {
     let label = tile.label;
     div()
@@ -164,7 +161,6 @@ fn narrow_button(tile: &AddTile, theme: &Theme, on_press: OnPress) -> gpui::Stat
         )
 }
 
-/// A "+" card with a hint, when there is room for two side by side.
 fn wide_card(
     tile: &AddTile,
     hint: &'static str,

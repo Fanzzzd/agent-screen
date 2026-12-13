@@ -1,5 +1,6 @@
 //! A minimal MCP client over stdio: JSON-RPC lines to `AgentScreen mcp`.
 
+use crate::LockExt as _;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
@@ -251,10 +252,7 @@ impl McpClient {
 
     /// The server's pid.
     pub fn pid(&self) -> u32 {
-        self.server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .id()
+        self.server.locked().id()
     }
 
     fn spawn(
@@ -285,18 +283,11 @@ impl McpClient {
                     continue;
                 };
                 let Some(id) = reply.id else { continue };
-                if let Some(to) = replies
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&id)
-                {
+                if let Some(to) = replies.locked().remove(&id) {
                     to.send(reply).ok();
                 }
             }
-            replies
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            replies.locked().clear();
         });
         let client = Self {
             stdin: Mutex::new(server.stdin.take()),
@@ -324,10 +315,7 @@ impl McpClient {
     }
 
     fn write(&self, message: &Value) -> Result<()> {
-        let mut stdin = self
-            .stdin
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stdin = self.stdin.locked();
         let stdin = stdin
             .as_mut()
             .ok_or_else(|| anyhow!("the server is closed"))?;
@@ -339,10 +327,7 @@ impl McpClient {
     fn send(&self, method: &str, params: &Value) -> Result<Receiver<Reply>> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, to);
+        self.pending.locked().insert(id, to);
         self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         Ok(from)
     }
@@ -388,14 +373,8 @@ impl McpClient {
     }
 
     pub fn close(&self) {
-        self.stdin
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let mut server = self
-            .server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.stdin.locked().take();
+        let mut server = self.server.locked();
         server.kill().ok();
         server.wait().ok();
     }

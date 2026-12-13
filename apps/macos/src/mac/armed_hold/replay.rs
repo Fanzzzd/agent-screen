@@ -81,7 +81,6 @@ pub(super) fn send_with(
     drain.discarded
 }
 
-/// What one drain of the held events reads and changes as it posts them.
 struct Drain<'a, N, T, P> {
     id: u64,
     deadline: Instant,
@@ -93,7 +92,6 @@ struct Drain<'a, N, T, P> {
     post_locked: &'a mut P,
 }
 
-/// Turn the tap off once the hold's limit passed and nothing buffered is left.
 fn tap_off_when_done(expired: bool, pending_tail: usize) {
     if expired
         && pending_tail == 0
@@ -103,11 +101,6 @@ fn tap_off_when_done(expired: bool, pending_tail: usize) {
     }
 }
 
-/// The limit passed or the tap broke: keep only what must still go out, and
-/// turn the tap off when nothing buffered is left. If the tap was disabled
-/// (even transiently), live releases may already have passed through macOS,
-/// so only buffered releases stay, and a queued press never replays after its
-/// live release.
 fn expire_draining(
     tap_live: bool,
     tap_broken: &mut bool,
@@ -137,8 +130,6 @@ where
     T: FnMut() -> bool,
     P: FnMut(&CGEvent),
 {
-    /// A fresh live event that arrived after the limit, behind buffered
-    /// releases. Whether it was posted.
     fn post_expiry_live(&mut self, kind: Kind, event: &CGEvent) -> bool {
         let mut s = state();
         let State::Draining {
@@ -188,8 +179,6 @@ where
         true
     }
 
-    /// Whether a pre-expiry key down or press may still go out, checked
-    /// before the lock is taken for it.
     fn pre_ok(&mut self, allow_key_down: &mut Option<&mut dyn FnMut(Instant) -> bool>) -> bool {
         if !*self.still_confirmed
             || (self.now)() >= self.deadline
@@ -204,8 +193,6 @@ where
         }
     }
 
-    /// A pre-expiry key down, which `pre_ok` already judged. Whether it was
-    /// posted.
     fn pre_expiry_input(&mut self, event: &CGEvent, pre_ok: bool) -> bool {
         let mut s = state();
         let State::Draining {
@@ -243,8 +230,6 @@ where
         true
     }
 
-    /// A pre-expiry press or drag, whose release is buffered behind it.
-    /// Whether it was posted.
     fn press(&mut self, kind: Kind, event: &CGEvent) -> bool {
         let mut s = state();
         let State::Draining {
@@ -281,8 +266,6 @@ where
         true
     }
 
-    /// A buffered release or modifier change, which always goes out. Whether
-    /// it was posted.
     fn release(&mut self, kind: Kind, event: &CGEvent) -> bool {
         let mut s = state();
         let State::Draining {

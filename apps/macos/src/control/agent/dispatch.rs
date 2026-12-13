@@ -69,8 +69,6 @@ pub(super) async fn handle_one(
     result.and_then(reply)
 }
 
-/// Admit the request: permissions, the screen lock, and the display it
-/// names being the one it meant.
 async fn admit(
     core: &Entity<Core>,
     connection: u64,
@@ -147,8 +145,6 @@ async fn admit(
     Ok(())
 }
 
-/// The display was created, ended or reused between the request arriving
-/// and its permissions clearing: refuse a request bound to another lifetime.
 fn check_binding(
     core: &Entity<Core>,
     connection: u64,
@@ -207,8 +203,6 @@ fn check_binding(
     Ok(())
 }
 
-/// What a request does to the agent's display before its method runs. A
-/// replay of a queued request answers here.
 async fn before_action(
     core: &Entity<Core>,
     connection: u64,
@@ -278,9 +272,6 @@ async fn before_action(
     ControlFlow::Continue((acting, acting_user))
 }
 
-/// The methods that act on the display and answer for themselves: they
-/// refresh what the agent acted on whatever the outcome. `None` for the
-/// others.
 async fn route_acting(
     core: &Entity<Core>,
     connection: u64,
@@ -322,8 +313,6 @@ async fn route_acting(
     })
 }
 
-/// The methods whose answer is a value; the caller refreshes what the
-/// agent acted on.
 async fn route_plain(
     core: &Entity<Core>,
     connection: u64,
@@ -354,7 +343,6 @@ async fn route_plain(
     }
 }
 
-/// The methods about reports, help and control requests, then the test hooks.
 async fn route_help(
     core: &Entity<Core>,
     connection: u64,
@@ -391,7 +379,6 @@ fn app_notes(
     Ok(reply)
 }
 
-/// The test hooks, which answer only when they are on.
 async fn debug_or_unknown(
     core: &Entity<Core>,
     connection: u64,

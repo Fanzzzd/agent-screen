@@ -79,8 +79,7 @@ pub(crate) struct Page {
     pressed: Element,
 }
 
-// SAFETY: accessibility elements are CF objects that may be used from
-// any thread, as `ax::Sendable` does.
+// SAFETY: accessibility elements are CF objects that may be used from any thread, as `ax::Sendable` does.
 unsafe impl Send for Page {}
 
 /// Elements of the page a digest reads, and of the pressed element: a
@@ -126,8 +125,7 @@ pub(crate) fn quick_digest(page: &Page) -> u64 {
 pub(crate) fn focus_digest(page: &Page, pid: i32, window: u32) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let app = ax::application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.2) };
     let focused = ax::element_attribute(&app, "AXFocusedUIElement")?;
     if ax::same(&focused, &page.pressed) {

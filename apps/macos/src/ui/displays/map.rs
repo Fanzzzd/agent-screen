@@ -134,7 +134,6 @@ impl Displays {
     }
 }
 
-/// The dashed outline where a dragged screen was when the drag began.
 fn drag_origin((x, y, w, h): (f32, f32, f32, f32), theme: &Theme) -> AnyElement {
     div()
         .absolute()
@@ -149,7 +148,6 @@ fn drag_origin((x, y, w, h): (f32, f32, f32, f32), theme: &Theme) -> AnyElement 
         .into_any_element()
 }
 
-/// The menu bar on its way to another screen, centered on the pointer.
 fn menu_bar_ghost((x, y): (f32, f32), width: f32, theme: &Theme) -> AnyElement {
     div()
         .absolute()

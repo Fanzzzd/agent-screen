@@ -4,6 +4,7 @@
 //! re-checking display bounds, window geometry, and containment before every
 //! real input event.
 
+use agent_screen_model::sync::LockExt as _;
 mod actions;
 mod direct;
 
@@ -26,9 +27,7 @@ static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
 /// its numeric token through `InputQueue` without linking macOS AX types.
 pub(crate) fn stash_direct_element(element: ax::Element) -> u64 {
     let token = NEXT_DIRECT_ELEMENT.fetch_add(1, Ordering::Relaxed);
-    let mut map = DIRECT_ELEMENTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut map = DIRECT_ELEMENTS.locked();
     map.insert(token, ax::Sendable(element));
     token
 }
@@ -36,17 +35,11 @@ pub(crate) fn stash_direct_element(element: ax::Element) -> u64 {
 /// Drop a stashed AX element when its queued request is retired or fails to
 /// enqueue.
 pub(crate) fn release_direct_element(token: u64) {
-    DIRECT_ELEMENTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&token);
+    DIRECT_ELEMENTS.locked().remove(&token);
 }
 
 fn take_direct_element(token: u64) -> Option<ax::Sendable> {
-    DIRECT_ELEMENTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&token)
+    DIRECT_ELEMENTS.locked().remove(&token)
 }
 
 /// Resolve both process IDs (window host + optional hosted remote view panel)

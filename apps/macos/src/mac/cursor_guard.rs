@@ -22,6 +22,7 @@
 //!   no display reconfiguration intervened, then sleeps with zero wakeups when
 //!   no guarded display is online.
 
+use agent_screen_model::sync::LockExt as _;
 use std::collections::HashSet;
 use std::ptr::NonNull;
 use std::sync::{Condvar, LazyLock, Mutex, Once, OnceLock, mpsc};
@@ -44,11 +45,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(33);
 const RECONFIG_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct GuardTap(CFRetained<CFMachPort>);
-// SAFETY: `CFMachPort` is thread-safe for `CGEvent::tap_enable`. Retained for
-// the lifetime of the app.
+// SAFETY: `CFMachPort` is thread-safe for `CGEvent::tap_enable`. Retained for the lifetime of the app.
 unsafe impl Send for GuardTap {}
-// SAFETY: see `Send`; the port is only enabled through thread-safe CoreGraphics
-// calls and never mutated.
+// SAFETY: see `Send`; the port is only enabled through thread-safe CoreGraphics calls and never mutated.
 unsafe impl Sync for GuardTap {}
 
 static TAP: OnceLock<GuardTap> = OnceLock::new();
@@ -222,9 +221,8 @@ pub(crate) fn install_tap() {
             .name("cursor-guard-tap".into())
             .spawn(move || {
                 let mut ready = SignalOnDrop(Some(ready_tx));
-                // SAFETY: `cursor_event_seen` has the callback signature `CGEventTapCallBack`
-                // wants and only reads the event it is handed. The user-info pointer is null
-                // because the callback ignores it.
+                // SAFETY: `cursor_event_seen` has the callback signature `CGEventTapCallBack` wants and only reads the
+                // event it is handed. The user-info pointer is null because the callback ignores it.
                 let Some(tap) = (unsafe {
                     CGEvent::tap_create(
                         CGEventTapLocation::HIDEventTap,
@@ -244,8 +242,7 @@ pub(crate) fn install_tap() {
                 let Some(run_loop) = CFRunLoop::current() else {
                     return;
                 };
-                // SAFETY: `kCFRunLoopDefaultMode` is a process-lifetime CoreFoundation
-                // constant, only read here.
+                // SAFETY: `kCFRunLoopDefaultMode` is a process-lifetime CoreFoundation constant, only read here.
                 run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
                 CGEvent::tap_enable(&tap, true);
                 if TAP.set(GuardTap(tap)).is_err() {
@@ -270,10 +267,7 @@ pub(crate) fn install_tap() {
 /// Publish this instance's virtual display ids (live Agent Displays, Spares,
 /// retiring displays, and fillers) and wake the worker if the list changed.
 pub(crate) fn set_owned_virtual_ids(ids: Vec<DisplayId>) {
-    let mut state = SHARED
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = SHARED.state.locked();
     if state.owned_virtual == ids {
         return;
     }
@@ -287,10 +281,7 @@ pub(crate) fn set_owned_virtual_ids(ids: Vec<DisplayId>) {
 /// CoreGraphics reported a display reconfiguration (`state.reconfiguring` is
 /// `true` on `kCGDisplayBeginConfigurationFlag`, `false` on completion).
 pub(crate) fn notify_displays_changed(change: DisplayChangeState) {
-    let mut state = SHARED
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = SHARED.state.locked();
     state.on_displays_changed(change, Instant::now());
     drop(state);
     SHARED.wake.notify_one();
@@ -356,8 +347,7 @@ unsafe extern "C-unwind" fn cursor_event_seen(
         }
         return event.as_ptr();
     }
-    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that
-    // stays alive and unaliased for the duration of the callback.
+    // SAFETY: CoreGraphics hands the callback a non-null pointer to an event that stays alive and unaliased for the duration of the callback.
     let cg_event = unsafe { event.as_ref() };
     if CGEvent::integer_value_field(Some(cg_event), CGEventField::EventSourceUserData)
         == super::real_input::TAG
@@ -394,10 +384,7 @@ unsafe extern "C-unwind" fn cursor_event_seen(
 fn worker_loop() {
     loop {
         let refresh = {
-            let mut state = SHARED
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = SHARED.state.locked();
             let mut change_before = cg::display_change_state();
             match state.reconfig_action(change_before, Instant::now()) {
                 ReconfigAction::Wait(remaining) => {
@@ -435,20 +422,14 @@ fn worker_loop() {
         if let Some((before, owned)) = refresh {
             let layout = read_layout(&owned);
             let after = cg::display_change_state();
-            let mut state = SHARED
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = SHARED.state.locked();
             if !state.apply_refresh(layout, before, after) {
                 continue;
             }
         }
 
         let (layout, owned, layout_generation, last_good, from_tap) = {
-            let mut state = SHARED
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = SHARED.state.locked();
             if !state.layout_valid || state.dirty || state.reconfiguring.is_some() {
                 continue;
             }
@@ -476,10 +457,7 @@ fn worker_loop() {
         if let Some(updated_good) =
             check_and_pull_back(&layout, &owned, layout_generation, last_good, from_tap)
         {
-            let mut state = SHARED
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = SHARED.state.locked();
             if state.layout_valid
                 && state.layout_generation == layout_generation
                 && !state.pending_warp
@@ -488,10 +466,7 @@ fn worker_loop() {
             }
         }
 
-        let state = SHARED
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = SHARED.state.locked();
         if state.can_sleep_idle(cg::display_change_state()) && !state.pending_warp {
             drop(
                 SHARED

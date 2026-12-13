@@ -144,7 +144,6 @@ fn takeover_after(id: DisplayId) -> ControlError {
     ))
 }
 
-/// What a click found to do under its point.
 enum Picked1 {
     /// A field picked for `type`, said in the reply.
     Answer(Value),
@@ -152,7 +151,6 @@ enum Picked1 {
     Press(String, ax::Sendable),
 }
 
-/// One click beside the user's window, through accessibility.
 struct PointerClick<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -190,8 +188,6 @@ impl PointerClick<'_> {
         })
     }
 
-    /// The element under the point: a text field is picked for `type`, a
-    /// menu refused, a control returned to press.
     async fn pick(
         &self,
         point: (f64, f64),
@@ -272,8 +268,6 @@ impl PointerClick<'_> {
         }
     }
 
-    /// The watcher for the press's effect and its reading from before the
-    /// press. None when presses aren't watched.
     async fn watch_before(
         &self,
         element: &ax::Sendable,
@@ -299,7 +293,6 @@ impl PointerClick<'_> {
         Ok(watched)
     }
 
-    /// Presses the element, and says what the press did.
     async fn press(
         &self,
         label: &str,

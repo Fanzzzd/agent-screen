@@ -164,7 +164,6 @@ pub(super) async fn create_display(
     Ok(reply)
 }
 
-/// Claims the windows of the apps adopted onto the new display.
 async fn claim_adopted_windows(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
     let started = core.read_with(cx, |c, _| {
         c.displays
@@ -182,8 +181,6 @@ async fn claim_adopted_windows(core: &Entity<Core>, id: DisplayId, cx: &mut Asyn
     .await;
 }
 
-/// Waits (up to 3 s) until AeroSpace shows none of the user's windows on
-/// the new display, when it is going to take workspaces at all.
 async fn wait_for_aerospace_to_leave(id: DisplayId, cx: &mut AsyncApp) {
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     // Read AeroSpace's state now that the display exists: the user may have
@@ -223,8 +220,6 @@ async fn wait_for_aerospace_to_leave(id: DisplayId, cx: &mut AsyncApp) {
     }
 }
 
-/// Sends the windows that appeared on the new display and belong to no
-/// agent back to the user.
 async fn evacuate_unowned_windows(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
     let on_new = off(cx, move || windows::on_display(id)).await;
     if on_new.is_empty() {
@@ -545,7 +540,6 @@ pub(super) async fn end_display(
     }))
 }
 
-/// Ends a User Display the agent attached to; no window is touched.
 fn end_user_display(
     core: &Entity<Core>,
     id: DisplayId,
@@ -568,9 +562,6 @@ fn end_user_display(
     })
 }
 
-/// The windows the display handed back or was given are not its own to
-/// report; `None` when this call cannot end the display (another
-/// lifetime, session or already ended).
 fn ends_here<H>(
     d: &crate::model::Display<H>,
     binding: &DisplayBinding,
@@ -588,7 +579,6 @@ fn ends_here<H>(
     Some(d.returned.iter().chain(d.given.iter()).copied().collect())
 }
 
-/// The error for a virtual display that ended before this call could.
 fn virtual_ended(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> ControlError {
     let reason = core
         .read_with(cx, |c, _| c.displays.ended_reason(id))

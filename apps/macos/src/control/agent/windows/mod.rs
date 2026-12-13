@@ -46,8 +46,6 @@ pub(super) fn apply_frame_request(
     Ok(frame != asked.resolve(current, area, scale))
 }
 
-/// Where the window settled after a frame write. Some apps, Electron's
-/// among them, answer a resize a moment later: wait until two reads agree.
 fn settle_after_write(
     target: WindowTarget,
     before: Rect,
@@ -353,7 +351,6 @@ pub(super) async fn list_strays(
     Ok(json!({ "windows": list }))
 }
 
-/// The windows on a display of the user's own, as the user sees them.
 async fn list_user_windows(
     core: &Entity<Core>,
     id: DisplayId,

@@ -1,4 +1,5 @@
 use super::events::{handle, pressed_viewer};
+use agent_screen_model::sync::LockExt as _;
 
 use super::release::{release_lost_press_after_disable, release_lost_press_matching};
 use super::{KEY_AT_PRESS, MENU, STATE, TAKEN_EPOCH};
@@ -106,10 +107,7 @@ pub(super) static PRIVATE_GATE: std::sync::Mutex<PrivateTapGate> =
     std::sync::Mutex::new(PrivateTapGate::new());
 
 pub(super) fn bump_private_tap() -> u64 {
-    PRIVATE_GATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .bump_and_clear_held()
+    PRIVATE_GATE.locked().bump_and_clear_held()
 }
 
 /// Taken presses the main thread hasn't handled yet. Handling one makes the
@@ -129,12 +127,10 @@ const KEY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 /// The private press's tap, to enable it again after macOS disables it.
 struct PrivateTap(objc2_core_foundation::CFRetained<objc2_core_foundation::CFMachPort>);
 
-// SAFETY: a mach port is a kernel object; enabling the tap and asking whether
-// it is enabled work from any thread.
+// SAFETY: a mach port is a kernel object; enabling the tap and asking whether it is enabled work from any thread.
 unsafe impl Send for PrivateTap {}
 
-// SAFETY: same as `Send`: the port is only enabled or queried, and the kernel
-// serializes that.
+// SAFETY: same as `Send`: the port is only enabled or queried, and the kernel serializes that.
 unsafe impl Sync for PrivateTap {}
 
 static PRIVATE_TAP: std::sync::OnceLock<PrivateTap> = std::sync::OnceLock::new();
@@ -150,10 +146,7 @@ pub(super) fn publish_picture_and_bump(s: &State, bump: bool) {
             let window = window_at(s.window)?;
             Some((window_number(window), content))
         });
-    PRIVATE_GATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .publish(picture, bump);
+    PRIVATE_GATE.locked().publish(picture, bump);
 }
 
 /// Whether the private press's tap is installed and enabled.
@@ -210,8 +203,7 @@ pub(crate) fn install_private_press() {
     let spawned = std::thread::Builder::new()
         .name("private-press".into())
         .spawn(move || {
-            // SAFETY: `private_press_seen` matches the tap callback signature and
-            // takes no context, so the null context is never read.
+            // SAFETY: `private_press_seen` matches the tap callback signature and takes no context, so the null context is never read.
             let Some(tap) = (unsafe {
                 CGEvent::tap_create(
                     CGEventTapLocation::HIDEventTap,
@@ -233,8 +225,7 @@ pub(crate) fn install_private_press() {
             let Some(run_loop) = CFRunLoop::current() else {
                 return;
             };
-            // SAFETY: `kCFRunLoopDefaultMode` is a constant CFString that CoreFoundation
-            // initializes before any code runs.
+            // SAFETY: `kCFRunLoopDefaultMode` is a constant CFString that CoreFoundation initializes before any code runs.
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
             CGEvent::tap_enable(&tap, true);
             if PRIVATE_TAP.set(PrivateTap(tap)).is_err() {
@@ -341,10 +332,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         // Releases went by unseen meanwhile. A press still open never hears
         // its release: the main thread ends it, or the target keeps its
         // button down and every key waits behind a list's press (#287).
-        let lost_epoch = PRIVATE_GATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .on_tap_disabled();
+        let lost_epoch = PRIVATE_GATE.locked().on_tap_disabled();
         if let Some(epoch) = lost_epoch {
             dispatch2::DispatchQueue::main()
                 .exec_async(move || release_lost_press_after_disable(epoch));
@@ -376,38 +364,29 @@ unsafe extern "C-unwind" fn private_press_seen(
     let at = (location.x, location.y);
     let epoch = if press.down {
         let snapshot = {
-            let g = PRIVATE_GATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let g = PRIVATE_GATE.locked();
             g.picture.map(|(w, c)| (w, c, g.epoch))
         };
         let Some((pic_window, pic_content, pic_epoch)) = snapshot else {
-            PRIVATE_GATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear_button(press.slot, press.bit);
+            PRIVATE_GATE.locked().clear_button(press.slot, press.bit);
             return event.as_ptr();
         };
         if !point_on_picture(pic_window, pic_content, at) {
-            PRIVATE_GATE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear_button(press.slot, press.bit);
+            PRIVATE_GATE.locked().clear_button(press.slot, press.bit);
             return event.as_ptr();
         }
         let Some(ep) = PRIVATE_GATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .locked()
             .on_tap_down(press.slot, press.bit, pic_epoch)
         else {
             return event.as_ptr();
         };
         ep
     } else {
-        let Some(ep) = PRIVATE_GATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .on_tap_follow(press.slot, press.bit, is_release(press.kind))
+        let Some(ep) =
+            PRIVATE_GATE
+                .locked()
+                .on_tap_follow(press.slot, press.bit, is_release(press.kind))
         else {
             return event.as_ptr();
         };
@@ -447,18 +426,14 @@ pub(super) struct KeyHold;
 
 impl KeyHold {
     pub(super) fn new() -> Self {
-        *PRIVATE_PENDING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        *PRIVATE_PENDING.locked() += 1;
         Self
     }
 }
 
 impl Drop for KeyHold {
     fn drop(&mut self) {
-        let mut pending = PRIVATE_PENDING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = PRIVATE_PENDING.locked();
         *pending = pending.saturating_sub(1);
         PRIVATE_DONE.notify_all();
     }
@@ -467,9 +442,7 @@ impl Drop for KeyHold {
 /// Hold a key on the tap's thread until the main thread has handled the
 /// presses taken before it, for at most `KEY_WAIT`.
 fn wait_for_presses() {
-    let pending = PRIVATE_PENDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pending = PRIVATE_PENDING.locked();
     if *pending == 0 {
         return;
     }
@@ -522,11 +495,7 @@ fn private_taken(taken: Taken) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    if !PRIVATE_GATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .accept_taken(taken.epoch)
-    {
+    if !PRIVATE_GATE.locked().accept_taken(taken.epoch) {
         return;
     }
     // AppKit drops a press outside a modal window, and so does this. A

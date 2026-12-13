@@ -17,17 +17,13 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, instance, json, put_back_autonomy, run, set_autonomy_file, sleep_ms,
+    Control, Value, check, json, put_back_autonomy, run_e2e_only, set_autonomy_file, sleep_ms,
     start_test_app, stop_test_app, stored_autonomy,
 };
 use anyhow::Result;
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());

@@ -4,6 +4,7 @@ use super::completion::{
     wait_for_terminal_with, writer_shutdown_deadline,
 };
 use agent_screen_model::model::DisplayId;
+use agent_screen_model::sync::LockExt as _;
 use screencapturekit::prelude::*;
 use screencapturekit::recording_output::{
     RecordingCallbacks, SCRecordingOutput, SCRecordingOutputCodec, SCRecordingOutputConfiguration,
@@ -116,9 +117,7 @@ pub(super) fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
     let mark = began.clone();
     let callbacks = RecordingCallbacks::new()
         .on_start(move || {
-            mark.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_insert_with(Instant::now);
+            mark.locked().get_or_insert_with(Instant::now);
         })
         .on_fail(move |error| {
             failed_sink.complete(Err(error));
@@ -181,14 +180,8 @@ pub(super) fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
                             "recording of display {id} hears {names:?}, leaves out {left:?}"
                         );
                         pids = now;
-                        heard
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .extend(names);
-                        left_out
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .extend(left);
+                        heard.locked().extend(names);
+                        left_out.locked().extend(left);
                     }
                     Err(error) => log::warn!("recording of display {id}: sound filter: {error}"),
                 }
@@ -234,18 +227,8 @@ pub(super) fn stop_sound_stream(sound: Sound) -> StoppedSound {
     } = sound;
     drop(output);
     drop(stream);
-    let heard: Vec<String> = heard
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .cloned()
-        .collect();
-    let left_out: Vec<String> = left_out
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .cloned()
-        .collect();
+    let heard: Vec<String> = heard.locked().iter().cloned().collect();
+    let left_out: Vec<String> = left_out.locked().iter().cloned().collect();
     StoppedSound {
         file,
         began,
@@ -274,9 +257,7 @@ pub(super) fn finish_sound(
     let written = wait_for_terminal_with(&finished, FINISH_WAIT, || {
         writer_shutdown_deadline(video_ok)
     });
-    let sound_began = *began
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sound_began = *began.locked();
     let timed_out = matches!(written, Err(mpsc::RecvTimeoutError::Timeout));
     let problem = match (written, video_began, sound_began) {
         _ if !video_ok => Some("the video itself failed".to_string()),

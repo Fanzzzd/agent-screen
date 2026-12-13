@@ -1,4 +1,5 @@
 use super::{Beside, ControlError, WindowTarget, ax, names, off, title_of};
+use agent_screen_model::sync::LockExt as _;
 use gpui::AsyncApp;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -242,21 +243,14 @@ impl FocusGuard {
         }
     }
 
-    /// Thefts and ambiguous windows a check found stay known to the next one.
     fn remember(&self, known_stolen: Vec<u32>, known_ambiguous: Vec<u32>) {
-        let mut stolen = self
-            .known_stolen_new
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stolen = self.known_stolen_new.locked();
         for w in known_stolen {
             if !stolen.contains(&w) {
                 stolen.push(w);
             }
         }
-        let mut ambiguous = self
-            .known_ambiguous_new
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ambiguous = self.known_ambiguous_new.locked();
         for w in known_ambiguous {
             if !ambiguous.contains(&w) {
                 ambiguous.push(w);
@@ -281,16 +275,8 @@ impl FocusGuard {
             .current_user_window
             .load(std::sync::atomic::Ordering::Relaxed);
         let activity_since = self.activity_since;
-        let mut known_stolen = self
-            .known_stolen_new
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let mut known_ambiguous = self
-            .known_ambiguous_new
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut known_stolen = self.known_stolen_new.locked().clone();
+        let mut known_ambiguous = self.known_ambiguous_new.locked().clone();
         let last_read_started = self.last_read_started.clone();
         let outcome = check_and_restore_with_history(
             current_user,
@@ -520,8 +506,6 @@ where
     Ok(Some(seen))
 }
 
-/// One read of the app's focused window, with whether the user's keys or
-/// clicks overlapped it.
 fn read_focus(
     pid: i32,
     activity_since: Instant,
@@ -532,17 +516,13 @@ fn read_focus(
     // with zero gap, and only advance `last_read_started` when no
     // user input was observed in `[prev, end_of_read]`.
     let read_started = Instant::now();
-    let prev = *last_read_started
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev = *last_read_started.locked();
     let acted_before = user_key_or_click_since(activity_since);
     let acted_since_prev = user_key_or_click_since(prev);
     let window = ax::strict_focused_window_or_sheet_id(pid);
     let acted_during_read = user_key_or_click_since(read_started);
     {
-        let mut slot = last_read_started
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = last_read_started.locked();
         advance_last_read_started(&mut slot, read_started, acted_since_prev, acted_during_read);
     }
     FocusedSample {
@@ -553,7 +533,6 @@ fn read_focus(
     }
 }
 
-/// Where a window sits, as far as accessibility and the window list say.
 fn placement_of(pid: i32, w: u32) -> WindowPlacement {
     if crate::mac::input::on_agent_display(w) {
         return WindowPlacement::AgentDisplay;
@@ -569,7 +548,6 @@ fn placement_of(pid: i32, w: u32) -> WindowPlacement {
     }
 }
 
-/// Whether `target_user` has focus within 100 ms of the restoring write.
 fn confirm_focused(pid: i32, target_user: u32, stopped: &dyn Fn() -> bool) -> bool {
     let start = Instant::now();
     loop {

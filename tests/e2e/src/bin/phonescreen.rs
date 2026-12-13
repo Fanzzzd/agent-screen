@@ -25,8 +25,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, e2e_eprintln, instance, json, put_back_autonomy, run, set_autonomy_file,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, check, json, put_back_autonomy, run_e2e_only, set_autonomy_file, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::Result;
 
@@ -34,11 +34,7 @@ const SESSION: &str = "e2e-phonescreen";
 const PHONE: &str = "android:e2e-phonescreen";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         stop_test_app();
         let before = set_autonomy_file(&json!({
             "mode": "ask", "protected": [],
@@ -74,8 +70,6 @@ fn test() -> Result<()> {
     detach(&control, d)
 }
 
-/// Registers a phone and attaches it through the Phone Access Request
-/// card. Returns its display handle.
 fn attach_phone(control: &Control) -> Result<u64> {
     let registered = control.call(
         "debugRegisterPhone",
@@ -129,7 +123,6 @@ fn attach_phone(control: &Control) -> Result<u64> {
     Ok(handle)
 }
 
-/// The display methods reach the phone.
 fn input_reaches_phone(control: &Control, d: u64) -> Result<()> {
     for (method, params) in [
         ("click", json!({ "displayId": d, "x": 540, "y": 1200 })),
@@ -183,7 +176,6 @@ fn input_reaches_phone(control: &Control, d: u64) -> Result<()> {
     Ok(())
 }
 
-/// Mac-only methods, keys the phone lacks.
 fn mac_only_methods_refused(control: &Control, d: u64) -> Result<()> {
     for (method, params) in [
         ("mouseDown", json!({ "displayId": d, "x": 1, "y": 1 })),
@@ -205,7 +197,6 @@ fn mac_only_methods_refused(control: &Control, d: u64) -> Result<()> {
     Ok(())
 }
 
-/// The element tree.
 fn element_tree(control: &Control, d: u64) -> Result<()> {
     let windows = control.call("listWindows", json!({ "displayId": d }))?;
     check(
@@ -254,7 +245,6 @@ fn element_tree(control: &Control, d: u64) -> Result<()> {
     Ok(())
 }
 
-/// Takeover: input is refused until the user hands the phone back.
 fn takeover_refuses_input(control: &Control, d: u64) -> Result<()> {
     control.call(
         "debugPhoneTakeover",
@@ -299,7 +289,6 @@ fn takeover_refuses_input(control: &Control, d: u64) -> Result<()> {
     Ok(())
 }
 
-/// Detach.
 fn detach(control: &Control, d: u64) -> Result<()> {
     let ended = control.call("endDisplay", json!({ "displayId": d }))?;
     check(

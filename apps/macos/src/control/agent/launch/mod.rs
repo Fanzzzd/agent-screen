@@ -387,7 +387,6 @@ pub(super) struct Launched {
 }
 
 impl Launched {
-    /// An answer with no window, and the reason there is none.
     fn without_window(was_running: bool, reason: &'static str) -> Self {
         Self {
             window: None,
@@ -523,8 +522,6 @@ async fn resolve_app(name: &str, cx: &mut AsyncApp) -> Result<std::path::PathBuf
     })
 }
 
-/// One left from an earlier run of Agent Screen has no pipe, the only way
-/// to open its window without activating it: it quits, and a new one starts.
 async fn replace_pipeless(
     plan: Plan,
     profile: Option<&std::path::Path>,
@@ -546,8 +543,6 @@ async fn replace_pipeless(
     )))
 }
 
-/// The arguments and environment the app starts with, once the agents'
-/// instance of a browser is settled.
 fn start_for(plan: Plan, has_profile: bool, start: &Start, name: &str) -> Start {
     match plan {
         Plan::Start(switches) => {
@@ -568,8 +563,6 @@ fn start_for(plan: Plan, has_profile: bool, start: &Start, name: &str) -> Start 
     }
 }
 
-/// Waits for another session's launch of the same app to finish, then
-/// takes the app's launch slot.
 async fn claim_launch_slot(
     core: &Entity<Core>,
     path: &std::path::Path,
@@ -589,7 +582,6 @@ async fn claim_launch_slot(
     )))
 }
 
-/// Pauses or resumes the kept catches on the app's processes.
 fn pause_kept(c: &mut Core, pids: &[i32], on: bool) {
     for (_, kept) in &c.kept_catches {
         if pids.contains(&kept.pid()) {
@@ -598,7 +590,6 @@ fn pause_kept(c: &mut Core, pids: &[i32], on: bool) {
     }
 }
 
-/// The launch is over: its slot is free and the app's catches go on.
 fn end_launch(core: &Entity<Core>, path: &std::path::Path, pids: &[i32], cx: &mut AsyncApp) {
     core.update(cx, |c, _| {
         pause_kept(c, pids, false);
@@ -606,7 +597,6 @@ fn end_launch(core: &Entity<Core>, path: &std::path::Path, pids: &[i32], cx: &mu
     });
 }
 
-/// Quits an instance and waits up to 5 s for it to be gone.
 fn quit_and_wait(old: i32) -> bool {
     app::terminate(old);
     (0..50).any(|_| {

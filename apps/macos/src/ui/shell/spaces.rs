@@ -154,9 +154,6 @@ impl Shell {
     }
 }
 
-/// Which windows sit on a Space their display doesn't show, and the display
-/// UUIDs it read to tell (off the main thread). `None` moves when the
-/// Spaces can't be read.
 async fn stray_moves(
     cx: &AsyncApp,
     windows: std::collections::BTreeMap<u32, (DisplayId, i32)>,
@@ -191,7 +188,6 @@ async fn stray_moves(
         .await
 }
 
-/// What to do with the next window of a gather.
 enum Pick<'a> {
     /// The Shell is gone: the gather ends.
     Ended,
@@ -202,8 +198,6 @@ enum Pick<'a> {
     Stray(Stray<'a>),
 }
 
-/// The record of a window on a Space its display doesn't show: the
-/// window, the Space to move it to, and what was read when it was picked.
 struct Stray<'a> {
     this: &'a WeakEntity<Shell>,
     window: u32,
@@ -214,7 +208,6 @@ struct Stray<'a> {
     seen: u64,
 }
 
-/// What the reopen record says before a stray window moves.
 #[derive(Clone, Copy)]
 struct Reopen {
     token: Option<u64>,
@@ -222,9 +215,6 @@ struct Reopen {
     lifetime: Option<u64>,
 }
 
-/// Pick `wanted[0]` for a move, after its window is seen still recorded on
-/// a display: a newer change in between, or a window with no owner, forgets
-/// the moves still asked of the tracker.
 fn next_stray<'a>(
     this: &'a WeakEntity<Shell>,
     cx: &mut AsyncApp,
@@ -283,8 +273,6 @@ impl Stray<'_> {
         }
     }
 
-    /// Move the window to the Space its display shows, unless the user used
-    /// the reopened window's app since the reopen.
     async fn gather(&self, cx: &mut AsyncApp, space_epoch: &Arc<AtomicU64>, epoch: u64) {
         let (window, space, id) = (self.window, self.space, self.id);
         let reopen = self.reopen(cx);
@@ -338,8 +326,6 @@ impl Stray<'_> {
             .await
     }
 
-    /// The window is still the display's, the reopen `token` still lets it
-    /// return, and the record is as it was at `serial`.
     fn returnable(&self, shell: &Shell, token: u64, serial: Option<u64>, cx: &App) -> bool {
         let (id, window) = (self.id, self.window);
         reopened_can_return(self.target(), token)
@@ -352,8 +338,6 @@ impl Stray<'_> {
                 .is_some_and(|d| !d.is_handing_over(window) && d.record_serial(window) == serial)
     }
 
-    /// While holding both `Core` and the window's lane lock: when the window
-    /// still strays and may return, it stays with the user. True when kept.
     fn keep_with_user_if_stray(&self, cx: &mut AsyncApp, token: u64, serial: Option<u64>) -> bool {
         let (id, window, space, target) = (self.id, self.window, self.space, self.target());
         self.this
@@ -408,8 +392,6 @@ impl Stray<'_> {
             .await
     }
 
-    /// A move was skipped: when the user used the reopened window's app, it
-    /// stays on the Space it is on.
     async fn after_skipped(&self, cx: &mut AsyncApp, reopen: Reopen) {
         let (id, window, space, target) = (self.id, self.window, self.space, self.target());
         let user_took = match reopen.token {
@@ -438,8 +420,6 @@ impl Stray<'_> {
     }
 }
 
-/// Whether the move may go on inside the move lane: the record is as it
-/// was, and a reopened window the user took stays where it is.
 fn may_move(id: DisplayId, target: WindowTarget, window: u32, reopen: Reopen) -> bool {
     let (Some(ser), Some(lt)) = (reopen.serial, reopen.lifetime) else {
         return false;

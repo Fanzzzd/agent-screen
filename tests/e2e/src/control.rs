@@ -1,6 +1,7 @@
 //! The app's control socket: one JSON object per line each way, replies
 //! matched to requests by id (ADR 0005).
 
+use crate::LockExt as _;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -55,19 +56,12 @@ impl Control {
                 let Ok(reply) = serde_json::from_str::<Reply>(&line) else {
                     continue;
                 };
-                if let Some(to) = replies
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&reply.id)
-                {
+                if let Some(to) = replies.locked().remove(&reply.id) {
                     to.send(reply).ok();
                 }
             }
             // Closed: callers still waiting get an error.
-            replies
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            replies.locked().clear();
         });
         Ok(Self {
             socket: Mutex::new(socket),
@@ -89,17 +83,9 @@ impl Control {
         crate::stop_if_you_acted(method)?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, to);
+        self.pending.locked().insert(id, to);
         let line = json!({ "id": id, "method": method, "params": params });
-        writeln!(
-            self.socket
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            "{line}"
-        )?;
+        writeln!(self.socket.locked(), "{line}")?;
         Ok(ControlCall {
             method: method.into(),
             reply: from,
@@ -150,10 +136,6 @@ impl ControlCall {
 
 impl Drop for Control {
     fn drop(&mut self) {
-        self.socket
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shutdown(std::net::Shutdown::Both)
-            .ok();
+        self.socket.locked().shutdown(std::net::Shutdown::Both).ok();
     }
 }

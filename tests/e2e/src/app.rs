@@ -162,7 +162,6 @@ pub fn stop_debug_app() {
 /// displays under it.
 const DEFAULT_IDLE_SECS: &str = "1000000";
 
-/// The `AGENTSCREEN_IDLE_SECS` a script's env asks for, else the default.
 fn idle_secs_of(env: &[(&str, &str)]) -> String {
     env.iter()
         .find(|(k, _)| *k == "AGENTSCREEN_IDLE_SECS")

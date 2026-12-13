@@ -335,8 +335,6 @@ impl Shell {
         self.run_loan(id, plan, display, cx);
     }
 
-    /// A grant the user opened ended: let go of any hold, and put the
-    /// pointer and front app back unless the user touched meanwhile.
     fn end_user_grant(
         &mut self,
         end: agent_screen_model::input_queue::GrantEnd,
@@ -402,7 +400,6 @@ impl Shell {
         .detach();
     }
 
-    /// Drive the queue again after `wait`, once at a time.
     fn look_again_in(&mut self, wait: Duration, cx: &mut Context<Self>) {
         if self.quiet_check {
             return;
@@ -419,8 +416,6 @@ impl Shell {
         .detach();
     }
 
-    /// Run the loan of request `id` on `display` off the main thread, and
-    /// end it as it came out: pop-up holds and the next drive follow.
     fn run_loan(
         &mut self,
         id: u64,

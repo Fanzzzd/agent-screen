@@ -40,62 +40,59 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_eprintln,
-    e2e_println, env_is, hid, instance, json, kill_ours, osa, our_binary, pid_of, probe, quit_app,
-    run, running, skip, sleep_ms, start_test_app, stop_test_app, system_alert_in_front,
-    wait_for_idle, web_session_app,
+    Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_main,
+    e2e_println, env_is, hid, json, kill_ours, osa, our_binary, pid_of, probe, quit_app, run,
+    running, skip, sleep_ms, start_test_app, stop_test_app, system_alert_in_front, wait_for_idle,
+    web_session_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-/// The consent's second line, as `UserNotificationCenter` shows it.
 const CONSENT: &str = "This allows the app and website to share information about you.";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Safari") {
-        skip("Safari is running, and may be yours: the sign-in would open in it");
-    }
-    if system_alert_in_front() {
-        skip(
-            "a macOS prompt is the front app: the user's key can't bring WebSession \
+    e2e_main(|| {
+        if running("Safari") {
+            skip("Safari is running, and may be yours: the sign-in would open in it");
+        }
+        if system_alert_in_front() {
+            skip(
+                "a macOS prompt is the front app: the user's key can't bring WebSession \
              forward past it, and macOS may show WebSession on your screen as it starts; \
              answer the prompt first",
-        );
-    }
-    run(|| {
-        allow_on_your_screen(
-            "UserNotificationCenter",
-            u64::MAX,
-            "the consent shows there by design: Agent Screen sends macOS's prompts to your screen",
-        );
-        let app = web_session_app()?;
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        kill_ours(our_binary("WebSession"));
-        let result = test(app.to_str().context("app path")?);
-        press_consent("Cancel");
-        let mut left = consent_count();
-        for _ in 0..20 {
-            if left == 0 {
-                break;
+            );
+        }
+        run(|| {
+            allow_on_your_screen(
+                "UserNotificationCenter",
+                u64::MAX,
+                "the consent shows there by design: Agent Screen sends macOS's prompts to your screen",
+            );
+            let app = web_session_app()?;
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            kill_ours(our_binary("WebSession"));
+            let result = test(app.to_str().context("app path")?);
+            press_consent("Cancel");
+            let mut left = consent_count();
+            for _ in 0..20 {
+                if left == 0 {
+                    break;
+                }
+                sleep_ms(100);
+                left = consent_count();
             }
-            sleep_ms(100);
-            left = consent_count();
-        }
-        check(
-            "the consent is cancelled at the end: no prompt of the test's is left on your screen",
-            left == 0,
-            format!("{left} left"),
-        );
-        kill_ours(our_binary("WebSession"));
-        if running("Safari") {
-            quit_app("Safari");
-        }
-        stop_test_app();
-        result
+            check(
+                "the consent is cancelled at the end: no prompt of the test's is left on your screen",
+                left == 0,
+                format!("{left} left"),
+            );
+            kill_ours(our_binary("WebSession"));
+            if running("Safari") {
+                quit_app("Safari");
+            }
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -113,7 +110,6 @@ end tell"#
     ))
 }
 
-/// How many consent windows `UserNotificationCenter` shows.
 fn consent_count() -> usize {
     osa(&format!(
         r#"set n to 0

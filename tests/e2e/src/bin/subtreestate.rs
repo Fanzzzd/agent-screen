@@ -7,42 +7,40 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, ToolResult, allow_on_your_screen, check, e2e_eprintln, fixture, instance, json,
-    kill_ours, listening, out, run, running, skip, sleep_ms, start_test_app, stop_test_app,
+    McpClient, ToolResult, allow_on_your_screen, check, e2e_main, fixture, json, kill_ours,
+    listening, out, run, running, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no owned Electron.app fixture");
-    }
-    run(|| {
-        if listening() {
-            skip("the test instance is already running");
+    e2e_main(|| {
+        let electron = std::env::var("E2E_ELECTRON")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| out().join("Electron.app"));
+        if !electron.exists() {
+            skip("no owned Electron.app fixture");
         }
-        if running("Electron") {
-            skip("Electron is already running and may belong to another task");
-        }
-        allow_on_your_screen(
-            "Electron",
-            800,
-            "the cold-start fixture may show before its first accessibility response",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&electron);
-        kill_ours(fixture("electron"));
-        sleep_ms(500);
-        stop_test_app();
-        result
+        run(|| {
+            if listening() {
+                skip("the test instance is already running");
+            }
+            if running("Electron") {
+                skip("Electron is already running and may belong to another task");
+            }
+            allow_on_your_screen(
+                "Electron",
+                800,
+                "the cold-start fixture may show before its first accessibility response",
+            );
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(&electron);
+            kill_ours(fixture("electron"));
+            sleep_ms(500);
+            stop_test_app();
+            result
+        })
     })
 }
 

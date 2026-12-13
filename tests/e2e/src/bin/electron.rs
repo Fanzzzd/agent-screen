@@ -15,48 +15,30 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, f64_from_i64, fixture, instance, json, kill_ours, out,
-    probe, run, skip, sleep_ms, start_test_app, stop_test_app, trunc_i64,
+    Control, allow_on_your_screen, check, e2e_main, f64_from_i64, fixture,
+    harness_window as harness, json, out, probe, quit_electron_harness, require_electron, run,
+    sleep_ms, start_test_app, stop_test_app, trunc_i64,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            800,
-            "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&electron);
-        quit_harness();
-        stop_test_app();
-        result
-    })
-}
-
-/// The harness window: its listing, title included.
-fn harness(control: &Control, id: &Value) -> Result<Option<Value>> {
-    let list = control.call("listWindows", json!({ "displayId": id }))?;
-    Ok(list["windows"]
-        .as_array()
-        .and_then(|w| {
-            w.iter()
-                .find(|w| w["app"].as_str() == Some("Electron") && w["kind"] == "window")
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                800,
+                "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
+            );
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(&electron);
+            quit_electron_harness(1000);
+            stop_test_app();
+            result
         })
-        .cloned())
+    })
 }
 
 /// A number the page put in its title, as in "w=640".
@@ -119,14 +101,14 @@ fn test(electron: &std::path::Path) -> Result<()> {
             break;
         }
         resize(&control, &id, &window)?;
-        quit_harness();
+        quit_electron_harness(1000);
     }
-    quit_harness();
+    quit_electron_harness(1000);
     opened_there(&control, &id, electron)?;
-    quit_harness();
+    quit_electron_harness(1000);
     big(&control, &id, electron)?;
     for later in ["1700x1100", "main"] {
-        quit_harness();
+        quit_electron_harness(1000);
         moved_later(&control, &id, electron, later)?;
     }
     Ok(())
@@ -222,11 +204,6 @@ fn big(control: &Control, id: &Value, electron: &std::path::Path) -> Result<()> 
         format!("launched {launched:?}, now {now:?}"),
     );
     Ok(())
-}
-
-fn quit_harness() {
-    kill_ours(fixture("electron"));
-    sleep_ms(1000);
 }
 
 /// Launch the harness and click its draggable rows; its window.

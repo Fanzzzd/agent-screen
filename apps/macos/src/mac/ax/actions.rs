@@ -102,7 +102,6 @@ pub(crate) fn open_in_address_field(target: WindowTarget, url: &str) -> bool {
     false
 }
 
-/// Whether a slider reading differs from `before`, ignoring float noise.
 fn moved(read: f64, before: f64) -> bool {
     (read - before).abs() > f64::EPSILON
 }
@@ -119,8 +118,7 @@ pub(crate) fn drag_slider(
 ) -> Result<bool, String> {
     use agent_screen_model::substitute::{self, Slider};
     let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into
-    // it, and the coordinates are plain numbers.
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
     let result = unsafe {
         application(target.pid).copy_element_at_position(
             crate::num::to_f32(from.0),
@@ -134,8 +132,7 @@ pub(crate) fn drag_slider(
     let Some(raw) = NonNull::new(raw.cast_mut()) else {
         return Ok(false);
     };
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
-    // pointer, which the `CFRetained` now releases.
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
     let mut element = unsafe { CFRetained::from_raw(raw) };
     for _ in 0..8 {
         match string_attribute(&element, "AXRole").as_deref() {
@@ -252,13 +249,11 @@ pub(super) fn with_moves_direct_if<T>(
         return Err(MoveError::Cancelled);
     }
     let mut pid = 0;
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     let app = (unsafe { window.pid(NonNull::from(&mut pid)) } == AXError::Success).then(|| {
         let app = application(pid);
         if let Some(timeout) = timeout_secs {
-            // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores
-            // the value on it.
+            // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
             unsafe { app.set_messaging_timeout(timeout) };
         }
         app
@@ -295,13 +290,11 @@ pub(super) fn with_moves_direct<T>(
     f: impl FnOnce() -> T,
 ) -> T {
     let mut pid = 0;
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     let app = (unsafe { window.pid(NonNull::from(&mut pid)) } == AXError::Success).then(|| {
         let app = application(pid);
         if let Some(timeout) = timeout_secs {
-            // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores
-            // the value on it.
+            // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
             unsafe { app.set_messaging_timeout(timeout) };
         }
         app
@@ -407,8 +400,7 @@ pub(crate) fn target_at(
 ) {
     let started = std::time::Instant::now();
     let budget = Budget(started + budget);
-    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without
-    // messaging the app.
+    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without messaging the app.
     let app = unsafe { AXUIElement::new_application(pid) };
     let Some(element) = budget.arm(&app).then(|| element_at_in(&app, at)).flatten() else {
         return (None, None);
@@ -462,14 +454,12 @@ pub(crate) fn target_at(
 /// The actions an element takes, such as `AXPress` and `AXConfirm`.
 pub(crate) fn actions(element: &AXUIElement) -> Vec<String> {
     let mut raw: *const CFArray = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned CFArray into
-    // it.
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned CFArray into it.
     let error = unsafe { element.copy_action_names(NonNull::from(&mut raw)) };
     let Some(raw) = NonNull::new(raw.cast_mut()) else {
         return Vec::new();
     };
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
-    // pointer, which the `CFRetained` now releases.
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
     let array = unsafe { CFRetained::from_raw(raw) };
     if error != AXError::Success {
         return Vec::new();
@@ -489,8 +479,7 @@ pub(crate) fn on_screen_at(at: (f64, f64)) -> Option<(i32, Element)> {
     let mut raw: *const AXUIElement = std::ptr::null();
     // SAFETY: `AXUIElementCreateSystemWide` takes no arguments and returns an owned element.
     let system = unsafe { AXUIElement::new_system_wide() };
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into
-    // it, and the coordinates are plain numbers.
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
     let error = unsafe {
         system.copy_element_at_position(
             crate::num::to_f32(at.0),
@@ -499,8 +488,7 @@ pub(crate) fn on_screen_at(at: (f64, f64)) -> Option<(i32, Element)> {
         )
     };
     let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
-    // pointer, which the `CFRetained` now releases.
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
     let element = unsafe { CFRetained::from_raw(raw) };
     if error != AXError::Success {
         return None;

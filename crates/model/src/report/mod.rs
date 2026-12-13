@@ -272,7 +272,6 @@ impl Report {
     }
 }
 
-/// The draft's numbered steps, redacted, one per line.
 fn redacted_steps(draft: &Draft, redactor: &Redactor) -> String {
     draft
         .steps

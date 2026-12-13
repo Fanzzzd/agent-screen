@@ -16,6 +16,7 @@
 //!    Gemini CLI, `OpenCode`, Zed, VS Code or Claude Desktop, gets one session
 //!    per process it starts.
 
+use agent_screen_model::sync::LockExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -320,10 +321,7 @@ impl NotesSeen {
     /// Whether `session` should be shown app `bundle`'s note `text` now,
     /// marking it shown.
     pub fn first(&self, session: &str, bundle: &str, text: &str) -> bool {
-        let mut seen = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = self.0.locked();
         if seen.len() >= NOTES_SEEN_SESSIONS && !seen.contains_key(session) {
             seen.clear();
         }

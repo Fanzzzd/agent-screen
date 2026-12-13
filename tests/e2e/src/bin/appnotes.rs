@@ -12,7 +12,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, check, instance, json, quit_app, run, running, skip, sleep_ms, start_test_app,
+    McpClient, check, e2e_main, json, quit_app, run, running, skip, sleep_ms, start_test_app,
     stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -21,28 +21,26 @@ const CALCULATOR: &str = "com.apple.calculator";
 const NOTE: &str = "- Press digits with act_on_element press; the display is a static text.";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running and may be yours");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        quit_app("Calculator");
-        if let Ok(client) = McpClient::start(&[]) {
-            client
-                .call(
-                    "app_notes",
-                    json!({ "action": "reset", "bundle_id": CALCULATOR }),
-                )
-                .ok();
-            client.close();
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running and may be yours");
         }
-        stop_test_app();
-        result
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test();
+            quit_app("Calculator");
+            if let Ok(client) = McpClient::start(&[]) {
+                client
+                    .call(
+                        "app_notes",
+                        json!({ "action": "reset", "bundle_id": CALCULATOR }),
+                    )
+                    .ok();
+                client.close();
+            }
+            stop_test_app();
+            result
+        })
     })
 }
 

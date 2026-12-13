@@ -1,4 +1,5 @@
 use super::main_executable;
+use agent_screen_model::sync::LockExt as _;
 use objc2_app_kit::NSRunningApplication;
 use std::path::{Path, PathBuf};
 
@@ -73,9 +74,7 @@ pub(super) fn classify_pid_path(path: &[u8], wanted: &[u8]) -> PidPathCheck {
 /// Fill `buffer` with the executable path of `pid`: its length, None when
 /// the process is gone or not ours to read.
 pub(super) fn pid_path_into(pid: i32, buffer: &mut [u8]) -> Option<usize> {
-    // SAFETY: `buffer` is writable for the `buffersize` bytes passed; the
-    // call writes at most that many and returns how many, or 0 or less on
-    // failure.
+    // SAFETY: `buffer` is writable for the `buffersize` bytes passed; the call writes at most that many and returns how many, or 0 or less on failure.
     let length = unsafe {
         libc::proc_pidpath(
             pid,
@@ -193,10 +192,7 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     let mtime = std::fs::metadata(&plist_path)
         .ok()
         .and_then(|m| m.modified().ok());
-    if let Some((cached_mtime, exe)) = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(bundle)
+    if let Some((cached_mtime, exe)) = CACHE.locked().get(bundle)
         && *cached_mtime == mtime
     {
         return exe.clone();
@@ -205,9 +201,7 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     // app reports where it really is.
     let canonical = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
     let exe = main_executable(&canonical);
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = CACHE.locked();
     if cache.len() > 256 {
         cache.clear();
     }
@@ -222,9 +216,8 @@ pub(crate) fn running_pid(bundle: &Path) -> Option<i32> {
 /// Every process id on the Mac.
 fn process_ids() -> Vec<i32> {
     let mut pids = vec![0i32; 4096];
-    // SAFETY: `pids` is writable for the byte size passed (its length times
-    // four); the call writes at most that many bytes of pids and returns how
-    // many, or 0 or less on failure.
+    // SAFETY: `pids` is writable for the byte size passed (its length times four); the call writes at most that many
+    // bytes of pids and returns how many, or 0 or less on failure.
     let bytes = unsafe {
         libc::proc_listallpids(
             pids.as_mut_ptr().cast(),
@@ -249,12 +242,10 @@ pub(crate) fn process_path(pid: i32) -> Option<PathBuf> {
 
 /// The pid of a process's parent.
 pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
-    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays,
-    // for which all-zero bytes is a valid value.
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays, for which all-zero bytes is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = crate::num::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
-    // SAFETY: `info` is writable for the `size` bytes passed, and the call
-    // fills it with a `proc_bsdinfo` or returns a different size on failure.
+    // SAFETY: `info` is writable for the `size` bytes passed, and the call fills it with a `proc_bsdinfo` or returns a different size on failure.
     let read =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
     if read != size {
@@ -289,18 +280,15 @@ const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
 )]
 pub(crate) fn pid_version(pid: i32) -> Option<u32> {
     let mut name: libc::mach_port_t = 0;
-    // SAFETY: `name` is a live port slot the call writes one port name into;
-    // `mach_task_self()` is this process's own task port. The name is released
-    // below.
+    // SAFETY: `name` is a live port slot the call writes one port name into; `mach_task_self()` is this process's own task port. The name is released below.
     let found = unsafe { task_name_for_pid(libc::mach_task_self(), pid, &raw mut name) };
     if found != libc::KERN_SUCCESS {
         return None;
     }
     let mut token: AuditToken = [0; 8];
     let mut count = 8 as libc::mach_msg_type_number_t;
-    // SAFETY: `token` has room for the 8 words `count` says, and `task_info`
-    // writes at most that many; `name` is the port name obtained above and
-    // not yet released.
+    // SAFETY: `token` has room for the 8 words `count` says, and `task_info` writes at most that many; `name` is the
+    // port name obtained above and not yet released.
     let read = unsafe {
         libc::task_info(
             name,
@@ -309,8 +297,7 @@ pub(crate) fn pid_version(pid: i32) -> Option<u32> {
             &raw mut count,
         )
     };
-    // SAFETY: `name` is the send right `task_name_for_pid` gave this process
-    // and is released exactly once, here.
+    // SAFETY: `name` is the send right `task_name_for_pid` gave this process and is released exactly once, here.
     unsafe {
         mach_port_deallocate(libc::mach_task_self(), name);
     }
@@ -324,8 +311,7 @@ pub(crate) fn peer_pid_version(fd: std::os::fd::RawFd) -> Option<u32> {
     let mut token: AuditToken = [0; 8];
     let token_size = size_of::<AuditToken>();
     let mut size = libc::socklen_t::try_from(token_size).ok()?;
-    // SAFETY: `token` is writable for the `size` bytes passed (its own size),
-    // and `getsockopt` writes at most that many and updates `size`.
+    // SAFETY: `token` is writable for the `size` bytes passed (its own size), and `getsockopt` writes at most that many and updates `size`.
     let read = unsafe {
         libc::getsockopt(
             fd,
@@ -342,8 +328,7 @@ pub(crate) fn peer_pid_version(fd: std::os::fd::RawFd) -> Option<u32> {
 pub(crate) fn arguments(pid: i32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
-    // SAFETY: `mib` is a 3-entry MIB array, as the count says; a null output
-    // buffer asks only for the needed size, which the call writes to `size`.
+    // SAFETY: `mib` is a 3-entry MIB array, as the count says; a null output buffer asks only for the needed size, which the call writes to `size`.
     let probe = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
@@ -358,9 +343,8 @@ pub(crate) fn arguments(pid: i32) -> Option<Vec<String>> {
         return None;
     }
     let mut buffer = vec![0u8; size];
-    // SAFETY: `buffer` is writable for the `size` bytes it was allocated with
-    // and `size` holds that count; the call writes at most that many and
-    // updates `size` to the bytes written.
+    // SAFETY: `buffer` is writable for the `size` bytes it was allocated with and `size` holds that count; the call
+    // writes at most that many and updates `size` to the bytes written.
     let read = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),

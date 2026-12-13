@@ -7,7 +7,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, probe, quit_app, run, running, skip, sleep_ms, start_test_app,
+    Control, check, e2e_main, json, probe, quit_app, run, running, skip, sleep_ms, start_test_app,
     stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -16,19 +16,17 @@ use base64::Engine;
 const SAME: i64 = 12;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running, and may be the user's");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        quit_app("Calculator");
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running, and may be the user's");
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test();
+            quit_app("Calculator");
+            stop_test_app();
+            result
+        })
     })
 }
 

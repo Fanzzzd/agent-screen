@@ -93,8 +93,7 @@ impl Shell {
                 .collect();
         let types = objc2_foundation::NSArray::from_retained_slice(&types);
         // allowedContentTypes needs UTType; the file-type list still works.
-        // SAFETY: `panel` is a live NSOpenPanel and `types` an NSArray of
-        // NSString; `setAllowedFileTypes:` takes such an array and returns void.
+        // SAFETY: `panel` is a live NSOpenPanel and `types` an NSArray of NSString; `setAllowedFileTypes:` takes such an array and returns void.
         let _: () = unsafe { objc2::msg_send![&panel, setAllowedFileTypes: &*types] };
         cx.activate(true);
         let modal = crate::mac::hang::Modal::open();

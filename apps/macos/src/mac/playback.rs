@@ -56,31 +56,26 @@ impl Player {
             return Err("only local MP4 files can be played".into());
         }
         let path = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-        // SAFETY: `path` is a NUL-terminated string that outlives the call;
-        // `ASPlaybackCreate` copies it and returns an owned player or null.
+        // SAFETY: `path` is a NUL-terminated string that outlives the call; `ASPlaybackCreate` copies it and returns an owned player or null.
         NonNull::new(unsafe { ASPlaybackCreate(path.as_ptr()) })
             .map(Self)
             .ok_or_else(|| "AVPlayer could not open the file".into())
     }
 
     pub(crate) fn set_playing(&self, playing: bool) {
-        // SAFETY: `self.0` is the live player from `ASPlaybackCreate`; it is
-        // destroyed only in `Drop`.
+        // SAFETY: `self.0` is the live player from `ASPlaybackCreate`; it is destroyed only in `Drop`.
         unsafe { ASPlaybackSetPlaying(self.0.as_ptr(), playing) }
     }
 
     pub(crate) fn seek(&self, seconds: f64, duration: f64) {
-        // SAFETY: `self.0` is the live player from `ASPlaybackCreate`; it is
-        // destroyed only in `Drop`.
+        // SAFETY: `self.0` is the live player from `ASPlaybackCreate`; it is destroyed only in `Drop`.
         unsafe { ASPlaybackSeek(self.0.as_ptr(), seek_time(seconds, duration)) }
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         let (mut seconds, mut duration, mut status, mut playing, mut seeking) =
             (0.0, 0.0, 0, false, false);
-        // SAFETY: `self.0` is the live player, and the five out-pointers are
-        // valid locals of the types the bridge writes (f64, f64, i32, bool,
-        // bool).
+        // SAFETY: `self.0` is the live player, and the five out-pointers are valid locals of the types the bridge writes (f64, f64, i32, bool, bool).
         let raw = unsafe {
             ASPlaybackSnapshot(
                 self.0.as_ptr(),
@@ -91,8 +86,7 @@ impl Player {
                 &raw mut seeking,
             )
         };
-        // SAFETY: a non-null buffer from `ASPlaybackSnapshot` is +1 owned by
-        // the caller, as the create rule takes it.
+        // SAFETY: a non-null buffer from `ASPlaybackSnapshot` is +1 owned by the caller, as the create rule takes it.
         let frame = (!raw.is_null()).then(|| unsafe { CVPixelBuffer::wrap_under_create_rule(raw) });
         Snapshot {
             seconds,
@@ -111,8 +105,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is the live player, and `Drop` runs once, so it
-        // is destroyed exactly once and never used afterwards.
+        // SAFETY: `self.0` is the live player, and `Drop` runs once, so it is destroyed exactly once and never used afterwards.
         unsafe { ASPlaybackDestroy(self.0.as_ptr()) }
     }
 }

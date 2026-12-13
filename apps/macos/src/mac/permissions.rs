@@ -152,11 +152,10 @@ pub(crate) fn screen_recording_at_launch() -> bool {
 pub(crate) fn tcc_preflight_raw(p: Permission) -> Option<i32> {
     type Preflight = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
     static PREFLIGHT: OnceLock<Option<Preflight>> = OnceLock::new();
-    // SAFETY: the closure only calls `dlopen`, `dlsym` and a transmute of the
-    // symbol it found. `dlopen` and `dlsym` get NUL-terminated names that
-    // outlive the calls, and their results are null-checked. `TCCAccessPreflight`
-    // has the C signature `(CFStringRef service, CFDictionaryRef options) -> int`
-    // that `Preflight` declares, so calling the transmuted pointer is sound.
+    // SAFETY: the closure only calls `dlopen`, `dlsym` and a transmute of the symbol it found. `dlopen` and `dlsym` get
+    // NUL-terminated names that outlive the calls, and their results are null-checked. `TCCAccessPreflight` has the C
+    // signature `(CFStringRef service, CFDictionaryRef options) -> int` that `Preflight` declares, so calling the
+    // transmuted pointer is sound.
     let preflight = (*PREFLIGHT.get_or_init(|| unsafe {
         let path = CString::new("/System/Library/PrivateFrameworks/TCC.framework/TCC").ok()?;
         let lib = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
@@ -168,8 +167,7 @@ pub(crate) fn tcc_preflight_raw(p: Permission) -> Option<i32> {
         (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, Preflight>(f))
     }))?;
     let service = objc2_core_foundation::CFString::from_str(p.service());
-    // SAFETY: `preflight` is `TCCAccessPreflight` (checked above); `service` is a
-    // live CFString for the call, and null options are accepted.
+    // SAFETY: `preflight` is `TCCAccessPreflight` (checked above); `service` is a live CFString for the call, and null options are accepted.
     Some(unsafe { preflight((&raw const *service).cast::<c_void>(), std::ptr::null()) })
 }
 

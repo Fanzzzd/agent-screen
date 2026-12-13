@@ -13,8 +13,8 @@
 
 use crate::diagnostics::BuildIdentity;
 use crate::endpoint::{Reader, Writer};
-use crate::lock::LockExt;
 use crate::session::ClientEnv;
+use agent_screen_model::sync::LockExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -496,8 +496,6 @@ pub fn exit_with_parent() {
     });
 }
 
-/// Run the parent watcher on its own thread. Without it the process lives on
-/// until stdin closes, so a failure to start it is said on stderr, not raised.
 #[cfg(unix)]
 fn spawn_parent_watch(watch: impl FnOnce() + Send + 'static) {
     if let Err(error) = std::thread::Builder::new()

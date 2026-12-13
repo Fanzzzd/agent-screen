@@ -7,6 +7,7 @@ use agent_screen_model::arrangement;
 use agent_screen_model::landing::{
     self, Landing, OnLanding, RecentMirrors, StoredSets, UserBefore,
 };
+use agent_screen_model::sync::LockExt as _;
 
 /// Once one display in `made` has landed on the user's screen, turn the
 /// mirror off and keep them all (`unmirror`). Where that isn't allowed or
@@ -88,9 +89,7 @@ pub(super) fn snapshot_users(before: &[arrangement::Screen]) {
             (user, Mode::current(s.id))
         })
         .collect();
-    *USERS_BEFORE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = users;
+    *USERS_BEFORE.locked() = users;
 }
 
 /// New displays `new` of which one landed on the user's screen, with
@@ -140,9 +139,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         .iter()
         .filter_map(|&d| cg::mirrors(d).map(|m| (d, m)))
         .collect();
-    let users = USERS_BEFORE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let users = USERS_BEFORE.locked();
     let plan = landing::unmirror_plan(
         &users.iter().map(|(u, _)| *u).collect::<Vec<_>>(),
         &mirrors_now,
@@ -215,9 +212,6 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
     true
 }
 
-/// Whether the stored arrangements and this instance's recent landings say
-/// to release `new` instead of unmirroring: Agent Screen stored the
-/// arrangement lately, or it landed too often in 30 min. Counts the landing.
 fn must_release(new: &[u32], key: &str) -> bool {
     let now = wall();
     // The machine's `arrangements`: the arrangements are WindowServer's, so
@@ -447,7 +441,6 @@ pub(super) fn use_mode(id: u32, width: u32, height: u32, scale: u32) -> bool {
 /// 3456-pixel panel), so the current mode doesn't say. None when no mode
 /// is marked native.
 pub(crate) fn native_pixels(id: u32) -> Option<(u32, u32)> {
-    /// `IOKit`'s kDisplayModeNativeFlag.
     const NATIVE: u32 = 0x0200_0000;
     ModeList::of(id)?
         .iter()

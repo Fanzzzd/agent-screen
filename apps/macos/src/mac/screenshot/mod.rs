@@ -2,6 +2,7 @@
 //! point so screenshot pixels and input coordinates are the same numbers.
 
 use crate::model::{DisplayId, WindowTarget};
+use agent_screen_model::sync::LockExt as _;
 use screencapturekit::prelude::*;
 use screencapturekit::screenshot_manager::{CGImage, SCScreenshotManager};
 use std::sync::{Arc, Mutex};
@@ -78,10 +79,7 @@ impl<T> ContentCache<T> {
         fetch: impl FnOnce() -> Result<T, E>,
     ) -> Result<Arc<T>, E> {
         let generation = {
-            let cache = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = self.state.locked();
             if let Some(entry) = &cache.listing {
                 let current = entry.stamp == stamp
                     && match &ids {
@@ -96,10 +94,7 @@ impl<T> ContentCache<T> {
         };
         let ids = ids.unwrap_or_else(load_ids);
         let content = Arc::new(fetch()?);
-        let mut cache = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = self.state.locked();
         if cache.generation == generation {
             cache.listing = Some(Listing {
                 content: content.clone(),
@@ -112,10 +107,7 @@ impl<T> ContentCache<T> {
     }
 
     fn forget(&self) {
-        let mut cache = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = self.state.locked();
         cache.listing = None;
         cache.generation = cache.generation.wrapping_add(1);
     }
@@ -440,11 +432,9 @@ pub(crate) fn samples(id: DisplayId, source: crate::model::Rect) -> Result<Vec<u
     }
     let image = result?;
     let context = rgb_bitmap_context(width, height, width * 4, "could not draw the region")?;
-    // SAFETY: `context` is a live RGB bitmap context of `width` x `height`
-    // pixels that owns its pixel storage; `image` is a live CGImage; `data`
-    // is checked non-null, and `width * height * 4` bytes is exactly the
-    // storage of that context (4 bytes a pixel, no row padding), which stays
-    // valid while `context` lives.
+    // SAFETY: `context` is a live RGB bitmap context of `width` x `height` pixels that owns its pixel storage; `image`
+    // is a live CGImage; `data` is checked non-null, and `width * height * 4` bytes is exactly the storage of that
+    // context (4 bytes a pixel, no row padding), which stays valid while `context` lives.
     unsafe {
         let all = CGRect::new(
             CGPoint::new(0.0, 0.0),
@@ -481,9 +471,7 @@ fn crop(
 ) -> Result<Shot, String> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     let (width, height) = (whole(size.0) as usize, whole(size.1) as usize);
-    // SAFETY: `image` is a live CGImage; `cut` is checked non-null, is a +1
-    // CGImage that `draw_and_encode` only reads, and is released exactly once
-    // after it.
+    // SAFETY: `image` is a live CGImage; `cut` is checked non-null, is a +1 CGImage that `draw_and_encode` only reads, and is released exactly once after it.
     unsafe {
         let cut = CGImageCreateWithImageInRect(
             image.as_ptr().cast(),
@@ -559,7 +547,6 @@ fn window_impl(
     encode(&image, Format::Jpeg)
 }
 
-/// Draw the window without its shadow, which a single-window capture adds.
 fn ignore_shadows(config: &mut SCStreamConfiguration) {
     if let Err(error) = config.set_ignores_shadows_single_window(true) {
         log::debug!("screenshot: shadow setting refused: {error:?}");
@@ -596,9 +583,7 @@ pub(crate) fn window_alpha(window_id: u32, size: (usize, usize)) -> Result<Vec<u
     config.set_background_color_rgba(0.0, 0.0, 0.0, 0.0);
     let image = SCScreenshotManager::capture_image(&filter, &config).map_err(|e| e.to_string())?;
     let space = objc2_core_graphics::CGColorSpace::new_device_rgb().ok_or("no color space")?;
-    // SAFETY: a null data pointer asks CoreGraphics to allocate the bitmap
-    // itself, and `space` is a live color space for the call; the context
-    // retains it.
+    // SAFETY: a null data pointer asks CoreGraphics to allocate the bitmap itself, and `space` is a live color space for the call; the context retains it.
     let context = unsafe {
         objc2_core_graphics::CGBitmapContextCreate(
             std::ptr::null_mut(),
@@ -611,10 +596,9 @@ pub(crate) fn window_alpha(window_id: u32, size: (usize, usize)) -> Result<Vec<u
         )
     }
     .ok_or("could not draw the window")?;
-    // SAFETY: `context` is a live RGBA bitmap context of `width` x `height`
-    // pixels that owns its storage; `image` is a live CGImage; `data` is
-    // checked non-null, and `width * height * 4` bytes is exactly that
-    // storage, which stays valid while `context` lives.
+    // SAFETY: `context` is a live RGBA bitmap context of `width` x `height` pixels that owns its storage; `image` is a
+    // live CGImage; `data` is checked non-null, and `width * height * 4` bytes is exactly that storage, which stays
+    // valid while `context` lives.
     unsafe {
         CGContextDrawImage(
             objc2_core_foundation::CFRetained::as_ptr(&context)

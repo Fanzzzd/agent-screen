@@ -1,5 +1,6 @@
 use super::{CGEventSourceCounterForEventType, CGEventSourceSecondsSinceLastEventType};
 use agent_screen_model::ime::resolve_user_idle;
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_graphics::CGEventSourceStateID;
 use std::time::Instant;
 
@@ -56,8 +57,7 @@ impl PostedHistory {
 static POSTED: std::sync::Mutex<PostedHistory> = std::sync::Mutex::new(PostedHistory::new());
 
 fn raw_hid_idle() -> f64 {
-    // SAFETY: plain enum and integer arguments; the call only reads the HID
-    // system's idle counters. `!0` is `kCGAnyInputEventType`.
+    // SAFETY: plain enum and integer arguments; the call only reads the HID system's idle counters. `!0` is `kCGAnyInputEventType`.
     unsafe { CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID::HIDSystemState, !0) }
 }
 
@@ -66,8 +66,7 @@ fn raw_hid_idle() -> f64 {
 /// genuine user input even 1 ms after an Agent Screen post.
 pub(super) fn untapped_hid_counter() -> u64 {
     UNTAPPED_HID_TYPES.iter().fold(0u64, |acc, &kind| {
-        // SAFETY: plain enum and integer arguments; the call only reads the HID
-        // system's event counter for `kind`.
+        // SAFETY: plain enum and integer arguments; the call only reads the HID system's event counter for `kind`.
         let count =
             unsafe { CGEventSourceCounterForEventType(CGEventSourceStateID::HIDSystemState, kind) };
         acc.wrapping_add(u64::from(count))
@@ -80,8 +79,7 @@ fn untapped_hid_idle() -> f64 {
     UNTAPPED_HID_TYPES
         .iter()
         .map(|&kind| {
-            // SAFETY: plain enum and integer arguments; the call only reads the HID
-            // system's idle counters for `kind`.
+            // SAFETY: plain enum and integer arguments; the call only reads the HID system's idle counters for `kind`.
             unsafe {
                 CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID::HIDSystemState, kind)
             }
@@ -93,9 +91,7 @@ fn untapped_hid_idle() -> f64 {
 /// final lock-free Stop / user-touch check so acquiring `POSTED` and reading
 /// CoreGraphics idle counters never run AFTER Stop was already checked.
 pub(super) fn prepare_post_idle() -> f64 {
-    let history = POSTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let history = POSTED.locked();
     let raw = raw_hid_idle();
     let now = Instant::now();
     let untapped = untapped_hid_idle();
@@ -109,9 +105,7 @@ pub(super) fn prepare_post_idle() -> f64 {
 
 /// Record a pre-computed pre-post idle value in `POSTED` after posting.
 pub(super) fn commit_posted(idle: f64) {
-    let mut history = POSTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut history = POSTED.locked();
     history.push(Instant::now(), idle);
 }
 
@@ -134,9 +128,7 @@ pub(crate) fn user_idle() -> f64 {
     if let Some(tapped) = crate::mac::real_input::observer_tapped_idle(raw) {
         return tapped.min(untapped);
     }
-    let history = POSTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let history = POSTED.locked();
     let raw = raw_hid_idle();
     let now = Instant::now();
     let (posts, n) = history.snapshot(now);

@@ -27,8 +27,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, fixture, instance, json, out, probe, run, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, cursor, e2e_main, e2e_println, fixture, json, out, probe,
+    require_electron, run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -36,67 +36,31 @@ use serde_json::Value;
 
 const KEY: &str = "menupress";
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
-}
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn CGEventGetLocation(event: *mut std::ffi::c_void) -> Point;
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(object: *mut std::ffi::c_void);
-}
-
-fn cursor() -> Point {
-    // SAFETY: `CGEventCreate` with a null source returns an event we own (or null,
-    // which `CGEventGetLocation` reads as the origin); we release it once, after reading.
-    unsafe {
-        let event = CGEventCreate(std::ptr::null());
-        let at = CGEventGetLocation(event);
-        CFRelease(event);
-        at
-    }
-}
-
 const PREVIOUS: (&str, &str) = ("Go", "Previous view");
 const RECENT: (&str, &str) = ("File", "notes.txt");
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            800,
-            "Electron brings itself to the front as its first window shows and answers no accessibility call for about 0.5 s after, so nothing can move the window sooner (as in `electron`)",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let mut pid = None;
-        let result = test(&electron, &mut pid);
-        // Only the instance this script started: another script's may run.
-        if let Some(pid) = pid {
-            std::process::Command::new("/bin/kill")
-                .arg(pid.to_string())
-                .status()
-                .ok();
-        }
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                800,
+                "Electron brings itself to the front as its first window shows and answers no accessibility call for about 0.5 s after, so nothing can move the window sooner (as in `electron`)",
+            );
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let mut pid = None;
+            let result = test(&electron, &mut pid);
+            // Only the instance this script started: another script's may run.
+            if let Some(pid) = pid {
+                std::process::Command::new("/bin/kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .ok();
+            }
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -244,7 +208,7 @@ fn cases(
             json!({ "sessionKey": KEY, "surface": surface, "displayId": id }),
         )?;
         let reply = call.wait();
-        agent_screen_tests::e2e_println!("asked: {asked}");
+        e2e_println!("asked: {asked}");
         Ok(reply)
     };
 

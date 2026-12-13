@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, f64_from_i64, fixture, json, out, quit_profile, run,
-    running, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, e2e_println, f64_from_i64, fixture, json, out,
+    quit_profile, run, running, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -129,7 +129,7 @@ fn test() -> Result<()> {
         .map(|c| (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0)))
         .filter(|p| !before.contains(&format!("at ({},{})", p.0, p.1)))
         .collect();
-    agent_screen_tests::e2e_println!("     find boxes that appeared: {new:?}");
+    e2e_println!("     find boxes that appeared: {new:?}");
     let height = launched["window"]["height"].as_f64().unwrap_or(754.0);
     let top = launched["window"]["y"].as_f64().unwrap_or(0.0);
     check(

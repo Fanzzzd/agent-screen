@@ -40,8 +40,7 @@ pub(crate) fn open_new_instance(
         move |_: *mut NSRunningApplication, error: *mut objc2_foundation::NSError| {
             // The caller stops listening after its timeout; a late answer has
             // nowhere to go.
-            // SAFETY: LaunchServices passes a null error or a valid `NSError`
-            // that lives for the duration of this completion handler.
+            // SAFETY: LaunchServices passes a null error or a valid `NSError` that lives for the duration of this completion handler.
             let failure = unsafe { error.as_ref() };
             tx.send(match failure {
                 Some(e) => Err(e.localizedDescription().to_string()),

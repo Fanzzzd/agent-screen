@@ -43,14 +43,12 @@ const UTF8: u32 = 0x0800_0100;
 /// `dict` must be a live `CFDictionary` and `key` a live CF key (a
 /// `kCGWindow*` constant); both stay borrowed for the call.
 pub(super) unsafe fn int(dict: Ref, key: Ref) -> Option<i64> {
-    // SAFETY: the caller guarantees a live dictionary and key; the value is
-    // borrowed from the dictionary (the "get" rule) and only read here.
+    // SAFETY: the caller guarantees a live dictionary and key; the value is borrowed from the dictionary (the "get" rule) and only read here.
     let value = unsafe { CFDictionaryGetValue(dict, key) };
     let mut out = 0i64;
-    // SAFETY: `value` is non-null (checked first, so `&&` short-circuits). If
-    // it is a CFNumber, `CFNumberGetValue` writes a SInt64 into `out`, an
-    // 8-byte local that outlives the call; if it is another CF type the
-    // call reports `false` and writes nothing.
+    // SAFETY: `value` is non-null (checked first, so `&&` short-circuits). If it is a CFNumber, `CFNumberGetValue`
+    // writes a SInt64 into `out`, an 8-byte local that outlives the call; if it is another CF type the call reports
+    // `false` and writes nothing.
     (!value.is_null() && unsafe { CFNumberGetValue(value, SINT64, (&raw mut out).cast()) })
         .then_some(out)
 }
@@ -60,13 +58,11 @@ pub(super) unsafe fn int(dict: Ref, key: Ref) -> Option<i64> {
 /// # Safety
 /// As for [`int`].
 pub(super) unsafe fn float(dict: Ref, key: Ref) -> Option<f64> {
-    // SAFETY: the caller guarantees a live dictionary and key; the value is
-    // borrowed from the dictionary and only read here.
+    // SAFETY: the caller guarantees a live dictionary and key; the value is borrowed from the dictionary and only read here.
     let value = unsafe { CFDictionaryGetValue(dict, key) };
     let mut out = 0f64;
-    // SAFETY: `value` is non-null (checked first). If it is a CFNumber,
-    // `CFNumberGetValue` writes a Float64 into `out`, an 8-byte local that
-    // outlives the call; any other type makes it report `false`.
+    // SAFETY: `value` is non-null (checked first). If it is a CFNumber, `CFNumberGetValue` writes a Float64 into `out`,
+    // an 8-byte local that outlives the call; any other type makes it report `false`.
     (!value.is_null() && unsafe { CFNumberGetValue(value, FLOAT64, (&raw mut out).cast()) })
         .then_some(out)
 }
@@ -77,28 +73,24 @@ pub(super) unsafe fn float(dict: Ref, key: Ref) -> Option<f64> {
 /// # Safety
 /// As for [`int`].
 pub(super) unsafe fn string(dict: Ref, key: Ref) -> String {
-    // SAFETY: the caller guarantees a live dictionary and key; the value is
-    // borrowed from the dictionary and only read here.
+    // SAFETY: the caller guarantees a live dictionary and key; the value is borrowed from the dictionary and only read here.
     let value = unsafe { CFDictionaryGetValue(dict, key) };
     if value.is_null() {
         return String::new();
     }
-    // SAFETY: `value` is non-null. `CFStringGetCStringPtr` returns the
-    // string's internal UTF-8 buffer or null, never writes, and gives null
-    // for a value that is not a CFString.
+    // SAFETY: `value` is non-null. `CFStringGetCStringPtr` returns the string's internal UTF-8 buffer or null, never
+    // writes, and gives null for a value that is not a CFString.
     let fast = unsafe { CFStringGetCStringPtr(value, UTF8) };
     if !fast.is_null() {
-        // SAFETY: a non-null pointer from `CFStringGetCStringPtr` is a
-        // NUL-terminated C string owned by `value`, which the dictionary
-        // keeps alive while it is copied out here.
+        // SAFETY: a non-null pointer from `CFStringGetCStringPtr` is a NUL-terminated C string owned by `value`, which
+        // the dictionary keeps alive while it is copied out here.
         return unsafe { std::ffi::CStr::from_ptr(fast) }
             .to_string_lossy()
             .into_owned();
     }
     let mut buffer = [0 as std::ffi::c_char; 1024];
-    // SAFETY: `buffer` is writable for its `size` bytes; the function writes
-    // at most that many, NUL-terminated, or returns `false` and the zeroed
-    // buffer stays an empty C string.
+    // SAFETY: `buffer` is writable for its `size` bytes; the function writes at most that many, NUL-terminated, or
+    // returns `false` and the zeroed buffer stays an empty C string.
     if unsafe {
         CFStringGetCString(
             value,
@@ -107,8 +99,7 @@ pub(super) unsafe fn string(dict: Ref, key: Ref) -> String {
             UTF8,
         )
     } {
-        // SAFETY: `CFStringGetCString` returned `true`, so `buffer` holds a
-        // NUL-terminated string within its bounds.
+        // SAFETY: `CFStringGetCString` returned `true`, so `buffer` holds a NUL-terminated string within its bounds.
         unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }
             .to_string_lossy()
             .into_owned()

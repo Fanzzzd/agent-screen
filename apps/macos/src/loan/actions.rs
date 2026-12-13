@@ -19,8 +19,6 @@ fn own_ui_at(at: (f64, f64)) -> bool {
     cg::own_ui_at(at)
 }
 
-/// Whether `pid` is an app the user allowed this click to reach: the
-/// target's, the element's, or the pop-up menu's.
 fn approved_pid(click: &Click, user_allowed: bool, pid: i32) -> bool {
     user_allowed
         && (pid == click.target.pid
@@ -28,13 +26,10 @@ fn approved_pid(click: &Click, user_allowed: bool, pid: i32) -> bool {
             || click.menu.is_some_and(|(mt, _)| pid == mt.pid))
 }
 
-/// Whether a press by `pid` stays blocked: a Protected App nobody approved.
 fn unapproved_protected(click: &Click, user_allowed: bool, pid: i32) -> bool {
     pid > 0 && !approved_pid(click, user_allowed, pid) && crate::autonomy::protected_pid(pid)
 }
 
-/// Why the press must not go to the window that `live_pid` owns under the
-/// point, or `None` when it may.
 fn hosted_veto(click: &Click, user_allowed: bool, live_pid: i32) -> Option<&'static str> {
     let menu_pid = click.menu.map(|(mt, _)| mt.pid);
     let expected_pid = menu_pid.map_or(click.ax_pid, |pid| {
@@ -53,8 +48,6 @@ fn hosted_veto(click: &Click, user_allowed: bool, live_pid: i32) -> Option<&'sta
     None
 }
 
-/// Why the press at `at` must not go ahead, checked just before it, or
-/// `None`: a moved or covered window must not get the click.
 fn click_veto(click: &Click, user_allowed: bool, at: (f64, f64)) -> Option<&'static str> {
     if !click.area.contains(at) {
         return Some("the display geometry changed");

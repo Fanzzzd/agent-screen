@@ -5,12 +5,14 @@
 
 use std::process::ExitCode;
 
-use agent_screen_tests::{Control, McpClient, check, instance, json, run, start_test_app};
+use agent_screen_tests::{
+    Control, McpClient, check, e2e_eprintln, instance, json, run, start_test_app,
+};
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("set AGENTSCREEN_INSTANCE");
+        e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
     run(|| {

@@ -13,30 +13,28 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, e2e_eprintln, instance, json, probe, quit_app, run, running, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, e2e_main, json, probe, quit_app, run, running, skip, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running, and may be the user's");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let mut made = Vec::new();
-        let result = test(&mut made);
-        quit_app("Calculator");
-        stop_test_app();
-        for file in made {
-            std::fs::remove_file(file).ok();
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running, and may be the user's");
         }
-        result
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let mut made = Vec::new();
+            let result = test(&mut made);
+            quit_app("Calculator");
+            stop_test_app();
+            for file in made {
+                std::fs::remove_file(file).ok();
+            }
+            result
+        })
     })
 }
 

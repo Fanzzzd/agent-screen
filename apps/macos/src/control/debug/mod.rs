@@ -194,7 +194,6 @@ pub(super) async fn handle(
     Some(result)
 }
 
-/// Spaces, focus and key hooks.
 async fn space_methods(
     core: &Entity<Core>,
     connection: u64,
@@ -333,7 +332,6 @@ async fn space_methods(
     Some(result)
 }
 
-/// Window handover, answers and the update hooks.
 async fn window_methods(
     core: &Entity<Core>,
     connection: u64,
@@ -484,7 +482,6 @@ async fn window_methods(
     Some(result)
 }
 
-/// App lifetime, helper, Displays window and Turn hooks.
 async fn app_methods(
     core: &Entity<Core>,
     connection: u64,

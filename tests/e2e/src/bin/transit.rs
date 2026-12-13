@@ -30,67 +30,43 @@
 //! e2e instance's `autonomy` and `transit` records, and puts them back.
 
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
 use agent_screen_store::records::Transit;
 use agent_screen_tests::{
-    Control, McpClient, Value, check, e2e_eprintln, field_app, instance, json, open_user_stage,
-    probe, put_back_autonomy, put_back_record, run, set_autonomy_file, sh_lenient, sign_step,
-    sleep_ms, start_test_app, stop_test_app, swap_record, windows_of,
+    Control, McpClient, Value, check, e2e_only_main, field_app, json, open_user_stage,
+    put_back_autonomy, put_back_record, run, set_autonomy_file, sh_lenient, sign_step, sleep_ms,
+    start_test_app, stop_test_app, swap_record, window_on_display as on, windows_of, within,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let tag = format!("--transit-{}", std::process::id());
-    run(|| {
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
-        let had = swap_record(Some(&Transit { on: false }))?;
-        let result = start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_TEST_TRANSIT_PLACE", "fail_after_move"),
-        ])
-        .and_then(|()| test(&tag));
-        if let Ok(control) = Control::connect() {
-            control.call("debugActivity", json!({ "clear": true })).ok();
-            control
-                .call("debugShow", json!({ "surface": "autonomy-ask" }))
-                .ok();
-            control.call("debugTransit", json!({ "on": false })).ok();
-        }
-        // Field goes before the app quits: a window left on a display the
-        // quit removes would show on the user's screen until Field ends.
-        sh_lenient("/usr/bin/pkill", &["-TERM", "-f", "--", &tag]);
-        sleep_ms(500);
-        stop_test_app();
-        put_back_autonomy(before);
-        put_back_record(had);
-        result
-    })
-}
-
-/// A display's bounds in global points.
-fn bounds_of(display: u64) -> Result<[f64; 4]> {
-    let b: Vec<f64> = probe(&["bounds", &display.to_string()])?
-        .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    anyhow::ensure!(b.len() == 4, "no bounds for display {display}");
-    Ok([b[0], b[1], b[2], b[3]])
-}
-
-/// Whether window `window` of `pid` has its center on display `display`.
-fn on(pid: u32, window: u64, display: u64) -> bool {
-    let Ok([x, y, w, h]) = bounds_of(display) else {
-        return false;
-    };
-    windows_of(pid).into_iter().any(|f| {
-        let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
-        f.id == window && cx >= x && cy >= y && cx < x + w && cy < y + h
+    e2e_only_main(|| {
+        let tag = format!("--transit-{}", std::process::id());
+        run(|| {
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
+            let had = swap_record(Some(&Transit { on: false }))?;
+            let result = start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_TEST_TRANSIT_PLACE", "fail_after_move"),
+            ])
+            .and_then(|()| test(&tag));
+            if let Ok(control) = Control::connect() {
+                control.call("debugActivity", json!({ "clear": true })).ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                    .ok();
+                control.call("debugTransit", json!({ "on": false })).ok();
+            }
+            // Field goes before the app quits: a window left on a display the
+            // quit removes would show on the user's screen until Field ends.
+            sh_lenient("/usr/bin/pkill", &["-TERM", "-f", "--", &tag]);
+            sleep_ms(500);
+            stop_test_app();
+            put_back_autonomy(before);
+            put_back_record(had);
+            result
+        })
     })
 }
 
@@ -107,20 +83,6 @@ fn same_frame(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 2.0),
         _ => false,
-    }
-}
-
-/// Whether `test` turns true within `seconds`.
-fn within(seconds: u64, mut test: impl FnMut() -> bool) -> bool {
-    let until = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        if test() {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        sleep_ms(250);
     }
 }
 
@@ -183,8 +145,6 @@ fn take(client: &McpClient, id: u64, window: u64) -> Result<bool> {
     Ok(!placed.is_error)
 }
 
-/// The stage and the two Field windows the steps move around, with the
-/// frames they had at home.
 struct Rig {
     stage: Control,
     stage_id: u64,
@@ -245,7 +205,6 @@ fn test(tag: &str) -> Result<()> {
     Ok(())
 }
 
-/// 1: a Handover waits in transit. Returns the Transit Display's id.
 fn handover_waits_in_transit(rig: &Rig, a: &McpClient) -> Result<u64> {
     let (stage, pid1, w1) = (&rig.stage, rig.pid1, rig.w1);
     sign_step("1: a Handover waits in transit / 交出的窗口进入中转区");
@@ -281,7 +240,6 @@ fn handover_waits_in_transit(rig: &Rig, a: &McpClient) -> Result<u64> {
     Ok(state["displayId"].as_u64().unwrap_or(0))
 }
 
-/// 2: a second return joins the Transit Display `t`.
 fn second_return_joins(rig: &Rig, a: &McpClient, t: u64) -> Result<()> {
     let (pid2, w2) = (rig.pid2, rig.w2);
     sign_step("2: a second return joins it / 第二个窗口进入同一中转区");
@@ -307,7 +265,6 @@ fn second_return_joins(rig: &Rig, a: &McpClient, t: u64) -> Result<()> {
     Ok(())
 }
 
-/// 3: the user's activation brings the first window home.
 fn user_activation_brings_home(rig: &Rig) -> Result<()> {
     let (stage, pid1, w1) = (&rig.stage, rig.pid1, rig.w1);
     sign_step("3: the user's activation brings it home / 用户激活后窗口回家");
@@ -334,8 +291,6 @@ fn user_activation_brings_home(rig: &Rig) -> Result<()> {
     Ok(())
 }
 
-/// 4: Agent Screen's own activation, and typing during it, move nothing
-/// out of the Transit Display `t`.
 fn own_activation_moves_nothing(rig: &Rig, t: u64) -> Result<()> {
     let (stage, pid2, w2) = (&rig.stage, rig.pid2, rig.w2);
     sign_step("4: Agent Screen's own activation moves nothing / 程序自身激活不移动");
@@ -360,7 +315,6 @@ fn own_activation_moves_nothing(rig: &Rig, t: u64) -> Result<()> {
     Ok(())
 }
 
-/// 5: Auto takes the second window from transit. Returns B's display.
 fn auto_takes_from_transit(rig: &Rig, b: &McpClient) -> Result<u64> {
     let (stage, pid2, w2) = (&rig.stage, rig.pid2, rig.w2);
     sign_step("5: Auto takes it from transit / 自动模式从中转区取走");
@@ -381,7 +335,6 @@ fn auto_takes_from_transit(rig: &Rig, b: &McpClient) -> Result<u64> {
     Ok(b1)
 }
 
-/// 6: the last window leaves, and a return the user asked for goes home.
 fn last_window_leaves(rig: &Rig, b: &McpClient, b1: u64) -> Result<()> {
     let (stage, pid2, w2) = (&rig.stage, rig.pid2, rig.w2);
     sign_step("6: the last window left / 最后一个窗口离开");
@@ -417,7 +370,6 @@ fn last_window_leaves(rig: &Rig, b: &McpClient, b1: u64) -> Result<()> {
     Ok(())
 }
 
-/// 7: turning the setting off sends a window in transit home.
 fn setting_off_sends_home(rig: &Rig, b: &McpClient, b1: u64) -> Result<()> {
     let (stage, pid1, w1) = (&rig.stage, rig.pid1, rig.w1);
     sign_step("7: setting off sends it home / 关闭设置后窗口回家");
@@ -452,8 +404,6 @@ fn setting_off_sends_home(rig: &Rig, b: &McpClient, b1: u64) -> Result<()> {
     Ok(())
 }
 
-/// 8: a window in transit whose app quits leaves an empty Transit Display,
-/// which closes.
 fn app_quits_in_transit(rig: &Rig, b: &McpClient, tag: &str) -> Result<()> {
     let (stage, pid1, w1) = (&rig.stage, rig.pid1, rig.w1);
     sign_step("8: its app quits in transit / 中转区里的 app 退出");

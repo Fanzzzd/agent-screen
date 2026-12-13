@@ -65,7 +65,6 @@ pub(in crate::control::agent) async fn drag_action(
     call.post(aim, cx).await
 }
 
-/// One `drag` call: its two points and the display it is on.
 struct DragCall<'a> {
     core: &'a Entity<Core>,
     connection: u64,
@@ -77,7 +76,6 @@ struct DragCall<'a> {
 }
 
 impl DragCall<'_> {
-    /// The drag waits in the Input Queue for the user's pointer.
     async fn queue(&self, why: &str, aim: Option<Aimed>, cx: &mut AsyncApp) -> Reply {
         queued_drag(
             self.core,
@@ -92,7 +90,6 @@ impl DragCall<'_> {
         .await
     }
 
-    /// A drag on a User Display waits in the Input Queue for the user.
     async fn on_user_display(
         &self,
         binding: &DisplayBinding,
@@ -144,8 +141,6 @@ impl DragCall<'_> {
         ))
     }
 
-    /// The drags that are not posted: a window move, a drag between
-    /// windows, a web page's, a slider's. None: it is a posted drag.
     async fn routed(
         &self,
         aim: Option<Aimed>,
@@ -229,7 +224,6 @@ impl DragCall<'_> {
         Ok(None)
     }
 
-    /// Posts the drag to the app.
     async fn post(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Result<Arm, ControlError> {
         let (core, id, p, from, to, modifiers) = (
             self.core,
@@ -388,7 +382,6 @@ pub(in crate::control::agent) async fn mouse_button_action(
     }))
 }
 
-/// The release of a button held through the app's DevTools pipe.
 async fn release_pipe(
     core: &Entity<Core>,
     id: crate::model::DisplayId,
@@ -404,7 +397,6 @@ async fn release_pipe(
     Ok(Arm::Early(reply(json!({ "windowId": window }))))
 }
 
-/// A button press at a point, before it is posted to the app.
 struct PipePress<'a> {
     core: &'a Entity<Core>,
     connection: u64,
@@ -417,8 +409,6 @@ struct PipePress<'a> {
 }
 
 impl PipePress<'_> {
-    /// Sends the press through the DevTools pipe, or queues it, or finds
-    /// that it is posted (None).
     async fn route(&self, cx: &mut AsyncApp) -> Result<Option<Arm>, ControlError> {
         let (core, id, p, point, modifiers, generation, aim) = (
             self.core,

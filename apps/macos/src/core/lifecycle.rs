@@ -5,6 +5,7 @@ use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::input::Forwarder;
 use crate::mac::windows;
 use crate::model::{DisplayId, Displays, EndReason, Owner, WindowId, WindowTarget};
+use agent_screen_model::sync::LockExt as _;
 use gpui::Context;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -712,11 +713,7 @@ pub(crate) struct WakeTx(std::sync::Mutex<futures::channel::mpsc::Sender<()>>);
 
 impl WakeTx {
     pub(crate) fn notify(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .try_send(())
-            .ok();
+        self.0.locked().try_send(()).ok();
     }
 }
 

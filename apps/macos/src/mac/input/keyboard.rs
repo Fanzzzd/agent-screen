@@ -135,8 +135,7 @@ impl Worker {
         }
         // Let AppKit in the target update its key-window routing before
         // events arrive (cua uses the same 50 ms settle).
-        // SAFETY: plain integers in; the native side checks SkyLight's symbols and
-        // the process before acting on them.
+        // SAFETY: plain integers in; the native side checks SkyLight's symbols and the process before acting on them.
         let accepted = unsafe { SSFocusWithoutRaise(target.pid, target.window_id) };
         diagnostics::emit(|| ClickEvent::FocusRecord { target, accepted });
         if accepted {
@@ -320,8 +319,7 @@ impl Worker {
             };
             CGEvent::set_flags(Some(&event), CGEventFlags::empty());
             if code.is_none() {
-                // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code
-                // units, which CoreGraphics copies into the event before returning.
+                // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code units, which CoreGraphics copies into the event before returning.
                 unsafe {
                     CGEvent::keyboard_set_unicode_string(
                         Some(&event),

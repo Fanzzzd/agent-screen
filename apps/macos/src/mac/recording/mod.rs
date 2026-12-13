@@ -64,8 +64,6 @@ impl Drop for PartialFiles {
     }
 }
 
-/// Remove `path`. A file that is not there is fine; any other failure is
-/// logged.
 fn discard(path: &Path) {
     if let Err(error) = std::fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound

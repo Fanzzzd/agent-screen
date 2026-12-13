@@ -282,7 +282,6 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// Each language and each appearance shows in the picture.
 fn check_variants_differ(
     shots: &[Shot],
     by_variant: &BTreeMap<(String, &str, &str), String>,
@@ -317,7 +316,6 @@ fn check_variants_differ(
     }
 }
 
-/// Hash every written shot and stamp the manifest with the commit and macOS build.
 fn build_manifest(mut files: BTreeMap<String, Entry>, dir: &Path) -> Result<Manifest> {
     for (name, entry) in &mut files {
         entry.sha256 = visual::sha256_hex(&std::fs::read(dir.join(name))?);

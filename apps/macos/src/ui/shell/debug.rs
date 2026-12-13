@@ -88,7 +88,6 @@ impl Shell {
         Err(format!("unknown surface {surface}"))
     }
 
-    /// The Input Queue, Input Bar and glow surfaces.
     fn debug_show_input(&mut self, surface: &str, id: DisplayId, cx: &mut Context<Self>) -> bool {
         match surface {
             "pretend-screen-off" | "pretend-ax-off" | "pretend-clear" => {
@@ -191,7 +190,6 @@ impl Shell {
         true
     }
 
-    /// The Settings window and its confirmations.
     fn debug_show_setup_windows(
         &mut self,
         surface: &str,
@@ -260,7 +258,6 @@ impl Shell {
         true
     }
 
-    /// The Settings panes' states.
     fn debug_show_setup_panes(
         &mut self,
         surface: &str,
@@ -348,7 +345,6 @@ impl Shell {
         true
     }
 
-    /// The Move to Applications banner and the permission helper.
     fn debug_show_setup_banners(
         &mut self,
         surface: &str,
@@ -415,7 +411,6 @@ impl Shell {
         true
     }
 
-    /// The Help Card and its answers.
     fn debug_show_cards(&mut self, surface: &str, id: DisplayId, cx: &mut Context<Self>) -> bool {
         match surface {
             // The pane and its drag/toggle helper, as Turn On… opens them.
@@ -489,7 +484,6 @@ impl Shell {
         true
     }
 
-    /// Menus, update, device, crash and report cards.
     fn debug_show_menus(
         &mut self,
         surface: &str,
@@ -562,7 +556,6 @@ impl Shell {
         Ok(true)
     }
 
-    /// The Viewer, Peek and the menus on a display.
     fn debug_show_viewer(
         &mut self,
         surface: &str,
@@ -633,7 +626,6 @@ impl Shell {
         Ok(true)
     }
 
-    /// Phones, the Viewer's marked text and the stage.
     fn debug_show_phones(
         &mut self,
         surface: &str,

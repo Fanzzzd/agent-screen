@@ -16,39 +16,32 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, e2e_eprintln, fixture, instance, json, listening, out,
-    run, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, e2e_main, fixture, json, listening, require_electron,
+    run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Result, bail};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            800,
-            "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
-        );
-        if listening() {
-            bail!("quit the e2e app first: this test starts it with a delayed open");
-        }
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_OPEN_DELAY_MS", "1500"),
-        ])?;
-        let result = test(&electron);
-        quit_all(&electron);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                800,
+                "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
+            );
+            if listening() {
+                bail!("quit the e2e app first: this test starts it with a delayed open");
+            }
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_OPEN_DELAY_MS", "1500"),
+            ])?;
+            let result = test(&electron);
+            quit_all(&electron);
+            stop_test_app();
+            result
+        })
     })
 }
 

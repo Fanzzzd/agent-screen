@@ -212,7 +212,6 @@ pub(super) fn tile(
         .child(label_row(recording, label, group, status_line, theme))
 }
 
-/// The close button in a tile's corner, shown on hover.
 fn close_button(
     id: DisplayId,
     group: &str,
@@ -260,8 +259,6 @@ fn close_button(
                                 )
 }
 
-/// Under a tile's picture: its name, a red dot while it is recorded, and
-/// its status line.
 fn label_row(
     recording: bool,
     label: String,

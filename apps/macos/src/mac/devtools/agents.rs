@@ -1,5 +1,6 @@
 use super::{AgentsHold, channel};
 use crate::model::WindowTarget;
+use agent_screen_model::sync::LockExt as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -9,9 +10,7 @@ use std::time::{Duration, Instant};
 fn agents() -> std::sync::MutexGuard<'static, HashMap<i32, (Instant, String)>> {
     static AGENTS: std::sync::LazyLock<Mutex<HashMap<i32, (Instant, String)>>> =
         std::sync::LazyLock::new(Default::default);
-    AGENTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    AGENTS.locked()
 }
 
 /// Launches and quits of the agents' instances (ADR 0022).
@@ -20,8 +19,7 @@ static USE: Mutex<agent_screen_model::agent_browser::AgentsUse> =
 static USE_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn using() -> std::sync::MutexGuard<'static, agent_screen_model::agent_browser::AgentsUse> {
-    USE.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    USE.locked()
 }
 
 impl Drop for AgentsHold {
@@ -132,11 +130,8 @@ pub(crate) fn quit_agents(pid: i32) -> bool {
     quitting(false, || quit_now(pid)).unwrap_or(false)
 }
 
-/// Whether `kill` could not deliver `signal` to `pid`, as when the process
-/// is gone. Signal 0 only checks that it exists.
 fn kill_failed(pid: i32, signal: libc::c_int) -> bool {
-    // SAFETY: `kill` takes a pid and a signal number by value and touches no
-    // memory of ours.
+    // SAFETY: `kill` takes a pid and a signal number by value and touches no memory of ours.
     unsafe { libc::kill(pid, signal) != 0 }
 }
 
@@ -216,8 +211,7 @@ pub(super) static FORWARDED: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn forwarded_recently() -> bool {
     FORWARDED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .locked()
         .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
 }
 

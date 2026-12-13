@@ -7,6 +7,7 @@
 //! the functions the time went to. `/usr/bin/sample` starts too slowly to
 //! catch most stalls; this sees each one from its 30th millisecond.
 
+use agent_screen_model::sync::LockExt as _;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -73,16 +74,12 @@ pub(crate) fn watch() {
                 let ack_main = Arc::clone(&ack);
                 dispatch2::DispatchQueue::main().exec_async(move || {
                     let (lock, cv) = &*ack_main;
-                    *lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
+                    *lock.locked() = target;
                     cv.notify_one();
                 });
                 samples.clear();
                 let (lock, cv) = &*ack;
-                let mut seen = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut seen = lock.locked();
                 let (mut guard, _) = cv
                     .wait_timeout_while(seen, LATE, |s| *s != target)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -102,9 +99,7 @@ pub(crate) fn watch() {
                             if main.stack(&mut stack) {
                                 samples.push(stack);
                             }
-                            guard = lock
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard = lock.locked();
                         }
                     }
                 }
@@ -145,7 +140,6 @@ unsafe extern "C" {
     fn thread_get_state(thread: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
 }
 
-/// `ARM_THREAD_STATE64`: x0 to x28, fp, lr, sp, pc, cpsr and padding.
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
 #[derive(Default)]
@@ -165,17 +159,14 @@ const ADDRESS: usize = (1 << 47) - 1;
 
 impl Main {
     fn here() -> Option<Self> {
-        // SAFETY: `pthread_main_thread_np` takes no arguments and returns the
-        // process's main pthread, which lives for the whole process.
+        // SAFETY: `pthread_main_thread_np` takes no arguments and returns the process's main pthread, which lives for the whole process.
         let thread = unsafe { pthread_main_thread_np() };
         // SAFETY: `thread` is the live main pthread returned just above.
         let port = unsafe { pthread_mach_thread_np(thread) };
         // The stack grows down from its address.
-        // SAFETY: `thread` is the live main pthread; the call only reads its
-        // recorded stack base.
+        // SAFETY: `thread` is the live main pthread; the call only reads its recorded stack base.
         let high = unsafe { pthread_get_stackaddr_np(thread) } as usize;
-        // SAFETY: `thread` is the live main pthread; the call only reads its
-        // recorded stack size.
+        // SAFETY: `thread` is the live main pthread; the call only reads its recorded stack size.
         let stack_size = unsafe { pthread_get_stacksize_np(thread) };
         let low = high.checked_sub(stack_size)?;
         (port != 0).then_some(Self { port, low, high })
@@ -194,14 +185,12 @@ impl Main {
         let mut state = State::default();
         let mut count =
             u32::try_from(size_of::<State>() / 4).expect("the thread state is a few dozen words");
-        // SAFETY: `self.port` is the Mach port of the live main thread; the
-        // thread is resumed below on every path after this call succeeds.
+        // SAFETY: `self.port` is the Mach port of the live main thread; the thread is resumed below on every path after this call succeeds.
         if unsafe { thread_suspend(self.port) } != 0 {
             return false;
         }
-        // SAFETY: the main thread is suspended, `state` is a `repr(C)` buffer
-        // of exactly `count` 32-bit words for flavor ARM_THREAD_STATE64, and
-        // `count` is a valid in/out pointer.
+        // SAFETY: the main thread is suspended, `state` is a `repr(C)` buffer of exactly `count` 32-bit words for
+        // flavor ARM_THREAD_STATE64, and `count` is a valid in/out pointer.
         let got =
             unsafe { thread_get_state(self.port, FLAVOR, (&raw mut state).cast(), &raw mut count) }
                 == 0;
@@ -212,10 +201,8 @@ impl Main {
             let mut n = 2;
             while n < DEPTH && fp.is_multiple_of(16) && fp >= self.low && fp + 16 <= self.high {
                 // A frame record: the caller's fp, then the return address.
-                // SAFETY: fp is 16-byte aligned and [fp, fp + 16) lies inside
-                // the main thread's stack bounds, checked by the loop
-                // condition; the thread is suspended, so the frame is not
-                // being written.
+                // SAFETY: fp is 16-byte aligned and [fp, fp + 16) lies inside the main thread's stack bounds, checked
+                // by the loop condition; the thread is suspended, so the frame is not being written.
                 let (next, ret) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
                 if ret == 0 {
                     break;
@@ -228,8 +215,7 @@ impl Main {
                 fp = next;
             }
         }
-        // SAFETY: undoes the successful `thread_suspend` above on the same
-        // port.
+        // SAFETY: undoes the successful `thread_suspend` above on the same port.
         unsafe { thread_resume(self.port) };
         got
     }
@@ -319,19 +305,16 @@ fn profile(samples: &[[usize; DEPTH]]) -> (String, String) {
 }
 
 fn symbol(address: usize) -> String {
-    // SAFETY: `Dl_info` is a plain C struct of integers and pointers, for
-    // which all-zero bytes are a valid value.
+    // SAFETY: `Dl_info` is a plain C struct of integers and pointers, for which all-zero bytes are a valid value.
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     // A return address points past its call; one back is inside it.
-    // SAFETY: `dladdr` only looks the address up and never dereferences it;
-    // `info` is a valid out-pointer.
+    // SAFETY: `dladdr` only looks the address up and never dereferences it; `info` is a valid out-pointer.
     if unsafe { libc::dladdr((address - 1) as *const libc::c_void, &raw mut info) } == 0
         || info.dli_sname.is_null()
     {
         return format!("{address:#x}");
     }
-    // SAFETY: `dli_sname` is non-null (checked above) and points at a
-    // NUL-terminated symbol name that dyld keeps for the image's lifetime.
+    // SAFETY: `dli_sname` is non-null (checked above) and points at a NUL-terminated symbol name that dyld keeps for the image's lifetime.
     let raw = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy();
     format!("{:#}", rustc_demangle::demangle(&raw))
 }

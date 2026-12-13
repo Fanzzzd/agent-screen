@@ -103,7 +103,6 @@ async fn send(
     serde_json::from_str(&line).expect("the host writes JSON lines")
 }
 
-/// Initialize the host as a client would, and say the client is ready.
 async fn handshake(
     writer: &mut tokio::io::DuplexStream,
     lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,

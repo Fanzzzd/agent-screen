@@ -381,8 +381,6 @@ impl Queue {
         self.insert(owner, operation, reason, now, true, false, false, false)
     }
 
-    /// A repeat of request `id`: one more waiter, and never weaker
-    /// protection than the first ask had.
     fn retry(&mut self, id: RequestId, reason: String, ask_only: bool, each: bool, now: u64) {
         // Expire first: a retry at or after the idle deadline must not
         // make the old grant busy again.

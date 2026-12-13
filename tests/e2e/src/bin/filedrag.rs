@@ -21,91 +21,62 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, file_drag_apps, fixture, hid, instance, json,
-    locked, out, probe, run, sh_lenient, skip, sleep_ms, start_test_app,
+    Control, Value, allow_on_your_screen, check, cursor, e2e_main, e2e_println, file_drag_apps,
+    fixture, hid, json, locked, out, probe, run, sh_lenient, skip, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 
 const KEY: &str = "filedrag";
 const FILE: &str = "drop-me.txt";
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
-}
-
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn CGEventGetLocation(event: *mut std::ffi::c_void) -> Point;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
 }
 
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(object: *mut std::ffi::c_void);
-}
-
-fn cursor() -> Point {
-    // SAFETY: `CGEventCreate` with a null source returns an event we own (or null,
-    // which `CGEventGetLocation` reads as the origin); we release it once, after reading.
-    unsafe {
-        let event = CGEventCreate(std::ptr::null());
-        let at = CGEventGetLocation(event);
-        CFRelease(event);
-        at
-    }
-}
-
-/// Whether the left mouse button is held, as the HID system state reports it.
 fn left_button_down() -> bool {
-    // SAFETY: `CGEventSourceButtonState` takes two plain integers (state 0 is the
-    // combined session state, button 0 the left button) and reads no caller memory.
+    // SAFETY: `CGEventSourceButtonState` takes two plain integers (state 0 is the combined session state, button 0 the left button) and reads no caller memory.
     unsafe { CGEventSourceButtonState(0, 0) }
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip("the screen is locked, and this test moves the real pointer");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": KEY, "title": "File drag", "width": 1280, "height": 800 }),
-        )?;
-        let id = made["displayId"].clone();
-        let mut pids = Vec::new();
-        let pointer = cursor();
-        let front = probe(&["frontpid"])?;
-        let result = test(&control, &id, &mut pids);
-        for pid in pids {
-            std::process::Command::new("/bin/kill")
-                .arg(pid.to_string())
-                .status()
+    e2e_main(|| {
+        if locked() {
+            skip("the screen is locked, and this test moves the real pointer");
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": KEY, "title": "File drag", "width": 1280, "height": 800 }),
+            )?;
+            let id = made["displayId"].clone();
+            let mut pids = Vec::new();
+            let pointer = cursor();
+            let front = probe(&["frontpid"])?;
+            let result = test(&control, &id, &mut pids);
+            for pid in pids {
+                std::process::Command::new("/bin/kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .ok();
+            }
+            control
+                .call(
+                    "inputQueue",
+                    json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                )
                 .ok();
-        }
-        control
-            .call(
-                "inputQueue",
-                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-            )
-            .ok();
-        control
-            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-            .ok();
-        hid(&["warp", &pointer.x.to_string(), &pointer.y.to_string()]).ok();
-        if probe(&["frontpid"])? != front {
-            probe(&["activate", front.trim()])?;
-        }
-        result
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            hid(&["warp", &pointer.x.to_string(), &pointer.y.to_string()]).ok();
+            if probe(&["frontpid"])? != front {
+                probe(&["activate", front.trim()])?;
+            }
+            result
+        })
     })
 }
 
@@ -222,7 +193,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     let (asked, dragged) = answered(0, false, "input-queue-decline", &|| Ok(()))?;
     sleep_ms(500);
     let (src, dst) = (title(&source)?, title(&drop)?);
-    agent_screen_tests::e2e_println!("     background: {src:?} {dst:?} {dragged:?}");
+    e2e_println!("     background: {src:?} {dst:?} {dragged:?}");
     check(
         "a drag between two apps' windows asks for the user's pointer, and declined sends nothing",
         asked["waiting"] == 1
@@ -302,7 +273,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| out().join("Electron.app"));
     if !electron.exists() {
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "skip the web page drop: no Electron.app; copy one to target/e2e or set E2E_ELECTRON"
         );
         return Ok(());
@@ -426,7 +397,7 @@ fn web_drop(
             .and_then(|w| w.iter().find(|w| w["windowId"] == *source).cloned())
             .map(|w| w["title"].as_str().unwrap_or_default().to_string())
             .unwrap_or_default();
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     web page: {} ({} dragover events over {} ms before the drop)",
         page["title"].as_str().unwrap_or_default(),
         harness_seen(&page, "over"),

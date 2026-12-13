@@ -139,7 +139,6 @@ pub(super) fn execute_direct_element(
     }
 }
 
-/// Why an element action was called off by a guard.
 fn aborted() -> Outcome {
     if real_input::touched() {
         Outcome::Stopped("the user took the mouse or keyboard back")
@@ -148,8 +147,6 @@ fn aborted() -> Outcome {
     }
 }
 
-/// The outcome of an Accessibility action that may have been called off:
-/// `None` when a guard stopped it, else whether the element took it.
 fn settled(
     result: Option<bool>,
     aborted: impl FnOnce() -> Outcome,
@@ -162,7 +159,6 @@ fn settled(
     }
 }
 
-/// What a click on an element must still match: its window, on its display.
 struct Guard<'a> {
     display: DisplayId,
     area: Rect,
@@ -173,8 +169,6 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
-    /// Click the element where it is now, for an element that didn't take
-    /// the Accessibility action.
     fn click_element(&self, element: &ax::Element, button: real_click::Button) -> Outcome {
         let Self {
             display,

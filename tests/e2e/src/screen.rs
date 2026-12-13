@@ -1,3 +1,4 @@
+use crate::LockExt as _;
 use crate::{
     Rect, check, command, debug_app, env_is, hide_sign, out, probe, root, script_name, sh,
     sleep_ms, tool,
@@ -32,10 +33,7 @@ pub fn allow_on_your_screen(owner: &str, ms: u64, why: &str) {
     let from = SIGHTING_SINCE.get().map_or(0, |since| {
         i64::try_from(since.elapsed().as_millis()).unwrap_or(i64::MAX)
     });
-    ALLOWED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((owner.to_string(), ms, from));
+    ALLOWED.locked().push((owner.to_string(), ms, from));
 }
 
 /// A window of the test's that showed on the user's screen.
@@ -127,9 +125,7 @@ pub(crate) fn start_sighting() {
     });
     match started {
         Ok(child) => {
-            *SIGHTING
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
+            *SIGHTING.locked() = Some(child);
         }
         Err(e) => crate::e2e_println!("not watching your screen: {e:#}"),
     }
@@ -169,11 +165,7 @@ fn judge_sightings<'a>(
 /// Stop watching and check that nothing the test started showed on the
 /// user's screen, past what the script allowed. False when something did.
 pub(crate) fn finish_sighting() -> bool {
-    let Some(mut child) = SIGHTING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    else {
+    let Some(mut child) = SIGHTING.locked().take() else {
         return true;
     };
     drop(child.stdin.take());
@@ -186,10 +178,7 @@ pub(crate) fn finish_sighting() -> bool {
         text.as_bytes(),
     )
     .ok();
-    let allowed = ALLOWED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let allowed = ALLOWED.locked().clone();
     let seen: Vec<Sighting> = text
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())

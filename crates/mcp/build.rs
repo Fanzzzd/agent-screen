@@ -2,7 +2,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Emits one `cargo:` directive. Cargo reads build-script directives from stdout.
 fn directive(text: std::fmt::Arguments<'_>) {
     let mut out = std::io::stdout().lock();
     // A closed stdout means cargo is gone; there is nobody left to tell.

@@ -322,8 +322,6 @@ pub(crate) fn label(core: &Core, id: DisplayId) -> String {
 }
 
 impl Peek {
-    /// A live tile for each display in `ids`, remembering how each looked
-    /// for its farewell.
     fn live_tiles(
         &mut self,
         ids: &[DisplayId],
@@ -381,8 +379,6 @@ impl Peek {
         tiles
     }
 
-    /// The tiles of displays that just left, as they last looked, put back
-    /// where they were.
     fn add_leaving_tiles(&self, tiles: &mut Vec<gpui::AnyElement>, theme: &Theme) {
         for (id, index) in &self.leaving {
             // As it last looked, deaf to clicks: its display is gone.
@@ -424,7 +420,6 @@ impl Peek {
         }
     }
 
-    /// The tiles for displays being made.
     fn pending_tiles(&self, theme: &Theme) -> Vec<gpui::AnyElement> {
         let mut tiles = Vec::new();
         for index in 0..self.pending {

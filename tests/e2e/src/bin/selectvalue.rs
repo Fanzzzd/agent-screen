@@ -45,7 +45,6 @@ fn main() -> ExitCode {
     })
 }
 
-/// The browser window under test, with the calls the checks share.
 struct Page<'a> {
     control: &'a Control,
     id: u64,
@@ -61,10 +60,6 @@ impl Page<'_> {
         self.control.call(method, params)
     }
 
-    /// A browser's open menus are windows at the pop-up menu level.
-    /// Counting one also closes it at once through accessibility, as
-    /// the user's click would: an open menu holds the user's keyboard,
-    /// and a regression must not leave it so while the script fails.
     fn menus(&self) -> usize {
         let open: Vec<Value> = probe(&["windows", &self.pid.to_string()])
             .unwrap_or_default()
@@ -80,7 +75,6 @@ impl Page<'_> {
         open.len()
     }
 
-    /// The element number of the popup button named `name`.
     fn framed(&self, name: &str) -> Result<i64> {
         let tree = self.call("windowState", json!({}))?["tree"]
             .as_str()
@@ -112,7 +106,6 @@ impl Page<'_> {
             .to_string())
     }
 
-    /// The page's title once it shows `city`.
     fn shows(&self, city: &str) -> Result<String> {
         let mut shown = String::new();
         for _ in 0..20 {
@@ -141,7 +134,6 @@ impl Page<'_> {
         Ok(result)
     }
 
-    /// Titles with a space, a repeated key and CJK are chosen in one change; a missing one fails.
     fn check_choices(&self) -> Result<()> {
         let mut changes = 0;
         for city in ["New York", "11", "東京", "1", "Newark"] {
@@ -183,12 +175,6 @@ impl Page<'_> {
         Ok(())
     }
 
-    /// The selects in the other site's frame are out of the pipe's
-    /// reach: `set_value` types the title into the closed select, as
-    /// type-ahead, with no menu (#219). A title with a space is refused
-    /// before any key, since a space opens the menu. The country's
-    /// change handler focuses the zip field, which stops the keys, so
-    /// the field stays empty.
     fn check_frame_select(&self) -> Result<()> {
         let before = self.title()?;
         let spaced = self.in_frame("Town", "United States")?;

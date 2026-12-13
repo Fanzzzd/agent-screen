@@ -129,8 +129,7 @@ fn pipe() -> std::io::Result<(RawFd, RawFd)> {
         return Err(std::io::Error::last_os_error());
     }
     for fd in fds {
-        // SAFETY: `fd` is a descriptor just returned by `pipe`; `F_SETFD`
-        // takes the flags by value.
+        // SAFETY: `fd` is a descriptor just returned by `pipe`; `F_SETFD` takes the flags by value.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     Ok((fds[0], fds[1]))
@@ -186,8 +185,7 @@ pub(crate) fn spawn(
     let from_app = match pipe() {
         Ok(p) => p,
         Err(e) => {
-            // SAFETY: both descriptors came from `pipe` above and are not
-            // used again.
+            // SAFETY: both descriptors came from `pipe` above and are not used again.
             unsafe {
                 libc::close(to_app.0);
                 libc::close(to_app.1);
@@ -198,12 +196,10 @@ pub(crate) fn spawn(
     let null = c"/dev/null";
     let root = c"/";
     let mut pid: libc::pid_t = 0;
-    // SAFETY: `actions` and `attrs` are valid locals initialised before use and
-    // destroyed once after `posix_spawn`; every path string is a NUL-terminated
-    // C string, and `argv_ptrs` and `envp_ptrs` are NULL-terminated arrays of
-    // pointers into `argv` and `envp`, all outliving the call. The descriptors
-    // duped into the child are valid, and the parent's child-side ends are
-    // closed exactly once here.
+    // SAFETY: `actions` and `attrs` are valid locals initialised before use and destroyed once after `posix_spawn`;
+    // every path string is a NUL-terminated C string, and `argv_ptrs` and `envp_ptrs` are NULL-terminated arrays of
+    // pointers into `argv` and `envp`, all outliving the call. The descriptors duped into the child are valid, and the
+    // parent's child-side ends are closed exactly once here.
     let result = unsafe {
         let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
         let mut attrs: libc::posix_spawnattr_t = std::ptr::null_mut();
@@ -265,19 +261,16 @@ pub(crate) fn spawn(
         r
     };
     if result != 0 {
-        // SAFETY: the parent's ends of both pipes are valid and not used
-        // again.
+        // SAFETY: the parent's ends of both pipes are valid and not used again.
         unsafe {
             libc::close(to_app.1);
             libc::close(from_app.0);
         }
         return Err(std::io::Error::from_raw_os_error(result));
     }
-    // SAFETY: `to_app.1` is the parent's open write end of a pipe made here,
-    // and this `File` becomes its only owner.
+    // SAFETY: `to_app.1` is the parent's open write end of a pipe made here, and this `File` becomes its only owner.
     let writer = unsafe { std::fs::File::from_raw_fd(to_app.1) };
-    // SAFETY: `from_app.0` is the parent's open read end of a pipe made here,
-    // and this `File` becomes its only owner.
+    // SAFETY: `from_app.0` is the parent's open read end of a pipe made here, and this `File` becomes its only owner.
     let reader = unsafe { std::fs::File::from_raw_fd(from_app.0) };
     channel::attach(pid, writer, reader)?;
     log::info!("devtools: started pid {pid} with a pipe");

@@ -19,12 +19,10 @@ pub(crate) const PREVIEWS: [&str; 8] = [
     "displays-fix",
 ];
 
-/// A made-up display UUID, from its id.
 fn uuid(id: DisplayId) -> String {
     format!("00000000-0000-0000-0000-{id:012X}")
 }
 
-/// One made-up display.
 fn online(id: DisplayId, class: Class, bounds: Rect, name: &str) -> Online {
     Online {
         id,

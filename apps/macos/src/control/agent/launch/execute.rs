@@ -1,6 +1,7 @@
 //! Starts or finds the target process and arms its window catch.
 
 use super::{LaunchAttempt, Start};
+use agent_screen_model::sync::LockExt as _;
 
 use super::open_window::open_window;
 use super::running::{note_launching, spawn_piped_browser, unclaim_and_already_running};
@@ -222,8 +223,6 @@ struct Surroundings {
     running: Option<i32>,
 }
 
-/// The windows, instances and display a launch starts from. A reopen whose
-/// process quit meanwhile ends here, as a launch of nothing.
 async fn before_launch(
     core: &Entity<Core>,
     id: DisplayId,
@@ -327,7 +326,6 @@ async fn windows_before(
     (before, all_before)
 }
 
-/// Starts accessibility observers on a launching app's windows.
 struct Catcher {
     id: DisplayId,
     screen: Option<String>,
@@ -346,14 +344,12 @@ impl Catcher {
     }
 }
 
-/// How a search for the launched process ended.
 enum Found {
     Pid(i32),
     /// The launch is answered already: the app was running and quit.
     Done(Box<Launched>),
 }
 
-/// The search for the process a launch started.
 struct PidSearch<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -440,9 +436,6 @@ impl PidSearch<'_> {
     }
 }
 
-/// Two sessions launching an app at once both see it start; it's the
-/// first one's. The agents' instance is every session's: no display holds
-/// it, keeps a catch on it, or hands it to the session's next display.
 fn claim_cold_start(
     core: &Entity<Core>,
     id: DisplayId,
@@ -465,7 +458,6 @@ fn claim_cold_start(
     }
 }
 
-/// A starting app's windows, caught as they open.
 struct Catching<'a> {
     catcher: &'a Catcher,
     process_origin: &'a ProcessOrigin,
@@ -478,8 +470,6 @@ struct Catching<'a> {
 }
 
 impl Catching<'_> {
-    /// A starting app takes accessibility observers only once it has set
-    /// up; until then, try again, and move any window that beats it.
     async fn run(
         &self,
         mut catch: Option<crate::mac::catch::Catch>,
@@ -526,7 +516,6 @@ impl Catching<'_> {
     }
 }
 
-/// Shows a browser that started hidden once its windows sit on the display.
 async fn show_on_display(pid: i32, bounds: crate::model::Rect, cx: &mut AsyncApp) {
     for _ in 0..150 {
         // Browsers show themselves as they start, which draws their
@@ -549,21 +538,14 @@ async fn show_on_display(pid: i32, bounds: crate::model::Rect, cx: &mut AsyncApp
     off(cx, move || app::unhide(pid)).await;
 }
 
-/// The pids of the app's running processes, polled off the main thread.
 fn pid_poller(
     path: &std::path::Path,
     only: Option<i32>,
 ) -> impl Fn() -> Vec<i32> + Clone + Send + 'static {
     let watch = std::sync::Arc::new(std::sync::Mutex::new(app::ProcessWatch::new(path, only)));
-    move || {
-        watch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .poll_running_pids()
-    }
+    move || watch.locked().poll_running_pids()
 }
 
-/// What the start of a launch decided and holds until it returns.
 struct Opened {
     document: Option<std::path::PathBuf>,
     requested_at: Instant,
@@ -576,7 +558,6 @@ struct Opened {
     _front_guard: Option<crate::mac::launch_front::Guard>,
 }
 
-/// The inputs of a launch's start.
 struct Beginning<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -592,8 +573,6 @@ struct Beginning<'a> {
 }
 
 impl Beginning<'_> {
-    /// Starts the app, or asks the running one to open: through the
-    /// agents' DevTools pipe, or `open`.
     async fn begin(self, cx: &mut AsyncApp) -> Result<Opened, ControlError> {
         let Self {
             core,

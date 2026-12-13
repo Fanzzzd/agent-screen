@@ -18,22 +18,19 @@
 //! pointer, after the sign's countdown. Field sits minimized in your Dock
 //! for a few seconds, and the menu takes the keyboard while it shows.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, check, debug_pid, field_app, hid, instance, json, out, run, sh, sh_lenient,
-    sign_step, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, McpClient, check, debug_pid, e2e_println, field_app, hid, json, open_field_bg, out,
+    read_field_file as read, run_e2e, sh, sh_lenient, sign_step, sleep_ms, start_test_app,
+    stop_test_app, tool,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         field_app()?;
         let mut pid = None;
@@ -200,7 +197,7 @@ fn open(control: &Control) -> Result<Value> {
         bail!("no Give button in the Viewer: {viewer}");
     };
     let (x, y) = (fx + gx + gw / 2.0, fy + gy + gh / 2.0);
-    agent_screen_tests::e2e_println!("     real click on Give at ({x}, {y})");
+    e2e_println!("     real click on Give at ({x}, {y})");
     hid(&["click", &x.to_string(), &y.to_string()])?;
     wait_menu(control, |m| m["open"] == true && m["loading"] == false)
 }
@@ -237,47 +234,15 @@ fn start_field(title: &str) -> Result<(u64, PathBuf)> {
     for ext in ["txt.away", "txt.awayframe"] {
         std::fs::remove_file(state.with_extension(ext)).ok();
     }
-    let mut args: Vec<String> = ["-n", "-g", "-j"].map(String::from).to_vec();
-    for e in [
-        "FIELD_AWAY=minimize".to_string(),
-        format!("FIELD_TITLE={title}"),
-        format!("FIELD_OUT={}", state.display()),
-        "FIELD_LIFETIME_MS=60000".into(),
-    ] {
-        args.push("--env".into());
-        args.push(e);
-    }
-    args.push(out().join("Field.app").display().to_string());
-    args.push("--args".into());
-    args.push(marker.clone());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    sh("/usr/bin/open", &refs)?;
-    let pid = pid_of(&marker)?;
+    let pid = open_field_bg(
+        &[
+            "FIELD_AWAY=minimize".into(),
+            format!("FIELD_TITLE={title}"),
+            format!("FIELD_OUT={}", state.display()),
+            "FIELD_LIFETIME_MS=60000".into(),
+        ],
+        &marker,
+    )?;
     read(&state.with_extension("txt.away"))?;
     Ok((pid, state))
-}
-
-/// The pid of the Field started with `marker` among its arguments.
-fn pid_of(marker: &str) -> Result<u64> {
-    for _ in 0..50 {
-        let found = sh_lenient("/usr/bin/pgrep", &["-f", "--", marker]);
-        if let Some(pid) = found.lines().next().and_then(|l| l.trim().parse().ok()) {
-            return Ok(pid);
-        }
-        sleep_ms(100);
-    }
-    bail!("Field with {marker} didn't start")
-}
-
-/// What Field wrote to `file`, once it has, trimmed.
-fn read(file: &Path) -> Result<String> {
-    for _ in 0..50 {
-        if let Ok(text) = std::fs::read_to_string(file)
-            && !text.trim().is_empty()
-        {
-            return Ok(text.trim().to_string());
-        }
-        sleep_ms(100);
-    }
-    bail!("Field wrote no {}", file.display())
 }

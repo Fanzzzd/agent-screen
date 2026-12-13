@@ -60,9 +60,7 @@ pub(super) fn rgb_bitmap_context(
     error: &str,
 ) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGContext>, String> {
     let space = objc2_core_graphics::CGColorSpace::new_device_rgb().ok_or("no color space")?;
-    // SAFETY: a null data pointer asks CoreGraphics to allocate the bitmap
-    // itself, and `space` is a live color space for the call; the context
-    // retains it.
+    // SAFETY: a null data pointer asks CoreGraphics to allocate the bitmap itself, and `space` is a live color space for the call; the context retains it.
     unsafe {
         objc2_core_graphics::CGBitmapContextCreate(
             std::ptr::null_mut(),
@@ -86,10 +84,9 @@ pub(super) unsafe fn draw_and_encode(
 ) -> Result<Shot, String> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     let context = rgb_bitmap_context(width, height, 0, error)?;
-    // SAFETY: the caller guarantees `image` is a live CGImage for the call.
-    // `context` is a live bitmap context, which `CGContextDrawImage` and
-    // `CGBitmapContextCreateImage` accept, and the drawn image it makes is
-    // +1 owned by the `CFRetained` it comes in.
+    // SAFETY: the caller guarantees `image` is a live CGImage for the call. `context` is a live bitmap context, which
+    // `CGContextDrawImage` and `CGBitmapContextCreateImage` accept, and the drawn image it makes is +1 owned by the
+    // `CFRetained` it comes in.
     unsafe {
         CGContextDrawImage(
             objc2_core_foundation::CFRetained::as_ptr(&context)
@@ -128,8 +125,7 @@ pub(crate) fn encode_pixel_buffer(
     impl Drop for CfImage {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: `self.0` is a non-null +1 CGImage from
-                // `VTCreateCGImageFromCVPixelBuffer`, released only here.
+                // SAFETY: `self.0` is a non-null +1 CGImage from `VTCreateCGImageFromCVPixelBuffer`, released only here.
                 unsafe { CFRelease(self.0) };
             }
         }
@@ -141,8 +137,7 @@ pub(crate) fn encode_pixel_buffer(
         return Err("empty pixel buffer".into());
     }
     let mut raw_image: *mut c_void = std::ptr::null_mut();
-    // SAFETY: the buffer pointer is a live CVPixelBuffer for the call, null
-    // options are allowed, and `raw_image` is a valid out-pointer.
+    // SAFETY: the buffer pointer is a live CVPixelBuffer for the call, null options are allowed, and `raw_image` is a valid out-pointer.
     let status = unsafe {
         VTCreateCGImageFromCVPixelBuffer(
             buffer.as_concrete_TypeRef().cast(),
@@ -161,8 +156,7 @@ pub(crate) fn encode_pixel_buffer(
     }
     let dst_w = max_w;
     let dst_h = ((src_h * dst_w + (src_w / 2)) / src_w).max(1);
-    // SAFETY: `image.0` is the live, non-null CGImage that `image` owns until
-    // the end of this function.
+    // SAFETY: `image.0` is the live, non-null CGImage that `image` owns until the end of this function.
     unsafe { draw_and_encode(image.0, dst_w, dst_h, format, "could not draw scaled frame") }
 }
 
@@ -231,10 +225,9 @@ fn encode_raw(
                 &[Retained::into_super(Retained::into_super(NSNumber::new_f64(0.8))).into()],
             )
         });
-    // SAFETY: `data` and `kind` are live NSMutableData and NSString objects
-    // (toll-free bridged to CFMutableData and CFString) for the call; `image`
-    // is a live CGImage the caller owns; `destination` is checked non-null and
-    // released exactly once, after it is finalized.
+    // SAFETY: `data` and `kind` are live NSMutableData and NSString objects (toll-free bridged to CFMutableData and
+    // CFString) for the call; `image` is a live CGImage the caller owns; `destination` is checked non-null and released
+    // exactly once, after it is finalized.
     unsafe {
         let destination = CGImageDestinationCreateWithData(
             Retained::as_ptr(&data).cast(),

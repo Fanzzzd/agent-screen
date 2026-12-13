@@ -38,10 +38,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use agent_screen_tests::{
     Control, McpClient, allow_on_your_screen, check, debug_pid, field_app, instance, json, now_ms,
-    out, put_back_autonomy, run, set_autonomy_file, sh, sh_lenient, sleep_ms, start_test_app,
-    stop_test_app, tool, windows_of,
+    open_field_bg, out, parse_fronts as fronts, put_back_autonomy, read_field_file as read, run,
+    set_autonomy_file, sh, sh_lenient, sleep_ms, start_test_app, stop_test_app, tool, windows_of,
+    within,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 /// How long Field may hold the front before Agent Screen hears of it.
 const LONGEST_MS: u128 = 300;
@@ -72,20 +73,6 @@ fn main() -> ExitCode {
 
 /// The apps that came to the front: (epoch ms, pid, name).
 type Fronts = Vec<(u128, i64, String)>;
-
-fn fronts(output: &str) -> Fronts {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, ' ');
-            Some((
-                parts.next()?.parse().ok()?,
-                parts.next()?.parse().ok()?,
-                parts.next().unwrap_or_default().to_string(),
-            ))
-        })
-        .collect()
-}
 
 fn listed(seen: &Fronts, began: u128) -> String {
     seen.iter()
@@ -381,53 +368,21 @@ fn start_field() -> Result<(u64, PathBuf)> {
     let out_file = out().join("inputfront.txt");
     let state = out_file.with_extension("txt.away");
     std::fs::remove_file(&state).ok();
-    let mut args: Vec<String> = ["-n", "-g", "-j"].map(String::from).to_vec();
-    for e in [
-        "FIELD_AWAY=close".to_string(),
-        "FIELD_NEW_WINDOW=activate".into(),
-        "FIELD_HUP=key".into(),
-        format!("FIELD_OUT={}", out_file.display()),
-        "FIELD_LIFETIME_MS=120000".into(),
-    ] {
-        args.push("--env".into());
-        args.push(e);
-    }
-    args.push(out().join("Field.app").display().to_string());
-    args.push("--args".into());
-    args.push(marker.clone());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    sh("/usr/bin/open", &refs)?;
-    for _ in 0..50 {
-        let found = sh_lenient("/usr/bin/pgrep", &["-f", "--", &marker]);
-        if let Some(pid) = found.lines().next().and_then(|l| l.trim().parse().ok()) {
-            read(&state)?;
-            return Ok((pid, state));
-        }
-        sleep_ms(100);
-    }
-    bail!("Field with {marker} didn't start")
+    let pid = open_field_bg(
+        &[
+            "FIELD_AWAY=close".into(),
+            "FIELD_NEW_WINDOW=activate".into(),
+            "FIELD_HUP=key".into(),
+            format!("FIELD_OUT={}", out_file.display()),
+            "FIELD_LIFETIME_MS=120000".into(),
+        ],
+        &marker,
+    )?;
+    read(&state)?;
+    Ok((pid, state))
 }
 
 /// Wait up to 5 s for Field's state to read `want`.
 fn wait_state(state: &Path, want: &str) -> bool {
-    for _ in 0..50 {
-        if read(state).is_ok_and(|s| s == want) {
-            return true;
-        }
-        sleep_ms(100);
-    }
-    false
-}
-
-/// What Field wrote to `file`, once it has, trimmed.
-fn read(file: &Path) -> Result<String> {
-    for _ in 0..50 {
-        if let Ok(text) = std::fs::read_to_string(file)
-            && !text.trim().is_empty()
-        {
-            return Ok(text.trim().to_string());
-        }
-        sleep_ms(100);
-    }
-    bail!("Field wrote no {}", file.display())
+    within(5, || read(state).is_ok_and(|s| s == want))
 }

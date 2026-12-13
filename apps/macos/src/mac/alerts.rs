@@ -8,11 +8,8 @@
 
 use super::cg;
 use crate::model::{DisplayId, Rect};
+use agent_screen_model::sync::LockExt as _;
 use std::collections::BTreeSet;
-
-fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// AeroSpace's closet displays online now.
 pub(crate) fn closets() -> Vec<DisplayId> {
@@ -47,7 +44,7 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
             continue;
         }
         let id = window.target.window_id;
-        let before = on_closet && lock(&FROM_CLOSET).contains(&id);
+        let before = on_closet && FROM_CLOSET.locked().contains(&id);
         if !agent_screen_model::alerts::sends_home(on_closet, before) {
             continue;
         }
@@ -69,7 +66,7 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
         );
         if super::ax::set_position(&element, at.0, at.1) {
             if on_closet {
-                lock(&FROM_CLOSET).insert(id);
+                FROM_CLOSET.locked().insert(id);
             }
             moved.push(format!("{} {}", window.owner_name, window.target.window_id));
         }

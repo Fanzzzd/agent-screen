@@ -5,6 +5,7 @@ use super::cg;
 use agent_screen_model::arrangement;
 use agent_screen_model::landing::Outcome;
 use agent_screen_model::model::{SerialBook, SerialSizes};
+use agent_screen_model::sync::LockExt as _;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -118,10 +119,7 @@ pub(crate) fn preload_serials() {
         .spawn(|| {
             // Read before taking the lock, so a lease meanwhile never waits.
             let read = load_sizes();
-            SIZES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .load(|| read);
+            SIZES.locked().load(|| read);
         });
     if let Err(error) = spawned {
         log::warn!("serials: no preload thread: {error}");
@@ -138,17 +136,12 @@ impl Serial {
     /// it can (`SerialSizes::serial_for`). The sizes are the instance's
     /// `serials` record.
     pub(crate) fn lease(first: u32, size: (u32, u32)) -> Self {
-        let mut taken = SERIALS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut taken = SERIALS.locked();
         // Only this instance writes its `serials`, so the copy in memory is
         // the record. The main thread leases, so the save never waits
         // here for the disk (`update_later`).
         let at = wall();
-        let serial = SIZES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lease(load_sizes, first, &taken, size, at);
+        let serial = SIZES.locked().lease(load_sizes, first, &taken, size, at);
         // Noted on the stored record, so a lease made while it couldn't be
         // read never writes over the stored history.
         crate::state::store().update_later(move |mut stored: SerialSizes| {
@@ -171,16 +164,12 @@ impl Serial {
 
 impl Drop for Serial {
     fn drop(&mut self) {
-        SERIALS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
+        SERIALS.locked().remove(&self.0);
     }
 }
 
-// SAFETY: made on a background thread and then only held, never messaged,
-// on the main thread, until released there; the handle's ObjC object is not
-// touched from two threads at once.
+// SAFETY: made on a background thread and then only held, never messaged, on the main thread, until released there; the
+// handle's ObjC object is not touched from two threads at once.
 unsafe impl Send for VirtualDisplay {}
 
 impl VirtualDisplay {
@@ -247,9 +236,7 @@ impl VirtualDisplay {
                     return Err(NotMade::OnUser { unit });
                 }
                 let display = twinned.pop().expect("just pushed");
-                let mut fillers = FILLERS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut fillers = FILLERS.locked();
                 for twinned in twinned {
                     if fillers.len() < MAX_FILLERS && !twins_ours(twinned.id) {
                         crate::lifecycle::note("kept", twinned.id, "filler");
@@ -297,11 +284,9 @@ impl VirtualDisplay {
 
     fn create_once(name: &str, width: u32, height: u32, serial: u32) -> Option<Self> {
         let (_, scale) = mode_settings();
-        // SAFETY: `CGVirtualDisplay` is a private CoreGraphics API; the
-        // selectors and argument types below (object, `u32`, `NSSize`, ...)
-        // are those of its descriptor class, which `class` looked up by name
-        // and returns None for when this macOS lacks it. Every object is
-        // retained by `Retained`, and the callback queue lives for the app.
+        // SAFETY: `CGVirtualDisplay` is a private CoreGraphics API; the selectors and argument types below (object,
+        // `u32`, `NSSize`, ...) are those of its descriptor class, which `class` looked up by name and returns None for
+        // when this macOS lacks it. Every object is retained by `Retained`, and the callback queue lives for the app.
         unsafe {
             let descriptor: Retained<AnyObject> =
                 msg_send![class("CGVirtualDisplayDescriptor")?, new];
@@ -350,7 +335,6 @@ impl VirtualDisplay {
     }
 }
 
-/// The largest size `create_display` gives, in points.
 const LARGEST: (u32, u32) = (2560, 1600);
 
 /// The serial queue virtual displays call back on.
@@ -361,9 +345,8 @@ fn callback_queue() -> &'static AnyObject {
         // Kept for the app's life.
         dispatch2::DispatchRetained::into_raw(queue).as_ptr() as usize
     });
-    // SAFETY: `queue` is the address of the dispatch queue created above,
-    // which is retained for the life of the app, and a dispatch queue is an
-    // ObjC object, so it is valid as `&AnyObject` for `'static`.
+    // SAFETY: `queue` is the address of the dispatch queue created above, which is retained for the life of the app,
+    // and a dispatch queue is an ObjC object, so it is valid as `&AnyObject` for `'static`.
     unsafe { &*(queue as *const AnyObject) }
 }
 
@@ -376,10 +359,9 @@ fn apply_mode(handle: &AnyObject, width: u32, height: u32) -> bool {
     else {
         return false;
     };
-    // SAFETY: the selectors and argument types are those of the private
-    // `CGVirtualDisplay` mode and settings classes, which were looked up by
-    // name above; `handle` is a live `CGVirtualDisplay`, and each object is
-    // retained by `Retained` across the calls.
+    // SAFETY: the selectors and argument types are those of the private `CGVirtualDisplay` mode and settings classes,
+    // which were looked up by name above; `handle` is a live `CGVirtualDisplay`, and each object is retained by
+    // `Retained` across the calls.
     unsafe {
         let mode: Retained<AnyObject> = msg_send![
             msg_send![mode_class, alloc],
@@ -436,12 +418,7 @@ pub(crate) async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send 
         // The caller dropped its receiver: nobody waits for the result.
         done.send(job()).ok();
     });
-    if worker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .send(job)
-        .is_err()
-    {
+    if worker.locked().send(job).is_err() {
         log::error!("display thread is gone; the job was dropped");
     }
     result.await.expect("display job panicked")
@@ -552,9 +529,7 @@ async fn create_parked_inner(
         if parked.is_err() {
             // A unit-twin retry can retain fillers before it returns its
             // usable target. Failed creation owns those handles too.
-            let mut fillers = FILLERS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut fillers = FILLERS.locked();
             let (kept, released): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
                 .into_iter()
                 .partition(|d| previous_fillers.contains(&d.id));

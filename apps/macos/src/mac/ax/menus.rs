@@ -85,8 +85,7 @@ pub(crate) fn press_menu_item_at(pids: &[i32], at: (f64, f64), allowed: impl Fn(
             return false;
         }
         let app = application(pid);
-        // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the
-        // value on it.
+        // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { app.set_messaging_timeout(0.15) };
         let Some(mut el) = element_at_in(&app, at) else {
             continue;
@@ -96,16 +95,14 @@ pub(crate) fn press_menu_item_at(pids: &[i32], at: (f64, f64), allowed: impl Fn(
             if !allowed() {
                 return false;
             }
-            // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores the
-            // value on it.
+            // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores the value on it.
             unsafe { el.set_messaging_timeout(0.15) };
             match menu_item_walk_step(string_attribute(&el, "AXRole").as_deref()) {
                 MenuWalkStep::Press => {
                     if !allowed() {
                         return false;
                     }
-                    // SAFETY: the action name is a live CFString and the element is live; a busy
-                    // or gone app only makes the request return an error.
+                    // SAFETY: the action name is a live CFString and the element is live; a busy or gone app only makes the request return an error.
                     if unsafe { el.perform_action(&CFString::from_static_str("AXPress")) }
                         == AXError::Success
                     {
@@ -176,8 +173,7 @@ pub(crate) fn cancel_menu_until(
         },
         |e| {
             arm(e)?;
-            // SAFETY: the retained hit and static action name are valid
-            // throughout the synchronous AX call.
+            // SAFETY: the retained hit and static action name are valid throughout the synchronous AX call.
             let answer = unsafe { e.perform_action(&CFString::from_static_str("AXCancel")) };
             (answer == AXError::Success).then_some(()).ok_or(answer)
         },
@@ -314,8 +310,7 @@ fn list_menu(
 pub(crate) fn menu_bar_path(item: &AXUIElement) -> Option<(i32, Vec<(usize, String)>)> {
     let pid = pid_of(item)?;
     let mut path = Vec::new();
-    // SAFETY: `item` is a live reference, so the pointer is non-null and valid; `retain` takes its
-    // own reference.
+    // SAFETY: `item` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
     let mut element: Element = unsafe { CFRetained::retain(NonNull::from(item)) };
     for _ in 0..8 {
         let role = string_attribute(&element, "AXRole")?;
@@ -586,8 +581,7 @@ fn format_shortcut(key: &str, mods: i64) -> Option<String> {
 /// folders and the Trash.
 pub(crate) fn dock_app_at(dock: i32, at: (f64, f64)) -> Option<String> {
     let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into
-    // it, and the coordinates are plain numbers.
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
     let error = unsafe {
         application(dock).copy_element_at_position(
             crate::num::to_f32(at.0),
@@ -599,8 +593,7 @@ pub(crate) fn dock_app_at(dock: i32, at: (f64, f64)) -> Option<String> {
         return None;
     }
     let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
-    // pointer, which the `CFRetained` now releases.
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
     let mut element = unsafe { CFRetained::from_raw(raw) };
     // The icon, or a part of it, such as its running indicator.
     for _ in 0..4 {
@@ -621,8 +614,7 @@ pub(crate) fn dock_app_at(dock: i32, at: (f64, f64)) -> Option<String> {
                 .flatten();
         }
         let parent = values[3].downcast_ref::<AXUIElement>()?;
-        // SAFETY: `parent` is a live reference, so the pointer is non-null and valid; `retain`
-        // takes its own reference.
+        // SAFETY: `parent` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
         element = unsafe { CFRetained::retain(NonNull::from(parent)) };
     }
     None

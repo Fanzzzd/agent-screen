@@ -40,9 +40,7 @@ pub struct PolicyHold {
 /// What the app and the OS do for `extend` and `release`: the seam tests
 /// replace.
 pub trait PolicySystem {
-    /// The policy now; None when `SkyLight` doesn't say.
     fn read(&mut self) -> Option<i32>;
-    /// Ask `SkyLight` to set the policy; whether it said it did.
     fn set(&mut self, policy: i32) -> bool;
     /// Store the record: written beside its file and renamed in, or the
     /// file removed for an empty record. Whether that worked.

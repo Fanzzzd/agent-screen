@@ -155,9 +155,8 @@ pub(crate) fn watch_display_changes() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = *SINCE;
-        // SAFETY: `display_changed` is an `extern "C"` function with the
-        // callback signature CoreGraphics expects and lives for the whole
-        // program; the null `user_info` is never read by it.
+        // SAFETY: `display_changed` is an `extern "C"` function with the callback signature CoreGraphics expects and
+        // lives for the whole program; the null `user_info` is never read by it.
         unsafe { CGDisplayRegisterReconfigurationCallback(display_changed, std::ptr::null_mut()) };
     });
 }
@@ -189,8 +188,7 @@ pub(crate) fn unit_number(id: DisplayId) -> u32 {
 pub(crate) fn unit_twin(id: DisplayId) -> Option<DisplayId> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
-    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a
-    // live `u32`; CoreGraphics writes at most 32 ids and the number written.
+    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 32 ids and the number written.
     unsafe { CGGetOnlineDisplayList(32, ids.as_mut_ptr(), &raw mut count) };
     let unit = CGDisplayUnitNumber(id);
     ids[..count as usize]
@@ -221,8 +219,7 @@ pub(crate) fn is_online(id: DisplayId) -> bool {
 pub(crate) fn online() -> Vec<DisplayId> {
     let mut ids = [0u32; 64];
     let mut count = 0u32;
-    // SAFETY: `ids` has room for the 64 ids passed as `max` and `count` is a
-    // live `u32`; CoreGraphics writes at most 64 ids and the number written.
+    // SAFETY: `ids` has room for the 64 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 64 ids and the number written.
     unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
     ids[..count as usize].to_vec()
 }
@@ -249,13 +246,10 @@ pub(crate) fn window_display_role(id: DisplayId) -> crate::model::DisplayRole {
 #[cfg(debug_assertions)]
 static DEBUG_USER_STAGE: std::sync::Mutex<Option<(DisplayId, u64)>> = std::sync::Mutex::new(None);
 
-/// The stand-in stage slot. It holds plain values, so a lock poisoned by a
-/// panic elsewhere is still safe to use.
 #[cfg(debug_assertions)]
 fn debug_user_stage_slot() -> std::sync::MutexGuard<'static, Option<(DisplayId, u64)>> {
-    DEBUG_USER_STAGE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    use agent_screen_model::sync::LockExt as _;
+    DEBUG_USER_STAGE.locked()
 }
 
 #[cfg(debug_assertions)]
@@ -334,8 +328,7 @@ pub(crate) fn users_awake() -> bool {
 pub(crate) fn active_displays() -> Vec<DisplayId> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
-    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a
-    // live `u32`; CoreGraphics writes at most 32 ids and the number written.
+    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 32 ids and the number written.
     unsafe { CGGetActiveDisplayList(32, ids.as_mut_ptr(), &raw mut count) };
     ids[..count as usize]
         .iter()
@@ -373,8 +366,7 @@ pub(crate) fn space_count(window: u32) -> i32 {
 /// window on a Space no display shows is on another Space.
 pub(crate) fn spaces(window: u32) -> (i32, i32) {
     let mut unshown = -1;
-    // SAFETY: `unshown` is a live `i32` the shim writes through for the
-    // duration of the call; `window` is a plain id.
+    // SAFETY: `unshown` is a live `i32` the shim writes through for the duration of the call; `window` is a plain id.
     let held = unsafe { SSWindowSpaces(window, &raw mut unshown) };
     (held, unshown)
 }
@@ -390,11 +382,8 @@ pub(crate) fn display_uuid(id: DisplayId) -> Option<String> {
     super::colorsync::uuid_of(id)
 }
 
-/// Fill `buffer` with the Spaces list; the bytes it needs in all, None when
-/// SkyLight can't say or there is nothing to list.
 fn display_spaces_into(buffer: &mut [std::ffi::c_char]) -> Option<usize> {
-    // SAFETY: `buffer` is writable for the `size` bytes passed, and the shim
-    // writes no more than that (it reports the size it needs instead).
+    // SAFETY: `buffer` is writable for the `size` bytes passed, and the shim writes no more than that (it reports the size it needs instead).
     let needed = unsafe { SSDisplaySpaces(buffer.as_mut_ptr(), buffer_len_i32(buffer.len())) };
     nonneg(needed).filter(|&n| n > 0)
 }
@@ -417,9 +406,8 @@ pub(crate) fn display_spaces() -> Option<Vec<agent_screen_model::spaces::Display
             return None;
         }
     }
-    // SAFETY: SkyLight NUL-terminates what it writes when `needed` fits the
-    // buffer, which both paths above checked; `buffer` is initialised and
-    // outlives the borrowed `text`.
+    // SAFETY: SkyLight NUL-terminates what it writes when `needed` fits the buffer, which both paths above checked;
+    // `buffer` is initialised and outlives the borrowed `text`.
     let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
     let mut out = Vec::new();
     for line in text.lines() {
@@ -448,11 +436,8 @@ pub(crate) fn display_spaces() -> Option<Vec<agent_screen_model::spaces::Display
     Some(out)
 }
 
-/// Fill `spaces` with the Spaces that hold `window`; how many it holds in
-/// all, None when SkyLight can't say.
 fn window_space_ids_into(window: u32, spaces: &mut [u64]) -> Option<usize> {
-    // SAFETY: `spaces` is writable for the `capacity` entries passed, and the
-    // shim writes no more than that (it reports the full count instead).
+    // SAFETY: `spaces` is writable for the `capacity` entries passed, and the shim writes no more than that (it reports the full count instead).
     let held =
         unsafe { SSWindowSpaceIDs(window, spaces.as_mut_ptr(), buffer_len_i32(spaces.len())) };
     nonneg(held)
@@ -493,17 +478,13 @@ unsafe extern "C" {
     fn CGSessionCopyCurrentDictionary() -> *mut AnyObject;
 }
 
-/// This login session's CoreGraphics dictionary, None when it has none.
 fn session_dictionary() -> Option<Retained<NSDictionary<NSString, AnyObject>>> {
-    // SAFETY: the call takes no arguments; "Copy" in the name means the
-    // caller owns the returned dictionary (+1), or gets null.
+    // SAFETY: the call takes no arguments; "Copy" in the name means the caller owns the returned dictionary (+1), or gets null.
     let raw = unsafe { CGSessionCopyCurrentDictionary() };
-    // SAFETY: `raw` is null or an owned CFDictionary, which is toll-free
-    // bridged with `NSDictionary`; `from_raw` takes over that +1 retain
-    // count and maps null to None.
+    // SAFETY: `raw` is null or an owned CFDictionary, which is toll-free bridged with `NSDictionary`; `from_raw` takes
+    // over that +1 retain count and maps null to None.
     let session = unsafe { Retained::from_raw(raw) }?;
-    // SAFETY: session dictionaries map CFString keys to CF property-list
-    // values, so the key and value types are `NSString` and `AnyObject`.
+    // SAFETY: session dictionaries map CFString keys to CF property-list values, so the key and value types are `NSString` and `AnyObject`.
     Some(unsafe { Retained::cast_unchecked(session) })
 }
 
@@ -557,14 +538,12 @@ unsafe extern "C" {
 /// Read a Darwin `notifyd` 64-bit state key without leaking a token.
 fn notify_state(name: &std::ffi::CStr) -> Option<u64> {
     let mut token: i32 = 0;
-    // SAFETY: `name` is a NUL-terminated C string that outlives the call and
-    // `token` is a live `i32` the call writes the new token into.
+    // SAFETY: `name` is a NUL-terminated C string that outlives the call and `token` is a live `i32` the call writes the new token into.
     if unsafe { notify_register_check(name.as_ptr(), &raw mut token) } != NOTIFY_STATUS_OK {
         return None;
     }
     let mut state: u64 = 0;
-    // SAFETY: `token` was just registered (the check above passed) and
-    // `state` is a live `u64` the call writes through.
+    // SAFETY: `token` was just registered (the check above passed) and `state` is a live `u64` the call writes through.
     let status = unsafe { notify_get_state(token, &raw mut state) };
     // Best effort: the token is ours and a failed cancel only leaks it.
     notify_cancel(token);

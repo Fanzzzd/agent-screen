@@ -53,7 +53,6 @@ fn main() -> ExitCode {
     })
 }
 
-/// The collapse's surfaces, the Takeover and the Done Signal, driven through `debugShow` and friends.
 struct Rig<'a> {
     control: &'a Control,
     client: &'a McpClient,
@@ -61,7 +60,6 @@ struct Rig<'a> {
     display_id: u64,
 }
 
-/// Poll `want` for up to 2 s.
 fn until(want: &dyn Fn() -> Result<bool>) -> Result<bool> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -101,8 +99,6 @@ impl Rig<'_> {
         Ok(self.control.call("debugCard", json!({}))?["resumed"].clone())
     }
 
-    /// A card under the menu bar icon: the app's 320-pt-wide window. The
-    /// Help Card when the Resumed card doesn't show.
     fn card(&self) -> Option<Frame> {
         card_of(self.pid, 320.0)
     }
@@ -144,7 +140,6 @@ impl Rig<'_> {
         )
     }
 
-    /// Collapse shows the card at once; Let Continue hands back and the agent's wait returns.
     fn check_collapse_hands_back(&self) -> Result<()> {
         // 1. Collapse shows the card at once; Let … Continue hands back, and
         //    the agent's wait returns. Input just before keeps the Done Signal
@@ -172,7 +167,6 @@ impl Rig<'_> {
         Ok(())
     }
 
-    /// Reopening the Viewer withdraws the card; Keep Control keeps the Takeover.
     fn check_keep_control(&self) -> Result<()> {
         // 2. Reopening the Viewer withdraws the card. Keep Control keeps the
         //    Takeover; another collapse asks nothing until fresh input.
@@ -221,7 +215,6 @@ impl Rig<'_> {
         Ok(())
     }
 
-    /// While the card is up, the agent hears the collapse and resumes on it.
     fn check_resume_on_collapse(&self) -> Result<()> {
         // 3. While the card is up, the agent hears the collapse and resumes on
         //    it: the card goes and the Resumed card shows.
@@ -266,7 +259,6 @@ impl Rig<'_> {
         Ok(())
     }
 
-    /// The idle path wakes `request_help`; a resume during a press is refused.
     fn check_idle_path(&self) -> Result<()> {
         // 4. The idle path: request_help's wait hears it, with no card; a
         //    resume while the user holds a press is refused and asks nothing.

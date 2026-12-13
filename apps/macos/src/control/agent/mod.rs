@@ -228,7 +228,6 @@ pub(crate) async fn handle(
     reply
 }
 
-/// Notes a call in the session it names, and rebinds the connection to it.
 fn begin_session_call(
     core: &Entity<Core>,
     connection: u64,
@@ -254,13 +253,6 @@ fn begin_session_call(
     })
 }
 
-/// The session's next input on the display is over: once it ran, the
-/// grant its real click's pop-up held open ends, and the user's front
-/// app comes back. Typing keeps it, and so do Return, Escape and Tab
-/// while a pop-up of the app is still open after them. One that was
-/// refused, or waits, sent nothing, and the hold goes on
-/// (`Queue::next_input`). Run or cut short, it may have closed the
-/// pop-up itself.
 async fn end_popup_hold(
     core: &Entity<Core>,
     request: u64,
@@ -307,8 +299,6 @@ async fn end_popup_hold(
     }
 }
 
-/// What a call said about its window turn, and what it did, for
-/// `note_turn_after`.
 struct TurnAfter<'a> {
     method: &'a str,
     shown: Option<DisplayId>,
@@ -320,9 +310,6 @@ struct TurnAfter<'a> {
     turn_call: bool,
 }
 
-/// The turn, purpose and yield promise take effect as the call ends: for
-/// the window it names, or every window on the display for computer's
-/// calls. Then the turns the display's windows are in go into the reply.
 async fn note_turn_after(
     core: &Entity<Core>,
     after: TurnAfter<'_>,
@@ -381,8 +368,6 @@ async fn note_turn_after(
     }
 }
 
-/// What an input needs settled before it runs on the display it names: a
-/// closing menu, the pop-up it is aimed at, the pop-up watches it ends.
 async fn before_input(
     core: &Entity<Core>,
     id: DisplayId,

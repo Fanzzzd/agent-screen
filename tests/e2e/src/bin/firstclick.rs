@@ -12,8 +12,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, fixture, json, out, quit_profile, run, running_headed, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, e2e_println, fixture, json, out, quit_profile, run, running_headed, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -63,7 +63,7 @@ fn test() -> Result<()> {
         "launchApp",
         json!({ "sessionKey": KEY, "displayId": id, "app": "Google Chrome", "open": page }),
     )?;
-    agent_screen_tests::e2e_println!(
+    e2e_println!(
         "     launch_app answered {}",
         opened.to_string().chars().take(300).collect::<String>()
     );
@@ -94,7 +94,7 @@ fn test() -> Result<()> {
             json!({ "sessionKey": KEY, "displayId": id, "x": submit.0, "y": submit.1 }),
         )?;
         sleep_ms(700);
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "     a second click runs it: {}",
             state()?.contains("Enter a valid email address.")
         );

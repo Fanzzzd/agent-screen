@@ -1,5 +1,6 @@
 use super::{MenuAction, Native, keep, main_async, send};
 use crate::i18n::t;
+use agent_screen_model::sync::LockExt as _;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -106,13 +107,11 @@ impl StatusIcon {
         // Back where the user last saw it, before AppKit places it.
         let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
         if let Some(shown) = defaults.objectForKey(&NSString::from_str(ICON_PLACE_SHOWN)) {
-            // SAFETY: `shown` was read from `NSUserDefaults`, so it is a property-list object it
-            // can store again, and the key is a live `NSString`.
+            // SAFETY: `shown` was read from `NSUserDefaults`, so it is a property-list object it can store again, and the key is a live `NSString`.
             unsafe { defaults.setObject_forKey(Some(&shown), &NSString::from_str(ICON_PLACE)) };
         }
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(-2.0); // NSSquareStatusItemLength
-        // SAFETY: `alloc` returns a fresh uninitialised `IconTarget`, and `init` takes no
-        // arguments and hands back the initialised object.
+        // SAFETY: `alloc` returns a fresh uninitialised `IconTarget`, and `init` takes no arguments and hands back the initialised object.
         let target: Retained<IconTarget> = unsafe { msg_send![IconTarget::alloc(mtm), init] };
         if let Some(button) = item.button(mtm) {
             // SAFETY: `target` is a live `IconTarget` that implements `clicked:`, and
@@ -125,8 +124,7 @@ impl StatusIcon {
             let options = NSTrackingAreaOptions::MouseEnteredAndExited
                 | NSTrackingAreaOptions::ActiveAlways
                 | NSTrackingAreaOptions::InVisibleRect;
-            // SAFETY: `alloc` gives a fresh uninitialised `NSTrackingArea`, `target` is a live
-            // owner, and the rect, options and nil `userInfo` are valid.
+            // SAFETY: `alloc` gives a fresh uninitialised `NSTrackingArea`, `target` is a live owner, and the rect, options and nil `userInfo` are valid.
             let area = unsafe {
                 NSTrackingArea::initWithRect_options_owner_userInfo(
                     <NSTrackingArea as objc2::AnyThread>::alloc(),
@@ -300,16 +298,14 @@ impl StatusIcon {
         if badge_count > 0 {
             button.setTitle(&NSString::from_str(&format!(" {badge_count}")));
             // 7 is NSCellImagePosition::NSImageLeading.
-            // SAFETY: `setImagePosition:` takes an `NSCellImagePosition` integer and returns
-            // nothing; this value is one of its cases.
+            // SAFETY: `setImagePosition:` takes an `NSCellImagePosition` integer and returns nothing; this value is one of its cases.
             unsafe {
                 let _: () = msg_send![&button, setImagePosition: 7usize];
             }
         } else {
             button.setTitle(&NSString::from_str(""));
             // 1 is NSCellImagePosition::NSImageOnly.
-            // SAFETY: `setImagePosition:` takes an `NSCellImagePosition` integer and returns
-            // nothing; this value is one of its cases.
+            // SAFETY: `setImagePosition:` takes an `NSCellImagePosition` integer and returns nothing; this value is one of its cases.
             unsafe {
                 let _: () = msg_send![&button, setImagePosition: 1usize];
             }
@@ -343,8 +339,7 @@ impl StatusIcon {
             item.setMenu(Some(&menu));
             if let Some(button) = item.button(mtm) {
                 let _menu = crate::mac::hang::Modal::open();
-                // SAFETY: `button` is the live status bar button, got on the main thread through
-                // `item.button(mtm)`; a nil sender is allowed.
+                // SAFETY: `button` is the live status bar button, got on the main thread through `item.button(mtm)`; a nil sender is allowed.
                 unsafe { button.performClick(None) };
             }
             item.setMenu(None);
@@ -372,8 +367,7 @@ define_class!(
 impl MenuTarget {
     fn new(action: MenuAction, mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(action);
-        // SAFETY: `this` is freshly allocated with its ivars set, as `init` requires, and `init`
-        // takes no arguments.
+        // SAFETY: `this` is freshly allocated with its ivars set, as `init` requires, and `init` takes no arguments.
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -392,8 +386,7 @@ impl Menu {
     }
 
     fn item(&self, title: &str) -> Retained<NSMenuItem> {
-        // SAFETY: `alloc` gives a fresh uninitialised `NSMenuItem`, the title and key equivalent
-        // are live `NSString`s, and a nil action is allowed.
+        // SAFETY: `alloc` gives a fresh uninitialised `NSMenuItem`, the title and key equivalent are live `NSString`s, and a nil action is allowed.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(self.mtm),
@@ -410,8 +403,7 @@ impl Menu {
     pub(crate) fn action(&self, title: &str, action: MenuAction) -> Retained<NSMenuItem> {
         let item = self.item(title);
         let target = MenuTarget::new(action, self.mtm);
-        // SAFETY: `target` is a live `MenuTarget` that implements `chosen:`, and the item's
-        // represented object keeps it alive as long as the item.
+        // SAFETY: `target` is a live `MenuTarget` that implements `chosen:`, and the item's represented object keeps it alive as long as the item.
         unsafe {
             item.setTarget(Some(&target));
             item.setAction(Some(sel!(chosen:)));
@@ -473,8 +465,7 @@ pub(crate) fn set_app_icon(item: &NSMenuItem, pid: i32) {
         return;
     };
     let Some(icon) = app.icon() else { return };
-    // SAFETY: `copy` takes no arguments and returns an owned copy of the `NSImage`, which conforms
-    // to `NSCopying`.
+    // SAFETY: `copy` takes no arguments and returns an owned copy of the `NSImage`, which conforms to `NSCopying`.
     let icon: Retained<NSImage> = unsafe { msg_send![&icon, copy] };
     icon.setSize(NSSize::new(16.0, 16.0));
     item.setImage(Some(&icon));
@@ -490,12 +481,10 @@ pub(crate) fn app_icon_png(pid: i32, points: f64) -> Option<Vec<u8>> {
     let icon = app.icon()?;
     let side = points * 2.0;
     let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side, side));
-    // SAFETY: `rect` is a live local the call may update; the graphics context and hints are nil,
-    // which it accepts.
+    // SAFETY: `rect` is a live local the call may update; the graphics context and hints are nil, which it accepts.
     let image = unsafe { icon.CGImageForProposedRect_context_hints(&raw mut rect, None, None) }?;
     let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
-    // SAFETY: `rep` is a live bitmap representation, `PNG` is a file type it supports, and the
-    // properties dictionary is empty and live.
+    // SAFETY: `rep` is a live bitmap representation, `PNG` is a file type it supports, and the properties dictionary is empty and live.
     let png = unsafe {
         rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }?;
@@ -511,9 +500,7 @@ static MENU_BARS: std::sync::Mutex<Vec<(u32, f64)>> = std::sync::Mutex::new(Vec:
 /// Without a measurement (off the main thread, or no such screen) it's the
 /// standard 24 pt and nothing is kept.
 fn cached_menu_bar(display: u32, measure: impl FnOnce() -> Option<f64>) -> f64 {
-    let mut bars = MENU_BARS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut bars = MENU_BARS.locked();
     if let Some(&(_, height)) = bars.iter().find(|(id, _)| *id == display) {
         return height;
     }
@@ -528,10 +515,7 @@ fn cached_menu_bar(display: u32, measure: impl FnOnce() -> Option<f64>) -> f64 {
 
 /// Measure again after the screens change.
 pub(crate) fn forget_menu_bars() {
-    MENU_BARS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear();
+    MENU_BARS.locked().clear();
 }
 
 /// Height of the menu bar on a display, in points.

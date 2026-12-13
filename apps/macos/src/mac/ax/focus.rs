@@ -21,14 +21,12 @@ impl<F: FnMut()> Drop for ResetOnDrop<F> {
 }
 
 fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Option<u32> {
-    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the
-    // value on it.
+    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { element.set_messaging_timeout(timeout) };
     // `element` may be one the caller stores (a numbered element): put its
     // timeout back to the system default (0.0) on every way out.
     let _reset = ResetOnDrop(|| {
-        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores
-        // the value on it.
+        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { element.set_messaging_timeout(0.0) };
     });
     if let Some(id) = window_id(element) {
@@ -37,8 +35,7 @@ fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Opti
     let mut parent = element_attribute(element, "AXParent");
     for _ in 0..16 {
         let Some(p) = parent else { break };
-        // SAFETY: `p` is a live AX element, and setting its messaging timeout only stores the
-        // value on it.
+        // SAFETY: `p` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { p.set_messaging_timeout(timeout) };
         if let Some(id) = window_id(&p) {
             return Some(id);
@@ -46,8 +43,7 @@ fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Opti
         parent = element_attribute(&p, "AXParent");
     }
     if let Some(w) = element_attribute(element, "AXWindow") {
-        // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the
-        // value on it.
+        // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { w.set_messaging_timeout(timeout) };
         return window_id(&w);
     }
@@ -84,12 +80,10 @@ pub(super) fn strict_enclosing_window_id_walk<T>(
 
 pub(super) fn strict_enclosing_window_id(element: &Element) -> Option<u32> {
     const TIMEOUT: f32 = 0.1;
-    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the
-    // value on it.
+    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { element.set_messaging_timeout(TIMEOUT) };
     let _reset = ResetOnDrop(|| {
-        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores
-        // the value on it.
+        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { element.set_messaging_timeout(0.0) };
     });
     let mut is_root = true;
@@ -97,8 +91,7 @@ pub(super) fn strict_enclosing_window_id(element: &Element) -> Option<u32> {
         element.clone(),
         |el| {
             if !is_root {
-                // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores
-                // the value on it.
+                // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores the value on it.
                 unsafe { el.set_messaging_timeout(TIMEOUT) };
             }
             is_root = false;
@@ -119,8 +112,7 @@ pub(crate) fn focused_window_id(pid: i32) -> Option<u32> {
 /// (`Ok(None)`) from a read that failed, as when it timed out (`Err`).
 pub(crate) fn read_focused_window_id(pid: i32) -> Result<Option<u32>, AXError> {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.1) };
     Ok(try_element_attribute(&app, "AXFocusedWindow")?.and_then(|w| window_id(&w)))
 }
@@ -139,8 +131,7 @@ pub(crate) fn is_secure_field(element: &AXUIElement) -> bool {
 /// Input, so keyboard steps on a User Display read this too.
 pub(crate) fn focused_secure_field(pid: i32) -> bool {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.1) };
     element_attribute(&app, "AXFocusedUIElement").is_some_and(|el| is_secure_field(&el))
 }
@@ -221,8 +212,7 @@ fn focused_element_owner(app: &AXUIElement) -> FocusedElementOwner {
                 el,
                 |cur| {
                     if !is_first {
-                        // SAFETY: `cur` is a live AX element, and setting its messaging timeout
-                        // only stores the value on it.
+                        // SAFETY: `cur` is a live AX element, and setting its messaging timeout only stores the value on it.
                         unsafe { cur.set_messaging_timeout(0.1) };
                     }
                     is_first = false;
@@ -244,22 +234,19 @@ fn focused_element_owner(app: &AXUIElement) -> FocusedElementOwner {
 /// host's window ID.
 pub(crate) fn strict_focused_window_or_sheet_id(pid: i32) -> Option<u32> {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.1) };
     let element_owner = focused_element_owner(&app);
     if !matches!(element_owner, FocusedElementOwner::Absent) {
         return resolve_focused_window_or_sheet(element_owner, None, AttachedSheet::None);
     }
     let window = element_attribute(&app, "AXFocusedWindow")?;
-    // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the
-    // value on it.
+    // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { window.set_messaging_timeout(0.1) };
     let sheet = match try_elements_attribute(&window, "AXSheets") {
         Ok(sheets) if !sheets.is_empty() => {
             let sheet_id = sheets.iter().find_map(|s| {
-                // SAFETY: `s` is a live AX element, and setting its messaging timeout only stores
-                // the value on it.
+                // SAFETY: `s` is a live AX element, and setting its messaging timeout only stores the value on it.
                 unsafe { s.set_messaging_timeout(0.1) };
                 window_id(s)
             });
@@ -274,8 +261,7 @@ pub(crate) fn strict_focused_window_or_sheet_id(pid: i32) -> Option<u32> {
 
 fn focused_window_or_sheet_id(pid: i32) -> Option<u32> {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.1) };
     if let Some(window) = element_attribute(&app, "AXFocusedWindow")
         .and_then(|w| enclosing_window_id_with_timeout(&w, 0.1))
@@ -294,8 +280,7 @@ pub(crate) fn host_window_id(target: WindowTarget) -> Option<u32> {
 
 fn main_window_id(pid: i32) -> Option<u32> {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.1) };
     let window = element_attribute(&app, "AXMainWindow")?;
     enclosing_window_id_with_timeout(&window, 0.1)

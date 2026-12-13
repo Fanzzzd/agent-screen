@@ -173,8 +173,6 @@ pub(in crate::control) async fn take_turn(
     outcome
 }
 
-/// The error of a wait whose display ended or whose window closed, found
-/// by looking at the window itself.
 async fn lost_window(
     core: &Entity<Core>,
     id: DisplayId,
@@ -241,8 +239,6 @@ impl Standing {
     }
 }
 
-/// The answer of a wait that ran out: the window is still with another
-/// session.
 fn pending_error(
     core: &Entity<Core>,
     id: DisplayId,
@@ -264,7 +260,6 @@ fn pending_error(
     ControlError::with_code("window_pending", message)
 }
 
-/// The wait is over: its place in line goes, and what it kept.
 fn leave_line(
     core: &Entity<Core>,
     id: DisplayId,

@@ -2,6 +2,7 @@ use super::config::{Config, FOR_SESSION, PERMANENTLY};
 use super::{SERIALS, VirtualDisplay, knob};
 use crate::mac::cg;
 use agent_screen_model::arrangement;
+use agent_screen_model::sync::LockExt as _;
 
 /// Displays that got a taken unit number, kept online while Agent Screen has
 /// displays. WindowServer numbers a new display by how many are online, so
@@ -18,21 +19,12 @@ pub(super) const MAX_FILLERS: usize = 2;
 /// Agent Screen display whose serial this app holds. Serial ranges differ
 /// per instance.
 pub(crate) fn is_ours(id: u32) -> bool {
-    cg::is_agent_screen(id)
-        && SERIALS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&cg::serial(id))
+    cg::is_agent_screen(id) && SERIALS.locked().contains(&cg::serial(id))
 }
 
 /// Ids of the kept twins.
 pub(crate) fn filler_ids() -> Vec<u32> {
-    FILLERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .map(|d| d.id)
-        .collect()
+    FILLERS.locked().iter().map(|d| d.id).collect()
 }
 
 /// Whether `id` shares its unit number with a display of Agent Screen's,
@@ -52,9 +44,7 @@ pub(crate) fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
         return;
     }
     let old = old_side(virtual_ids);
-    let mut fillers = FILLERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut fillers = FILLERS.locked();
     let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
         .into_iter()
         .partition(|f| twins_ours(f.id) && !old.frozen(f.id));
@@ -72,9 +62,7 @@ pub(crate) fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
 /// Release the kept twins, once Agent Screen has no other display, but
 /// those `old` keeps on the old side (`OldSide::stays`). Whether one went.
 pub(crate) fn release_fillers(old: &arrangement::OldSide) -> bool {
-    let mut fillers = FILLERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut fillers = FILLERS.locked();
     let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
         .into_iter()
         .partition(|f| old.stays(f.id));
@@ -283,9 +271,7 @@ static PARKING: std::sync::Mutex<Parking> = std::sync::Mutex::new(Parking {
 });
 
 fn parking() -> std::sync::MutexGuard<'static, Parking> {
-    PARKING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    PARKING.locked()
 }
 
 /// The side the user picked for Agent Displays.

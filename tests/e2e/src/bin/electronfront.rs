@@ -31,71 +31,56 @@ use std::io::Read;
 use std::process::{Child, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, fixture, instance, json, out, restore, run,
-    sh_lenient, skip, sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_idle,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, fixture, json, out,
+    quit_electron_harness, require_electron, restore, run, said_reply as said, sh_lenient,
+    sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
 
 const KEY: &str = "electronfront";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    if !wait_for_idle() {
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            90_000,
-            "the harness's user window stands in for your own window of that app, on your screen on purpose",
-        );
-        allow_on_your_screen(
-            "keyholder",
-            90_000,
-            "the stand-in for your front app, on your screen on purpose",
-        );
-        let before = snapshot();
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let made = control.call(
+    e2e_main(|| {
+        let electron = require_electron();
+        if !wait_for_idle() {
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                90_000,
+                "the harness's user window stands in for your own window of that app, on your screen on purpose",
+            );
+            allow_on_your_screen(
+                "keyholder",
+                90_000,
+                "the stand-in for your front app, on your screen on purpose",
+            );
+            let before = snapshot();
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let made = control.call(
             "createDisplay",
             json!({ "sessionKey": KEY, "title": "Electron front", "width": 1280, "height": 800 }),
         )?;
-        let id = made["displayId"].clone();
-        let log = out().join("electronfront-keys.log");
-        std::fs::remove_file(&log).ok();
-        let mut holder = None;
-        let result = test(&control, &id, &electron, &log, &mut holder);
-        if let Some(mut h) = holder {
-            h.kill().ok();
-            h.wait().ok();
-        }
-        quit_harness();
-        control
-            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-            .ok();
-        restore(&before);
-        stop_test_app();
-        result
+            let id = made["displayId"].clone();
+            let log = out().join("electronfront-keys.log");
+            std::fs::remove_file(&log).ok();
+            let mut holder = None;
+            let result = test(&control, &id, &electron, &log, &mut holder);
+            if let Some(mut h) = holder {
+                h.kill().ok();
+                h.wait().ok();
+            }
+            quit_electron_harness(1000);
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            restore(&before);
+            stop_test_app();
+            result
+        })
     })
-}
-
-/// This checkout's harness only: another worktree may run its own.
-fn quit_harness() {
-    let _ = sh_lenient(
-        "/usr/bin/pkill",
-        &["-f", fixture("electron").to_str().unwrap_or_default()],
-    );
-    sleep_ms(1000);
 }
 
 /// The harness's log since `from` lines in, with each line's time.
@@ -314,7 +299,7 @@ fn test(
         {
             break;
         }
-        agent_screen_tests::e2e_println!(
+        e2e_println!(
             "     the harness didn't come to the front with its user window key; once more"
         );
     }
@@ -356,7 +341,7 @@ fn test(
             holder_lines(&printed, 0)
         );
     }
-    agent_screen_tests::e2e_println!("     harness pid {pid}, stand-in pid {holder_pid}");
+    e2e_println!("     harness pid {pid}, stand-in pid {holder_pid}");
 
     let tree = control.call(
         "windowState",
@@ -514,15 +499,15 @@ fn report(
     holder: &[String],
 ) {
     let seen = timed(log, from);
-    agent_screen_tests::e2e_println!("     {what}:");
+    e2e_println!("     {what}:");
     for l in sources {
-        agent_screen_tests::e2e_println!("       front {l}");
+        e2e_println!("       front {l}");
     }
     for l in &seen {
-        agent_screen_tests::e2e_println!("       harness {l}");
+        e2e_println!("       harness {l}");
     }
     for l in holder {
-        agent_screen_tests::e2e_println!("       stand-in {l}");
+        e2e_println!("       stand-in {l}");
     }
     let named = naming(sources, pid);
     check(
@@ -557,14 +542,6 @@ fn report(
         key_window == after_window,
         format!("focused window {key_window}, the {after}'s {after_window}"),
     );
-}
-
-/// An answer, or the error's text.
-fn said(reply: &Result<Value>) -> String {
-    match reply {
-        Ok(v) => v.to_string(),
-        Err(e) => format!("error: {e}"),
-    }
 }
 
 /// The middle of a labelled element in a window state's tree.

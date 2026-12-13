@@ -151,7 +151,6 @@ pub(super) fn parse_expect_seconds(a: &Args<'_>) -> Result<Option<u64>, ControlE
     negotiation_seconds("expect_seconds", v).map(Some)
 }
 
-/// A seconds argument that sets how long a turn negotiation may run.
 fn negotiation_seconds(key: &str, value: i64) -> Result<u64, ControlError> {
     let max = agent_screen_model::window_turn::MAX_NEGOTIATION_SECS;
     match u64::try_from(value) {

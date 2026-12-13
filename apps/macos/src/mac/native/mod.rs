@@ -6,6 +6,7 @@
 //! the main dispatch queue, so their nested run loop never runs inside a
 //! GPUI update.
 
+use agent_screen_model::sync::LockExt as _;
 mod appearance;
 mod glow;
 mod monitors;
@@ -222,8 +223,6 @@ pub(crate) fn set_sender(sender: UnboundedSender<Native>) {
 /// edges, which lets every click through. The Input Bar sits just above.
 pub(crate) const BORDER_LEVEL: isize = 1000;
 
-/// `window`'s number, which is never negative while the window exists, and 0
-/// otherwise.
 fn window_number(window: &objc2_app_kit::NSWindow) -> u32 {
     u32::try_from(window.windowNumber()).unwrap_or(0)
 }
@@ -264,9 +263,8 @@ unsafe extern "C" {
 /// Run `f` on the main queue, after the current event is handled.
 pub(crate) fn main_async(f: impl FnOnce() + 'static) {
     extern "C" fn trampoline(context: *mut c_void) {
-        // SAFETY: `context` is the pointer `Box::into_raw` produced for exactly this `Box<Box<dyn
-        // FnOnce()>>`, and the dispatch call runs the trampoline once, so ownership comes back
-        // exactly once.
+        // SAFETY: `context` is the pointer `Box::into_raw` produced for exactly this `Box<Box<dyn FnOnce()>>`, and the
+        // dispatch call runs the trampoline once, so ownership comes back exactly once.
         let f = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce()>>()) };
         f();
     }
@@ -285,9 +283,8 @@ pub(crate) fn main_async(f: impl FnOnce() + 'static) {
 /// Run `f` on the main queue once `delay` has passed.
 pub(crate) fn main_after(delay: std::time::Duration, f: impl FnOnce() + 'static) {
     extern "C" fn trampoline(context: *mut c_void) {
-        // SAFETY: `context` is the pointer `Box::into_raw` produced for exactly this `Box<Box<dyn
-        // FnOnce()>>`, and the dispatch call runs the trampoline once, so ownership comes back
-        // exactly once.
+        // SAFETY: `context` is the pointer `Box::into_raw` produced for exactly this `Box<Box<dyn FnOnce()>>`, and the
+        // dispatch call runs the trampoline once, so ownership comes back exactly once.
         let f = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce()>>()) };
         f();
     }
@@ -351,8 +348,7 @@ const TOOLS_LOADED_AT: &str = "ToolsLoadedAt";
 pub(crate) fn remember_tools_loaded(client: &str) {
     let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
     let value = NSString::from_str(client);
-    // SAFETY: `value` is an `NSString`, a property-list type `NSUserDefaults` stores, and the key
-    // is a live `NSString`.
+    // SAFETY: `value` is an `NSString`, a property-list type `NSUserDefaults` stores, and the key is a live `NSString`.
     unsafe { defaults.setObject_forKey(Some(&value), &NSString::from_str(TOOLS_LOADED_BY)) };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -373,8 +369,7 @@ pub(crate) fn tools_last_loaded() -> Option<(String, f64)> {
 pub(crate) fn copy(text: &str) {
     let board = objc2_app_kit::NSPasteboard::generalPasteboard();
     board.clearContents();
-    // SAFETY: the text and `NSPasteboardTypeString` are live `NSString`s, and the pasteboard is
-    // the live general one.
+    // SAFETY: the text and `NSPasteboardTypeString` are live `NSString`s, and the pasteboard is the live general one.
     unsafe {
         board.setString_forType(
             &NSString::from_str(text),
@@ -394,17 +389,12 @@ pub(crate) fn main_runloop(f: impl FnOnce() + Send + 'static) {
     };
     let f = std::sync::Mutex::new(Some(f));
     let block = RcBlock::new(move || {
-        if let Some(f) = f
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+        if let Some(f) = f.locked().take() {
             f();
         }
     });
-    // SAFETY: `kCFRunLoopCommonModes` is a framework constant, and `perform_block` copies the
-    // block, which keeps `f` alive until the main run loop runs it. `f` is `Send`, so running it
-    // there is sound.
+    // SAFETY: `kCFRunLoopCommonModes` is a framework constant, and `perform_block` copies the block, which keeps `f`
+    // alive until the main run loop runs it. `f` is `Send`, so running it there is sound.
     unsafe {
         main.perform_block(kCFRunLoopCommonModes.map(AsRef::as_ref), Some(&block));
     }

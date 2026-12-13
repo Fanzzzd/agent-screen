@@ -14,35 +14,32 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Window, check, e2e_eprintln, instance, json, kill_ours, menu_choice_app, open_stage,
+    Control, Window, check, e2e_eprintln, e2e_main, json, kill_ours, menu_choice_app, open_stage,
     our_binary, out, quit_app, run, running, sh, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running, and may be the user's");
-    }
-    run(|| {
-        let fixture = menu_choice_app()?;
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&fixture);
-        std::process::Command::new("/usr/bin/pkill")
-            .args(["-f", "MenuPane.appex/Contents/MacOS/MenuPane"])
-            .status()
-            .ok();
-        kill_ours(our_binary("MenuChoice"));
-        quit_app("Calculator");
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running, and may be the user's");
+        }
+        run(|| {
+            let fixture = menu_choice_app()?;
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(&fixture);
+            std::process::Command::new("/usr/bin/pkill")
+                .args(["-f", "MenuPane.appex/Contents/MacOS/MenuPane"])
+                .status()
+                .ok();
+            kill_ours(our_binary("MenuChoice"));
+            quit_app("Calculator");
+            stop_test_app();
+            result
+        })
     })
 }
 
-/// The control socket and the Agent Display under test, with its size.
 struct Ctx<'a> {
     control: &'a Control,
     id: u64,
@@ -70,7 +67,6 @@ impl Ctx<'_> {
     }
 }
 
-/// A native window dragged by its title bar moves as far as the drag went.
 fn check_calculator_drag(ctx: &Ctx) -> Result<()> {
     let control = ctx.control;
     let w = ctx.w;
@@ -134,10 +130,6 @@ fn check_calculator_drag(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Step 1, a window taller than the display (`1080 > 600`), dragged diagonally past the right edge
-/// (`toX = 1.2`) and far enough down that an unclamped drag would push its center off the bottom.
-/// Run `TallDrag` and `SheetDrag` before `CustomDrag`: `launchApp` centers all three windows
-/// around `x = 335..340` and `beginSheet` orders `SheetDrag` in front of `CustomDrag`.
 fn check_tall_window_clamps(ctx: &Ctx) -> Result<()> {
     let control = ctx.control;
     let w = ctx.w;
@@ -180,8 +172,6 @@ fn check_tall_window_clamps(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Step 2, A window with an attached modal sheet dragged far enough left (`-0.32 * w = -288 pt`) to
-/// uncover `CustomDrag` underneath while staying cleanly on the display.
 fn check_sheet_window_drag(ctx: &Ctx) -> Result<()> {
     let control = ctx.control;
     let w = ctx.w;
@@ -216,8 +206,6 @@ fn check_sheet_window_drag(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Step 3, A custom-title-bar window, pressed in the background on its own drag view, that yanks
-/// onto Stage 80 ms after mouseUp and is returned by `keep_on_display` at its dragged position.
 fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
     let control = ctx.control;
     let w = ctx.w;
@@ -272,7 +260,6 @@ fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The pop-up menu window's bounds on display `id`, as `(x, y, width, height)`.
 fn menu_bounds(id: u64) -> Option<(f64, f64, f64, f64)> {
     for _ in 0..15 {
         let out = sh(
@@ -306,8 +293,6 @@ fn menu_bounds(id: u64) -> Option<(f64, f64, f64, f64)> {
     None
 }
 
-/// Step 4, Real Takeover Viewer clicks on an `.appex` pop-up menu behind a host window (#205, #207),
-/// and click-outside dismissal.
 fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
     let control = ctx.control;
     let id = ctx.id;

@@ -10,18 +10,13 @@
 use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
-    Control, check, e2e_println, fixture, json, kill_ours, out, run, skip, sleep_ms,
+    Control, check, e2e_println, fixture, json, kill_ours, out, require_electron, run, sleep_ms,
     start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
+    let electron = require_electron();
     let muted = osascript("output muted of (get volume settings)") == "true";
     let result = run(|| {
         start_test_app(&[])?;

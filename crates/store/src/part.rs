@@ -1,3 +1,4 @@
+use agent_screen_model::sync::LockExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
@@ -97,9 +98,7 @@ impl Part {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Opened>> {
-        self.open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.open.locked()
     }
 
     /// Run `job` on the open database, opening it first. None, logged,
@@ -175,10 +174,7 @@ impl Part {
         query: impl Fn(&Connection) -> rusqlite::Result<Option<T>>,
     ) -> Found<T> {
         if let Some(Some(path)) = self.reads.get() {
-            let mut reader = self
-                .reader
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut reader = self.reader.locked();
             if reader.is_none() {
                 match open_reader(path) {
                     Ok(conn) => *reader = Some(conn),
@@ -727,7 +723,6 @@ pub(super) fn prune_set_aside(path: &Path, unix: i64) {
     }
 }
 
-/// Remove `path`, logging any failure other than the file already being gone.
 fn remove_file_logged(path: &Path) {
     if let Err(error) = std::fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound

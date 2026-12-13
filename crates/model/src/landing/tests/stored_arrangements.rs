@@ -13,7 +13,6 @@ fn uuid_of_serial(serial: u32) -> String {
     }
 }
 
-/// The built-in display and `AeroSpace`'s closet, at their sizes that day.
 fn fixed_displays() -> Vec<(String, (u32, u32))> {
     vec![
         ("builtin".to_string(), (1728, 1117)),

@@ -24,87 +24,80 @@
 //! minute, and moves your pointer for a second, twice: keep your hands off
 //! the Mac. Makes 1 display.
 
+use agent_screen_model::sync::LockExt as _;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::control::ControlCall;
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, e2e_eprintln, e2e_println, fixture,
-    fronts_during, instance, json, locked, out, own_input_now, probe, run, sh_lenient, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, Value, aerospace_visible, allow_on_your_screen, check, cut, e2e_main, e2e_println,
+    element_center as element, fixture, front_pid, fronts_during, json, locked, out, own_input_now,
+    probe, require_electron, run, said_reply as said, sh_lenient, skip, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 
 const KEY: &str = "realfront";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    if locked() {
-        skip("the screen is locked, and this test moves the real pointer");
-    }
-    // Before the sign shows, which may take the front.
-    let Some(original) = front_pid() else {
-        skip("no front app");
-    };
-    let Some(finder) = sh_lenient("/usr/bin/pgrep", &["-x", "Finder"])
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse().ok())
-    else {
-        skip("Finder isn't running");
-    };
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": KEY, "title": "Real front", "width": 1280, "height": 800 }),
-        )?;
-        let id = made["displayId"].clone();
-        let log = out().join("realfront-keys.log");
-        std::fs::write(&log, "").ok();
-        let mut harness = None;
-        let result = test(&control, &id, &electron, &log, finder, &mut harness);
-        control
-            .call(
-                "inputQueue",
-                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-            )
-            .ok();
-        if let Some(pid) = harness {
-            std::process::Command::new("/bin/kill")
-                .arg(pid.to_string())
-                .status()
+    e2e_main(|| {
+        let electron = require_electron();
+        if locked() {
+            skip("the screen is locked, and this test moves the real pointer");
+        }
+        // Before the sign shows, which may take the front.
+        let Some(original) = front_pid() else {
+            skip("no front app");
+        };
+        let Some(finder) = sh_lenient("/usr/bin/pgrep", &["-x", "Finder"])
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse().ok())
+        else {
+            skip("Finder isn't running");
+        };
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": KEY, "title": "Real front", "width": 1280, "height": 800 }),
+            )?;
+            let id = made["displayId"].clone();
+            let log = out().join("realfront-keys.log");
+            std::fs::write(&log, "").ok();
+            let mut harness = None;
+            let result = test(&control, &id, &electron, &log, finder, &mut harness);
+            control
+                .call(
+                    "inputQueue",
+                    json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                )
                 .ok();
-        }
-        if front_pid() != Some(original) {
-            probe(&["activate", &original.to_string()]).ok();
-            sleep_ms(500);
-        }
-        control
-            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-            .ok();
-        stop_test_app();
-        check(
-            "the app you were in is in front again",
-            front_pid() == Some(original),
-            format!("front {:?}, yours {original}", front_pid()),
-        );
-        result
+            if let Some(pid) = harness {
+                std::process::Command::new("/bin/kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .ok();
+            }
+            if front_pid() != Some(original) {
+                probe(&["activate", &original.to_string()]).ok();
+                sleep_ms(500);
+            }
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            stop_test_app();
+            check(
+                "the app you were in is in front again",
+                front_pid() == Some(original),
+                format!("front {:?}, yours {original}", front_pid()),
+            );
+            result
+        })
     })
 }
 
-/// Start the harness beside the display and hand its agent window over;
-/// returns its pid, the window's id and the point the click goes to.
 fn open_harness(
     control: &Control,
     id: &Value,
@@ -168,8 +161,6 @@ fn open_harness(
     Ok((pid, window_id, point))
 }
 
-/// The real click while the loan runs, with the fronts seen and the glow's
-/// states recorded into `glows` on a second connection.
 fn loan_click(
     control: &Control,
     id: &Value,
@@ -196,9 +187,7 @@ fn loan_click(
                     if let Ok(g) = glow.call("debugGlow", json!({ "alpha": false }))
                         && let Some(state) = g["state"].as_str()
                     {
-                        let mut seen = glows
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut seen = glows.locked();
                         if seen.last().map(String::as_str) != Some(state) {
                             seen.push(state.to_string());
                         }
@@ -334,10 +323,6 @@ fn test(
     Ok(())
 }
 
-fn front_pid() -> Option<i32> {
-    probe(&["frontpid"]).ok()?.trim().parse().ok()
-}
-
 /// The harness's log, each line without its time.
 fn lines(log: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(log)
@@ -364,38 +349,6 @@ fn agent_window(control: &Control, id: &Value) -> Result<Option<Value>> {
     }))
 }
 
-/// The middle of a labelled element in a window state's tree.
-fn element(tree: &str, label: &str) -> Result<(i64, i64)> {
-    let line = tree
-        .lines()
-        .find(|l| l.contains(&format!("\"{label}\"")))
-        .with_context(|| format!("no {label} in the tree:\n{}", cut(tree, 2000)))?;
-    let at = line
-        .split(" at (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .with_context(|| format!("no position in {line}"))?;
-    let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((x.trim().parse()?, y.trim().parse()?))
-}
-
-/// AeroSpace's visible workspaces and its focused one, empty without it.
-fn aerospace_visible() -> String {
-    let visible = sh_lenient(
-        "/opt/homebrew/bin/aerospace",
-        &["list-workspaces", "--monitor", "all", "--visible"],
-    );
-    let focused = sh_lenient(
-        "/opt/homebrew/bin/aerospace",
-        &["list-workspaces", "--focused"],
-    );
-    format!(
-        "visible {} focused {}",
-        visible.split_whitespace().collect::<Vec<_>>().join(","),
-        focused.trim()
-    )
-}
-
 /// The app's normal windows on screen, each with its frame.
 fn windows(pid: i32) -> Vec<(u64, String)> {
     probe(&["windows", &pid.to_string()])
@@ -408,12 +361,4 @@ fn windows(pid: i32) -> Vec<(u64, String)> {
             Some((w["id"].as_u64()?, frame))
         })
         .collect()
-}
-
-/// An answer, or the error's text.
-fn said(reply: &Result<Value>) -> String {
-    match reply {
-        Ok(v) => v.to_string(),
-        Err(e) => format!("error: {e}"),
-    }
 }

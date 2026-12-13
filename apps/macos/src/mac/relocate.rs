@@ -111,7 +111,6 @@ pub(crate) fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBu
     Ok(plan.dest)
 }
 
-/// Remove a staging copy; one that is not there is fine.
 fn discard(staging: &Path) {
     if let Err(e) = std::fs::remove_dir_all(staging)
         && e.kind() != std::io::ErrorKind::NotFound
@@ -145,7 +144,6 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
     })
 }
 
-/// Swap two paths on one volume in one step (`renamex_np`, `RENAME_SWAP`).
 fn swap(a: &Path, b: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;

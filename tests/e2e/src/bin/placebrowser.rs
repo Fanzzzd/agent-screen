@@ -34,7 +34,6 @@ fn main() -> ExitCode {
     })
 }
 
-/// The `window` frame `place_window` returned, as [x, y, width, height].
 fn frame(result: &ToolResult) -> Option<[f64; 4]> {
     let w = result.get("window");
     Some([

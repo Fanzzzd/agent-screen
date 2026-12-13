@@ -230,7 +230,6 @@ impl Host {
         }
     }
 
-    /// The tool list, for the client in `context`.
     fn tool_list(&self, context: &RequestContext<RoleServer>) -> ListToolsResult {
         // From initialize, or from the request's own _meta for a client on
         // protocol 2026-07-28, which sends no initialize.

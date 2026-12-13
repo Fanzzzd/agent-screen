@@ -1,3 +1,4 @@
+use crate::LockExt as _;
 use crate::runner::{FIRST_FAILURE, PASSES};
 use crate::{
     Control, card_of, command, env_is, failed, json, locked, manifest, now_millis, now_ms, probe,
@@ -55,8 +56,7 @@ struct Sign {
 static SIGN: std::sync::Mutex<Option<Sign>> = std::sync::Mutex::new(None);
 
 fn sign() -> std::sync::MutexGuard<'static, Option<Sign>> {
-    SIGN.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    SIGN.locked()
 }
 
 impl Sign {
@@ -220,10 +220,7 @@ pub fn stop_if_you_acted(what: &str) -> Result<()> {
     if !env_is("E2E_ABORT_ON_INPUT", "1") || !ACTS.contains(&what) {
         return Ok(());
     }
-    match *YOU_ACTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
+    match *YOU_ACTED.locked() {
         Some(at) => {
             anyhow::bail!("stopped: you used the Mac {at} s into the run, so {what} wasn't sent")
         }
@@ -242,9 +239,7 @@ fn watch_for_you() {
             let ours = own > 0 && now_ms().saturating_sub(own) < 1500;
             if idle_seconds() == 0 && !ours && started.elapsed() > Duration::from_secs(1) {
                 let at = started.elapsed().as_secs();
-                *YOU_ACTED
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(at);
+                *YOU_ACTED.locked() = Some(at);
                 crate::e2e_println!(
                     "     you used the mouse or keyboard {at} s into the run; results may be off"
                 );
@@ -283,11 +278,7 @@ pub(crate) fn finish_sign(outcome: Outcome) {
         }
         Outcome::Failed => {
             let n = failed().max(1);
-            let first = FIRST_FAILURE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-                .unwrap_or_default();
+            let first = FIRST_FAILURE.locked().clone().unwrap_or_default();
             format!("fail {n} 项失败 / {n} failed\t{name}: {first}")
         }
         Outcome::Skipped(reason) => format!("skip 跳过 / skipped\t{name}: {reason}"),

@@ -21,8 +21,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Holder, Value, allow_on_your_screen, check, e2e_eprintln, hid, hidclick_app, instance,
-    json, locked, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip, sleep_ms,
+    Control, Holder, Value, allow_on_your_screen, check, e2e_only_main, hid, hidclick_app, json,
+    locked, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip, sleep_ms,
     start_test_app, stop_test_app, wait_glow,
 };
 use anyhow::{Context, Result, ensure};
@@ -33,69 +33,67 @@ const CHORD_FLAGS: &str = "1835008";
 const PERIOD: &str = "47";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip("the screen is locked, and this test moves the real pointer");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "keyholder",
-            120_000,
-            "the stand-in for your front app, on your screen on purpose",
-        );
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
-        let pointer = hid(&["where"])?;
-        let front = probe(&["frontpid"])?;
-        // The keys it posts are typed as keys, not into an input method.
-        let source = agent_screen_tests::plain_keyboard();
-        let mut pid = None;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
-            let control = Control::connect()?;
-            let made = control.call(
+    e2e_only_main(|| {
+        if locked() {
+            skip("the screen is locked, and this test moves the real pointer");
+        }
+        run(|| {
+            allow_on_your_screen(
+                "keyholder",
+                120_000,
+                "the stand-in for your front app, on your screen on purpose",
+            );
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
+            let pointer = hid(&["where"])?;
+            let front = probe(&["frontpid"])?;
+            // The keys it posts are typed as keys, not into an input method.
+            let source = agent_screen_tests::plain_keyboard();
+            let mut pid = None;
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+                let control = Control::connect()?;
+                let made = control.call(
                 "createDisplay",
                 json!({ "sessionKey": KEY, "title": "YOLO input", "width": 1280, "height": 800 }),
             )?;
-            let id = made["displayId"].clone();
-            let result = test(&control, &id, &mut pid);
-            control.call("debugActivity", json!({ "clear": true })).ok();
-            control
-                .call("debugShow", json!({ "surface": "autonomy-stop" }))
-                .ok();
-            control
-                .call("debugShow", json!({ "surface": "autonomy-ask" }))
-                .ok();
-            control
-                .call(
-                    "inputQueue",
-                    json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-                )
-                .ok();
-            if let Some(pid) = pid {
-                std::process::Command::new("/bin/kill")
-                    .arg(pid.to_string())
-                    .status()
+                let id = made["displayId"].clone();
+                let result = test(&control, &id, &mut pid);
+                control.call("debugActivity", json!({ "clear": true })).ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-stop" }))
                     .ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                    .ok();
+                control
+                    .call(
+                        "inputQueue",
+                        json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                    )
+                    .ok();
+                if let Some(pid) = pid {
+                    std::process::Command::new("/bin/kill")
+                        .arg(pid.to_string())
+                        .status()
+                        .ok();
+                }
+                control
+                    .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                    .ok();
+                result
+            });
+            let at: Vec<&str> = pointer.split_whitespace().collect();
+            if let [x, y] = at[..] {
+                hid(&["warp", x, y]).ok();
             }
-            control
-                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-                .ok();
+            if probe(&["frontpid"]).unwrap_or_default() != front {
+                probe(&["activate", front.trim()]).ok();
+            }
+            agent_screen_tests::restore_input_source(source);
+            stop_test_app();
+            put_back_autonomy(before);
             result
-        });
-        let at: Vec<&str> = pointer.split_whitespace().collect();
-        if let [x, y] = at[..] {
-            hid(&["warp", x, y]).ok();
-        }
-        if probe(&["frontpid"]).unwrap_or_default() != front {
-            probe(&["activate", front.trim()]).ok();
-        }
-        agent_screen_tests::restore_input_source(source);
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+        })
     })
 }
 
@@ -133,7 +131,6 @@ fn yolo(control: &Control, holder: &Holder) -> Result<()> {
     Ok(())
 }
 
-/// The fixture's display and the middle of its window, with the calls the checks share.
 struct Rig<'a> {
     control: &'a Control,
     id: &'a Value,
@@ -168,8 +165,6 @@ impl Rig<'_> {
         )
     }
 
-    /// Each drag a path of its own: the same call again would be a retry
-    /// of the finished one.
     fn drag(&self, dy: i64) -> Result<Value> {
         self.control.call(
             "drag",
@@ -179,7 +174,6 @@ impl Rig<'_> {
         )
     }
 
-    /// A `real_input` click runs at once with the hands busy; a second hold waits 1 s.
     fn check_hold_timing(&self) -> Result<()> {
         // At once, even with the hands busy; then a second hold after 1 s.
         let first = self.click(0);
@@ -206,7 +200,6 @@ impl Rig<'_> {
         Ok(())
     }
 
-    /// A long drag in YOLO's loan: the user's input doesn't stop it or take the pointer.
     fn check_loan_drag(&self, holder: &Holder) -> Result<()> {
         // Keys and moves during a loan: a long drag, and the user's input as
         // it goes out.
@@ -261,7 +254,6 @@ impl Rig<'_> {
         Ok(())
     }
 
-    /// The Stop chord during a loan ends it and gives Ask.
     fn check_stop_chord(&self, holder: &Holder) -> Result<()> {
         // The Stop chord during a loan.
         let typed_before = holder.text();
@@ -297,7 +289,6 @@ impl Rig<'_> {
         Ok(())
     }
 
-    /// With Secure Input on, the request waits in YOLO too.
     fn check_secure_input(&self, holder: &Holder) -> Result<()> {
         // Secure Input: nothing goes out.
         yolo(self.control, holder)?;

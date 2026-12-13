@@ -209,8 +209,6 @@ impl Core {
         .detach();
     }
 
-    /// Plan the shifts of one repark pass from the windows it sampled, and
-    /// what each shifted window must still match when its turn comes.
     fn plan_shift_pass(
         &mut self,
         generation: u64,
@@ -534,7 +532,6 @@ fn mono_ms() -> u64 {
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// What a repark pass rechecks right before it moves one window.
 #[derive(Clone, Copy)]
 struct ShiftGuard {
     owner: Option<(DisplayId, u64, u64, Option<u64>)>,
@@ -543,9 +540,6 @@ struct ShiftGuard {
     from: Option<crate::model::Rect>,
 }
 
-/// Read, off the main thread, where each display of ours that is parked now
-/// sits and what the other displays cover, and the windows on screen when
-/// one moved or a retry waits.
 async fn sample_for_shifts(
     recorded: Vec<(DisplayId, crate::model::Rect)>,
     virtual_ids: Vec<DisplayId>,

@@ -310,8 +310,6 @@ pub(in crate::control::agent) async fn queued_click(
     )))
 }
 
-/// Whether the click ran, once the wait for the user's pointer is over: a
-/// click still waiting, or stopped before it ran, is an error.
 fn click_ran(
     r: &Value,
     state: &Value,
@@ -339,8 +337,6 @@ fn click_ran(
     })
 }
 
-/// What a real click at `at` would hit on the display, and what to compare
-/// just before the loan clicks.
 async fn click_plan(
     id: DisplayId,
     at: (f64, f64),

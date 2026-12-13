@@ -9,14 +9,14 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, card_of, check, debug_pid, instance, json, now_ms, run,
-    sleep_ms, start_test_app, windows_of,
+    Control, Frame, McpClient, capture, card_of, check, debug_pid, e2e_eprintln, e2e_println,
+    instance, json, now_ms, run, sleep_ms, start_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("set AGENTSCREEN_INSTANCE");
+        e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -70,7 +70,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
     );
     if let Some(s) = shown {
         let file = capture("helpcard", [s.x, s.y, s.width, s.height])?;
-        agent_screen_tests::e2e_println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
 
     show("card-later")?;
@@ -105,7 +105,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         .find(|w| w.width > 400.0 && w.layer > 0);
     if let Some(v) = viewer {
         let file = capture("viewer-header", [v.x, v.y, v.width, 60.0])?;
-        agent_screen_tests::e2e_println!("     header: {}", file.display());
+        e2e_println!("     header: {}", file.display());
     }
     let before = image_offset(control);
     // Tidying up only; the checks after it don't depend on it.
@@ -127,7 +127,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         .find(|w| w.width > 400.0 && w.layer > 0)
     {
         let file = capture("viewer-steps", [v.x, v.y, v.width, 140.0])?;
-        agent_screen_tests::e2e_println!("     steps: {}", file.display());
+        e2e_println!("     steps: {}", file.display());
     }
     control.call(
         "debugTakeover",
@@ -173,7 +173,7 @@ fn window_request(control: &Control, pid: u32, display_id: u64) -> Result<()> {
                 &format!("windowrequest-{lang}-{name}"),
                 [s.x, s.y, s.width, s.height],
             )?;
-            agent_screen_tests::e2e_println!("     card: {}", file.display());
+            e2e_println!("     card: {}", file.display());
         }
         control.call(
             "debugShow",

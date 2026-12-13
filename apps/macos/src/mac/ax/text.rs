@@ -34,18 +34,15 @@ pub(crate) static MAIN_THREAD_LOOKUPS: std::sync::atomic::AtomicU64 =
 /// hash, and the element's frame.
 pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u64>, Option<Rect>) {
     use std::hash::{Hash, Hasher};
-    // SAFETY: `pthread_main_np` takes no arguments and only reads whether the calling thread is
-    // the main one.
+    // SAFETY: `pthread_main_np` takes no arguments and only reads whether the calling thread is the main one.
     if unsafe { libc::pthread_main_np() } == 1 {
         MAIN_THREAD_LOOKUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let web = publish_once(target.pid);
     let pending = || web && web_tree_pending(target.pid);
-    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without
-    // messaging the app.
+    // SAFETY: `AXUIElementCreateApplication` accepts any pid and returns an owned element without messaging the app.
     let app = unsafe { AXUIElement::new_application(target.pid) };
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.1) };
     let element = match try_attribute(&app, "AXFocusedUIElement") {
         Ok(Some(value)) => value.downcast::<AXUIElement>().ok(),
@@ -69,8 +66,7 @@ pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u
         element.hash(&mut hasher);
         Some(hasher.finish())
     };
-    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the
-    // value on it.
+    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { element.set_messaging_timeout(0.1) };
     let (Ok(role), Ok(subrole)) = (
         try_attribute(&element, "AXRole"),
@@ -142,8 +138,7 @@ pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u
 fn range_value(value: &CFType) -> Option<objc2_core_foundation::CFRange> {
     let value = value.downcast_ref::<AXValue>()?;
     let mut range = objc2_core_foundation::CFRange::new(0, 0);
-    // SAFETY: the AXValue holds a `CFRange`, and the out-pointer is a live local of the matching
-    // struct, so the call writes only that many bytes.
+    // SAFETY: the AXValue holds a `CFRange`, and the out-pointer is a live local of the matching struct, so the call writes only that many bytes.
     unsafe {
         value.value(
             AXValueType::CFRange,
@@ -153,17 +148,14 @@ fn range_value(value: &CFType) -> Option<objc2_core_foundation::CFRange> {
     .then_some(range)
 }
 
-/// A `CFRange` offset as a length in `usize`; a negative one is 0.
 fn to_usize(n: isize) -> usize {
     usize::try_from(n).unwrap_or(0)
 }
 
-/// A text offset as a `CFRange` field; one past `isize::MAX` is clamped.
 fn to_isize(n: usize) -> isize {
     isize::try_from(n).unwrap_or(isize::MAX)
 }
 
-/// `AXBoundsForRange`, in global top-left points, when it has a height.
 fn bounds_for_range(element: &AXUIElement, location: usize, length: usize) -> Option<Rect> {
     let range = objc2_core_foundation::CFRange::new(to_isize(location), to_isize(length));
     let parameter = ax_value(AXValueType::CFRange, &range)?;
@@ -177,13 +169,11 @@ fn bounds_for_range(element: &AXUIElement, location: usize, length: usize) -> Op
     if error != AXError::Success || value.is_null() {
         return None;
     }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which
-    // the `CFRetained` now releases.
+    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
     let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
     let value = value.downcast_ref::<AXValue>()?;
     let mut rect = objc2_core_foundation::CGRect::default();
-    // SAFETY: the AXValue holds a `CGRect`, and the out-pointer is a live local of the matching
-    // struct, so the call writes only that many bytes.
+    // SAFETY: the AXValue holds a `CGRect`, and the out-pointer is a live local of the matching struct, so the call writes only that many bytes.
     unsafe {
         value.value(
             AXValueType::CGRect,
@@ -267,8 +257,7 @@ pub(crate) fn editing(target: WindowTarget) -> bool {
 /// Whether `element` is its app's focused element, the one its keys go to.
 pub(crate) fn is_focused_element(pid: i32, element: &AXUIElement) -> bool {
     let app = application(pid);
-    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value
-    // on it.
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.2) };
     element_attribute(&app, "AXFocusedUIElement").is_some_and(|f| same(&f, element))
 }
@@ -586,8 +575,7 @@ pub(crate) fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bo
         };
         let range =
             objc2_core_foundation::CFRange::new(0, to_isize(live_text.encode_utf16().count()));
-        // SAFETY: the pointer is a live reference to a `CFRange`, the struct that type describes,
-        // and `AXValueCreate` copies it.
+        // SAFETY: the pointer is a live reference to a `CFRange`, the struct that type describes, and `AXValueCreate` copies it.
         unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) }
     })
     .unwrap_or(false)

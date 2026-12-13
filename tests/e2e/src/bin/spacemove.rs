@@ -16,8 +16,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, Value, check, e2e_eprintln, instance, json, quit_app, run, running, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, McpClient, Value, check, e2e_main, json, quit_app, run, running, skip, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 
@@ -57,37 +57,35 @@ fn lands(control: &Control, window: u64, space: u64) -> bool {
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running and may be yours");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let before = displays(&control)?;
-        let a = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", "spacemove-a")])?;
-        let b = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", "spacemove-b")])?;
-        let mut made = Vec::new();
-        let result = test(&control, &a, &b, &before, &mut made);
-        quit_app("Calculator");
-        sleep_ms(500);
-        for (client, id) in made.iter().rev() {
-            let client = if *client == 0 { &a } else { &b };
-            client.call("end_display", json!({ "display_id": id })).ok();
-            sleep_ms(1000);
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running and may be yours");
         }
-        // Ended displays stay as spares until the app quits; the user's
-        // displays show the Spaces they showed.
-        check(
-            "no display that was there shows another Space",
-            unchanged(&control, &before).is_ok(),
-            format!("{:?}", displays(&control)),
-        );
-        stop_test_app();
-        result
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let before = displays(&control)?;
+            let a = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", "spacemove-a")])?;
+            let b = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", "spacemove-b")])?;
+            let mut made = Vec::new();
+            let result = test(&control, &a, &b, &before, &mut made);
+            quit_app("Calculator");
+            sleep_ms(500);
+            for (client, id) in made.iter().rev() {
+                let client = if *client == 0 { &a } else { &b };
+                client.call("end_display", json!({ "display_id": id })).ok();
+                sleep_ms(1000);
+            }
+            // Ended displays stay as spares until the app quits; the user's
+            // displays show the Spaces they showed.
+            check(
+                "no display that was there shows another Space",
+                unchanged(&control, &before).is_ok(),
+                format!("{:?}", displays(&control)),
+            );
+            stop_test_app();
+            result
+        })
     })
 }
 

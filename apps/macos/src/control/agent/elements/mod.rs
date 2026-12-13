@@ -299,7 +299,6 @@ pub(super) fn lookup_numbered<T: Clone + Eq + std::hash::Hash>(
     })
 }
 
-/// The element the agent numbered, checked to be in the window still.
 async fn numbered_element(
     core: &Entity<Core>,
     id: DisplayId,
@@ -342,7 +341,6 @@ async fn numbered_element(
     }
 }
 
-/// The items a menu bar title lists, numbered for the agent.
 async fn menu_bar_items(
     core: &Entity<Core>,
     id: DisplayId,
@@ -361,7 +359,6 @@ async fn menu_bar_items(
     }))
 }
 
-/// `read_text`: the element's value and selected text.
 async fn read_text(element: &ax::Element, cx: &mut AsyncApp) -> Reply {
     let item = ax::Sendable(element.clone());
     let (value, selected) = cx
@@ -380,7 +377,6 @@ async fn read_text(element: &ax::Element, cx: &mut AsyncApp) -> Reply {
     reply(json!({ "text": value, "selected": selected.filter(|s| !s.is_empty()) }))
 }
 
-/// `realInput` of an element action: only a press may carry it.
 fn real_input_param(p: &Args<'_>, action: &str) -> Result<Option<bool>, ControlError> {
     let real_input = match p.0.get("realInput") {
         None | Some(Value::Null) => None,
@@ -395,8 +391,6 @@ fn real_input_param(p: &Args<'_>, action: &str) -> Result<Option<bool>, ControlE
     Ok(real_input)
 }
 
-/// What an action does before it goes out: remember the user's window of
-/// the app, and note the app's own activation.
 async fn before_action(
     id: DisplayId,
     target: WindowTarget,
@@ -424,7 +418,6 @@ async fn before_action(
     Ok(())
 }
 
-/// A press on an element: whether it is a menu item, and what that means.
 struct MenuAsk<'a> {
     core: &'a Entity<Core>,
     connection: u64,
@@ -435,7 +428,6 @@ struct MenuAsk<'a> {
     real_input: Option<bool>,
 }
 
-/// What a press that goes on makes of its element.
 struct MenuPress {
     /// A menu item, whose press takes the app's turn.
     item: bool,
@@ -446,8 +438,6 @@ struct MenuPress {
 }
 
 impl MenuAsk<'_> {
-    /// Reads what the element is. Break: the press goes through the Input
-    /// Queue as a real click instead.
     async fn press(&self, cx: &mut AsyncApp) -> Result<ControlFlow<Arm, MenuPress>, ControlError> {
         let Self {
             core,

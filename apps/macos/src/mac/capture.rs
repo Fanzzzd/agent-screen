@@ -7,6 +7,7 @@
 //! twin (`cg::unit_twin`), and each frame's screen rect is checked as well:
 //! frames of another screen are dropped.
 
+use agent_screen_model::sync::LockExt as _;
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::CVPixelBuffer;
 use screencapturekit::cm::{CMSampleBufferSCExt, SCFrameStatus};
@@ -49,14 +50,8 @@ impl Latest {
     /// while it is off, or before its first frame, which is what any
     /// change is compared with.
     pub(crate) fn counted(&self) -> Option<u64> {
-        (self.counting.load(Ordering::Acquire)
-            && !self
-                .samples
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0
-                .is_empty())
-        .then(|| self.changes.load(Ordering::Relaxed))
+        (self.counting.load(Ordering::Acquire) && !self.samples.locked().0.is_empty())
+            .then(|| self.changes.load(Ordering::Relaxed))
     }
 
     /// Whether changes are being counted, as while an agent acts.
@@ -72,10 +67,7 @@ impl Latest {
             // action's first changed frame would be treated as the baseline and
             // missed by `shared_app::Watcher`.
             let current = self.current();
-            let mut s = self
-                .samples
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = self.samples.locked();
             if s.0.is_empty()
                 && let Some((frame, _)) = current
             {
@@ -85,10 +77,7 @@ impl Latest {
             self.counting.store(true, Ordering::Release);
         } else {
             self.counting.store(false, Ordering::Release);
-            let mut s = self
-                .samples
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = self.samples.locked();
             s.0.clear();
             s.1.clear();
         }
@@ -99,10 +88,7 @@ impl Latest {
     fn record_frame(&self, serial: u64, buffer: CVPixelBuffer, skip: f64) {
         self.skip_bits.store(skip.to_bits(), Ordering::Relaxed);
         if self.counting.load(Ordering::Acquire) {
-            let mut guard = self
-                .samples
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = self.samples.locked();
             let (before, now) = &mut *guard;
             luma_grid_into(&buffer, skip, now);
             if changed(before, now) {
@@ -113,15 +99,8 @@ impl Latest {
         self.good_serial.fetch_max(serial, Ordering::Relaxed);
         self.from.store(serial, Ordering::Relaxed);
         let seq = self.delivered.fetch_add(1, Ordering::AcqRel) + 1;
-        *self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((Frame(buffer.clone()), seq));
-        *self
-            .frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Frame(buffer));
+        *self.current.locked() = Some((Frame(buffer.clone()), seq));
+        *self.frame.locked() = Some(Frame(buffer));
         self.notify.notify_waiters();
     }
 }
@@ -143,8 +122,7 @@ fn luma_grid_into(buffer: &CVPixelBuffer, skip: f64, out: &mut Vec<u8>) {
     }
     let (width, height) = (buffer.get_width_of_plane(0), buffer.get_height_of_plane(0));
     let row_bytes = buffer.get_bytes_per_row_of_plane(0);
-    // SAFETY: the base address is locked read-only just above and stays valid
-    // until `unlock_base_address` at the end of this function.
+    // SAFETY: the base address is locked read-only just above and stays valid until `unlock_base_address` at the end of this function.
     let base = unsafe { buffer.get_base_address_of_plane(0) }
         .cast::<u8>()
         .cast_const();
@@ -164,9 +142,7 @@ fn luma_grid_into(buffer: &CVPixelBuffer, skip: f64, out: &mut Vec<u8>) {
             let y = top + (height - top - 1) * gy / (GRID.1 - 1);
             for gx in 0..GRID.0 {
                 let x = (width - 1) * gx / (GRID.0 - 1);
-                // SAFETY: y < height and x < width of the locked plane, and
-                // row_bytes is its stride, so the offset stays inside the
-                // locked plane allocation.
+                // SAFETY: y < height and x < width of the locked plane, and row_bytes is its stride, so the offset stays inside the locked plane allocation.
                 out.push(unsafe { *base.add(y * row_bytes + x) });
             }
         }
@@ -194,8 +170,7 @@ fn changed(before: &[u8], now: &[u8]) -> bool {
 }
 
 pub(crate) struct Frame(pub CVPixelBuffer);
-// SAFETY: CVPixelBuffer is a retained, immutable CF object; moving it between
-// threads is safe.
+// SAFETY: CVPixelBuffer is a retained, immutable CF object; moving it between threads is safe.
 unsafe impl Send for Frame {}
 
 impl Frame {
@@ -206,36 +181,22 @@ impl Frame {
 
 impl Latest {
     pub(crate) fn take(&self) -> Option<CVPixelBuffer> {
-        self.frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .map(|f| f.0)
+        self.frame.locked().take().map(|f| f.0)
     }
 
     /// Retain the latest frame and its `delivered` sequence number without
     /// removing it from `Streams`.
     pub(crate) fn current(&self) -> Option<(Frame, u64)> {
         self.current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .locked()
             .as_ref()
             .map(|(f, seq)| (Frame(f.0.clone()), *seq))
     }
 
     pub(crate) fn clear(&self) {
-        *self
-            .frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let mut s = self
-            .samples
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self.frame.locked() = None;
+        *self.current.locked() = None;
+        let mut s = self.samples.locked();
         s.0.clear();
         s.1.clear();
         self.notify.notify_waiters();
@@ -270,9 +231,7 @@ fn verify_frame_bounds(
     mut check: impl FnMut(crate::model::Rect) -> Result<(), CGRect>,
 ) -> Result<crate::model::Rect, CGRect> {
     let want = {
-        let mut guard = cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = cached.locked();
         if guard.0 != stamp {
             *guard = read_bounds();
         }
@@ -282,9 +241,7 @@ fn verify_frame_bounds(
         Ok(want)
     } else {
         let fresh = read_bounds();
-        *cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh;
+        *cached.locked() = fresh;
         check(fresh.1).map(|()| fresh.1)
     }
 }
@@ -418,9 +375,8 @@ impl Capture {
                     return;
                 }
                 // Retain: the sample buffer goes away after this callback.
-                // SAFETY: `raw` is non-null (checked above) and points at the
-                // sample's CVImageBuffer, which stays alive for this callback.
-                // The get rule retains it, so the wrapper owns its own +1.
+                // SAFETY: `raw` is non-null (checked above) and points at the sample's CVImageBuffer, which stays alive
+                // for this callback. The get rule retains it, so the wrapper owns its own +1.
                 let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(raw.cast()) };
                 let skip = 40.0 / want.height.max(1.0);
                 latest.record_frame(serial, buffer, skip);
@@ -457,13 +413,8 @@ impl Capture {
     /// stream. Calls run one at a time and read `target` when their turn
     /// comes, so the last one leaves the newest rate in place.
     pub(crate) fn reconfigure(&self, target: &Mutex<(i32, (u32, u32))>) -> anyhow::Result<()> {
-        let _turn = self
-            .turn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (fps, pixels) = *target
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = self.turn.locked();
+        let (fps, pixels) = *target.locked();
         if fps > 0 {
             self.stream
                 .update_configuration(&configuration(pixels, fps))?;
@@ -476,10 +427,7 @@ impl Capture {
     /// Leave out status items that appeared since the stream started.
     /// Blocking.
     pub(crate) fn refresh_filter(&self, display_id: u32) {
-        let _turn = self
-            .turn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = self.turn.locked();
         if let Ok(filter) = super::screenshot::filter(display_id, false, false)
             && let Err(error) = self.stream.update_content_filter(&filter)
         {
@@ -549,12 +497,10 @@ mod tests {
         assert_eq!(buffer.lock_base_address(0), 0);
         let height = buffer.get_height_of_plane(0);
         let row_bytes = buffer.get_bytes_per_row_of_plane(0);
-        // SAFETY: the buffer's base address is locked just above and stays
-        // valid until it is unlocked below.
+        // SAFETY: the buffer's base address is locked just above and stays valid until it is unlocked below.
         let base = unsafe { buffer.get_base_address_of_plane(0) }.cast::<u8>();
         assert!(!base.is_null());
-        // SAFETY: `base` points at height * row_bytes writable bytes of the
-        // locked plane.
+        // SAFETY: `base` points at height * row_bytes writable bytes of the locked plane.
         unsafe {
             std::ptr::write_bytes(base, luma, height * row_bytes);
         }

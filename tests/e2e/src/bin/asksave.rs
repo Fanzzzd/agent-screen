@@ -11,17 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, kill_ours, our_binary, out, pid_of, probe, run, sh, sleep_ms,
-    start_test_app, stop_test_app, tool, try_osa,
+    Control, check, e2e_println, json, kill_ours, our_binary, out, pid_of, probe, run_e2e, sh,
+    sleep_ms, start_test_app, stop_test_app, tool, try_osa,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let app = ask_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test(&app, "Don't Save").and_then(|()| test(&app, "Cancel"));
@@ -31,7 +27,6 @@ fn main() -> ExitCode {
     })
 }
 
-/// tools/asksave.swift as an app, so `launch_app` takes it.
 fn ask_app() -> Result<PathBuf> {
     let app = out().join("AskSave.app");
     let macos = app.join("Contents/MacOS");
@@ -74,7 +69,7 @@ fn display_gone(id: u64, from: usize) -> bool {
 }
 
 fn test(app: &Path, answer: &str) -> Result<()> {
-    agent_screen_tests::e2e_println!("-- answering {answer}");
+    e2e_println!("-- answering {answer}");
     let control = Control::connect()?;
     let key = format!("asksave-{}", answer.len());
     let said = out().join("asksave.txt");

@@ -11,8 +11,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    CARD_MARGIN, Control, Value, check, debug_pid, e2e_eprintln, e2e_println, instance, json, out,
-    run, sh, sleep_ms, start_test_app, stop_test_app, windows_of,
+    CARD_MARGIN, Control, Value, check, debug_pid, e2e_println, json, out, run_e2e_only, sh,
+    sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -27,11 +27,7 @@ const CARDS: &[(&str, &str, &str)] = &[
 ];
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         stop_test_app();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         stop_test_app();

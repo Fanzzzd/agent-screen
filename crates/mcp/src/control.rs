@@ -15,7 +15,7 @@
 
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
-use crate::lock::LockExt;
+use agent_screen_model::sync::LockExt;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;

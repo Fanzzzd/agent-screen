@@ -120,7 +120,6 @@ fn antigravity_config(env: &Env) -> PathBuf {
     }
 }
 
-/// `OpenCode` reads opencode.jsonc when it is there, else opencode.json.
 fn opencode_config(env: &Env) -> PathBuf {
     let dir = env.config_home().join("opencode");
     let jsonc = dir.join("opencode.jsonc");

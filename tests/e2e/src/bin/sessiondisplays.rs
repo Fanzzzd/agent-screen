@@ -26,57 +26,34 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, check, e2e_eprintln, field_app, instance, json, out, pid_of, probe, run,
-    sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, McpClient, check, e2e_main, field_app, json, out, pid_of, run, sh_lenient, sleep_ms,
+    start_test_app, stop_test_app, window_on_display as on,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let tag = format!("--sessiondisplays-{}", std::process::id());
-    run(|| {
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
-        ])?;
-        field_app()?;
-        let result = test(&tag);
-        // Field goes before the app quits: a window left on a display the
-        // quit removes would show on the user's screen until Field ends.
-        sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", &tag]);
-        let field = format!("{}-field", tag.trim_start_matches('-'));
-        for _ in 0..30 {
-            if pid_of(&field).is_none() {
-                break;
+    e2e_main(|| {
+        let tag = format!("--sessiondisplays-{}", std::process::id());
+        run(|| {
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
+            ])?;
+            field_app()?;
+            let result = test(&tag);
+            // Field goes before the app quits: a window left on a display the
+            // quit removes would show on the user's screen until Field ends.
+            sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", &tag]);
+            let field = format!("{}-field", tag.trim_start_matches('-'));
+            for _ in 0..30 {
+                if pid_of(&field).is_none() {
+                    break;
+                }
+                sleep_ms(100);
             }
-            sleep_ms(100);
-        }
-        stop_test_app();
-        result
-    })
-}
-
-/// A display's bounds in global points.
-fn bounds_of(display: u64) -> Result<[f64; 4]> {
-    let b: Vec<f64> = probe(&["bounds", &display.to_string()])?
-        .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    anyhow::ensure!(b.len() == 4, "no bounds for display {display}");
-    Ok([b[0], b[1], b[2], b[3]])
-}
-
-/// Whether window `window` of `pid` has its center on display `display`.
-fn on(pid: u32, window: u64, display: u64) -> bool {
-    let Ok([x, y, w, h]) = bounds_of(display) else {
-        return false;
-    };
-    windows_of(pid).into_iter().any(|f| {
-        let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
-        f.id == window && cx >= x && cy >= y && cx < x + w && cy < y + h
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -99,7 +76,6 @@ fn is_turn(turn: &serde_json::Value, window: u64, st: &str) -> bool {
         && turn["s"].as_u64().is_some()
 }
 
-/// The client environment that makes every `McpClient` below one session.
 type ClientEnv<'a> = [(&'a str, &'a str); 2];
 
 fn test(tag: &str) -> Result<()> {
@@ -130,8 +106,6 @@ fn test(tag: &str) -> Result<()> {
     Ok(())
 }
 
-/// A session's displays: reuse without `new`, a second with it, and the
-/// latest one with both handles listed. Returns display A and B.
 fn two_displays(client: &McpClient) -> Result<(u64, u64)> {
     let create = |args: serde_json::Value| client.call("create_display", args);
 
@@ -179,8 +153,6 @@ fn two_displays(client: &McpClient) -> Result<(u64, u64)> {
     Ok((a, b))
 }
 
-/// Field opens on A, `place_window` moves it to B, then A ends and B goes
-/// on. Returns Field's pid and window.
 fn move_window_and_end_a(client: &McpClient, tag: &str, a: u64, b: u64) -> Result<(u32, u64)> {
     let launched = client.call(
         "launch_app",
@@ -254,9 +226,6 @@ fn move_window_and_end_a(client: &McpClient, tag: &str, a: u64, b: u64) -> Resul
     Ok((pid, window))
 }
 
-/// Wait past `schedule_sweep` (600 ms) so empty display A returns to the
-/// spare pool, then another session reuses A's parked spare (making no
-/// virtual display) and gets a holder-aware error within 1 s (#189).
 fn other_session_meets_holder(control: &Control, session: &str, a: u64, window: u64) -> Result<()> {
     control
         .call("debugShow", json!({ "surface": "dismiss", "displayId": a }))
@@ -313,7 +282,6 @@ fn other_session_meets_holder(control: &Control, session: &str, a: u64, window: 
     Ok(())
 }
 
-/// A reconnecting client within grace rebinds B and keeps it live.
 fn rebind_within_grace(reconnected: &McpClient, b: u64, pid: u32, window: u64) -> Result<()> {
     let rebound_queue = reconnected.tool(
         "input_queue",
@@ -340,9 +308,6 @@ fn rebind_within_grace(reconnected: &McpClient, b: u64, pid: u32, window: u64) -
     Ok(())
 }
 
-/// An overlapping client of the same session keeps B alive and inherits its
-/// `InputQueue` ownership when the earlier connection closes; B ends only
-/// after the last connection closes and the grace window expires.
 fn overlapping_clients(
     env: &ClientEnv,
     reconnected: &McpClient,
@@ -385,8 +350,6 @@ fn overlapping_clients(
     Ok(())
 }
 
-/// Once Field exits so B has no remaining windows in review, `sweep_ended`
-/// sweeps B out of the active display list into `spares`.
 fn swept_after_last_window(control: &Control, tag: &str, b: u64) {
     sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", tag]);
     let field = format!("{}-field", tag.trim_start_matches('-'));

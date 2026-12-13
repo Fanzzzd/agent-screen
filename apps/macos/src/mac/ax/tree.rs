@@ -53,8 +53,7 @@ pub(crate) fn web_url(target: WindowTarget) -> Option<String> {
 
 /// The window's first web area, breadth first.
 pub(crate) fn web_area(window: &AXUIElement) -> Option<Element> {
-    // SAFETY: `window` is a live reference, so the pointer is non-null and valid; `retain` takes
-    // its own reference.
+    // SAFETY: `window` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
     let window = unsafe { CFRetained::retain(NonNull::from(window)) };
     let mut queue = std::collections::VecDeque::from([(window, 0)]);
     let mut visited = 0;
@@ -87,8 +86,7 @@ pub(crate) fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> 
     let window = window_element(target)?;
     ask_for_web_tree(target.pid, &window);
     let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into
-    // it, and the coordinates are plain numbers.
+    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
     let error = unsafe {
         application(target.pid).copy_element_at_position(
             crate::num::to_f32(at.0),
@@ -97,8 +95,7 @@ pub(crate) fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> 
         )
     };
     let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out-
-    // pointer, which the `CFRetained` now releases.
+    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
     let mut element = unsafe { CFRetained::from_raw(raw) };
     if error != AXError::Success {
         return None;
@@ -164,8 +161,7 @@ pub(crate) struct Snapshot {
     pub depth_limited: bool,
 }
 // See Sendable.
-// SAFETY: `Snapshot` holds plain data and AX elements, which are thread-safe CF objects the AX API
-// accepts calls on from any thread (see `Sendable`).
+// SAFETY: `Snapshot` holds plain data and AX elements, which are thread-safe CF objects the AX API accepts calls on from any thread (see `Sendable`).
 unsafe impl Send for Snapshot {}
 
 /// The window's elements, positioned by their centers in display points
@@ -354,8 +350,7 @@ impl TreeWalker {
             }
             self.lines.push(format!("{}{line}", "  ".repeat(depth)));
             self.elements
-                // SAFETY: `element` is a live reference, so the pointer is non-null and valid;
-                // `retain` takes its own reference.
+                // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
                 .push(unsafe { CFRetained::retain(NonNull::from(element)) });
         }
         Some(agent_screen_model::tree::Branch { named, children })
@@ -367,7 +362,6 @@ fn is_direction_mark(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// "`AXButton`" → "button".
 fn short(name: &str) -> String {
     name.strip_prefix("AX").unwrap_or(name).to_lowercase()
 }
@@ -380,8 +374,7 @@ fn short(name: &str) -> String {
 pub(crate) fn page_digest(root: &AXUIElement, limit: usize) -> (u64, bool) {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    // SAFETY: `root` is a live reference, so the pointer is non-null and valid; `retain` takes its
-    // own reference.
+    // SAFETY: `root` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
     let mut stack = vec![unsafe { CFRetained::retain(NonNull::from(root)) }];
     let mut visits = 0;
     while let Some(element) = stack.pop() {

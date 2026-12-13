@@ -10,8 +10,8 @@
 use std::process::{Command, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, Rect, allow_on_your_screen, check, document_text, e2e_eprintln, e2e_println, instance,
-    json, open_stage, probe, quit_discarding, quoted, run, running, skip, sleep_ms, start_test_app,
+    Control, Rect, allow_on_your_screen, check, document_text, e2e_main, e2e_println, json,
+    open_stage, probe, quit_discarding, quoted, run, running, skip, sleep_ms, start_test_app,
     stop_test_app, type_in_viewer, wait_for_unlocked, wait_gone,
 };
 use anyhow::{Context, Result};
@@ -26,28 +26,26 @@ fn watch_front(stolen: &mut Vec<String>) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("TextEdit") {
-        skip("TextEdit is the user's");
-    }
-    if !wait_for_unlocked() {
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let result = test(&control);
-        // TextEdit must be gone before the app quits: one still quitting
-        // loses its display, and macOS shows its window on your screen.
-        if quit_discarding("TextEdit") && !wait_gone("TextEdit", 5000) {
-            e2e_println!("     TextEdit still runs 5 s after it was asked to quit");
+    e2e_main(|| {
+        if running("TextEdit") {
+            skip("TextEdit is the user's");
         }
-        drop(control);
-        stop_test_app();
-        result
+        if !wait_for_unlocked() {
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let result = test(&control);
+            // TextEdit must be gone before the app quits: one still quitting
+            // loses its display, and macOS shows its window on your screen.
+            if quit_discarding("TextEdit") && !wait_gone("TextEdit", 5000) {
+                e2e_println!("     TextEdit still runs 5 s after it was asked to quit");
+            }
+            drop(control);
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -153,7 +151,6 @@ fn test(control: &Control) -> Result<()> {
     check_hand_back(control, id, &mut stolen)
 }
 
-/// The Viewer opens on the stage, not the user's screen; returns its frame.
 fn check_viewer_on_stage(control: &Control) -> Result<Rect> {
     let frame = control.call("debugViewer", json!({}))?["frame"].clone();
     let [fx, fy, fw, fh]: Rect = serde_json::from_value(frame.clone())?;
@@ -175,7 +172,6 @@ fn check_viewer_on_stage(control: &Control) -> Result<Rect> {
     Ok([fx, fy, fw, fh])
 }
 
-/// The wait reports idle time, Let Continue hands control back and the agent types again.
 fn check_hand_back(control: &Control, id: u64, stolen: &mut Vec<String>) -> Result<()> {
     // A wait that times out while the user holds the display says how long
     // they have left the mouse and keyboard alone, so an agent can remind

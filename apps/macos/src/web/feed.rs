@@ -6,6 +6,7 @@ use super::{
 };
 use crate::mac::capture::{Frame, Latest};
 use crate::model::DisplayId;
+use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::web_preview::{PreviewToken, PreviewTokens, Route, preview_size};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -140,10 +141,7 @@ impl ClientLease {
     /// Release, keeping an idle `/frame.jpg` feed alive for the grace period.
     pub(super) fn finish_with_grace(mut self) {
         let state = self.state.clone();
-        let mut reg = state
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reg = state.registry.locked();
         extend_frame_grace(&state, &mut reg, self.display, &self.feed);
         self.release(&mut reg);
     }
@@ -155,10 +153,7 @@ impl Drop for ClientLease {
             return;
         }
         let state = self.state.clone();
-        let mut reg = state
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reg = state.registry.locked();
         self.release(&mut reg);
     }
 }
@@ -172,10 +167,7 @@ pub(super) enum Resolved {
 
 /// Route `target` and take the lease its response needs.
 pub(super) fn resolve_target(state: &Arc<ServerState>, target: &str) -> Option<Resolved> {
-    let mut reg = state
-        .registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = state.registry.locked();
     let (entry, token, route) = reg.tokens.resolve(target)?;
     let display = entry.display;
     let label = entry.label.clone();
@@ -227,16 +219,9 @@ fn spawn_feed(
 }
 
 fn abort_failed_feed(state: &ServerState, feed: &FeedHandle) {
-    let mut reg = state
-        .registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut reg = state.registry.locked();
     feed.expired.store(true, Ordering::Release);
-    let _ = feed
-        .grace_until
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let _ = feed.grace_until.locked().take();
     if reg
         .feeds
         .get(&feed.display)
@@ -270,10 +255,7 @@ fn extend_frame_grace(
         return;
     }
     let deadline = tokio::time::Instant::now() + FRAME_LEASE_GRACE;
-    let mut guard = feed
-        .grace_until
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = feed.grace_until.locked();
     let was_none = guard.is_none();
     *guard = Some(deadline);
     drop(guard);
@@ -296,14 +278,8 @@ async fn run_grace_task(state: Arc<ServerState>, display: DisplayId, feed: Arc<F
         tokio::pin!(stop);
         stop.as_mut().enable();
         let deadline = {
-            let mut reg = state
-                .registry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut guard = feed
-                .grace_until
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut reg = state.registry.locked();
+            let mut guard = feed.grace_until.locked();
             match *guard {
                 None => return,
                 Some(_) if feed.expired.load(Ordering::Acquire) => {
@@ -338,13 +314,7 @@ fn acquire_stream_lease(
         existing.leases.fetch_add(1, Ordering::AcqRel);
         existing.active_clients.fetch_add(1, Ordering::AcqRel);
         existing.stream_clients.fetch_add(1, Ordering::AcqRel);
-        if existing
-            .grace_until
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .is_some()
-        {
+        if existing.grace_until.locked().take().is_some() {
             existing.leases.fetch_sub(1, Ordering::AcqRel);
             existing.stop.notify_waiters();
         }
@@ -374,9 +344,6 @@ fn acquire_frame_target(
     Resolved::FrameWait(ClientLease::new(state, display, feed, false))
 }
 
-/// The stream the main thread answered the subscription with, or `None`
-/// when the feed stopped first, or the subscription failed and the feed
-/// ended.
 async fn await_latest(
     state: &ServerState,
     feed: &FeedHandle,
@@ -407,8 +374,6 @@ async fn await_latest(
     }
 }
 
-/// The newest frame not yet delivered, waiting for one; `None` when the
-/// feed stopped.
 async fn next_new_frame(
     feed: &FeedHandle,
     latest: &Latest,
@@ -441,8 +406,6 @@ async fn next_new_frame(
     }
 }
 
-/// Sleep `remaining`, cut short when the feed stops. Returns whether the
-/// feed is still running.
 async fn pace(feed: &FeedHandle, remaining: std::time::Duration) -> bool {
     let sleep_fut = tokio::time::sleep(remaining);
     tokio::pin!(sleep_fut);

@@ -14,43 +14,23 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, fixture, instance, json, out, probe, run, sh_lenient, skip, sleep_ms,
-    start_test_app, stop_test_app, tool,
+    Control, Value, check, e2e_main, e2e_println, fixture, json, out, probe, quit_electron_harness,
+    require_electron, run, sh_lenient, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&electron);
-        quit_harness();
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(&electron);
+            quit_electron_harness(0);
+            stop_test_app();
+            result
+        })
     })
-}
-
-/// This checkout's harness only: another worktree may run its own.
-fn quit_harness() {
-    let _ = sh_lenient(
-        "/usr/bin/pkill",
-        &[
-            "-f",
-            fixture("electron")
-                .to_str()
-                .expect("e2e paths are valid UTF-8"),
-        ],
-    );
 }
 
 /// Pixels in the top 24 rows of a screenshot unlike its corner.
@@ -114,14 +94,14 @@ fn test(electron: &std::path::Path) -> Result<()> {
                         .lines()
                         .filter(|l| l.contains("\"layer\":25") || l.contains("\"layer\":24"))
                         .collect();
-                    agent_screen_tests::e2e_println!(
+                    e2e_println!(
                         "round {round} shot {i}: {n} px in the strip\n  {}",
                         bar.join("\n  ")
                     );
                     leaks.push(format!("round {round} shot {i}: {n} px"));
                 }
             }
-            quit_harness();
+            quit_electron_harness(0);
             sleep_ms(500);
         }
         check(

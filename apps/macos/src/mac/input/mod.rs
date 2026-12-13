@@ -300,11 +300,9 @@ pub(crate) fn note_viewer_press(viewer: u32) {
     if front() != Some(own) {
         note_activation(Some(own));
     }
-    // SAFETY: takes no arguments; the native side only reads WindowServer's
-    // front process.
+    // SAFETY: takes no arguments; the native side only reads WindowServer's front process.
     let server = unsafe { SSFrontPid() };
-    // SAFETY: a plain window number in; the native side checks SkyLight's
-    // symbols and the window before acting on it.
+    // SAFETY: a plain window number in; the native side checks SkyLight's symbols and the window before acting on it.
     if server != own && !unsafe { SSMakeSelfFront(viewer) } {
         log::warn!("input: WindowServer's front process stays {server}");
     }
@@ -312,8 +310,7 @@ pub(crate) fn note_viewer_press(viewer: u32) {
 
 /// WindowServer's front process, -1 if it can't say.
 pub(crate) fn server_front() -> i32 {
-    // SAFETY: takes no arguments; the native side only reads WindowServer's
-    // front process.
+    // SAFETY: takes no arguments; the native side only reads WindowServer's front process.
     unsafe { SSFrontPid() }
 }
 
@@ -322,8 +319,7 @@ pub(crate) fn server_front() -> i32 {
 /// Nothing counts Agent Screen as the front app yet: the hold does once
 /// `server_front` confirms it.
 pub(crate) fn take_front(window: u32) -> bool {
-    // SAFETY: a plain window number in; the native side checks SkyLight's
-    // symbols and the window before acting on it.
+    // SAFETY: a plain window number in; the native side checks SkyLight's symbols and the window before acting on it.
     unsafe { SSMakeSelfFront(window) }
 }
 
@@ -340,8 +336,7 @@ pub(crate) fn give_front_if(pid: i32, window: u32, allowed: impl FnOnce() -> boo
     if !allowed() {
         return false;
     }
-    // SAFETY: plain integers in; the native side checks SkyLight's symbols and
-    // the process before acting on them.
+    // SAFETY: plain integers in; the native side checks SkyLight's symbols and the process before acting on them.
     unsafe { SSSetFrontProcess(pid, window) }
 }
 
@@ -349,8 +344,7 @@ pub(crate) fn give_front_if(pid: i32, window: u32, allowed: impl FnOnce() -> boo
 /// a click: a give-back of the front after another app activated itself
 /// leaves the app front with no key window (`SSMakeKeyWindow`).
 pub(crate) fn make_key_window(pid: i32, window: u32) -> bool {
-    // SAFETY: plain integers in; the native side checks SkyLight's
-    // symbols and the process before posting.
+    // SAFETY: plain integers in; the native side checks SkyLight's symbols and the process before posting.
     unsafe { SSMakeKeyWindow(pid, window) }
 }
 

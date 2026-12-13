@@ -18,8 +18,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Rect, check, e2e_eprintln, field_app, hid, instance, json, kill_ours, locked,
-    on_screen, open_user_stage, our_binary, out, run, sign_step, skip, sleep_ms, start_test_app,
+    Control, Rect, check, e2e_main, field_app, hid, json, kill_ours, locked, on_screen,
+    open_user_stage, our_binary, out, run, sign_step, skip, sleep_ms, start_test_app,
     stop_test_app, window_titled,
 };
 use anyhow::{Context, Result};
@@ -28,25 +28,23 @@ use serde_json::Value;
 const KEY: &str = "reviewtyping";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip(
-            "the screen is locked, and this test clicks and types with the real pointer and keyboard",
-        );
-    }
-    run(|| {
-        let field = field_app()?;
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
-        ])?;
-        let result = test(&field);
-        kill_ours(our_binary("Field"));
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if locked() {
+            skip(
+                "the screen is locked, and this test clicks and types with the real pointer and keyboard",
+            );
+        }
+        run(|| {
+            let field = field_app()?;
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
+            ])?;
+            let result = test(&field);
+            kill_ours(our_binary("Field"));
+            stop_test_app();
+            result
+        })
     })
 }
 

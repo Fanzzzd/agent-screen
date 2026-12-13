@@ -147,8 +147,6 @@ struct Frame {
     changing: bool,
 }
 
-/// The arrow's size `p` of the way through a click's press: in to 84%
-/// over the first third, then a small overshoot back.
 fn press_scale(p: f32) -> f32 {
     if p < 0.3 {
         1.0 - 0.16 * (p / 0.3)
@@ -158,7 +156,6 @@ fn press_scale(p: f32) -> f32 {
     }
 }
 
-/// How far the arrow nods `cycle` into its sway: down, held, then back.
 fn nod_at(cycle: f32) -> f32 {
     if (2.9..3.45).contains(&cycle) {
         to_f32(ease_in_out(f64::from((cycle - 2.9) / 0.55)))

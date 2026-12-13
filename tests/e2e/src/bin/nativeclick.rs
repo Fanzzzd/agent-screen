@@ -17,18 +17,14 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, e2e_eprintln, field_app, instance, json, kill_ours, login_app, open_stage,
-    our_binary, probe, run, sleep_ms, start_test_app, stop_test_app,
+    Control, check, field_app, json, kill_ours, login_app, open_stage, our_binary, probe, run_e2e,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let login = login_app()?;
         let field = field_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
@@ -63,7 +59,6 @@ fn title(control: &Control, id: u64) -> String {
         .unwrap_or_default()
 }
 
-/// Waits for the login app's real window, not its placeholder title.
 fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
     let mut window = None;
     for _ in 0..50 {
@@ -76,8 +71,6 @@ fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
     window.context("no login window")
 }
 
-/// Field opens over the login window: it goes below it, where a click
-/// on it doesn't raise it over the login fields. Returns the display's origin.
 fn move_field_below(control: &Control, id: u64, field: &Value) -> Result<Vec<f64>> {
     let origin: Vec<f64> = probe(&["bounds", &id.to_string()])?
         .split_whitespace()
@@ -100,7 +93,6 @@ fn move_field_below(control: &Control, id: u64, field: &Value) -> Result<Vec<f64
     Ok(origin)
 }
 
-/// Where the login window sits on the display, for the click rounds.
 struct Stage {
     id: u64,
     dw: f64,
@@ -110,7 +102,6 @@ struct Stage {
     top: f64,
 }
 
-/// One round: a last click elsewhere, one click in a login field, then a key.
 fn run_round(
     control: &Control,
     stage: &Stage,

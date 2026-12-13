@@ -2,6 +2,7 @@ use super::drag::{PanelKey, foreign_recorded_top_window_in};
 use crate::mac::{cg, click_diagnostics as diagnostics};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::open_menu::press_reaches;
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 use std::time::{Duration, Instant};
 
@@ -216,19 +217,13 @@ pub(super) fn panel_cache_valid(entry: &PanelCacheEntry, key: &[PanelKey], now: 
 fn cached_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
     let key = panel_keys(list);
     let now = Instant::now();
-    if let Some(entry) = PANEL_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
+    if let Some(entry) = PANEL_CACHE.locked().as_ref()
         && panel_cache_valid(entry, &key, now)
     {
         return entry.2.clone();
     }
     let panels = cg::remote_panels();
-    *PANEL_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((key, Instant::now(), panels.clone()));
+    *PANEL_CACHE.locked() = Some((key, Instant::now(), panels.clone()));
     panels
 }
 

@@ -21,15 +21,13 @@ pub(super) fn stamp_routing(
         target,
         |_| cg::routing_window_bounds(target),
         |field, value| {
-            // SAFETY: `event` is a live CGEvent borrowed for this call; the field and
-            // value are plain integers, and the native side checks SkyLight's symbols.
+            // SAFETY: `event` is a live CGEvent borrowed for this call; the field and value are plain integers, and the native side checks SkyLight's symbols.
             unsafe {
                 SSEventSetIntegerField(event, field, value);
             }
         },
         |local| {
-            // SAFETY: `event` is a live CGEvent borrowed for this call, and the point
-            // is passed by value; the native side checks SkyLight's symbols.
+            // SAFETY: `event` is a live CGEvent borrowed for this call, and the point is passed by value; the native side checks SkyLight's symbols.
             unsafe {
                 SSEventSetWindowLocation(event, CGPoint::new(local.0, local.1));
             }
@@ -135,8 +133,7 @@ pub(super) fn stamp_time(event: &CGEvent) {
         fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
     }
     // Nanoseconds of uptime, which AppKit reads as the event's time.
-    // SAFETY: `CLOCK_UPTIME_RAW` is a valid clock id, and the call takes no
-    // pointers; it returns 0 only if the clock id were invalid.
+    // SAFETY: `CLOCK_UPTIME_RAW` is a valid clock id, and the call takes no pointers; it returns 0 only if the clock id were invalid.
     let now = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
     CGEvent::set_timestamp(Some(event), now);
 }

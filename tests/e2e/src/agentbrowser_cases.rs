@@ -1,3 +1,4 @@
+use crate::LockExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,13 +97,10 @@ impl Watcher {
                             && f.x + f.width <= x + w + 1.0
                             && f.y + f.height <= y + h + 1.0;
                         if f.layer == 0 && !inside {
-                            found
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(format!(
-                                    "pid {pid} window {} at {},{} {}x{}",
-                                    f.id, f.x, f.y, f.width, f.height
-                                ));
+                            found.locked().push(format!(
+                                "pid {pid} window {} at {},{} {}x{}",
+                                f.id, f.x, f.y, f.width, f.height
+                            ));
                         }
                     }
                 }
@@ -121,11 +119,7 @@ impl Watcher {
         if let Some(t) = self.thread.take() {
             t.join().ok();
         }
-        let mut seen = self
-            .seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let mut seen = self.seen.locked().clone();
         seen.dedup();
         seen
     }
@@ -213,9 +207,7 @@ impl FrontWatch {
             while !stopped.load(Ordering::SeqCst) {
                 let now = front_pid();
                 let at = began.elapsed().as_millis();
-                let mut v = found
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut v = found.locked();
                 if now != front {
                     match v.last_mut() {
                         Some((pid, _, until)) if *pid == now && last == now => *until = at,
@@ -241,8 +233,7 @@ impl FrontWatch {
             t.join().ok();
         }
         self.seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .locked()
             .iter()
             .map(|(pid, from, until)| format!("{pid:?} from {from} to {until} ms"))
             .collect()

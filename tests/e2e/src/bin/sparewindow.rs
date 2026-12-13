@@ -31,40 +31,38 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, e2e_eprintln, e2e_println, field_app, fixture, instance, json, kill_ours,
-    our_binary, pid_of, probe, run, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_main, e2e_println, field_app, fixture, json, kill_ours, our_binary, pid_of,
+    probe, run, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let dia = std::env::var("E2E_DIA").as_deref() == Ok("1");
-    if dia && dia_pid().is_none() {
-        skip("Dia isn't running");
-    }
-    run(|| {
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_IDLE_SECS", "0"),
-            ("AGENTSCREEN_TEST_UNIT_TWIN", "1"),
-            ("AGENTSCREEN_TIDY_SECS", "30"),
-        ])?;
-        let result = if dia {
-            let page = format!("file://{}", fixture("web/keys.html").display());
-            test("Dia", Some(&page))
-        } else {
-            let field = field_app()?;
-            kill_ours(our_binary("Field"));
-            let result = test(field.to_str().context("field path")?, None);
-            kill_ours(our_binary("Field"));
+    e2e_main(|| {
+        let dia = std::env::var("E2E_DIA").as_deref() == Ok("1");
+        if dia && dia_pid().is_none() {
+            skip("Dia isn't running");
+        }
+        run(|| {
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_IDLE_SECS", "0"),
+                ("AGENTSCREEN_TEST_UNIT_TWIN", "1"),
+                ("AGENTSCREEN_TIDY_SECS", "30"),
+            ])?;
+            let result = if dia {
+                let page = format!("file://{}", fixture("web/keys.html").display());
+                test("Dia", Some(&page))
+            } else {
+                let field = field_app()?;
+                kill_ours(our_binary("Field"));
+                let result = test(field.to_str().context("field path")?, None);
+                kill_ours(our_binary("Field"));
+                result
+            };
+            stop_test_app();
             result
-        };
-        stop_test_app();
-        result
+        })
     })
 }
 
@@ -340,7 +338,6 @@ fn test(app: &str, page: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// A window macOS dropped on the spare stays there until the displays change again.
 fn check_window_returns_from_spare(
     control: &Control,
     spare: u64,
@@ -374,7 +371,6 @@ fn check_window_returns_from_spare(
     Ok(())
 }
 
-/// The regather put the window back and handed nothing to the user's screen.
 fn check_regather_log(from_app: usize, wid: i64, id: u64) {
     if std::env::var("E2E_LOG").is_ok() {
         let log = app_log();

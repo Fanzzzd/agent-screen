@@ -23,33 +23,17 @@
 
 use std::process::ExitCode;
 
-use agent_screen_tests::{
-    McpClient, check, instance, json, run, sleep_ms, start_test_app, stop_test_app,
-};
+use agent_screen_tests::{McpClient, check, e2e_log_text as log, json, run_e2e_app, sleep_ms};
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[
+    run_e2e_app(
+        &[
             ("AGENTSCREEN_LANG", "en"),
             ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
-        ])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
-}
-
-fn log() -> String {
-    std::fs::read_to_string(
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("Library/Logs/Agent Screen/displays-e2e.log"),
+        ],
+        test,
     )
-    .unwrap_or_default()
 }
 
 /// A client with no session hint, as omp and most clients are.

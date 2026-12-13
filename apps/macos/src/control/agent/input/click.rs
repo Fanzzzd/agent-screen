@@ -115,10 +115,8 @@ pub(in crate::control::agent) async fn click_action(
     call.post(hit_window, own, bound_to, aim, cx).await
 }
 
-/// The message of a queued element click whose window left its point.
 const UNQUEUED_CLICK_WINDOW_MOVED: &str = "the element's window is no longer at its center, as when it moved or another window covers it, so the queued click was not sent. Take a screenshot and get_window_state before you act again";
 
-/// One `click` call: where, how, and the forwarder bound to its display.
 struct ClickCall<'a> {
     core: &'a Entity<Core>,
     connection: u64,
@@ -144,7 +142,6 @@ impl ClickCall<'_> {
         })
     }
 
-    /// Still the display this call began on, and still the agent's to act.
     fn still_acting(&self, cx: &AsyncApp) -> Result<(), ControlError> {
         self.ensure_same_live(cx)?;
         if self.forwarder.agent_stopped() {
@@ -153,7 +150,6 @@ impl ClickCall<'_> {
         Ok(())
     }
 
-    /// A click on a User Display waits in the Input Queue for the user.
     async fn on_user_display(
         &self,
         binding: &DisplayBinding,
@@ -208,7 +204,6 @@ impl ClickCall<'_> {
         ))
     }
 
-    /// `realInput`: the click waits for the user's pointer.
     async fn queue_real(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Result<Arm, ControlError> {
         let (core, id, point, modifiers) = (self.core, self.id, self.point, self.modifiers);
         guard_agent_point(core, id, point, cx).await?;
@@ -241,8 +236,6 @@ impl ClickCall<'_> {
         ))
     }
 
-    /// A window of the user's front app, beside the window they work in:
-    /// the click goes beside it, never posted. None: the app is not shared.
     async fn beside_user_window(
         &self,
         target: crate::model::WindowTarget,
@@ -310,7 +303,6 @@ impl ClickCall<'_> {
         }
     }
 
-    /// Posts the click to the window at the point and reads how it went.
     async fn post(
         &self,
         hit_window: Option<(crate::model::WindowTarget, crate::model::Rect)>,

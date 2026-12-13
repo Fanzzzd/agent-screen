@@ -23,8 +23,7 @@ struct CMTime {
     epoch: i64,
 }
 
-// SAFETY: `CMTime` is `#[repr(C)]` with exactly the fields encoded here, in
-// the same order, matching Core Media's `CMTime` layout.
+// SAFETY: `CMTime` is `#[repr(C)]` with exactly the fields encoded here, in the same order, matching Core Media's `CMTime` layout.
 unsafe impl Encode for CMTime {
     const ENCODING: Encoding = Encoding::Struct(
         "?",
@@ -39,8 +38,7 @@ struct CMTimeRange {
     duration: CMTime,
 }
 
-// SAFETY: `CMTimeRange` is `#[repr(C)]` of two `CMTime`s, which is the layout
-// Core Media's `CMTimeRange` has.
+// SAFETY: `CMTimeRange` is `#[repr(C)]` of two `CMTime`s, which is the layout Core Media's `CMTimeRange` has.
 unsafe impl Encode for CMTimeRange {
     const ENCODING: Encoding = Encoding::Struct("?", &[CMTime::ENCODING, CMTime::ENCODING]);
 }
@@ -82,9 +80,8 @@ fn asset(path: &Path) -> Result<Retained<AnyObject>, String> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let none: Option<&AnyObject> = None;
     let class = class("AVURLAsset")?;
-    // SAFETY: `+[AVURLAsset URLAssetWithURL:options:]` takes an NSURL and a
-    // nullable NSDictionary and returns an autoreleased AVURLAsset or nil,
-    // which `Option<Retained<_>>` models.
+    // SAFETY: `+[AVURLAsset URLAssetWithURL:options:]` takes an NSURL and a nullable NSDictionary and returns an
+    // autoreleased AVURLAsset or nil, which `Option<Retained<_>>` models.
     let made: Option<Retained<AnyObject>> =
         unsafe { msg_send![class, URLAssetWithURL: &*url, options: none] };
     made.ok_or_else(|| format!("can't open {}", path.display()))
@@ -92,16 +89,12 @@ fn asset(path: &Path) -> Result<Retained<AnyObject>, String> {
 
 fn first_track(asset: &AnyObject, kind: &str) -> Option<Retained<AnyObject>> {
     // The synchronous form: these are local files, already written.
-    // SAFETY: `-[AVAsset tracksWithMediaType:]` takes an NSString media type
-    // and returns an NSArray of AVAssetTrack, matching the declared types.
+    // SAFETY: `-[AVAsset tracksWithMediaType:]` takes an NSString media type and returns an NSArray of AVAssetTrack, matching the declared types.
     let tracks: Retained<NSArray<AnyObject>> =
         unsafe { msg_send![asset, tracksWithMediaType: &*NSString::from_str(kind)] };
     tracks.firstObject()
 }
 
-/// The `AVMutableComposition` holding `video_track` whole and `audio_track`
-/// shifted by `offset` and cut to the video's length. `video_length` is the
-/// video asset's duration; `audio_length` the audio asset's.
 fn compose(
     video_track: &AnyObject,
     audio_track: &AnyObject,
@@ -111,14 +104,11 @@ fn compose(
 ) -> Result<Retained<AnyObject>, String> {
     let length = as_seconds(video_length);
     let class = class("AVMutableComposition")?;
-    // SAFETY: `+[AVMutableComposition composition]` takes no arguments and
-    // returns a new composition.
+    // SAFETY: `+[AVMutableComposition composition]` takes no arguments and returns a new composition.
     let composition: Retained<AnyObject> = unsafe { msg_send![class, composition] };
     let add = |kind: &str| -> Option<Retained<AnyObject>> {
-        // SAFETY: `-[AVMutableComposition addMutableTrackWithMediaType:
-        // preferredTrackID:]` takes an NSString and an int32 track ID
-        // (0 = kCMPersistentTrackID_Invalid, let AVFoundation pick) and
-        // returns a track or nil.
+        // SAFETY: `-[AVMutableComposition addMutableTrackWithMediaType: preferredTrackID:]` takes an NSString and an
+        // int32 track ID (0 = kCMPersistentTrackID_Invalid, let AVFoundation pick) and returns a track or nil.
         unsafe {
             msg_send![&composition, addMutableTrackWithMediaType: &*NSString::from_str(kind), preferredTrackID: 0i32]
         }
@@ -130,9 +120,8 @@ fn compose(
         start: seconds(0.0),
         duration: video_length,
     };
-    // SAFETY: `-[AVMutableCompositionTrack insertTimeRange:ofTrack:atTime:
-    // error:]` takes a CMTimeRange, an AVAssetTrack, a CMTime and an
-    // NSError** out-parameter, which `error` points to, and returns BOOL.
+    // SAFETY: `-[AVMutableCompositionTrack insertTimeRange:ofTrack:atTime: error:]` takes a CMTimeRange, an
+    // AVAssetTrack, a CMTime and an NSError** out-parameter, which `error` points to, and returns BOOL.
     let ok: bool = unsafe {
         msg_send![&picture, insertTimeRange: whole, ofTrack: video_track, atTime: seconds(0.0), error: &mut error]
     };
@@ -160,7 +149,6 @@ fn compose(
     Ok(composition)
 }
 
-/// Remove a partial or stale output; a file that is not there is fine.
 fn remove_output(out: &Path) {
     if let Err(error) = std::fs::remove_file(out)
         && error.kind() != std::io::ErrorKind::NotFound
@@ -173,9 +161,6 @@ fn remove_output(out: &Path) {
 /// and partial `.joined.mp4` unlinking finish strictly BEFORE `deadline`.
 const CANCEL_MARGIN: Duration = Duration::from_millis(750);
 
-/// Export `composition` to `out` without re-encoding, cancelling and
-/// removing any partial `out` strictly before `deadline`. `export_cutoff` is
-/// when the export itself must be done.
 fn export(
     composition: &AnyObject,
     out: &Path,
@@ -184,16 +169,14 @@ fn export(
 ) -> Result<(), String> {
     remove_output(out);
     let class = class("AVAssetExportSession")?;
-    // SAFETY: `+alloc` returns an uninitialised AVAssetExportSession, which
-    // `-initWithAsset:presetName:` consumes (taking an AVAsset and an
-    // NSString) and returns initialised or nil.
+    // SAFETY: `+alloc` returns an uninitialised AVAssetExportSession, which `-initWithAsset:presetName:` consumes
+    // (taking an AVAsset and an NSString) and returns initialised or nil.
     let session: Option<Retained<AnyObject>> = unsafe {
         msg_send![msg_send![class, alloc], initWithAsset: composition, presetName: &*NSString::from_str("AVAssetExportPresetPassthrough")]
     };
     let session = session.ok_or("can't make an export session")?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(&out.to_string_lossy()));
-    // SAFETY: `-setOutputURL:` takes an NSURL and `-setOutputFileType:` an
-    // NSString; both return void.
+    // SAFETY: `-setOutputURL:` takes an NSURL and `-setOutputFileType:` an NSString; both return void.
     unsafe {
         let () = msg_send![&session, setOutputURL: &*url];
         let () = msg_send![&session, setOutputFileType: &*NSString::from_str("public.mpeg-4")];
@@ -206,9 +189,7 @@ fn export(
         // The receiver is gone once the wait gave up; nothing to tell then.
         done.send(()).ok();
     });
-    // SAFETY: `-exportAsynchronouslyWithCompletionHandler:` takes a
-    // `void (^)(void)` block, which `block` is; AVFoundation copies it, so
-    // it outlives this call.
+    // SAFETY: `-exportAsynchronouslyWithCompletionHandler:` takes a `void (^)(void)` block, which `block` is; AVFoundation copies it, so it outlives this call.
     unsafe {
         let () = msg_send![&session, exportAsynchronouslyWithCompletionHandler: &*block];
     }
@@ -284,8 +265,7 @@ pub(crate) fn merge(
     let Some(audio_track) = first_track(&audio_asset, "soun") else {
         return Ok(false);
     };
-    // SAFETY: `-[AVAsset duration]` returns a CMTime, which `CMTime`
-    // mirrors field for field.
+    // SAFETY: `-[AVAsset duration]` returns a CMTime, which `CMTime` mirrors field for field.
     let video_length: CMTime = unsafe { msg_send![&video_asset, duration] };
     // SAFETY: as above, for the audio asset.
     let audio_length: CMTime = unsafe { msg_send![&audio_asset, duration] };

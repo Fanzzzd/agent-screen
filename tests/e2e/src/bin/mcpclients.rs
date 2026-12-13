@@ -20,22 +20,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use agent_screen_tests::{
-    check, cut, debug_app, instance, json, run, start_test_app, stop_test_app,
-};
+use agent_screen_tests::{check, cut, debug_app, e2e_println, json, run_e2e_en};
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 const SERVER: &str = "agent-screen-e2e";
@@ -121,7 +110,7 @@ fn test() -> Result<()> {
         };
         // A project's server loads only once approved.
         let approved = output(cli(&["mcp", "enable", SERVER]), &dir, 60)?;
-        agent_screen_tests::e2e_println!("     {}", approved.trim());
+        e2e_println!("     {}", approved.trim());
         let text = output(cli(&["mcp", "list-tools", SERVER]), &dir, 60)?;
         check(
             "Cursor's CLI lists create_display",
@@ -130,7 +119,7 @@ fn test() -> Result<()> {
         );
         ran += 1;
     } else {
-        agent_screen_tests::e2e_println!("     Cursor's CLI (cursor-agent) is not installed");
+        e2e_println!("     Cursor's CLI (cursor-agent) is not installed");
     }
 
     std::fs::remove_dir_all(

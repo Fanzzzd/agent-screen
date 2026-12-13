@@ -103,8 +103,6 @@ impl InputBar {
     }
 }
 
-/// What the bar says: its title, how to stop, the idle clock and what Stop
-/// ends.
 struct BarState {
     title: String,
     how: Option<&'static str>,
@@ -112,8 +110,6 @@ struct BarState {
     stops: Stops,
 }
 
-/// The bar's state for the grant or borrow in force, or `None` when it
-/// has nothing to say.
 fn bar_state(core: &Core) -> Option<BarState> {
     let preview = KEYBOARD_PREVIEW.with(Cell::get);
     let borrowing = core
@@ -175,7 +171,6 @@ fn bar_state(core: &Core) -> Option<BarState> {
     Some(state)
 }
 
-/// The bar's Stop: ends what `stops` names.
 fn press_stop(stops: Stops, shell: &WeakEntity<Shell>, cx: &mut App) {
     match stops {
         Stops::Grant => {

@@ -75,8 +75,7 @@ impl Report {
 pub fn online() -> Result<BTreeSet<String>, String> {
     let mut ids = [0u32; 64];
     let mut count = 0u32;
-    // SAFETY: `ids` holds 64 `u32`s, the capacity passed as `max`, and `count`
-    // is a valid `u32` out-parameter; both outlive the call.
+    // SAFETY: `ids` holds 64 `u32`s, the capacity passed as `max`, and `count` is a valid `u32` out-parameter; both outlive the call.
     let status = unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
     if status != 0 {
         return Err(format!(
@@ -92,11 +91,9 @@ pub fn online() -> Result<BTreeSet<String>, String> {
                 "CGDisplayCreateUUIDFromDisplayID returned null for online display {display}"
             ));
         }
-        // SAFETY: `id` is non-null and owned by us (Create rule), so the
-        // wrapper takes over the one retain and releases it on drop.
+        // SAFETY: `id` is non-null and owned by us (Create rule), so the wrapper takes over the one retain and releases it on drop.
         let id = unsafe { CFUUID::wrap_under_create_rule(id) };
-        // SAFETY: `id` is a live CFUUID and a null allocator selects the
-        // default one; the result is a +1 retained CFString or null.
+        // SAFETY: `id` is a live CFUUID and a null allocator selects the default one; the result is a +1 retained CFString or null.
         let text = unsafe { CFUUIDCreateString(std::ptr::null(), id.as_concrete_TypeRef()) };
         if text.is_null() {
             return Err(format!(
@@ -130,16 +127,14 @@ fn unregister(uuid: &str) -> Result<bool, String> {
 
 fn unregister_now(uuid: &str) -> bool {
     let text = CFString::new(uuid);
-    // SAFETY: `text` is a live CFString and a null allocator selects the
-    // default one; the result is a +1 retained CFUUID or null.
+    // SAFETY: `text` is a live CFString and a null allocator selects the default one; the result is a +1 retained CFUUID or null.
     let id = unsafe { CFUUIDCreateFromString(std::ptr::null(), text.as_concrete_TypeRef()) };
     if id.is_null() {
         return false;
     }
     // SAFETY: `id` is non-null and owned by us (Create rule).
     let id = unsafe { CFUUID::wrap_under_create_rule(id) };
-    // SAFETY: `kColorSyncDisplayDeviceClass` is a constant CFString exported by
-    // ColorSync, and `id` is a live CFUUID for the duration of the call.
+    // SAFETY: `kColorSyncDisplayDeviceClass` is a constant CFString exported by ColorSync, and `id` is a live CFUUID for the duration of the call.
     unsafe { ColorSyncUnregisterDevice(kColorSyncDisplayDeviceClass, id.as_concrete_TypeRef()) }
 }
 
@@ -168,7 +163,6 @@ pub fn lock() -> Result<File, String> {
     Ok(file)
 }
 
-/// The folder holding the registry.
 fn registry_dir() -> &'static Path {
     Path::new(REGISTRY)
         .parent()

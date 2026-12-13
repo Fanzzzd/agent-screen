@@ -8,6 +8,7 @@
 //! watches.
 
 use agent_screen_model::app_notes::{AppNote, AppNotes, NoteError};
+use agent_screen_model::sync::LockExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -15,8 +16,7 @@ fn cache() -> MutexGuard<'static, AppNotes> {
     static CACHE: OnceLock<Mutex<AppNotes>> = OnceLock::new();
     CACHE
         .get_or_init(|| Mutex::new(crate::state::store().get().unwrap_or_default()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .locked()
 }
 
 static REVISION: AtomicU64 = AtomicU64::new(0);

@@ -80,7 +80,6 @@ fn superseded(id: DisplayId, window: u32) -> ControlError {
 
 const OWNERSHIP_CHANGED: &str = "the window's ownership changed before reopen settled";
 
-/// One window being claimed for a display and put on it.
 struct Settling<'a> {
     core: &'a Entity<Core>,
     target: WindowTarget,
@@ -153,8 +152,6 @@ impl<'a> Settling<'a> {
         self.action.is_none_or(|at| same_action(self.id, at))
     }
 
-    /// True while this display still owns the window (and a reopen's token
-    /// may still return it).
     fn owned_check(&self) -> impl Fn() -> bool + Copy + Send + 'static {
         let (id, target, serial) = (self.id, self.target, self.claimed_serial);
         let (lifetime, token) = (self.initial.1, self.reopen_token);
@@ -165,7 +162,6 @@ impl<'a> Settling<'a> {
         }
     }
 
-    /// The records the claim took over go back as they were.
     fn release_stale(&self, cx: &mut AsyncApp) {
         self.core.update(cx, |c, cx| {
             release_reopen_claim(
@@ -180,7 +176,6 @@ impl<'a> Settling<'a> {
         });
     }
 
-    /// Gives the claim up: the window is not the display's after all.
     fn release_claim(&self, cx: &mut AsyncApp) {
         self.core.update(cx, |c, cx| {
             if same_lifetime_in(c, self.id, Some(self.initial)) {
@@ -199,8 +194,6 @@ impl<'a> Settling<'a> {
         });
     }
 
-    /// A reopened window the user took stays with them when it is
-    /// positively on their screen. True when it does.
     async fn keep_with_user(&self, tok: u64, cx: &mut AsyncApp) -> bool {
         let (target, id, initial, claimed_serial) =
             (self.target, self.id, self.initial, self.claimed_serial);
@@ -252,9 +245,6 @@ impl<'a> Settling<'a> {
         }
     }
 
-    /// An app given a file may close the window it opened first and show
-    /// the document in another, as Pages does importing text: follow the
-    /// app to that one.
     async fn follow_app(&mut self, cx: &mut AsyncApp) -> Result<(), ControlError> {
         let (closed, other) = replacement(self.core, self.target, self.follow, cx).await;
         match new_window::next(self.follow, closed, other) {
@@ -284,7 +274,6 @@ impl<'a> Settling<'a> {
         Ok(())
     }
 
-    /// The checks a reopened window passes before each placement.
     async fn check_reopened(&self, tok: u64, cx: &mut AsyncApp) -> Result<(), ControlError> {
         let (target, id) = (self.target, self.id);
         if self.claimed_serial.is_some_and(|ser| {
@@ -326,8 +315,6 @@ impl<'a> Settling<'a> {
         }
     }
 
-    /// The window is on the display: focus it, keep it inside, and have it
-    /// guarded where AeroSpace may take it back.
     async fn adopt_placed(
         &self,
         placed: windows::Window,
@@ -440,7 +427,6 @@ impl<'a> Settling<'a> {
         }
     }
 
-    /// A reopened window that never reached the display.
     async fn unplaced_reopen(
         &self,
         tok: u64,
@@ -463,8 +449,6 @@ impl<'a> Settling<'a> {
         ))
     }
 
-    /// A new window that never reached the display: left where it opened,
-    /// it would sit on the user's screen.
     async fn unplaced(&self, last_error: Option<String>, cx: &mut AsyncApp) -> ControlError {
         let target = self.target;
         let minimized = cx

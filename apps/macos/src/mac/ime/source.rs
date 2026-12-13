@@ -9,9 +9,8 @@ use objc2_core_foundation::CFString;
 /// An input source, retained.
 pub(super) struct Source(pub(super) *mut std::ffi::c_void);
 
-// SAFETY: a `Source` is a retained TIS input source reference. The reference is
-// an immutable, thread-safe CoreFoundation object, and every TIS call that
-// uses it runs on the main thread through `on_main`.
+// SAFETY: a `Source` is a retained TIS input source reference. The reference is an immutable, thread-safe
+// CoreFoundation object, and every TIS call that uses it runs on the main thread through `on_main`.
 unsafe impl Send for Source {}
 
 // SAFETY: shared access never calls TIS off the main thread; see `Send` above.
@@ -21,8 +20,7 @@ unsafe impl Sync for Source {}
 /// input source call races the main thread's own, as GPUI's on a source
 /// change. Never from a task the main thread waits on.
 pub(super) fn on_main<T: Send>(work: impl FnOnce() -> T + Send) -> T {
-    // SAFETY: `pthread_main_np` takes no arguments and only reads the calling
-    // thread's identity.
+    // SAFETY: `pthread_main_np` takes no arguments and only reads the calling thread's identity.
     if unsafe { libc::pthread_main_np() } == 1 {
         return work();
     }
@@ -43,21 +41,18 @@ pub(crate) fn secure_input() -> bool {
 /// Viewer's event monitor runs there.
 pub(crate) fn current_kind() -> agent_screen_model::viewer_keys::Source {
     use agent_screen_model::viewer_keys::Source as Kind;
-    // SAFETY: returns a retained input source reference or null; `Source` below
-    // releases it. Main thread only, as the doc says.
+    // SAFETY: returns a retained input source reference or null; `Source` below releases it. Main thread only, as the doc says.
     let source = unsafe { TISCopyCurrentKeyboardInputSource() };
     if source.is_null() {
         return Kind::Layout;
     }
     let source = Source(source);
-    // SAFETY: `source.0` is the non-null, retained source copied above, and the
-    // property key is a TIS constant. The result is unretained and null-checked.
+    // SAFETY: `source.0` is the non-null, retained source copied above, and the property key is a TIS constant. The result is unretained and null-checked.
     let kind = unsafe { TISGetInputSourceProperty(source.0, kTISPropertyInputSourceType) };
     if kind.is_null() {
         return Kind::Layout;
     }
-    // SAFETY: `kind` is non-null, and a source's type property is a CFString that
-    // `source` keeps alive until the end of this function.
+    // SAFETY: `kind` is non-null, and a source's type property is a CFString that `source` keeps alive until the end of this function.
     let kind = unsafe { &*kind.cast::<CFString>() };
     // SAFETY: `kTISTypeKeyboardLayout` is a process-lifetime CFString constant.
     let layout = unsafe { &*kTISTypeKeyboardLayout.cast::<CFString>() };
@@ -75,8 +70,7 @@ pub(crate) fn input_method_bundle() -> Option<String> {
         if current_kind() != agent_screen_model::viewer_keys::Source::InputMethod {
             return None;
         }
-        // SAFETY: returns a retained source or null; `Source` releases it. This
-        // runs on the main thread through `on_main`.
+        // SAFETY: returns a retained source or null; `Source` releases it. This runs on the main thread through `on_main`.
         let source = unsafe { TISCopyCurrentKeyboardInputSource() };
         if source.is_null() {
             return None;
@@ -84,16 +78,14 @@ pub(crate) fn input_method_bundle() -> Option<String> {
         let source = Source(source);
         // SAFETY: `source.0` is the non-null, retained source copied above.
         let id = unsafe { TISGetInputSourceProperty(source.0, kTISPropertyBundleID) };
-        // SAFETY: `id` is non-null, and a source's bundle id property is a
-        // CFString that `source` keeps alive until the closure returns.
+        // SAFETY: `id` is non-null, and a source's bundle id property is a CFString that `source` keeps alive until the closure returns.
         (!id.is_null()).then(|| unsafe { &*id.cast::<CFString>() }.to_string())
     })
 }
 
 pub(super) fn current_source_id() -> Option<String> {
     on_main(|| {
-        // SAFETY: returns a retained source or null; `Source` releases it. This
-        // runs on the main thread through `on_main`.
+        // SAFETY: returns a retained source or null; `Source` releases it. This runs on the main thread through `on_main`.
         let now = unsafe { TISCopyCurrentKeyboardInputSource() };
         if now.is_null() {
             return None;
@@ -173,8 +165,7 @@ pub(super) fn switch_source_if(
         match switch_source_with(
             wanted_id,
             || {
-                // SAFETY: returns a retained source or null; `Source` releases it.
-                // This runs on the main thread through `on_main`.
+                // SAFETY: returns a retained source or null; `Source` releases it. This runs on the main thread through `on_main`.
                 let now = unsafe { TISCopyCurrentKeyboardInputSource() };
                 if now.is_null() {
                     return None;
@@ -184,8 +175,7 @@ pub(super) fn switch_source_if(
                 Some((before, id))
             },
             allowed,
-            // SAFETY: `wanted.0` is a retained source that `wanted` keeps alive, and
-            // this runs on the main thread through `on_main`.
+            // SAFETY: `wanted.0` is a retained source that `wanted` keeps alive, and this runs on the main thread through `on_main`.
             || unsafe { TISSelectInputSource(wanted.0) },
         ) {
             Ok(Some((before, wanted_id))) => SourceSwitch::Switched { before, wanted_id },
@@ -205,8 +195,7 @@ pub(super) fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool 
         restore_source_with(
             wanted_id,
             || {
-                // SAFETY: returns a retained source or null; `Source` releases it.
-                // This runs on the main thread through `on_main`.
+                // SAFETY: returns a retained source or null; `Source` releases it. This runs on the main thread through `on_main`.
                 let now = unsafe { TISCopyCurrentKeyboardInputSource() };
                 if now.is_null() {
                     return None;
@@ -214,8 +203,7 @@ pub(super) fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool 
                 let now = Source(now);
                 try_source_id(now.0)
             },
-            // SAFETY: `before.0` is a retained source that `before` keeps alive, and
-            // this runs on the main thread through `on_main`.
+            // SAFETY: `before.0` is a retained source that `before` keeps alive, and this runs on the main thread through `on_main`.
             || unsafe { TISSelectInputSource(before.0) },
         )
     });
@@ -228,8 +216,7 @@ pub(super) fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool 
 impl Drop for Source {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` is non-null and holds the +1 retain that `Source`
-            // owns, released exactly once here.
+            // SAFETY: `self.0` is non-null and holds the +1 retain that `Source` owns, released exactly once here.
             unsafe { CFRelease(self.0) };
         }
     }
@@ -239,22 +226,19 @@ fn try_source_id(source: *mut std::ffi::c_void) -> Option<String> {
     if source.is_null() {
         return None;
     }
-    // SAFETY: `source` is non-null, and every caller passes a source it keeps
-    // alive for this call. The result is unretained and null-checked below.
+    // SAFETY: `source` is non-null, and every caller passes a source it keeps alive for this call. The result is unretained and null-checked below.
     let id = unsafe { TISGetInputSourceProperty(source, kTISPropertyInputSourceID) };
     if id.is_null() {
         return None;
     }
-    // SAFETY: `id` is non-null, and a source's id property is a CFString that the
-    // caller's source keeps alive until the copy by `to_string`.
+    // SAFETY: `id` is non-null, and a source's id property is a CFString that the caller's source keeps alive until the copy by `to_string`.
     let s = unsafe { &*id.cast::<CFString>() }.to_string();
     (!s.is_empty()).then_some(s)
 }
 
 /// The input source with this id, if it is enabled.
 pub(super) fn find_source(id: &str) -> Option<Source> {
-    // SAFETY: a null filter lists the enabled sources. The result is an owned
-    // CFArray, or null, and is released below.
+    // SAFETY: a null filter lists the enabled sources. The result is an owned CFArray, or null, and is released below.
     let list = unsafe { TISCreateInputSourceList(std::ptr::null(), false) };
     if list.is_null() {
         return None;

@@ -9,7 +9,6 @@ use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-/// `text` without surrounding whitespace, reusing its allocation.
 fn trim_owned(mut text: String) -> String {
     text.truncate(text.trim_end().len());
     let lead = text.len() - text.trim_start().len();

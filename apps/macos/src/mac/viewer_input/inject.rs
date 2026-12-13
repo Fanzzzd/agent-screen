@@ -161,8 +161,7 @@ pub(super) fn text_input(window: &NSWindow, text: &str, commit: bool) -> Result<
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct NSRange(usize, usize);
-    // SAFETY: `NSRange` is `repr(C)` with two `usize` fields, and the encoding
-    // names exactly that struct.
+    // SAFETY: `NSRange` is `repr(C)` with two `usize` fields, and the encoding names exactly that struct.
     unsafe impl objc2::Encode for NSRange {
         const ENCODING: objc2::Encoding =
             objc2::Encoding::Struct("NSRange", &[usize::ENCODING, usize::ENCODING]);

@@ -53,7 +53,6 @@ const HOT_KEY_PRESSED: u32 = 5;
 const CMD: u32 = 1 << 8;
 const OPTION: u32 = 1 << 11;
 const CONTROL: u32 = 1 << 12;
-/// '`ASst`'.
 const SIGNATURE: u32 = 0x4153_7374;
 
 thread_local! {
@@ -97,9 +96,8 @@ fn sync_want(want: bool) {
         return;
     }
     if !want {
-        // SAFETY: `current` is non-null here (`want != current.is_null()` held
-        // with `want` false), so it is the reference RegisterEventHotKey wrote to
-        // HOTKEY on this main thread, and it is cleared right after this call.
+        // SAFETY: `current` is non-null here (`want != current.is_null()` held with `want` false), so it is the
+        // reference RegisterEventHotKey wrote to HOTKEY on this main thread, and it is cleared right after this call.
         let status = unsafe { UnregisterEventHotKey(current) };
         if status != 0 {
             log::warn!("autonomy: the Stop chord could not be unregistered: {status}");
@@ -109,18 +107,16 @@ fn sync_want(want: bool) {
         log::info!("autonomy: the Stop chord is unregistered");
         return;
     }
-    // SAFETY: takes no arguments and only reads Carbon's process-wide event
-    // target; main thread only, as `sync_want` checked above.
+    // SAFETY: takes no arguments and only reads Carbon's process-wide event target; main thread only, as `sync_want` checked above.
     let target = unsafe { GetApplicationEventTarget() };
     if !HANDLER.with(Cell::get) {
         let spec = EventTypeSpec {
             class: CLASS_KEYBOARD,
             kind: HOT_KEY_PRESSED,
         };
-        // SAFETY: `target` is the application event target just fetched. `pressed`
-        // has the `EventHandlerProcPtr` signature. `&raw const spec` points to one
-        // live `EventTypeSpec`, matching the count of 1, and Carbon copies it before
-        // returning. The user-data and out pointers are allowed to be null.
+        // SAFETY: `target` is the application event target just fetched. `pressed` has the `EventHandlerProcPtr`
+        // signature. `&raw const spec` points to one live `EventTypeSpec`, matching the count of 1, and Carbon copies
+        // it before returning. The user-data and out pointers are allowed to be null.
         let status = unsafe {
             InstallEventHandler(
                 target,
@@ -138,9 +134,8 @@ fn sync_want(want: bool) {
         HANDLER.with(|h| h.set(true));
     }
     let mut hotkey = std::ptr::null_mut();
-    // SAFETY: `target` is the application event target. The id is passed by value,
-    // and `&raw mut hotkey` points to a live local that Carbon fills with the
-    // registration reference before returning.
+    // SAFETY: `target` is the application event target. The id is passed by value, and `&raw mut hotkey` points to a
+    // live local that Carbon fills with the registration reference before returning.
     let status = unsafe {
         RegisterEventHotKey(
             u32::from(PERIOD_KEYCODE),

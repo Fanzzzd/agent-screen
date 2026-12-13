@@ -1,17 +1,14 @@
 use super::buttons::LEFT;
 use super::{
-    AFTER_RELEASE, HOVER, Holding, Outcome, PRESS_HOLD, Poster, Release, SESSION_INPUT,
-    SESSION_WAIT, STEP_GAP, TAG, inputs_busy, secure_blocked, touched,
+    AFTER_RELEASE, HOVER, Holding, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP,
+    TAG, begin_poster, secure_blocked, touched,
 };
 use super::{come_forward, cursor_location};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
-    CGMouseButton,
-};
+use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType, CGMouseButton};
 use std::thread;
 use std::time::Duration;
 
@@ -20,8 +17,7 @@ use std::time::Duration;
 /// thread has no autorelease pool of its own, so the read gets one.
 fn drag_board() -> isize {
     objc2::rc::autoreleasepool(|_| {
-        // SAFETY: `NSPasteboardNameDrag` is AppKit's constant name for the drag
-        // pasteboard, and the lookup is thread-safe; the pasteboard is retained.
+        // SAFETY: `NSPasteboardNameDrag` is AppKit's constant name for the drag pasteboard, and the lookup is thread-safe; the pasteboard is retained.
         unsafe {
             objc2_app_kit::NSPasteboard::pasteboardWithName(objc2_app_kit::NSPasteboardNameDrag)
         }
@@ -29,9 +25,6 @@ fn drag_board() -> isize {
     })
 }
 
-/// What a drag's moves did: why they stopped, where the pointer was, when it
-/// first reached the drop window, and how long the system's drag session
-/// took to begin.
 struct Travel {
     stopped: Option<&'static str>,
     at: (f64, f64),
@@ -39,7 +32,6 @@ struct Travel {
     session: Option<Duration>,
 }
 
-/// The moves of one drag, from its press to just before its release.
 struct Glide<'a, F> {
     poster: &'a Poster,
     target_pid: i32,
@@ -104,8 +96,6 @@ impl<F: Fn((f64, f64)) -> bool> Glide<'_, F> {
         }
     }
 
-    /// How long after the press the drag pasteboard changed, if it does
-    /// within `limit` or before the user touches anything.
     fn wait_for_session(&self, board: isize, limit: Duration) -> Option<Duration> {
         let waiting = std::time::Instant::now();
         loop {
@@ -120,14 +110,6 @@ impl<F: Fn((f64, f64)) -> bool> Glide<'_, F> {
     }
 }
 
-/// If the drag aborted, cancel any active drag session with Escape directed
-/// ONLY to `target_pid` via `CGEvent::post_to_pid` while `!touched()`,
-/// `!secure_blocked()`, and `can_escape()`. Then ALWAYS pick a verified
-/// unprotected release point, even if `touched()` fired (the user may have
-/// moved the pointer over a Protected App or pressed a key while the pointer
-/// sat over a newly protected destination). If every active display is
-/// covered by unapproved Protected Apps, deliver the release only directly to
-/// `target_pid` when unprotected, or suppress global HID release.
 fn abort_release(
     poster: &Poster,
     target_pid: i32,
@@ -191,18 +173,9 @@ pub(crate) fn drag(
     can_escape: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
-    };
-    let poster = Poster {
-        source: Some(source),
-        flags,
+    let (_session, poster) = match begin_poster(flags) {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     let began = std::time::Instant::now();
     let checks = std::cell::Cell::new((0u32, Duration::ZERO));
@@ -325,8 +298,6 @@ pub(crate) fn drag(
     }
 }
 
-/// A click's press must stop: the button goes up where it is safe. The point
-/// may now be under Agent Screen's own window or a Protected App.
 fn abort_click(
     poster: &Poster,
     pid: i32,
@@ -381,18 +352,9 @@ pub(crate) fn click_at(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
-    };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
-    };
-    let poster = Poster {
-        source: Some(source),
-        flags,
+    let (_session, poster) = match begin_poster(flags) {
+        Ok(v) => v,
+        Err(out) => return out,
     };
     let (button, bit, down, up, dragged) = super::direct::direct_button(click.button);
     let pid = target.pid;

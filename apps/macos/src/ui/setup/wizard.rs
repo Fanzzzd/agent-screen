@@ -15,10 +15,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, img, prelude::FluentBuilder, px, svg,
 };
 
-/// A step's footer: its note and the secondary button beside Continue.
 type StepFooter = (Option<&'static str>, Option<AnyElement>);
 
-/// A step's badge in the rail: its number, or a check once finished.
 fn step_number(n: u8, on: bool, fin: bool, theme: &Theme) -> Div {
     div()
         .flex_none()
@@ -53,7 +51,6 @@ impl Setup {
         (wizard, self.ready(), self.connected(), prompt_done)
     }
 
-    /// Each step's number, title and one-line state for the rail.
     fn step_labels(
         &self,
         wizard: Wizard,
@@ -245,7 +242,6 @@ impl Setup {
             .into_any_element()
     }
 
-    /// Step 1: the required and optional permissions.
     fn permissions_step(
         &self,
         blocks: &mut Blocks,
@@ -288,7 +284,6 @@ impl Setup {
         )
     }
 
-    /// Step 2: the agent clients, with Skip in the footer.
     fn connect_step(
         &self,
         blocks: &mut Blocks,
@@ -323,7 +318,6 @@ impl Setup {
         )
     }
 
-    /// Step 3: the test prompt.
     fn try_step(&self, blocks: &mut Blocks, theme: &Theme) -> StepFooter {
         blocks.add(Some(
             div()

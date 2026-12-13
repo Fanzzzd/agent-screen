@@ -6,20 +6,31 @@ use super::super::handback::{
 };
 use crate::model::WindowTarget;
 use agent_screen_model::ime::handback_confirmed;
+use std::cell::Cell;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// A hand-back with the hold armed, whose last read finds `focus`: whether it
-/// was confirmed, and what the hold's finish was told.
-fn handback_reading(
+const TARGET: WindowTarget = WindowTarget {
+    pid: 500,
+    window_id: 20,
+};
+
+const fn saved_front(pid: i32, window: Option<u32>) -> SavedFront {
+    SavedFront {
+        pid: Some(pid),
+        window,
+        main: window,
+    }
+}
+
+fn handback_with_finish(
     saved: SavedFront,
-    target: WindowTarget,
     focus: (Option<i32>, Option<i32>, Option<u32>),
-) -> (bool, Option<bool>) {
-    let mut told = None;
-    let ok = complete_handback_with(
+    finish: impl FnMut(bool) -> bool,
+) -> bool {
+    complete_handback_with(
         saved,
-        target,
+        TARGET,
         true,
         |_, _, _| {},
         |_| {},
@@ -27,41 +38,61 @@ fn handback_reading(
         || {},
         || {},
         |_| focus,
-        |confirmed| {
-            told = Some(confirmed);
-            confirmed
+        finish,
+    )
+}
+
+fn handback_reading(
+    saved: SavedFront,
+    focus: (Option<i32>, Option<i32>, Option<u32>),
+) -> (bool, Option<bool>) {
+    let mut told = None;
+    let ok = handback_with_finish(saved, focus, |confirmed| {
+        told = Some(confirmed);
+        confirmed
+    });
+    (ok, told)
+}
+
+fn run_emergency_activate(cancelled: bool) -> Vec<i32> {
+    let mut activated = Vec::new();
+    emergency_handback_with(
+        999,
+        saved_front(999, None),
+        TARGET,
+        &|| cancelled,
+        || Some(500),
+        |_| Some(20),
+        |_, _, _| false,
+        |pid, allowed| {
+            if allowed() {
+                activated.push(pid);
+                true
+            } else {
+                false
+            }
         },
     );
-    (ok, told)
+    activated
 }
 
 #[test]
 fn handback_confirms_window_and_global_focus_and_drops_keys_otherwise() {
-    let target = WindowTarget {
-        pid: 500,
-        window_id: 20,
-    };
-    let saved = SavedFront {
-        pid: Some(500),
-        window: Some(10),
-        main: Some(10),
-    };
+    let saved = saved_front(500, Some(10));
 
     // Case 1: same PID, distinct user window restored and globally focused -> confirmed = true.
     let mut restored_windows = false;
     let mut finish_arg = None;
     let ok = complete_handback_with(
         saved,
-        target,
+        TARGET,
         true,
         |front, _, _| {
             assert_eq!(front, 500);
             restored_windows = true;
         },
         |_| {},
-        |front, want| {
-            assert_eq!((front, want), (500, Some(10)));
-        },
+        |front, want| assert_eq!((front, want), (500, Some(10))),
         || {},
         || {},
         |_| (Some(500), Some(500), Some(10)),
@@ -70,75 +101,26 @@ fn handback_confirms_window_and_global_focus_and_drops_keys_otherwise() {
             confirmed
         },
     );
-    assert!(restored_windows);
-    assert!(ok);
+    assert!(restored_windows && ok);
     assert_eq!(finish_arg, Some(true));
 
-    // Case 2: same PID, agent window 20 stayed focused -> confirmed = false
-    // so `armed_hold::finish_id` drops held key downs instead of replaying
-    // into the agent's window.
-    let (ok, told) = handback_reading(saved, target, (Some(500), Some(500), Some(20)));
-    assert!(!ok);
-    assert_eq!(told, Some(false));
-
-    // Case 3: Spotlight / non-activating panel (pid 999) owns global
-    // keyboard focus while saved app (pid 100) still reads frontmost and
-    // focused window 1 -> must NOT confirm replay.
-    let (ok, told) = handback_reading(
-        SavedFront {
-            pid: Some(100),
-            window: Some(1),
-            main: Some(1),
-        },
-        target,
-        (Some(100), Some(999), Some(1)),
-    );
-    assert!(!ok);
-    assert_eq!(told, Some(false));
-
-    // Case 4: same PID, saved window unknown -> confirmed = false.
-    let (ok, told) = handback_reading(
-        SavedFront {
-            pid: Some(500),
-            window: None,
-            main: None,
-        },
-        target,
-        (Some(500), Some(500), Some(20)),
-    );
-    assert!(!ok);
-    assert_eq!(told, Some(false));
-
-    // Case 5: different PID, front app failed to return -> confirmed = false.
-    let (ok, told) = handback_reading(
-        SavedFront {
-            pid: Some(100),
-            window: Some(1),
-            main: Some(1),
-        },
-        target,
-        (Some(500), Some(500), Some(20)),
-    );
-    assert!(!ok);
-    assert_eq!(told, Some(false));
+    // Cases 2-5: agent window stayed focused; non-activating panel owns global
+    // focus; saved window unknown; or front app failed to return -> confirmed = false.
+    for (front, focus) in [
+        (saved, (Some(500), Some(500), Some(20))),
+        (saved_front(100, Some(1)), (Some(100), Some(999), Some(1))),
+        (saved_front(500, None), (Some(500), Some(500), Some(20))),
+        (saved_front(100, Some(1)), (Some(500), Some(500), Some(20))),
+    ] {
+        assert_eq!(handback_reading(front, focus), (false, Some(false)));
+    }
 
     // Case 6: initial confirmation succeeded, then mid-drain focus loss
     // caused `finish_hold` to drop keys and return false -> overall false.
-    let ok = complete_handback_with(
-        saved,
-        target,
-        true,
-        |_, _, _| {},
-        |_| {},
-        |_, _| {},
-        || {},
-        || {},
-        |_| (Some(500), Some(500), Some(10)),
-        |confirmed| {
-            assert!(confirmed);
-            false
-        },
-    );
+    let ok = handback_with_finish(saved, (Some(500), Some(500), Some(10)), |confirmed| {
+        assert!(confirmed);
+        false
+    });
     assert!(!ok);
 }
 
@@ -146,7 +128,7 @@ fn handback_confirms_window_and_global_focus_and_drops_keys_otherwise() {
 fn focus_switch_during_window_ipc_fails_target_and_handback_checks() {
     // Target check: global app matches before per-app window IPC, then
     // another app/panel steals global focus during the window query.
-    let global_owner = std::cell::Cell::new(Some(500));
+    let global_owner = Cell::new(Some(500));
     let ok = target_focused_with(
         || global_owner.get(),
         || {
@@ -172,14 +154,15 @@ fn focus_switch_during_window_ipc_fails_target_and_handback_checks() {
         500,
         20,
     );
-    assert!(!ok);
-    assert!(!window_queried);
+    assert!(!ok && !window_queried);
 
+    let confirmed =
+        |(front, app, win)| handback_confirmed(Some(100), Some(10), 500, 20, front, app, win);
     // Hand-back confirmation: saved app owns focus before window IPC, then
     // a non-activating panel takes global focus during the window query
     // while saved app stays frontmost. Held keys must be dropped (confirmed=false).
-    let focused_app = std::cell::Cell::new(Some(100));
-    let (front_now, focused_app_now, focused_window_now) = read_handback_focus_with(
+    let focused_app = Cell::new(Some(100));
+    assert!(!confirmed(read_handback_focus_with(
         Some(100),
         9999,
         |_| {
@@ -188,56 +171,31 @@ fn focus_switch_during_window_ipc_fails_target_and_handback_checks() {
         },
         || Some(100), // saved app still reads frontmost
         || focused_app.get(),
-    );
-    assert!(!handback_confirmed(
-        Some(100),
-        Some(10),
-        500,
-        20,
-        front_now,
-        focused_app_now,
-        focused_window_now,
-    ));
+    )));
 
     // Stable saved app + window confirms hand-back.
-    let (front_now, focused_app_now, focused_window_now) =
-        read_handback_focus_with(Some(100), 9999, |_| Some(10), || Some(100), || Some(100));
-    assert!(handback_confirmed(
+    assert!(confirmed(read_handback_focus_with(
         Some(100),
-        Some(10),
-        500,
-        20,
-        front_now,
-        focused_app_now,
-        focused_window_now,
-    ));
+        9999,
+        |_| Some(10),
+        || Some(100),
+        || Some(100),
+    )));
 }
 
 #[test]
 fn handback_wait_keeps_waiting_until_frontmost_pid_catches_up_to_ax_focus() {
-    let saved = SavedFront {
-        pid: Some(100),
-        window: Some(10),
-        main: Some(10),
-    };
-    let target = WindowTarget {
-        pid: 500,
-        window_id: 20,
-    };
-    let polls = std::cell::Cell::new(0u64);
+    let polls = Cell::new(0u64);
     let ready = wait_for_handback_with(
-        saved,
-        target,
+        saved_front(100, Some(10)),
+        TARGET,
         || {
             let n = polls.get();
             polls.set(n + 1);
-            if n < 3 {
-                // AX focus (100, window 10) already returned, but frontmost_pid
-                // still reports target (500): wait must NOT exit early!
-                (Some(500), Some(100), Some(10))
-            } else {
-                (Some(100), Some(100), Some(10))
-            }
+            // For n < 3, AX focus (100, window 10) already returned, but
+            // frontmost_pid still reports target (500): wait must NOT exit early!
+            let front = if n < 3 { 500 } else { 100 };
+            (Some(front), Some(100), Some(10))
         },
         || {},
         |_| {},
@@ -275,23 +233,14 @@ fn bounded_handback_check_cuts_off_hung_ax_query_at_remaining_budget() {
 
 #[test]
 fn emergency_handback_rechecks_same_pid_window_inside_guard_and_respects_takeover() {
-    let saved = SavedFront {
-        pid: Some(500),
-        window: Some(10),
-        main: Some(10),
-    };
-    let target = WindowTarget {
-        pid: 500,
-        window_id: 20,
-    };
     // Same-PID user switches from agent window (20) to user window (30)
     // while `give_front_if` acquires its lock -> guard rejects `give_front`.
-    let focused = std::cell::Cell::new(Some(20u32));
+    let focused = Cell::new(Some(20u32));
     let mut gave_front = false;
     emergency_handback_with(
         500,
-        saved,
-        target,
+        saved_front(500, Some(10)),
+        TARGET,
         &|| false,
         || Some(500),
         |_| focused.get(),
@@ -314,46 +263,6 @@ fn emergency_handback_rechecks_same_pid_window_inside_guard_and_respects_takeove
 
     // Different-PID saved app (including Agent Screen) activates when
     // target is still frontmost, unless Takeover cancelled the borrow.
-    let mut activated = Vec::new();
-    let saved_other = SavedFront {
-        pid: Some(999),
-        window: None,
-        main: None,
-    };
-    emergency_handback_with(
-        999,
-        saved_other,
-        target,
-        &|| false,
-        || Some(500),
-        |_| Some(20),
-        |_, _, _| false,
-        |pid, allowed| {
-            if allowed() {
-                activated.push(pid);
-                true
-            } else {
-                false
-            }
-        },
-    );
-    assert_eq!(activated, vec![999]);
-
-    let mut activated_on_takeover = false;
-    emergency_handback_with(
-        999,
-        saved_other,
-        target,
-        &|| true,
-        || Some(500),
-        |_| Some(20),
-        |_, _, _| false,
-        |_, allowed| {
-            if allowed() {
-                activated_on_takeover = true;
-            }
-            false
-        },
-    );
-    assert!(!activated_on_takeover);
+    assert_eq!(run_emergency_activate(false), vec![999]);
+    assert!(run_emergency_activate(true).is_empty());
 }

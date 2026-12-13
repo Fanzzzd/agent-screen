@@ -109,7 +109,6 @@ pub(in crate::control::agent) async fn act(
     Ok(note)
 }
 
-/// The element an action works on, with what each kind of action needs.
 struct Act<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -137,8 +136,6 @@ impl Act<'_> {
         ))
     }
 
-    /// Each AX call blocks until the app answers, up to the 1 s timeout,
-    /// and an action that opens a modal holds it all that time.
     async fn off_main(
         &self,
         cx: &mut AsyncApp,
@@ -187,9 +184,6 @@ impl Act<'_> {
         Ok(done)
     }
 
-    /// The window the click went to, if any.
-    /// `own`: the element's own windows, for a click that stands for its
-    /// press, which goes out only to one of them.
     async fn click(
         &self,
         button: Button,
@@ -242,9 +236,6 @@ impl Act<'_> {
         }
     }
 
-    /// A click that stands for a press: it goes out only while the window
-    /// at the element's center is the element's own, checked as the press
-    /// goes out, and None means nothing was sent.
     async fn press_click(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
         let (_, own) = element_center(self.element, self.window, self.center, cx).await;
         if self.click(Button::Left, 1, Some(own), cx).await?.is_none() {
@@ -255,8 +246,6 @@ impl Act<'_> {
         Ok(())
     }
 
-    /// `press`: an accessibility press, or a click for an element that
-    /// lists none. Returns the note an unlisted press earns.
     async fn press(&self, cx: &mut AsyncApp) -> Result<Option<String>, ControlError> {
         let window = self.window;
         // Dia answers AXPress with success on an element that lists
@@ -297,8 +286,6 @@ impl Act<'_> {
         }
     }
 
-    /// What a write to the element answered, as the agent hears it:
-    /// `refused` words the failure for an answer that did not take.
     fn written(
         &self,
         answer: Option<ax::Action>,
@@ -340,7 +327,6 @@ impl Act<'_> {
         })
     }
 
-    /// `increment` and `decrement`, with no fallback click.
     async fn step(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
         if self.forwarder.agent_stopped() {
             return Err(self.stopped_before());

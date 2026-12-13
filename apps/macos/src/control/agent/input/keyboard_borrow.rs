@@ -88,7 +88,6 @@ pub(in crate::control::agent) async fn through_input_method(
     run.type_keys(turn, keys, source, mode, cx).await
 }
 
-/// One Keyboard Borrow on a display's target window.
 struct Borrowing<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -98,8 +97,6 @@ struct Borrowing<'a> {
 }
 
 impl Borrowing<'_> {
-    /// The wait took seconds: the display, its access and the target
-    /// again, so the keys don't go to a window taken back meanwhile.
     async fn after_wait(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
         let (core, id, forwarder, bounds) = (self.core, self.id, &self.forwarder, self.bounds);
         let gone = core.read_with(cx, |c, _| {
@@ -135,7 +132,6 @@ impl Borrowing<'_> {
         });
     }
 
-    /// Types the keys under the Red Glow, then gives the keyboard back.
     async fn type_keys(
         &self,
         turn: impl Sized,
@@ -222,7 +218,6 @@ impl Borrowing<'_> {
     }
 }
 
-/// What a finished Keyboard Borrow means for the agent.
 fn borrow_reply(
     typed: Result<crate::mac::ime::BorrowOutcome, String>,
     id: DisplayId,

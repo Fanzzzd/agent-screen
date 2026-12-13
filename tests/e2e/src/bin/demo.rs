@@ -17,9 +17,9 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Rect, capture, document_text, json, open_stage, out, probe, quit_discarding, quoted,
-    root, run, running, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
-    type_in_viewer, wait_for_unlocked,
+    Control, Rect, capture, document_text, e2e_println, json, open_stage, out, probe,
+    quit_discarding, quoted, root, run, running, sh_lenient, skip, sleep_ms, start_test_app,
+    stop_test_app, tool, type_in_viewer, wait_for_unlocked,
 };
 use anyhow::{Context, Result, bail};
 
@@ -234,7 +234,7 @@ fn record(
     pause(2000);
     let done = Instant::now();
     let text = document_text();
-    agent_screen_tests::e2e_println!("TextEdit: {}", quoted(&text));
+    e2e_println!("TextEdit: {}", quoted(&text));
     if !text.contains("Looks good, ship it.") || !text.ends_with("Publishing now.") {
         bail!("the story didn't reach TextEdit");
     }
@@ -263,6 +263,6 @@ fn record(
     if !ffmpeg.status.success() {
         bail!("{}", String::from_utf8_lossy(&ffmpeg.stderr));
     }
-    agent_screen_tests::e2e_println!("{}", gif.display());
+    e2e_println!("{}", gif.display());
     Ok(())
 }

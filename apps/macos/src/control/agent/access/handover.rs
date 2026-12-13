@@ -161,15 +161,12 @@ pub(in crate::control::agent) async fn hand_over(
     Ok(handed_over_reply(by, target.window_id, &title, from_dock))
 }
 
-/// What the main thread confirms before the window moves.
 type Confirmed = (
     crate::mac::input::Forwarder,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
     Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
 );
 
-/// A Hand Over under way: confirms, places and commits it, and says why it
-/// failed when it did.
 struct Moving<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -182,8 +179,6 @@ struct Moving<'a> {
 }
 
 impl Moving<'_> {
-    /// The last word before the move, on the main thread, where revokes,
-    /// Takeovers and Take Backs happen.
     fn confirm(&self, c: &mut Core) -> Result<Confirmed, ControlError> {
         let (id, initial, target, ticket) = (self.id, self.initial, self.target, self.ticket);
         let (request_seq, app_name) = (self.request_seq, self.app_name);
@@ -212,7 +207,6 @@ impl Moving<'_> {
         }
     }
 
-    /// Commit the Handover record once the window is on the display.
     fn commit(
         &self,
         c: &mut Core,
@@ -259,7 +253,6 @@ impl Moving<'_> {
             Err(ended_during_lifetime_in(c, id, initial))
         }
     }
-    /// `Ok` when the window landed on the display despite the error `e`.
     async fn check(&self, e: &str, cx: &mut AsyncApp) -> Result<(), ControlError> {
         let (core, id, initial, target) = (self.core, self.id, self.initial, self.target);
         let app_name = self.app_name;
@@ -304,14 +297,8 @@ impl Moving<'_> {
     }
 }
 
-/// The app's bundle and whether the window is in transit, as the mode saw
-/// them when it let the move go ahead.
 type ModeCheck = (Option<String>, bool);
 
-/// The mode decided before the off-thread reads: decide again, with no
-/// await between this and the move, in case the user pressed Stop or
-/// started using the window meanwhile. Gives the check the move keeps
-/// using and the display the window is on now.
 async fn recheck_mode(
     core: &Entity<Core>,
     id: DisplayId,
@@ -361,7 +348,6 @@ async fn recheck_mode(
     Ok(((bundle, transit.is_some()), now_physical_on))
 }
 
-/// What a Hand Over claims the window with.
 struct Claim<'a> {
     id: DisplayId,
     initial: Option<(crate::model::DisplayKind, u64)>,
@@ -375,7 +361,6 @@ struct Claim<'a> {
 }
 
 impl Claim<'_> {
-    /// Claim the window for display `id`, or say why it can't be.
     fn run(
         self,
         c: &mut Core,
@@ -424,7 +409,6 @@ impl Claim<'_> {
     }
 }
 
-/// The reply of a Hand Over that landed.
 fn handed_over_reply(by: &str, window_id: u32, title: &str, from_dock: bool) -> Map<String, Value> {
     Map::from_iter([
         ("handedOver".into(), Value::Bool(true)),

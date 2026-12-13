@@ -441,7 +441,6 @@ pub async fn run(
     Ok(finish(result))
 }
 
-/// What the app says about this Mac and the user's settings for reports.
 async fn report_context(control: &Control, session: &Session) -> Result<Object, ControlError> {
     control
         .call("reportContext", json!({ "sessionKey": session.key }))
@@ -455,7 +454,6 @@ async fn report_context(control: &Control, session: &Session) -> Result<Object, 
         })
 }
 
-/// The report, redacted, with the facts that decide what happens to it.
 struct Prepared {
     report: Report,
     /// The app's build, which is what the user updates.
@@ -530,7 +528,6 @@ fn prepare(
     }
 }
 
-/// Add the restart note to an answer when the client runs an older process.
 fn finish(mut out: Value, pipe: Option<&str>, version: &str) -> Value {
     if let Some(pipe) = pipe {
         let restart = format!(
@@ -542,8 +539,6 @@ fn finish(mut out: Value, pipe: Option<&str>, version: &str) -> Value {
     out
 }
 
-/// Search GitHub for the report's fingerprint and read the latest release.
-/// Returns what was found, the latest release tag, and how the check went.
 async fn look_up(
     github: &GitHub,
     fingerprint: &str,
@@ -561,7 +556,6 @@ async fn look_up(
     Ok((found.unwrap_or_default(), latest.ok().flatten(), checked))
 }
 
-/// The status and note for what the sender did with the report.
 fn sent_status(sent: &Sent) -> (&'static str, String) {
     match sent {
         Sent::Off => (

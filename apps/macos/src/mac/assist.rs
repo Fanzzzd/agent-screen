@@ -143,9 +143,8 @@ define_class!(
         // always reach DragTile directly in this non-activating panel.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> *mut NSView {
-            // SAFETY: `-[NSView hitTest:]` takes an NSPoint and returns the
-            // hit NSView or nil, which `*mut NSView` models; `super(self)`
-            // calls the superclass implementation on this very object.
+            // SAFETY: `-[NSView hitTest:]` takes an NSPoint and returns the hit NSView or nil, which `*mut NSView`
+            // models; `super(self)` calls the superclass implementation on this very object.
             let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
             if hit.is_null() {
                 std::ptr::null_mut()
@@ -208,8 +207,7 @@ define_class!(
                 icon.setSize(NSSize::new(ICON, ICON));
                 let inset = (TILE - ICON) / 2.0;
                 let frame = NSRect::new(NSPoint::new(inset, inset), NSSize::new(ICON, ICON));
-                // SAFETY: the contents are an NSImage, which AppKit accepts as
-                // dragging-item contents (a pasteboard-writable object).
+                // SAFETY: the contents are an NSImage, which AppKit accepts as dragging-item contents (a pasteboard-writable object).
                 unsafe { item.setDraggingFrame_contents(frame, Some(&icon)) };
             }
             let items = NSArray::from_retained_slice(&[item]);
@@ -226,9 +224,7 @@ define_class!(
 impl DragTile {
     fn new(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(());
-        // SAFETY: `this` is an allocated, ivar-initialised `DragTile`;
-        // `-[NSView initWithFrame:]` takes an NSRect and returns the
-        // initialised object.
+        // SAFETY: `this` is an allocated, ivar-initialised `DragTile`; `-[NSView initWithFrame:]` takes an NSRect and returns the initialised object.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
@@ -278,8 +274,7 @@ fn build(mtm: MainThreadMarker) -> Assist {
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(true);
     panel.setMovable(false);
-    // SAFETY: the panel is owned by `Retained` here, so AppKit must not
-    // release it on close as well; `false` keeps one owner.
+    // SAFETY: the panel is owned by `Retained` here, so AppKit must not release it on close as well; `false` keeps one owner.
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -320,8 +315,7 @@ fn build(mtm: MainThreadMarker) -> Assist {
         icon.setImage(Some(&image));
     }
     // Clicks go to DragTile via its hitTest: override; unregister drop targets too.
-    // SAFETY: `-[NSView unregisterDraggedTypes]` takes no arguments and
-    // returns void.
+    // SAFETY: `-[NSView unregisterDraggedTypes]` takes no arguments and returns void.
     let () = unsafe { msg_send![&icon, unregisterDraggedTypes] };
     tile.addSubview(&icon);
     card.addSubview(&tile);
@@ -580,8 +574,7 @@ fn collect_lists(el: &AXUIElement, depth: usize, deadline: Instant, out: &mut Ve
     }
     let role = ax::string_attribute(el, "AXRole");
     if matches!(role.as_deref(), Some("AXOutline" | "AXTable")) {
-        // SAFETY: `el` is a live reference, so the pointer is non-null and
-        // valid; `retain` takes its own +1 on the CF object.
+        // SAFETY: `el` is a live reference, so the pointer is non-null and valid; `retain` takes its own +1 on the CF object.
         out.push(unsafe { CFRetained::retain(NonNull::from(el)) });
         return;
     }
@@ -604,8 +597,7 @@ fn inspect_row(
 ) -> (bool, bool) {
     let mut name_match = false;
     let mut checkbox_on = None;
-    // SAFETY: `row` is a live reference, so the pointer is non-null and
-    // valid; `retain` takes its own +1 on the CF object.
+    // SAFETY: `row` is a live reference, so the pointer is non-null and valid; `retain` takes its own +1 on the CF object.
     let root = unsafe { CFRetained::retain(NonNull::from(row)) };
     let mut stack = vec![(root, 0usize)];
     while let Some((el, depth)) = stack.pop() {

@@ -208,7 +208,6 @@ pub(in crate::control::agent) async fn held_url_window(
     .await
 }
 
-/// Just started and no window yet: its menus may not have the item yet.
 async fn just_started(pid: i32, cx: &mut AsyncApp) -> bool {
     off(cx, move || {
         app::launched_within(pid, LATE_WINDOW_WAIT)
@@ -219,8 +218,6 @@ async fn just_started(pid: i32, cx: &mut AsyncApp) -> bool {
     .await
 }
 
-/// Presses the app's New Window item, with its catch let through only
-/// while the press goes out.
 async fn press_new_window(
     pid: i32,
     pause: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -243,8 +240,6 @@ async fn press_new_window(
         .await
 }
 
-/// A browser that keeps its pages in its own windows: the page goes into
-/// the agents' window on this display, through the page it shows.
 async fn into_display_window(
     id: DisplayId,
     only: i32,

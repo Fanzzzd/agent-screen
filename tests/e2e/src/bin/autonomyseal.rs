@@ -23,17 +23,13 @@ use std::process::ExitCode;
 use agent_screen_model::autonomy::Setting;
 use agent_screen_store::Sealed;
 use agent_screen_tests::{
-    Control, Value, check, e2e_sealer, e2e_store, instance, json, put_back_autonomy, run,
+    Control, Value, check, e2e_sealer, e2e_store, json, put_back_autonomy, run_e2e_only,
     set_autonomy_file, start_test_app, stop_test_app, stored_autonomy, support_dir,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         stop_test_app();
         let before = stored_autonomy();
         let result = forged()

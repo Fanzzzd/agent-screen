@@ -49,63 +49,46 @@ use agent_screen_tests::sharedbrowser_cases::{
     rect, request_number, said, select_and_link, tree, user_input, user_touched,
 };
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, e2e_eprintln, e2e_println, fixture,
-    fronts_during, hid, instance, json, out, restore, run, sh_lenient, skip, sleep_ms, snapshot,
-    start_test_app, stop_test_app, tool, wait_for_idle,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, fixture,
+    fronts_during, hid, json, out, quit_electron_harness, require_electron, restore, run,
+    sh_lenient, sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    if !wait_for_idle() {
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            180_000,
-            "the harness's user window stands in for your own browser window, on your screen on purpose",
-        );
-        let before = snapshot();
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let made = control.call(
+    e2e_main(|| {
+        let electron = require_electron();
+        if !wait_for_idle() {
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                180_000,
+                "the harness's user window stands in for your own browser window, on your screen on purpose",
+            );
+            let before = snapshot();
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let made = control.call(
             "createDisplay",
             json!({ "sessionKey": KEY, "title": "Shared browser", "width": 1280, "height": 800 }),
         )?;
-        let id = made["displayId"].clone();
-        let log = out().join("sharedbrowser-keys.log");
-        std::fs::remove_file(&log).ok();
-        let result = test(&control, &id, &electron, &log, &before.front);
-        quit_harness();
-        control
-            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-            .ok();
-        restore(&before);
-        stop_test_app();
-        result
+            let id = made["displayId"].clone();
+            let log = out().join("sharedbrowser-keys.log");
+            std::fs::remove_file(&log).ok();
+            let result = test(&control, &id, &electron, &log, &before.front);
+            quit_electron_harness(1000);
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            restore(&before);
+            stop_test_app();
+            result
+        })
     })
 }
 
-/// This checkout's harness only: another worktree may run its own.
-fn quit_harness() {
-    let _ = sh_lenient(
-        "/usr/bin/pkill",
-        &["-f", fixture("electron").to_str().unwrap_or_default()],
-    );
-    sleep_ms(1000);
-}
-
-/// A click or type request at a point of the agent's window.
 fn at(id: &Value, (x, y): (i64, i64)) -> Value {
     json!({ "sessionKey": KEY, "displayId": id, "x": x, "y": y })
 }
@@ -182,7 +165,6 @@ fn test(
     Ok(())
 }
 
-/// Opens the harness and waits for its agent window to show on the display.
 fn open_harness(
     control: &Control,
     id: &Value,
@@ -224,8 +206,6 @@ fn open_harness(
     })
 }
 
-/// The user working in the harness: it comes to the front, and its user
-/// window becomes key. Returns the harness's pid and the log length then.
 fn bring_harness_to_front(
     control: &Control,
     id: &Value,
@@ -297,8 +277,6 @@ fn bring_harness_to_front(
     Ok((pid, start.len()))
 }
 
-/// Click, type, Return and a button press in the agent's window while the
-/// user's window is key.
 fn agent_field_and_button(
     control: &Control,
     id: &Value,
@@ -357,8 +335,6 @@ fn agent_field_and_button(
     Ok(())
 }
 
-/// With your front app back, the harness is in the background and takes
-/// posted keys in the agent's window, and its user window sees none.
 fn background_takes_posted_keys(
     control: &Control,
     id: &Value,

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, card_of, check, cut, debug_pid, instance, json, listening, pid_i32, run,
+    Control, Value, card_of, check, cut, debug_pid, instance, json, listening, pid_i32, run_e2e,
     sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
@@ -23,11 +23,7 @@ use anyhow::{Context, Result};
 const ENV: &[(&str, &str)] = &[("AGENTSCREEN_LANG", "en")];
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let result = test();
         stop_test_app();
         result

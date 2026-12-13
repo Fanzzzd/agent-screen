@@ -108,8 +108,6 @@ impl Shell {
         }
     }
 
-    /// A left click on the menu bar icon with the setup done: Peek opens or
-    /// pins.
     fn icon_clicked(&mut self, event: &Native, cx: &mut Context<Self>) {
         let pointer = self.peek_pointer();
         let effect = self.peek.activate(event, pointer);
@@ -130,7 +128,6 @@ impl Shell {
         }
     }
 
-    /// A press at `(x, y)` anywhere on screen.
     fn mouse_down(&mut self, (x, y): (f64, f64), cx: &mut Context<Self>) {
         // The status button captures its own down. A monitor must
         // never dismiss it before that same gesture's release.
@@ -160,7 +157,6 @@ impl Shell {
         }
     }
 
-    /// The YOLO grace is over.
     fn grace_over(&mut self, cx: &mut Context<Self>) {
         // An armed grant, even one Allow made the user's.
         if self
@@ -177,7 +173,6 @@ impl Shell {
         }
     }
 
-    /// The screens changed: the glow, the displays and their windows follow.
     fn screens_changed(&mut self, cx: &mut Context<Self>) {
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -331,9 +326,6 @@ impl Shell {
         self.sync_card(cx);
     }
 
-    /// A grant that ended or a request that arrived starts the queue; the
-    /// helper, the park setting, the App Notes and the agents using
-    /// displays reach Settings and Sparkle.
     fn sync_input_and_settings(&mut self, cx: &mut Context<Self>) {
         // A grant that just ended, as after a loan that left its session
         // done, puts the pointer and front app back now, and a request
@@ -378,7 +370,6 @@ impl Shell {
         update::set_agents_using(agent_screen_model::update::agents_using(&uses));
     }
 
-    /// Notifications follow each display's open requests and its end.
     fn notify_displays(&self, core: &Core, cx: &Context<Self>) {
         for display in &core.displays.list {
             let task = display.owner.as_ref().map_or("", |o| o.title.as_str());

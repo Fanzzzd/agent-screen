@@ -80,7 +80,6 @@ pub(crate) fn by_mode(
     .detach();
 }
 
-/// What the user's typing meanwhile says to a hold.
 fn keys_input(keys: Option<&key_hold::Hold>) -> Keys {
     match keys.map(key_hold::Hold::status) {
         None => Keys::Quiet,
@@ -98,7 +97,6 @@ fn keys_input(keys: Option<&key_hold::Hold>) -> Keys {
     }
 }
 
-/// The hold's ticks, until it ends.
 async fn run_hold(
     core: &Entity<Core>,
     (display, app, own): (DisplayId, i32, i32),
@@ -143,9 +141,6 @@ async fn run_hold(
     }
 }
 
-/// The user's keys typed meanwhile wait for their window. With none, they go
-/// to Agent Screen's window the user pressed in, as after any click there.
-/// Busy (nothing runs) when another key hold goes on.
 fn keys_for(
     user: Option<WindowTarget>,
     app: i32,
@@ -164,12 +159,8 @@ fn keys_for(
     Ok(Some(keys))
 }
 
-/// Another key hold goes on.
 struct KeyHoldBusy;
 
-/// Where the front goes after the hold: the app's focused window, unless it
-/// is the agent's or accessibility can't name it (`front_hold::back`). None
-/// when nothing runs.
 async fn back_target(
     app: i32,
     own: i32,

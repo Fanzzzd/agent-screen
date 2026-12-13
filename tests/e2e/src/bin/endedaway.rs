@@ -21,8 +21,9 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, allow_on_your_screen, check, field_app, instance, json, kill_ours, our_binary, out,
-    pid_of, run, sh, sleep_ms, start_test_app, stop_test_app, windows_of,
+    McpClient, allow_on_your_screen, check, e2e_log_text as log, field_app, instance, json,
+    kill_ours, our_binary, out, pid_of, run, sh, sleep_ms, start_test_app, stop_test_app,
+    windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -40,14 +41,6 @@ fn main() -> ExitCode {
         stop_test_app();
         result
     })
-}
-
-fn log() -> String {
-    std::fs::read_to_string(
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("Library/Logs/Agent Screen/displays-e2e.log"),
-    )
-    .unwrap_or_default()
 }
 
 /// The lines since byte `from` that keep display `id` as a Spare, retire

@@ -2,6 +2,7 @@ use super::NewPage;
 use super::agents::{FORWARDED, forward_link, is_agents};
 use crate::model::Rect;
 use agent_screen_model::devtools as rules;
+use agent_screen_model::sync::LockExt as _;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -53,19 +54,14 @@ pub(crate) struct Channel {
 fn channels() -> std::sync::MutexGuard<'static, HashMap<i32, Arc<Channel>>> {
     static CHANNELS: std::sync::LazyLock<Mutex<HashMap<i32, Arc<Channel>>>> =
         std::sync::LazyLock::new(Default::default);
-    CHANNELS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    CHANNELS.locked()
 }
 
 /// Whether Agent Screen holds a live pipe to `pid`.
 pub(crate) fn has_pipe(pid: i32) -> bool {
-    channels().get(&pid).is_some_and(|c| {
-        *c.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            != State::Dead
-    })
+    channels()
+        .get(&pid)
+        .is_some_and(|c| *c.state.locked() != State::Dead)
 }
 
 /// The app's pipe, once it answers on it; waits up to `wait` for a pipe
@@ -73,10 +69,7 @@ pub(crate) fn has_pipe(pid: i32) -> bool {
 pub(crate) fn channel(pid: i32, wait: Duration) -> Option<Arc<Channel>> {
     let channel = channels().get(&pid).cloned()?;
     let started = Instant::now();
-    let mut state = channel
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = channel.state.locked();
     while *state == State::Starting {
         let left = wait.checked_sub(started.elapsed())?;
         state = channel
@@ -90,10 +83,7 @@ pub(crate) fn channel(pid: i32, wait: Duration) -> Option<Arc<Channel>> {
 
 impl Channel {
     fn set_state(&self, state: State) {
-        let mut s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = self.state.locked();
         if *s != State::Dead {
             *s = state;
         }
@@ -118,12 +108,7 @@ impl Channel {
         }
         log::debug!("devtools: pid {}'s pipe closed", self.pid);
         self.set_state(State::Dead);
-        for (_, waiting) in self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain()
-        {
+        for (_, waiting) in self.pending.locked().drain() {
             // The caller gave up waiting when its receiver is gone.
             waiting
                 .send(Err("the app closed its DevTools pipe".into()))
@@ -143,11 +128,7 @@ impl Channel {
             if id == self.discover_id.load(Ordering::SeqCst) {
                 self.discovering.store(true, Ordering::SeqCst);
             }
-            let waiting = self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
+            let waiting = self.pending.locked().remove(&id);
             if let Some(waiting) = waiting {
                 let answer = match message.get("error") {
                     Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
@@ -161,10 +142,7 @@ impl Channel {
         if message["method"] == "Target.detachedFromTarget"
             && let Some(session) = message["params"]["sessionId"].as_str()
         {
-            self.sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|_, s| s != session);
+            self.sessions.locked().retain(|_, s| s != session);
         }
         if self.discovering.load(Ordering::SeqCst)
             && matches!(
@@ -177,10 +155,7 @@ impl Channel {
                 message["method"] == "Target.targetCreated",
             );
         }
-        let mut events = self
-            .events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut events = self.events.locked();
         events.push_back(message);
         while events.len() > 64 {
             events.pop_front();
@@ -214,22 +189,12 @@ impl Channel {
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, tx.clone());
+        self.pending.locked().insert(id, tx.clone());
         let mut bytes = serde_json::to_vec(&message).unwrap_or_default();
         bytes.push(0);
-        let written = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .write_all(&bytes);
+        let written = self.writer.locked().write_all(&bytes);
         if written.is_err() {
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
+            self.pending.locked().remove(&id);
             // `rx` is returned below, so this cannot fail; a caller that
             // already dropped it no longer waits.
             tx.send(Err("the app's DevTools pipe is closed".into()))
@@ -272,11 +237,7 @@ impl Channel {
             None,
         );
         // Its own target event may come just after the answer.
-        *self
-            .created_until
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(Instant::now() + Duration::from_secs(1));
+        *self.created_until.locked() = Some(Instant::now() + Duration::from_secs(1));
         self.creating.fetch_sub(1, Ordering::SeqCst);
         let Some(target) = created?["targetId"].as_str().map(String::from) else {
             return Ok(NewPage::Unknown);
@@ -361,10 +322,7 @@ impl Channel {
                 self.pid
             );
         }
-        let waiting = self
-            .addressless
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = self.addressless.locked();
         // Settled or timed out: either way the pages are as decided as they
         // will get.
         drop(
@@ -409,10 +367,7 @@ impl Channel {
             return;
         };
         let url = info["url"].as_str().unwrap_or_default();
-        let mut addressless = self
-            .addressless
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut addressless = self.addressless.locked();
         addressless.retain(|_, at| at.elapsed() < Duration::from_secs(LINK_SECS));
         let origin = if created {
             PageOrigin {
@@ -420,8 +375,7 @@ impl Channel {
                 through_pipe: self.creating.load(Ordering::SeqCst) > 0
                     || self
                         .created_until
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .locked()
                         .is_some_and(|until| Instant::now() < until),
                 agent_acted: crate::mac::catch::agent_drove(self.pid),
                 user_acted: crate::mac::catch::user_acted_within(Duration::from_secs(LINK_SECS)),
@@ -458,9 +412,7 @@ impl Channel {
                 addressless.remove(target);
                 // Set before the page moves, so the user's browser isn't
                 // started a second time meanwhile (`start_users_browser`).
-                *FORWARDED
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                *FORWARDED.locked() = Some(Instant::now());
                 let (pid, target, url) = (self.pid, target.to_string(), url.to_string());
                 std::thread::spawn(move || forward_link(pid, &target, &url));
             }
@@ -599,12 +551,7 @@ impl Channel {
 
     /// The session attached to a target, attaching once.
     pub(super) fn session(&self, target: &str) -> Result<String, String> {
-        if let Some(s) = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(target)
-        {
+        if let Some(s) = self.sessions.locked().get(target) {
             return Ok(s.clone());
         }
         let attached = self.call(
@@ -617,18 +564,14 @@ impl Channel {
             .ok_or("no session")?
             .to_string();
         self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .locked()
             .insert(target.to_string(), session.clone());
         Ok(session)
     }
 
     /// The data of an HTML5 drag the page started in `session`, taken.
     pub(super) fn intercepted(&self, session: &str) -> Option<Value> {
-        let mut events = self
-            .events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut events = self.events.locked();
         let i = events.iter().position(|e| {
             e["method"] == "Input.dragIntercepted" && e["sessionId"].as_str() == Some(session)
         })?;
@@ -636,13 +579,9 @@ impl Channel {
     }
 
     pub(super) fn forget_intercepted(&self, session: &str) {
-        self.events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|e| {
-                !(e["method"] == "Input.dragIntercepted"
-                    && e["sessionId"].as_str() == Some(session))
-            });
+        self.events.locked().retain(|e| {
+            !(e["method"] == "Input.dragIntercepted" && e["sessionId"].as_str() == Some(session))
+        });
     }
 }
 
@@ -675,8 +614,7 @@ pub(super) fn attach(pid: i32, writer: File, reader: File) -> std::io::Result<()
         .name("agent-screen-reap".into())
         .spawn(move || {
             let mut status = 0;
-            // SAFETY: `status` is a valid out-pointer; `pid` is the child
-            // this module spawned, and nothing else reaps it.
+            // SAFETY: `status` is a valid out-pointer; `pid` is the child this module spawned, and nothing else reaps it.
             unsafe { libc::waitpid(pid, &raw mut status, 0) };
             log::debug!("devtools: pid {pid} exited");
             channels().remove(&pid);

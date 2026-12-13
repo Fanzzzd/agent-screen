@@ -7,6 +7,7 @@
 
 use crate::model::{DisplayId, EndReason};
 use agent_screen_model::ended::{self, Ending};
+use agent_screen_model::sync::LockExt as _;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
@@ -77,9 +78,7 @@ pub(crate) fn ended(
     session_key: Option<&str>,
 ) {
     log::info!(target: TARGET, "ended display={id} kind={} {}", kind.as_str(), ended::log_detail(reason, session_key));
-    let mut ends = ENDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut ends = ENDS.locked();
     if ends.len() >= DIAGNOSED_ENDS {
         ends.pop_front();
     }
@@ -93,9 +92,7 @@ pub(crate) fn ended(
 
 /// The last ends, newest first: display ids, reasons and session tags only.
 pub(crate) fn recent_ends() -> serde_json::Value {
-    let ends = ENDS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ends = ENDS.locked();
     ends.iter()
         .rev()
         .map(|e| {
@@ -236,9 +233,7 @@ struct Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         let (lock, work_cv, _) = &*self.state;
-        let mut s = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock.locked();
         s.shutdown = true;
         work_cv.notify_one();
     }
@@ -268,10 +263,7 @@ impl Writer {
                 run(&thread_state, &thread_path);
             });
         if spawned.is_err() {
-            let mut s = state
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = state.0.locked();
             s.alive = false;
         }
         Self {
@@ -298,9 +290,7 @@ impl Writer {
         }
         let (lock, work_cv, _) = &*self.state;
         let alive = {
-            let mut s = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = lock.locked();
             if s.alive {
                 if !critical && s.pending.len() >= QUEUE {
                     s.dropped += 1;
@@ -314,22 +304,15 @@ impl Writer {
             false
         };
         debug_assert!(!alive);
-        let _fallback = self
-            .fallback_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _fallback = self.fallback_lock.locked();
         let seq = {
-            let mut s = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = lock.locked();
             let seq = s.next_seq + 1;
             s.next_seq = seq;
             seq
         };
         let ok = write_lines(&self.path, &[line]);
-        let mut s = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock.locked();
         s.processed_seq = seq;
         if !ok {
             s.first_failed_seq = Some(s.first_failed_seq.map_or(seq, |f| f.min(seq)));
@@ -346,9 +329,7 @@ impl Writer {
         }
         let (lock, work_cv, done_cv) = &*self.state;
         let deadline = Instant::now() + FLUSH_WAIT;
-        let mut s = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock.locked();
         let target = s.next_seq;
         if target == 0 {
             return true;
@@ -382,9 +363,7 @@ struct AliveGuard(Arc<(Mutex<QueueState>, Condvar, Condvar)>);
 impl Drop for AliveGuard {
     fn drop(&mut self) {
         let (lock, _, done_cv) = &*self.0;
-        let mut s = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock.locked();
         s.alive = false;
         if s.processed_seq < s.next_seq {
             let abandoned = s.processed_seq + 1;
@@ -399,9 +378,7 @@ fn run(state: &Arc<(Mutex<QueueState>, Condvar, Condvar)>, path: &std::path::Pat
     let (lock, work_cv, done_cv) = &**state;
     loop {
         let (mut batch, batch_start_seq, batch_end_seq, lost) = {
-            let mut s = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut s = lock.locked();
             while s.pending.is_empty() && s.dropped == 0 {
                 if s.shutdown {
                     return;
@@ -426,9 +403,7 @@ fn run(state: &Arc<(Mutex<QueueState>, Condvar, Condvar)>, path: &std::path::Pat
             batch.push(format!("{} log queue full, dropped {lost} lines\n", now()));
         }
         let ok = write_lines(path, &batch);
-        let mut s = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = lock.locked();
         s.processed_seq = batch_end_seq;
         if !ok {
             s.first_failed_seq.get_or_insert(batch_start_seq);
@@ -494,8 +469,7 @@ pub(crate) fn now() -> String {
     let seconds = libc::time_t::try_from(now.as_secs()).unwrap_or(libc::time_t::MAX);
     // SAFETY: `libc::tm` is plain integers (and a pointer), valid when zeroed.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers come from live locals of the right types, and
-    // localtime_r writes only through `tm`.
+    // SAFETY: both pointers come from live locals of the right types, and localtime_r writes only through `tm`.
     unsafe { libc::localtime_r(&raw const seconds, &raw mut tm) };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",

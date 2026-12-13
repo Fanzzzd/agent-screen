@@ -1,5 +1,6 @@
 //! Running apps and screens, through AppKit.
 
+use agent_screen_model::sync::LockExt as _;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::NSString;
 use std::path::{Path, PathBuf};
@@ -46,13 +47,11 @@ fn info_value(plist: &[u8], key: &str) -> Option<String> {
     use core_foundation::propertylist::{CFPropertyList, create_with_data};
     use core_foundation::string::CFString;
     let (list, _) = create_with_data(CFData::from_buffer(plist), 0).ok()?;
-    // SAFETY: `create_with_data` returns an owned (+1) property list, so the
-    // create rule takes over that retain count.
+    // SAFETY: `create_with_data` returns an owned (+1) property list, so the create rule takes over that retain count.
     let list =
         unsafe { CFPropertyList::wrap_under_create_rule(list) }.downcast_into::<CFDictionary>()?;
-    // SAFETY: `list` is a live CFDictionary; the get rule retains it for the
-    // typed wrapper. A plist dictionary has CFString keys and CF values, which
-    // the type parameters only describe.
+    // SAFETY: `list` is a live CFDictionary; the get rule retains it for the typed wrapper. A plist dictionary has
+    // CFString keys and CF values, which the type parameters only describe.
     let list: CFDictionary<CFString, CFType> =
         unsafe { CFDictionary::wrap_under_get_rule(list.as_concrete_TypeRef()) };
     list.find(CFString::new(key))?
@@ -60,7 +59,6 @@ fn info_value(plist: &[u8], key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Whether `name` ends in one of `extensions`, ignoring case.
 fn has_extension(name: &str, extensions: &[&str]) -> bool {
     Path::new(name)
         .extension()
@@ -276,10 +274,7 @@ pub(crate) fn handles_web(bundle: &Path) -> bool {
     static SEEN: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
     // A panic elsewhere cannot leave the list half-written, so a poisoned
     // lock is still safe to use.
-    let seen = || {
-        SEEN.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
+    let seen = || SEEN.locked();
     if let Some((_, web)) = seen().iter().find(|(p, _)| p == bundle) {
         return *web;
     }
@@ -305,15 +300,13 @@ fn plist_handles_web(plist: &[u8]) -> bool {
     let Ok((list, _)) = create_with_data(CFData::from_buffer(plist), 0) else {
         return false;
     };
-    // SAFETY: `create_with_data` returns an owned (+1) property list, so the
-    // create rule takes over that retain count.
+    // SAFETY: `create_with_data` returns an owned (+1) property list, so the create rule takes over that retain count.
     let Some(dict) =
         (unsafe { CFPropertyList::wrap_under_create_rule(list) }).downcast_into::<CFDictionary>()
     else {
         return false;
     };
-    // SAFETY: `dict` is a live CFDictionary; the get rule retains it for the
-    // typed wrapper. A plist dictionary has CFString keys and CF values.
+    // SAFETY: `dict` is a live CFDictionary; the get rule retains it for the typed wrapper. A plist dictionary has CFString keys and CF values.
     let dict: CFDictionary<CFString, CFType> =
         unsafe { CFDictionary::wrap_under_get_rule(dict.as_concrete_TypeRef()) };
     let Some(types) = dict
@@ -322,8 +315,7 @@ fn plist_handles_web(plist: &[u8]) -> bool {
     else {
         return false;
     };
-    // SAFETY: `types` is a live CFArray; the get rule retains it for the
-    // typed wrapper. A plist array holds CF values.
+    // SAFETY: `types` is a live CFArray; the get rule retains it for the typed wrapper. A plist array holds CF values.
     let types: CFArray<CFType> =
         unsafe { CFArray::wrap_under_get_rule(types.as_concrete_TypeRef()) };
     let schemes_key = CFString::new("CFBundleURLSchemes");
@@ -331,8 +323,7 @@ fn plist_handles_web(plist: &[u8]) -> bool {
         let Some(entry) = entry.downcast::<CFDictionary>() else {
             continue;
         };
-        // SAFETY: `entry` is a live CFDictionary; the get rule retains it for
-        // the typed wrapper. A plist dictionary has CFString keys and CF values.
+        // SAFETY: `entry` is a live CFDictionary; the get rule retains it for the typed wrapper. A plist dictionary has CFString keys and CF values.
         let entry: CFDictionary<CFString, CFType> =
             unsafe { CFDictionary::wrap_under_get_rule(entry.as_concrete_TypeRef()) };
         let Some(schemes) = entry
@@ -341,8 +332,7 @@ fn plist_handles_web(plist: &[u8]) -> bool {
         else {
             continue;
         };
-        // SAFETY: `schemes` is a live CFArray; the get rule retains it for the
-        // typed wrapper. A plist array holds CF values.
+        // SAFETY: `schemes` is a live CFArray; the get rule retains it for the typed wrapper. A plist array holds CF values.
         let schemes: CFArray<CFType> =
             unsafe { CFArray::wrap_under_get_rule(schemes.as_concrete_TypeRef()) };
         for scheme in schemes.iter() {
@@ -444,7 +434,6 @@ pub(crate) fn resolve(app: &str) -> Option<PathBuf> {
     agent_screen_model::launch::find_app(app, &home, &Mac)
 }
 
-/// The app lookups `launch_app` makes, answered by this Mac.
 struct Mac;
 
 impl agent_screen_model::launch::AppLookup for Mac {

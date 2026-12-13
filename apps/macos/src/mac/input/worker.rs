@@ -173,8 +173,7 @@ impl Worker {
             button.cg(),
         )?;
         CGEvent::set_flags(Some(&event), flags);
-        // SAFETY: `event` is a live CGEvent owned here; the fields and values are
-        // plain integers, and the native side checks SkyLight's symbols.
+        // SAFETY: `event` is a live CGEvent owned here; the fields and values are plain integers, and the native side checks SkyLight's symbols.
         unsafe {
             SSEventSetIntegerField(&event, 1, click_state); // kCGMouseEventClickState
             SSEventSetIntegerField(&event, 3, i64::from(button.cg().0)); // kCGMouseEventButtonNumber

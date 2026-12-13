@@ -122,11 +122,9 @@ pub(crate) fn accent() -> Option<([f32; 3], [f32; 3])> {
         rgb.get()
     };
     Some((
-        // SAFETY: an immutable constant the framework initialises at load; reading it has no other
-        // effect.
+        // SAFETY: an immutable constant the framework initialises at load; reading it has no other effect.
         resolve(unsafe { NSAppearanceNameAqua })?,
-        // SAFETY: an immutable constant the framework initialises at load; reading it has no other
-        // effect.
+        // SAFETY: an immutable constant the framework initialises at load; reading it has no other effect.
         resolve(unsafe { NSAppearanceNameDarkAqua })?,
     ))
 }

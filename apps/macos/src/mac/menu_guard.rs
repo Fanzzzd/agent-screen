@@ -12,6 +12,7 @@ use agent_screen_model::menu_guard::{
     after_close, close_poll, closes, step, watch_after_timeout, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
+use agent_screen_model::sync::LockExt as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -41,9 +42,7 @@ static GUARDING: Mutex<Guarding> = Mutex::new(Guarding {
 });
 
 fn lock() -> std::sync::MutexGuard<'static, Guarding> {
-    GUARDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    GUARDING.locked()
 }
 
 /// The guard's last list showed an agent's menu. A hold that ends by its

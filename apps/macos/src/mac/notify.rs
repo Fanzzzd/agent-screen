@@ -223,8 +223,7 @@ const USER_ANSWERS_CATEGORY: &str = "help-user-answers";
 const REQUEST_KEY: &str = "request";
 
 pub(crate) fn install() {
-    // SAFETY: `Delegate` is a class defined in this file that inherits
-    // `NSObject`, whose `-init` takes no arguments and returns the object.
+    // SAFETY: `Delegate` is a class defined in this file that inherits `NSObject`, whose `-init` takes no arguments and returns the object.
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
     center().setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let take_over = UNNotificationAction::actionWithIdentifier_title_options(
@@ -273,8 +272,7 @@ pub(crate) fn install() {
 /// `Native::NotificationAuth`.
 pub(crate) fn check() {
     let done = RcBlock::new(|settings: core::ptr::NonNull<UNNotificationSettings>| {
-        // SAFETY: UserNotifications passes a valid settings object to the
-        // completion handler and keeps it alive until the handler returns.
+        // SAFETY: UserNotifications passes a valid settings object to the completion handler and keeps it alive until the handler returns.
         let status = unsafe { settings.as_ref() }.authorizationStatus();
         let auth = if status == UNAuthorizationStatus::NotDetermined {
             Auth::NotAsked
@@ -291,8 +289,7 @@ pub(crate) fn check() {
 /// Show macOS's prompt, when it still shows one; then check again.
 pub(crate) fn request() {
     let done = RcBlock::new(|granted: Bool, error: *mut NSError| {
-        // SAFETY: UserNotifications passes either null or a valid NSError
-        // that lives until the handler returns.
+        // SAFETY: UserNotifications passes either null or a valid NSError that lives until the handler returns.
         if let Some(error) = unsafe { error.as_ref() } {
             log::warn!("notifications: {}", error.localizedDescription());
         }
@@ -305,7 +302,6 @@ pub(crate) fn request() {
     );
 }
 
-/// The title and body of the notification that says `note` for `agent`.
 fn words(agent: &str, note: &Note) -> (String, String) {
     match note {
         Note::Input(reason) => (
@@ -414,8 +410,6 @@ fn words(agent: &str, note: &Note) -> (String, String) {
     }
 }
 
-/// Sound, action buttons and the request number of a Help Request's
-/// notification.
 fn decorate_help(
     content: &UNMutableNotificationContent,
     id: &str,
@@ -440,9 +434,7 @@ fn decorate_help(
     let key = NSString::from_str(REQUEST_KEY);
     let value = NSNumber::new_u64(request);
     let info = NSDictionary::<NSString, NSNumber>::from_slices(&[&*key], &[&*value]);
-    // SAFETY: the dictionary's generic types only narrow its keys and
-    // values, and a string to a number is a property list, as user
-    // info must be.
+    // SAFETY: the dictionary's generic types only narrow its keys and values, and a string to a number is a property list, as user info must be.
     unsafe {
         let info: Retained<NSDictionary> = Retained::cast_unchecked(info);
         content.setUserInfo(&info);
@@ -516,8 +508,7 @@ pub(crate) fn update(display: u32, agent: &str, task: &str, note: Option<Note>) 
         None,
     );
     let added = RcBlock::new(move |error: *mut NSError| {
-        // SAFETY: UserNotifications passes either null or a valid NSError
-        // that lives until the handler returns.
+        // SAFETY: UserNotifications passes either null or a valid NSError that lives until the handler returns.
         if let Some(error) = unsafe { error.as_ref() } {
             // Not allowed: the Help Card and the menu bar icon still show it.
             log::info!("notification not posted: {}", error.localizedDescription());

@@ -18,61 +18,54 @@
 //! your pointer and makes the fixture and the test app active, and says
 //! when you have the machine back; your front app is activated again.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, e2e_eprintln, fixture, hid, instance, json, kill_ours,
-    open_stage, our_binary, out, probe, run, sh_lenient, sign_step, skip, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, allow_on_your_screen, check, e2e_eprintln, e2e_main, fixture, hid, json, kill_ours,
+    open_stage, our_binary, out, probe, require_electron, run, sh_lenient, sign_step, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    let field = out().join("Field.app");
-    if !field.exists() {
-        e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
-        return ExitCode::FAILURE;
-    }
-    let front = front_app();
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            800,
-            "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
-        );
-        // AGENTSCREEN_NO_CLAIMS=1 leaves AeroSpace guessing whose the
-        // login window is.
-        let unclaimed = std::env::var("AGENTSCREEN_NO_CLAIMS").unwrap_or_default();
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_NO_CLAIMS", &unclaimed),
-        ])?;
-        let result = test(&electron, &field);
-        kill_ours(fixture("login"));
-        kill_ours(our_binary("Field"));
-        stop_test_app();
-        if let Some(front) = &front {
-            let _ = sh_lenient(
-                "/usr/bin/osascript",
-                &[
-                    "-e",
-                    &format!("tell application id \"{front}\" to activate"),
-                ],
-            );
+    e2e_main(|| {
+        let electron = require_electron();
+        let field = out().join("Field.app");
+        if !field.exists() {
+            e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+            return ExitCode::FAILURE;
         }
-        result
+        let front = front_app();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                800,
+                "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
+            );
+            // AGENTSCREEN_NO_CLAIMS=1 leaves AeroSpace guessing whose the
+            // login window is.
+            let unclaimed = std::env::var("AGENTSCREEN_NO_CLAIMS").unwrap_or_default();
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_NO_CLAIMS", &unclaimed),
+            ])?;
+            let result = test(&electron, &field);
+            kill_ours(fixture("login"));
+            kill_ours(our_binary("Field"));
+            stop_test_app();
+            if let Some(front) = &front {
+                let _ = sh_lenient(
+                    "/usr/bin/osascript",
+                    &[
+                        "-e",
+                        &format!("tell application id \"{front}\" to activate"),
+                    ],
+                );
+            }
+            result
+        })
     })
 }
 
@@ -105,7 +98,6 @@ fn title(control: &Control, id: u64) -> String {
         .unwrap_or_default()
 }
 
-/// Waits for the login app's real window, not its placeholder title.
 fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
     let mut window = None;
     for _ in 0..50 {
@@ -118,9 +110,6 @@ fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
     window.context("no login window")
 }
 
-/// One click on the password field, injected or as a real HID click.
-/// `at` is the field's middle: 180 across and 122 down the 200 of content,
-/// under the title bar.
 fn click_password_field(
     control: &Control,
     id: u64,
@@ -157,7 +146,6 @@ fn click_password_field(
     Ok(())
 }
 
-/// The key typed next lands in the password field.
 fn check_key_lands(control: &Control, id: u64) -> Result<()> {
     // "a", through the Viewer's own handler. With an input method selected
     // and the page answering no focus lookup yet, the key waits for one up

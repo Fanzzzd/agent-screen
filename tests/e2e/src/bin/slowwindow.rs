@@ -24,8 +24,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, e2e_eprintln, fixture, instance, json, out,
-    probe, run, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, fixture, json, out, probe,
+    require_electron, run, sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -36,45 +36,38 @@ const BUSY_MS: u64 = 1500;
 const LONG_BUSY_MS: u64 = 7000;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            LONG_BUSY_MS + 1500,
-            "the harness's new window shows on your screen while its main thread is busy, so nothing can move it until then",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": KEY, "title": "Slow window", "width": 1100, "height": 700 }),
-        )?;
-        let id = made["displayId"].clone();
-        let log = out().join("slowwindow.log");
-        std::fs::remove_file(&log).ok();
-        let mut pid = None;
-        let result = test(&control, &id, &electron, &log, &mut pid);
-        // Only the instance this script started.
-        if let Some(pid) = pid {
-            std::process::Command::new("/bin/kill")
-                .arg(pid.to_string())
-                .status()
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                LONG_BUSY_MS + 1500,
+                "the harness's new window shows on your screen while its main thread is busy, so nothing can move it until then",
+            );
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": KEY, "title": "Slow window", "width": 1100, "height": 700 }),
+            )?;
+            let id = made["displayId"].clone();
+            let log = out().join("slowwindow.log");
+            std::fs::remove_file(&log).ok();
+            let mut pid = None;
+            let result = test(&control, &id, &electron, &log, &mut pid);
+            // Only the instance this script started.
+            if let Some(pid) = pid {
+                std::process::Command::new("/bin/kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .ok();
+            }
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
                 .ok();
-        }
-        control
-            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-            .ok();
-        stop_test_app();
-        result
+            stop_test_app();
+            result
+        })
     })
 }
 

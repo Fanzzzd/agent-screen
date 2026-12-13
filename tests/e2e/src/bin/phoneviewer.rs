@@ -22,8 +22,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    CARD_MARGIN, Control, Value, check, debug_pid, e2e_eprintln, e2e_println, instance, json, out,
-    probe, run, sh, sleep_ms, start_test_app, stop_test_app,
+    CARD_MARGIN, Control, Value, check, debug_pid, e2e_println, json, out, probe, run_e2e_only, sh,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -32,11 +32,7 @@ const ANDROID: &str = "android:e2e-phoneviewer";
 const SESSION: &str = "e2e-phoneviewer";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         stop_test_app();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
@@ -204,8 +200,6 @@ fn test() -> Result<()> {
     collapse_puts_viewer_away(&control)
 }
 
-/// iPhone Mirroring: no side keys, so the Viewer is the card alone. Each
-/// dock key and a click on the screen reach the phone.
 fn mirroring_viewer_and_dock(control: &Control) -> Result<()> {
     register(control, MIRRORING, &json!({}))?;
     let layout = open(control, MIRRORING)?;
@@ -248,8 +242,6 @@ fn mirroring_viewer_and_dock(control: &Control) -> Result<()> {
     Ok(())
 }
 
-/// The phone's app in front on the user's screen, as iPhone Mirroring
-/// is right after the user opens it.
 fn app_in_front(control: &Control) -> Result<()> {
     let front = probe(&["frontpid"])?.trim().to_string();
     let focused = probe(&["focused", &front])?.trim().to_string();
@@ -302,7 +294,6 @@ fn app_in_front(control: &Control) -> Result<()> {
     Ok(())
 }
 
-/// Input the phone refuses says why in the Viewer.
 fn refused_input_says_why(control: &Control) -> Result<()> {
     register(
         control,
@@ -321,7 +312,6 @@ fn refused_input_says_why(control: &Control) -> Result<()> {
     Ok(())
 }
 
-/// Android: every side key it can press, beside the card.
 fn android_side_keys(control: &Control) -> Result<()> {
     register(control, ANDROID, &json!({}))?;
     let layout = open(control, ANDROID)?;
@@ -379,7 +369,6 @@ fn android_side_keys(control: &Control) -> Result<()> {
     Ok(())
 }
 
-/// Collapse puts the Viewer away.
 fn collapse_puts_viewer_away(control: &Control) -> Result<()> {
     click(control, ANDROID, "phone-collapse")?;
     sleep_ms(600);

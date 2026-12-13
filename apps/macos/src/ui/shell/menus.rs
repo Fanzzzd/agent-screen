@@ -36,8 +36,6 @@ impl Shell {
         self.icon.update()
     }
 
-    /// The menu's top: what setup is missing, an AeroSpace conflict, and
-    /// whether an agent has loaded the tools.
     fn status_menu_setup(&self, menu: &native::Menu) {
         let missing = self.permissions.missing();
         if !missing.is_empty() {

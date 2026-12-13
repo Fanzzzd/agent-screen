@@ -5,6 +5,7 @@
 //! offers the crash on the crash card.
 
 use agent_screen_model::crash::{self as model, Marker, Record};
+use agent_screen_model::sync::LockExt as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -76,11 +77,7 @@ pub(crate) fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str)
 /// A panic off the main thread the app lived through: it didn't quit, so
 /// the crash it offers, if any, is the one from before.
 pub(crate) fn lived_on() {
-    match PENDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-    {
+    match PENDING.locked().as_ref() {
         Some(earlier) => write(&record_path(), &earlier.to_json()),
         None => {
             std::fs::remove_file(record_path()).ok();
@@ -154,8 +151,7 @@ extern "C" fn on_sigterm(_: libc::c_int) {
     }
     let path = MARKER_C.load(std::sync::atomic::Ordering::Acquire);
     if !path.is_null() {
-        // SAFETY: unlink, signal and raise are async-signal-safe; `path`
-        // is a leaked NUL-terminated string set before the handler was.
+        // SAFETY: unlink, signal and raise are async-signal-safe; `path` is a leaked NUL-terminated string set before the handler was.
         unsafe {
             libc::unlink(path);
         }
@@ -310,24 +306,17 @@ pub(crate) fn at_launch() {
         .to_json(),
     );
     catch_sigterm();
-    *PENDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = launch.show;
+    *PENDING.locked() = launch.show;
 }
 
 /// The crash the card offers.
 pub(crate) fn pending() -> Option<Record> {
-    PENDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    PENDING.locked().clone()
 }
 
 /// The card showed the crash: a launch after this one drops it.
 pub(crate) fn mark_shown() {
-    let mut pending = PENDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pending = PENDING.locked();
     if let Some(record) = pending.as_mut().filter(|r| !r.shown) {
         record.shown = true;
         write(&record_path(), &record.to_json());
@@ -336,10 +325,7 @@ pub(crate) fn mark_shown() {
 
 /// Report… or Dismiss: the record goes.
 pub(crate) fn resolve() {
-    PENDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    PENDING.locked().take();
     std::fs::remove_file(record_path()).ok();
 }
 

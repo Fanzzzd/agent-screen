@@ -293,12 +293,10 @@ pub fn browser_window_switches(display: Rect) -> Vec<String> {
 
 /// What `launch_app` asks macOS while it finds the app an agent named.
 pub trait AppLookup {
-    /// The app `LaunchServices` has for a bundle id.
     fn by_bundle_id(&self, id: &str) -> Option<PathBuf>;
     /// The app bundle at `path`, spelled as on disk: the file system
     /// ignores case, and "finder" should name Finder.app.
     fn bundle_at(&self, path: &Path) -> Option<PathBuf>;
-    /// The app `LaunchServices` finds by name, wherever it is installed.
     fn by_name(&self, name: &str) -> Option<PathBuf>;
 }
 

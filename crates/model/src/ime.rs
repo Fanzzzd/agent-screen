@@ -263,31 +263,31 @@ mod tests {
         (a - b).abs() < 1e-9
     }
 
+    fn assert_idle(raw: f64, observer: Option<f64>, posts: &[(f64, f64)], expected: f64) {
+        let idle = resolve_user_idle(raw, observer, posts);
+        assert!(close(idle, expected), "expected {expected}, got {idle}");
+    }
+
     #[test]
     fn with_no_post_the_timer_is_the_users() {
-        assert!(close(resolve_user_idle(3.0, None, &[]), 3.0));
-        assert!(close(resolve_user_idle(3.0, Some(3.0), &[]), 3.0));
+        assert_idle(3.0, None, &[], 3.0);
+        assert_idle(3.0, Some(3.0), &[], 3.0);
     }
 
     #[test]
     fn the_observer_reports_a_key_2_ms_after_a_post() {
         // Posted at 0 after 5 s idle; the user's key at 2 ms; read at 10 ms.
         // The timer alone reads as the post's reset, while the observer saw it.
-        let idle = resolve_user_idle(8.0 * MS, Some(8.0 * MS), &[(10.0 * MS, 5.0)]);
-        assert!(close(idle, 8.0 * MS));
+        assert_idle(8.0 * MS, Some(8.0 * MS), &[(10.0 * MS, 5.0)], 8.0 * MS);
         // Read 2 ms after the post, the instant the key lands.
-        let idle = resolve_user_idle(0.0, Some(0.0), &[(2.0 * MS, 5.0)]);
-        assert!(close(idle, 0.0));
+        assert_idle(0.0, Some(0.0), &[(2.0 * MS, 5.0)], 0.0);
     }
 
     #[test]
     fn a_posts_reset_within_slack_keeps_idle_running() {
-        let idle = resolve_user_idle(9.0 * MS, Some(3.01), &[(10.0 * MS, 3.0)]);
-        assert!(close(idle, 3.01));
-        let idle = resolve_user_idle(5.0 * MS, Some(3.01), &[(10.0 * MS, 3.0)]);
-        assert!(close(idle, 3.01));
-        let idle = resolve_user_idle(1.999, None, &[(2.0, 5.0)]);
-        assert!(close(idle, 7.0));
+        assert_idle(9.0 * MS, Some(3.01), &[(10.0 * MS, 3.0)], 3.01);
+        assert_idle(5.0 * MS, Some(3.01), &[(10.0 * MS, 3.0)], 3.01);
+        assert_idle(1.999, None, &[(2.0, 5.0)], 7.0);
     }
 
     #[test]
@@ -295,35 +295,28 @@ mod tests {
         // Post at 0 (3 s idle), untapped trackpad gesture at 10 ms, read at 200 ms.
         // Observer didn't see the gesture, so it reports 3.2 s; raw HID is 190 ms.
         // With tight 5 ms slack, 200 - 190 = 10 ms > 5 ms, so it reads as 190 ms.
-        let idle = resolve_user_idle(0.190, Some(3.2), &[(0.200, 3.0)]);
-        assert!(close(idle, 0.190));
+        assert_idle(0.190, Some(3.2), &[(0.200, 3.0)], 0.190);
         // And 100 ms after the post, read at 200 ms.
-        let idle = resolve_user_idle(0.100, Some(3.2), &[(0.200, 3.0)]);
-        assert!(close(idle, 0.100));
+        assert_idle(0.100, Some(3.2), &[(0.200, 3.0)], 0.100);
         // And with no post at all.
-        assert!(close(resolve_user_idle(0.1, Some(3.2), &[]), 0.1));
+        assert_idle(0.1, Some(3.2), &[], 0.1);
     }
 
     #[test]
     fn raw_greater_than_elapsed_never_inflates_past_real_input() {
         // Post sampled 5 s idle, user acted 1 ms later, post was stored at 2 ms;
         // read at 10 ms sees raw = 9 ms > elapsed = 8 ms. Must return 9 ms, not 5.008 s.
-        let idle = resolve_user_idle(9.0 * MS, None, &[(8.0 * MS, 5.0)]);
-        assert!(close(idle, 9.0 * MS));
+        assert_idle(9.0 * MS, None, &[(8.0 * MS, 5.0)], 9.0 * MS);
         // Even with observer saying 5.01 s (untapped event), raw 9 ms wins.
-        let idle = resolve_user_idle(9.0 * MS, Some(5.01), &[(8.0 * MS, 5.0)]);
-        assert!(close(idle, 9.0 * MS));
+        assert_idle(9.0 * MS, Some(5.01), &[(8.0 * MS, 5.0)], 9.0 * MS);
     }
 
     #[test]
     fn a_post_that_reset_nothing_leaves_the_timer_as_it_was() {
         // 4.99 s idle at the note; 10 ms on the timer still reads 5 s.
-        let idle = resolve_user_idle(5.0, None, &[(10.0 * MS, 4.99)]);
-        assert!(close(idle, 5.0));
-        let idle = resolve_user_idle(5.0, Some(5.0), &[(10.0 * MS, 4.99)]);
-        assert!(close(idle, 5.0));
-        let idle = resolve_user_idle(5.0, None, &[(10.0 * MS, 1.0)]);
-        assert!(close(idle, 5.0));
+        assert_idle(5.0, None, &[(10.0 * MS, 4.99)], 5.0);
+        assert_idle(5.0, Some(5.0), &[(10.0 * MS, 4.99)], 5.0);
+        assert_idle(5.0, None, &[(10.0 * MS, 1.0)], 5.0);
     }
 
     #[test]
@@ -331,8 +324,12 @@ mod tests {
         // Post 1 reset the timer 10.1 ms ago (5 s idle before). Post 2 was
         // noted 0.1 ms ago and hasn't landed yet: raw is 10.1 ms, which
         // doesn't match Post 2 (raw > 0.1 ms) and matches Post 1 cleanly.
-        let idle = resolve_user_idle(10.1 * MS, None, &[(10.1 * MS, 5.0), (0.1 * MS, 5.01)]);
-        assert!(close(idle, 5.0101));
+        assert_idle(
+            10.1 * MS,
+            None,
+            &[(10.1 * MS, 5.0), (0.1 * MS, 5.01)],
+            5.0101,
+        );
     }
 
     #[test]
@@ -340,16 +337,18 @@ mod tests {
         // Post 1 at 0 ms (5 s idle), user touched at 1 ms (seen), Post 2 at
         // 2 ms (1 ms idle before) reset HID at 3 ms; read at 10 ms (raw 7 ms).
         // Both posts are within 5 ms of the reset, so newest (Post 2) wins.
-        let idle = resolve_user_idle(7.0 * MS, None, &[(10.0 * MS, 5.0), (8.0 * MS, 1.0 * MS)]);
-        assert!(close(idle, 9.0 * MS));
+        assert_idle(
+            7.0 * MS,
+            None,
+            &[(10.0 * MS, 5.0), (8.0 * MS, 1.0 * MS)],
+            9.0 * MS,
+        );
     }
 
     #[test]
     fn a_reset_past_slack_is_the_users() {
-        let idle = resolve_user_idle(1.0 * MS, None, &[(10.0 * MS, 5.0)]);
-        assert!(close(idle, 1.0 * MS));
-        let idle = resolve_user_idle(4.0 * MS, None, &[(10.0 * MS, 5.0)]);
-        assert!(close(idle, 4.0 * MS));
+        assert_idle(1.0 * MS, None, &[(10.0 * MS, 5.0)], 1.0 * MS);
+        assert_idle(4.0 * MS, None, &[(10.0 * MS, 5.0)], 4.0 * MS);
     }
 
     /// A borrow's posts with nobody at the keyboard: one every 10 ms, each
@@ -406,23 +405,15 @@ mod tests {
 
     #[test]
     fn a_key_is_paced_to_its_40_ms() {
+        let ms = Duration::from_millis;
         let per_key = BORROW_PER_KEY;
-        assert_eq!(
-            key_sleep_remaining(Duration::from_millis(13), per_key),
-            Duration::from_millis(27)
-        );
+        assert_eq!(key_sleep_remaining(ms(13), per_key), ms(27));
         assert_eq!(key_sleep_remaining(per_key, per_key), Duration::ZERO);
-        assert_eq!(
-            key_sleep_remaining(Duration::from_millis(90), per_key),
-            Duration::ZERO
-        );
-        assert_eq!(
-            key_up_wait(Duration::from_millis(13)),
-            Duration::from_millis(27)
-        );
+        assert_eq!(key_sleep_remaining(ms(90), per_key), Duration::ZERO);
+        assert_eq!(key_up_wait(ms(13)), ms(27));
         // A key that ran late still leaves the input method its settle.
-        assert_eq!(key_up_wait(Duration::from_millis(35)), KEY_UP_SETTLE);
-        assert_eq!(key_up_wait(Duration::from_millis(90)), KEY_UP_SETTLE);
+        assert_eq!(key_up_wait(ms(35)), KEY_UP_SETTLE);
+        assert_eq!(key_up_wait(ms(90)), KEY_UP_SETTLE);
     }
 
     #[test]
@@ -451,41 +442,33 @@ mod tests {
         }
     }
 
+    fn touched_with(edit: impl FnOnce(&mut TouchSigns)) -> bool {
+        let mut s = signs();
+        edit(&mut s);
+        user_touched(s)
+    }
+
     #[test]
     fn observer_count_or_untapped_hid_counter_both_detect_a_touch() {
         assert!(!user_touched(signs()));
-        assert!(user_touched(TouchSigns {
-            seq_now: 8,
-            ..signs()
-        }));
-        assert!(user_touched(TouchSigns {
-            untapped_now: 43,
-            ..signs()
-        }));
+        assert!(touched_with(|s| s.seq_now = 8));
+        assert!(touched_with(|s| s.untapped_now = 43));
     }
 
     #[test]
     fn a_held_key_says_the_user_touched() {
-        assert!(user_touched(TouchSigns {
-            holding: true,
-            ..signs()
-        }));
+        assert!(touched_with(|s| s.holding = true));
     }
 
     #[test]
     fn in_yolo_only_the_grace_ends_the_borrow() {
-        let typing = TouchSigns {
-            grace_over: Some(false),
-            holding: true,
-            seq_now: 9,
-            untapped_now: 45,
-            ..signs()
-        };
-        assert!(!user_touched(typing));
-        assert!(user_touched(TouchSigns {
-            grace_over: Some(true),
-            ..signs()
+        assert!(!touched_with(|s| {
+            s.grace_over = Some(false);
+            s.holding = true;
+            s.seq_now = 9;
+            s.untapped_now = 45;
         }));
+        assert!(touched_with(|s| s.grace_over = Some(true)));
     }
 
     fn check() -> BorrowCheck {
@@ -504,91 +487,33 @@ mod tests {
 
     #[test]
     fn each_stop_has_its_own_reason() {
-        assert_eq!(check().stop(), None);
-        assert_eq!(
-            BorrowCheck {
-                stop_pressed: true,
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::Halted)
-        );
-        assert_eq!(
-            BorrowCheck {
-                revoked: true,
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::Revoked)
-        );
-        assert_eq!(
-            BorrowCheck {
-                mode_changed: true,
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::ModeChanged)
-        );
-        assert_eq!(
-            BorrowCheck {
-                touched: true,
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::UserTouched)
-        );
-        assert_eq!(
-            BorrowCheck {
-                observer_lost: true,
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::ObserverLost)
-        );
-        assert_eq!(
-            BorrowCheck {
-                hold_lost: true,
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::HoldLost)
-        );
-        assert_eq!(
-            BorrowCheck {
-                focused: false,
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::FocusLost)
-        );
-        assert_eq!(
-            BorrowCheck {
-                secure_input: true,
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::SecureInput)
-        );
-        assert_eq!(
-            BorrowCheck {
-                elapsed: BORROW_DEADLINE + Duration::from_millis(1),
-                ..check()
-            }
-            .stop(),
-            Some(BorrowStop::TimeLimit)
-        );
-        assert_eq!(
-            BorrowCheck {
-                elapsed: BORROW_DEADLINE,
-                ..check()
-            }
-            .stop(),
-            None
-        );
+        type SetBorrow = fn(&mut BorrowCheck);
+        let cases: [(SetBorrow, Option<BorrowStop>); 11] = [
+            (|_| {}, None),
+            (|c| c.stop_pressed = true, Some(BorrowStop::Halted)),
+            (|c| c.revoked = true, Some(BorrowStop::Revoked)),
+            (|c| c.mode_changed = true, Some(BorrowStop::ModeChanged)),
+            (|c| c.touched = true, Some(BorrowStop::UserTouched)),
+            (|c| c.observer_lost = true, Some(BorrowStop::ObserverLost)),
+            (|c| c.hold_lost = true, Some(BorrowStop::HoldLost)),
+            (|c| c.focused = false, Some(BorrowStop::FocusLost)),
+            (|c| c.secure_input = true, Some(BorrowStop::SecureInput)),
+            (
+                |c| c.elapsed = BORROW_DEADLINE + Duration::from_millis(1),
+                Some(BorrowStop::TimeLimit),
+            ),
+            (|c| c.elapsed = BORROW_DEADLINE, None),
+        ];
+        for (edit, expected) in cases {
+            let mut c = check();
+            edit(&mut c);
+            assert_eq!(c.stop(), expected);
+        }
     }
 
     #[test]
     fn stop_priority_reports_user_acts_before_outage_or_limits() {
+        type ClearBorrow = fn(&mut BorrowCheck);
         let mut c = BorrowCheck {
             stop_pressed: true,
             revoked: true,
@@ -600,22 +525,20 @@ mod tests {
             secure_input: true,
             elapsed: BORROW_DEADLINE * 2,
         };
-        assert_eq!(c.stop(), Some(BorrowStop::Halted));
-        c.stop_pressed = false;
-        assert_eq!(c.stop(), Some(BorrowStop::Revoked));
-        c.revoked = false;
-        assert_eq!(c.stop(), Some(BorrowStop::ModeChanged));
-        c.mode_changed = false;
-        assert_eq!(c.stop(), Some(BorrowStop::UserTouched));
-        c.touched = false;
-        assert_eq!(c.stop(), Some(BorrowStop::ObserverLost));
-        c.observer_lost = false;
-        assert_eq!(c.stop(), Some(BorrowStop::HoldLost));
-        c.hold_lost = false;
-        assert_eq!(c.stop(), Some(BorrowStop::FocusLost));
-        c.focused = true;
-        assert_eq!(c.stop(), Some(BorrowStop::SecureInput));
-        c.secure_input = false;
+        let steps: [(BorrowStop, ClearBorrow); 8] = [
+            (BorrowStop::Halted, |c| c.stop_pressed = false),
+            (BorrowStop::Revoked, |c| c.revoked = false),
+            (BorrowStop::ModeChanged, |c| c.mode_changed = false),
+            (BorrowStop::UserTouched, |c| c.touched = false),
+            (BorrowStop::ObserverLost, |c| c.observer_lost = false),
+            (BorrowStop::HoldLost, |c| c.hold_lost = false),
+            (BorrowStop::FocusLost, |c| c.focused = true),
+            (BorrowStop::SecureInput, |c| c.secure_input = false),
+        ];
+        for (expected, clear) in steps {
+            assert_eq!(c.stop(), Some(expected));
+            clear(&mut c);
+        }
         assert_eq!(c.stop(), Some(BorrowStop::TimeLimit));
     }
 
@@ -629,131 +552,33 @@ mod tests {
 
     #[test]
     fn handback_confirmed_checks_global_focus_owner_and_same_pid_window() {
-        assert!(handback_confirmed(
-            Some(100),
-            Some(10),
-            200,
-            20,
-            Some(100),
-            Some(100),
-            Some(10)
-        ));
-        // Different PID, unknown saved window (initial lookup failed): must NOT
-        // confirm replay, whether or not another window is focused now.
-        assert!(!handback_confirmed(
-            Some(100),
-            None,
-            200,
-            20,
-            Some(100),
-            Some(100),
-            None
-        ));
-        assert!(!handback_confirmed(
-            Some(100),
-            None,
-            200,
-            20,
-            Some(100),
-            Some(100),
-            Some(99)
-        ));
-        // Spotlight / non-activating panel owns global keyboard focus while saved
-        // app is frontmost: must NOT confirm replay.
-        assert!(!handback_confirmed(
-            Some(100),
-            Some(10),
-            200,
-            20,
-            Some(100),
-            Some(999),
-            Some(10)
-        ));
-        assert!(!handback_confirmed(
-            Some(100),
-            Some(10),
-            200,
-            20,
-            Some(100),
-            None,
-            Some(10)
-        ));
-        assert!(!handback_confirmed(
-            Some(100),
-            Some(10),
-            200,
-            20,
-            Some(200),
-            Some(200),
-            Some(20)
-        ));
-        assert!(!handback_confirmed(
-            Some(100),
-            Some(10),
-            200,
-            20,
-            Some(100),
-            Some(100),
-            Some(99)
-        ));
-        // Same PID: distinct user window restored and globally focused.
-        assert!(handback_confirmed(
-            Some(200),
-            Some(10),
-            200,
-            20,
-            Some(200),
-            Some(200),
-            Some(10)
-        ));
-        // Same PID with Spotlight owning global focus -> must NOT confirm.
-        assert!(!handback_confirmed(
-            Some(200),
-            Some(10),
-            200,
-            20,
-            Some(200),
-            Some(999),
-            Some(10)
-        ));
-        // Same PID, agent window still focused -> must NOT confirm.
-        assert!(!handback_confirmed(
-            Some(200),
-            Some(10),
-            200,
-            20,
-            Some(200),
-            Some(200),
-            Some(20)
-        ));
-        // Same PID, unknown saved window -> must NOT confirm.
-        assert!(!handback_confirmed(
-            Some(200),
-            None,
-            200,
-            20,
-            Some(200),
-            Some(200),
-            Some(10)
-        ));
-        // Same PID, saved window was the agent's window -> must NOT confirm.
-        assert!(!handback_confirmed(
-            Some(200),
-            Some(20),
-            200,
-            20,
-            Some(200),
-            Some(200),
-            Some(20)
-        ));
-        assert!(!handback_confirmed(
-            None,
-            None,
-            200,
-            20,
-            Some(100),
-            Some(100),
-            Some(10)
-        ));
+        // (saved_front, saved_win, front_now, focused_app, focused_win, expected)
+        // against agent_pid = 200, agent_window = 20.
+        let cases = [
+            (Some(100), Some(10), Some(100), Some(100), Some(10), true),
+            // Different PID, unknown saved window (initial lookup failed): never confirm.
+            (Some(100), None, Some(100), Some(100), None, false),
+            (Some(100), None, Some(100), Some(100), Some(99), false),
+            // Spotlight / non-activating panel owns global focus, or wrong front/window.
+            (Some(100), Some(10), Some(100), Some(999), Some(10), false),
+            (Some(100), Some(10), Some(100), None, Some(10), false),
+            (Some(100), Some(10), Some(200), Some(200), Some(20), false),
+            (Some(100), Some(10), Some(100), Some(100), Some(99), false),
+            // Same PID: distinct user window restored and globally focused.
+            (Some(200), Some(10), Some(200), Some(200), Some(10), true),
+            // Same PID: Spotlight focus, agent window focused, unknown saved, or saved == agent.
+            (Some(200), Some(10), Some(200), Some(999), Some(10), false),
+            (Some(200), Some(10), Some(200), Some(200), Some(20), false),
+            (Some(200), None, Some(200), Some(200), Some(10), false),
+            (Some(200), Some(20), Some(200), Some(200), Some(20), false),
+            (None, None, Some(100), Some(100), Some(10), false),
+        ];
+        for (sf, sw, front, app, win, expected) in cases {
+            assert_eq!(
+                handback_confirmed(sf, sw, 200, 20, front, app, win),
+                expected,
+                "case ({sf:?}, {sw:?}, {front:?}, {app:?}, {win:?})"
+            );
+        }
     }
 }

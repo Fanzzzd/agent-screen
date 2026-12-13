@@ -220,7 +220,6 @@ fn test(dir: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Build the release bundle as 0.0.1 and 0.0.2 and write the signed test feed; returns the 0.0.1 bundle.
 fn build_feed(dir: &Path, key: &Path) -> Result<PathBuf> {
     e2e_println!("     building the release bundle");
     sh(root().join("apps/macos/scripts/bundle.sh"), &["release"])?;

@@ -14,7 +14,6 @@ struct ResolvedFocus {
     ambiguous_switch: bool,
 }
 
-/// The windows a focus check tells apart.
 struct Scene<'a> {
     agent_target: u32,
     agent_host: Option<u32>,
@@ -27,7 +26,6 @@ impl Scene<'_> {
     }
 }
 
-/// What a focus check reads, and the thefts it remembers across passes.
 struct Probes<'a> {
     known_stolen: &'a mut Vec<u32>,
     known_ambiguous_new: &'a mut Vec<u32>,
@@ -35,7 +33,6 @@ struct Probes<'a> {
     placement: &'a mut dyn FnMut(u32) -> WindowPlacement,
 }
 
-/// Where a focus resolution stands between two reads.
 struct Resolving {
     active_user: u32,
     switched: Option<u32>,
@@ -43,7 +40,6 @@ struct Resolving {
     sample: FocusedSample,
 }
 
-/// What one pass of a focus resolution came to.
 enum Pass {
     Done(ResolvedFocus),
     Again,
@@ -58,8 +54,6 @@ impl Resolving {
         }
     }
 
-    /// Focus is on a window that is neither the user's current one nor a
-    /// known theft: classify it by where it opened and what the user did.
     fn new_window(&mut self, w: u32, scene: &Scene<'_>, probes: &mut Probes<'_>) -> Pass {
         let in_before = scene.user_windows_before.contains(&w);
         let placement = (probes.placement)(w);
@@ -142,7 +136,6 @@ impl Resolving {
         Pass::Again
     }
 
-    /// Two passes did not settle: what the last read says.
     fn last_read(&self, scene: &Scene<'_>, known_stolen: &[u32]) -> ResolvedFocus {
         let sample = &self.sample;
         let final_status = match sample.window {
@@ -165,7 +158,6 @@ impl Resolving {
     }
 }
 
-/// Reads focus up to twice, and says whose window has it.
 fn resolve_focus(scene: &Scene<'_>, active_user: u32, probes: &mut Probes<'_>) -> ResolvedFocus {
     let mut state = Resolving {
         active_user,

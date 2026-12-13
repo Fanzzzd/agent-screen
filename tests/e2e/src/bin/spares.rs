@@ -12,17 +12,13 @@ use std::process::ExitCode;
 use std::thread;
 
 use agent_screen_tests::{
-    Control, check, cut, e2e_eprintln, e2e_println, instance, json, listening, probe, run,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, check, create_display_default as create, cut, e2e_println, instance, json, listening,
+    probe, run_e2e, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let fresh = !listening();
         let before_start = log_text().len();
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
@@ -74,15 +70,6 @@ fn reconfigurations<T>(seconds: u32, act: impl FnOnce() -> Result<T>) -> Result<
         .parse()
         .context("count")?;
     Ok((value, count))
-}
-
-fn create(control: &Control, key: &str) -> Result<u64> {
-    control.call(
-        "createDisplay",
-        json!({ "sessionKey": key, "title": key, "width": 1280, "height": 800 }),
-    )?["displayId"]
-        .as_u64()
-        .context("display id")
 }
 
 /// The display left on, for the quit to release.

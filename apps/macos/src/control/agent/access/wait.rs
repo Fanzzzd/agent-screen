@@ -165,7 +165,6 @@ pub(in crate::control::agent) async fn wait_for_window(
     outcome
 }
 
-/// The waiting line of an In Use window, as far as its Hand Over answer.
 struct WaitLine<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -185,7 +184,6 @@ impl WaitLine<'_> {
         ))
     }
 
-    /// The user kept using the window until the call's timeout.
     fn in_use_error(&self) -> ControlError {
         let app = &self.window.app;
         let ago = crate::mac::activity::unused_ms(self.window.target.window_id)
@@ -199,7 +197,6 @@ impl WaitLine<'_> {
         )
     }
 
-    /// The user said Keep: the window stays theirs.
     fn on_keep(&self, cx: &mut AsyncApp) -> ControlError {
         if !self.is_current(cx) {
             return self.withdrawn();
@@ -217,7 +214,6 @@ impl WaitLine<'_> {
             .read_with(cx, |c, _| c.is_current_window_request(self.id, self.seq))
     }
 
-    /// The user said Hand Over: move the window, whoever holds it now.
     async fn on_hand_over(&self, cx: &mut AsyncApp) -> Result<ByMode, ControlError> {
         let (core, id, initial, target) = (self.core, self.id, self.initial, self.window.target);
         if !self.is_current(cx) {
@@ -352,8 +348,6 @@ impl WaitLine<'_> {
     }
 }
 
-/// What stays fixed while a Window Request loops between cards, waits
-/// and turns.
 struct Requesting<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
@@ -365,7 +359,6 @@ struct Requesting<'a> {
     intent: &'a window_turn::Intent,
 }
 
-/// What a step of the loop changes in its state.
 struct Loop<'a> {
     held: &'a mut Option<Held>,
     moved_holders: &'a mut usize,
@@ -395,7 +388,6 @@ impl Requesting<'_> {
             .as_secs_f64()
     }
 
-    /// The deadline passed while the user was deciding.
     async fn timed_out(&self, held: Option<&Held>, cx: &mut AsyncApp) -> ControlError {
         let review_held = held.is_some_and(|h| h.place == held::Place::Review);
         let crossing = if review_held {
@@ -419,7 +411,6 @@ impl Requesting<'_> {
         ))
     }
 
-    /// Show `why` on the display's card, while this request still owns it.
     fn note(&self, why: Option<crate::autonomy::CardNote>, cx: &mut AsyncApp) {
         let (id, initial, seq) = (self.id, self.initial, self.seq);
         self.core.update(cx, |c, cx| {
@@ -435,7 +426,6 @@ impl Requesting<'_> {
         });
     }
 
-    /// `Some` ends the request with that reply.
     async fn step(
         &self,
         asked: Asked,
@@ -508,7 +498,6 @@ impl Requesting<'_> {
         Ok(None)
     }
 
-    /// The request waits its turn for a live session's window.
     async fn take_turn(
         &self,
         remaining: f64,
@@ -609,7 +598,6 @@ impl Requesting<'_> {
         .await
     }
 
-    /// The Window Turn said the app is Protected: ask on a card again.
     async fn protected_again(
         &self,
         state: &mut Loop<'_>,

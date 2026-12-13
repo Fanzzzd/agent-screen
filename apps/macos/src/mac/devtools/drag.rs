@@ -91,8 +91,6 @@ impl Drag {
     }
 }
 
-/// Cleanup steps run after an error that is already being returned, or when
-/// the drag is dropped, so a failure here has no caller to tell: log it.
 fn log_failure(step: &str, result: Result<(), String>) {
     if let Err(error) = result {
         log::debug!("devtools: {step} failed: {error}");
