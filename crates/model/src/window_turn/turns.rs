@@ -385,8 +385,12 @@ impl Turns {
                 .iter_mut()
                 .find(|w| w.display == waiter && w.call_token == expected_token)
         }) {
-            w.in_flight = false;
-            w.last_call_ms = now_ms;
+            // A call that already ended keeps the time it ended: a late
+            // cleanup must not stretch its place past PLACE_MS.
+            if w.in_flight {
+                w.in_flight = false;
+                w.last_call_ms = now_ms;
+            }
             true
         } else {
             false
@@ -424,6 +428,7 @@ impl Turns {
             if !moving {
                 slot.moving_to = None;
                 slot.moving_short_visit = false;
+                slot.moving_call = None;
                 slot.move_token = None;
             }
         }
@@ -499,6 +504,7 @@ impl Turns {
             slot.moving = false;
             slot.moving_to = None;
             slot.moving_short_visit = false;
+            slot.moving_call = None;
             slot.move_token = None;
         }
     }

@@ -145,7 +145,7 @@ fn a_failed_return_from_a_short_visit_answers_the_waiting_holder() {
     let call = d.turn_join(123, 9, 30, "WeCom", 7, 11_200);
     d.turns.set_turn(9, 123, 30, "WeCom", Turn::Done);
     assert_eq!(d.turn_next(123, 11_300), Next::Back(7, Why::Done));
-    assert_eq!(d.turns.waiting_call(123, 7), Some(call));
+    assert_eq!(d.turns.waiting_call(123, 7, 11_300), Some(call));
     // The return starts before display 7's timeout and runs past it.
     let moved = d.turn_transfer(9, 7, wecom(), "WeCom", 11_900).unwrap();
     let tok = moved.move_token.unwrap();
@@ -155,9 +155,9 @@ fn a_failed_return_from_a_short_visit_answers_the_waiting_holder() {
     // names it, so the mover can answer it with the failure.
     d.undo_transfer(moved);
     d.turns.stop_moving(123, tok);
-    assert_eq!(d.turns.waiting_call(123, 7), Some(call));
+    assert_eq!(d.turns.waiting_call(123, 7, 11_300), Some(call));
     assert!(d.turns.leave_call_token(123, 7, call, 12_600));
-    assert_eq!(d.turns.waiting_call(123, 7), None);
+    assert_eq!(d.turns.waiting_call(123, 7, 11_300), None);
     assert_eq!(
         d.turns.wait_verdict(123, 7, 12_600, deadline),
         Wait::Pending
@@ -200,4 +200,52 @@ fn another_window_moving_during_a_lookup_leaves_it_valid() {
     assert!(d.turn_moved_if(456, 9, Why::Done, None, 1_000, moved.move_token, None));
     assert!(d.turns.forget_unseen(123, look));
     assert!(d.turns.slot(123).is_none());
+}
+
+#[test]
+fn a_late_cleanup_keeps_the_time_a_call_ended() {
+    let mut d = sessions();
+    let call = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    // The call returns at 11 s; a rollback cleans up at 30 s.
+    assert!(d.turns.leave_call_token(123, 8, call, 11_000));
+    assert!(d.turns.leave_call_token(123, 8, call, 30_000));
+    let place = &d.turns.slot(123).unwrap().waiters[0];
+    assert_eq!(place.last_call_ms, 11_000);
+    assert!(place.expired(11_000 + PLACE_MS + 1));
+}
+
+#[test]
+fn an_automatic_return_to_an_expired_call_earns_no_grace() {
+    let mut d = sessions();
+    d.turns.touch(7, 123, 10_000);
+    d.turn_join_with_intent(
+        123,
+        7,
+        30,
+        "WeCom",
+        9,
+        Intent::from_raw(Some("1 click"), Some(10)),
+        11_000,
+    );
+    let visit = d.turn_transfer(7, 9, wecom(), "WeCom", 11_000).unwrap();
+    assert!(d.turn_moved_if(
+        123,
+        9,
+        Why::ShortVisit,
+        None,
+        11_100,
+        visit.move_token,
+        None
+    ));
+    d.finish_transfer(&visit);
+    // Display 7 asks for it back with a 12 s deadline, then looks it up
+    // past that deadline while display 9 finishes.
+    let call = d.turn_join(123, 9, 30, "WeCom", 7, 11_200);
+    d.turns.set_call_until(123, 7, call, 12_000);
+    d.turns.set_turn(9, 123, 30, "WeCom", Turn::Done);
+    // The return still happens on its own.
+    assert_eq!(d.turn_next(123, 12_500), Next::Back(7, Why::Done));
+    assert_eq!(d.turns.waiting_call(123, 7, 12_500), None);
+    d.turn_transfer(9, 7, wecom(), "WeCom", 12_500).unwrap();
+    assert_eq!(d.turns.wait_verdict(123, 7, 12_600, 12_000), Wait::Pending);
 }

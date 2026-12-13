@@ -220,7 +220,7 @@ impl<H> Displays<H> {
         to: DisplayId,
         target: WindowTarget,
         app: &str,
-        _now_ms: u64,
+        now_ms: u64,
         stranded_review: bool,
     ) -> Result<Transfer, String> {
         let mut moved = if stranded_review {
@@ -231,6 +231,10 @@ impl<H> Displays<H> {
         let w = target.window_id;
         self.turns.ensure_slot(w, from, target.pid, app);
         moved.move_token = self.turns.start_moving_to(w, to);
+        let call = self.turns.waiting_call(w, to, now_ms);
+        if let Some(slot) = self.turns.slots.get_mut(&w) {
+            slot.moving_call = call;
+        }
         Ok(moved)
     }
 
@@ -541,6 +545,7 @@ impl<H> Displays<H> {
         slot.moving = false;
         slot.moving_to = None;
         slot.moving_short_visit = false;
+        slot.moving_call = None;
         slot.move_token = None;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.

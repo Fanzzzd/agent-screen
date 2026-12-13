@@ -204,7 +204,15 @@ pub(in crate::control) async fn take_turn(
         if looked.elapsed() >= Duration::from_secs(2)
             && let Some(look) = core.read_with(cx, |c, _| c.displays.turns.look_start(w))
         {
-            let gone = off(cx, move || windows::find(w).is_none()).await;
+            // A stalled lookup never holds the call past its timeout: its
+            // result is dropped and the loop checks the turn again.
+            let left = deadline_ms.saturating_sub(core.read_with(cx, |c, _| c.elapsed_ms()));
+            let ex = cx.background_executor().clone();
+            let lookup = ex.spawn(async move { windows::find(w).is_none() });
+            let Some(gone) = within(lookup, ex.timer(Duration::from_millis(left))).await else {
+                looked = Instant::now();
+                continue;
+            };
             if !same_live(cx) {
                 break Err(crate::control::agent::ended_during_lifetime(
                     core, id, initial, cx,
@@ -369,7 +377,7 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                         c.displays.get(to).map(|d| (d.kind, d.lifetime)),
                         c.displays.turns.slot_id(window),
                         c.displays.turns.waiter_token(window, to),
-                        c.displays.turns.waiting_call(window, to),
+                        c.displays.turns.waiting_call(window, to, c.elapsed_ms()),
                     )
                 });
             let request_seq = (!back)
@@ -453,6 +461,18 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
         if !active {
             return;
         }
+    }
+}
+
+/// `work`'s result, or `None` when `limit` ends first.
+async fn within<T>(
+    work: impl std::future::Future<Output = T>,
+    limit: impl std::future::Future<Output = ()>,
+) -> Option<T> {
+    futures::pin_mut!(work, limit);
+    match futures::future::select(work, limit).await {
+        futures::future::Either::Left((value, _)) => Some(value),
+        futures::future::Either::Right(_) => None,
     }
 }
 
@@ -550,6 +570,16 @@ async fn move_window(
 mod tests {
     use super::*;
 
+    /// A lookup that stalls past the timeout gives way; one that answers
+    /// in time counts.
+    #[test]
+    fn a_stalled_lookup_gives_way_to_the_timeout() {
+        use futures::executor::block_on;
+        use futures::future::{pending, ready};
+        assert_eq!(block_on(within(pending::<bool>(), ready(()))), None);
+        assert_eq!(block_on(within(ready(true), pending::<()>())), Some(true));
+    }
+
     /// A return from a short visit to display 7, whose call waits for it,
     /// fails: that call hears the failure. Once the call has returned, the
     /// same failure reaches nobody and leaves its place alone.
@@ -572,7 +602,7 @@ mod tests {
         ));
         let heard = FAILED.with(|f| f.borrow_mut().remove(&key));
         assert!(matches!(heard, Some(Failed::Error(m)) if m == "it kept going back"));
-        assert_eq!(turns.waiting_call(123, 7), None);
+        assert_eq!(turns.waiting_call(123, 7, 2_000), None);
 
         // The call returned at 2 s: a late failure with its own token.
         WAITING.with(|m| m.borrow_mut().remove(&key));

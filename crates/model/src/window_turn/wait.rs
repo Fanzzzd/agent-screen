@@ -74,7 +74,16 @@ impl Turns {
         if now_ms < deadline_ms {
             return Wait::Keep;
         }
-        let moving_to_us = slot.is_some_and(|s| s.moving && s.moving_to == Some(waiter));
+        // Only a move that started while this call still waited in line
+        // earns the grace; an automatic return to an expired call does not.
+        let moving_to_us = slot.is_some_and(|s| {
+            s.moving
+                && s.moving_to == Some(waiter)
+                && s.moving_call.is_some()
+                && s.waiters
+                    .iter()
+                    .any(|w| w.display == waiter && Some(w.call_token) == s.moving_call)
+        });
         if !moving_to_us {
             Wait::Pending
         } else if now_ms < deadline_ms.saturating_add(DELIVERY_GRACE_MS) {
@@ -85,13 +94,14 @@ impl Turns {
     }
 
     /// The call token of `waiter`'s `place_window` call for `window`, while
-    /// that call is in flight: the call a failed move to `waiter` must
-    /// answer, also when the move takes a visiting window back to it.
-    pub fn waiting_call(&self, window: WindowId, waiter: DisplayId) -> Option<u64> {
+    /// that call still waits in line at `now_ms`: the call a move to
+    /// `waiter` starting now answers, also when the move takes a visiting
+    /// window back to it.
+    pub fn waiting_call(&self, window: WindowId, waiter: DisplayId, now_ms: u64) -> Option<u64> {
         self.slot(window)?
             .waiters
             .iter()
-            .find(|w| w.display == waiter && w.in_flight)
+            .find(|w| w.display == waiter && w.calling(now_ms))
             .map(|w| w.call_token)
     }
 

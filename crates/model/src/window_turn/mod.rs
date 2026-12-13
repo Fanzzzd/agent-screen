@@ -337,6 +337,10 @@ pub struct Slot {
     /// transfer started, preserved even if `display_ended` removes the waiter
     /// before `turn_moved_if` commits (#414).
     moving_short_visit: bool,
+    /// The call token of the destination's `place_window` call, when that
+    /// call still waited in line as the move started: only that call waits
+    /// for the move past its timeout.
+    moving_call: Option<u64>,
     /// Monotonic token for the active move so stale transfer cleanup cannot
     /// clear a newer turn slot's `moving` flag after Take Back.
     move_token: Option<u64>,
@@ -365,6 +369,7 @@ impl Slot {
             moving: false,
             moving_to: None,
             moving_short_visit: false,
+            moving_call: None,
             move_token: None,
             moves: 0,
             from_key: None,
