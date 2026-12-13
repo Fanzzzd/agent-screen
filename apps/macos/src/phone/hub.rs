@@ -89,6 +89,20 @@ pub fn caps(info: &PhoneInfo) -> PhoneCaps {
     driver(info.route).caps(info)
 }
 
+/// What `info`'s stream leaves out on a locked phone (the passcode keypad),
+/// from a screenshot, for the Viewer to paint over the picture.
+pub(crate) fn secure_overlay(
+    info: &PhoneInfo,
+) -> Option<std::sync::Arc<ios_cd::secure::SecureOverlay>> {
+    ios_cd::secure_overlay(info)
+}
+
+/// Whether `info` refuses its screen's stream because its microphone or
+/// camera is in use, as during a call.
+pub(crate) fn media_busy(info: &PhoneInfo) -> bool {
+    ios_cd::media_busy(info)
+}
+
 /// Whether the Viewer streams pointer events live to `info` instead of
 /// classifying press..release gestures locally.
 pub fn takes_direct(info: &PhoneInfo) -> bool {
@@ -272,8 +286,10 @@ mod tests {
     fn ui_and_control_do_not_leak_phone_platform_or_backend_submodules() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
 
-        let mut ui_files = vec![root.join("ui/viewer.rs"), root.join("ui/device_card.rs")];
-        collect_rs_files(&root.join("ui/shell"), &mut ui_files);
+        let mut ui_files = Vec::new();
+        for dir in ["ui/viewer", "ui/device_card", "ui/shell"] {
+            collect_rs_files(&root.join(dir), &mut ui_files);
+        }
         for path in ui_files {
             let src = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
