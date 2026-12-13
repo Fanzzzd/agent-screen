@@ -4,9 +4,9 @@
 
 use super::LatestJpeg;
 use super::parser::MjpegStreamParser;
-use crate::phone::ios_usb::{self, WdaRoute};
 use crate::phone::stream::WARN;
 use crate::phone::stream::slot::FrameSink;
+use crate::phone::wda::{self, WdaRoute};
 use crate::phone::{frame, runtime};
 use idevice::ReadWrite;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -82,7 +82,7 @@ impl Pipeline {
     }
 
     fn route_valid(&self, route: WdaRoute) -> bool {
-        ios_usb::mjpeg_route_is_valid(&self.udid, route)
+        wda::mjpeg_route_is_valid(&self.udid, route)
     }
 }
 
@@ -169,7 +169,7 @@ struct Session {
 
 /// Reconnect across USB route changes until stopped or the stream fails.
 async fn read_stream(p: &Pipeline) {
-    ios_usb::ensure_mjpeg_tuned_async(&p.udid).await;
+    wda::ensure_mjpeg_tuned_async(&p.udid).await;
     let mut empty_route_changes = 0u32;
     let mut chunk = vec![0u8; 128 * 1024];
     let mut parser = MjpegStreamParser::new();
@@ -213,7 +213,7 @@ async fn read_stream(p: &Pipeline) {
 async fn connect(p: &Pipeline, empty_route_changes: &mut u32) -> Connect {
     let udid = &p.udid;
     let (mut socket, route, host) =
-        match ios_usb::open_mjpeg_socket(udid, Duration::from_millis(800)).await {
+        match wda::open_mjpeg_socket(udid, Duration::from_millis(800)).await {
             Ok(conn) => conn,
             Err(err) => {
                 log::warn!("phone stream {udid}: failed to open WDA MJPEG socket: {err}");

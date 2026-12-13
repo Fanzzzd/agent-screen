@@ -20,14 +20,6 @@ pub(crate) use provider::{reconnecting_usb_provider, usb_provider_for};
 pub(crate) use scan::lockdown_pairing_note;
 pub(crate) use topology::{TopologyChange, clear_route, connected_usb_count, forget, forget_all};
 
-// Temporary re-exports: `remote.rs` and `stream/tiers.rs` still name these
-// WebDriverAgent items by their old `ios_usb` path.
-pub(crate) use super::wda::{
-    IdeviceWdaStart, WdaTarget, ensure_mjpeg_tuned_async, invalidate_probe, mjpeg_route_is_valid,
-    open_mjpeg_socket, probe_now_async, probe_remote_endpoint_detailed, start_installed_wda_async,
-    stop_tunnels,
-};
-
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Discover physical iPhones/iPads connected over USB, fixing each

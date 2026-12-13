@@ -7,7 +7,7 @@ mod provider;
 mod test_support;
 
 use super::refresh_mesh;
-use crate::phone::{ios_usb, runtime};
+use crate::phone::{runtime, wda};
 use agent_screen_model::remote_phone::{DEFAULT_MJPEG_PORT, DEFAULT_WDA_PORT, format_host_port};
 use agent_screen_model::wda::normalize_udid;
 use cli::{
@@ -250,18 +250,18 @@ async fn usb_provider(udid: Option<&str>) -> Result<(String, Arc<dyn IdeviceProv
 /// Start the installed WebDriverAgent on the iPhone unless it already
 /// answers; the handle ends the share when WebDriverAgent exits.
 async fn start_wda(norm_udid: &str) -> Result<Option<WdaRunHandle>, String> {
-    let usb_target = ios_usb::WdaTarget::usb_wda(norm_udid);
-    if ios_usb::probe_now_async(&usb_target).await {
+    let usb_target = wda::WdaTarget::usb_wda(norm_udid);
+    if wda::probe_now_async(&usb_target).await {
         return Ok(None);
     }
     complain!("Starting WebDriverAgent on {norm_udid} via idevice XCTest...");
-    match ios_usb::start_installed_wda_async(norm_udid, Duration::from_secs(30)).await {
-        ios_usb::IdeviceWdaStart::Started(h) => {
+    match wda::start_installed_wda_async(norm_udid, Duration::from_secs(30)).await {
+        wda::IdeviceWdaStart::Started(h) => {
             complain!("WebDriverAgent is ready on {norm_udid}.");
             Ok(Some(h))
         }
-        ios_usb::IdeviceWdaStart::NotInstalled => Err("WebDriverAgentRunner is not installed on this iPhone yet. Start USB Control once in Agent Screen to install it.".into()),
-        ios_usb::IdeviceWdaStart::Failed(err) => Err(format!("could not start WDA: {err}")),
+        wda::IdeviceWdaStart::NotInstalled => Err("WebDriverAgentRunner is not installed on this iPhone yet. Start USB Control once in Agent Screen to install it.".into()),
+        wda::IdeviceWdaStart::Failed(err) => Err(format!("could not start WDA: {err}")),
     }
 }
 
@@ -279,8 +279,8 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             drop(listener);
             let serial = format!("remote://127.0.0.1:{port}");
-            let target = ios_usb::WdaTarget::remote_wda(&serial);
-            assert!(!ios_usb::probe_now_async(&target).await);
+            let target = wda::WdaTarget::remote_wda(&serial);
+            assert!(!wda::probe_now_async(&target).await);
         });
     }
 }

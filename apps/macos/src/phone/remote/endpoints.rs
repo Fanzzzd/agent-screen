@@ -7,7 +7,7 @@ use super::mesh_probe::{query_eramesh_status, query_tailscale_status};
 use super::{
     REMOTE_PROBE_WORKERS, android_last_errors, run_parallel_bounded, state, warn_throttle,
 };
-use crate::phone::ios_usb;
+use crate::phone::wda;
 use agent_screen_model::phone::{PhoneInfo, PhonePlatform};
 use agent_screen_model::remote_phone::{
     MeshSnapshot, RemoteEndpoint, RemoteKind, RemotePhones, parse_eramesh_status,
@@ -106,9 +106,9 @@ pub(crate) fn add_endpoint(endpoint: RemoteEndpoint) -> RemoteEndpoint {
     }
     save_to_store(&snapshot);
     if saved_ep.kind == RemoteKind::IosWda {
-        ios_usb::invalidate_probe(&raw_serial);
+        wda::invalidate_probe(&raw_serial);
         if saved_ep.serial() != raw_serial {
-            ios_usb::invalidate_probe(&saved_ep.serial());
+            wda::invalidate_probe(&saved_ep.serial());
         }
     }
     saved_ep
@@ -150,8 +150,8 @@ pub(crate) fn disconnect_remote(ep: &RemoteEndpoint) {
         }
         RemoteKind::IosWda => {
             let serial = ep.serial();
-            ios_usb::stop_tunnels(&serial);
-            ios_usb::invalidate_probe(&serial);
+            wda::stop_tunnels(&serial);
+            wda::invalidate_probe(&serial);
         }
     }
 }
@@ -167,7 +167,7 @@ pub(crate) fn retry_endpoint(phone_id: &str) {
                     .reset(&ep.addr_string());
             }
             RemoteKind::IosWda => {
-                ios_usb::invalidate_probe(&ep.serial());
+                wda::invalidate_probe(&ep.serial());
             }
         }
     }
@@ -243,11 +243,10 @@ pub(crate) fn discover_remote_ios() -> Vec<PhoneInfo> {
     run_parallel_bounded(ios_endpoints, REMOTE_PROBE_WORKERS, |ep| {
         let id = ep.phone_id();
         let serial = ep.serial();
-        let (available, screen_size, status_note) =
-            match ios_usb::probe_remote_endpoint_detailed(&ep) {
-                Ok(size) => (true, size, None),
-                Err(reason) => (false, (1179, 2556), Some(reason)),
-            };
+        let (available, screen_size, status_note) = match wda::probe_remote_endpoint_detailed(&ep) {
+            Ok(size) => (true, size, None),
+            Err(reason) => (false, (1179, 2556), Some(reason)),
+        };
         PhoneInfo {
             id,
             platform: PhonePlatform::IosUsb,

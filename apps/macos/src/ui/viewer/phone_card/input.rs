@@ -2,7 +2,7 @@
 
 use super::super::Viewer;
 use super::super::layout::clamp_to_rect;
-use crate::phone::{DirectInput, window_input::ScrollPhase};
+use crate::phone::{DirectInput, ScrollPhase};
 use crate::ui::shell::{Shell, tell};
 use agent_screen_model::phone::{
     PhoneId, PhoneKey, PhoneSession, PointerAction, classify_gesture, map_viewer_point,

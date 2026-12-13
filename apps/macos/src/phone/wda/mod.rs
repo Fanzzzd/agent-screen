@@ -36,6 +36,7 @@ use std::time::Duration;
 pub(crate) use driver::IosWdaDriver;
 pub(crate) use mjpeg::{ensure_mjpeg_tuned_async, mjpeg_route_is_valid, open_mjpeg_socket};
 pub(crate) use probe::{probe_now_async, probe_remote_endpoint_detailed, usb_status};
+pub(crate) use route::WdaRoute;
 pub(crate) use runner::{
     IdeviceWdaStart, cached_environment, phase, probe_environment, shutdown_all,
     start_installed_wda_async,

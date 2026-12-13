@@ -1,0 +1,273 @@
+//! Per-phone FIFO worker for Viewer pointer, typing and action jobs, so they
+//! run in strict order on one thread per phone. Consecutive drags coalesce
+//! to the latest point and consecutive typing batches into one `Type`.
+
+use super::super::{ActionKind, ActionOutput, ActionRequest, DirectInput, as_user, hub};
+use super::scroll::cancel_pending_swipe_scroll;
+use super::{ScrollDone, TypeDone};
+use agent_screen_model::phone::{PhoneId, PhoneInfo};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+
+pub(super) enum ViewerQueueItem {
+    Drag {
+        info: PhoneInfo,
+        x: f64,
+        y: f64,
+        on_done: Option<ScrollDone>,
+    },
+    Type {
+        info: PhoneInfo,
+        text: String,
+        screenshot: bool,
+        on_done: Option<TypeDone>,
+    },
+    Job(Box<dyn FnOnce() + Send>),
+}
+
+#[derive(Default)]
+pub(super) struct ViewerInputQueue {
+    pub(super) items: VecDeque<ViewerQueueItem>,
+    pub(super) shutdown: bool,
+}
+
+impl ViewerInputQueue {
+    pub(super) fn push_drag(
+        &mut self,
+        info: PhoneInfo,
+        x: f64,
+        y: f64,
+        on_done: Option<ScrollDone>,
+    ) {
+        if let Some(ViewerQueueItem::Drag {
+            info: prev_info,
+            x: prev_x,
+            y: prev_y,
+            on_done: prev_done,
+        }) = self.items.back_mut()
+            && prev_info.id == info.id
+        {
+            *prev_info = info;
+            *prev_x = x;
+            *prev_y = y;
+            if let Some(old_cb) = prev_done.take() {
+                old_cb(Ok(()));
+            }
+            *prev_done = on_done;
+            return;
+        }
+        self.items.push_back(ViewerQueueItem::Drag {
+            info,
+            x,
+            y,
+            on_done,
+        });
+    }
+
+    pub(super) fn push_type(
+        &mut self,
+        info: PhoneInfo,
+        text: String,
+        screenshot: bool,
+        on_done: Option<TypeDone>,
+    ) {
+        if !screenshot
+            && let Some(ViewerQueueItem::Type {
+                info: prev_info,
+                text: prev_text,
+                screenshot: prev_shot,
+                on_done: prev_done,
+            }) = self.items.back_mut()
+            && !*prev_shot
+            && prev_info.id == info.id
+        {
+            *prev_info = info;
+            prev_text.push_str(&text);
+            if let Some(old_cb) = prev_done.take() {
+                old_cb(Ok(ActionOutput {
+                    note: None,
+                    apps: None,
+                    shot: None,
+                }));
+            }
+            *prev_done = on_done;
+            return;
+        }
+        self.items.push_back(ViewerQueueItem::Type {
+            info,
+            text,
+            screenshot,
+            on_done,
+        });
+    }
+
+    pub(super) fn push_job(&mut self, job: Box<dyn FnOnce() + Send>) {
+        self.items.push_back(ViewerQueueItem::Job(job));
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<ViewerQueueItem> {
+        self.items.pop_front()
+    }
+}
+
+pub(super) struct ViewerInputWorker {
+    queue: Mutex<ViewerInputQueue>,
+    pub(super) ready: Condvar,
+}
+
+impl ViewerInputWorker {
+    pub(super) fn queue(&self) -> MutexGuard<'_, ViewerInputQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+type ViewerQueueMap = HashMap<PhoneId, Arc<ViewerInputWorker>>;
+
+pub(super) fn viewer_queues() -> MutexGuard<'static, ViewerQueueMap> {
+    static QUEUES: OnceLock<Mutex<ViewerQueueMap>> = OnceLock::new();
+    QUEUES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wait for the next queued item; `None` once the worker shuts down with
+/// nothing left to run.
+fn next_item(worker: &ViewerInputWorker) -> Option<ViewerQueueItem> {
+    let mut guard = worker.queue();
+    loop {
+        if let Some(item) = guard.pop_front() {
+            return Some(item);
+        }
+        if guard.shutdown {
+            return None;
+        }
+        guard = worker
+            .ready
+            .wait(guard)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Run one queued item as the user's own input (`as_user`).
+fn run_item(item: ViewerQueueItem) {
+    match item {
+        ViewerQueueItem::Drag {
+            info,
+            x,
+            y,
+            on_done,
+        } => {
+            let res = as_user(|| {
+                hub::live_input(&info, DirectInput::PointerDrag { x, y }).map_err(Into::into)
+            });
+            if let Some(cb) = on_done {
+                cb(res);
+            }
+        }
+        ViewerQueueItem::Type {
+            info,
+            text,
+            screenshot,
+            on_done,
+        } => {
+            let req = ActionRequest {
+                text: Some(text),
+                screenshot,
+                ..ActionRequest::new(ActionKind::Type)
+            };
+            let res = as_user(|| hub::perform(&info, &req).map_err(Into::into));
+            if let Some(cb) = on_done {
+                cb(res);
+            }
+        }
+        ViewerQueueItem::Job(task) => as_user(task),
+    }
+}
+
+fn viewer_input_worker(phone_id: &str) -> Result<Arc<ViewerInputWorker>, String> {
+    let mut map = viewer_queues();
+    if let Some(existing) = map.get(phone_id) {
+        return Ok(existing.clone());
+    }
+    let worker = Arc::new(ViewerInputWorker {
+        queue: Mutex::new(ViewerInputQueue::default()),
+        ready: Condvar::new(),
+    });
+    let worker_bg = worker.clone();
+    std::thread::Builder::new()
+        .name(format!("phone-input-{phone_id}"))
+        .spawn(move || {
+            while let Some(item) = next_item(&worker_bg) {
+                run_item(item);
+            }
+        })
+        .map_err(|err| {
+            log::warn!("phone: failed to spawn input worker for {phone_id}: {err}");
+            format!("failed to start phone input worker: {err}")
+        })?;
+    map.insert(phone_id.to_string(), worker.clone());
+    Ok(worker)
+}
+
+/// Queue a Viewer input job onto a dedicated FIFO worker thread per phone so
+/// mouse down/drag/up, scroll events, and keystrokes always execute in strict
+/// order without spawning competing threads. The input is the user's own
+/// (`as_user`).
+pub(crate) fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'static) {
+    cancel_pending_swipe_scroll(phone_id);
+    let worker = match viewer_input_worker(phone_id) {
+        Ok(w) => w,
+        Err(err) => {
+            log::warn!("phone: dropping viewer input job for {phone_id}: {err}");
+            return;
+        }
+    };
+    worker.queue().push_job(Box::new(job));
+    worker.ready.notify_one();
+}
+
+/// Queue a Viewer `PointerDrag` onto the per-phone FIFO worker, coalescing
+/// consecutive queued drags to the latest coordinate while preserving strict
+/// ordering with `PointerDown` and `PointerUp`.
+pub(crate) fn enqueue_viewer_drag(
+    info: PhoneInfo,
+    x: f64,
+    y: f64,
+    on_done: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    cancel_pending_swipe_scroll(&info.id);
+    let worker = match viewer_input_worker(&info.id) {
+        Ok(w) => w,
+        Err(err) => {
+            on_done(Err(err));
+            return;
+        }
+    };
+    worker
+        .queue()
+        .push_drag(info, x, y, Some(Box::new(on_done)));
+    worker.ready.notify_one();
+}
+
+/// Queue a Viewer `ActionKind::Type` onto the per-phone FIFO worker, batching
+/// consecutive non-screenshot typing events into a single `Type` call.
+pub(crate) fn enqueue_viewer_type(
+    info: PhoneInfo,
+    text: String,
+    screenshot: bool,
+    on_done: impl FnOnce(Result<ActionOutput, String>) + Send + 'static,
+) {
+    cancel_pending_swipe_scroll(&info.id);
+    let worker = match viewer_input_worker(&info.id) {
+        Ok(w) => w,
+        Err(err) => {
+            on_done(Err(err));
+            return;
+        }
+    };
+    worker
+        .queue()
+        .push_type(info, text, screenshot, Some(Box::new(on_done)));
+    worker.ready.notify_one();
+}

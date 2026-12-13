@@ -21,7 +21,7 @@ pub(crate) mod synthetic;
 pub(crate) mod viewer_input;
 mod warn;
 pub mod wda;
-pub mod window_input;
+pub(crate) mod window;
 pub(crate) mod xcode;
 
 pub use exec::run_cmd_with_timeout;
@@ -34,11 +34,11 @@ pub(crate) use hub::{on_surface_opened, run_setup, setup};
 pub use remote as endpoints;
 pub(crate) use synthetic::is_test_phone;
 pub use synthetic::{register_test_phone, remove_test_phone, test_phone_record};
-pub use viewer_input::{
+pub(crate) use viewer_input::{
     enqueue_viewer_drag, enqueue_viewer_job, enqueue_viewer_scroll, enqueue_viewer_type,
-    release_direct_press,
 };
 pub(crate) use warn::WarnThrottle;
+pub(crate) use window::{as_user, release_direct_press};
 
 use agent_screen_model::phone::PhoneInfo;
 pub use agent_screen_model::phone_action::{ActionKind, ActionRequest, PhoneAction};
@@ -81,8 +81,18 @@ pub enum DirectInput {
         y: f64,
         dx: f64,
         dy: f64,
-        phase: window_input::ScrollPhase,
+        phase: ScrollPhase,
     },
+}
+
+/// Phase of a continuous trackpad scroll gesture, matching `AppKit` /
+/// `CoreGraphics` `CGScrollPhase`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollPhase {
+    None = 0,
+    Began = 1,
+    Changed = 2,
+    Ended = 4,
 }
 
 /// Capture a PNG screenshot from `info`. Blocking: call off the main thread.

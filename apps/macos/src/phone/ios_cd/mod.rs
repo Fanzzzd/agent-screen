@@ -21,8 +21,7 @@ pub(crate) use debug::debug_handle;
 
 use crate::phone::driver::{Changed, PhoneDriver, PhoneError};
 use crate::phone::setup::{SetupAction, SetupPlan, plan_for_coredevice_stage};
-use crate::phone::window_input::ScrollPhase;
-use crate::phone::{ActionOutput, DirectInput, PhoneAction, PhoneShot, ios_mirroring};
+use crate::phone::{ActionOutput, DirectInput, PhoneAction, PhoneShot, ScrollPhase, ios_mirroring};
 use agent_screen_model::ios_coredevice::{CdFailure, CdStage};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, base_caps};
