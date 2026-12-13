@@ -21,17 +21,34 @@ pub const GIVE_BACK: Duration = Duration::from_millis(1_000);
 /// user's app, as an Electron app that ignores the first request needs.
 pub const ACTIVATE_AFTER: Duration = Duration::from_millis(200);
 
-/// The window a give-back of the front to `to` makes key once it took
-/// hold, the window server's front process being `front`: the window `to`
-/// named as focused before (`window`). Making `to` the front process with
-/// that window isn't enough after another app activated itself: Cursor
-/// came back as the active app with no key window, and every key the
-/// user typed went nowhere until they clicked (the 10-agent benchmark,
-/// round r28, after Finder's Command-N, Go to Folder and Find). None
-/// while another app is in front, as the user's own switch stands, or
-/// when `to` named no window.
-pub fn key_window_after_give_back(front: i32, to: i32, window: Option<u32>) -> Option<u32> {
-    window.filter(|_| front == to)
+/// What a give-back of the front to `to` knows once `to` took hold
+/// (`key_window_after_give_back`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyAfterGiveBack {
+    /// The window server's front process now.
+    pub front: i32,
+    pub to: i32,
+    /// The window `to` named as focused when the give-back began.
+    pub before: Option<u32>,
+    /// The window `to` names as focused now, read right before.
+    pub now: Option<u32>,
+    /// Whether `before` is on an Agent Display.
+    pub on_agent_display: bool,
+}
+
+/// The window a give-back of the front makes key once it took hold.
+/// Making `to` the front process with its window isn't enough after
+/// another app activated itself: Cursor came back as the active app with
+/// no key window, and every key the user typed went nowhere until they
+/// clicked (the 10-agent benchmark, round r28, after Finder's Command-N,
+/// Go to Folder and Find). None while another app is in front, as the
+/// user's own switch stands; when `to` named no window; when its focused
+/// window changed since, as after the user's click on another of its
+/// windows or the window's close; and for a window on an Agent Display,
+/// which is the agent's.
+pub fn key_window_after_give_back(k: KeyAfterGiveBack) -> Option<u32> {
+    k.before
+        .filter(|_| k.front == k.to && k.now == k.before && !k.on_agent_display)
 }
 
 /// The launches of running apps now guarded, one entry per launch: its
@@ -442,23 +459,46 @@ mod tests {
         );
     }
 
+    fn key(front: i32, before: Option<u32>, now: Option<u32>, agents: bool) -> Option<u32> {
+        key_window_after_give_back(KeyAfterGiveBack {
+            front,
+            to: CURSOR,
+            before,
+            now,
+            on_agent_display: agents,
+        })
+    }
+
     /// Round r28: Finder made itself the front app after an agent's
     /// Command-N; the front went back to Cursor, whose window stayed
     /// without key focus until the user clicked.
     #[test]
     fn a_give_back_makes_the_users_window_key_once_their_app_is_in_front() {
-        assert_eq!(key_window_after_give_back(CURSOR, CURSOR, Some(7)), Some(7));
+        assert_eq!(key(CURSOR, Some(7), Some(7), false), Some(7));
     }
 
     #[test]
     fn a_give_back_makes_no_window_key_while_another_app_is_in_front() {
-        assert_eq!(key_window_after_give_back(FINDER, CURSOR, Some(7)), None);
-        assert_eq!(key_window_after_give_back(OWN, CURSOR, Some(7)), None);
-        assert_eq!(key_window_after_give_back(-1, CURSOR, Some(7)), None);
+        assert_eq!(key(FINDER, Some(7), Some(7), false), None);
+        assert_eq!(key(OWN, Some(7), Some(7), false), None);
+        assert_eq!(key(-1, Some(7), Some(7), false), None);
     }
 
     #[test]
     fn a_give_back_without_the_users_window_makes_none_key() {
-        assert_eq!(key_window_after_give_back(CURSOR, CURSOR, None), None);
+        assert_eq!(key(CURSOR, None, None, false), None);
+    }
+
+    /// The user clicked another window of the app during the give-back,
+    /// or the window closed: their choice stands.
+    #[test]
+    fn a_give_back_leaves_a_focus_that_changed_meanwhile() {
+        assert_eq!(key(CURSOR, Some(7), Some(8), false), None);
+        assert_eq!(key(CURSOR, Some(7), None, false), None);
+    }
+
+    #[test]
+    fn a_give_back_never_makes_a_window_on_an_agent_display_key() {
+        assert_eq!(key(CURSOR, Some(7), Some(7), true), None);
     }
 }

@@ -396,8 +396,16 @@ pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
         if front == to {
             // The front alone can leave `to` with no key window, and the
             // user's keys going nowhere (`key_window_after_give_back`).
-            let key = launch_front::key_window_after_give_back(front, to, window)
-                .is_some_and(|w| super::input::make_key_window(to, w));
+            let key = window.is_some_and(|w| {
+                launch_front::key_window_after_give_back(launch_front::KeyAfterGiveBack {
+                    front,
+                    to,
+                    before: window,
+                    now: super::ax::focused_window_id(to),
+                    on_agent_display: super::input::on_agent_display(w),
+                })
+                .is_some_and(|w| super::input::make_key_window(to, w))
+            });
             log::info!(
                 "launch: pid {to} is in front again after {} ms, window {window:?} key: {key}",
                 asked.elapsed().as_millis()

@@ -213,11 +213,21 @@ bool SSSetFrontProcess(pid_t pid, CGWindowID windowID) {
 // a left mouse down and up record, located off every window, posted to the
 // process (yabai does the same after making a process front). After
 // another app activated itself, `SSSetFrontProcess` brings `pid` back as
-// the active app with no key window, and keys go nowhere.
+// the active app with no key window, and keys go nowhere. Posts nothing
+// while a mouse button is down or another process is in front.
 bool SSMakeKeyWindow(pid_t pid, CGWindowID windowID) {
     SSResolve();
     SSProcessSerialNumber psn = {0, 0};
-    if (SS.postEventRecordTo == NULL || SS.getProcessForPID == NULL || SS.getProcessForPID(pid, &psn) != 0) return false;
+    if (SS.postEventRecordTo == NULL || SS.getFrontProcess == NULL || SS.getProcessForPID == NULL ||
+        SS.getProcessForPID(pid, &psn) != 0) return false;
+    // A button the user holds: the records could end their drag or close
+    // a popover of theirs. Their own click makes a window key anyway.
+    for (CGMouseButton button = kCGMouseButtonLeft; button <= kCGMouseButtonCenter; button++) {
+        if (CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, button)) return false;
+    }
+    // The user switched apps since the caller looked: that stands.
+    SSProcessSerialNumber front = {0, 0};
+    if (SS.getFrontProcess(&front) != 0 || memcmp(&front, &psn, sizeof(front)) != 0) return false;
     uint8_t record[0xF8];
     memset(record, 0, sizeof(record));
     record[0x04] = 0xF8;
