@@ -519,7 +519,14 @@ export function updateSitemap(xml, posts) {
 }
 
 // Replaces the "## Blog" section of llms.txt, placed before "## Install". An empty blog has none.
+// The file keeps its own line endings: CRLF in, CRLF out.
 export function updateLlms(text, posts) {
+  const crlf = /\r\n/.test(text);
+  const out = updateLlmsLf(text.replace(/\r?\n/g, "\n"), posts);
+  return crlf ? out.replace(/\n/g, "\r\n") : out;
+}
+
+function updateLlmsLf(text, posts) {
   // A section ends at the next "## " heading or at the end of the file; every copy goes.
   const kept = text.replace(/^## Blog\n[\s\S]*?(?=^## |(?![\s\S]))/gm, "");
   if (!posts.length) return kept;

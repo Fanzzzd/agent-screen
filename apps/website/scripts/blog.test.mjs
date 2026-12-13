@@ -425,3 +425,15 @@ test("updateLlms drops a Blog section that ends the file, and every copy of it",
   assert.equal(out.split("## Blog\n").length, 2);
   assert.ok(!out.includes("[A]") && !out.includes("[B]") && out.includes("- [P](https://agentscreen.app/blog/p/): d"));
 });
+
+test("updateLlms keeps CRLF line endings, adding and removing posts", () => {
+  const post = { title: "P", url: "https://agentscreen.app/blog/p/", description: "d" };
+  const base = "# x\r\n\r\n## Install\r\n\r\nsteps\r\n";
+  const added = updateLlms(base, [post]);
+  assert.equal(added, "# x\r\n\r\n## Blog\r\n\r\n- [Blog index](https://agentscreen.app/blog/) and [RSS feed](https://agentscreen.app/blog/rss.xml)\r\n- [P](https://agentscreen.app/blog/p/): d\r\n\r\n## Install\r\n\r\nsteps\r\n");
+  assert.ok(!/[^\r]\n/.test(added));
+  assert.equal(updateLlms(added, [post]), added);
+  assert.equal(updateLlms(added, []), base);
+  const trailing = base + "\r\n## Blog\r\n\r\n- [Old](https://agentscreen.app/blog/old/): gone\r\n";
+  assert.equal(updateLlms(trailing, []), base + "\r\n");
+});
