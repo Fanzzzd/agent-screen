@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 static ANDROID: android::AndroidDriver = android::AndroidDriver;
-static IOS_WDA: ios_usb::IosWdaDriver = ios_usb::IosWdaDriver;
+static IOS_WDA: wda::IosWdaDriver = wda::IosWdaDriver;
 static IOS_COREDEVICE: ios_cd::IosCoreDeviceDriver = ios_cd::IosCoreDeviceDriver;
 static IOS_MIRRORING: ios_mirroring::IosMirroringDriver = ios_mirroring::IosMirroringDriver;
 static IOS_SIM: ios_sim::IosSimDriver = ios_sim::IosSimDriver;
@@ -39,7 +39,8 @@ fn driver(route: PhoneRoute) -> &'static dyn PhoneDriver {
 /// driver concurrently. Blocking: call off the main thread.
 pub fn discover_all() -> Vec<PhoneInfo> {
     let h_android = std::thread::spawn(|| ANDROID.discover());
-    let h_usb = std::thread::spawn(|| IOS_WDA.discover());
+    // USB iPhones on every iOS USB route, from one usbmuxd pass.
+    let h_usb = std::thread::spawn(ios_usb::discover);
     let h_cd = std::thread::spawn(|| IOS_COREDEVICE.discover());
     let h_mirror = std::thread::spawn(|| IOS_MIRRORING.discover());
     let h_sim = std::thread::spawn(|| IOS_SIM.discover());
@@ -229,7 +230,7 @@ pub fn shutdown() {
     viewer_input::shutdown_all();
     ios_cd::shutdown_all();
     wda::shutdown_all();
-    ios_usb::shutdown_tunnels();
+    wda::shutdown_tunnels();
 }
 
 /// At launch, off the main thread: stop any orphaned tunnels an earlier run of
@@ -237,7 +238,7 @@ pub fn shutdown() {
 pub fn reap_leftovers() {
     if let Err(err) = std::thread::Builder::new()
         .name("phone-reap-leftovers".into())
-        .spawn(ios_usb::reap_leftover_tunnels)
+        .spawn(wda::reap_leftover_tunnels)
     {
         log::warn!("phone: failed to spawn leftover-tunnel cleanup thread: {err}");
     }
