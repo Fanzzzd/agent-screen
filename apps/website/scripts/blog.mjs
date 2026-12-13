@@ -369,16 +369,26 @@ export function updateSitemap(xml, posts) {
 export const LLMS_START = "<!-- blog:start -->";
 export const LLMS_END = "<!-- blog:end -->";
 
-// Rewrites the lines between the two marker lines of llms.txt, and nothing else.
-// Each marker must be there exactly once, start before end. The file keeps its own line endings.
+// Rewrites the lines between the two marker lines of llms.txt and leaves every byte outside
+// them as it was. Each marker must be there exactly once, start before end. The new lines take
+// the line ending of the start marker's line.
 export function updateLlms(text, posts) {
-  const eol = /\r\n/.test(text) ? "\r\n" : "\n";
-  const lines = text.split(/\r?\n/);
-  const at = (marker) => lines.flatMap((line, i) => (line === marker ? [i] : []));
+  // Each line with its start offset and its ending, so the text around the markers is kept as is.
+  const lines = [];
+  for (let from = 0; from <= text.length; ) {
+    const nl = text.indexOf("\n", from);
+    const stop = nl < 0 ? text.length : nl;
+    const cr = stop > from && text[stop - 1] === "\r" && nl >= 0;
+    lines.push({ from, line: text.slice(from, cr ? stop - 1 : stop), eol: nl < 0 ? "" : cr ? "\r\n" : "\n", next: nl < 0 ? text.length : nl + 1 });
+    if (nl < 0) break;
+    from = nl + 1;
+  }
+  const at = (marker) => lines.filter((l) => l.line === marker);
   const [start, end] = [at(LLMS_START), at(LLMS_END)];
-  if (start.length !== 1 || end.length !== 1 || start[0] > end[0]) {
+  if (start.length !== 1 || end.length !== 1 || start[0].from > end[0].from) {
     throw new Error(`llms.txt needs one ${LLMS_START} line and, after it, one ${LLMS_END} line`);
   }
+  const eol = start[0].eol;
   const label = (title) => title.replace(/[\\[\]]/g, "\\$&");
   const section = posts.length
     ? [
@@ -390,7 +400,7 @@ export function updateLlms(text, posts) {
         "",
       ]
     : [];
-  return [...lines.slice(0, start[0] + 1), ...section, ...lines.slice(end[0])].join(eol);
+  return text.slice(0, start[0].next) + section.map((line) => line + eol).join("") + text.slice(end[0].from);
 }
 
 // Every file the blog owns under `pubDir`: path relative to it -> content, or null to delete.

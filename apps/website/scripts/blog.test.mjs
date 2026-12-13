@@ -369,6 +369,13 @@ test("updateLlms owns only the lines between its markers, in the file's line end
     assert.equal(updateLlms(added, []), base);
     if (eol === "\r\n") assert.ok(!/[^\r]\n/.test(added));
   }
+  // Mixed endings: the bytes outside the markers stay as they were; new lines use the start line's ending.
+  const before = "# x\r\nintro\n\r\n<!-- blog:start -->\r\n";
+  const after = "<!-- blog:end -->\nnotes\r\nlast";
+  const mixed = updateLlms(`${before}old\nlines\r\n${after}`, [post]);
+  assert.ok(mixed.startsWith(before) && mixed.endsWith(after));
+  assert.equal(mixed.slice(before.length, -after.length), ["", "## Blog", "", "- [Blog index](https://agentscreen.app/blog/) and [RSS feed](https://agentscreen.app/blog/rss.xml)", "- [P](https://agentscreen.app/blog/p/): d", ""].map((l) => `${l}\r\n`).join(""));
+  assert.equal(updateLlms(mixed, []), before + after);
   for (const bad of ["# x\n", "<!-- blog:start -->\n", "<!-- blog:end -->\n<!-- blog:start -->\n", "<!-- blog:start -->\n<!-- blog:start -->\n<!-- blog:end -->\n", " <!-- blog:start -->\n<!-- blog:end -->\n"]) {
     assert.throws(() => updateLlms(bad, []), /one <!-- blog:start --> line/, JSON.stringify(bad));
   }
