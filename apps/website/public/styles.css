@@ -1113,7 +1113,7 @@ dialog.live::backdrop { background: rgba(5, 5, 7, 0.62); backdrop-filter: blur(8
   .showcase + .also { margin-top: 56px; }
 }
 
-/* Blog: the guide layout. Only blog pages (html.blog) follow a light system appearance. */
+/* Blog: the guide layout, with a post list and article elements. */
 
 .doc-body .post-list { list-style: none; margin: 0; padding: 0; }
 .doc-body .post-list li { margin: 0; padding: 22px 0; border-top: 1px solid var(--line); max-width: none; }
@@ -1129,21 +1129,3 @@ dialog.live::backdrop { background: rgba(5, 5, 7, 0.62); backdrop-filter: blur(8
 .post-body blockquote { margin: 24px 0; font-size: 16.5px; font-weight: 400; }
 .post-body blockquote p:last-child { margin-bottom: 0; }
 .post-body hr { border: 0; border-top: 1px solid var(--line); margin: 40px 0; }
-
-@media (prefers-color-scheme: light) {
-  .blog {
-    --bg: #ffffff; --raise: #f5f5f7; --card: #ececf0; --line: rgba(0, 0, 0, 0.1);
-    --label: #1d1d1f; --body: #3a3a3c; --secondary: #6e6e73; --accent: #0071e3; --link: #0066cc;
-  }
-  .blog a:hover { color: #004a99; }
-  .blog code, .blog kbd { background: rgba(0, 0, 0, 0.06); }
-  .blog .top { background: rgba(255, 255, 255, 0.78); }
-  .blog .top nav a:hover, .blog .nav-guides > summary:hover, .blog .nav-guides[open] > summary { background: rgba(0, 0, 0, 0.05); }
-  .blog .top nav a[aria-current="page"] { background: rgba(0, 0, 0, 0.08); }
-  .blog .nav-menu { background: #ffffff; border-color: rgba(0, 0, 0, 0.12); box-shadow: 0 24px 60px rgba(0, 0, 0, 0.14); }
-  .blog .top .nav-menu a:hover { background: rgba(0, 0, 0, 0.05); }
-  .blog .breadcrumb .crumb-home { background: rgba(0, 0, 0, 0.05); }
-  .blog .breadcrumb .crumb-home:hover { background: rgba(0, 0, 0, 0.09); }
-  .blog .doc-hero h1 { background: none; color: var(--label); }
-  .blog .code { background: var(--raise); }
-}

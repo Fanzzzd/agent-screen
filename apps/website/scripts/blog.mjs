@@ -261,7 +261,7 @@ function jsonLd(graph) {
 function page({ title, description, url, ogType, ogTitle, robots, graph, crumb, hero, body, source }) {
   const og = `${SITE}${OG_IMAGE}`;
   return `<!doctype html>
-<html lang="en" class="blog">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -271,9 +271,8 @@ ${MARK} from apps/website/${source}. Edit the source, then run node apps/website
 ${robots ? `<meta name="robots" content="${robots}">\n` : ""}<link rel="canonical" href="${url}">
 <link rel="alternate" type="application/rss+xml" title="Agent Screen blog" href="${BLOG}rss.xml">
 <link rel="alternate" type="text/plain" title="LLMs summary" href="${SITE}/llms.txt">
-<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0a0a0c" media="(prefers-color-scheme: dark)">
-<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#0a0a0c">
+<meta name="color-scheme" content="dark">
 
 <meta property="og:type" content="${ogType}">
 <meta property="og:site_name" content="Agent Screen">
@@ -302,7 +301,7 @@ ${jsonLd(graph)}
 
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="/" aria-label="Agent Screen"><picture><source srcset="/logo.svg" media="(prefers-color-scheme: light)"><img src="/logo-dark.svg" alt="" width="26" height="25"></picture><span>Agent Screen</span></a>
+    <a class="brand" href="/" aria-label="Agent Screen"><img src="/logo-dark.svg" alt="" width="26" height="25"><span>Agent Screen</span></a>
     <nav aria-label="Main">
       <a class="nav-home" href="/">Home</a>
       <a class="nav-anchor" href="/#features">Features</a>
