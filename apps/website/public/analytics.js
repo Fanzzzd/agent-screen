@@ -150,7 +150,9 @@
   // Only the .try button opens it, and the dialog's open attribute is the source of truth.
   var live = document.getElementById('live');
   if (live && 'open' in live && window.MutationObserver) {
+    // A dialog opened before this deferred script ran still counts once.
     var liveOpen = live.open;
+    if (liveOpen) capture('peek_opened', { trigger: 'try_button' });
     new MutationObserver(function () {
       if (live.open && !liveOpen) capture('peek_opened', { trigger: 'try_button' });
       liveOpen = live.open;
