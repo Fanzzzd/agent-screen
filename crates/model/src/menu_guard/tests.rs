@@ -26,7 +26,42 @@ fn holding(menus: &[Menu]) -> Look<'_> {
         user_input: false,
         since_close: None,
         opening: false,
+        closing: Why::UserInput,
     }
+}
+
+/// One agent's menu reached the 10-minute limit while another agent's
+/// opened a moment ago: only the expired one closes, and the guard keeps
+/// holding for the fresh one. From the `CodeRabbit` review of #472.
+#[test]
+fn the_time_limit_closes_only_the_expired_menu() {
+    assert!(closes(Why::Limit, GUARD_MAX));
+    assert!(!closes(Why::Limit, ms(200)));
+    assert!(closes(Why::UserInput, ms(200)));
+    let fresh = [menu(SAFARI, ms(200))];
+    let closing = Look {
+        since_close: Some(ms(100)),
+        closing: Why::Limit,
+        ..holding(&fresh)
+    };
+    assert_eq!(step(closing), Step::KeepForOpening);
+    let both = [menu(FINDER, GUARD_MAX), menu(SAFARI, ms(200))];
+    assert_eq!(
+        step(Look {
+            menus: &both,
+            ..closing
+        }),
+        Step::Keep
+    );
+}
+
+/// An agent's input during the close wait may open a new menu: its app
+/// stays watched after the old menu stayed open. From the `CodeRabbit` review of #472.
+#[test]
+fn input_during_the_close_keeps_its_app_watched() {
+    assert!(!watch_after_timeout(true, ms(100), ms(200)));
+    assert!(watch_after_timeout(true, ms(300), ms(200)));
+    assert!(watch_after_timeout(false, ms(100), ms(200)));
 }
 
 /// Agent A's menu closes while agent B's right click may be opening
@@ -56,15 +91,18 @@ fn a_second_menu_still_opening_keeps_the_guards_hold() {
         Step::Release(End::Closed)
     );
     assert_eq!(step(holding(&[])), Step::Release(End::MenuClosed));
-    assert_eq!(after_close(End::NotMenu, true, true), Step::KeepForOpening);
+    assert_eq!(
+        after_close(End::NotMenu, true, true, false),
+        Step::KeepForOpening
+    );
     // A menu that stayed open still ends the hold, dropping its keys.
     assert_eq!(
-        after_close(End::CloseTimedOut, true, true),
+        after_close(End::CloseTimedOut, true, true, false),
         Step::Release(End::CloseTimedOut)
     );
     // Nothing held: nothing to keep.
     assert_eq!(
-        after_close(End::Closed, false, true),
+        after_close(End::Closed, false, true, false),
         Step::Release(End::Closed)
     );
 }

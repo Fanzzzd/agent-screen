@@ -14,7 +14,7 @@
 
 use crate::model::WindowTarget;
 use agent_screen_model::hold_takeover::{
-    self, BACKSTOP, Carried, Current, Replay, Start, yielding_destination,
+    self, BACKSTOP, CARRIED_END_AFTER, Carried, Current, Replay, Start, yielding_destination,
 };
 use agent_screen_model::key_hold::{
     Destination, End, KeyHold, Kind, MAX_HOLD_MS, Seen, Verdict, destination, sent_on_discard,
@@ -273,12 +273,32 @@ fn begin(
                     id: old,
                     hold: old_hold,
                     asked: old_asked,
+                    started: old_started,
                     ..
                 },
             ) => {
-                log::info!("key hold: hold {id} takes over yielding hold {old}");
-                hold = hold.take_over(old_hold);
-                carry = hold_takeover::carried(*old_asked, owned);
+                if hold_takeover::adopts(old_hold.app(), app) {
+                    log::info!("key hold: hold {id} takes over yielding hold {old}");
+                    hold = hold.take_over(old_hold);
+                    carry = hold_takeover::carried(*old_asked, owned);
+                } else {
+                    // Keys held for another app would replay into this
+                    // one: drop their key downs, as a guard's release does
+                    // when the front moved.
+                    log::info!(
+                        "key hold: hold {id} for pid {app} ends yielding hold {old} for pid {} without its keys",
+                        old_hold.app()
+                    );
+                    let held = old_hold.release(End::HandedBack);
+                    let mark = replay_tag(*old);
+                    send_on(
+                        held,
+                        End::HandedBack,
+                        *old_started,
+                        Destination::Discard,
+                        mark,
+                    );
+                }
             }
             _ => {}
         }
@@ -300,11 +320,9 @@ fn begin(
         };
         if let Some(why) = end_now {
             // The user pressed during the hold taken over: end this one
-            // now, as that press would have.
-            let spawned = std::thread::Builder::new()
-                .name("key-hold-end".into())
-                .spawn(move || finish(id, why));
-            if spawned.is_err() {
+            // as that press would have, once the guard could close the
+            // agent's menu (`hold_takeover::CARRIED_END_AFTER`).
+            if !end_after(id, CARRIED_END_AFTER, why) {
                 log::warn!("key hold: couldn't end hold {id} at the press it took over");
             }
         }
@@ -313,22 +331,24 @@ fn begin(
     log::debug!("key hold: holding keys for {app}");
     // However the launch goes, the hold ends in time.
     if let Some(limit) = limit {
-        end_after(id, limit);
+        end_after(id, limit, End::TimedOut);
     }
     Some(Hold { id })
 }
 
-/// End hold `id` after `wait`, if it still goes on then.
-fn end_after(id: u64, wait: Duration) {
+/// End hold `id` for `why` after `wait`, if it still goes on then.
+/// False when the timer couldn't start.
+fn end_after(id: u64, wait: Duration, why: End) -> bool {
     let spawned = std::thread::Builder::new()
         .name("key-hold-limit".into())
         .spawn(move || {
             std::thread::sleep(wait);
-            finish(id, End::TimedOut);
+            finish(id, why);
         });
     if spawned.is_err() {
         log::warn!("key hold: no timer for hold {id}");
     }
+    spawned.is_ok()
 }
 
 /// End hold `id`, if it is still the one going on: make the user's window
@@ -647,9 +667,10 @@ unsafe extern "C-unwind" fn seen(
                 USER_INPUT.fetch_add(1, Ordering::SeqCst);
                 // Bound the user's keys without the menu guard's thread.
                 if *yielding && !*backstop {
-                    *backstop = true;
                     super::menu_guard::input_held();
-                    end_after(*id, BACKSTOP);
+                    // A timer that failed to start tries again at the
+                    // next input.
+                    *backstop = end_after(*id, BACKSTOP, End::TimedOut);
                 }
             }
             let why = match verdict {

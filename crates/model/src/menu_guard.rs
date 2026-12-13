@@ -103,6 +103,23 @@ pub fn watching(since_last: Duration, menu_open: bool) -> bool {
     menu_open || looking(since_last)
 }
 
+/// Whether the guard keeps watching an app whose menu stayed open past
+/// the close: only when the agent's last input to it came after the
+/// close began, `last` and `close_started`, as that input may open a
+/// new menu.
+pub fn watch_after_timeout<T: Ord + Copy>(stayed: bool, last: T, close_started: T) -> bool {
+    !stayed || last > close_started
+}
+
+/// Whether the guard closes a menu open `since_open` for `why`: every
+/// menu for the user's input, only an expired one for the time limit.
+pub fn closes(why: Why, since_open: Duration) -> bool {
+    match why {
+        Why::UserInput => true,
+        Why::Limit => since_open >= GUARD_MAX,
+    }
+}
+
 /// An agent's menu open on an Agent Display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Menu {
@@ -176,6 +193,8 @@ pub struct Look<'a> {
     /// (`Opening::waiting`). Its own hold may not have started beside the
     /// guard's, so the guard's hold must cover it.
     pub opening: bool,
+    /// What the guard closes the menus for, once it asked (`closes`).
+    pub closing: Why,
 }
 
 /// Why the guard closes the agents' menus.
@@ -248,11 +267,12 @@ pub enum Step {
 /// input, while a press may be `opening` another menu. Agent B's right
 /// click while agent A's menu closes may have no hold of its own: the
 /// guard's own hold refused it. Releasing then would replay the user's
-/// keys into B's menu once it shows. A menu that stayed open still ends
-/// the hold: its keys are dropped anyway.
-pub fn after_close(end: End, holding: bool, opening: bool) -> Step {
+/// keys into B's menu once it shows. The same holds for a menu the close
+/// left open, younger than the time limit (`others`). A menu that stayed
+/// open still ends the hold: its keys are dropped anyway.
+pub fn after_close(end: End, holding: bool, opening: bool, others: bool) -> Step {
     let gone = matches!(end, End::MenuClosed | End::Closed | End::NotMenu);
-    if gone && holding && opening {
+    if gone && holding && (opening || others) {
         Step::KeepForOpening
     } else {
         Step::Release(end)
@@ -263,15 +283,21 @@ pub fn after_close(end: End, holding: bool, opening: bool) -> Step {
 pub fn step(l: Look<'_>) -> Step {
     let holding = matches!(l.hold, Hold::Holding { .. });
     if let Some(asked) = l.since_close {
-        return match (l.menus.is_empty(), asked >= CLOSE_WAIT) {
-            (true, _) => after_close(End::Closed, holding, l.opening),
+        let closing = l
+            .menus
+            .iter()
+            .filter(|m| closes(l.closing, m.since_open))
+            .count();
+        let others = closing < l.menus.len();
+        return match (closing == 0, asked >= CLOSE_WAIT) {
+            (true, _) => after_close(End::Closed, holding, l.opening, others),
             (false, true) => Step::Release(End::CloseTimedOut),
             (false, false) => Step::Keep,
         };
     }
     if l.menus.is_empty() {
         return if holding {
-            match after_close(End::MenuClosed, holding, l.opening) {
+            match after_close(End::MenuClosed, holding, l.opening, false) {
                 // No close to stop waiting on: look again.
                 Step::KeepForOpening => Step::Keep,
                 release => release,

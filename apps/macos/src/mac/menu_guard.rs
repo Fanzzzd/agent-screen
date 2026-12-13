@@ -8,8 +8,8 @@
 //! after it.
 
 use agent_screen_model::menu_guard::{
-    CLOSE_WAIT, Dismissal, End, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Opening, Step,
-    after_close, close_poll, step, watching,
+    CLOSE_WAIT, Dismissal, End, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Opening, Step, Why,
+    after_close, close_poll, closes, step, watch_after_timeout, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
 use std::sync::Mutex;
@@ -174,6 +174,8 @@ struct Guard {
     open: Vec<Open>,
     listed: Option<Instant>,
     closed_at: Option<Instant>,
+    /// What it closes the menus for, once it asked (`closes`).
+    closing: Why,
     /// The holds' count of the user's input when the menus opened.
     input_from: u64,
     /// The front app it last couldn't hold for, logged once.
@@ -200,6 +202,7 @@ fn run() {
         open: Vec::new(),
         listed: None,
         closed_at: None,
+        closing: Why::UserInput,
         input_from: super::key_hold::user_input_seen(),
         failed: None,
         not_menus: Vec::new(),
@@ -208,7 +211,11 @@ fn run() {
         let wait = guard.closed_at.map_or(LOOK_EVERY, |at| {
             close_poll(
                 at.elapsed(),
-                guard.open.iter().all(|o| !o.dismissal.pending()),
+                guard
+                    .open
+                    .iter()
+                    .filter(|o| guard.closes(o))
+                    .all(|o| !o.dismissal.pending()),
             )
         });
         std::thread::park_timeout(wait);
@@ -253,6 +260,7 @@ impl Guard {
                 user_input: super::key_hold::user_input_seen() != self.input_from,
                 since_close: self.closed_at.map(|at| at.elapsed()),
                 opening: opening_waits(),
+                closing: self.closing,
             };
             match step(l) {
                 Step::Keep => break,
@@ -264,6 +272,7 @@ impl Guard {
                     // Include the time spent waiting on accessibility,
                     // even for several apps or repeated attempts.
                     self.closed_at = Some(Instant::now());
+                    self.closing = why;
                     log::debug!("menu guard: closing menus for {why:?}");
                     break;
                 }
@@ -368,9 +377,16 @@ impl Guard {
 
     /// Retry only unconfirmed windows still present on the next list.
     /// An accepted `AXCancel` can take a moment to dismiss the menu.
+    /// For the time limit, only expired menus close; another agent's
+    /// fresh menu stays watched.
     fn close_pending(&mut self, deadline: Instant) {
         use super::ax::Cancel;
-        for o in self.open.iter_mut().filter(|o| o.dismissal.pending()) {
+        let why = self.closing;
+        for o in self
+            .open
+            .iter_mut()
+            .filter(|o| o.dismissal.pending() && closes(why, o.since.elapsed()))
+        {
             if Instant::now() >= deadline {
                 break;
             }
@@ -385,20 +401,30 @@ impl Guard {
         self.open.retain(|o| !self.not_menus.contains(&o.window));
         if self.open.is_empty() {
             MENUS_LISTED.store(false, Ordering::Relaxed);
-            match after_close(End::NotMenu, self.hold.is_some(), opening_waits()) {
+        }
+        if !self.open.iter().any(|o| self.closes(o)) {
+            let others = !self.open.is_empty();
+            match after_close(End::NotMenu, self.hold.is_some(), opening_waits(), others) {
                 Step::KeepForOpening => self.keep_for_opening(),
                 _ => self.release(End::NotMenu),
             }
         }
     }
 
-    /// The menus went while a press may be opening another: keep the
-    /// hold for it, and stop waiting on the close.
+    /// Whether the close under way covers menu `o` (`closes`).
+    fn closes(&self, o: &Open) -> bool {
+        closes(self.closing, o.since.elapsed())
+    }
+
+    /// The menus it closed went while a press may be opening another, or
+    /// a younger menu stays: keep the hold, and stop waiting on the close.
+    /// The input count stays, so input held meanwhile closes the menu
+    /// still open at the next look.
     fn keep_for_opening(&mut self) {
         if self.closed_at.take().is_some() {
-            log::info!("menu guard: menus closed; holding on while another may be opening");
+            log::info!("menu guard: menus closed; holding on for another menu");
         }
-        self.input_from = super::key_hold::user_input_seen();
+        self.closing = Why::UserInput;
     }
 
     /// A menu still tracking at the deadline could take a replayed key.
@@ -407,13 +433,17 @@ impl Guard {
             super::key_hold::finish(id, end.hold_end());
             log::info!("menu guard: released pid {front}'s input: {end:?}");
         }
-        self.closed_at = None;
+        let close_started = self.closed_at.take();
+        let why = std::mem::replace(&mut self.closing, Why::UserInput);
         self.input_from = super::key_hold::user_input_seen();
         if end == End::CloseTimedOut {
             // A fresh hold can protect a later key as the app recovers.
             // The second look in look() starts it before we sleep.
             let mut stayed = Vec::new();
             self.open.retain_mut(|o| {
+                if !closes(why, o.since.elapsed()) {
+                    return true;
+                }
                 let retry = o.dismissal.rearm(o.since.elapsed());
                 if !retry {
                     stayed.push(o.pid);
@@ -422,7 +452,12 @@ impl Guard {
             });
             if !stayed.is_empty() {
                 log::info!("menu guard: menus of {stayed:?} stayed open; no longer guarded");
-                lock().apps.retain(|(pid, _)| !stayed.contains(pid));
+                // An agent's input during the close may open a new menu.
+                lock().apps.retain(|(pid, last)| {
+                    let stays = stayed.contains(pid);
+                    close_started
+                        .map_or(!stays, |started| watch_after_timeout(stays, *last, started))
+                });
             }
         }
     }

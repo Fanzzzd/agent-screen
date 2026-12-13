@@ -54,9 +54,23 @@ pub enum Carried {
     Nothing,
     /// The new hold's owner ends it too (`owned`): it is asked the same.
     Ask(End),
-    /// The new hold ends at once, as it would had the press come during
-    /// it, rather than holding the press up to its time limit.
+    /// The new hold ends `CARRIED_END_AFTER` later, as it would had the
+    /// press come during it, rather than holding the press up to its time
+    /// limit. Not at once: the agent's menu the old hold guarded may still
+    /// be tracking and take a replayed key until the guard closed it.
     EndNow(End),
+}
+
+/// How long a hold that took over a press waits before it ends: as long
+/// as the menu guard waits for a menu to close.
+pub const CARRIED_END_AFTER: Duration = crate::menu_guard::CLOSE_WAIT;
+
+/// Whether a hold for `app` that takes over a yielding hold for `old_app`
+/// adopts the keys it held. Keys held for another app would replay into
+/// the new front app: they are dropped instead, key downs only, as a
+/// guard's release does when the front moved (`yielding_destination`).
+pub fn adopts(old_app: i32, app: i32) -> bool {
+    old_app == app
 }
 
 /// What carries over to a hold, `owned` or not, from the old hold that
@@ -296,6 +310,17 @@ mod tests {
             ),
             Destination::Discard
         );
+    }
+
+    /// A launch hold for Safari's window takes over the guard's hold of
+    /// Cursor's keys after a Space swipe: Cursor's keys don't go to
+    /// Safari. A press carried over waits for the guard's close.
+    /// From the `CodeRabbit` review of #472.
+    #[test]
+    fn a_takeover_keeps_only_the_same_apps_keys_and_waits_to_end() {
+        assert!(adopts(200, 200));
+        assert!(!adopts(200, 400));
+        assert!(CARRIED_END_AFTER >= crate::menu_guard::CLOSE_WAIT);
     }
 
     /// The guard thread stalled past `BACKSTOP` with no menu listed, or
