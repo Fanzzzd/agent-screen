@@ -189,13 +189,17 @@ pub(in crate::control) async fn take_turn(
                     core, id, initial, cx,
                 ));
             }
-            let pending = core.update(cx, |c, _| {
+            let answer = core.update(cx, |c, _| {
+                let current = request_seq.is_none_or(|seq| c.is_current_window_request(id, seq));
                 let now = c.elapsed_ms();
-                timeout_answer(&mut c.displays, &app, w, id, now)
+                timeout_answer(&mut c.displays, current, &app, w, id, now)
             });
-            break match pending {
-                None => Ok(Map::from_iter([("takenFrom".into(), json!(held.label))])),
-                Some(message) => Err(ControlError::with_code("window_pending", message)),
+            break match answer {
+                Deadline::Replaced => Err(replaced_err()),
+                Deadline::Arrived => Ok(Map::from_iter([("takenFrom".into(), json!(held.label))])),
+                Deadline::Pending(message) => {
+                    Err(ControlError::with_code("window_pending", message))
+                }
             };
         }
         cx.background_executor().timer(TICK).await;
@@ -216,23 +220,39 @@ pub(in crate::control) async fn take_turn(
     outcome
 }
 
-/// What display `id`'s call for window `w` answers at its queue timeout:
-/// `None` once the window is here, so the reply's turn news is left
-/// unread for `turn::attach`; otherwise the `window_pending` text, which
-/// carries the turn news it reads for this session, any window's.
+/// What a call for a window answers at its queue timeout.
+#[derive(Debug, PartialEq, Eq)]
+enum Deadline {
+    /// A newer request from the same display replaced this call, so its
+    /// frame must not be applied over the newer call's.
+    Replaced,
+    /// The window is here; the reply's turn news is left unread for
+    /// `turn::attach`.
+    Arrived,
+    /// The `window_pending` text, with the turn news it read for this
+    /// session, any window's.
+    Pending(String),
+}
+
+/// What display `id`'s call for window `w` answers at its queue timeout.
+/// `current` says the call is still the display's latest request.
 fn timeout_answer<T>(
     displays: &mut agent_screen_model::model::Displays<T>,
+    current: bool,
     app: &str,
     w: u32,
     id: DisplayId,
     now_ms: u64,
-) -> Option<String> {
+) -> Deadline {
+    if !current {
+        return Deadline::Replaced;
+    }
     let at = displays.turns.at_timeout(w, id);
     if at == AtTimeout::Arrived {
-        return None;
+        return Deadline::Arrived;
     }
     let entries = displays.turn_entries(id, Some(w), now_ms);
-    Some(pending_message(app, w, at, &entries))
+    Deadline::Pending(pending_message(app, w, at, &entries))
 }
 
 /// The `window_pending` text at the queue timeout, with the turn news
@@ -240,7 +260,7 @@ fn timeout_answer<T>(
 fn pending_message(app: &str, w: u32, at: AtTimeout, entries: &[window_turn::Entry]) -> String {
     let mut message = if at == AtTimeout::Arriving {
         format!(
-            "the {app} window (window_id {w}) is being moved to your display now. In about 3 s, call place_window again with window_id {w} and your other arguments (display, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
+            "the {app} window (window_id {w}) is being moved to your display now. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
         )
     } else {
         format!(
@@ -563,7 +583,10 @@ mod tests {
         let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
         assert!(d.turn_moved_if(123, 8, Why::Done, None, 40, moved.move_token, None));
         d.finish_transfer(&moved);
-        assert_eq!(timeout_answer(&mut d, "WeCom", 123, 8, 50), None);
+        assert_eq!(
+            timeout_answer(&mut d, true, "WeCom", 123, 8, 50),
+            Deadline::Arrived
+        );
         let heard = |d: &mut Displays<()>| {
             d.turn_entries(8, Some(123), 60)
                 .into_iter()
@@ -584,10 +607,16 @@ mod tests {
     fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
         let mut d = holder_and_asker();
         d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        let message = timeout_answer(&mut d, "WeCom", 123, 8, 40).unwrap();
+        let Deadline::Pending(message) = timeout_answer(&mut d, true, "WeCom", 123, 8, 40) else {
+            panic!("not pending");
+        };
         assert!(message.contains("window_id 123"), "{message}");
         assert!(
             message.contains("call place_window again with window_id 123"),
+            "{message}"
+        );
+        assert!(
+            message.contains("(display_id, x, y, width, height)"),
             "{message}"
         );
         assert!(message.contains("\"w\":456"), "{message}");
@@ -606,7 +635,9 @@ mod tests {
         use agent_screen_model::placement::frame_in_place;
         let mut d = holder_and_asker();
         let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        let message = timeout_answer(&mut d, "WeCom", 123, 8, 40).unwrap();
+        let Deadline::Pending(message) = timeout_answer(&mut d, true, "WeCom", 123, 8, 40) else {
+            panic!("not pending");
+        };
         let id: i64 = message
             .split("call place_window again with window_id ")
             .nth(1)
@@ -620,5 +651,35 @@ mod tests {
         let here = [789, 123];
         assert_eq!(frame_in_place(Some(id), here), Some(123));
         assert_eq!(frame_in_place(None, here), None);
+    }
+
+    /// Two calls from display 8 ask for WeCom with different frames; the
+    /// second replaces the first. The handoff lands during the first call's
+    /// last lookup: it answers replaced and leaves the news unread, and
+    /// only the second call's frame is applied.
+    #[test]
+    fn a_replaced_call_at_the_timeout_applies_no_frame() {
+        let mut d = holder_and_asker();
+        let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
+        assert!(d.turn_moved_if(123, 8, Why::Done, None, 40, moved.move_token, None));
+        d.finish_transfer(&moved);
+        let calls = [
+            (false, (0.0, 0.0, 400.0, 300.0)),
+            (true, (50.0, 50.0, 900.0, 600.0)),
+        ];
+        let mut applied = Vec::new();
+        for (current, frame) in calls {
+            match timeout_answer(&mut d, current, "WeCom", 123, 8, 50) {
+                Deadline::Arrived => applied.push(frame),
+                Deadline::Replaced => assert!(!current),
+                Deadline::Pending(m) => panic!("{m}"),
+            }
+        }
+        assert_eq!(applied, vec![(50.0, 50.0, 900.0, 600.0)]);
+        assert!(
+            d.turn_entries(8, Some(123), 60)
+                .iter()
+                .any(|e| e.ev.is_some())
+        );
     }
 }
