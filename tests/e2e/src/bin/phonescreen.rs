@@ -25,8 +25,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, put_back_autonomy, run, set_autonomy_file, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, e2e_eprintln, instance, json, put_back_autonomy, run, set_autonomy_file,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::Result;
 
@@ -35,7 +35,7 @@ const PHONE: &str = "android:e2e-phonescreen";
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -45,7 +45,9 @@ fn main() -> ExitCode {
         }))?;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
-            let _ = control.call("debugRemovePhone", json!({ "phoneId": PHONE }));
+            control
+                .call("debugRemovePhone", json!({ "phoneId": PHONE }))
+                .ok();
         }
         stop_test_app();
         put_back_autonomy(before);
@@ -63,6 +65,18 @@ fn code(reply: &agent_screen_tests::control::Reply) -> String {
 
 fn test() -> Result<()> {
     let control = Control::connect()?;
+    let d = attach_phone(&control)?;
+    input_reaches_phone(&control, d)?;
+    mac_only_methods_refused(&control, d)?;
+    element_tree(&control, d)?;
+    takeover_refuses_input(&control, d)?;
+    help_and_control_cards(&control, d)?;
+    detach(&control, d)
+}
+
+/// Registers a phone and attaches it through the Phone Access Request
+/// card. Returns its display handle.
+fn attach_phone(control: &Control) -> Result<u64> {
     let registered = control.call(
         "debugRegisterPhone",
         json!({
@@ -112,9 +126,11 @@ fn test() -> Result<()> {
                 .is_some_and(|l| l.iter().any(|p| p["displayId"] == handle)),
         format!("phones: {}", attached["phones"]),
     );
+    Ok(handle)
+}
 
-    // The display methods reach the phone.
-    let d = handle;
+/// The display methods reach the phone.
+fn input_reaches_phone(control: &Control, d: u64) -> Result<()> {
     for (method, params) in [
         ("click", json!({ "displayId": d, "x": 540, "y": 1200 })),
         (
@@ -164,8 +180,11 @@ fn test() -> Result<()> {
         shot["width"] == 1080 && shot["data"].as_str().is_some(),
         format!("{}x{}", shot["width"], shot["height"]),
     );
+    Ok(())
+}
 
-    // Mac-only methods, keys the phone lacks.
+/// Mac-only methods, keys the phone lacks.
+fn mac_only_methods_refused(control: &Control, d: u64) -> Result<()> {
     for (method, params) in [
         ("mouseDown", json!({ "displayId": d, "x": 1, "y": 1 })),
         ("placeWindow", json!({ "displayId": d, "windowId": 1 })),
@@ -183,8 +202,11 @@ fn test() -> Result<()> {
             format!("{:?}", r.error),
         );
     }
+    Ok(())
+}
 
-    // The element tree.
+/// The element tree.
+fn element_tree(control: &Control, d: u64) -> Result<()> {
     let windows = control.call("listWindows", json!({ "displayId": d }))?;
     check(
         "listWindows names the screen as window 1 and lists the apps",
@@ -229,8 +251,11 @@ fn test() -> Result<()> {
         pressed.error.is_none() && tail == [json!("Tap"), json!("Type")],
         format!("{:?} {tail:?}", pressed.error),
     );
+    Ok(())
+}
 
-    // Takeover: input is refused until the user hands the phone back.
+/// Takeover: input is refused until the user hands the phone back.
+fn takeover_refuses_input(control: &Control, d: u64) -> Result<()> {
     control.call(
         "debugPhoneTakeover",
         json!({ "phoneId": PHONE, "active": true }),
@@ -271,10 +296,11 @@ fn test() -> Result<()> {
         r.error.is_none(),
         format!("{:?}", r.error),
     );
+    Ok(())
+}
 
-    help_and_control_cards(&control, d)?;
-
-    // Detach.
+/// Detach.
+fn detach(control: &Control, d: u64) -> Result<()> {
     let ended = control.call("endDisplay", json!({ "displayId": d }))?;
     check(
         "endDisplay detaches the phone",

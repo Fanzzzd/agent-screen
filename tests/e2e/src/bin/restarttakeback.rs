@@ -2,7 +2,7 @@
 //! (#285, ADR 0016). The agent launches Field on its display, the user
 //! takes Field's window back, and the app aborts. After the restart, the
 //! session's next display must not adopt Field: its window is no stray
-//! there, so place_window can't take it without a Window Request.
+//! there, so `place_window` can't take it without a Window Request.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e restarttakeback
 //!
@@ -12,14 +12,14 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, allow_on_your_screen, check, debug_pid, field_app, instance, json,
-    kill_ours, listening, our_binary, run, sleep_ms, start_test_app, stop_test_app,
+    Control, McpClient, allow_on_your_screen, check, debug_pid, e2e_eprintln, field_app, instance,
+    json, kill_ours, listening, our_binary, run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -38,7 +38,7 @@ fn test(field: &std::path::Path) -> Result<()> {
     let old = first.display_id().context("display id")?;
     let launched = client.call(
         "launch_app",
-        json!({ "display_id": old, "app": field.to_str().unwrap() }),
+        json!({ "display_id": old, "app": &field.to_string_lossy() }),
     )?;
     let window = launched.window().context("Field's window")?;
 

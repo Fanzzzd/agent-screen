@@ -12,14 +12,14 @@ use std::process::ExitCode;
 use std::thread;
 
 use agent_screen_tests::{
-    Control, check, cut, instance, json, listening, probe, run, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, check, cut, e2e_eprintln, e2e_println, instance, json, listening, probe, run,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -89,7 +89,7 @@ fn create(control: &Control, key: &str) -> Result<u64> {
 fn test() -> Result<u64> {
     let control = Control::connect()?;
     let (first, made) = reconfigurations(6, || create(&control, "first"))?;
-    println!("     making display {first}: {made} reconfigurations");
+    e2e_println!("     making display {first}: {made} reconfigurations");
     let ((), ended) = reconfigurations(5, || {
         control.call(
             "endDisplay",

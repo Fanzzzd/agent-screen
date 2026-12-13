@@ -10,14 +10,14 @@ use std::collections::HashSet;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, debug_pid, instance, json, open_stage, run, start_test_app, stop_test_app,
-    windows_of,
+    Control, check, debug_pid, e2e_eprintln, instance, json, open_stage, run, start_test_app,
+    stop_test_app, windows_of,
 };
 use anyhow::{Result, bail};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {

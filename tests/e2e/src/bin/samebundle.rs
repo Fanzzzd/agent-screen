@@ -1,12 +1,12 @@
-//! launch_app with arguments takes only the process it started (issue #35).
+//! `launch_app` with arguments takes only the process it started (issue #35).
 //! Every dev checkout runs the same Electron.app, so another tool may start
-//! the bundle's binary from a shell while launch_app waits for its own
+//! the bundle's binary from a shell while `launch_app` waits for its own
 //! instance. That copy's window stays where macOS puts it.
 //!
-//! The test app holds each `open` for 1.5 s (AGENTSCREEN_OPEN_DELAY_MS), so
+//! The test app holds each `open` for 1.5 s (`AGENTSCREEN_OPEN_DELAY_MS`), so
 //! the copy always starts inside that wait.
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e samebundle
 //!
@@ -16,14 +16,14 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, fixture, instance, json, listening, out, run, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, e2e_eprintln, fixture, instance, json, listening, out,
+    run, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Result, bail};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -54,10 +54,11 @@ fn main() -> ExitCode {
 
 fn quit_all(electron: &Path) {
     let binary = electron.join("Contents/MacOS/Electron");
-    let _ = Command::new("/usr/bin/pkill")
+    Command::new("/usr/bin/pkill")
         .arg("-f")
         .arg(binary)
-        .status();
+        .status()
+        .ok();
     sleep_ms(1000);
 }
 

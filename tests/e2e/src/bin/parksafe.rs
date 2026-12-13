@@ -10,14 +10,14 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, instance, json, listening, run, sh, skip, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, check, e2e_eprintln, instance, json, listening, run, sh, skip, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::Result;
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {

@@ -1,4 +1,4 @@
-//! place_window sets a window's frame on the display and returns the frame
+//! `place_window` sets a window's frame on the display and returns the frame
 //! the app ended with (#45). An agent checking a responsive layout resized
 //! its window with System Events instead, and its display-relative
 //! position put the window on the user's screen. Field holds to a 500×200
@@ -13,27 +13,27 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, ToolResult, check, field_app, instance, json, kill_ours, our_binary, run, sleep_ms,
-    start_test_app, stop_test_app,
+    McpClient, ToolResult, check, e2e_eprintln, field_app, instance, json, kill_ours, our_binary,
+    run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
         let field = field_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(field.to_str().unwrap());
+        let result = test(&field.to_string_lossy());
         kill_ours(our_binary("Field"));
         stop_test_app();
         result
     })
 }
 
-/// The `window` frame place_window returned, as [x, y, width, height].
+/// The `window` frame `place_window` returned, as [x, y, width, height].
 fn frame(result: &ToolResult) -> Option<[f64; 4]> {
     let w = result.get("window");
     Some([

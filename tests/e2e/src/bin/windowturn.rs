@@ -3,10 +3,10 @@
 //! Two sessions over MCP, each with one display, and Field, a
 //! single-window app:
 //!
-//! - A launches Field and reads it. B's place_window with a 3 s timeout
+//! - A launches Field and reads it. B's `place_window` with a 3 s timeout
 //!   answers `window_pending` with an entry `st: "wait"`, `pst: "use"`, no
 //!   card shows, and A's tile line and next reply name the waiter (`n: 1`);
-//! - A says `free`: B's place_window takes it at once (`ev: "got"`), and
+//! - A says `free`: B's `place_window` takes it at once (`ev: "got"`), and
 //!   A's next reply reads `ev: "went"`, `why: "free"`: it comes back;
 //! - B says `done`: it goes back to A by itself (`ev: "back"`);
 //! - idle: with the idle line at 2 s, B takes it again and makes no call;
@@ -20,7 +20,7 @@
 //!   nothing brings it back to A;
 //! - a Protected App's window still asks on a card, and Hand Over moves it.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e windowturn
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e windowturn
 //!
 //! Makes exactly 3 displays, one at a time. No real pointer or keyboard input. The Take
 //! Back puts Field's window on the user's main screen until Field quits;
@@ -30,9 +30,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, Value, allow_on_your_screen, check, field_app, instance, json,
-    out, pid_of, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, sign_step, sleep_ms,
-    start_test_app, stop_test_app, tool_app_as, windows_of,
+    Control, McpClient, ToolResult, Value, allow_on_your_screen, check, e2e_eprintln, field_app,
+    instance, json, out, pid_of, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient,
+    sign_step, sleep_ms, start_test_app, stop_test_app, tool_app_as, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -41,7 +41,7 @@ const GUARD_BUNDLE: &str = "app.agentscreen.e2e.turnguard";
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let tag = format!("--windowturn-{}", std::process::id());
@@ -148,6 +148,15 @@ fn settled(window: u64, holder: u64) -> bool {
         })
 }
 
+/// Every Window Turn slot the app holds.
+fn slots() -> Vec<Value> {
+    Control::connect()
+        .and_then(|c| c.call("debugTurn", json!({})))
+        .ok()
+        .and_then(|t| t["slots"].as_array().cloned())
+        .unwrap_or_default()
+}
+
 /// Answer display `display`'s Window Request once it shows, as the card's
 /// buttons do.
 fn answer_soon(display: u64, give: bool) -> std::thread::JoinHandle<Result<Value>> {
@@ -160,31 +169,25 @@ fn answer_soon(display: u64, give: bool) -> std::thread::JoinHandle<Result<Value
     })
 }
 
-fn test(tag: &str) -> Result<()> {
-    let run = std::process::id();
-    let (key_a, key_b) = (format!("windowturn-a-{run}"), format!("windowturn-b-{run}"));
-    let holder = McpClient::start(&[
-        ("CLAUDE_CODE_SESSION_ID", key_a.as_str()),
-        ("E2E_CLIENT_NAME", "Claude Code"),
-    ])?;
-    let asker = McpClient::start(&[
-        ("CLAUDE_CODE_SESSION_ID", key_b.as_str()),
-        ("E2E_CLIENT_NAME", "Codex"),
-    ])?;
-    let a = holder
-        .call("create_display", json!({ "title": "Holder" }))?
-        .display_id()
-        .context("A's display")?;
-    let b = asker
-        .call("create_display", json!({ "title": "Asker" }))?
-        .display_id()
-        .context("B's display")?;
-    check(
-        "the two sessions have two displays",
-        a != b,
-        format!("{a} {b}"),
-    );
+/// Two sessions, their displays and the one Field window they take turns at.
+struct Scene<'a> {
+    tag: &'a str,
+    holder: &'a McpClient,
+    asker: &'a McpClient,
+    a: u64,
+    b: u64,
+    window: u64,
+    pid: u32,
+}
 
+/// A launches Field and reads it; B waits for it with no card showing.
+fn hold_and_wait<'a>(
+    tag: &'a str,
+    holder: &'a McpClient,
+    asker: &'a McpClient,
+    a: u64,
+    b: u64,
+) -> Result<Scene<'a>> {
     sign_step("A holds Field and B waits / A 在用，B 等待");
     let launched = holder.call(
         "launch_app",
@@ -252,7 +255,25 @@ fn test(tag: &str) -> Result<()> {
         entry(&told, window)["n"] == 1,
         told.text(),
     );
+    Ok(Scene {
+        tag,
+        holder,
+        asker,
+        a,
+        b,
+        window,
+        pid,
+    })
+}
 
+/// A says free and B takes it at once.
+fn free_and_take(scene: &Scene) -> Result<()> {
+    let holder = scene.holder;
+    let asker = scene.asker;
+    let a = scene.a;
+    let b = scene.b;
+    let window = scene.window;
+    let pid = scene.pid;
     sign_step("A says free and B takes it / A 标记可拿走，B 拿走");
     let freed = holder.tool(
         "set_disposition",
@@ -288,7 +309,17 @@ fn test(tag: &str) -> Result<()> {
         left["ev"] == "went" && left["why"] == "free",
         told.text(),
     );
+    Ok(())
+}
 
+/// B says done and the window goes back to A.
+fn done_goes_back(scene: &Scene) -> Result<()> {
+    let holder = scene.holder;
+    let asker = scene.asker;
+    let a = scene.a;
+    let b = scene.b;
+    let window = scene.window;
+    let pid = scene.pid;
     sign_step("B says done and it goes back to A / B 用完，窗口回到 A");
     let done = asker.tool(
         "set_disposition",
@@ -313,7 +344,16 @@ fn test(tag: &str) -> Result<()> {
         left["ev"] == "left" && left["why"] == "done",
         told.text(),
     );
+    Ok(())
+}
 
+/// With the idle line at 2 s, B takes it again and the window goes back to A.
+fn idle_goes_back(scene: &Scene) -> Result<()> {
+    let asker = scene.asker;
+    let a = scene.a;
+    let b = scene.b;
+    let window = scene.window;
+    let pid = scene.pid;
     sign_step("idle: it goes back after 2 s / 闲置 2 秒后回到 A");
     Control::connect()?.call("debugTurn", json!({ "idleMs": 2000 }))?;
     let placed = asker.tool(
@@ -337,7 +377,17 @@ fn test(tag: &str) -> Result<()> {
         left["ev"] == "left" && left["why"] == "idle",
         told.text(),
     );
+    Ok(())
+}
 
+/// Dismissing B's display sends the window back to A, and B's next display inherits no turn.
+fn dismiss_sends_back(scene: &mut Scene) -> Result<()> {
+    let holder = scene.holder;
+    let asker = scene.asker;
+    let a = scene.a;
+    let b = scene.b;
+    let window = scene.window;
+    let pid = scene.pid;
     sign_step("dismissing B sends it back to A / 关闭 B 后窗口回到 A");
     let placed = asker.tool(
         "place_window",
@@ -377,13 +427,6 @@ fn test(tag: &str) -> Result<()> {
         .call("create_display", json!({ "title": "Asker again" }))?
         .display_id()
         .context("B's new display")?;
-    let slots = || {
-        Control::connect()
-            .and_then(|c| c.call("debugTurn", json!({})))
-            .ok()
-            .and_then(|t| t["slots"].as_array().cloned())
-            .unwrap_or_default()
-    };
     check(
         "B's new display inherits no turn",
         !slots().iter().any(|s| s["holder"] == b),
@@ -396,7 +439,19 @@ fn test(tag: &str) -> Result<()> {
         on(pid, window, a),
         format!("window {window}"),
     );
+    scene.b = b;
+    Ok(())
+}
 
+/// The user's Take Back leaves Field's window with no turn, and nothing brings it back.
+fn take_back_ends_turn(scene: &Scene) -> Result<()> {
+    let tag = scene.tag;
+    let holder = scene.holder;
+    let asker = scene.asker;
+    let a = scene.a;
+    let b = scene.b;
+    let window = scene.window;
+    let pid = scene.pid;
     sign_step("Take Back ends the turn / 收回后不再轮用");
     let placed = asker.tool(
         "place_window",
@@ -448,7 +503,16 @@ fn test(tag: &str) -> Result<()> {
         icon["askingCount"] == 0,
         icon.to_string(),
     );
+    Ok(())
+}
 
+/// A Protected App's window still asks on a card, and Hand Over moves it.
+fn protected_app_keeps_card(scene: &Scene) -> Result<()> {
+    let tag = scene.tag;
+    let holder = scene.holder;
+    let asker = scene.asker;
+    let a = scene.a;
+    let b = scene.b;
     sign_step("a Protected App keeps the card / 受保护应用仍要确认");
     let guard = tool_app_as("field", "TurnGuard", "turnguard")?;
     let launched = holder.call(
@@ -482,6 +546,42 @@ fn test(tag: &str) -> Result<()> {
         !placed.is_error && within(3, || on(guard_pid, guarded, b)),
         placed.text(),
     );
+    Ok(())
+}
+
+fn test(tag: &str) -> Result<()> {
+    let run = std::process::id();
+    let (key_a, key_b) = (format!("windowturn-a-{run}"), format!("windowturn-b-{run}"));
+    let holder = McpClient::start(&[
+        ("CLAUDE_CODE_SESSION_ID", key_a.as_str()),
+        ("E2E_CLIENT_NAME", "Claude Code"),
+    ])?;
+    let asker = McpClient::start(&[
+        ("CLAUDE_CODE_SESSION_ID", key_b.as_str()),
+        ("E2E_CLIENT_NAME", "Codex"),
+    ])?;
+    let a = holder
+        .call("create_display", json!({ "title": "Holder" }))?
+        .display_id()
+        .context("A's display")?;
+    let b = asker
+        .call("create_display", json!({ "title": "Asker" }))?
+        .display_id()
+        .context("B's display")?;
+    check(
+        "the two sessions have two displays",
+        a != b,
+        format!("{a} {b}"),
+    );
+
+    let mut scene = hold_and_wait(tag, &holder, &asker, a, b)?;
+    free_and_take(&scene)?;
+    done_goes_back(&scene)?;
+    idle_goes_back(&scene)?;
+    dismiss_sends_back(&mut scene)?;
+    take_back_ends_turn(&scene)?;
+    protected_app_keeps_card(&scene)?;
+    let b = scene.b;
 
     sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", tag]);
     sleep_ms(300);

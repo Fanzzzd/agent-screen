@@ -17,8 +17,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, instance, json, put_back_autonomy, run, set_autonomy_file, sleep_ms,
-    start_test_app, stop_test_app, stored_autonomy,
+    Control, Value, check, e2e_eprintln, instance, json, put_back_autonomy, run, set_autonomy_file,
+    sleep_ms, start_test_app, stop_test_app, stored_autonomy,
 };
 use anyhow::Result;
 
@@ -26,7 +26,7 @@ const SESSION: &str = "e2e-userscreens";
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -36,15 +36,21 @@ fn main() -> ExitCode {
         }))?;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
-            let _ = control.call(
-                "debugShow",
-                json!({ "surface": "autonomy-unrestricted-off" }),
-            );
-            let _ = control.call(
-                "debugShow",
-                json!({ "surface": "autonomy-user-displays-off" }),
-            );
-            let _ = control.call("debugShow", json!({ "surface": "setup-close" }));
+            control
+                .call(
+                    "debugShow",
+                    json!({ "surface": "autonomy-unrestricted-off" }),
+                )
+                .ok();
+            control
+                .call(
+                    "debugShow",
+                    json!({ "surface": "autonomy-user-displays-off" }),
+                )
+                .ok();
+            control
+                .call("debugShow", json!({ "surface": "setup-close" }))
+                .ok();
         }
         stop_test_app();
         put_back_autonomy(before);
@@ -139,41 +145,7 @@ fn test() -> Result<()> {
         );
     }
 
-    // No restrictions asks first, and Cancel leaves it off.
-    let r = show(&control, "autonomy-unrestricted-on")?;
-    check(
-        "No restrictions asks first and changes nothing yet",
-        r["unrestrictedConfirming"] == true && r["unrestricted"] == false,
-        r.to_string(),
-    );
-    let r = show(&control, "autonomy-unrestricted-cancel")?;
-    check(
-        "Cancel leaves it off",
-        r["unrestrictedConfirming"] == false && r["unrestricted"] == false,
-        r.to_string(),
-    );
-    let refused = control.send(
-        "debugShow",
-        json!({ "surface": "autonomy-unrestricted-confirm" }),
-    )?;
-    check(
-        "there is nothing to confirm without the question",
-        refused.error.is_some(),
-        format!("{:?}", refused.error),
-    );
-    show(&control, "autonomy-unrestricted-on")?;
-    let r = show(&control, "autonomy-unrestricted-confirm")?;
-    check(
-        "confirming turns it on",
-        r["unrestricted"] == true,
-        r.to_string(),
-    );
-    let file = stored();
-    check(
-        "the store keeps it on",
-        file["unrestricted"] == true && file.get("unrestrictedEnded").is_none(),
-        file.to_string(),
-    );
+    check_unrestricted_confirm(&control)?;
 
     // Stop switches to Ask and leaves it on.
     show(&control, "autonomy-auto")?;
@@ -222,6 +194,46 @@ fn test() -> Result<()> {
         "the store keeps it off",
         stored()["unrestricted"] == false,
         stored().to_string(),
+    );
+    Ok(())
+}
+
+/// No restrictions asks first, Cancel leaves it off, and confirming saves it on.
+fn check_unrestricted_confirm(control: &Control) -> Result<()> {
+    // No restrictions asks first, and Cancel leaves it off.
+    let r = show(control, "autonomy-unrestricted-on")?;
+    check(
+        "No restrictions asks first and changes nothing yet",
+        r["unrestrictedConfirming"] == true && r["unrestricted"] == false,
+        r.to_string(),
+    );
+    let r = show(control, "autonomy-unrestricted-cancel")?;
+    check(
+        "Cancel leaves it off",
+        r["unrestrictedConfirming"] == false && r["unrestricted"] == false,
+        r.to_string(),
+    );
+    let refused = control.send(
+        "debugShow",
+        json!({ "surface": "autonomy-unrestricted-confirm" }),
+    )?;
+    check(
+        "there is nothing to confirm without the question",
+        refused.error.is_some(),
+        format!("{:?}", refused.error),
+    );
+    show(control, "autonomy-unrestricted-on")?;
+    let r = show(control, "autonomy-unrestricted-confirm")?;
+    check(
+        "confirming turns it on",
+        r["unrestricted"] == true,
+        r.to_string(),
+    );
+    let file = stored();
+    check(
+        "the store keeps it on",
+        file["unrestricted"] == true && file.get("unrestrictedEnded").is_none(),
+        file.to_string(),
     );
     Ok(())
 }

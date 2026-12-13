@@ -22,8 +22,8 @@ use std::process::ExitCode;
 
 use agent_screen_tests::visual::{self, APPEARANCES, Entry, LANGS, Manifest, Shot};
 use agent_screen_tests::{
-    Control, Value, check, failed, hold_e2e_lock, instance, json, open_stage, out, root, run, sh,
-    start_test_app, stop_test_app,
+    Control, Value, check, e2e_eprintln, e2e_println, failed, hold_e2e_lock, instance, json,
+    open_stage, out, root, run, sh, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -60,23 +60,23 @@ fn main() -> ExitCode {
     let args = match parse(&args) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("{e:#}");
+            e2e_eprintln!("{e:#}");
             return ExitCode::from(2);
         }
     };
     let shots = match visual::select(args.only.as_deref()) {
         Ok(shots) => shots,
         Err(e) => {
-            eprintln!("{e:#}");
+            e2e_eprintln!("{e:#}");
             return ExitCode::from(2);
         }
     };
     if args.list {
         for s in &shots {
             let steps: Vec<&str> = s.steps.iter().map(|(surface, _)| *surface).collect();
-            println!("{:<26} {}", s.id, steps.join(", "));
+            e2e_println!("{:<26} {}", s.id, steps.join(", "));
         }
-        println!(
+        e2e_println!(
             "{} shots, {} pictures each",
             shots.len(),
             LANGS.len() * APPEARANCES.len()
@@ -84,14 +84,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     // One run of the e2e app at a time, before touching it or its wallpaper.
     let _lock = match hold_e2e_lock() {
         Ok(lock) => lock,
         Err(e) => {
-            eprintln!("{e:#}");
+            e2e_eprintln!("{e:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -109,10 +109,10 @@ fn main() -> ExitCode {
     });
     match saved {
         Some(bytes) => {
-            let _ = std::fs::write(&choice, bytes);
+            std::fs::write(&choice, bytes).ok();
         }
         None => {
-            let _ = std::fs::remove_file(&choice);
+            std::fs::remove_file(&choice).ok();
         }
     }
     // The manifest says the folder is whole: only once every check passed,
@@ -120,7 +120,7 @@ fn main() -> ExitCode {
     match made {
         Some(manifest) if failed() == 0 => match manifest.write(&args.out) {
             Ok(()) => {
-                println!(
+                e2e_println!(
                     "     {} pictures and manifest.json in {}",
                     manifest.files.len(),
                     args.out.display()
@@ -128,12 +128,12 @@ fn main() -> ExitCode {
                 code
             }
             Err(e) => {
-                eprintln!("manifest.json: {e:#}");
+                e2e_eprintln!("manifest.json: {e:#}");
                 ExitCode::FAILURE
             }
         },
         _ => {
-            println!(
+            e2e_println!(
                 "     no manifest.json in {}: the run didn't pass",
                 args.out.display()
             );
@@ -220,7 +220,7 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
                         control.call("debugSnapshot", json!({ "displayId": stage }))
                     });
                     for (method, params) in &s.reset {
-                        let _ = call(method, params);
+                        call(method, params).ok();
                     }
                     let snapshot = match snapshot {
                         Ok(snapshot) => snapshot,
@@ -233,8 +233,8 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
                         .decode(snapshot["data"].as_str().unwrap_or_default())?;
                     std::fs::write(dir.join(&name), &data)?;
                     let (width, height) = (
-                        snapshot["width"].as_u64().unwrap_or(0) as u32,
-                        snapshot["height"].as_u64().unwrap_or(0) as u32,
+                        u32::try_from(snapshot["width"].as_u64().unwrap_or(0))?,
+                        u32::try_from(snapshot["height"].as_u64().unwrap_or(0))?,
                     );
                     check(
                         &name,
@@ -265,31 +265,29 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
         }
         Ok(())
     })();
-    let _ = control.call("debugAppearance", json!({ "appearance": "system" }));
-    let _ = control.call("debugLocale", json!({ "lang": "en" }));
-    let _ = control.call(
-        "endDisplay",
-        json!({ "sessionKey": "stage", "displayId": stage }),
-    );
+    control
+        .call("debugAppearance", json!({ "appearance": "system" }))
+        .ok();
+    control.call("debugLocale", json!({ "lang": "en" })).ok();
+    control
+        .call(
+            "endDisplay",
+            json!({ "sessionKey": "stage", "displayId": stage }),
+        )
+        .ok();
     result?;
 
-    for (name, entry) in &mut files {
-        entry.sha256 = visual::sha256_hex(&std::fs::read(dir.join(name))?);
-    }
-    let manifest = Manifest {
-        sha: sh(
-            "git",
-            &["-C", &root().to_string_lossy(), "rev-parse", "HEAD"],
-        )?
-        .trim()
-        .to_string(),
-        macos_build: sh("/usr/bin/sw_vers", &["-buildVersion"])?
-            .trim()
-            .to_string(),
-        scale: 2.0,
-        files,
-    };
-    // Each language and each appearance shows in the picture.
+    let manifest = build_manifest(files, dir)?;
+    check_variants_differ(shots, &by_variant, &manifest);
+    Ok(manifest)
+}
+
+/// Each language and each appearance shows in the picture.
+fn check_variants_differ(
+    shots: &[Shot],
+    by_variant: &BTreeMap<(String, &str, &str), String>,
+    manifest: &Manifest,
+) {
     let sha = |id: &str, lang: &str, appearance: &str| {
         by_variant
             .get(&(id.to_string(), lang, appearance))
@@ -317,5 +315,25 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
             format!("languages differ {languages}, appearances differ {appearances}"),
         );
     }
+}
+
+/// Hash every written shot and stamp the manifest with the commit and macOS build.
+fn build_manifest(mut files: BTreeMap<String, Entry>, dir: &Path) -> Result<Manifest> {
+    for (name, entry) in &mut files {
+        entry.sha256 = visual::sha256_hex(&std::fs::read(dir.join(name))?);
+    }
+    let manifest = Manifest {
+        sha: sh(
+            "git",
+            &["-C", &root().to_string_lossy(), "rev-parse", "HEAD"],
+        )?
+        .trim()
+        .to_string(),
+        macos_build: sh("/usr/bin/sw_vers", &["-buildVersion"])?
+            .trim()
+            .to_string(),
+        scale: 2.0,
+        files,
+    };
     Ok(manifest)
 }

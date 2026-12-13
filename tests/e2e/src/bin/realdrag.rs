@@ -4,7 +4,7 @@
 //! button reads held, which no background route can make it do. A drag
 //! there waits for approval; Allow, as the card's button, lets it run
 //! with the pointer: the splitter follows it, the Red Glow shows on your
-//! screens meanwhile, and the drag reports route real_input. A move of the
+//! screens meanwhile, and the drag reports route `real_input`. A move of the
 //! pointer the executor didn't make takes the approval back at once; the
 //! cursor guard then keeps the pointer off the Agent Display. A second approved drag runs, and when
 //! the session declares itself done, the pointer goes back to where it was
@@ -18,8 +18,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, debug_pid, fixture, instance, json, out, run, sh_lenient, skip,
-    sleep_ms, start_test_app, tool, windows_of,
+    Control, Value, check, debug_pid, e2e_eprintln, fixture, instance, json, out, run, sh_lenient,
+    skip, sleep_ms, start_test_app, tool, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -50,6 +50,9 @@ unsafe extern "C" {
 }
 
 fn cursor() -> Point {
+    // SAFETY: the event comes from `CGEventCreate` and is read and released
+    // exactly once, before it can be used again; a null source asks for the
+    // combined session state.
     unsafe {
         let event = CGEventCreate(std::ptr::null());
         let at = CGEventGetLocation(event);
@@ -61,6 +64,8 @@ fn cursor() -> Point {
 /// An untagged pointer move, as the user's own mouse makes.
 fn nudge() {
     let at = cursor();
+    // SAFETY: the event is created here, posted once and released once; a
+    // null source means the combined session state.
     unsafe {
         let event = CGEventCreateMouseEvent(
             std::ptr::null(),
@@ -78,7 +83,7 @@ fn nudge() {
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -102,11 +107,15 @@ fn main() -> ExitCode {
             "/usr/bin/pkill",
             &["-f", fixture("electron").to_str().unwrap_or_default()],
         );
-        let _ = control.call(
-            "inputQueue",
-            json!({ "sessionKey": key, "displayId": id, "action": "done" }),
-        );
-        let _ = control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }));
+        control
+            .call(
+                "inputQueue",
+                json!({ "sessionKey": key, "displayId": id, "action": "done" }),
+            )
+            .ok();
+        control
+            .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+            .ok();
         result
     })
 }
@@ -171,6 +180,17 @@ fn approved_drag(
     Ok((call.wait(), shown))
 }
 
+/// What each drag step needs: the control socket, the session key, the
+/// display, the app's pid and the splitter's middle.
+#[derive(Clone, Copy)]
+struct Ctx<'a> {
+    control: &'a Control,
+    key: &'a str,
+    id: &'a Value,
+    pid: u32,
+    splitter: (i64, i64),
+}
+
 fn test(
     control: &Control,
     key: &str,
@@ -217,7 +237,28 @@ fn test(
     );
     // The splitter's middle: 346 pt in, 280 down, below a 28 pt title bar.
     let splitter = (wx + 346, wy + 28 + 280);
+    let cx = Ctx {
+        control,
+        key,
+        id,
+        pid,
+        splitter,
+    };
+    approved_drag_follows(&cx)?;
+    user_move_takes_approval_back(&cx)?;
+    second_drag_and_done(&cx)?;
+    user_move_stops_drag(&cx)
+}
 
+/// An approved drag runs with the user's pointer and shows the Red Glow.
+fn approved_drag_follows(cx: &Ctx) -> Result<()> {
+    let Ctx {
+        control,
+        key,
+        id,
+        pid,
+        splitter,
+    } = *cx;
     let (dragged, shown) = approved_drag(control, key, id, splitter, 80, pid)?;
     sleep_ms(400);
     let now = harness(control, id)?.context("window")?;
@@ -233,10 +274,20 @@ fn test(
         shown > 0,
         format!("{shown} border window(s)"),
     );
+    Ok(())
+}
 
-    // The user's own move takes the approval back. Nothing puts the
-    // pointer back for them, but it doesn't stay on the Agent Display,
-    // where they couldn't see it.
+/// The user's own move takes the approval back. Nothing puts the
+/// pointer back for them, but it doesn't stay on the Agent Display,
+/// where they couldn't see it.
+fn user_move_takes_approval_back(cx: &Ctx) -> Result<()> {
+    let Ctx {
+        control,
+        key,
+        id,
+        pid,
+        ..
+    } = *cx;
     nudge();
     sleep_ms(600);
     let state = status(control, key, id)?;
@@ -252,8 +303,18 @@ fn test(
         state["grantActive"] == false && borders(pid) == 0 && !on_display,
         format!("{state} cursor {after:?} display {bounds:?}"),
     );
+    Ok(())
+}
 
-    // Another approval: when the session is done, the pointer goes back.
+/// Another approval: when the session is done, the pointer goes back.
+fn second_drag_and_done(cx: &Ctx) -> Result<()> {
+    let Ctx {
+        control,
+        key,
+        id,
+        pid,
+        splitter,
+    } = *cx;
     let start = cursor();
     // The splitter stays put; the page counts how far the pointer went.
     let (dragged, _) = approved_drag(control, key, id, splitter, -40, pid)?;
@@ -284,12 +345,23 @@ fn test(
             && borders(pid) == 0,
         format!("{dragged:?} {start:?} -> {moved:?} -> {back:?} {state}"),
     );
-    // Take control back during an actual held-button sequence, not just
-    // during the grace period after it. The whole drag takes a fraction of
-    // a second, so watch the pointer rather than the page: it jumps to the
-    // press point, rests there through the press, and its next move is the
-    // drag's first, with the button down. Move at once; the page's down
-    // count then shows the press reached it.
+    Ok(())
+}
+
+/// Take control back during an actual held-button sequence, not just
+/// during the grace period after it. The whole drag takes a fraction of
+/// a second, so watch the pointer rather than the page: it jumps to the
+/// press point, rests there through the press, and its next move is the
+/// drag's first, with the button down. Move at once; the page's down
+/// count then shows the press reached it.
+fn user_move_stops_drag(cx: &Ctx) -> Result<()> {
+    let Ctx {
+        control,
+        key,
+        id,
+        pid: _,
+        splitter,
+    } = *cx;
     let before = seen(&harness(control, id)?.context("window")?, "down");
     let start = cursor();
     let pending = control.begin(
@@ -338,6 +410,7 @@ fn test(
                 .as_ref()
                 .is_err_and(|e| e.to_string().contains("stopped partway"))
             && state["grantActive"] == false
+            // SAFETY: `CGEventSourceButtonState` only reads the session's button state.
             && !unsafe { CGEventSourceButtonState(0, 0) }
             && state["requests"][0]["state"] == "stopped"
             && state["requests"][0]["stopReason"] == "User",

@@ -23,14 +23,14 @@ use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 
 use agent_screen_tests::{
-    Control, check, debug_pid, instance, json, listening, now_ms, run, sh, sh_lenient, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, check, debug_pid, e2e_eprintln, e2e_println, instance, json, listening, now_ms, run,
+    sh, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -120,9 +120,11 @@ while true {{
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if line == "ready" {
-                    let _ = ready_tx.send(());
+                    ready_tx.send(()).ok();
                 } else {
-                    into.lock().unwrap().push(line);
+                    into.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(line);
                 }
             }
         });
@@ -134,18 +136,21 @@ while true {{
 
     /// Stop, and give each change as (epoch ms, width, height, mirrored).
     fn stop(mut self) -> Vec<(u128, u32, u32, bool)> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill().ok();
+        self.child.wait().ok();
         self.lines
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter_map(|l| {
-                let p: Vec<&str> = l.split(' ').collect();
-                match p.as_slice() {
-                    [t, w, h, m] => {
-                        Some((t.parse().ok()?, w.parse().ok()?, h.parse().ok()?, *m != "0"))
-                    }
+                let parts: Vec<&str> = l.split(' ').collect();
+                match parts.as_slice() {
+                    [at, width, height, mirrored] => Some((
+                        at.parse().ok()?,
+                        width.parse().ok()?,
+                        height.parse().ok()?,
+                        *mirrored != "0",
+                    )),
                     _ => None,
                 }
             })
@@ -223,14 +228,14 @@ fn attempt(user: u32, key: &str, size: (u32, u32)) -> Result<Attempt> {
         .lines()
         .map(str::to_string)
         .collect();
-    println!("{key}: reply {reply:?}");
+    e2e_println!("{key}: reply {reply:?}");
     for line in &lines {
-        println!("{key}: {line}");
+        e2e_println!("{key}: {line}");
     }
-    println!("{key}: user display samples {samples:?}");
+    e2e_println!("{key}: user display samples {samples:?}");
     if let Some(mut sampling) = sampling {
-        let _ = sampling.wait();
-        println!("{key}: sample in /tmp/unmirror-{key}.sample.txt");
+        sampling.wait().ok();
+        e2e_println!("{key}: sample in /tmp/unmirror-{key}.sample.txt");
     }
     // loginwindow logs each display's mode as it sees it: the user's
     // display inactive while mirrored, then active at its own mode.
@@ -251,7 +256,7 @@ fn attempt(user: u32, key: &str, size: (u32, u32)) -> Result<Attempt> {
     for line in modes.lines().filter(|l| l.contains("Mode")) {
         let at = line.get(..23).unwrap_or(line);
         let what = line.find("Display 0x").map_or(line, |i| &line[i..]);
-        println!("{key}: loginwindow {at} {what}");
+        e2e_println!("{key}: loginwindow {at} {what}");
     }
     stop_test_app();
     Ok(Attempt {
@@ -357,7 +362,7 @@ fn test() -> Result<()> {
                 ),
             );
             if !mirrored {
-                println!(
+                e2e_println!(
                     "note: macOS didn't mirror display {}; its set has a stored arrangement of that size",
                     i + 1
                 );

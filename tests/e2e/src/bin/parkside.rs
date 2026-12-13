@@ -7,7 +7,7 @@
 //! the right, and the next display parks there.
 //!
 //! Then Auto (ADR 0026): with no side file and a made-up Universal Control
-//! peer on the right (AGENTSCREEN_TEST_UC_PEER), the app parks on the left
+//! peer on the right (`AGENTSCREEN_TEST_UC_PEER`), the app parks on the left
 //! by itself and writes `{"side": "left", "mode": "auto"}`, which AeroSpace's
 //! closet reads; Right picked by hand stays right and reports the conflict;
 //! Auto again goes back to the left.
@@ -17,17 +17,22 @@
 //! Makes 2 displays at most, one at a time; the second is usually the
 //! first, reused. The e2e instance's side is right again at the end.
 
+#![expect(
+    clippy::float_cmp,
+    reason = "window frames are whole points read back from the system, so exact equality is the check"
+)]
+
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, instance, json, park_side_file, run, sh, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, Value, check, e2e_eprintln, e2e_println, instance, json, park_side_file, run, sh,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -35,7 +40,7 @@ fn main() -> ExitCode {
         let result = test().and_then(|()| auto());
         // Right again, whatever happened, for the scripts after this one.
         if let Ok(control) = Control::connect() {
-            let _ = set_side(&control, "right");
+            set_side(&control, "right").ok();
         }
         stop_test_app();
         result
@@ -61,6 +66,11 @@ impl Shown {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "display ids and vendor codes are small whole numbers printed as floats"
+)]
 /// Every online display, AeroSpace's closet left out.
 fn online() -> Result<Vec<Shown>> {
     let out = sh(
@@ -117,7 +127,7 @@ fn choose(control: &Control, choice: &str) -> Result<Value> {
 fn auto() -> Result<()> {
     stop_test_app();
     let file = park_side_file()?;
-    let _ = std::fs::remove_file(&file);
+    std::fs::remove_file(&file).ok();
     start_test_app(&[
         ("AGENTSCREEN_LANG", "en"),
         ("AGENTSCREEN_TEST_UC_PEER", "right"),
@@ -243,7 +253,7 @@ fn test() -> Result<()> {
         .filter(|d| d.vendor == 0x5353 && d.id != first && d.max_x() == widest)
         .collect();
     if !others_right.is_empty() {
-        println!("  note: another instance's display holds the right edge: {others_right:?}");
+        e2e_println!("  note: another instance's display holds the right edge: {others_right:?}");
     }
 
     let side = set_side(&control, "right")?;
@@ -299,7 +309,7 @@ fn test() -> Result<()> {
         users.iter().all(|u| !shares_edge(&two, u)),
         format!("{two:?} {users:?}"),
     );
-    println!(
+    e2e_println!(
         "  second display {} the first",
         if second == first { "reused" } else { "is not" }
     );

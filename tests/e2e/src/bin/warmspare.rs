@@ -1,8 +1,8 @@
 //! While the user is idle, Agent Screen makes the two spares the next two
-//! "+" or create_display of the default size take, so those add no display
+//! "+" or `create_display` of the default size take, so those add no display
 //! and nothing on the Mac stops drawing. The test build counts the user as
-//! idle at once (AGENTSCREEN_IDLE_SECS=0) and tidies every 25 s
-//! (AGENTSCREEN_TIDY_SECS), so the tidy that refills the pool after both
+//! idle at once (`AGENTSCREEN_IDLE_SECS=0`) and tidies every 25 s
+//! (`AGENTSCREEN_TIDY_SECS`), so the tidy that refills the pool after both
 //! are taken comes after the two counts, not inside the second.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e warmspare
@@ -13,13 +13,14 @@ use std::process::ExitCode;
 use std::thread;
 
 use agent_screen_tests::{
-    Control, check, instance, json, probe, run, sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_eprintln, instance, json, probe, run, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {

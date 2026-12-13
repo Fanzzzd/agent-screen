@@ -24,8 +24,8 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_screen_tests::{
-    Control, McpClient, check, instance, json, open_stage, quit_app, run, running, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, McpClient, check, e2e_eprintln, instance, json, open_stage, quit_app, run, running,
+    skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -38,7 +38,7 @@ const ENV: &[(&str, &str)] = &[
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if running("Calculator") {

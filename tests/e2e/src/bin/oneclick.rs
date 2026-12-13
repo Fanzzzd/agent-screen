@@ -8,7 +8,7 @@
 //! and comes back. `ONECLICK_INJECT=1` clicks through the Viewer's handler
 //! instead. The key afterwards goes through the Viewer's handler.
 //!
-//! Needs `target/e2e/Electron.app` (or E2E_ELECTRON) and Field.app,
+//! Needs `target/e2e/Electron.app` (or `E2E_ELECTRON`) and Field.app,
 //! which `cargo e2e ime` makes.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e oneclick
@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, fixture, hid, instance, json, kill_ours, open_stage,
-    our_binary, out, probe, run, sh_lenient, sign_step, skip, sleep_ms, start_test_app,
+    Control, allow_on_your_screen, check, e2e_eprintln, fixture, hid, instance, json, kill_ours,
+    open_stage, our_binary, out, probe, run, sh_lenient, sign_step, skip, sleep_ms, start_test_app,
     stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -31,7 +31,7 @@ use serde_json::Value;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     }
     let field = out().join("Field.app");
     if !field.exists() {
-        eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+        e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
         return ExitCode::FAILURE;
     }
     let front = front_app();
@@ -105,6 +105,79 @@ fn title(control: &Control, id: u64) -> String {
         .unwrap_or_default()
 }
 
+/// Waits for the login app's real window, not its placeholder title.
+fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
+    let mut window = None;
+    for _ in 0..50 {
+        window = login(control, id)?.filter(|w| w["title"] != "login");
+        if window.is_some() {
+            break;
+        }
+        sleep_ms(100);
+    }
+    window.context("no login window")
+}
+
+/// One click on the password field, injected or as a real HID click.
+/// `at` is the field's middle: 180 across and 122 down the 200 of content,
+/// under the title bar.
+fn click_password_field(
+    control: &Control,
+    id: u64,
+    login_pid: i64,
+    at: (f64, f64),
+    (dw, dh): (f64, f64),
+) -> Result<()> {
+    let viewer = control.call("debugViewer", json!({}))?;
+    let image: Vec<f64> = viewer["image"]
+        .as_array()
+        .context("image")?
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
+    let (px, py) = at;
+    if std::env::var_os("ONECLICK_INJECT").is_some() {
+        control.call("debugFront", json!({ "pid": login_pid }))?;
+        control.call(
+            "debugViewerInput",
+            json!({ "kind": "click", "x": px / dw, "y": py / dh }),
+        )?;
+    } else {
+        sign_step("3/3 one click on the password field / 点密码框");
+        let at = (image[0] + px / dw * image[2], image[1] + py / dh * image[3]);
+        hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
+        sleep_ms(600);
+    }
+    sleep_ms(600);
+    check(
+        "one click puts the keyboard in the password field",
+        title(control, id).contains("focus=password"),
+        title(control, id),
+    );
+    Ok(())
+}
+
+/// The key typed next lands in the password field.
+fn check_key_lands(control: &Control, id: u64) -> Result<()> {
+    // "a", through the Viewer's own handler. With an input method selected
+    // and the page answering no focus lookup yet, the key waits for one up
+    // to `HOLD_MS` (400 ms), then goes as the key: the title has until
+    // then and a second more.
+    let routed = control.call("debugViewerInput", json!({ "kind": "key", "code": 0 }))?;
+    let typed_at = std::time::Instant::now();
+    let mut typed = title(control, id);
+    while !typed.contains("text=|a ") && typed_at.elapsed().as_millis() < 1400 {
+        sleep_ms(100);
+        typed = title(control, id);
+    }
+    check(
+        "the key typed next lands in the password field",
+        typed.contains("text=|a "),
+        format!("{typed}, the key went {routed}"),
+    );
+    Ok(())
+}
+
 fn test(electron: &Path, field: &Path) -> Result<()> {
     let control = Control::connect()?;
     let key = "oneclick";
@@ -136,15 +209,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
         }),
     )?;
     let login_pid = launched["pid"].as_i64().context("the login app's pid")?;
-    let mut window = None;
-    for _ in 0..50 {
-        window = login(&control, id)?.filter(|w| w["title"] != "login");
-        if window.is_some() {
-            break;
-        }
-        sleep_ms(100);
-    }
-    let window = window.context("no login window")?;
+    let window = wait_login_window(&control, id)?;
     // The app made itself the active app: AeroSpace, holding a window it
     // doesn't know for a second, must leave this one as it is. Laid out,
     // it grows to its workspace's width.
@@ -155,7 +220,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
         stayed
             .as_ref()
             .is_some_and(|w| w["width"] == window["width"] && w["height"] == window["height"]),
-        format!("{} then {stayed:?}", window),
+        format!("{window} then {stayed:?}"),
     );
     let (wx, wy, wh) = (
         window["x"].as_f64().context("window x")?,
@@ -204,50 +269,14 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
         title(&control, id),
     );
 
-    let viewer = control.call("debugViewer", json!({}))?;
-    let image: Vec<f64> = viewer["image"]
-        .as_array()
-        .context("image")?
-        .iter()
-        .filter_map(|v| v.as_f64())
-        .collect();
-    // The password field's middle: 180 across and 122 down the 200 of
-    // content, under the title bar.
-    let (px, py) = (wx + 180.0, wy + (wh - 200.0) + 122.0);
-    if std::env::var_os("ONECLICK_INJECT").is_some() {
-        control.call("debugFront", json!({ "pid": login_pid }))?;
-        control.call(
-            "debugViewerInput",
-            json!({ "kind": "click", "x": px / dw, "y": py / dh }),
-        )?;
-    } else {
-        sign_step("3/3 one click on the password field / 点密码框");
-        let at = (image[0] + px / dw * image[2], image[1] + py / dh * image[3]);
-        hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
-        sleep_ms(600);
-    }
-    sleep_ms(600);
-    check(
-        "one click puts the keyboard in the password field",
-        title(&control, id).contains("focus=password"),
-        title(&control, id),
-    );
-    // "a", through the Viewer's own handler. With an input method selected
-    // and the page answering no focus lookup yet, the key waits for one up
-    // to `HOLD_MS` (400 ms), then goes as the key: the title has until
-    // then and a second more.
-    let routed = control.call("debugViewerInput", json!({ "kind": "key", "code": 0 }))?;
-    let typed_at = std::time::Instant::now();
-    let mut typed = title(&control, id);
-    while !typed.contains("text=|a ") && typed_at.elapsed().as_millis() < 1400 {
-        sleep_ms(100);
-        typed = title(&control, id);
-    }
-    check(
-        "the key typed next lands in the password field",
-        typed.contains("text=|a "),
-        format!("{typed}, the key went {routed}"),
-    );
+    click_password_field(
+        &control,
+        id,
+        login_pid,
+        (wx + 180.0, wy + (wh - 200.0) + 122.0),
+        (dw, dh),
+    )?;
+    check_key_lands(&control, id)?;
     control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }))?;
     Ok(())
 }

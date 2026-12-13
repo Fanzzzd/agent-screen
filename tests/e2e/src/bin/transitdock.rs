@@ -22,15 +22,15 @@ use std::time::{Duration, Instant};
 
 use agent_screen_store::records::Transit;
 use agent_screen_tests::{
-    Control, McpClient, Value, check, field_app, hid, instance, json, open_user_stage, probe,
-    put_back_record, run, sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app,
-    swap_record, windows_of,
+    Control, McpClient, Value, check, e2e_eprintln, field_app, hid, instance, json,
+    open_user_stage, probe, put_back_record, run, sh_lenient, sign_step, sleep_ms, start_test_app,
+    stop_test_app, swap_record, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let tag = format!("--transitdock-{}", std::process::id());
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         let had = swap_record(Some(&Transit { on: false }))?;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&tag));
         if let Ok(control) = Control::connect() {
-            let _ = control.call("debugTransit", json!({ "on": false }));
+            control.call("debugTransit", json!({ "on": false })).ok();
         }
         sh_lenient("/usr/bin/pkill", &["-TERM", "-f", "--", &tag]);
         sleep_ms(500);
@@ -140,7 +140,7 @@ fn test(tag: &str) -> Result<()> {
             "environment": { "FIELD_DISPLAY": stage_id.to_string(), "FIELD_LIFETIME_MS": "120000" }
         }),
     )?;
-    let pid = field["pid"].as_u64().context("Field's pid")? as u32;
+    let pid = u32::try_from(field["pid"].as_u64().context("Field's pid")?)?;
     let window = field["window"]["windowId"]
         .as_u64()
         .context("Field's window")?;
@@ -210,6 +210,8 @@ fn test(tag: &str) -> Result<()> {
         closed,
         transit(&stage).to_string(),
     );
-    let _ = stage.call("endDisplay", json!({ "displayId": stage_id }));
+    stage
+        .call("endDisplay", json!({ "displayId": stage_id }))
+        .ok();
     Ok(())
 }

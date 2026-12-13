@@ -15,11 +15,12 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Rect, check, debug_pid, dropdown_app, hid, instance, json, kill_ours, let_continue,
-    on_screen, open_user_stage, our_binary, out, run, sign_step, sleep_ms, start_test_app,
-    stop_test_app, window_titled, windows_of,
+    Control, Rect, check, debug_pid, dropdown_app, e2e_eprintln, e2e_println, hid, instance, json,
+    kill_ours, let_continue, on_screen, open_user_stage, our_binary, out, run, sign_step, sleep_ms,
+    start_test_app, stop_test_app, window_titled, windows_of,
 };
 use anyhow::{Context, Result};
+use serde_json::Value;
 
 const KEY: &str = "viewerpopup";
 /// The fixture's row height and list inset, in points.
@@ -28,7 +29,7 @@ const INSET: f64 = 40.0;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -79,7 +80,7 @@ fn test() -> Result<()> {
     let app = dropdown_app()?;
     // Every press the fixture takes and why its list closed, for a failure.
     let log = out().join("dropdown.log");
-    let _ = std::fs::remove_file(&log);
+    std::fs::remove_file(&log).ok();
     control.call(
         "launchApp",
         json!({
@@ -163,6 +164,23 @@ fn test() -> Result<()> {
         );
     }
 
+    check_give_menu(&control, id, &viewer, image, at)?;
+    e2e_println!(
+        "the fixture's presses:\n{}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+    control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))?;
+    Ok(())
+}
+
+/// A press closes an open Give menu on the stage and never reaches the display under it.
+fn check_give_menu(
+    control: &Control,
+    id: u64,
+    viewer: &Value,
+    image: Rect,
+    at: (f64, f64),
+) -> Result<()> {
     // A press closes an open menu, here the Viewer's Give menu on the
     // stage, which stands in for the user's screen, and the menu takes it:
     // it never reaches the display. The list is closed, so a press that
@@ -214,23 +232,20 @@ fn test() -> Result<()> {
     }
     if left.is_some() {
         // Never leave a menu open on the screen.
-        let _ = control.call(
-            "debugShow",
-            json!({ "surface": "give-close", "displayId": id }),
-        );
+        control
+            .call(
+                "debugShow",
+                json!({ "surface": "give-close", "displayId": id }),
+            )
+            .ok();
     }
-    let _ = asked.join();
+    asked.join().ok();
     sleep_ms(300);
-    let now = title(&control, id);
+    let now = title(control, id);
     check(
         "a click in the Viewer while a menu is open closes the menu and reaches nothing under it",
         left.is_none() && now.contains("got=item2"),
         format!("menu left open: {left:?}; {now}"),
     );
-    println!(
-        "the fixture's presses:\n{}",
-        std::fs::read_to_string(&log).unwrap_or_default()
-    );
-    control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))?;
     Ok(())
 }

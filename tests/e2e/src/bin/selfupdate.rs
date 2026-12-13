@@ -1,12 +1,12 @@
 //! A release build updates itself through Sparkle (ADR 0012): it finds a
-//! newer version in its feed, downloads it, checks its EdDSA signature,
+//! newer version in its feed, downloads it, checks its `EdDSA` signature,
 //! and holds it while an Agent Display is open; once none is, it installs
 //! it and restarts.
 //!
 //! Two copies of this checkout's release bundle, 0.0.1 and 0.0.2, under
 //! their own bundle id so the user's Agent Screen and its settings stay
 //! out of it. 0.0.2 goes in a DMG signed with the key in
-//! SPARKLE_ED_KEY_FILE, named by an appcast served on 127.0.0.1. 0.0.1
+//! `SPARKLE_ED_KEY_FILE`, named by an appcast served on 127.0.0.1. 0.0.1
 //! runs as the `updtest` instance with that feed. Its restart after the
 //! update finds the user's Agent Screen on the default socket and quits.
 //!
@@ -19,7 +19,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-use agent_screen_tests::{Control, check, json, out, root, run, sh, sh_lenient, skip, sleep_ms};
+use agent_screen_tests::{
+    Control, check, e2e_println, json, out, root, run, sh, sh_lenient, skip, sleep_ms,
+};
 use anyhow::{Context, Result, bail};
 
 const BUNDLE_ID: &str = "app.agentscreen.AgentScreen.updtest";
@@ -32,7 +34,7 @@ fn main() -> ExitCode {
     let key = shellexpand(&key);
     run(|| {
         let dir = out().join("selfupdate");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(dir.join("feed"))?;
         let mut server = Command::new("/usr/bin/python3")
             .args(["-m", "http.server", PORT, "--bind", "127.0.0.1", "-d"])
@@ -41,7 +43,7 @@ fn main() -> ExitCode {
             .stderr(Stdio::null())
             .spawn()?;
         let result = test(&dir, &key);
-        let _ = server.kill();
+        server.kill().ok();
         let _ = sh_lenient("/usr/bin/pkill", &["-f", &dir.to_string_lossy()]);
         result
     })
@@ -59,10 +61,10 @@ fn shellexpand(path: &str) -> PathBuf {
 fn copy(release: &Path, to: &Path, version: &str) -> Result<()> {
     sh(
         "/usr/bin/ditto",
-        &[release.to_str().unwrap(), to.to_str().unwrap()],
+        &[&release.to_string_lossy(), &to.to_string_lossy()],
     )?;
     let plist = to.join("Contents/Info.plist");
-    let plist = plist.to_str().unwrap();
+    let plist = &plist.to_string_lossy();
     for (key, value) in [
         ("CFBundleIdentifier", BUNDLE_ID),
         ("CFBundleShortVersionString", version),
@@ -75,7 +77,7 @@ fn copy(release: &Path, to: &Path, version: &str) -> Result<()> {
     }
     let authority = String::from_utf8(
         Command::new("/usr/bin/codesign")
-            .args(["-dvv", release.to_str().unwrap()])
+            .args(["-dvv", &release.to_string_lossy()])
             .output()?
             .stderr,
     )?;
@@ -92,7 +94,7 @@ fn copy(release: &Path, to: &Path, version: &str) -> Result<()> {
             "runtime",
             "--sign",
             &name,
-            to.to_str().unwrap(),
+            &to.to_string_lossy(),
         ],
     )?;
     Ok(())
@@ -105,7 +107,7 @@ fn version_of(app: &Path) -> String {
             "-extract",
             "CFBundleShortVersionString",
             "raw",
-            app.join("Contents/Info.plist").to_str().unwrap(),
+            &app.join("Contents/Info.plist").to_string_lossy(),
         ],
     )
     .trim()
@@ -113,61 +115,7 @@ fn version_of(app: &Path) -> String {
 }
 
 fn test(dir: &Path, key: &Path) -> Result<()> {
-    println!("     building the release bundle");
-    sh(root().join("apps/macos/scripts/bundle.sh"), &["release"])?;
-    let release = root().join("target/Agent Screen.app");
-    let sparkle = PathBuf::from(sh(root().join("apps/macos/scripts/sparkle.sh"), &[])?.trim());
-
-    let old = dir.join("old/Agent Screen.app");
-    std::fs::create_dir_all(old.parent().unwrap())?;
-    copy(&release, &old, "0.0.1")?;
-    let new = dir.join("new/Agent Screen.app");
-    std::fs::create_dir_all(new.parent().unwrap())?;
-    copy(&release, &new, "0.0.2")?;
-
-    let dmg = dir.join("feed/AgentScreen-0.0.2.dmg");
-    sh(
-        "/usr/bin/hdiutil",
-        &[
-            "create",
-            "-quiet",
-            "-volname",
-            "Agent Screen",
-            "-srcfolder",
-            new.parent().unwrap().to_str().unwrap(),
-            "-format",
-            "UDZO",
-            dmg.to_str().unwrap(),
-        ],
-    )?;
-    let signature = sh(
-        sparkle.join("bin/sign_update"),
-        &[
-            "--ed-key-file",
-            key.to_str().unwrap(),
-            dmg.to_str().unwrap(),
-        ],
-    )?;
-    std::fs::write(
-        dir.join("feed/appcast.xml"),
-        format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-  <channel>
-    <title>Agent Screen</title>
-    <item>
-      <title>Agent Screen 0.0.2</title>
-      <sparkle:version>0.0.2</sparkle:version>
-      <sparkle:shortVersionString>0.0.2</sparkle:shortVersionString>
-      <enclosure url="http://127.0.0.1:{PORT}/AgentScreen-0.0.2.dmg" {} type="application/octet-stream"/>
-    </item>
-  </channel>
-</rss>
-"#,
-            signature.trim()
-        ),
-    )?;
-
+    let old = build_feed(dir, key)?;
     // 0.0.1, as the updtest instance, with the test feed.
     let log = std::fs::File::create(dir.join("old.log"))?;
     Command::new(old.join("Contents/MacOS/AgentScreen"))
@@ -261,7 +209,7 @@ fn test(dir: &Path, key: &Path) -> Result<()> {
         ),
     );
     let verified = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict", old.to_str().unwrap()])
+        .args(["--verify", "--strict", &old.to_string_lossy()])
         .status()?
         .success();
     check(
@@ -270,4 +218,65 @@ fn test(dir: &Path, key: &Path) -> Result<()> {
         "codesign --verify",
     );
     Ok(())
+}
+
+/// Build the release bundle as 0.0.1 and 0.0.2 and write the signed test feed; returns the 0.0.1 bundle.
+fn build_feed(dir: &Path, key: &Path) -> Result<PathBuf> {
+    e2e_println!("     building the release bundle");
+    sh(root().join("apps/macos/scripts/bundle.sh"), &["release"])?;
+    let release = root().join("target/Agent Screen.app");
+    let sparkle = PathBuf::from(sh(root().join("apps/macos/scripts/sparkle.sh"), &[])?.trim());
+
+    let old = dir.join("old/Agent Screen.app");
+    std::fs::create_dir_all(old.parent().expect("the path has a parent directory"))?;
+    copy(&release, &old, "0.0.1")?;
+    let new = dir.join("new/Agent Screen.app");
+    std::fs::create_dir_all(new.parent().expect("the path has a parent directory"))?;
+    copy(&release, &new, "0.0.2")?;
+
+    let dmg = dir.join("feed/AgentScreen-0.0.2.dmg");
+    sh(
+        "/usr/bin/hdiutil",
+        &[
+            "create",
+            "-quiet",
+            "-volname",
+            "Agent Screen",
+            "-srcfolder",
+            &new.parent()
+                .expect("the path has a parent directory")
+                .to_string_lossy(),
+            "-format",
+            "UDZO",
+            &dmg.to_string_lossy(),
+        ],
+    )?;
+    let signature = sh(
+        sparkle.join("bin/sign_update"),
+        &[
+            "--ed-key-file",
+            &key.to_string_lossy(),
+            &dmg.to_string_lossy(),
+        ],
+    )?;
+    std::fs::write(
+        dir.join("feed/appcast.xml"),
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Agent Screen</title>
+    <item>
+      <title>Agent Screen 0.0.2</title>
+      <sparkle:version>0.0.2</sparkle:version>
+      <sparkle:shortVersionString>0.0.2</sparkle:shortVersionString>
+      <enclosure url="http://127.0.0.1:{PORT}/AgentScreen-0.0.2.dmg" {} type="application/octet-stream"/>
+    </item>
+  </channel>
+</rss>
+"#,
+            signature.trim()
+        ),
+    )?;
+    Ok(old)
 }

@@ -13,18 +13,24 @@
 //!
 //! Makes 2 displays: the stage and the new one.
 
+#![expect(
+    clippy::float_cmp,
+    reason = "window frames are whole points read back from the system, so exact equality is the check"
+)]
+
 use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, capture, check, cut_stage, debug_pid, instance, json, now_ms, open_stage, out,
-    record_stage, run, sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, Frame, capture, check, cut_stage, debug_pid, e2e_eprintln, e2e_println, instance,
+    json, now_ms, open_stage, out, record_stage, run, sleep_ms, start_test_app, stop_test_app,
+    windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     // The test app's log, where Peek notes each width it draws at.
@@ -144,6 +150,66 @@ fn newest_display() -> Option<u64> {
         .ok()
 }
 
+/// Peek's window, from the frames read while the tile shrank out, never
+/// widens again once it has shrunk.
+fn check_window_never_widens(frames: &[(u128, Frame)], asked: u128) {
+    let sized: Vec<(u128, f64)> = frames.iter().map(|(t, w)| (t - asked, w.width)).collect();
+    let mut changes = sized.clone();
+    changes.dedup_by(|a, b| a.1 == b.1);
+    // The window first spans the old and new card, then takes the new one.
+    let narrowest = sized.iter().map(|&(_, w)| w).fold(f64::INFINITY, f64::min);
+    let back = sized
+        .iter()
+        .skip_while(|&&(_, w)| w > narrowest + 0.5)
+        .find(|&&(_, w)| w > narrowest + 0.5);
+    check(
+        "Peek's window doesn't widen again once it has shrunk",
+        back.is_none(),
+        format!("window widths (ms, width): {changes:?}"),
+    );
+}
+
+/// The Peek screenshot after the dismiss, hover off, and the stage clip cut
+/// around the widest the window was.
+fn finish(
+    control: &Control,
+    pid: u32,
+    peek: &Frame,
+    stage: u64,
+    video: &Path,
+    frames: &[(u128, Frame)],
+) -> Result<()> {
+    sleep_ms(1000);
+    let after = windows_of(pid)
+        .into_iter()
+        .find(|w| w.id == peek.id)
+        .context("Peek closed")?;
+    let shot = capture(
+        "peekanim-after",
+        [after.x, after.y, after.width, after.height],
+    )?;
+    e2e_println!(
+        "     after: Peek {} wide, in {}",
+        after.width,
+        shot.display()
+    );
+    control.call(
+        "debugShow",
+        json!({ "surface": "icon-hover", "displayId": 0 }),
+    )?;
+    let clip = out().join("peekanim-peek.mp4");
+    // The widest the window was, which holds the card throughout.
+    let widest = frames
+        .iter()
+        .map(|(_, w)| w)
+        .max_by(|a, b| a.width.total_cmp(&b.width))
+        .unwrap_or(&after);
+    let region = [widest.x, widest.y, widest.width, widest.height];
+    cut_stage(control, stage, video, region, &clip, 1200)?;
+    e2e_println!("     clip: {}", clip.display());
+    Ok(())
+}
+
 fn test(log: &Path) -> Result<()> {
     let control = Control::connect()?;
     let pid = debug_pid().context("no test app")?;
@@ -242,47 +308,7 @@ fn test(log: &Path) -> Result<()> {
         regrowth(&went, 0.01).is_none() && went.last().is_some_and(|&t| t < 0.01),
         format!("{went:?}"),
     );
-    let sized: Vec<(u128, f64)> = frames.iter().map(|(t, w)| (t - asked, w.width)).collect();
-    let mut changes = sized.clone();
-    changes.dedup_by(|a, b| a.1 == b.1);
-    // The window first spans the old and new card, then takes the new one.
-    let narrowest = sized.iter().map(|&(_, w)| w).fold(f64::INFINITY, f64::min);
-    let back = sized
-        .iter()
-        .skip_while(|&&(_, w)| w > narrowest + 0.5)
-        .find(|&&(_, w)| w > narrowest + 0.5);
-    check(
-        "Peek's window doesn't widen again once it has shrunk",
-        back.is_none(),
-        format!("window widths (ms, width): {changes:?}"),
-    );
-    sleep_ms(1000);
-    let after = windows_of(pid)
-        .into_iter()
-        .find(|w| w.id == peek.id)
-        .context("Peek closed")?;
-    let shot = capture(
-        "peekanim-after",
-        [after.x, after.y, after.width, after.height],
-    )?;
-    println!(
-        "     after: Peek {} wide, in {}",
-        after.width,
-        shot.display()
-    );
-    control.call(
-        "debugShow",
-        json!({ "surface": "icon-hover", "displayId": 0 }),
-    )?;
-    let clip = out().join("peekanim-peek.mp4");
-    // The widest the window was, which holds the card throughout.
-    let widest = frames
-        .iter()
-        .map(|(_, w)| w)
-        .max_by(|a, b| a.width.total_cmp(&b.width))
-        .unwrap_or(&after);
-    let region = [widest.x, widest.y, widest.width, widest.height];
-    cut_stage(&control, stage, &video, region, &clip, 1200)?;
-    println!("     clip: {}", clip.display());
+    check_window_never_widens(&frames, asked);
+    finish(&control, pid, &peek, stage, &video, &frames)?;
     Ok(())
 }

@@ -7,8 +7,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, ToolResult, allow_on_your_screen, check, fixture, instance, json, kill_ours,
-    listening, out, run, running, skip, sleep_ms, start_test_app, stop_test_app,
+    McpClient, ToolResult, allow_on_your_screen, check, e2e_eprintln, fixture, instance, json,
+    kill_ours, listening, out, run, running, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -16,7 +16,7 @@ use serde_json::Value;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -86,9 +86,9 @@ fn test(electron: &std::path::Path) -> Result<()> {
         .window_id;
     let at = |extra: Value| {
         let mut args = json!({ "display_id": id, "window_id": window });
-        args.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
+        if let (Some(base), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            base.extend(extra.clone());
+        }
         args
     };
     // The first AX read requests Chromium's full accessibility tree.

@@ -13,13 +13,14 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, probe, run, sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_eprintln, instance, json, probe, run, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -101,7 +102,7 @@ fn test() -> Result<()> {
             .collect();
         check(
             "a spare of another size takes the new size",
-            spares.contains(&id) && size == [width as f64, height as f64],
+            spares.contains(&id) && size == [f64::from(width), f64::from(height)],
             format!("display {id} of spares {spares:?}, now {bounds}"),
         );
         let shot = control.call("screenshot", json!({ "sessionKey": key, "displayId": id }))?;
@@ -111,7 +112,7 @@ fn test() -> Result<()> {
         );
         check(
             "its screenshot has the new shape",
-            w > 0.0 && (w / h - width as f64 / height as f64).abs() < 0.01,
+            w > 0.0 && (w / h - f64::from(width) / f64::from(height)).abs() < 0.01,
             format!("{w}×{h}"),
         );
         taking.push((control, key, id));

@@ -1,19 +1,19 @@
-//! place_window answers placed only for a window that is on the display,
+//! `place_window` answers placed only for a window that is on the display,
 //! and a window of the agent's that left its display is a stray it can
 //! place again (#47, #19). UTM put a VM window back on the user's screen
-//! after place_window had answered placed, and the agent could not place it
+//! after `place_window` had answered placed, and the agent could not place it
 //! again. Field here moves its window to a user stand-in stage, as an app
 //! resizing its window past a small display does: once when told, then
 //! each time 300 ms after it lands on another screen.
 //!
 //! The regather that making the display starts (#291) looks for 12 s and
 //! more, all through this script. It put Field's window back at its
-//! passes, against Field and beside place_window, and the checks here
+//! passes, against Field and beside `place_window`, and the checks here
 //! passed or failed by when a pass fell. Field's window was home at that
 //! regather's first looks and then moved by Field, so the regather must
 //! leave it: the last check watches the window until the regather is
 //! over. The app
-//! never counts you idle here (AGENTSCREEN_IDLE_SECS), so no spare is made
+//! never counts you idle here (`AGENTSCREEN_IDLE_SECS`), so no spare is made
 //! while Field moves: a display change in the same second as an app's own
 //! move can't be told from a fall, and is put back once.
 //!
@@ -25,14 +25,14 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, check, field_app, instance, json, open_user_stage, pid_of, run, sh_lenient,
-    sign_step, sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, McpClient, check, e2e_eprintln, field_app, instance, json, open_user_stage, pid_of,
+    run, sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
         ])?;
         // Field moves to the user stand-in stage.
         let mut process = FieldProcess::default();
-        let result = test(field.to_str().unwrap(), &mut process);
+        let result = test(&field.to_string_lossy(), &mut process);
         drop(process);
         stop_test_app();
         result

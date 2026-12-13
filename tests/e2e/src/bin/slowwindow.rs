@@ -1,20 +1,20 @@
-//! launch_app into a running app whose new window Accessibility can't
+//! `launch_app` into a running app whose new window Accessibility can't
 //! describe as it shows (#270). Dia, building a window, keeps its main
 //! thread busy: the catch's look at the window times out, and the launch
 //! used to give up, saying no window came, while the window stayed on the
 //! user's screen.
 //!
 //! The Electron harness stands in, started with `open` as an app the user
-//! runs, with no window (HARNESS_IDLE). Its File > New Window opens a
+//! runs, with no window (`HARNESS_IDLE`). Its File > New Window opens a
 //! window without activating the app, then keeps the main thread busy for
-//! 1.5 s (HARNESS_SLOW_WINDOW). launch_app on it must press that item,
+//! 1.5 s (`HARNESS_SLOW_WINDOW`). `launch_app` on it must press that item,
 //! answer with the new window, and place it on the display; afterwards no
 //! window of the harness is left on your screen. The second press keeps it
-//! busy 7 s, past the launch's 5 s: launch_app then fails saying the app
+//! busy 7 s, past the launch's 5 s: `launch_app` then fails saying the app
 //! was too busy, and the window is moved onto the display all the same
 //! once the app answers.
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e slowwindow
 //!
@@ -24,8 +24,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, fixture, instance, json, out, probe, run,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, Value, allow_on_your_screen, check, cut, e2e_eprintln, fixture, instance, json, out,
+    probe, run, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -37,7 +37,7 @@ const LONG_BUSY_MS: u64 = 7000;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -60,16 +60,19 @@ fn main() -> ExitCode {
         )?;
         let id = made["displayId"].clone();
         let log = out().join("slowwindow.log");
-        let _ = std::fs::remove_file(&log);
+        std::fs::remove_file(&log).ok();
         let mut pid = None;
         let result = test(&control, &id, &electron, &log, &mut pid);
         // Only the instance this script started.
         if let Some(pid) = pid {
-            let _ = std::process::Command::new("/bin/kill")
+            std::process::Command::new("/bin/kill")
                 .arg(pid.to_string())
-                .status();
+                .status()
+                .ok();
         }
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+        control
+            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+            .ok();
         stop_test_app();
         result
     })

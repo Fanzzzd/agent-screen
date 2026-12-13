@@ -16,8 +16,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, Value, check, instance, json, quit_app, run, running, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, McpClient, Value, check, e2e_eprintln, instance, json, quit_app, run, running, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 
@@ -58,7 +58,7 @@ fn lands(control: &Control, window: u64, space: u64) -> bool {
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if running("Calculator") {
@@ -76,7 +76,7 @@ fn main() -> ExitCode {
         sleep_ms(500);
         for (client, id) in made.iter().rev() {
             let client = if *client == 0 { &a } else { &b };
-            let _ = client.call("end_display", json!({ "display_id": id }));
+            client.call("end_display", json!({ "display_id": id })).ok();
             sleep_ms(1000);
         }
         // Ended displays stay as spares until the app quits; the user's

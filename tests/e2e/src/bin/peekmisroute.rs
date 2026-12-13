@@ -5,7 +5,7 @@
 //! change notification, and the wrong frames came after it. Peek and the
 //! Viewer draw the same stream.
 //!
-//! AGENTSCREEN_TEST_MISROUTE makes the debug app take every frame of a
+//! `AGENTSCREEN_TEST_MISROUTE` makes the debug app take every frame of a
 //! stream started before the latest display change for another screen's,
 //! as macOS's streams do then; a stream started since passes. The display
 //! change is real: `tools/mode.swift` switches the display to 800×600, and
@@ -19,7 +19,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, run, sh_lenient, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, check, e2e_eprintln, e2e_println, instance, json, run, sh_lenient, sleep_ms,
+    start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -28,7 +29,7 @@ const KEY: &str = "peekmisroute";
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -82,7 +83,7 @@ fn test() -> Result<()> {
     // Only lines from this run count: display ids come back across runs.
     let logged_before = std::fs::read_to_string(&log).unwrap_or_default().len();
     let switched = sh_lenient(tool("mode")?, &[&id.to_string(), "800", "600"]);
-    println!("  switched to 800×600: {}", switched.trim());
+    e2e_println!("  switched to 800×600: {}", switched.trim());
     // The stream may misroute once per change: the switch and the switch
     // back are two. It shows the display again once it has started again,
     // a frame gets through and it says it's fine.

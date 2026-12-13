@@ -22,8 +22,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    CARD_MARGIN, Control, Value, check, debug_pid, instance, json, out, probe, run, sh, sleep_ms,
-    start_test_app, stop_test_app,
+    CARD_MARGIN, Control, Value, check, debug_pid, e2e_eprintln, e2e_println, instance, json, out,
+    probe, run, sh, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -33,16 +33,20 @@ const SESSION: &str = "e2e-phoneviewer";
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
         stop_test_app();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
-            let _ = control.call("debugShow", json!({ "surface": "collapse" }));
+            control
+                .call("debugShow", json!({ "surface": "collapse" }))
+                .ok();
             for id in [MIRRORING, ANDROID] {
-                let _ = control.call("debugRemovePhone", json!({ "phoneId": id }));
+                control
+                    .call("debugRemovePhone", json!({ "phoneId": id }))
+                    .ok();
             }
         }
         stop_test_app();
@@ -50,7 +54,7 @@ fn main() -> ExitCode {
     })
 }
 
-fn register(control: &Control, id: &str, extra: Value) -> Result<()> {
+fn register(control: &Control, id: &str, extra: &Value) -> Result<()> {
     let mut params = if id == MIRRORING {
         json!({
             "phoneId": id, "name": "iPhone Mirroring (E2E iPhone)",
@@ -107,7 +111,7 @@ fn capture_viewer(name: &str, frame: [f64; 4]) -> Result<std::path::PathBuf> {
     let file = out().join(format!("{name}.png"));
     sh(
         "/usr/sbin/screencapture",
-        &["-x", "-l", &id.to_string(), file.to_str().unwrap()],
+        &["-x", "-l", &id.to_string(), &file.to_string_lossy()],
     )?;
     Ok(file)
 }
@@ -193,10 +197,18 @@ fn side_keys(layout: &Value) -> Vec<String> {
 
 fn test() -> Result<()> {
     let control = Control::connect()?;
+    mirroring_viewer_and_dock(&control)?;
+    app_in_front(&control)?;
+    refused_input_says_why(&control)?;
+    android_side_keys(&control)?;
+    collapse_puts_viewer_away(&control)
+}
 
-    // iPhone Mirroring: no side keys, so the Viewer is the card alone.
-    register(&control, MIRRORING, json!({}))?;
-    let layout = open(&control, MIRRORING)?;
+/// iPhone Mirroring: no side keys, so the Viewer is the card alone. Each
+/// dock key and a click on the screen reach the phone.
+fn mirroring_viewer_and_dock(control: &Control) -> Result<()> {
+    register(control, MIRRORING, &json!({}))?;
+    let layout = open(control, MIRRORING)?;
     check(
         "the Viewer shows the iPhone Mirroring phone",
         layout["viewerPhone"] == MIRRORING,
@@ -209,7 +221,7 @@ fn test() -> Result<()> {
         format!("{:?}", side_keys(&layout)),
     );
     let file = capture_viewer("phoneviewer-mirroring", frame)?;
-    println!("     {}", file.display());
+    e2e_println!("     {}", file.display());
 
     // Each dock key reaches the phone.
     for (target, key) in [
@@ -217,7 +229,7 @@ fn test() -> Result<()> {
         ("phone-recents", "recents"),
         ("phone-menu", "menu"),
     ] {
-        let (before, after) = click(&control, MIRRORING, target)?;
+        let (before, after) = click(control, MIRRORING, target)?;
         let pressed = grew(&before, &after, "keys");
         check(
             &format!("iPhone Mirroring: {target} presses {key}"),
@@ -226,22 +238,25 @@ fn test() -> Result<()> {
         );
     }
     // A click on the screen reaches it as a press and a release.
-    let (before, after) = click(&control, MIRRORING, "phone-screen")?;
+    let (before, after) = click(control, MIRRORING, "phone-screen")?;
     let direct = grew(&before, &after, "direct");
     check(
         "iPhone Mirroring: a click on the screen reaches the phone",
         direct == ["PointerDown", "PointerUp"],
         format!("{direct:?}"),
     );
+    Ok(())
+}
 
-    // The phone's app in front on the user's screen, as iPhone Mirroring
-    // is right after the user opens it.
+/// The phone's app in front on the user's screen, as iPhone Mirroring
+/// is right after the user opens it.
+fn app_in_front(control: &Control) -> Result<()> {
     let front = probe(&["frontpid"])?.trim().to_string();
     let focused = probe(&["focused", &front])?.trim().to_string();
     register(
-        &control,
+        control,
         MIRRORING,
-        json!({
+        &json!({
             "windowPid": front.parse::<i64>().unwrap_or(0),
             "windowId": focused.parse::<i64>().unwrap_or(0),
         }),
@@ -268,28 +283,33 @@ fn test() -> Result<()> {
             .is_some_and(|e| e.message.contains("in front")),
         format!("{:?}", refused.error),
     );
-    let _ = control.call("endDisplay", json!({ "displayId": handle }));
+    control
+        .call("endDisplay", json!({ "displayId": handle }))
+        .ok();
     // The user's own click in the Viewer is theirs to send.
-    let (before, after) = click(&control, MIRRORING, "phone-home")?;
+    let (before, after) = click(control, MIRRORING, "phone-home")?;
     check(
         "the user's Home reaches a phone whose app is in front",
         grew(&before, &after, "keys") == ["home"],
         format!("{:?}", grew(&before, &after, "keys")),
     );
-    let (before, after) = click(&control, MIRRORING, "phone-screen")?;
+    let (before, after) = click(control, MIRRORING, "phone-screen")?;
     check(
         "the user's click reaches the screen of a phone whose app is in front",
         grew(&before, &after, "direct") == ["PointerDown", "PointerUp"],
         format!("{:?}", grew(&before, &after, "direct")),
     );
+    Ok(())
+}
 
-    // Input the phone refuses says why in the Viewer.
+/// Input the phone refuses says why in the Viewer.
+fn refused_input_says_why(control: &Control) -> Result<()> {
     register(
-        &control,
+        control,
         MIRRORING,
-        json!({ "failWith": "iPhone Mirroring window is not open. Open iPhone Mirroring and unlock once on your Mac." }),
+        &json!({ "failWith": "iPhone Mirroring window is not open. Open iPhone Mirroring and unlock once on your Mac." }),
     )?;
-    click(&control, MIRRORING, "phone-home")?;
+    click(control, MIRRORING, "phone-home")?;
     let layout = control.call("debugPhones", json!({}))?;
     let notice = layout["viewerNotice"].as_str().unwrap_or_default();
     check(
@@ -297,11 +317,14 @@ fn test() -> Result<()> {
         notice.contains("iPhone Mirroring"),
         layout["viewerNotice"].to_string(),
     );
-    register(&control, MIRRORING, json!({}))?;
+    register(control, MIRRORING, &json!({}))?;
+    Ok(())
+}
 
-    // Android: every side key it can press, beside the card.
-    register(&control, ANDROID, json!({}))?;
-    let layout = open(&control, ANDROID)?;
+/// Android: every side key it can press, beside the card.
+fn android_side_keys(control: &Control) -> Result<()> {
+    register(control, ANDROID, &json!({}))?;
+    let layout = open(control, ANDROID)?;
     let frame = layout_checks("Android", &layout, 6.0)?;
     let keys = side_keys(&layout);
     check(
@@ -327,7 +350,7 @@ fn test() -> Result<()> {
         String::new(),
     );
     let file = capture_viewer("phoneviewer-android", frame)?;
-    println!("     {}", file.display());
+    e2e_println!("     {}", file.display());
     for (target, key) in [
         ("phone-key-mute", "mute"),
         ("phone-key-volume-up", "volume_up"),
@@ -337,7 +360,7 @@ fn test() -> Result<()> {
         ("phone-home", "home"),
         ("phone-recents", "recents"),
     ] {
-        let (before, after) = click(&control, ANDROID, target)?;
+        let (before, after) = click(control, ANDROID, target)?;
         let pressed = grew(&before, &after, "keys");
         check(
             &format!("Android: {target} presses {key}"),
@@ -345,7 +368,7 @@ fn test() -> Result<()> {
             format!("{pressed:?}"),
         );
     }
-    let (before, after) = click(&control, ANDROID, "phone-screen")?;
+    let (before, after) = click(control, ANDROID, "phone-screen")?;
     check(
         "Android: a click on the screen taps the phone",
         tail(&after["actions"], 1) == ["Tap"]
@@ -353,9 +376,12 @@ fn test() -> Result<()> {
                 > before["actions"].as_array().map_or(0, Vec::len),
         after["actions"].to_string(),
     );
+    Ok(())
+}
 
-    // Collapse puts the Viewer away.
-    click(&control, ANDROID, "phone-collapse")?;
+/// Collapse puts the Viewer away.
+fn collapse_puts_viewer_away(control: &Control) -> Result<()> {
+    click(control, ANDROID, "phone-collapse")?;
     sleep_ms(600);
     let layout = control.call("debugPhones", json!({}))?;
     check(

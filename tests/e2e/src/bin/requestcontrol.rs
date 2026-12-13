@@ -1,5 +1,5 @@
 //! A Control Request (#80): during a Takeover the agent asks for its display
-//! back with request_control. The card shows under the menu bar icon; Keep
+//! back with `request_control`. The card shows under the menu bar icon; Keep
 //! Control tells the waiting agent the user kept it and leaves the
 //! Takeover; Let … Continue hands the display back; a timeout or a
 //! withdrawal leaves the Takeover. Without a Takeover the call answers at
@@ -7,21 +7,21 @@
 //! shows on the user's screen for a few seconds.
 //!
 //! The agent has a long name, so the card's buttons are seen at their
-//! longest. AGENTSCREEN_LANG=zh shows the Chinese card.
+//! longest. `AGENTSCREEN_LANG=zh` shows the Chinese card.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e requestcontrol
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, card_of, check, debug_pid, instance, json, run, sleep_ms,
-    start_test_app,
+    Control, Frame, McpClient, capture, card_of, check, debug_pid, e2e_eprintln, e2e_println,
+    instance, json, run, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("set AGENTSCREEN_INSTANCE");
+        e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -38,7 +38,9 @@ fn main() -> ExitCode {
             .display_id()
             .context("create_display gave no display_id")?;
         let result = test(&control, &client, pid, display_id);
-        let _ = client.call("end_display", json!({ "display_id": display_id }));
+        client
+            .call("end_display", json!({ "display_id": display_id }))
+            .ok();
         client.close();
         drop(control);
         result
@@ -113,7 +115,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
             &format!("requestcontrol-{lang}"),
             [s.x, s.y, s.width, s.height],
         )?;
-        println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     let painted = control.call("debugCard", json!({}))?;
     let width = painted["width"].as_f64().unwrap_or(0.0);

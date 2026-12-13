@@ -1,16 +1,16 @@
 //! A macOS prompt is the user's, wherever macOS opens it, and a prompt
-//! doesn't keep the user from handing the display back (#356). WebSession,
+//! doesn't keep the user from handing the display back (#356). `WebSession`,
 //! launched on the agent's display, signs in through
-//! ASWebAuthenticationSession, as the app in the issue did. macOS asks
-//! first: "“WebSession” Wants to Use “127.0.0.1” to Sign In". On macOS 26
-//! SafariLaunchAgent has UserNotificationCenter draw that consent, on the
+//! `ASWebAuthenticationSession`, as the app in the issue did. macOS asks
+//! first: "“`WebSession`” Wants to Use “127.0.0.1” to Sign In". On macOS 26
+//! `SafariLaunchAgent` has `UserNotificationCenter` draw that consent, on the
 //! main display, and makes it the front app; the issue's opened on the
 //! Agent Display. The script puts it there, as macOS did:
 //!
 //! - Agent Screen moves it back to the main display within 2 s.
 //! - Put on AeroSpace's closet, where a prompt once sat unseen for days,
 //!   it goes to the main display too. Skipped without AeroSpace.
-//! - First, before the sign-in, the user brings WebSession to the front
+//! - First, before the sign-in, the user brings `WebSession` to the front
 //!   (a key to it, `debugUserKey`: an app on an Agent Display that comes
 //!   forward by itself gets the front taken back), and Accessibility
 //!   can't name its focused window (`debugFocusUnknown`), as while an
@@ -26,33 +26,34 @@
 //! is left on your screen. Safari opens only if the consent is answered,
 //! which is a failure; the script quits it then, and skips when Safari
 //! runs already, as it may be yours. It skips too while a macOS prompt is
-//! the front app: the user's key then can't bring WebSession forward, and
-//! macOS may give WebSession the front as it starts, which shows its
+//! the front app: the user's key then can't bring `WebSession` forward, and
+//! macOS may give `WebSession` the front as it starts, which shows its
 //! window on your screen (#358).
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e promptshome
 //!
 //! Makes 1 display. The consent and the Viewer show on your screen, and
-//! the first part clicks with your pointer; E2E_NO_POINTER=1 skips that
+//! the first part clicks with your pointer; `E2E_NO_POINTER=1` skips that
 //! click.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, env_is, hid,
-    instance, json, kill_ours, osa, our_binary, pid_of, probe, quit_app, run, running, skip,
-    sleep_ms, start_test_app, stop_test_app, system_alert_in_front, wait_for_idle, web_session_app,
+    Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_eprintln,
+    e2e_println, env_is, hid, instance, json, kill_ours, osa, our_binary, pid_of, probe, quit_app,
+    run, running, skip, sleep_ms, start_test_app, stop_test_app, system_alert_in_front,
+    wait_for_idle, web_session_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-/// The consent's second line, as UserNotificationCenter shows it.
+/// The consent's second line, as `UserNotificationCenter` shows it.
 const CONSENT: &str = "This allows the app and website to share information about you.";
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if running("Safari") {
@@ -112,7 +113,7 @@ end tell"#
     ))
 }
 
-/// How many consent windows UserNotificationCenter shows.
+/// How many consent windows `UserNotificationCenter` shows.
 fn consent_count() -> usize {
     osa(&format!(
         r#"set n to 0
@@ -183,10 +184,12 @@ fn serve() -> Result<u16> {
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut request = [0u8; 4096];
-            let _ = stream.read(&mut request);
-            let _ = stream.write_all(
+            if stream.read(&mut request).is_err() {
+                continue;
+            }
+            stream.write_all(
                 b"HTTP/1.1 302 Found\r\nLocation: agentscreen-e2e://done?code=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+            ).ok();
         }
     });
     Ok(port)
@@ -323,6 +326,10 @@ fn sent_home(run: &Run) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "screen points are far inside i64"
+)]
 /// The agent's click on the consent's Continue answers nothing. Three
 /// times, as the watcher may move the consent before a click resolves.
 fn agent_click_refused(run: &Run) -> Result<()> {
@@ -342,7 +349,7 @@ fn agent_click_refused(run: &Run) -> Result<()> {
             "computer",
             json!({ "display_id": run.id, "action": "left_click", "coordinate": at }),
         )?;
-        println!("     agent click at {at:?}: {}", cut(clicked.text(), 300));
+        e2e_println!("     agent click at {at:?}: {}", cut(clicked.text(), 300));
         if clicked.is_error && clicked.text().contains("macOS prompt") {
             refused += 1;
         }
@@ -373,7 +380,7 @@ fn agent_click_refused(run: &Run) -> Result<()> {
 fn closet(run: &Run) -> Result<()> {
     let area = numbers(&probe(&["closet"]).unwrap_or_default());
     if area.len() != 4 {
-        println!("     no AeroSpace closet online: skipped");
+        e2e_println!("     no AeroSpace closet online: skipped");
         return Ok(());
     }
     let put = run.put(area[0] + 300.0, area[1] + 300.0)?;
@@ -416,7 +423,7 @@ fn title(client: &McpClient, id: u64, window: u64) -> String {
         .unwrap_or_default()
 }
 
-/// With WebSession in front and its focus unreadable, the agent's key
+/// With `WebSession` in front and its focus unreadable, the agent's key
 /// waits, and "Let the agent continue" runs it.
 fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> Result<()> {
     // The agent clicks its window's right half, so its keys go there.
@@ -475,13 +482,13 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
             frame[1] + button[1] + button[3] / 2.0,
         );
         if env_is("E2E_NO_POINTER", "1") {
-            println!("     E2E_NO_POINTER=1: the click with your pointer is skipped");
+            e2e_println!("     E2E_NO_POINTER=1: the click with your pointer is skipped");
             return Ok(());
         }
         if !wait_for_idle() {
             return Ok(());
         }
-        println!("     actual HID click Let the agent continue at ({x}, {y})");
+        e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
         hid(&["click", &x.to_string(), &y.to_string()])?;
         let waited = client.call(
             "input_queue",
@@ -500,7 +507,9 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
         );
         Ok(())
     })();
-    let _ = control.call("debugFocusUnknown", json!({ "on": false }));
-    let _ = control.call("debugFrontWait", json!({ "ms": 0 }));
+    control
+        .call("debugFocusUnknown", json!({ "on": false }))
+        .ok();
+    control.call("debugFrontWait", json!({ "ms": 0 })).ok();
     result
 }

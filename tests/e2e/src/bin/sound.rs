@@ -10,8 +10,8 @@
 use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
-    Control, check, fixture, json, kill_ours, out, run, skip, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, check, e2e_println, fixture, json, kill_ours, out, run, skip, sleep_ms,
+    start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -47,16 +47,21 @@ fn osascript(script: &str) -> String {
         .unwrap_or_default()
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a sine scaled to 12000 fits an i16"
+)]
 /// A 2000 Hz sine, 6 s, as a WAV file.
 fn wav(path: &std::path::Path) -> Result<()> {
     let rate = 44_100u32;
     let samples: Vec<i16> = (0..rate * 6)
         .map(|i| {
-            ((i as f64 * 2000.0 * std::f64::consts::TAU / rate as f64).sin() * 12_000.0) as i16
+            ((f64::from(i) * 2000.0 * std::f64::consts::TAU / f64::from(rate)).sin() * 12_000.0)
+                as i16
         })
         .collect();
     let mut bytes = Vec::new();
-    let data = (samples.len() * 2) as u32;
+    let data = u32::try_from(samples.len() * 2)?;
     bytes.extend(b"RIFF");
     bytes.extend((36 + data).to_le_bytes());
     bytes.extend(b"WAVEfmt ");
@@ -99,13 +104,17 @@ fn samples(video: &std::path::Path) -> Result<Vec<f32>> {
         .collect())
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a few hundred thousand samples are exact in f64"
+)]
 /// The amplitude of `hz` in `samples`, in dB of full scale (Goertzel).
 fn level(samples: &[f32], hz: f64) -> f64 {
-    let w = std::f64::consts::TAU * hz / 48_000.0;
-    let k = 2.0 * w.cos();
+    let omega = std::f64::consts::TAU * hz / 48_000.0;
+    let k = 2.0 * omega.cos();
     let (mut a, mut b) = (0.0f64, 0.0f64);
     for &x in samples {
-        let c = x as f64 + k * a - b;
+        let c = f64::from(x) + k * a - b;
         b = a;
         a = c;
     }
@@ -136,12 +145,12 @@ fn test(control: &Control, electron: &std::path::Path) -> Result<()> {
     let mut afplay = Command::new("/usr/bin/afplay").arg(&other).spawn()?;
     sleep_ms(5000);
     let done = control.call("recordStop", json!({ "displayId": id }))?;
-    let _ = afplay.kill();
+    afplay.kill().ok();
     // Only this checkout's harness: quitting Electron.app by name would end
     // another worktree's run of it too.
     kill_ours(fixture("electron"));
     control.call("endDisplay", json!({ "displayId": id }))?;
-    println!("sound: {}", done["sound"]);
+    e2e_println!("sound: {}", done["sound"]);
     let video = std::path::PathBuf::from(done["video"].as_str().context("no video")?);
     let heard = done["sound"]["apps"]
         .as_array()
@@ -167,10 +176,10 @@ fn test(control: &Control, electron: &std::path::Path) -> Result<()> {
         format!("{unwanted:.1} dB"),
     );
     if heard && quiet {
-        let _ = std::fs::remove_file(&video);
-        let _ = std::fs::remove_file(video.with_extension("timeline.jsonl"));
+        std::fs::remove_file(&video).ok();
+        std::fs::remove_file(video.with_extension("timeline.jsonl")).ok();
     } else {
-        println!("kept {}", video.display());
+        e2e_println!("kept {}", video.display());
     }
     Ok(())
 }

@@ -18,7 +18,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, debug_pid, instance, json, run, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, check, debug_pid, e2e_eprintln, instance, json, run, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::Result;
 
@@ -28,7 +29,7 @@ const NOTE: &str = "Connected via USB. Start WebDriverAgent on port 8100 (or set
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -36,7 +37,9 @@ fn main() -> ExitCode {
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
             for id in [USB, MIRRORING] {
-                let _ = control.call("debugRemovePhone", json!({ "phoneId": id }));
+                control
+                    .call("debugRemovePhone", json!({ "phoneId": id }))
+                    .ok();
             }
         }
         stop_test_app();

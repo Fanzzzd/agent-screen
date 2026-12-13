@@ -4,21 +4,21 @@
 //!
 //! The agent session, over MCP:
 //!
-//! - creates display A, and gets A again from a second create_display;
+//! - creates display A, and gets A again from a second `create_display`;
 //! - creates display B with `new: true` and the same title, and gets a
 //!   different handle and a different Display Label;
-//! - gets B, its latest, from a create_display without `new`, with both
+//! - gets B, its latest, from a `create_display` without `new`, with both
 //!   handles listed;
-//! - launches Field on A and moves its window to B with place_window, which
+//! - launches Field on A and moves its window to B with `place_window`, which
 //!   asks the user nothing and keeps the window's origin;
-//! - ends A with end_display, while B goes on;
+//! - ends A with `end_display`, while B goes on;
 //! - from a second session, launches Field again and asks for its window:
-//!   launch_app and the timed-out request each name the session that has
+//!   `launch_app` and the timed-out request each name the session that has
 //!   it in a `turns` entry, and no card asks the user (ADR 0030);
 //! - closes its connection, after which B has ended too. A second client
 //!   of the same session, which joined by reusing B, sees it.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e sessiondisplays
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e sessiondisplays
 //!
 //! Makes exactly 2 displays. No real pointer or keyboard input, and
 //! nothing on the user's screens moves.
@@ -26,14 +26,14 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, check, field_app, instance, json, out, pid_of, probe, run, sh_lenient,
-    sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, McpClient, check, e2e_eprintln, field_app, instance, json, out, pid_of, probe, run,
+    sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let tag = format!("--sessiondisplays-{}", std::process::id());
@@ -99,16 +99,40 @@ fn is_turn(turn: &serde_json::Value, window: u64, st: &str) -> bool {
         && turn["s"].as_u64().is_some()
 }
 
+/// The client environment that makes every `McpClient` below one session.
+type ClientEnv<'a> = [(&'a str, &'a str); 2];
+
 fn test(tag: &str) -> Result<()> {
     let session = format!("sessiondisplays-{}", std::process::id());
     // The host trusts CLAUDE_CODE_SESSION_ID only from a client that says
     // it is Claude Code (ADR 0021, Sessions). Without the name, each
     // McpClient below would be its own pipe session and never rejoin B.
-    let env = [
+    let env: ClientEnv = [
         ("CLAUDE_CODE_SESSION_ID", session.as_str()),
         ("E2E_CLIENT_NAME", "claude-code"),
     ];
     let client = McpClient::start(&env)?;
+
+    let (a, b) = two_displays(&client)?;
+    let (pid, window) = move_window_and_end_a(&client, tag, a, b)?;
+    let control = Control::connect()?;
+    other_session_meets_holder(&control, &session, a, window)?;
+
+    // Closing the connection starts the disconnect grace period (#189); a
+    // reconnecting client of the same session rebinds B on any tool call
+    // before grace expires, and regains InputQueue ownership (H1).
+    client.close();
+    sleep_ms(150);
+    let reconnected = McpClient::start(&env)?;
+    rebind_within_grace(&reconnected, b, pid, window)?;
+    overlapping_clients(&env, &reconnected, b, pid, window)?;
+    swept_after_last_window(&control, tag, b);
+    Ok(())
+}
+
+/// A session's displays: reuse without `new`, a second with it, and the
+/// latest one with both handles listed. Returns display A and B.
+fn two_displays(client: &McpClient) -> Result<(u64, u64)> {
     let create = |args: serde_json::Value| client.call("create_display", args);
 
     let a = create(json!({ "title": "Two screens" }))?
@@ -152,7 +176,12 @@ fn test(tag: &str) -> Result<()> {
         listed.len() == 2 && listed[0].1 != listed[1].1,
         format!("{listed:?}"),
     );
+    Ok((a, b))
+}
 
+/// Field opens on A, `place_window` moves it to B, then A ends and B goes
+/// on. Returns Field's pid and window.
+fn move_window_and_end_a(client: &McpClient, tag: &str, a: u64, b: u64) -> Result<(u32, u64)> {
     let launched = client.call(
         "launch_app",
         json!({
@@ -222,12 +251,16 @@ fn test(tag: &str) -> Result<()> {
         !still.is_error && on(pid, window, b),
         still.text(),
     );
+    Ok((pid, window))
+}
 
-    // Wait past `schedule_sweep` (600 ms) so empty display A returns to the
-    // spare pool, then another session reuses A's parked spare (making no
-    // virtual display) and gets a holder-aware error within 1 s (#189).
-    let control = Control::connect()?;
-    let _ = control.call("debugShow", json!({ "surface": "dismiss", "displayId": a }));
+/// Wait past `schedule_sweep` (600 ms) so empty display A returns to the
+/// spare pool, then another session reuses A's parked spare (making no
+/// virtual display) and gets a holder-aware error within 1 s (#189).
+fn other_session_meets_holder(control: &Control, session: &str, a: u64, window: u64) -> Result<()> {
+    control
+        .call("debugShow", json!({ "surface": "dismiss", "displayId": a }))
+        .ok();
     sleep_ms(750);
     let other_session = format!("{session}-other");
     let other = McpClient::start(&[
@@ -277,13 +310,11 @@ fn test(tag: &str) -> Result<()> {
     );
     other.call("end_display", json!({ "display_id": c }))?;
     other.close();
+    Ok(())
+}
 
-    // Closing the connection starts the disconnect grace period (#189); a
-    // reconnecting client of the same session rebinds B on any tool call
-    // before grace expires, and regains InputQueue ownership (H1).
-    client.close();
-    sleep_ms(150);
-    let reconnected = McpClient::start(&env)?;
+/// A reconnecting client within grace rebinds B and keeps it live.
+fn rebind_within_grace(reconnected: &McpClient, b: u64, pid: u32, window: u64) -> Result<()> {
     let rebound_queue = reconnected.tool(
         "input_queue",
         json!({ "display_id": b, "action": "status" }),
@@ -306,11 +337,20 @@ fn test(tag: &str) -> Result<()> {
         !kept.is_error && on(pid, window, b),
         kept.text(),
     );
+    Ok(())
+}
 
-    // An overlapping client of the same session keeps B alive and inherits its
-    // InputQueue ownership when the earlier connection closes; B ends only
-    // after the last connection closes and the grace window expires.
-    let watcher = McpClient::start(&env)?;
+/// An overlapping client of the same session keeps B alive and inherits its
+/// `InputQueue` ownership when the earlier connection closes; B ends only
+/// after the last connection closes and the grace window expires.
+fn overlapping_clients(
+    env: &ClientEnv,
+    reconnected: &McpClient,
+    b: u64,
+    pid: u32,
+    window: u64,
+) -> Result<()> {
+    let watcher = McpClient::start(env)?;
     let joined = watcher.call("create_display", json!({ "title": "Two screens" }))?;
     check(
         "an overlapping client of the same session reuses B, making no display",
@@ -334,7 +374,7 @@ fn test(tag: &str) -> Result<()> {
     // same session (`rebind_session` touches only displays still in grace, so
     // it cannot revive B and sees `"ended"`, `M2`).
     sleep_ms(1100);
-    let verifier = McpClient::start(&env)?;
+    let verifier = McpClient::start(env)?;
     let ended = verifier.tool("list_windows", json!({ "display_id": b }))?;
     verifier.close();
     check(
@@ -342,9 +382,12 @@ fn test(tag: &str) -> Result<()> {
         ended.is_error && ended.text().contains("ended"),
         ended.text(),
     );
+    Ok(())
+}
 
-    // Once Field exits so B has no remaining windows in review, `sweep_ended`
-    // sweeps B out of the active display list into `spares`.
+/// Once Field exits so B has no remaining windows in review, `sweep_ended`
+/// sweeps B out of the active display list into `spares`.
+fn swept_after_last_window(control: &Control, tag: &str, b: u64) {
     sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", tag]);
     let field = format!("{}-field", tag.trim_start_matches('-'));
     for _ in 0..20 {
@@ -370,5 +413,4 @@ fn test(tag: &str) -> Result<()> {
         swept,
         sweep_msg,
     );
-    Ok(())
 }
