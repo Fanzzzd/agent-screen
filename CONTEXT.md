@@ -186,8 +186,12 @@ What agents learned about operating one Mac app, kept per bundle id: which contr
 _Avoid_: app memory, app tips, playbook
 
 **Phone Screen** (手机屏幕):
-A phone connected to this Mac: an Android device or emulator over ADB (USB or wireless), an iPhone over USB through WebDriverAgent, an iPhone through macOS iPhone Mirroring, or a booted Xcode iOS Simulator (ADR 0033). An Agent Session attaches with `use_display` and `phone`, and gets a display handle of kind `phone` that `computer`, `get_window_state`, `act_on_element`, `launch_app` and the Takeover tools take; its screen is window 1. It shows as a live tile in Peek and opens in the Viewer, where the user's touch, scroll, keys and hardware buttons (Home and Back in the dock; mute, volume and power as side keys on the card's edge) start a Takeover. Input never moves the Mac's pointer or focus.
+A phone connected to this Mac: an Android device or emulator over ADB (USB or wireless), an iPhone on iOS 27 or later over USB through CoreDevice with no Xcode (ADR 0037), an older iPhone over USB through WebDriverAgent, an iPhone through macOS iPhone Mirroring, or a booted Xcode iOS Simulator (ADR 0033). Views iOS leaves out of the CoreDevice stream, such as the Lock Screen's passcode keys, are painted in the Viewer from a screenshot. An Agent Session attaches with `use_display` and `phone`, and gets a display handle of kind `phone` that `computer`, `get_window_state`, `act_on_element`, `launch_app` and the Takeover tools take; its screen is window 1. It shows as a live tile in Peek and opens in the Viewer, where the user's touch, scroll, keys and hardware buttons (Home and Back in the dock; mute, volume and power as side keys on the card's edge) start a Takeover. Input never moves the Mac's pointer or focus.
 _Avoid_: mobile display, mirrored window, device bay
+
+**Phone Route** (连接方式):
+How Agent Screen reaches one Phone Screen: ADB, scrcpy, CoreDevice, WebDriverAgent over USB or the network, iPhone Mirroring or the Simulator. Each route has one driver behind `phone::hub`; capabilities, setup steps and stream tiers follow the route, never the phone's platform (ADR 0037). A USB iPhone on iOS 27 or later stays on CoreDevice until it is unplugged and never falls back to WebDriverAgent.
+_Avoid_: backend, transport (for the whole route)
 
 **Phone Access Request** (手机控制请求):
 An Agent Session asking on the Help Card to connect to a Phone Screen. The user answers Allow (允许) or Decline (拒绝). A phone the user declined or disconnected stays Kept until the user allows it or explicitly instructs the agent in chat.
