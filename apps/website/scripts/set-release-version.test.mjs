@@ -62,3 +62,26 @@ test("updateServerJson sets the top-level version only", () => {
   assert.equal(out._meta.version, "keep");
   assert.equal(updateServerJson(updateServerJson(input, "0.1.53"), "0.1.53"), updateServerJson(input, "0.1.53"));
 });
+
+test("applyReleaseVersion writes nothing when one file fails to match", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { applyReleaseVersion } = await import("./set-release-version.mjs");
+  const root = mkdtempSync(join(tmpdir(), "relver-"));
+  const site = join(root, "apps", "website");
+  mkdirSync(join(site, "src"), { recursive: true });
+  mkdirSync(join(site, "public"), { recursive: true });
+  const html = '"softwareVersion": "0.1.50"\n';
+  writeFileSync(join(site, "src/index.js"), 'const LATEST = "0.1.50";\n');
+  writeFileSync(join(site, "public/index.html"), html);
+  writeFileSync(join(site, "public/llms.txt"), "Current release: 0.1.50 (2026-12-08).\n");
+  writeFileSync(join(site, "public/llms-full.txt"), "Current release: 0.1.50 (2026-12-08).\n");
+  writeFileSync(join(site, "public/sitemap.xml"), "<urlset></urlset>\n");
+  writeFileSync(join(root, "server.json"), '{\n  "version": "0.1.50"\n}\n');
+  const dir = pathToFileURL(`${site}/`);
+  assert.throws(() => applyReleaseVersion(dir, "0.1.51", "2026-12-14"), /sitemap/);
+  assert.equal(readFileSync(join(site, "public/index.html"), "utf8"), html);
+  assert.match(readFileSync(join(root, "server.json"), "utf8"), /0\.1\.50/);
+});

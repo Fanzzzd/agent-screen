@@ -99,27 +99,28 @@ export function applyReleaseVersion(websiteDir, version, date) {
     ["../../server.json", (s) => updateServerJson(s, version)],
   ];
 
-  const changed = [];
+  // Compute every file first and write only when all succeed, so a file
+  // that fails to match leaves the others as they were.
+  const writes = new Map();
   const changedLocs = [];
-  const rewrite = (rel, transform) => {
+  const compute = (rel, transform) => {
     const abs = new URL(rel, websiteDir);
-    const before = readFileSync(abs, "utf8");
+    const before = writes.get(rel) ?? readFileSync(abs, "utf8");
     const after = transform(before);
-    if (after !== before) {
-      writeFileSync(abs, after);
-      changed.push(rel);
-      return true;
-    }
-    return false;
+    if (after === before) return false;
+    writes.set(rel, after);
+    return true;
   };
   for (const [rel, transform, loc] of files) {
-    if (rewrite(rel, transform) && loc) changedLocs.push(loc);
+    if (compute(rel, transform) && loc) changedLocs.push(loc);
   }
   // Only pages that changed get a new date, so rerunning for a version
   // already in place leaves the sitemap alone.
   if (changedLocs.length && date) {
-    rewrite("public/sitemap.xml", (s) => updateSitemap(s, changedLocs, date));
+    compute("public/sitemap.xml", (s) => updateSitemap(s, changedLocs, date));
   }
+  for (const [rel, text] of writes) writeFileSync(new URL(rel, websiteDir), text);
+  const changed = [...writes.keys()];
   return changed;
 }
 

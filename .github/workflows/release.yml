@@ -476,6 +476,13 @@ jobs:
           for attempt in 1 2 3 4 5; do
             git fetch origin main
             git reset --hard origin/main
+            # A rerun of an older release must not move the site, the
+            # sitemap or server.json back from a newer one.
+            pinned="$(awk -F'"' '/^const LATEST = / { print $2; exit }' apps/website/src/index.js)"
+            if [[ "$pinned" != "$VERSION" && "$(printf '%s\n%s\n' "$pinned" "$VERSION" | sort -V | tail -n 1)" == "$pinned" ]]; then
+              echo "The website already points at v$pinned, newer than v$VERSION; leaving it."
+              exit 0
+            fi
             node apps/website/scripts/set-release-version.mjs "$VERSION" "$today"
             node apps/website/scripts/version-media.mjs --check
             if git diff --quiet apps/website server.json; then
@@ -511,14 +518,21 @@ jobs:
       MCP_PUBLISHER_VERSION: v1.8.27
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Every step may fail without failing the release; the last one
+      # reports it.
+      - id: checkout
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: main
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - id: cosign
+        if: steps.checkout.outcome == 'success'
         continue-on-error: true
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Publish server.json to the MCP Registry
         id: publish
+        if: steps.checkout.outcome == 'success' && steps.cosign.outcome == 'success'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -545,7 +559,7 @@ jobs:
           "$RUNNER_TEMP/mcp-publisher" login github-oidc
           "$RUNNER_TEMP/mcp-publisher" publish
       - name: Report a failed MCP Registry publish
-        if: steps.publish.outcome == 'failure'
+        if: steps.checkout.outcome != 'success' || steps.cosign.outcome != 'success' || steps.publish.outcome != 'success'
         run: |
           msg="v$VERSION is released, but the MCP Registry did not take server.json. Run publish-mcp-registry again, or publish by hand with mcp-publisher (docs/DEVELOPMENT.md, Release)."
           echo "::warning::$msg"
