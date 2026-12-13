@@ -513,7 +513,7 @@ mod tests {
         }
     }
 
-    /// Display 7 holds WeCom and Notes; display 8 waits in line for WeCom.
+    /// Display 7 holds `WeCom` and Notes; display 8 waits in line for `WeCom`.
     fn holder_and_asker() -> Displays<()> {
         let mut d: Displays<()> = Displays::default();
         d.add(7, "d7".into(), (800.0, 600.0), Some(owner("holder", 1)), ());
@@ -537,7 +537,7 @@ mod tests {
         window_id: 456,
     };
 
-    /// The repeat call's window_id, read from the arriving answer.
+    /// The repeat call's `window_id`, read from the arriving answer.
     fn repeat_id(message: &str) -> i64 {
         message
             .split("call place_window again with window_id ")
@@ -547,9 +547,9 @@ mod tests {
             .expect(message)
     }
 
-    /// Display 8 asked for WeCom by app name and timed out while it was
+    /// Display 8 asked for `WeCom` by app name and timed out while it was
     /// moving there: the answer names the window, says to repeat the call
-    /// by window_id, and carries Notes' unread news once.
+    /// by `window_id`, and carries Notes' unread news once.
     #[test]
     fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
         let mut d = holder_and_asker();
@@ -568,9 +568,9 @@ mod tests {
         );
     }
 
-    /// WeCom lands on display 8 during the call's last check: the call
-    /// still answers window_pending, so it applies no frame, and the
-    /// repeat by the answer's window_id frames the window in place.
+    /// `WeCom` lands on display 8 during the call's last check: the call
+    /// still answers `window_pending`, so it applies no frame, and the
+    /// repeat by the answer's `window_id` frames the window in place.
     /// A repeat by app name would not.
     #[test]
     fn a_window_landed_at_the_timeout_is_framed_by_the_repeat_by_id() {
@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(frame_in_place(None, here), None);
     }
 
-    /// Still in line at the timeout: the usual window_pending, no window_id.
+    /// Still in line at the timeout: the usual `window_pending`, no `window_id`.
     #[test]
     fn a_call_in_line_at_the_timeout_gets_the_usual_answer() {
         let mut d = holder_and_asker();
