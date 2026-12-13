@@ -4,7 +4,7 @@
 // `node scripts/blog.mjs` writes them; `--check` changes nothing and exits 1 when one is stale.
 // `--src <dir>` and `--public <dir>` point it elsewhere (the tests use them).
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, rmdirSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { versionUrls } from "./version-media.mjs";
@@ -75,16 +75,24 @@ function slugify(text) {
 // Code spans, images, links, **bold** and *italic*. Everything else is escaped text.
 export function inline(text) {
   const kept = [];
+  const codes = [];
   const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
-  let s = text.replace(/`([^`]+)`/g, (_, code) => keep(`<code>${esc(code)}</code>`));
+  let s = text.replace(/`([^`]+)`/g, (_, code) => {
+    codes[kept.length] = esc(code);
+    return keep(`<code>${esc(code)}</code>`);
+  });
   s = esc(s);
+  // An image's alt is plain text: a code span in it keeps only its text.
+  const plain = (t) => t.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)] ?? "");
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, src) =>
-    keep(`<img src="${src}" alt="${alt}" loading="lazy" decoding="async">`),
+    keep(`<img src="${src}" alt="${plain(alt)}" loading="lazy" decoding="async">`),
   );
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => `<a href="${href}">${label}</a>`);
   s = s.replace(/\*\*(?=\S)([^*]*\S)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^\w*])\*(?=\S)([^*]*\S)\*(?!\w)/g, "$1<em>$2</em>");
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
+  // A link label may hold a code span or an image, so restore until none is left.
+  while (/\u0000\d+\u0000/.test(s)) s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
+  return s;
 }
 
 // A small Markdown subset: ## to #### headings, paragraphs, - and 1. lists, > quotes,
@@ -92,7 +100,7 @@ export function inline(text) {
 export function markdownToHtml(md, file = "post") {
   const lines = md.replace(/\r\n?/g, "\n").split("\n");
   const out = [];
-  const ids = new Map();
+  const ids = new Set();
   const startsBlock = (line) =>
     /^(```|#{1,6}\s|>|[-*]\s+|\d+\.\s+|<\/?[A-Za-z!])/.test(line) || /^(-{3,}|\*{3,})\s*$/.test(line);
   let i = 0;
@@ -117,14 +125,14 @@ export function markdownToHtml(md, file = "post") {
     if (/^#\s/.test(line)) {
       throw new Error(`${file}: line ${i + 1} is a # heading; the title is the page's only h1, so start at ##`);
     }
-    const heading = /^(#{2,4})\s+(.+?)\s*#*\s*$/.exec(line);
+    const heading = /^(#{2,4})\s+(.+?)(?:\s+#+)?\s*$/.exec(line);
     if (heading) {
       const level = heading[1].length;
       const html = inline(heading[2]);
       const base = slugify(html);
-      const n = (ids.get(base) || 0) + 1;
-      ids.set(base, n);
-      const id = n === 1 ? base : `${base}-${n}`;
+      let id = base;
+      for (let n = 2; ids.has(id); n++) id = `${base}-${n}`;
+      ids.add(id);
       out.push(`<h${level} id="${id}">${html}</h${level}>`);
       i++;
       continue;
@@ -376,6 +384,8 @@ export function renderIndex(posts) {
     description: INDEX_DESCRIPTION,
     url: BLOG,
     publisher: PUBLISHER,
+    // Before blogPost: published_lists reads the page's first "dateModified".
+    ...(newest ? { dateModified: newest } : {}),
     blogPost: posts.map((p) => ({
       "@type": "BlogPosting",
       headline: p.title,
@@ -384,7 +394,6 @@ export function renderIndex(posts) {
       dateModified: p.updated,
     })),
   };
-  if (newest) blog.dateModified = newest;
   const list = posts.length
     ? `      <ul class="post-list">
 ${posts
@@ -421,6 +430,17 @@ ${posts
   });
 }
 
+// Feed readers get absolute src and href, resolved against the post's URL.
+export function absolutize(html, base) {
+  return html.replace(/(\s(?:src|href)=")([^"]*)"/g, (all, attr, value) => {
+    try {
+      return `${attr}${new URL(value.replace(/&amp;/g, "&"), base).href.replace(/&/g, "&amp;")}"`;
+    } catch {
+      return all;
+    }
+  });
+}
+
 function cdata(html) {
   return `<![CDATA[${html.replace(/]]>/g, "]]]]><![CDATA[>")}]]>`;
 }
@@ -435,7 +455,7 @@ export function renderRss(posts) {
       <pubDate>${rssDate(p.published)}</pubDate>
       <dc:creator>Fanzzzd</dc:creator>
       <description>${esc(p.description)}</description>
-      <content:encoded>${cdata(p.html)}</content:encoded>
+      <content:encoded>${cdata(absolutize(p.html, p.url))}</content:encoded>
     </item>`,
   );
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -460,18 +480,18 @@ export function updateSitemap(xml, posts) {
     .map((u) => `  <url>\n    <loc>${u.loc}</loc>\n    <lastmod>${u.lastmod}</lastmod>\n  </url>\n`)
     .join("");
   if (!kept.includes("</urlset>")) throw new Error("sitemap.xml has no </urlset>");
-  return kept.replace("</urlset>", `${urls}</urlset>`);
+  return kept.replace("</urlset>", () => `${urls}</urlset>`);
 }
 
 // Replaces the "## Blog" section of llms.txt, placed before "## Install". An empty blog has none.
 export function updateLlms(text, posts) {
-  const kept = text.replace(/## Blog\n[\s\S]*?(?=## )/, "");
+  const kept = text.replace(/^## Blog\n[\s\S]*?(?=^## )/m, "");
   if (!posts.length) return kept;
   const section = `## Blog\n\n- [Blog index](${BLOG}) and [RSS feed](${BLOG}rss.xml)\n${posts
     .map((p) => `- [${p.title}](${p.url}): ${p.description}`)
     .join("\n")}\n\n`;
   if (!kept.includes("\n## Install\n")) throw new Error("llms.txt has no ## Install section to put ## Blog before");
-  return kept.replace("\n## Install\n", `\n${section}## Install\n`);
+  return kept.replace("\n## Install\n", () => `\n${section}## Install\n`);
 }
 
 // Every file the blog owns under `pubDir`: path relative to it -> content, or null to delete.
@@ -523,8 +543,11 @@ function main(argv) {
     if (before === content) continue;
     stale.push(rel);
     if (check) continue;
-    if (content === null) rmSync(dirname(path), { recursive: true });
-    else {
+    if (content === null) {
+      // Only the generated page goes; the folder goes too once it is empty.
+      rmSync(path);
+      if (readdirSync(dirname(path)).length === 0) rmdirSync(dirname(path));
+    } else {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, content);
     }
