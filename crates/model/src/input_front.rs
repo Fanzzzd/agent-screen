@@ -322,9 +322,59 @@ where
     }
 }
 
+/// How the give-back of an app that came to the front ended, for the
+/// reminder that may show after it (`remind_after`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GiveBackEnd {
+    /// No give-back ran: there was no app before it, or the same app.
+    NotTried,
+    /// The decision kept the app in front.
+    Kept,
+    /// The front went back to the app before.
+    Returned,
+    /// The give-back stopped before the front came back. `user` says the
+    /// user brought the app forward meanwhile, as with a Dock click.
+    Stopped { user: bool },
+}
+
+/// Whether Peek may show for an app once its give-back ended as `end`,
+/// the app being in front then (`still_front`). An activation the agent's
+/// input caused shows no Peek over the user's work; the user's own switch
+/// to the app during the give-back, or an activation with no app to give
+/// back to, does.
+pub fn remind_after(end: GiveBackEnd, still_front: bool) -> bool {
+    still_front
+        && match end {
+            GiveBackEnd::NotTried | GiveBackEnd::Kept => true,
+            GiveBackEnd::Returned => false,
+            GiveBackEnd::Stopped { user } => user,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agents_give_back_shows_no_peek() {
+        assert!(!remind_after(GiveBackEnd::Returned, false));
+        assert!(!remind_after(GiveBackEnd::Returned, true));
+        assert!(!remind_after(GiveBackEnd::Stopped { user: false }, true));
+    }
+
+    #[test]
+    fn the_users_switch_during_a_give_back_shows_peek() {
+        assert!(remind_after(GiveBackEnd::Stopped { user: true }, true));
+        // The user moved on to a third app: nothing to point at.
+        assert!(!remind_after(GiveBackEnd::Stopped { user: true }, false));
+    }
+
+    #[test]
+    fn no_app_before_shows_peek() {
+        assert!(remind_after(GiveBackEnd::NotTried, true));
+        assert!(remind_after(GiveBackEnd::Kept, true));
+        assert!(!remind_after(GiveBackEnd::NotTried, false));
+    }
 
     const FINDER: i32 = 300;
     const STICKIES: i32 = 400;

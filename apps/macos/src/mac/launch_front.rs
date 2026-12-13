@@ -17,7 +17,9 @@
 //! the app they had in front (`meant`). The rules are in
 //! `agent_screen_model::launch_front` and `agent_screen_model::input_front`.
 
-use agent_screen_model::input_front::{self, AfterInput, Brought, FOCUS_SETTLES, Inputs, Taken};
+use agent_screen_model::input_front::{
+    self, AfterInput, Brought, FOCUS_SETTLES, GiveBackEnd, Inputs, Taken,
+};
 use agent_screen_model::launch_front::{self, ACTIVATE_AFTER, GIVE_BACK, Guards};
 use futures::channel::oneshot;
 use std::collections::HashSet;
@@ -35,8 +37,26 @@ static INPUTS: Mutex<Inputs<Instant, Arc<HashSet<u32>>>> = Mutex::new(Inputs::ne
 static TAKEN: Mutex<Taken<Instant>> = Mutex::new(Taken::new());
 
 /// The apps a give-back runs for now, so one activation's give-back isn't
-/// doubled by the next.
-static GIVING: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// doubled by the next, each with the reminders waiting for its end.
+static GIVING: Mutex<Vec<(i32, Vec<Kept>)>> = Mutex::new(Vec::new());
+
+/// A reminder that may show once the app's give-back ended.
+type Kept = oneshot::Sender<()>;
+
+/// Send `kept` once `pid`'s running give-back ends, or decide now when none
+/// runs: no give-back then means the app stays in front
+/// (`input_front::remind_after`).
+fn wait_for_give_back(pid: i32, kept: Kept) {
+    let mut giving = lock(&GIVING);
+    if let Some((_, waiting)) = giving.iter_mut().find(|(p, _)| *p == pid) {
+        waiting.push(kept);
+        return;
+    }
+    drop(giving);
+    if input_front::remind_after(GiveBackEnd::NotTried, super::input::is_front(pid)) {
+        kept.send(()).ok();
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -90,8 +110,8 @@ pub(crate) fn activated(pid: i32, bundle: Option<&str>, previous: Option<i32>) {
 /// input to `pid`, give the front back on a thread of its own as
 /// `input_front::give_back_after_input` says. The shell may show a reminder
 /// only if that decision leaves the app in front. A launch's guard or an
-/// existing give-back takes precedence and drops the sender. Never block
-/// the main thread on the window checks.
+/// existing give-back takes precedence: the reminder then waits for that
+/// give-back's end. Never block the main thread on the window checks.
 pub(crate) fn after_input(
     pid: i32,
     previous: Option<i32>,
@@ -100,13 +120,17 @@ pub(crate) fn after_input(
 ) -> Option<oneshot::Receiver<()>> {
     let (since, _) = last_input(pid, at)?;
     let (kept, decision) = oneshot::channel();
-    if lock(&GUARDS).since(pid, at).is_none() {
+    if lock(&GUARDS).since(pid, at).is_some() {
+        // The launch's give-back started first, from the activation's
+        // monitor: wait for its end.
+        wait_for_give_back(pid, kept);
+    } else {
         start(
             pid,
             previous,
             Why::Input {
                 previous_agents,
-                kept,
+                kept: Some(kept),
             },
             since,
             at,
@@ -117,16 +141,27 @@ pub(crate) fn after_input(
 
 /// Give the front back from `pid`, which came to the front at `now` after
 /// `previous`, for `why`, from `since` on, on a thread of its own.
-fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant) {
+fn start(pid: i32, previous: Option<i32>, mut why: Why, since: Instant, now: Instant) {
+    let kept = match why {
+        Why::Input { ref mut kept, .. } => kept.take(),
+        _ => None,
+    };
     let Some(before) = previous.filter(|&p| p != pid) else {
+        if let Some(kept) = kept {
+            wait_for_give_back(pid, kept);
+        }
         return;
     };
     {
         let mut giving = lock(&GIVING);
-        if giving.contains(&pid) {
+        if giving.iter().any(|(p, _)| *p == pid) {
+            drop(giving);
+            if let Some(kept) = kept {
+                wait_for_give_back(pid, kept);
+            }
             return;
         }
-        giving.push(pid);
+        giving.push((pid, kept.into_iter().collect()));
     }
     // The user's keys from the input on went to `pid` only because it came
     // to the front: they can't reach it before that. The span opens now,
@@ -150,7 +185,7 @@ fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant
                 previous_agents, ..
             } => decide_input(pid, previous, *previous_agents, since, now),
         };
-        if let Some(to) = to {
+        let end = if let Some(to) = to {
             match why {
                 Why::Launch => log::info!(
                     "launch: pid {pid} made itself the front app during its launch; giving the front back to pid {to}"
@@ -164,19 +199,33 @@ fn start(pid: i32, previous: Option<i32>, why: Why, since: Instant, now: Instant
                     now.elapsed().as_millis()
                 ),
             }
-            give_back(pid, to, since);
+            let end = if give_back(pid, to, since) {
+                GiveBackEnd::Returned
+            } else {
+                GiveBackEnd::Stopped {
+                    user: super::catch::user_brought_forward(pid, since),
+                }
+            };
             if input {
                 lock(&TAKEN).end(pid, Instant::now());
             }
-        } else if let Why::Input { kept, .. } = why {
+            end
+        } else {
             if input {
                 lock(&TAKEN).cancel(pid, since);
             }
-            if super::input::is_front(pid) {
+            GiveBackEnd::Kept
+        };
+        let waiting = {
+            let mut giving = lock(&GIVING);
+            let at = giving.iter().position(|(p, _)| *p == pid);
+            at.map(|at| giving.swap_remove(at).1).unwrap_or_default()
+        };
+        if input_front::remind_after(end, super::input::is_front(pid)) {
+            for kept in waiting {
                 kept.send(()).ok();
             }
         }
-        lock(&GIVING).retain(|&p| p != pid);
     });
 }
 
@@ -190,7 +239,8 @@ enum Why {
     /// before it being an agent's app or not.
     Input {
         previous_agents: bool,
-        kept: oneshot::Sender<()>,
+        /// Taken into `GIVING` when the give-back starts.
+        kept: Option<Kept>,
     },
 }
 
