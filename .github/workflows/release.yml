@@ -86,6 +86,9 @@ jobs:
   build:
     permissions:
       contents: write
+      # Build provenance for the DMG.
+      id-token: write
+      attestations: write
     needs: decide
     if: needs.decide.outputs.release == 'true'
     runs-on: macos-26
@@ -178,6 +181,15 @@ jobs:
           # Installed apps find updates through it.
           test -s target/appcast.xml
 
+      # A signed statement that this workflow built the DMG, which
+      # `gh attestation verify AgentScreen-<version>.dmg -R Fanzzzd/agent-screen`
+      # checks. Dry runs publish nothing, so they attest nothing.
+      - name: Attest the DMG's build provenance
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: target/AgentScreen-*.dmg
+
       - name: Keep the DMG and cask
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -266,6 +278,20 @@ jobs:
           want="$(awk -F'"' '/sha256/ { print $2 }' target/agent-screen.rb)"
           got="$(sha256sum "$RUNNER_TEMP/check/AgentScreen-$VERSION.dmg" | cut -d' ' -f1)"
           [[ "$want" == "$got" ]] || { echo "::error::downloaded DMG is $got, cask says $want"; exit 1; }
+          # A checksum beside the DMG, of the DMG on GitHub, for
+          # `shasum -a 256 -c AgentScreen-<version>.dmg.sha256`.
+          # Uploaded once: --clobber deletes before it uploads, so a failed
+          # rerun would lose a good file.
+          sum="AgentScreen-$VERSION.dmg.sha256"
+          printf '%s  %s\n' "$got" "AgentScreen-$VERSION.dmg" > "$RUNNER_TEMP/$sum"
+          if gh release view "v$VERSION" --json assets --jq '.assets[].name' | grep -qxF "$sum"; then
+            mkdir -p "$RUNNER_TEMP/sum"
+            gh release download "v$VERSION" --pattern "$sum" --dir "$RUNNER_TEMP/sum" --clobber
+            cmp -s "$RUNNER_TEMP/$sum" "$RUNNER_TEMP/sum/$sum" \
+              || { echo "::error::$sum on v$VERSION does not match the released DMG ($got)"; exit 1; }
+          else
+            gh release upload "v$VERSION" "$RUNNER_TEMP/$sum"
+          fi
 
       - name: Point the tap at it
         env:
@@ -428,6 +454,8 @@ jobs:
 
   # Updates apps/website's pinned /download DMG version only after the release
   # assets and Homebrew tap are live, so /download never redirects to a 404.
+  # The same commit dates the home page in sitemap.xml and sets server.json's
+  # version for the MCP Registry.
   # Pushing with RELEASE_DEPLOY_KEY triggers website.yml to deploy the update;
   # release-decision.sh skips this commit because v<version> is already tagged.
   sync-website:
@@ -449,22 +477,35 @@ jobs:
           ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
       - name: Update website download version and push to main
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          today="$(date -u +%Y-%m-%d)"
+          # The release's own date (UTC), so a late or repeated sync dates
+          # the sitemap and llms*.txt by the release, not by this run.
+          published="$(gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" --json publishedAt --jq .publishedAt)"
+          released="${published:0:10}"
+          [[ "$released" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::v$VERSION has no publish date ($published)"; exit 1; }
           for attempt in 1 2 3 4 5; do
             git fetch origin main
             git reset --hard origin/main
-            node apps/website/scripts/set-release-version.mjs "$VERSION" "$today"
+            # A rerun of an older release must not move the site, the
+            # sitemap or server.json back from a newer one.
+            pinned="$(awk -F'"' '/^const LATEST = / { print $2; exit }' apps/website/src/index.js)"
+            if [[ "$pinned" != "$VERSION" && "$(printf '%s\n%s\n' "$pinned" "$VERSION" | sort -V | tail -n 1)" == "$pinned" ]]; then
+              echo "The website already points at v$pinned, newer than v$VERSION; leaving it."
+              exit 0
+            fi
+            node apps/website/scripts/set-release-version.mjs "$VERSION" "$released"
             node apps/website/scripts/version-media.mjs --check
-            if git diff --quiet apps/website; then
+            if git diff --quiet apps/website server.json; then
               echo "Website already points at v$VERSION."
               exit 0
             fi
-            git add apps/website/src/index.js apps/website/public/index.html apps/website/public/llms.txt apps/website/public/llms-full.txt
+            git add apps/website/src/index.js apps/website/public/index.html apps/website/public/llms.txt apps/website/public/llms-full.txt \
+              apps/website/public/sitemap.xml server.json
             git commit -m "chore(website): update download to v$VERSION"
             if git push origin HEAD:main; then
               echo "Pushed website version bump for v$VERSION; website.yml will deploy it."
@@ -475,3 +516,75 @@ jobs:
           done
           echo "::error::Could not push website version update for v$VERSION after 5 attempts"
           exit 1
+
+  # Lists the release in the official MCP Registry
+  # (registry.modelcontextprotocol.io) under io.github.Fanzzzd/agent-screen,
+  # signing in with this run's GitHub OIDC token, so it needs no secret. The
+  # release is out by now: a failure here warns and leaves the run green.
+  publish-mcp-registry:
+    permissions:
+      contents: read
+      id-token: write
+    needs: [build, sync-website]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    runs-on: ubuntu-latest
+    # Steps time out first, so the report step still runs; past that, a
+    # hung job still leaves the run green.
+    timeout-minutes: 15
+    continue-on-error: true
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.27
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      # Every step may fail without failing the release; the last one
+      # reports it. The checkout is the release's tag, so a later main
+      # never lends its metadata to this version; its server.json gets the
+      # version below.
+      - id: checkout
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: refs/tags/v${{ needs.build.outputs.version }}
+      - id: cosign
+        if: steps.checkout.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Publish server.json to the MCP Registry
+        id: publish
+        if: steps.checkout.outcome == 'success' && steps.cosign.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          # prepare-release doesn't bump server.json; sync-website does
+          # that on main after the tag. A tag without server.json fails
+          # here and is reported below.
+          jq --arg v "$VERSION" '.version = $v' server.json > "$RUNNER_TEMP/server.json"
+          mv "$RUNNER_TEMP/server.json" server.json
+          # The registry refuses a version twice.
+          name="$(jq -r .name server.json)"
+          if curl -fsS --max-time 30 "https://registry.modelcontextprotocol.io/v0/servers/${name//\//%2F}/versions/$VERSION" > /dev/null 2>&1; then
+            echo "The MCP Registry already lists $name $VERSION."
+            exit 0
+          fi
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl -fsSL --max-time 120 -o "$RUNNER_TEMP/$archive" "$base_url/$archive"
+          curl -fsSL --max-time 60 -o "$RUNNER_TEMP/$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$RUNNER_TEMP/$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$RUNNER_TEMP/$archive"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" mcp-publisher
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish
+      - name: Report a failed MCP Registry publish
+        if: steps.checkout.outcome != 'success' || steps.cosign.outcome != 'success' || steps.publish.outcome != 'success'
+        run: |
+          msg="v$VERSION is released, but the MCP Registry did not take server.json. Run publish-mcp-registry again, or publish by hand with mcp-publisher (docs/DEVELOPMENT.md, Release)."
+          echo "::warning::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
