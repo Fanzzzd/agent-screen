@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, rmdirSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { TAG_OR_SITE_URL, versionUrls } from "./version-media.mjs";
+import { mapSrcset, rewriteAttributes, versionUrls } from "./version-media.mjs";
 
 const SITE = "https://agentscreen.app";
 const BLOG = `${SITE}/blog/`;
@@ -250,7 +250,9 @@ export function loadPosts(srcDir) {
       html: ext === "md" ? markdownToHtml(body, file) : body.trim(),
     });
   }
-  return posts.sort((a, b) => b.published.localeCompare(a.published) || a.slug.localeCompare(b.slug));
+  // Plain code-unit order, so every machine's locale sorts the same.
+  const order = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  return posts.sort((a, b) => order(b.published, a.published) || order(a.slug, b.slug));
 }
 
 function jsonLd(graph) {
@@ -465,20 +467,32 @@ ${posts
 }
 
 // Feed readers get absolute src and href, resolved against the post's URL.
+export function decodeEntities(text) {
+  const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (all, ref) => {
+    if (ref[0] === "#") {
+      const code = ref[1].toLowerCase() === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : all;
+    }
+    return named[ref.toLowerCase()] ?? all;
+  });
+}
+
+// Feed readers get absolute src, href, poster and srcset URLs, resolved against the post's URL.
+// Only real attributes change: alt text and escaped code stay as written.
 export function absolutize(html, base) {
-  // Only real tags: a code example is escaped text and stays as written.
-  return html.replace(TAG_OR_SITE_URL, (tag) =>
-    !tag.startsWith("<")
-      ? tag
-      : tag.replace(/(\s(?:src|href|poster)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi, (all, attr, double, single, bare) => {
-          const value = (double ?? single ?? bare).replace(/&amp;/g, "&");
-          try {
-            return `${attr}"${esc(new URL(value, base).href)}"`;
-          } catch {
-            return all;
-          }
-        }),
-  );
+  const resolve = (raw) => {
+    try {
+      return esc(new URL(decodeEntities(raw).trim(), base).href);
+    } catch {
+      return raw;
+    }
+  };
+  return rewriteAttributes(html, (name, value) => {
+    if (/^(src|href|poster)$/i.test(name)) return resolve(value);
+    if (/^srcset$/i.test(name)) return mapSrcset(value, resolve);
+    return null;
+  });
 }
 
 function cdata(html) {

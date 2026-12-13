@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  absolutize,
   build,
   inline,
   loadPosts,
@@ -319,15 +320,55 @@ test("a second build of tricky posts changes nothing, and the feed parses", () =
   assert.equal(run("--check").status, 0, String(run("--check").stderr));
 });
 
-test("versionUrls versions this site's assets in tags and JSON-LD, and nothing in text", () => {
-  const html =
-    '<img srcset="/media/a.webp 1x, /media/b.webp 2x" src=/media/c.webp alt="a > b" data-x="/og.png?v=old">' +
-    "<code>&lt;link href=&quot;/styles.css&quot;&gt; url=&#39;/media/e.png&#39;</code>" +
-    '<a href="https://e.com/media/p.png">x</a> "image": "https://agentscreen.app/og.png"';
+test("versionUrls versions this site's assets in attributes, srcset and JSON-LD, and nothing else", () => {
+  const html = [
+    '<img srcset=" /media/a.webp 1x, https://agentscreen.app/media/b.webp?v=old 2x" src=/media/c.webp alt="a > b /og.png" data-x=\'/og.png?v=old\'>',
+    "<code>&lt;link href=&quot;/styles.css&quot;&gt; url=&#39;/media/e.png&#39;</code>",
+    '<a href="https://e.com/media/p.png">x</a> <a href="https://e.com/redirect?target=/og.png">r</a>',
+    '<meta content="/og.png?crop=10,20,30,40"> <link href="/styles.css.map">',
+    '<script type="application/ld+json">{"image": "https://agentscreen.app/og.png?v=old"}</script> "https://agentscreen.app/og.png"',
+  ].join("\n");
   assert.equal(
     versionUrls(html, () => "H"),
-    '<img srcset="/media/a.webp?v=H 1x, /media/b.webp?v=H 2x" src=/media/c.webp?v=H alt="a > b" data-x="/og.png?v=H">' +
-      "<code>&lt;link href=&quot;/styles.css&quot;&gt; url=&#39;/media/e.png&#39;</code>" +
-      '<a href="https://e.com/media/p.png">x</a> "image": "https://agentscreen.app/og.png?v=H"',
+    [
+      '<img srcset=" /media/a.webp?v=H 1x, https://agentscreen.app/media/b.webp?v=H 2x" src="/media/c.webp?v=H" alt="a > b /og.png" data-x="/og.png?v=H">',
+      "<code>&lt;link href=&quot;/styles.css&quot;&gt; url=&#39;/media/e.png&#39;</code>",
+      '<a href="https://e.com/media/p.png">x</a> <a href="https://e.com/redirect?target=/og.png">r</a>',
+      '<meta content="/og.png?crop=10,20,30,40&v=H"> <link href="/styles.css.map">',
+      '<script type="application/ld+json">{"image": "https://agentscreen.app/og.png?v=H"}</script> "https://agentscreen.app/og.png"',
+    ].join("\n"),
   );
+  // Pages already versioned stay byte for byte.
+  const once = versionUrls(html, () => "H");
+  assert.equal(versionUrls(once, () => "H"), once);
+});
+
+test("absolutize resolves real URL attributes only, decoding entities once", () => {
+  const base = "https://agentscreen.app/blog/p/";
+  assert.equal(
+    absolutize(
+      '<img src="/og.png" alt="Example with href=/start" srcset="a.webp 1x, /b.webp 2x"> <a href="https://example.org/O&#39;Brien">r</a> <a href=\'guide/\'>g</a> <code>&lt;a href=&quot;/x&quot;&gt;</code>',
+      base,
+    ),
+    '<img src="https://agentscreen.app/og.png" alt="Example with href=/start" srcset="https://agentscreen.app/blog/p/a.webp 1x, https://agentscreen.app/b.webp 2x"> ' +
+      '<a href="https://example.org/O&#39;Brien">r</a> <a href="https://agentscreen.app/blog/p/guide/">g</a> <code>&lt;a href=&quot;/x&quot;&gt;</code>',
+  );
+  assert.equal(
+    inline("![Example with href=/start](/og.png) [read](https://example.org/O'Brien)"),
+    '<img src="/og.png" alt="Example with href=/start" loading="lazy" decoding="async"> <a href="https://example.org/O&#39;Brien">read</a>',
+  );
+});
+
+test("same-day posts sort by slug the same way in every locale", () => {
+  const src = mkdtempSync(join(tmpdir(), "blog-sort-"));
+  for (const slug of ["codex", "chrome", "b2"]) {
+    writeFileSync(join(src, `${slug}.md`), `---\ntitle: ${slug}\ndescription: d\npublished: 2026-04-01\n---\nx\n`);
+  }
+  assert.deepEqual(loadPosts(src).map((p) => p.slug), ["b2", "chrome", "codex"]);
+  const czech = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", `import { loadPosts } from ${JSON.stringify(SCRIPT)}; console.log(loadPosts(${JSON.stringify(src)}).map((p) => p.slug).join())`],
+    { env: { ...process.env, LANG: "cs_CZ.UTF-8", LC_ALL: "cs_CZ.UTF-8" } },
+  );
+  assert.equal(String(czech.stdout).trim(), "b2,chrome,codex");
 });
