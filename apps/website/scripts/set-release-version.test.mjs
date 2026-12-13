@@ -63,13 +63,14 @@ test("updateServerJson sets the top-level version only", () => {
   assert.equal(updateServerJson(updateServerJson(input, "0.1.53"), "0.1.53"), updateServerJson(input, "0.1.53"));
 });
 
-test("applyReleaseVersion writes nothing when one file fails to match", async () => {
-  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import("node:fs");
+test("applyReleaseVersion writes nothing when one file fails to match", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { pathToFileURL } = await import("node:url");
   const { applyReleaseVersion } = await import("./set-release-version.mjs");
   const root = mkdtempSync(join(tmpdir(), "relver-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const site = join(root, "apps", "website");
   mkdirSync(join(site, "src"), { recursive: true });
   mkdirSync(join(site, "public"), { recursive: true });

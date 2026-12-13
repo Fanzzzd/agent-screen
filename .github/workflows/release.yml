@@ -280,8 +280,18 @@ jobs:
           [[ "$want" == "$got" ]] || { echo "::error::downloaded DMG is $got, cask says $want"; exit 1; }
           # A checksum beside the DMG, of the DMG on GitHub, for
           # `shasum -a 256 -c AgentScreen-<version>.dmg.sha256`.
-          printf '%s  %s\n' "$got" "AgentScreen-$VERSION.dmg" > "$RUNNER_TEMP/AgentScreen-$VERSION.dmg.sha256"
-          gh release upload "v$VERSION" "$RUNNER_TEMP/AgentScreen-$VERSION.dmg.sha256" --clobber
+          # Uploaded once: --clobber deletes before it uploads, so a failed
+          # rerun would lose a good file.
+          sum="AgentScreen-$VERSION.dmg.sha256"
+          printf '%s  %s\n' "$got" "AgentScreen-$VERSION.dmg" > "$RUNNER_TEMP/$sum"
+          if gh release view "v$VERSION" --json assets --jq '.assets[].name' | grep -qxF "$sum"; then
+            mkdir -p "$RUNNER_TEMP/sum"
+            gh release download "v$VERSION" --pattern "$sum" --dir "$RUNNER_TEMP/sum" --clobber
+            cmp -s "$RUNNER_TEMP/$sum" "$RUNNER_TEMP/sum/$sum" \
+              || { echo "::error::$sum on v$VERSION does not match the released DMG ($got)"; exit 1; }
+          else
+            gh release upload "v$VERSION" "$RUNNER_TEMP/$sum"
+          fi
 
       - name: Point the tap at it
         env:
