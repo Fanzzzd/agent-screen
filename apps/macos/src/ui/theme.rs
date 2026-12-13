@@ -331,6 +331,7 @@ pub(crate) fn paint_corners(window: &mut Window, bounds: Bounds<Pixels>, r: f32,
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in theme tests")]
 mod tests {
     use super::*;
 

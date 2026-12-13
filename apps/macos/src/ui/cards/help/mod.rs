@@ -16,6 +16,10 @@
 
 mod answers;
 mod body;
+#[expect(
+    clippy::semicolon_if_nothing_returned,
+    reason = "ui/cards/help/phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 mod phone;
 pub(crate) mod queue;
 

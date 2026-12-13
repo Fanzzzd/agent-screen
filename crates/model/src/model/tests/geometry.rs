@@ -1,3 +1,5 @@
+#![expect(clippy::float_cmp, reason = "exact float equality in geometry tests")]
+
 use super::*;
 
 #[test]

@@ -1,5 +1,7 @@
 //! Unit tests for Peek's card sizing.
 
+#![expect(clippy::float_cmp, reason = "exact float equality in layout tests")]
+
 use super::*;
 
 #[test]

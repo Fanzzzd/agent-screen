@@ -269,6 +269,7 @@ pub enum Budget {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in budget tests")]
 mod tests {
     use super::*;
 

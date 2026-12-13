@@ -5,6 +5,12 @@ mod autonomy;
 mod handover;
 pub(crate) mod hooks;
 mod lifecycle;
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::needless_pass_by_value,
+    unreachable_pub,
+    reason = "core/phones.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 mod phones;
 mod repark;
 mod spares;

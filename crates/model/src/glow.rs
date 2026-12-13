@@ -322,6 +322,7 @@ impl ArmedLead {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in glow scale tests")]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};

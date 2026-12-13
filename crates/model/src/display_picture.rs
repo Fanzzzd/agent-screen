@@ -69,6 +69,7 @@ pub fn file_name(name: &str, width: u32, height: u32, lang: &str) -> String {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in fit tests")]
 mod tests {
     use super::*;
 

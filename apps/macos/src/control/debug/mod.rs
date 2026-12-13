@@ -29,6 +29,11 @@ macro_rules! required {
 }
 
 mod inspection;
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "control/debug/phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 mod phone;
 mod surfaces;
 mod windows_debug;

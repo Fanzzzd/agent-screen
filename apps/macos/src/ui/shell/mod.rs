@@ -17,6 +17,17 @@ mod input_queue;
 mod menus;
 mod peek;
 mod peek_state;
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::needless_pass_by_value,
+    clippy::redundant_closure_for_method_calls,
+    clippy::semicolon_if_nothing_returned,
+    clippy::unused_self,
+    clippy::use_self,
+    unreachable_pub,
+    unused_qualifications,
+    reason = "ui/shell/phone/ is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 mod phone;
 mod regather;
 mod requests;

@@ -634,6 +634,7 @@ mod peek_activation_tests {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in cache tests")]
 mod menu_bar_cache_tests {
     use super::*;
     use std::cell::Cell;

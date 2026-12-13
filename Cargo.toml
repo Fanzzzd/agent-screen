@@ -22,10 +22,26 @@ opt-level = 2
 # zed-industries/zed, plus stricter anti-slop and async-safety guardrails).
 [workspace.lints.rust]
 non_ascii_idents = "deny"
+unreachable_pub = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# uv's pedantic allows (high noise, low signal)
+if_not_else = "allow"
+implicit_hasher = "allow"
+map_unwrap_or = "allow"
+match_same_arms = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+unnecessary_debug_formatting = "allow"
+used_underscore_binding = "allow"
 
 # Zed's strict correctness & performance baseline
 dbg_macro = "deny"
@@ -35,19 +51,31 @@ disallowed_types = "deny"
 redundant_clone = "deny"
 todo = "deny"
 
-# uv's restriction baseline
+# uv's restriction & nursery baseline
+cognitive_complexity = "deny"
 empty_drop = "deny"
 empty_structs_with_brackets = "deny"
+exit = "deny"
 get_unwrap = "deny"
+ignore_without_reason = "deny"
+let_underscore_must_use = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
 rc_buffer = "deny"
 rc_mutex = "deny"
 rest_pat_in_fully_bound_structs = "deny"
+too_many_lines = "deny"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+use_self = "deny"
 
-# Stricter anti-slop, async-safety, and crash-prevention guardrails
+# Stricter anti-slop, async-safety, slow-path, and crash-prevention guardrails
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 await_holding_lock = "deny"
 cloned_instead_of_copied = "deny"
+collection_is_never_read = "deny"
+debug_assert_with_mut_call = "deny"
 duration_suboptimal_units = "deny"
 explicit_iter_loop = "deny"
 flat_map_option = "deny"
@@ -57,6 +85,7 @@ inconsistent_struct_constructor = "deny"
 inefficient_to_string = "deny"
 invalid_upcast_comparisons = "deny"
 large_futures = "deny"
+large_types_passed_by_value = "deny"
 let_underscore_future = "deny"
 lossy_float_literal = "deny"
 macro_use_imports = "deny"
@@ -65,9 +94,12 @@ manual_is_variant_and = "deny"
 manual_midpoint = "deny"
 mut_mut = "deny"
 mutex_atomic = "deny"
+mutex_integer = "deny"
 needless_bitwise_bool = "deny"
+needless_collect = "deny"
 needless_for_each = "deny"
 negative_feature_names = "deny"
+or_fun_call = "deny"
 panic = "deny"
 stable_sort_primitive = "deny"
 unchecked_time_subtraction = "deny"

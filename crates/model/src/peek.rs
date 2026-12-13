@@ -319,6 +319,10 @@ impl Row {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact float equality in peek layout tests"
+)]
 mod tests {
     use super::*;
 

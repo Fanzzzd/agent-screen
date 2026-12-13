@@ -228,6 +228,7 @@ mod launch_tests {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in geometry tests")]
 mod frame_request_tests {
     use super::*;
 

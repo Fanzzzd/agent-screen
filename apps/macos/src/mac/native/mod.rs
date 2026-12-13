@@ -43,7 +43,6 @@ use futures::channel::mpsc::UnboundedSender;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-#[cfg(debug_assertions)]
 use objc2_app_kit::NSApplication;
 use objc2_foundation::NSString;
 use std::cell::{Cell, RefCell};

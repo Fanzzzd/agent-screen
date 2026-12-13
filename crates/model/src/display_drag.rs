@@ -370,6 +370,7 @@ impl Draft {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in layout tests")]
 mod tests {
     use super::*;
 

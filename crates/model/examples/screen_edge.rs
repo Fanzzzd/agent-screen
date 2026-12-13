@@ -4,7 +4,7 @@
 //! `cargo run -p agent-screen-model --example screen_edge -- WIDTH HEIGHT
 //! SCALE PANEL_WIDTH PANEL_HEIGHT [NOTCH_LEFT NOTCH_RIGHT NOTCH_DEPTH]`
 //!
-//! Sizes in points, SCALE in panel pixels per point; the notch as NSScreen
+//! Sizes in points, SCALE in panel pixels per point; the notch as `NSScreen`
 //! reports it: where the top-left area ends and the top-right one starts.
 //! With SCALE 1 and the panel's size, the path is in panel pixels.
 
@@ -40,24 +40,29 @@ fn main() -> ExitCode {
         reason = "CLI panel dimensions are positive whole pixels"
     )]
     let panel = (panel_width as u32, panel_height as u32);
-    let o = outline(Screen {
+    let path = outline(Screen {
         width,
         height,
         scale,
         bezel: Bezel::of_builtin(panel, notch.is_some()),
         notch,
     });
-    let mut d = format!("M {} {}", o.start.0, o.start.1);
-    for s in &o.segments {
-        match *s {
+    let mut svg_path = format!("M {} {}", path.start.0, path.start.1);
+    for seg in &path.segments {
+        match *seg {
             Segment::Line((x, y)) => {
-                let _ = write!(d, " L {x} {y}").ok();
+                let _ = write!(svg_path, " L {x} {y}").ok();
             }
-            Segment::Curve(a, b, p) => {
-                let _ = write!(d, " C {} {} {} {} {} {}", a.0, a.1, b.0, b.1, p.0, p.1).ok();
+            Segment::Curve(c1, c2, end) => {
+                let _ = write!(
+                    svg_path,
+                    " C {} {} {} {} {} {}",
+                    c1.0, c1.1, c2.0, c2.1, end.0, end.1
+                )
+                .ok();
             }
         }
     }
-    let _ = writeln!(std::io::stdout(), "{d} Z").ok();
+    let _ = writeln!(std::io::stdout(), "{svg_path} Z").ok();
     ExitCode::SUCCESS
 }

@@ -5,7 +5,6 @@ use crate::control::server::cast;
 #[cfg(debug_assertions)]
 use crate::mac::cg;
 use crate::mac::windows;
-#[cfg(debug_assertions)]
 use agent_screen_model::request::Kind;
 use std::time::Duration;
 

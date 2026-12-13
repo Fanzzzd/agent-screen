@@ -440,6 +440,7 @@ pub fn pointer_event(
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in playback tests")]
 mod tests {
     use super::*;
 

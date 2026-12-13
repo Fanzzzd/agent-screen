@@ -33,6 +33,7 @@ mod click_diagnostics_tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "exact float equality in geometry test")]
     fn a_caret_on_the_display_lands_on_its_image() {
         // A 1280x900 display shown at half size, 20 pt in and 60 pt down.
         let display = Rect::new(4288.0, -2340.0, 1280.0, 900.0);

@@ -36,6 +36,7 @@ pub fn wheel_chunks(delta: (f64, f64)) -> Vec<(f64, f64)> {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in scroll sum tests")]
 mod tests {
     use super::*;
 
