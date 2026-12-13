@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn SSFrontPid() -> i32;
     fn SSMakeSelfFront(window: u32) -> bool;
     fn SSSetFrontProcess(pid: i32, window: u32) -> bool;
+    fn SSMakeKeyWindow(pid: i32, window: u32) -> bool;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -332,6 +333,15 @@ pub fn give_front_if(pid: i32, window: u32, allowed: impl FnOnce() -> bool) -> b
         return false;
     }
     unsafe { SSSetFrontProcess(pid, window) }
+}
+
+/// Make `window` app `pid`'s key window, as a click on it would, without
+/// a click: a give-back of the front after another app activated itself
+/// leaves the app front with no key window (`SSMakeKeyWindow`).
+pub(crate) fn make_key_window(pid: i32, window: u32) -> bool {
+    // SAFETY: plain integers in; the native side checks SkyLight's
+    // symbols and the process before posting.
+    unsafe { SSMakeKeyWindow(pid, window) }
 }
 
 pub fn is_front(pid: i32) -> bool {

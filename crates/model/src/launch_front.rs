@@ -21,6 +21,19 @@ pub const GIVE_BACK: Duration = Duration::from_millis(1_000);
 /// user's app, as an Electron app that ignores the first request needs.
 pub const ACTIVATE_AFTER: Duration = Duration::from_millis(200);
 
+/// The window a give-back of the front to `to` makes key once it took
+/// hold, the window server's front process being `front`: the window `to`
+/// named as focused before (`window`). Making `to` the front process with
+/// that window isn't enough after another app activated itself: Cursor
+/// came back as the active app with no key window, and every key the
+/// user typed went nowhere until they clicked (the 10-agent benchmark,
+/// round r28, after Finder's Command-N, Go to Folder and Find). None
+/// while another app is in front, as the user's own switch stands, or
+/// when `to` named no window.
+pub fn key_window_after_give_back(front: i32, to: i32, window: Option<u32>) -> Option<u32> {
+    window.filter(|_| front == to)
+}
+
 /// The launches of running apps now guarded, one entry per launch: its
 /// app, when it began, and when it ended, while it lasts and `TAIL` after.
 #[derive(Clone, Debug)]
@@ -427,5 +440,25 @@ mod tests {
             panel_give_back_to(Some(OWN), PANEL, OWN, ms(1_000), None, false, ms(1_100)),
             None
         );
+    }
+
+    /// Round r28: Finder made itself the front app after an agent's
+    /// Command-N; the front went back to Cursor, whose window stayed
+    /// without key focus until the user clicked.
+    #[test]
+    fn a_give_back_makes_the_users_window_key_once_their_app_is_in_front() {
+        assert_eq!(key_window_after_give_back(CURSOR, CURSOR, Some(7)), Some(7));
+    }
+
+    #[test]
+    fn a_give_back_makes_no_window_key_while_another_app_is_in_front() {
+        assert_eq!(key_window_after_give_back(FINDER, CURSOR, Some(7)), None);
+        assert_eq!(key_window_after_give_back(OWN, CURSOR, Some(7)), None);
+        assert_eq!(key_window_after_give_back(-1, CURSOR, Some(7)), None);
+    }
+
+    #[test]
+    fn a_give_back_without_the_users_window_makes_none_key() {
+        assert_eq!(key_window_after_give_back(CURSOR, CURSOR, None), None);
     }
 }

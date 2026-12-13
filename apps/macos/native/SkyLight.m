@@ -209,6 +209,28 @@ bool SSSetFrontProcess(pid_t pid, CGWindowID windowID) {
     return setFront(&psn, windowID, 0x200) == 0;
 }
 
+// Make `windowID` its process `pid`'s key window, as a click on it would:
+// a left mouse down and up record, located off every window, posted to the
+// process (yabai does the same after making a process front). After
+// another app activated itself, `SSSetFrontProcess` brings `pid` back as
+// the active app with no key window, and keys go nowhere.
+bool SSMakeKeyWindow(pid_t pid, CGWindowID windowID) {
+    SSResolve();
+    SSProcessSerialNumber psn = {0, 0};
+    if (SS.postEventRecordTo == NULL || SS.getProcessForPID == NULL || SS.getProcessForPID(pid, &psn) != 0) return false;
+    uint8_t record[0xF8];
+    memset(record, 0, sizeof(record));
+    record[0x04] = 0xF8;
+    record[0x3A] = 0x10;
+    memcpy(&record[0x3C], &windowID, sizeof(windowID));
+    memset(&record[0x20], 0xFF, 0x10);
+    record[0x08] = 0x01;
+    bool down = SS.postEventRecordTo(&psn, record) == 0;
+    record[0x08] = 0x02;
+    bool up = SS.postEventRecordTo(&psn, record) == 0;
+    return down && up;
+}
+
 // How many Spaces hold `windowID`, -1 if SkyLight can't say. A window the
 // app ordered out, as a closed main window it keeps, is on none; a window
 // on another Space is on one the user isn't looking at.
