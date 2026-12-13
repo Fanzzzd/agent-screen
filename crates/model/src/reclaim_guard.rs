@@ -1,4 +1,4 @@
-//! When ColorSync reclaim may run beside other Agent Screen instances
+//! When the `ColorSync` reclaim may run beside other Agent Screen instances
 //! (ADR 0009, #489).
 //!
 //! Reclaim keeps the identities in the machine's `identities` record. An
@@ -73,7 +73,7 @@ mod tests {
     use super::*;
 
     fn names(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| s.to_string()).collect()
+        items.iter().map(ToString::to_string).collect()
     }
 
     #[test]

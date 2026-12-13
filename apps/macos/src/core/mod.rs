@@ -315,9 +315,7 @@ impl Core {
                 .spawn(async move {
                     let helper = colorsync::helper();
                     let result = match helper {
-                        colorsync::Helper::Ready => {
-                            colorsync::reclaim(crate::control::server::listening())
-                        }
+                        colorsync::Helper::Ready => colorsync::reclaim(colorsync::listening()),
                         _ => Ok(colorsync::Report {
                             records: colorsync::count_records(),
                             ..Default::default()

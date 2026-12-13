@@ -296,6 +296,20 @@ pub fn reclaim(listening: bool) -> Result<Report, String> {
     })
 }
 
+/// Set once this process listens on its control socket.
+static LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process listens on its control socket, where other instances
+/// find it: reclaim leaves that socket out from now on.
+pub(crate) fn note_listening() {
+    LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process listens on its control socket.
+pub(crate) fn listening() -> bool {
+    LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Why reclaim skips this run: another instance's control socket in the
 /// state folder answers, or can't be probed (`model::reclaim_guard`).
 /// None when every other one is gone. `listening`: this process owns its
