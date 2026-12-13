@@ -10,6 +10,7 @@
 //! can't recognize stays, so the user reviews a report before it is sent.
 
 use serde_json::{Map, Value, json};
+use std::fmt::Write as _;
 
 mod filing;
 mod redactor;
@@ -271,10 +272,9 @@ impl Report {
     }
 }
 
-/// Redact the draft and fill the form's fields.
-pub fn prepare(draft: &Draft, facts: &Facts, redactor: &Redactor) -> Report {
-    let title = cap(&redactor.text(draft.title.trim()), MAX_TITLE);
-    let steps = draft
+/// The draft's numbered steps, redacted, one per line.
+fn redacted_steps(draft: &Draft, redactor: &Redactor) -> String {
+    draft
         .steps
         .iter()
         .enumerate()
@@ -296,13 +296,20 @@ pub fn prepare(draft: &Draft, facts: &Facts, redactor: &Redactor) -> Report {
                     Value::Object(redactor.arguments(arguments))
                 );
                 if let Some(result) = result {
-                    line.push_str(&format!(" → {}", cap(&redactor.text(result), 300)));
+                    write!(line, " → {}", cap(&redactor.text(result), 300))
+                        .expect("writing to a String cannot fail");
                 }
                 line
             }
         })
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+/// Redact the draft and fill the form's fields.
+pub fn prepare(draft: &Draft, facts: &Facts, redactor: &Redactor) -> Report {
+    let title = cap(&redactor.text(draft.title.trim()), MAX_TITLE);
+    let steps = redacted_steps(draft, redactor);
     let tool = draft
         .tool
         .as_deref()
@@ -311,11 +318,13 @@ pub fn prepare(draft: &Draft, facts: &Facts, redactor: &Redactor) -> Report {
     let error = draft.error.as_deref().map(|e| redactor.text(e));
     let mut actual = redactor.text(&draft.actual);
     if let Some(error) = &error {
-        actual.push_str(&format!(
+        write!(
+            actual,
             "\n\nError from `{}`:\n\n```text\n{}\n```",
             tool.as_deref().unwrap_or("Agent Screen"),
             cap(error, 600)
-        ));
+        )
+        .expect("writing to a String cannot fail");
     }
     let log: Vec<String> = facts
         .log
@@ -449,7 +458,7 @@ pub fn encode(s: &str) -> String {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            write!(out, "%{b:02X}").expect("writing to a String cannot fail");
         }
     }
     out
@@ -462,7 +471,7 @@ fn form_url_of(title: &str, fields: &[(&str, &str)]) -> String {
     );
     for (id, text) in fields {
         if !text.is_empty() {
-            url.push_str(&format!("&{id}={}", encode(text)));
+            write!(url, "&{id}={}", encode(text)).expect("writing to a String cannot fail");
         }
     }
     url
@@ -472,6 +481,7 @@ fn form_url_of(title: &str, fields: &[(&str, &str)]) -> String {
 /// loses its log lines first, then its diagnostics, then the end of its
 /// longest field; the URL says so.
 pub fn form_url(report: &Report) -> (String, bool) {
+    const CUT: &str = "(Shortened to fit GitHub's link. The agent has the full report.)";
     let mut fields: Vec<(&str, String)> = report
         .fields
         .iter()
@@ -485,7 +495,6 @@ pub fn form_url(report: &Report) -> (String, bool) {
     if url.len() <= MAX_URL {
         return (url, false);
     }
-    const CUT: &str = "(Shortened to fit GitHub's link. The agent has the full report.)";
     for id in ["logs", "diagnostics"] {
         if let Some(field) = fields.iter_mut().find(|(i, _)| *i == id) {
             field.1 = if id == "diagnostics" {

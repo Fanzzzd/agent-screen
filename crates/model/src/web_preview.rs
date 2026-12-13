@@ -180,8 +180,10 @@ pub fn preview_size(pixels: (u32, u32)) -> (u32, u32) {
     if width <= MAX_PREVIEW_WIDTH {
         return (width, height);
     }
-    let scaled_h = ((height as u64 * MAX_PREVIEW_WIDTH as u64 + (width as u64 / 2)) / width as u64)
-        .max(1) as u32;
+    let scaled_h = ((u64::from(height) * u64::from(MAX_PREVIEW_WIDTH) + (u64::from(width) / 2))
+        / u64::from(width))
+    .max(1);
+    let scaled_h = u32::try_from(scaled_h).unwrap_or(u32::MAX);
     (MAX_PREVIEW_WIDTH, scaled_h)
 }
 
@@ -271,8 +273,8 @@ mod tests {
 
     fn sample_bytes(seed: u8) -> [u8; 16] {
         let mut out = [0u8; 16];
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = seed.wrapping_mul(31).wrapping_add(i as u8);
+        for (i, b) in (0u8..).zip(out.iter_mut()) {
+            *b = seed.wrapping_mul(31).wrapping_add(i);
         }
         out
     }

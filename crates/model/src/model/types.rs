@@ -49,7 +49,7 @@ pub struct Owner {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EndReason {
-    /// The agent called end_display.
+    /// The agent called `end_display`.
     Finished,
     /// Its control connection closed.
     Disconnected,
@@ -59,7 +59,7 @@ pub enum EndReason {
 
 impl EndReason {
     /// Whether the display's Handovers go back to the user as it ends.
-    /// When the Agent Session stops, by end_display or a closed
+    /// When the Agent Session stops, by `end_display` or a closed
     /// connection, they go at once: the user's window must not wait on a
     /// Review Display they may never open, where the same session can't
     /// take it again either (#161). When the user closes the display, the
@@ -73,7 +73,7 @@ impl EndReason {
 /// it when the agent left no Disposition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Origin {
-    /// Opened by the Agent Session: through launch_app, or by an action in
+    /// Opened by the Agent Session: through `launch_app`, or by an action in
     /// one of its apps, such as New Document.
     Launched,
     /// An existing window the Agent Session placed.
@@ -87,10 +87,10 @@ pub enum Origin {
 impl Origin {
     pub fn as_str(self) -> &'static str {
         match self {
-            Origin::Launched => "launched",
-            Origin::Placed => "placed",
-            Origin::HandedOver => "handedOver",
-            Origin::Found => "found",
+            Self::Launched => "launched",
+            Self::Placed => "placed",
+            Self::HandedOver => "handedOver",
+            Self::Found => "found",
         }
     }
 }
@@ -104,16 +104,16 @@ pub enum Disposition {
 impl Disposition {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
-            "keep" => Some(Disposition::Keep),
-            "close" => Some(Disposition::Close),
+            "keep" => Some(Self::Keep),
+            "close" => Some(Self::Close),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Disposition::Keep => "keep",
-            Disposition::Close => "close",
+            Self::Keep => "keep",
+            Self::Close => "close",
         }
     }
 }
@@ -123,7 +123,7 @@ impl Disposition {
 pub struct Home {
     /// Global frame, top-left origin.
     pub frame: Rect,
-    /// The AeroSpace workspace, when AeroSpace manages the window.
+    /// The `AeroSpace` workspace, when `AeroSpace` manages the window.
     pub workspace: Option<String>,
     /// The user had it minimized to the Dock: it goes back there (#221).
     pub minimized: bool,
@@ -135,8 +135,8 @@ pub struct Home {
 impl Home {
     /// The home of a window brought out of the Dock, at `frame`, its frame
     /// there: back in the Dock, whatever Accessibility said of it before.
-    pub fn from_dock(frame: Rect) -> Home {
-        Home {
+    pub fn from_dock(frame: Rect) -> Self {
+        Self {
             frame,
             workspace: None,
             minimized: true,
@@ -146,8 +146,8 @@ impl Home {
 
     /// The macOS Space the window goes back to on its way home, once its
     /// frame is back: the one it came from, while that is still one of the
-    /// user's desktops (`user_spaces`). None for a window AeroSpace files in
-    /// a workspace, which AeroSpace places, and for one going back to the
+    /// user's desktops (`user_spaces`). None for a window `AeroSpace` files in
+    /// a workspace, which `AeroSpace` places, and for one going back to the
     /// Dock.
     pub fn space_to_restore(&self, user_spaces: &[u64]) -> Option<u64> {
         let space = self.space?;
@@ -213,7 +213,7 @@ pub struct Ticket {
     pub was_returned: bool,
 }
 
-/// A window place_window moved from one of a session's displays to
+/// A window `place_window` moved from one of a session's displays to
 /// another, with what `Displays::undo_move` puts back if it didn't arrive.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Moved {

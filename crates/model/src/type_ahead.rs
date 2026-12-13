@@ -1,5 +1,5 @@
-//! Pacing of type-ahead into a closed pop-up button (#219). AppKit's type
-//! select (CarbonCore's `UCTypeSelect`) and a Chromium select both end a
+//! Pacing of type-ahead into a closed pop-up button (#219). `AppKit`'s type
+//! select (`CarbonCore`'s `UCTypeSelect`) and a Chromium select both end a
 //! search about a second after its last key, measured between the keys'
 //! event times, and Agent Screen stamps each key as it goes out. Between
 //! two keys the app gets a moment to take the last one (the settle), then

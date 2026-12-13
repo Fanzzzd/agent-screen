@@ -25,7 +25,7 @@ fn link_entry(edge: i64, dev1: &str, disp1: &str, dev2: &str, disp2: &str) -> Pl
 fn node(id: u8, kind: i64, parents: &[u8], entries: Vec<Plist>) -> Plist {
     let mut items = vec![digest(id), Plist::Int(786_000_000_000), Plist::Int(kind)];
     items.extend(parents.iter().map(|&p| digest(p)));
-    items.push(Plist::Int(entries.len() as i64));
+    items.push(Plist::Int(i64::try_from(entries.len()).unwrap()));
     items.extend(entries);
     Plist::Array(items)
 }
@@ -224,7 +224,7 @@ fn a_link_on_the_built_in_display_is_on_user() {
     // Once this Mac has a unique (non-built-in) user display, the side
     // is proven and Auto parks away from it.
     let mut with_ext = developer();
-    with_ext.displays.push(crate::inventory::Online {
+    with_ext.displays.push(Online {
         id: 2,
         uuid: uuid(2),
         name: "Studio Display".into(),

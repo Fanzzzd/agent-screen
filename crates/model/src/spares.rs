@@ -1,16 +1,20 @@
-//! Which spare displays to reuse, keep or retire so WindowServer unit numbers
+//! Which spare displays to reuse, keep or retire so `WindowServer` unit numbers
 //! stay contiguous from the bottom up.
 //!
-//! WindowServer assigns a new `CGVirtualDisplay` the unit number
+//! `WindowServer` assigns a new `CGVirtualDisplay` the unit number
 //! `base + active_virtual_count` rather than filling a gap below an online
 //! virtual display. Releasing a spare with unit 8 while unit 9 stays online
 //! makes every later display creation collide with unit 9 ("unit twin"),
-//! forcing a throwaway filler display and extra WindowServer reconfigurations.
+//! forcing a throwaway filler display and extra `WindowServer` reconfigurations.
 
 use crate::model::Rect;
 
 /// Facts about one spare display, gathered on the caller's side.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts gathered about one spare display"
+)]
 pub struct SpareInfo {
     pub size: (f64, f64),
     pub unit: Option<u32>,
@@ -111,7 +115,7 @@ pub fn retire_instead(
 /// back to the user's screen.
 ///
 /// - Any spare that still holds an unrecorded/stray window (`has_windows`)
-///   releases so WindowServer moves the stuck window onto the user's screen
+///   releases so `WindowServer` moves the stuck window onto the user's screen
 ///   instead of hiding it on an invisible spare forever.
 /// - `physically_covered` spares (covered by another live display's recorded
 ///   window) stay in the pool rather than releasing onto the user's screen or

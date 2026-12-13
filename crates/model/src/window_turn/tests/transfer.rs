@@ -234,7 +234,7 @@ fn ending_destination_during_inflight_visit_keeps_window_on_turn() {
     // Once `turn_moved_if` commits the landed visit onto ended display 8,
     // `turn_next` immediately schedules its return back to display 7.
     d.finish_transfer(&moved);
-    let _ = d.end(8, crate::model::EndReason::Finished);
+    let _ = d.end(8, EndReason::Finished);
     d.turns.display_ended(8);
     assert!(d.turn_moved_if(
         w,
@@ -289,7 +289,7 @@ fn ending_destination_during_inflight_short_visit_preserves_return_priority() {
     // the transfer is settling (removing 8 from `slot.waiters`).
     let moved = d.turn_transfer(7, 8, t, "WeCom", 1_100).unwrap();
     d.finish_transfer(&moved);
-    let _ = d.end(8, crate::model::EndReason::Finished);
+    let _ = d.end(8, EndReason::Finished);
     d.turns.display_ended(8);
     assert!(d.turn_moved_if(
         w,

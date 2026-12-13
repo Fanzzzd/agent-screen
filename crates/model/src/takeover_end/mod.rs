@@ -76,14 +76,14 @@ impl Signal {
     /// The control socket's name for it.
     pub fn tag(self) -> &'static str {
         match self {
-            Signal::ViewerClosed => "viewerClosed",
-            Signal::ViewerSwitched => "viewerSwitched",
-            Signal::Idle => "idle",
+            Self::ViewerClosed => "viewerClosed",
+            Self::ViewerSwitched => "viewerSwitched",
+            Self::Idle => "idle",
         }
     }
 
     pub fn parse(tag: &str) -> Option<Self> {
-        [Signal::ViewerClosed, Signal::ViewerSwitched, Signal::Idle]
+        [Self::ViewerClosed, Self::ViewerSwitched, Self::Idle]
             .into_iter()
             .find(|s| s.tag() == tag)
     }
@@ -91,9 +91,9 @@ impl Signal {
     /// What the agent hears, in English.
     pub fn reason(self) -> String {
         match self {
-            Signal::ViewerClosed => "the user collapsed the Viewer".into(),
-            Signal::ViewerSwitched => "the user switched the Viewer to another display".into(),
-            Signal::Idle => format!(
+            Self::ViewerClosed => "the user collapsed the Viewer".into(),
+            Self::ViewerSwitched => "the user switched the Viewer to another display".into(),
+            Self::Idle => format!(
                 "the user hasn't touched the display for {} s",
                 IDLE_DONE.as_secs()
             ),
@@ -119,17 +119,17 @@ impl Departure {
     /// `switched` when it went on to another display.
     pub fn of(by_user: bool, switched: bool) -> Self {
         match (by_user, switched) {
-            (false, _) => Departure::ByApp,
-            (true, true) => Departure::Switched,
-            (true, false) => Departure::Collapsed,
+            (false, _) => Self::ByApp,
+            (true, true) => Self::Switched,
+            (true, false) => Self::Collapsed,
         }
     }
 
     fn signal(self) -> Option<Signal> {
         match self {
-            Departure::Collapsed => Some(Signal::ViewerClosed),
-            Departure::Switched => Some(Signal::ViewerSwitched),
-            Departure::ByApp => None,
+            Self::Collapsed => Some(Signal::ViewerClosed),
+            Self::Switched => Some(Signal::ViewerSwitched),
+            Self::ByApp => None,
         }
     }
 }
@@ -164,11 +164,11 @@ pub enum Refused {
 impl Refused {
     pub fn tag(self) -> &'static str {
         match self {
-            Refused::NotInTakeover => "notInTakeover",
-            Refused::Kept => "kept",
-            Refused::NoSignal => "noSignal",
-            Refused::Stale => "stale",
-            Refused::RecentInput(_) => "recentInput",
+            Self::NotInTakeover => "notInTakeover",
+            Self::Kept => "kept",
+            Self::NoSignal => "noSignal",
+            Self::Stale => "stale",
+            Self::RecentInput(_) => "recentInput",
         }
     }
 }
@@ -205,7 +205,7 @@ pub struct Watch {
 impl Watch {
     /// The next Takeover's watch: nothing stands, and no id repeats.
     pub fn reset(&mut self) {
-        *self = Watch {
+        *self = Self {
             epoch: self.epoch + 1,
             ..Default::default()
         };

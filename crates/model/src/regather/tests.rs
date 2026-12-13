@@ -3,6 +3,10 @@ use super::*;
 const D: DisplayId = 1;
 const OWN: Rect = Rect::new(8128.0, -2240.0, 1280.0, 800.0);
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "call sites pass the Option the API takes"
+)]
 fn at(x: f64, y: f64) -> Option<Rect> {
     Some(Rect::new(x, y, 600.0, 400.0))
 }

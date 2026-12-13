@@ -11,7 +11,7 @@ fn redactor() -> Redactor {
     )
 }
 
-fn draft(args: Value) -> Draft {
+fn draft(args: &Value) -> Draft {
     Draft::from_args(args.as_object().unwrap()).unwrap()
 }
 
@@ -252,7 +252,7 @@ fn arguments_keep_handles_and_drop_the_users_words() {
 
 #[test]
 fn a_report_carries_the_versions_and_no_user_data() {
-    let d = draft(json!({
+    let d = draft(&json!({
         "title": "computer left_click on Q3 Budget · Numbers did nothing",
         "steps": ["Opened /Users/alice/Documents/q3.numbers"],
         "calls": [
@@ -330,7 +330,8 @@ fn the_fingerprint_ignores_numbers_and_wording() {
 
 #[test]
 fn the_form_url_fits_githubs_limit() {
-    let mut d = draft(json!({ "title": "t", "expected": "e", "actual": "it failed ".repeat(500) }));
+    let mut d =
+        draft(&json!({ "title": "t", "expected": "e", "actual": "it failed ".repeat(500) }));
     d.steps = (0..30)
         .map(|i| Step::Note(format!("step {i} {}", "then clicked ".repeat(20))))
         .collect();
@@ -345,7 +346,7 @@ fn the_form_url_fits_githubs_limit() {
         "https://github.com/Fanzzzd/agent-screen/issues/new?template=bug_report.yml&title=t"
     ));
     let short = prepare(
-        &draft(json!({ "title": "a b", "expected": "e", "actual": "x" })),
+        &draft(&json!({ "title": "a b", "expected": "e", "actual": "x" })),
         &facts(),
         &redactor(),
     );

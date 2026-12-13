@@ -17,47 +17,48 @@ pub enum Pane {
 }
 
 impl Pane {
-    pub const ALL: [Pane; 7] = [
-        Pane::Overview,
-        Pane::Permissions,
-        Pane::Autonomy,
-        Pane::Agents,
-        Pane::Displays,
-        Pane::AppNotes,
-        Pane::Updates,
+    pub const ALL: [Self; 7] = [
+        Self::Overview,
+        Self::Permissions,
+        Self::Autonomy,
+        Self::Agents,
+        Self::Displays,
+        Self::AppNotes,
+        Self::Updates,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Pane::Overview => "overview",
-            Pane::Permissions => "permissions",
-            Pane::Autonomy => "autonomy",
-            Pane::Agents => "agents",
-            Pane::Displays => "displays",
-            Pane::AppNotes => "app-notes",
-            Pane::Updates => "updates",
+            Self::Overview => "overview",
+            Self::Permissions => "permissions",
+            Self::Autonomy => "autonomy",
+            Self::Agents => "agents",
+            Self::Displays => "displays",
+            Self::AppNotes => "app-notes",
+            Self::Updates => "updates",
         }
     }
 
-    pub fn parse(name: &str) -> Option<Pane> {
-        Pane::ALL.into_iter().find(|p| p.as_str() == name)
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == name)
     }
 
     /// The pane ⌘`n` selects, 1 to 7.
-    pub fn numbered(n: usize) -> Option<Pane> {
-        n.checked_sub(1).and_then(|i| Pane::ALL.get(i).copied())
+    pub fn numbered(n: usize) -> Option<Self> {
+        n.checked_sub(1).and_then(|i| Self::ALL.get(i).copied())
     }
 
     /// The pane above or below, as ↑ and ↓ move in the sidebar; the ends
     /// stay put.
-    pub fn step(self, down: bool) -> Pane {
-        let i = Pane::ALL.iter().position(|p| *p == self).unwrap_or(0);
+    #[must_use]
+    pub fn step(self, down: bool) -> Self {
+        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
         let j = if down {
-            (i + 1).min(Pane::ALL.len() - 1)
+            (i + 1).min(Self::ALL.len() - 1)
         } else {
             i.saturating_sub(1)
         };
-        Pane::ALL[j]
+        Self::ALL[j]
     }
 }
 
@@ -78,24 +79,24 @@ pub enum Pill {
 impl Pill {
     /// Its row needs a fix before its switch means anything.
     pub fn broken(self) -> bool {
-        matches!(self, Pill::Stale | Pill::Invalid)
+        matches!(self, Self::Stale | Self::Invalid)
     }
 
     pub fn connected(self) -> bool {
-        matches!(self, Pill::Live | Pill::Configured)
+        matches!(self, Self::Live | Self::Configured)
     }
 
     /// Connect All Detected connects it.
     pub fn pending(self) -> bool {
-        matches!(self, Pill::NotConnected | Pill::Stale)
+        matches!(self, Self::NotConnected | Self::Stale)
     }
 
     fn rank(self) -> usize {
         match self {
-            Pill::Live => 0,
-            Pill::Configured => 1,
-            Pill::Stale | Pill::Invalid => 2,
-            Pill::NotConnected => 3,
+            Self::Live => 0,
+            Self::Configured => 1,
+            Self::Stale | Self::Invalid => 2,
+            Self::NotConnected => 3,
         }
     }
 }
@@ -149,19 +150,23 @@ pub fn pending(rows: &[(&str, Pill)]) -> usize {
 
 /// What Settings knows of the Mac, for Needs You and the sidebar.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the Mac's grants"
+)]
 pub struct Facts {
     /// macOS refuses Agent Screen's notifications.
     pub notifications_denied: bool,
-    /// AeroSpace runs, could ignore Agent Displays and doesn't.
+    /// `AeroSpace` runs, could ignore Agent Displays and doesn't.
     pub aerospace_unset: bool,
-    /// One of the user's AeroSpace workspaces is pinned to a monitor
+    /// One of the user's `AeroSpace` workspaces is pinned to a monitor
     /// number an Agent Display took.
     pub aerospace_pinned: bool,
     /// The user's own side is the side Universal Control links a Mac on.
     pub park_conflict: bool,
-    /// The ColorSync helper is another version's.
+    /// The `ColorSync` helper is another version's.
     pub colorsync_outdated: bool,
-    /// Setting up the ColorSync helper failed.
+    /// Setting up the `ColorSync` helper failed.
     pub colorsync_failed: bool,
     /// No restrictions is on.
     pub unrestricted: bool,
@@ -183,9 +188,9 @@ pub enum Attention {
 impl Attention {
     pub fn pane(&self) -> Pane {
         match self {
-            Attention::Client(_) => Pane::Agents,
-            Attention::Notifications => Pane::Permissions,
-            Attention::AeroSpace | Attention::Park | Attention::ColorSync => Pane::Displays,
+            Self::Client(_) => Pane::Agents,
+            Self::Notifications => Pane::Permissions,
+            Self::AeroSpace | Self::Park | Self::ColorSync => Pane::Displays,
         }
     }
 
@@ -193,11 +198,11 @@ impl Attention {
     /// highlights.
     pub fn row(&self, rows: &[(&str, Pill)]) -> String {
         match self {
-            Attention::Client(i) => client_row(rows.get(*i).map_or("", |r| r.0)),
-            Attention::Notifications => "notifications".into(),
-            Attention::AeroSpace => "aerospace".into(),
-            Attention::Park => "park".into(),
-            Attention::ColorSync => "colorsync".into(),
+            Self::Client(i) => client_row(rows.get(*i).map_or("", |r| r.0)),
+            Self::Notifications => "notifications".into(),
+            Self::AeroSpace => "aerospace".into(),
+            Self::Park => "park".into(),
+            Self::ColorSync => "colorsync".into(),
         }
     }
 }
@@ -275,9 +280,9 @@ impl Confirm {
     /// The pane it shows in.
     pub fn pane(self) -> Pane {
         match self {
-            Confirm::Yolo | Confirm::UserDisplays | Confirm::Unrestricted => Pane::Autonomy,
-            Confirm::Reset => Pane::Permissions,
-            Confirm::Restart => Pane::Updates,
+            Self::Yolo | Self::UserDisplays | Self::Unrestricted => Pane::Autonomy,
+            Self::Reset => Pane::Permissions,
+            Self::Restart => Pane::Updates,
         }
     }
 }
@@ -343,6 +348,10 @@ pub fn returning(connected: usize, loaded_before: bool) -> bool {
 /// Hidden on a clean first install so new users see only the grant actions;
 /// appears automatically once the user is returning, previously had a now-
 /// missing permission, hit a stuck grant, or already opened a reset prompt.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "public API: each flag is one independent fact"
+)]
 pub fn show_wizard_reset(
     returning: bool,
     had_missing_before: bool,
@@ -353,8 +362,8 @@ pub fn show_wizard_reset(
 }
 
 impl Wizard {
-    pub fn open(returning: bool) -> Wizard {
-        Wizard { step: 1, returning }
+    pub fn open(returning: bool) -> Self {
+        Self { step: 1, returning }
     }
 
     /// Clients read after it opened, while permissions still miss, can

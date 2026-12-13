@@ -50,6 +50,10 @@ const _: () = assert!(WAITING_SAMPLE_MS < SAMPLE_MS && SAMPLE_MS < REST_MS);
 
 /// One look at the user's input and screen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one input sample"
+)]
 pub struct Sample {
     pub now_ms: u64,
     /// Since the user's last input, Agent Screen's own posts discounted.
@@ -78,6 +82,10 @@ impl Sample {
 /// The hands as the last sample saw them, with the interrupt and hold
 /// marks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent hand marks read by the macOS side"
+)]
 pub struct Hands {
     pub idle_ms: u64,
     pub button_down: bool,
@@ -489,13 +497,16 @@ mod tests {
     #[test]
     fn the_tracker_holds_512_windows_at_most_and_forgets_after_10_minutes() {
         let mut t = Tracker::default();
-        for w in 0..(MAX_WINDOWS as u32 + 10) {
+        for w in 0..(u32::try_from(MAX_WINDOWS).unwrap() + 10) {
             t.pressed(w, 1_000 + u64::from(w));
         }
         assert_eq!(t.known().count(), MAX_WINDOWS);
         // The oldest went first.
         assert_eq!(t.unused_ms(0, 2_000), None);
-        assert!(t.unused_ms(MAX_WINDOWS as u32 + 9, 2_000).is_some());
+        assert!(
+            t.unused_ms(u32::try_from(MAX_WINDOWS).unwrap() + 9, 2_000)
+                .is_some()
+        );
         t.observe(&at(1_000 + FORGET_MS + 600, 900_000));
         assert_eq!(t.known().count(), 0);
     }

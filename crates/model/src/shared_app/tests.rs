@@ -4,6 +4,10 @@ fn chord(text: &str) -> KeyChord {
     KeyChord::parse(text).unwrap()
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "call sites pass the Option the API takes"
+)]
 fn users(window: u32) -> Option<Focused> {
     Some(Focused {
         window,

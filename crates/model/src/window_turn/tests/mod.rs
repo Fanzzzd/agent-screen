@@ -18,7 +18,7 @@ fn owner(key: &str, client: &str, title: &str, connection: u64) -> Owner {
     }
 }
 
-/// Display 7 is Claude Code's, "Watch WeCom", holding WeCom's window;
+/// Display 7 is Claude Code's, "Watch `WeCom`", holding `WeCom`'s window;
 /// display 8 is Codex's, "Send report"; display 9 is Cursor's.
 fn sessions() -> Displays<()> {
     let mut d = Displays::default();

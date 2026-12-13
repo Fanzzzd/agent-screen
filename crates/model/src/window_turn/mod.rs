@@ -6,7 +6,7 @@
 //! using it now, others may take it between its steps; it comes back) or
 //! [`Turn::Done`] (finished with it). Its calls on the window count as use
 //! ([`Usage`]). [`avail`] turns the two into what a session that asks with
-//! place_window may do: wait ([`Avail::Busy`], [`Avail::User`]), take it
+//! `place_window` may do: wait ([`Avail::Busy`], [`Avail::User`]), take it
 //! for a visit that ends back with the holder ([`Avail::Visit`]), or take
 //! it for good ([`Avail::Keep`]). [`crate::model::Displays::turn_next`] picks where the
 //! window goes next: to the first session waiting with a call in flight,
@@ -37,6 +37,7 @@
 use crate::model::{DisplayId, Record, WindowId};
 use crate::session::Liveness;
 use serde_json::Value;
+use std::fmt::Write as _;
 
 mod displays;
 mod entries;
@@ -47,7 +48,7 @@ pub use turns::{Saved, Turns, avail, avail_with_promise};
 /// A holder with no call on a window for this long has stopped using it.
 pub const IDLE_MS: u64 = 30_000;
 
-/// A waiter's place outlives its place_window call by this long; repeating
+/// A waiter's place outlives its `place_window` call by this long; repeating
 /// the call keeps it.
 pub const PLACE_MS: u64 = 120_000;
 
@@ -135,20 +136,20 @@ pub enum Turn {
 }
 
 impl Turn {
-    pub fn parse(text: &str) -> Option<Turn> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
-            "use" => Some(Turn::Use),
-            "free" => Some(Turn::Free),
-            "done" => Some(Turn::Done),
+            "use" => Some(Self::Use),
+            "free" => Some(Self::Free),
+            "done" => Some(Self::Done),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Turn::Use => "use",
-            Turn::Free => "free",
-            Turn::Done => "done",
+            Self::Use => "use",
+            Self::Free => "free",
+            Self::Done => "done",
         }
     }
 }
@@ -160,7 +161,7 @@ pub enum Call {
     Input,
     /// Reads it: a screenshot, its element tree.
     Read,
-    /// Waits for it to change (wait_for_change).
+    /// Waits for it to change (`wait_for_change`).
     Wait,
 }
 
@@ -209,9 +210,10 @@ impl Usage {
     }
 
     /// Both together: a window's own calls and its display's.
-    pub fn merged(&self, other: &Usage) -> Usage {
+    #[must_use]
+    pub fn merged(&self, other: &Self) -> Self {
         let later = |a: Option<u64>, b: Option<u64>| a.max(b);
-        Usage {
+        Self {
             inputs: self.inputs + other.inputs,
             reads: self.reads + other.reads,
             waits: self.waits + other.waits,
@@ -269,7 +271,7 @@ pub struct Away {
 pub struct Waiter {
     pub display: DisplayId,
     pub since_ms: u64,
-    /// Its place_window call is running: only then does the window move to
+    /// Its `place_window` call is running: only then does the window move to
     /// it, so nothing arrives unasked.
     pub in_flight: bool,
     pub last_call_ms: u64,
@@ -299,6 +301,10 @@ impl Waiter {
 
 /// One window that has a turn, a visit or a line.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent state flags of one turn slot"
+)]
 pub struct Slot {
     /// Monotonic identity for this turn slot (changes if forgotten by Take Back
     /// and recreated later).
@@ -336,7 +342,7 @@ pub struct Slot {
 
 impl Slot {
     fn new(slot_id: u64, holder: DisplayId, pid: i32, app: &str) -> Self {
-        Slot {
+        Self {
             slot_id,
             holder,
             pid,
@@ -394,10 +400,10 @@ pub enum Ev {
 impl Ev {
     pub fn as_str(self) -> &'static str {
         match self {
-            Ev::Got => "got",
-            Ev::Went => "went",
-            Ev::Back => "back",
-            Ev::Left => "left",
+            Self::Got => "got",
+            Self::Went => "went",
+            Self::Back => "back",
+            Self::Left => "left",
         }
     }
 }
@@ -422,18 +428,18 @@ pub enum Why {
 impl Why {
     pub fn as_str(self) -> &'static str {
         match self {
-            Why::Idle => "idle",
-            Why::Free => "free",
-            Why::ShortVisit => "short_visit",
-            Why::Done => "done",
-            Why::End => "end",
-            Why::User => "user",
+            Self::Idle => "idle",
+            Self::Free => "free",
+            Self::ShortVisit => "short_visit",
+            Self::Done => "done",
+            Self::End => "end",
+            Self::User => "user",
         }
     }
 
     /// A visit: the window goes back after.
     fn visits(self) -> bool {
-        matches!(self, Why::Idle | Why::Free | Why::ShortVisit)
+        matches!(self, Self::Idle | Self::Free | Self::ShortVisit)
     }
 }
 
@@ -474,21 +480,21 @@ pub enum St {
 impl St {
     pub fn as_str(self) -> &'static str {
         match self {
-            St::Use => "use",
-            St::Free => "free",
-            St::Done => "done",
-            St::Away => "away",
-            St::Wait => "wait",
-            St::Held => "held",
-            St::Gone => "gone",
+            Self::Use => "use",
+            Self::Free => "free",
+            Self::Done => "done",
+            Self::Away => "away",
+            Self::Wait => "wait",
+            Self::Held => "held",
+            Self::Gone => "gone",
         }
     }
 
-    fn of(turn: Turn) -> St {
+    fn of(turn: Turn) -> Self {
         match turn {
-            Turn::Use => St::Use,
-            Turn::Free => St::Free,
-            Turn::Done => St::Done,
+            Turn::Use => Self::Use,
+            Turn::Free => Self::Free,
+            Turn::Done => Self::Done,
         }
     }
 }
@@ -506,11 +512,11 @@ pub enum Pst {
 impl Pst {
     pub fn as_str(self) -> &'static str {
         match self {
-            Pst::Use => "use",
-            Pst::Idle => "idle",
-            Pst::Free => "free",
-            Pst::Done => "done",
-            Pst::User => "user",
+            Self::Use => "use",
+            Self::Idle => "idle",
+            Self::Free => "free",
+            Self::Done => "done",
+            Self::User => "user",
         }
     }
 }
@@ -538,7 +544,7 @@ pub struct Entry {
 
 impl Entry {
     fn bare(w: WindowId, app: &str, st: St) -> Self {
-        Entry {
+        Self {
             w,
             app: app.to_string(),
             st,
@@ -565,41 +571,44 @@ impl Entry {
             self.st.as_str()
         );
         if self.n > 0 {
-            out.push_str(&format!(r#","n":{}"#, self.n));
+            write!(out, r#","n":{}"#, self.n).expect("writing to a String cannot fail");
         }
         if let Some(peer) = &self.peer {
-            out.push_str(&format!(r#","peer":{}"#, text(peer)));
+            write!(out, r#","peer":{}"#, text(peer)).expect("writing to a String cannot fail");
         }
         if let Some(pst) = self.pst {
-            out.push_str(&format!(r#","pst":"{}""#, pst.as_str()));
+            write!(out, r#","pst":"{}""#, pst.as_str()).expect("writing to a String cannot fail");
         }
         if let Some(s) = self.s {
-            out.push_str(&format!(r#","s":{s}"#));
+            write!(out, r#","s":{s}"#).expect("writing to a String cannot fail");
         }
         if let Some(purpose) = &self.purpose {
-            out.push_str(&format!(r#","purpose":{}"#, text(purpose)));
+            write!(out, r#","purpose":{}"#, text(purpose))
+                .expect("writing to a String cannot fail");
         }
         if let Some(eta) = self.eta {
-            out.push_str(&format!(r#","eta":{eta}"#));
+            write!(out, r#","eta":{eta}"#).expect("writing to a String cannot fail");
         }
         if let Some(want) = &self.want {
-            out.push_str(&format!(r#","want":{{"peer":{}"#, text(&want.peer)));
+            write!(out, r#","want":{{"peer":{}"#, text(&want.peer))
+                .expect("writing to a String cannot fail");
             if let Some(purpose) = &want.purpose {
-                out.push_str(&format!(r#","purpose":{}"#, text(purpose)));
+                write!(out, r#","purpose":{}"#, text(purpose))
+                    .expect("writing to a String cannot fail");
             }
             if let Some(s) = want.s {
-                out.push_str(&format!(r#","s":{s}"#));
+                write!(out, r#","s":{s}"#).expect("writing to a String cannot fail");
             }
             out.push('}');
         }
         if let Some(from) = &self.from {
-            out.push_str(&format!(r#","from":{}"#, text(from)));
+            write!(out, r#","from":{}"#, text(from)).expect("writing to a String cannot fail");
         }
         if let Some(ev) = self.ev {
-            out.push_str(&format!(r#","ev":"{}""#, ev.as_str()));
+            write!(out, r#","ev":"{}""#, ev.as_str()).expect("writing to a String cannot fail");
         }
         if let Some(why) = self.why {
-            out.push_str(&format!(r#","why":"{}""#, why.as_str()));
+            write!(out, r#","why":"{}""#, why.as_str()).expect("writing to a String cannot fail");
         }
         out.push('}');
         out
@@ -649,7 +658,7 @@ pub fn peer(client: &str, title: &str) -> String {
 
 /// The holder's state and its seconds in it, from its session's liveness
 /// and whether the user has taken over its display: for a `held` entry,
-/// which launch_app gives before anyone asks.
+/// which `launch_app` gives before anyone asks.
 pub fn holder_state(liveness: &Liveness, takeover: bool) -> (Pst, u64) {
     let (busy, secs) = match *liveness {
         Liveness::InFlight { busy_secs } => (true, busy_secs),

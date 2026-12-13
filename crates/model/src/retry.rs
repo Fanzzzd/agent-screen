@@ -1,7 +1,7 @@
 //! Retries that wait longer after each failure instead of giving up.
 //!
 //! Re-parking a display and giving it its mode back run when the displays
-//! change. WindowServer ignores configurations while it is still
+//! change. `WindowServer` ignores configurations while it is still
 //! reconfiguring, so a burst of changes, as when a dock is unplugged, can
 //! fail several tries in a row. A cap on tries left a display where macOS
 //! put it, maybe next to the user's screen, until another change happened

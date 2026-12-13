@@ -4,7 +4,7 @@
 //! for a menu that closed since its last call would land on the window
 //! under it, and is refused instead.
 //!
-//! A menu closed by a choice stays on screen a moment: AppKit flashes the
+//! A menu closed by a choice stays on screen a moment: `AppKit` flashes the
 //! chosen item for about 70 ms with the menu opaque, then fades the menu
 //! out over about 250 ms. Seen in that time, right after the agent's own
 //! click, Return or press chose an item, it looked open, and the agent's
@@ -13,13 +13,13 @@
 //! agent's last call gets a moment to show it is closing.
 //!
 //! Chrome drops a click that comes while the menu a Return closed is
-//! still fading: AppKit has not ended the menu's session yet. So the
+//! still fading: `AppKit` has not ended the menu's session yet. So the
 //! agent's next click or key waits until a menu its last input closed
 //! is gone, 400 ms at most.
 //!
 //! Some apps draw their own pop-ups: a chat app's profile card and its
 //! "more" menu are borderless windows of the app at a document's level,
-//! not AppKit menus, and close when the app leaves the front (#348, ADR
+//! not `AppKit` menus, and close when the app leaves the front (#348, ADR
 //! 0028). Such a pop-up is told by its shape, a window over a larger
 //! window of its own app. A click aimed at one that the agent's last
 //! screenshot showed, and that has closed since, is refused the same way.
@@ -41,7 +41,7 @@ pub const PANEL_LAYERS: std::ops::RangeInclusive<i64> = 0..=8;
 /// smaller windows are badges and resize handles.
 pub const POPUP_MIN_SIDE: f64 = 40.0;
 
-/// An on-screen window, as WindowServer lists it, in global points.
+/// An on-screen window, as `WindowServer` lists it, in global points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Listed {
     pub window: u32,
@@ -54,7 +54,7 @@ pub struct Listed {
 /// What makes a window a pop-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// At the pop-up menu level: an AppKit menu, a web page's select.
+    /// At the pop-up menu level: an `AppKit` menu, a web page's select.
     Menu,
     /// Drawn by the app: a window over a larger window of its own app.
     Transient,
@@ -78,7 +78,7 @@ impl Menu {
     /// (`viewer_press::front_for_press`). A second document window is
     /// about the size of the first, and an invisible window is a panel the
     /// app keeps around, ordered in with alpha 0.
-    pub fn of(window: &Listed, under: &[Listed]) -> Option<Menu> {
+    pub fn of(window: &Listed, under: &[Listed]) -> Option<Self> {
         let area = |r: &Rect| r.width * r.height;
         let kind = if window.layer == MENU_LAYER {
             Kind::Menu
@@ -98,7 +98,7 @@ impl Menu {
         } else {
             return None;
         };
-        Some(Menu {
+        Some(Self {
             window: window.window,
             alpha: window.alpha,
             kind,

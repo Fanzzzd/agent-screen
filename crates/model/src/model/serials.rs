@@ -49,28 +49,28 @@ pub fn heard_apps(
 }
 
 /// The serial for a new display: the lowest from `first` that no display
-/// holds. macOS keeps a ColorSync record for every display serial it has
-/// seen, and WindowServer reads all of them once per online display each
+/// holds. macOS keeps a `ColorSync` record for every display serial it has
+/// seen, and `WindowServer` reads all of them once per online display each
 /// time displays change, giving up after 50 ms and asking again every 5 s.
 /// Counting serials up grows that list without end; reusing them bounds it
 /// to the most displays held at once.
 pub fn lowest_free_serial(first: u32, taken: &std::collections::BTreeSet<u32>) -> u32 {
-    (first..)
+    (first..=u32::MAX)
         .find(|serial| !taken.contains(serial))
         .expect("a free serial")
 }
 
 /// Serials from an instance's first that each keep one display size
-/// (`SerialSizes`), within the ones ColorSync reclaim keeps (16).
+/// (`SerialSizes`), within the ones `ColorSync` reclaim keeps (16).
 pub const SIZE_SLOTS: u32 = 8;
 
 /// The size each serial of an instance was last leased for, in points,
-/// with when (seconds since 1970). WindowServer keeps one stored
+/// with when (seconds since 1970). `WindowServer` keeps one stored
 /// arrangement per set of display identities, and a serial is part of a
 /// display's identity: a serial leased at one size, then another, has its
 /// set's arrangement replaced each time, and macOS mirrors the next
 /// display of the first size again (#220). One serial per size keeps each
-/// size's arrangement, at the cost of a ColorSync record per size (at
+/// size's arrangement, at the cost of a `ColorSync` record per size (at
 /// most `SIZE_SLOTS`).
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct SerialSizes {

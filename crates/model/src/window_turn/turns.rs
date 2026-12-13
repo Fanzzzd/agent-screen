@@ -123,7 +123,7 @@ impl Turns {
     }
 
     /// A call named the window without reading or acting on it, as
-    /// place_window or launch_app: it counts as use (rule 1).
+    /// `place_window` or `launch_app`: it counts as use (rule 1).
     pub fn touch(&mut self, display: DisplayId, window: WindowId, now_ms: u64) {
         self.usage
             .entry((display, window))

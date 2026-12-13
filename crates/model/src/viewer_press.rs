@@ -1,7 +1,7 @@
 //! When a press the user makes in the Viewer makes Agent Screen the front
 //! process (ADR 0008, ADR 0014). Taking the front makes the app on the
 //! display lose active, if it had it, and some apps close a list on that:
-//! a Qt tool window hides with its app, and WeCom's search results closed
+//! a Qt tool window hides with its app, and `WeCom`'s search results closed
 //! before the press reached them, which then picked the chat under the
 //! list. An app that made itself the front process, as aTrust does, drops
 //! every press Agent Screen posts to its main window until Agent Screen
@@ -56,7 +56,7 @@ pub const LIST_SHARE: f64 = 0.6;
 /// title-bar drag so its title bar stays reachable.
 const MIN_TITLE_STRIP: f64 = 60.0;
 
-/// Convert a Viewer window location `at` (AppKit bottom-left origin in a view
+/// Convert a Viewer window location `at` (`AppKit` bottom-left origin in a view
 /// of `view_height`) into normalized `[0.0, 1.0]` coordinates within `content`
 /// (`[x, y, w, h]`, top-left origin). Presses (`!clamp`) outside the image
 /// return `None`; drags and releases (`clamp`) clamp to `[0.0, 1.0]` so a drag
@@ -215,7 +215,7 @@ pub fn dragged_window_origin(
 
 /// Whether a non-grabbed Viewer press on a display window needs post-release
 /// monitoring (`keep_on_display`) after `LeftMouseUp`. Posted drag events are
-/// processed asynchronously by AppKit, Chromium IPC, and WindowServer, so the
+/// processed asynchronously by `AppKit`, Chromium IPC, and `WindowServer`, so the
 /// window can leave the Agent Display tens of milliseconds after `mouse_up`
 /// even when `left_now` is still `false` at `t = 0 ms`.
 pub fn should_watch_after_release(
@@ -247,7 +247,7 @@ pub enum MenuTake {
 }
 
 /// The Viewer's Give menu and the press that closes it. While the menu is
-/// open, a press on the picture closes it and reaches nothing, as AppKit's
+/// open, a press on the picture closes it and reaches nothing, as `AppKit`'s
 /// menus take the press that closes them; that press's drags and release
 /// go nowhere either. Only that one press: the menu counts as closed from
 /// that press on, before the app has closed it.
