@@ -18,10 +18,6 @@ mod logger;
 mod mac;
 mod park_side;
 #[cfg(target_os = "macos")]
-#[expect(
-    clippy::explicit_iter_loop,
-    reason = "phone/stream.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 mod phone;
 mod reports;
 mod state;

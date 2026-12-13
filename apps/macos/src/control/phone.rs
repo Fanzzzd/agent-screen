@@ -29,11 +29,7 @@ use std::time::Duration;
 /// id, and `windowState` and `elementAction` take it.
 const SCREEN_WINDOW: i64 = 1;
 
-fn push_decoded_frame_to_ui(
-    phone_id: String,
-    pb: phone::stream::SendPixelBuffer,
-    cx: &mut AsyncApp,
-) {
+fn push_decoded_frame_to_ui(phone_id: &str, pb: phone::stream::SendPixelBuffer, cx: &mut AsyncApp) {
     cx.update(|cx| {
         if let Some(streams) = phone::stream::global() {
             streams.update(cx, |s, cx| s.push_pixel_buffer(phone_id, pb, cx));
@@ -500,7 +496,7 @@ pub(super) async fn use_phone(
             out["data"] = json!(base64::engine::general_purpose::STANDARD.encode(&shot.png));
             out["mimeType"] = json!("image/png");
             if let Some(pb) = decoded {
-                push_decoded_frame_to_ui(target.id.clone(), pb, cx);
+                push_decoded_frame_to_ui(&target.id, pb, cx);
             }
         }
         Err(err) => {
@@ -592,7 +588,7 @@ async fn screenshot(
     let data = base64::engine::general_purpose::STANDARD.encode(&shot.png);
     let (width, height) = (shot.width, shot.height);
     if let Some(pb) = decoded {
-        push_decoded_frame_to_ui(info.id.clone(), pb, cx);
+        push_decoded_frame_to_ui(&info.id, pb, cx);
     }
     Ok(json!({
         "data": data,
