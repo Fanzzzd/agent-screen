@@ -121,9 +121,10 @@ pub(crate) fn tidy_user_idle() -> f64 {
     let history = POSTED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = Instant::now();
+    // The timer first, then the posts' ages, as `user_idle` reads them: a
+    // late timer read must not make the user's event match an older post.
     let raw = raw_hid_idle();
-    let (posts, n) = history.snapshot(now);
+    let (posts, n) = history.snapshot(Instant::now());
     let posts = &posts[..n];
     let vouched = crate::mac::real_input::tidy_tapped_idle(raw);
     let observed = crate::mac::real_input::cached_observer_tapped_idle(raw);
