@@ -112,6 +112,25 @@ pub fn note_posted() {
     commit_posted(idle);
 }
 
+/// As `user_idle`, with no WindowServer call, for paths that only tidy up
+/// after the user, such as the spares' tidy on the main thread. The tap's
+/// latest check off the main thread vouches for the observer; an HID event
+/// since that check counts unless Agent Screen posted it.
+pub(crate) fn tidy_user_idle() -> f64 {
+    let untapped = untapped_hid_idle();
+    let history = POSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The timer first, then the posts' ages, as `user_idle` reads them: a
+    // late timer read must not make the user's event match an older post.
+    let raw = raw_hid_idle();
+    let (posts, n) = history.snapshot(Instant::now());
+    let posts = &posts[..n];
+    let vouched = crate::mac::real_input::tidy_tapped_idle(raw);
+    let observed = crate::mac::real_input::cached_observer_tapped_idle(raw);
+    agent_screen_model::tap_health::tidy_idle(vouched, observed, raw, posts).min(untapped)
+}
+
 /// Seconds since the user last touched the keyboard, pointer, trackpad or
 /// tablet. While the input observer watches, combines the observer's exact
 /// tapped-input idle with CoreGraphics's contamination-free untapped gesture
