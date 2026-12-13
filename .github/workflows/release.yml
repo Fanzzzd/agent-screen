@@ -86,6 +86,9 @@ jobs:
   build:
     permissions:
       contents: write
+      # Build provenance for the DMG.
+      id-token: write
+      attestations: write
     needs: decide
     if: needs.decide.outputs.release == 'true'
     runs-on: macos-26
@@ -178,6 +181,15 @@ jobs:
           # Installed apps find updates through it.
           test -s target/appcast.xml
 
+      # A signed statement that this workflow built the DMG, which
+      # `gh attestation verify AgentScreen-<version>.dmg -R Fanzzzd/agent-screen`
+      # checks. Dry runs publish nothing, so they attest nothing.
+      - name: Attest the DMG's build provenance
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: target/AgentScreen-*.dmg
+
       - name: Keep the DMG and cask
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -266,6 +278,10 @@ jobs:
           want="$(awk -F'"' '/sha256/ { print $2 }' target/agent-screen.rb)"
           got="$(sha256sum "$RUNNER_TEMP/check/AgentScreen-$VERSION.dmg" | cut -d' ' -f1)"
           [[ "$want" == "$got" ]] || { echo "::error::downloaded DMG is $got, cask says $want"; exit 1; }
+          # A checksum beside the DMG, of the DMG on GitHub, for
+          # `shasum -a 256 -c AgentScreen-<version>.dmg.sha256`.
+          printf '%s  %s\n' "$got" "AgentScreen-$VERSION.dmg" > "$RUNNER_TEMP/AgentScreen-$VERSION.dmg.sha256"
+          gh release upload "v$VERSION" "$RUNNER_TEMP/AgentScreen-$VERSION.dmg.sha256" --clobber
 
       - name: Point the tap at it
         env:
@@ -428,6 +444,8 @@ jobs:
 
   # Updates apps/website's pinned /download DMG version only after the release
   # assets and Homebrew tap are live, so /download never redirects to a 404.
+  # The same commit dates the home page in sitemap.xml and sets server.json's
+  # version for the MCP Registry.
   # Pushing with RELEASE_DEPLOY_KEY triggers website.yml to deploy the update;
   # release-decision.sh skips this commit because v<version> is already tagged.
   sync-website:
@@ -460,11 +478,12 @@ jobs:
             git reset --hard origin/main
             node apps/website/scripts/set-release-version.mjs "$VERSION" "$today"
             node apps/website/scripts/version-media.mjs --check
-            if git diff --quiet apps/website; then
+            if git diff --quiet apps/website server.json; then
               echo "Website already points at v$VERSION."
               exit 0
             fi
-            git add apps/website/src/index.js apps/website/public/index.html apps/website/public/llms.txt apps/website/public/llms-full.txt
+            git add apps/website/src/index.js apps/website/public/index.html apps/website/public/llms.txt apps/website/public/llms-full.txt \
+              apps/website/public/sitemap.xml server.json
             git commit -m "chore(website): update download to v$VERSION"
             if git push origin HEAD:main; then
               echo "Pushed website version bump for v$VERSION; website.yml will deploy it."
@@ -475,3 +494,59 @@ jobs:
           done
           echo "::error::Could not push website version update for v$VERSION after 5 attempts"
           exit 1
+
+  # Lists the release in the official MCP Registry
+  # (registry.modelcontextprotocol.io) under io.github.Fanzzzd/agent-screen,
+  # signing in with this run's GitHub OIDC token, so it needs no secret. The
+  # release is out by now: a failure here warns and leaves the run green.
+  publish-mcp-registry:
+    permissions:
+      contents: read
+      id-token: write
+    needs: [build, sync-website]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.27
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        continue-on-error: true
+      - name: Publish server.json to the MCP Registry
+        id: publish
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # sync-website pushed server.json at this version; a later commit
+          # on main may not, so set it here too.
+          jq --arg v "$VERSION" '.version = $v' server.json > "$RUNNER_TEMP/server.json"
+          mv "$RUNNER_TEMP/server.json" server.json
+          # The registry refuses a version twice.
+          name="$(jq -r .name server.json)"
+          if curl -fsS "https://registry.modelcontextprotocol.io/v0/servers/${name//\//%2F}/versions/$VERSION" > /dev/null 2>&1; then
+            echo "The MCP Registry already lists $name $VERSION."
+            exit 0
+          fi
+          archive=mcp-publisher_linux_amd64.tar.gz
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" "$base_url/$archive"
+          curl -fsSL -o "$RUNNER_TEMP/$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$RUNNER_TEMP/$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$RUNNER_TEMP/$archive"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" mcp-publisher
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish
+      - name: Report a failed MCP Registry publish
+        if: steps.publish.outcome == 'failure'
+        run: |
+          msg="v$VERSION is released, but the MCP Registry did not take server.json. Run publish-mcp-registry again, or publish by hand with mcp-publisher (docs/DEVELOPMENT.md, Release)."
+          echo "::warning::$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"

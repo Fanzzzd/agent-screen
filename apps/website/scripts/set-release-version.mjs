@@ -1,5 +1,8 @@
 // Updates the pinned release version (and optional YYYY-MM-DD release date) across
-// apps/website/{src/index.js,public/index.html,public/llms.txt,public/llms-full.txt}.
+// apps/website/{src/index.js,public/index.html,public/llms.txt,public/llms-full.txt}
+// and the repository's server.json (the MCP Registry entry). When a page that
+// carries the version changes, its <lastmod> in public/sitemap.xml becomes the
+// release date.
 //
 // Usage:
 //   node apps/website/scripts/set-release-version.mjs <x.y.z> [YYYY-MM-DD]
@@ -50,6 +53,34 @@ export function updateLlmsTxt(text, version, date) {
     );
 }
 
+// Sets <lastmod> to `date` for each sitemap <url> whose <loc> is in `locs`.
+export function updateSitemap(xml, locs, date) {
+  let next = xml;
+  for (const loc of locs) {
+    const escaped = loc.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const entry = new RegExp(
+      `(<loc>${escaped}</loc>\\s*<lastmod>)[^<]*(</lastmod>)`,
+    );
+    if (!entry.test(next)) {
+      throw new Error(`Could not find <lastmod> for ${loc} in public/sitemap.xml`);
+    }
+    next = next.replace(entry, `$1${date}$2`);
+  }
+  return next;
+}
+
+// The MCP Registry entry; its version is the app's.
+export function updateServerJson(text, version) {
+  const server = JSON.parse(text);
+  if (typeof server.version !== "string") {
+    throw new Error('Could not find "version" in server.json');
+  }
+  server.version = version;
+  return `${JSON.stringify(server, null, 2)}\n`;
+}
+
+const SITE = "https://agentscreen.app";
+
 export function applyReleaseVersion(websiteDir, version, date) {
   if (!SEMVER.test(version)) {
     throw new Error(`Invalid version "${version}": expected x.y.z`);
@@ -58,22 +89,36 @@ export function applyReleaseVersion(websiteDir, version, date) {
     throw new Error(`Invalid date "${date}": expected YYYY-MM-DD`);
   }
 
+  // Files that carry the release version, relative to apps/website/, with
+  // the sitemap URL a page serves.
   const files = [
     ["src/index.js", (s) => updateWorkerSource(s, version)],
-    ["public/index.html", (s) => updateIndexHtml(s, version)],
+    ["public/index.html", (s) => updateIndexHtml(s, version), `${SITE}/`],
     ["public/llms.txt", (s) => updateLlmsTxt(s, version, date)],
     ["public/llms-full.txt", (s) => updateLlmsTxt(s, version, date)],
+    ["../../server.json", (s) => updateServerJson(s, version)],
   ];
 
   const changed = [];
-  for (const [rel, transform] of files) {
+  const changedLocs = [];
+  const rewrite = (rel, transform) => {
     const abs = new URL(rel, websiteDir);
     const before = readFileSync(abs, "utf8");
     const after = transform(before);
     if (after !== before) {
       writeFileSync(abs, after);
       changed.push(rel);
+      return true;
     }
+    return false;
+  };
+  for (const [rel, transform, loc] of files) {
+    if (rewrite(rel, transform) && loc) changedLocs.push(loc);
+  }
+  // Only pages that changed get a new date, so rerunning for a version
+  // already in place leaves the sitemap alone.
+  if (changedLocs.length && date) {
+    rewrite("public/sitemap.xml", (s) => updateSitemap(s, changedLocs, date));
   }
   return changed;
 }
