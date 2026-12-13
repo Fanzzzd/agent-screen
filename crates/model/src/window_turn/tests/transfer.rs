@@ -97,7 +97,7 @@ fn stale_waiter_token_and_replaced_source_display_are_never_mutated() {
             .iter()
             .find(|w| w.display == 8)
             .unwrap()
-            .calling(210)
+            .in_flight
     );
     d.undo_transfer(moved);
     d.turns
@@ -228,8 +228,8 @@ fn ending_destination_during_inflight_visit_keeps_window_on_turn() {
     // While the visit transfer 7 -> 8 is settling, ending display 8 must
     // treat `w` as turn-leaving so `return_handovers` does not send it home
     // or erase its visit return obligation.
-    assert!(d.turn_leaving(8, 0).contains(&w));
-    assert!(d.turn_waits_on(8, 0));
+    assert!(d.turn_leaving(8).contains(&w));
+    assert!(d.turn_waits_on(8));
 
     // Once `turn_moved_if` commits the landed visit onto ended display 8,
     // `turn_next` immediately schedules its return back to display 7.
@@ -246,8 +246,8 @@ fn ending_destination_during_inflight_visit_keeps_window_on_turn() {
         Some(moved.from_lifetime),
     ));
     assert_eq!(d.turn_next(w, 1_200), Next::Back(7, Why::End));
-    assert!(d.turn_leaving(8, 0).contains(&w));
-    assert!(d.turn_waits_on(8, 0));
+    assert!(d.turn_leaving(8).contains(&w));
+    assert!(d.turn_waits_on(8));
 }
 
 #[test]
@@ -303,4 +303,31 @@ fn ending_destination_during_inflight_short_visit_preserves_return_priority() {
     // Must preserve short-visit priority and return to source 7 rather than
     // handing the window straight to long waiter 9.
     assert_eq!(d.turn_next(w, 1_200), Next::Back(7, Why::End));
+}
+
+#[test]
+fn at_the_timeout_a_call_is_in_line_until_the_move_to_it_starts() {
+    let mut d = sessions();
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::InLine);
+    // A move to another display leaves display 8 in line.
+    let other = d.turn_transfer(7, 9, wecom(), "WeCom", 100).unwrap();
+    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::InLine);
+    let tok = other.move_token.unwrap();
+    d.undo_transfer(other);
+    d.turns.stop_moving(123, tok);
+    assert!(!d.turns.slot(123).unwrap().moving);
+    // The move to display 8 runs: the window is arriving.
+    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 200).unwrap();
+    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::Arriving);
+    assert_eq!(d.turns.at_timeout(123, 9), AtTimeout::InLine);
+    // It rolls back: in line again.
+    let tok = moved.move_token.unwrap();
+    d.undo_transfer(moved);
+    d.turns.stop_moving(123, tok);
+    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::InLine);
+    // It lands: arrived.
+    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 300).unwrap();
+    assert!(d.turn_moved_if(123, 8, Why::Done, None, 400, moved.move_token, None));
+    assert_eq!(d.turns.at_timeout(123, 8), AtTimeout::Arrived);
 }

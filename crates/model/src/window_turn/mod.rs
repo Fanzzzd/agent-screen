@@ -41,10 +41,8 @@ use serde_json::Value;
 mod displays;
 mod entries;
 mod turns;
-mod wait;
 
 pub use turns::{Saved, Turns, avail, avail_with_promise};
-pub use wait::{DELIVERY_GRACE_MS, Look, Wait};
 
 /// A holder with no call on a window for this long has stopped using it.
 pub const IDLE_MS: u64 = 30_000;
@@ -124,6 +122,20 @@ pub struct Want {
 }
 
 /// What the holder says it needs of a window.
+/// What a `place_window` call waiting in line for a window answers when
+/// its `timeout_seconds` runs out (ADR 0030). The timeout is a hard limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtTimeout {
+    /// The window is on the caller's display, with no move running.
+    Arrived,
+    /// The mover is moving the window to the caller's display right now:
+    /// `window_pending`, saying it is about to arrive.
+    Arriving,
+    /// Still in line, including while the window moves to another display:
+    /// `window_pending`.
+    InLine,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Turn {
     /// Using it: wait. Takeable after [`IDLE_MS`] without a call.
@@ -282,12 +294,6 @@ pub struct Waiter {
     pub purpose: Option<String>,
     /// Expected duration in seconds declared by the asker (#412).
     pub expect_secs: Option<u64>,
-    /// When its call's `timeout_seconds` for waiting in line runs out: no
-    /// move to it starts after that ([`Turns::set_call_until`]).
-    pub until_ms: Option<u64>,
-    /// A rollback took its running call out of the line: no move to it
-    /// starts, but its place stays until the call returns.
-    pub withdrawn: bool,
 }
 
 impl Waiter {
@@ -296,12 +302,6 @@ impl Waiter {
     /// (ADR 0030, #481).
     pub fn expired(&self, now_ms: u64) -> bool {
         !self.in_flight && now_ms.saturating_sub(self.last_call_ms) > PLACE_MS
-    }
-
-    /// Its call runs and still waits in line at `now_ms`: a move to it may
-    /// start. A call past its timeout only waits for a move already running.
-    pub fn calling(&self, now_ms: u64) -> bool {
-        self.in_flight && !self.withdrawn && self.until_ms.is_none_or(|until| now_ms < until)
     }
 
     /// Whether this waiter qualifies for short-visit priority (`<= 30 s`, #412).
@@ -340,30 +340,15 @@ pub struct Slot {
     /// transfer started, preserved even if `display_ended` removes the waiter
     /// before `turn_moved_if` commits (#414).
     moving_short_visit: bool,
-    /// The call token of the destination's `place_window` call, when that
-    /// call still waited in line as the move started: only that call waits
-    /// for the move past its timeout.
-    moving_call: Option<u64>,
-    /// The call the last committed move answered, until the next move
-    /// starts: an older call of the same display did not get the window.
-    arrived_call: Option<u64>,
     /// Monotonic token for the active move so stale transfer cleanup cannot
     /// clear a newer turn slot's `moving` flag after Take Back.
     move_token: Option<u64>,
-    /// How many moves of this slot started, so a lookup can tell whether
-    /// this window moved while it ran ([`Turns::look_start`]).
-    moves: u64,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
 }
 
 impl Slot {
-    /// The call the running move started for, if it still waited in line.
-    pub fn moving_call(&self) -> Option<u64> {
-        self.moving_call
-    }
-
     fn new(slot_id: u64, holder: DisplayId, pid: i32, app: &str) -> Self {
         Slot {
             slot_id,
@@ -380,10 +365,7 @@ impl Slot {
             moving: false,
             moving_to: None,
             moving_short_visit: false,
-            moving_call: None,
-            arrived_call: None,
             move_token: None,
-            moves: 0,
             from_key: None,
         }
     }

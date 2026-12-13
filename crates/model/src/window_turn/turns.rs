@@ -1,6 +1,6 @@
 use super::{
-    Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS, Promise, Slot,
-    Turn, Usage, Waiter, WindowId, clean_purpose,
+    AtTimeout, Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS,
+    Promise, Slot, Turn, Usage, Waiter, WindowId, clean_purpose,
 };
 use std::collections::BTreeMap;
 
@@ -336,8 +336,6 @@ impl Turns {
                 w.in_flight = true;
                 w.last_call_ms = now_ms;
                 w.call_token = call_token;
-                w.until_ms = None;
-                w.withdrawn = false;
                 if intent.purpose.is_some() {
                     w.purpose = intent.purpose;
                 }
@@ -353,8 +351,6 @@ impl Turns {
                 call_token,
                 purpose: intent.purpose,
                 expect_secs: intent.expect_secs,
-                until_ms: None,
-                withdrawn: false,
             }),
         }
         call_token
@@ -372,35 +368,10 @@ impl Turns {
         }
     }
 
-    /// Take `waiter`'s call out of the line ONLY if its `call_token` still
-    /// matches `expected_token`, so stale cleanup after Take Back or a newer
-    /// call never touches a newer call. The call still runs: its place lasts
-    /// until it returns.
+    /// Mark `waiter` inactive ONLY if its active `call_token` still matches
+    /// `expected_token`, so stale cleanup after Take Back or a newer call
+    /// never clears a newer waiter's `in_flight` flag.
     pub fn leave_call_token(
-        &mut self,
-        window: WindowId,
-        waiter: DisplayId,
-        expected_token: u64,
-        _now_ms: u64,
-    ) -> bool {
-        if let Some(w) = self.slots.get_mut(&window).and_then(|s| {
-            s.waiters
-                .iter_mut()
-                .find(|w| w.display == waiter && w.call_token == expected_token)
-        }) {
-            // No move to it starts any more. Only the call's own return
-            // ([`Turns::call_returned`]) ends it and dates its place.
-            w.withdrawn = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// The call with `expected_token` by `waiter` returned at `now_ms`: its
-    /// place lasts [`super::PLACE_MS`] from now, even when a rollback
-    /// already took it out of the line while it ran.
-    pub fn call_returned(
         &mut self,
         window: WindowId,
         waiter: DisplayId,
@@ -429,6 +400,15 @@ impl Turns {
             .map(|w| w.call_token)
     }
 
+    /// What display `waiter`'s call for `window` answers at its timeout.
+    pub fn at_timeout(&self, window: WindowId, waiter: DisplayId) -> AtTimeout {
+        match self.slot(window) {
+            Some(s) if s.holder == waiter && !s.moving => AtTimeout::Arrived,
+            Some(s) if s.moving && s.moving_to == Some(waiter) => AtTimeout::Arriving,
+            _ => AtTimeout::InLine,
+        }
+    }
+
     pub fn slot_id(&self, window: WindowId) -> Option<u64> {
         self.slots.get(&window).map(|s| s.slot_id)
     }
@@ -451,7 +431,6 @@ impl Turns {
             if !moving {
                 slot.moving_to = None;
                 slot.moving_short_visit = false;
-                slot.moving_call = None;
                 slot.move_token = None;
             }
         }
@@ -488,8 +467,6 @@ impl Turns {
                     .any(|w| w.display == dest && w.is_short_visit())
             });
             slot.move_token = Some(token);
-            slot.moves += 1;
-            slot.arrived_call = None;
         }
         self.bump_move_epoch(holder);
         if let Some(dest) = to {
@@ -528,7 +505,6 @@ impl Turns {
             slot.moving = false;
             slot.moving_to = None;
             slot.moving_short_visit = false;
-            slot.moving_call = None;
             slot.move_token = None;
         }
     }

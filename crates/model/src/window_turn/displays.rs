@@ -48,7 +48,7 @@ impl<H> Displays<H> {
         let eligible: Vec<&Waiter> = slot
             .waiters
             .iter()
-            .filter(|w| w.calling(now_ms) && w.display != slot.holder && live(w.display))
+            .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
             .collect();
         Self::select_waiter(&eligible, now_ms).map(|w| w.display)
     }
@@ -71,7 +71,7 @@ impl<H> Displays<H> {
         let in_flight: Vec<&'a Waiter> = slot
             .waiters
             .iter()
-            .filter(|w| w.calling(now_ms) && w.display != slot.holder && live(w.display))
+            .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
             .collect();
         if let Some(chosen) = Self::select_waiter(&in_flight, now_ms) {
             return Some(chosen);
@@ -175,28 +175,26 @@ impl<H> Displays<H> {
     /// session waiting. Dismissing it leaves them out, and so do the
     /// Handovers its end sends home. A window already moving off it
     /// counts too, so dismissing never sends it home mid-move.
-    pub fn turn_leaving(&self, id: DisplayId, now_ms: u64) -> Vec<WindowId> {
+    pub fn turn_leaving(&self, id: DisplayId) -> Vec<WindowId> {
         self.turns
             .slots()
-            .filter(|&(&w, s)| self.leaves_by_turn(id, w, s, now_ms))
+            .filter(|&(&w, s)| self.leaves_by_turn(id, w, s))
             .map(|(&w, _)| w)
             .collect()
     }
 
-    fn leaves_by_turn(&self, id: DisplayId, w: WindowId, s: &Slot, now_ms: u64) -> bool {
-        // `now_ms` matters: a call past its timeout no longer draws the
-        // window, as the mover sees it (`Waiter::calling`).
-        (s.holder == id && (s.moving || self.turn_on_end(w, s, now_ms) != Next::Stay))
+    fn leaves_by_turn(&self, id: DisplayId, w: WindowId, s: &Slot) -> bool {
+        (s.holder == id && (s.moving || self.turn_on_end(w, s, 0) != Next::Stay))
             || (s.moving && s.moving_to == Some(id))
     }
 
     /// Rule 15: display `id` still has windows that go on by turn, or one
     /// moving off it. It stays until they have gone, so none lands on the
     /// user's screen as the display goes.
-    pub fn turn_waits_on(&self, id: DisplayId, now_ms: u64) -> bool {
+    pub fn turn_waits_on(&self, id: DisplayId) -> bool {
         self.turns
             .slots()
-            .any(|(&w, s)| self.leaves_by_turn(id, w, s, now_ms))
+            .any(|(&w, s)| self.leaves_by_turn(id, w, s))
     }
 
     /// The move of `target` from display `from` to `to` starts (rules 9,
@@ -222,7 +220,7 @@ impl<H> Displays<H> {
         to: DisplayId,
         target: WindowTarget,
         app: &str,
-        now_ms: u64,
+        _now_ms: u64,
         stranded_review: bool,
     ) -> Result<Transfer, String> {
         let mut moved = if stranded_review {
@@ -233,10 +231,6 @@ impl<H> Displays<H> {
         let w = target.window_id;
         self.turns.ensure_slot(w, from, target.pid, app);
         moved.move_token = self.turns.start_moving_to(w, to);
-        let call = self.turns.waiting_call(w, to, now_ms);
-        if let Some(slot) = self.turns.slots.get_mut(&w) {
-            slot.moving_call = call;
-        }
         Ok(moved)
     }
 
@@ -547,7 +541,6 @@ impl<H> Displays<H> {
         slot.moving = false;
         slot.moving_to = None;
         slot.moving_short_visit = false;
-        slot.arrived_call = slot.moving_call.take();
         slot.move_token = None;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.
