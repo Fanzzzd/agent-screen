@@ -211,7 +211,8 @@ bool SSSetFrontProcess(pid_t pid, CGWindowID windowID) {
 
 // Make `windowID` its process `pid`'s key window, as a click on it would:
 // a left mouse down and up record, located off every window, posted to the
-// process (yabai does the same after making a process front). After
+// process (yabai does the same after making a process front, with the
+// location filled with 0xFF). After
 // another app activated itself, `SSSetFrontProcess` brings `pid` back as
 // the active app with no key window, and keys go nowhere. Posts nothing
 // while a mouse button is down or another process is in front.
@@ -233,7 +234,9 @@ bool SSMakeKeyWindow(pid_t pid, CGWindowID windowID) {
     record[0x04] = 0xF8;
     record[0x3A] = 0x10;
     memcpy(&record[0x3C], &windowID, sizeof(windowID));
-    memset(&record[0x20], 0xFF, 0x10);
+    // Finite off-window coordinates: an all-0xFF fill reads as two NaNs.
+    double offWindow[2] = {-32000.0, -32000.0};
+    memcpy(&record[0x20], offWindow, sizeof(offWindow));
     record[0x08] = 0x01;
     bool down = SS.postEventRecordTo(&psn, record) == 0;
     record[0x08] = 0x02;

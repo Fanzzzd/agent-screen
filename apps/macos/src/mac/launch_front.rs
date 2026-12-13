@@ -403,6 +403,10 @@ pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
                     before: window,
                     now: super::ax::focused_window_id(to),
                     on_agent_display: super::input::on_agent_display(w),
+                    app_shim: launch_front::is_browser_app_shim(
+                        super::app::executable_name(to).as_deref(),
+                        super::app::bundle_id(to).as_deref(),
+                    ),
                 })
                 .is_some_and(|w| super::input::make_key_window(to, w))
             });

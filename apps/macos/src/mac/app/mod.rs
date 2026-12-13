@@ -155,6 +155,15 @@ pub fn bundle_id(pid: i32) -> Option<String> {
         .map(|id| id.to_string())
 }
 
+/// A running app's executable file name, as `app_mode_loader` for a
+/// browser's web app shim.
+pub(crate) fn executable_name(pid: i32) -> Option<String> {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.executableURL())
+        .and_then(|url| url.lastPathComponent())
+        .map(|name| name.to_string())
+}
+
 /// An app the user named, by name or bundle id, as Window Access keeps it:
 /// a running app first, then one installed. None when no app has it.
 pub fn identify(app: &str) -> Option<agent_screen_model::access::AppId> {

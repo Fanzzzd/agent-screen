@@ -34,6 +34,27 @@ pub struct KeyAfterGiveBack {
     pub now: Option<u32>,
     /// Whether `before` is on an Agent Display.
     pub on_agent_display: bool,
+    /// Whether `to` is a browser's app shim (`is_browser_app_shim`).
+    pub app_shim: bool,
+}
+
+/// Bundle id prefixes of the app shims Chromium browsers make for
+/// installed web apps (PWAs).
+pub const BROWSER_APP_SHIM_PREFIXES: &[&str] = &[
+    "com.google.Chrome.app.",
+    "com.microsoft.edgemac.app.",
+    "com.brave.Browser.app.",
+];
+
+/// Whether a process, with executable name `executable` and bundle id
+/// `bundle`, is a Chromium browser's app shim for a web app: its
+/// executable is `app_mode_loader`, or its bundle id has a browser's
+/// shim prefix. The make-key records go to none: `AutoRaise` reported that
+/// this record family, copied from yabai, closed Chrome PWA windows
+/// (flagged by review of #490). A missing key window is the lesser harm.
+pub fn is_browser_app_shim(executable: Option<&str>, bundle: Option<&str>) -> bool {
+    executable == Some("app_mode_loader")
+        || bundle.is_some_and(|b| BROWSER_APP_SHIM_PREFIXES.iter().any(|p| b.starts_with(p)))
 }
 
 /// The window a give-back of the front makes key once it took hold.
@@ -44,11 +65,11 @@ pub struct KeyAfterGiveBack {
 /// Go to Folder and Find). None while another app is in front, as the
 /// user's own switch stands; when `to` named no window; when its focused
 /// window changed since, as after the user's click on another of its
-/// windows or the window's close; and for a window on an Agent Display,
-/// which is the agent's.
+/// windows or the window's close; for a window on an Agent Display,
+/// which is the agent's; and for a browser's app shim.
 pub fn key_window_after_give_back(k: KeyAfterGiveBack) -> Option<u32> {
     k.before
-        .filter(|_| k.front == k.to && k.now == k.before && !k.on_agent_display)
+        .filter(|_| k.front == k.to && k.now == k.before && !k.on_agent_display && !k.app_shim)
 }
 
 /// The launches of running apps now guarded, one entry per launch: its
@@ -466,6 +487,7 @@ mod tests {
             before,
             now,
             on_agent_display: agents,
+            app_shim: false,
         })
     }
 
@@ -500,5 +522,41 @@ mod tests {
     #[test]
     fn a_give_back_never_makes_a_window_on_an_agent_display_key() {
         assert_eq!(key(CURSOR, Some(7), Some(7), true), None);
+    }
+
+    #[test]
+    fn a_give_back_sends_no_make_key_to_a_browsers_web_app_shim() {
+        let k = KeyAfterGiveBack {
+            front: CURSOR,
+            to: CURSOR,
+            before: Some(7),
+            now: Some(7),
+            on_agent_display: false,
+            app_shim: true,
+        };
+        assert_eq!(key_window_after_give_back(k), None);
+    }
+
+    #[test]
+    fn browser_app_shims_are_known_by_executable_or_bundle_id() {
+        assert!(is_browser_app_shim(Some("app_mode_loader"), None));
+        assert!(is_browser_app_shim(
+            None,
+            Some("com.google.Chrome.app.abcdef")
+        ));
+        assert!(is_browser_app_shim(
+            None,
+            Some("com.microsoft.edgemac.app.x")
+        ));
+        assert!(is_browser_app_shim(None, Some("com.brave.Browser.app.x")));
+        assert!(!is_browser_app_shim(
+            Some("Google Chrome"),
+            Some("com.google.Chrome")
+        ));
+        assert!(!is_browser_app_shim(
+            Some("Cursor"),
+            Some("com.todesktop.230313mzl4w4u92")
+        ));
+        assert!(!is_browser_app_shim(None, None));
     }
 }
