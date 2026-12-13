@@ -37,13 +37,33 @@ fn is_control_socket(name: &str) -> bool {
         })
 }
 
-/// The line reclaim reports instead of running, with the live instances'
-/// sockets, or None when it may run.
-pub fn skip_reason(live: &[&str]) -> Option<String> {
-    (!live.is_empty()).then(|| {
+/// What connecting to another instance's control socket found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// It answered: that instance runs.
+    Answered,
+    /// No file, or nothing listens: a socket left by an instance that quit.
+    Gone,
+    /// Any other error: it may run.
+    Unknown,
+}
+
+/// Why reclaim skips this run, or None when it may run: it runs only
+/// when the state folder could be listed (`probes` is Some) and every
+/// other instance's socket is gone.
+pub fn skip_reason(probes: Option<&[(&str, Probe)]>) -> Option<String> {
+    let Some(probes) = probes else {
+        return Some("skipped: the state folder can't be listed to find other instances".into());
+    };
+    let alive: Vec<&str> = probes
+        .iter()
+        .filter(|(_, probe)| *probe != Probe::Gone)
+        .map(|(name, _)| *name)
+        .collect();
+    (!alive.is_empty()).then(|| {
         format!(
-            "skipped: another Agent Screen is running ({}), and may still be saving a display's identity",
-            live.join(", ")
+            "skipped: another Agent Screen may be running ({}) and saving a display's identity",
+            alive.join(", ")
         )
     })
 }
@@ -85,8 +105,23 @@ mod tests {
 
     #[test]
     fn reclaim_runs_only_alone() {
-        assert_eq!(skip_reason(&[]), None);
-        let line = skip_reason(&["control-e2e.sock"]).unwrap();
-        assert!(line.starts_with("skipped: another Agent Screen is running (control-e2e.sock)"));
+        assert_eq!(skip_reason(Some(&[])), None);
+        assert_eq!(
+            skip_reason(Some(&[("control-dev.sock", Probe::Gone)])),
+            None
+        );
+        let line = skip_reason(Some(&[("control-e2e.sock", Probe::Answered)])).unwrap();
+        assert!(line.contains("(control-e2e.sock)"), "{line}");
+    }
+
+    #[test]
+    fn a_probe_that_can_not_tell_skips_the_run() {
+        let probes = [
+            ("control.sock", Probe::Gone),
+            ("control-e2e.sock", Probe::Unknown),
+        ];
+        let line = skip_reason(Some(&probes)).unwrap();
+        assert!(line.contains("(control-e2e.sock)"), "{line}");
+        assert!(skip_reason(None).unwrap().contains("can't be listed"));
     }
 }

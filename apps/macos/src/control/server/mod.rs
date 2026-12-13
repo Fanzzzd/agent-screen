@@ -265,6 +265,15 @@ const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_mill
 /// How often the app looks for orphaned MCP processes.
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Set once this process listens on its control socket: other instances
+/// then find it there (ColorSync reclaim, #489).
+static LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process listens on its control socket.
+pub fn listening() -> bool {
+    LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Start listening. Events arrive on the returned receiver.
 pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     let path = socket_path();
@@ -277,6 +286,7 @@ pub fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     let std_listener = std::os::unix::net::UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     std_listener.set_nonblocking(true)?;
+    LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
     let (events, rx) = mpsc::unbounded();
     let ledger = Arc::new(Ledger::persistent(crate::state::store()));
     let _ = LEDGER.set((ledger.clone(), Mutex::default()));

@@ -252,17 +252,18 @@ pub struct Report {
 /// Run the helper. Blocking, up to a few seconds. `listening`: this
 /// process is the app, on its own control socket, not the command line.
 pub fn reclaim(listening: bool) -> Result<Report, String> {
-    // Another instance may have an identity queued and not yet saved,
-    // which this run would drop (#489): run only alone.
-    if let Some(line) = others_alive(listening) {
-        return Ok(Report {
-            records: count_records(),
-            line,
-        });
-    }
     // An identity `remember` queued and not yet saved would be dropped.
     if !crate::state::store().settle(SETTLE_LIMIT) {
         return Err("identities are still being saved; reclaim waits".into());
+    }
+    // So would another instance's, which this one can't wait for (#489):
+    // run only alone. Checked after the wait, right before the read.
+    if let Some(why) = others_alive(listening) {
+        let records = count_records();
+        return Ok(Report {
+            records,
+            line: format!("{why}; {records} display records"),
+        });
     }
     let mut args = vec![
         "-n".to_string(),
@@ -296,25 +297,42 @@ pub fn reclaim(listening: bool) -> Result<Report, String> {
 }
 
 /// Why reclaim skips this run: another instance's control socket in the
-/// state folder answers (`model::reclaim_guard`). None when none does.
+/// state folder answers, or can't be probed (`model::reclaim_guard`).
+/// None when every other one is gone. `listening`: this process owns its
+/// control socket, which is then left out.
 fn others_alive(listening: bool) -> Option<String> {
-    use agent_screen_model::reclaim_guard::{other_sockets, skip_reason};
+    use agent_screen_model::reclaim_guard::{Probe, other_sockets, skip_reason};
+    use std::io::ErrorKind;
     let dir = agent_screen_mcp::endpoint::state_dir();
     let own = agent_screen_mcp::endpoint::socket_path();
     let own = own.file_name().and_then(|n| n.to_str()).map(str::to_string);
-    let names: Vec<String> = std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default();
     let own = if listening { own.as_deref() } else { None };
-    let live: Vec<&str> = other_sockets(&names, own)
-        .into_iter()
-        .filter(|name| std::os::unix::net::UnixStream::connect(dir.join(name)).is_ok())
-        .collect();
-    skip_reason(&live)
+    let names: Option<Vec<String>> = std::fs::read_dir(&dir).ok().and_then(|entries| {
+        entries
+            .map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+            .collect()
+    });
+    let probes: Option<Vec<(&str, Probe)>> = names.as_ref().map(|names| {
+        other_sockets(names, own)
+            .into_iter()
+            .map(|name| {
+                let probe = match std::os::unix::net::UnixStream::connect(dir.join(name)) {
+                    Ok(_) => Probe::Answered,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        Probe::Gone
+                    }
+                    Err(_) => Probe::Unknown,
+                };
+                (name, probe)
+            })
+            .collect()
+    });
+    skip_reason(probes.as_deref())
 }
 
 /// The display's identity, as ColorSync's registry names it.
