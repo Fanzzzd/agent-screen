@@ -1,3 +1,6 @@
+<!-- From a fork, keep "Allow edits by maintainers" checked. The maintainer
+may push a small fix to your branch to land it, and it still merges as yours. -->
+
 ## What and why
 
 What changes for users, and why.
