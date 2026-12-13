@@ -1,4 +1,4 @@
-//! CoreDevice real-time HID pointer, synthetic touch scroll, verified Consumer `0x0C`
+//! `CoreDevice` real-time HID pointer, synthetic touch scroll, verified Consumer `0x0C`
 //! hardware buttons, `mainKeyboard` keys, pasteboard text entry (never touching Mac
 //! clipboard), and standalone `ScreenCaptureServiceClient` PNG capture.
 
@@ -57,24 +57,30 @@ impl HidMetrics {
     }
 
     pub(crate) fn p95_ms(&self) -> f64 {
-        percentile_slice(self.recent_ms.as_slices(), 0.95)
+        let (front, back) = self.recent_ms.as_slices();
+        percentile(&[front, back].concat(), 0.95)
     }
 }
 
-fn percentile_slice(slices: (&[f64], &[f64]), p: f64) -> f64 {
-    let len = slices.0.len() + slices.1.len();
-    if len == 0 {
+/// The `p` quantile (0 to 1) of `vals` by nearest rank; 0 when empty.
+pub(crate) fn percentile(vals: &[f64], p: f64) -> f64 {
+    if vals.is_empty() {
         return 0.0;
     }
-    let mut sorted = Vec::with_capacity(len);
-    sorted.extend_from_slice(slices.0);
-    sorted.extend_from_slice(slices.1);
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let last = sorted.len() - 1;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "p is in 0..=1, so the rank is a small non-negative index"
+    )]
+    let idx = (last as f64 * p).round() as usize;
+    sorted[idx.min(last)]
 }
 
-/// CoreDevice HID input controller bound to an active `displayservice` lease.
+/// `CoreDevice` HID input controller bound to an active `displayservice` lease.
 pub(crate) struct CdInput {
     udid: String,
     uhid: UniversalHidServiceClient<Box<dyn ReadWrite>>,
@@ -347,7 +353,11 @@ impl CdInput {
     }
 
     async fn ensure_main_keyboard(&mut self) -> Result<bool, String> {
-        if self.main_keyboard.as_ref().is_some_and(|kb| kb.is_active()) {
+        if self
+            .main_keyboard
+            .as_ref()
+            .is_some_and(MainKeyboardService::is_active)
+        {
             return Ok(true);
         }
         match Box::pin(self.uhid.create_main_keyboard()).await {
@@ -465,7 +475,7 @@ impl CdInput {
         Ok(())
     }
 
-    /// Dispatch a logical [`PhoneKey`] through the model's single CoreDevice key table.
+    /// Dispatch a logical [`PhoneKey`] through the model's single `CoreDevice` key table.
     pub(crate) async fn press_key(
         &mut self,
         key: PhoneKey,
@@ -571,4 +581,14 @@ pub(crate) async fn take_screenshot(
     Box::pin(sc.take_screenshot(None, ImageFormat::Png))
         .await
         .map_err(|e| format!("ScreenCaptureServiceClient::take_screenshot failed: {e}"))
+}
+
+/// Width and height from a PNG's `IHDR` chunk, when both are non-zero.
+pub(crate) fn png_dims(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    (width > 0 && height > 0).then_some((width, height))
 }
