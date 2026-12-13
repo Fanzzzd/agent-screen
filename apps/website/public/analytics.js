@@ -149,7 +149,7 @@
   // Watch 4 agents live on the home page: count each time the dialog opens.
   // Only the .try button opens it, and the dialog's open attribute is the source of truth.
   var live = document.getElementById('live');
-  if (live instanceof HTMLDialogElement && window.MutationObserver) {
+  if (live && 'open' in live && window.MutationObserver) {
     var liveOpen = live.open;
     new MutationObserver(function () {
       if (live.open && !liveOpen) capture('peek_opened', { trigger: 'try_button' });
