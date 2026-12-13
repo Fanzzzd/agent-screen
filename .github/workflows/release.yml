@@ -467,12 +467,17 @@ jobs:
           ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
       - name: Update website download version and push to main
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          today="$(date -u +%Y-%m-%d)"
+          # The release's own date (UTC), so a late or repeated sync dates
+          # the sitemap and llms*.txt by the release, not by this run.
+          published="$(gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" --json publishedAt --jq .publishedAt)"
+          released="${published:0:10}"
+          [[ "$released" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "::error::v$VERSION has no publish date ($published)"; exit 1; }
           for attempt in 1 2 3 4 5; do
             git fetch origin main
             git reset --hard origin/main
@@ -483,7 +488,7 @@ jobs:
               echo "The website already points at v$pinned, newer than v$VERSION; leaving it."
               exit 0
             fi
-            node apps/website/scripts/set-release-version.mjs "$VERSION" "$today"
+            node apps/website/scripts/set-release-version.mjs "$VERSION" "$released"
             node apps/website/scripts/version-media.mjs --check
             if git diff --quiet apps/website server.json; then
               echo "Website already points at v$VERSION."
@@ -522,14 +527,16 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
       # Every step may fail without failing the release; the last one
-      # reports it. The checkout is the release commit, whose server.json
-      # gets the version below.
+      # reports it. The checkout is the release's tag, so a later main
+      # never lends its metadata to this version; its server.json gets the
+      # version below.
       - id: checkout
         continue-on-error: true
         timeout-minutes: 3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: refs/tags/v${{ needs.build.outputs.version }}
       - id: cosign
         if: steps.checkout.outcome == 'success'
         continue-on-error: true
@@ -543,7 +550,8 @@ jobs:
         run: |
           set -euo pipefail
           # prepare-release doesn't bump server.json; sync-website does
-          # that on main after the release commit.
+          # that on main after the tag. A tag without server.json fails
+          # here and is reported below.
           jq --arg v "$VERSION" '.version = $v' server.json > "$RUNNER_TEMP/server.json"
           mv "$RUNNER_TEMP/server.json" server.json
           # The registry refuses a version twice.
