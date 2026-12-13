@@ -52,7 +52,7 @@
       "mainEntityOfPage": "https://agentscreen.app/virtual-display/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-12-10",
+      "dateModified": "2026-12-13",
       "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
       "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
     },
@@ -72,7 +72,7 @@
           "name": "How does Agent Screen expose macOS virtual displays as an MCP server?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "AgentScreen mcp runs locally over stdio and exposes 19 tools (create_display, use_display, computer, get_window_state, act_on_element, request_help, and more) for Claude Code, Codex, Cursor, and 11 other MCP clients."
+            "text": "AgentScreen mcp runs locally over stdio and exposes 20 tools (create_display, use_display, computer, get_window_state, act_on_element, request_help, app_notes, and more) for Claude Code, Codex, Cursor, and 11 other MCP clients."
           }
         },
         {
@@ -137,7 +137,7 @@
       <div class="doc-meta">
         <span>Written in Rust</span>
         <span>Open Architecture Decision Records in <code>docs/adr/</code></span>
-        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-13">Dec 13, 2026</time></span>
       </div>
     </header>
 
@@ -304,7 +304,7 @@
           <details class="faq-item">
             <summary>How does Agent Screen expose macOS virtual displays as an MCP server?</summary>
             <div class="faq-body">
-              <p><code>AgentScreen mcp</code> runs locally over stdio and exposes 19 tools (<code>create_display</code>, <code>use_display</code>, <code>computer</code>, <code>get_window_state</code>, <code>act_on_element</code>, <code>request_help</code>, and more) for Claude Code, Codex, Cursor, and 11 other MCP clients. See the <a href="/mcp-clients/">MCP client setup guide</a>.</p>
+              <p><code>AgentScreen mcp</code> runs locally over stdio and exposes 20 tools (<code>create_display</code>, <code>use_display</code>, <code>computer</code>, <code>get_window_state</code>, <code>act_on_element</code>, <code>request_help</code>, <code>app_notes</code>, and more) for Claude Code, Codex, Cursor, and 11 other MCP clients. See the <a href="/mcp-clients/">MCP client setup guide</a>.</p>
             </div>
           </details>
           <details class="faq-item">

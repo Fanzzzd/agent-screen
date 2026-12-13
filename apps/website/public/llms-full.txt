@@ -104,7 +104,7 @@ When a client closes its server, the session's displays wait 2 seconds for it to
 
 The app answers MCP versions 2024-11-05 through 2026-07-28, using rmcp 3.5. A 2026-07-28 client sends no `initialize`; each request names its version in `_meta`, and `server/discover` describes the server.
 
-### The 19 tools
+### The 20 tools
 
 - `create_display`, `end_display`: get the session's display (with a read-only local `preview_url`; `new: true` adds another, up to four), or finish with it.
 - `use_display`: attach to the user's physical screen (needs Allow agents on your screens; input goes through the Input Queue), or with `phone` to a connected phone.
@@ -113,6 +113,7 @@ The app answers MCP versions 2024-11-05 through 2026-07-28, using rmcp 3.5. A 20
 - `record_display`: record the display to MP4 in ~/Movies/Agent Screen with app audio and an action timeline.
 - `get_window_state`, `act_on_element`: one window's screenshot and numbered accessibility tree, and actions on its elements.
 - `wait_for_change`: wait until a window or element changes, or an element appears or disappears; returns only what changed.
+- `app_notes`: read and record per-app notes on what works, by bundle id. An app's note comes with the first `launch_app`, `place_window` or `get_window_state` of it.
 - `set_disposition`: keep or close a window at review, or set its Window Turn, purpose, and yield timing.
 - `wait_for_control`, `request_help`, `request_control`: wait out a Takeover, ask the user to step in, or ask for the display back.
 - `input_queue`: inspect, wait for, defer, withdraw, or finish this session's requests to use the user's pointer.
