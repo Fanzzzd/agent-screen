@@ -1,7 +1,7 @@
 use super::buttons::{LEFT, OTHER, RIGHT, UserButtonState, event_button_slot};
 use super::observer::{
     ObserverState, note_user_input, noted_here, now_us, observe_tap_event, observed_idle,
-    observer_token_with, user_input_seq,
+    observer_token_with, user_input_seq, vouched_token_with,
 };
 use super::{TAG, observer_user_idle, user_event};
 use agent_screen_model::app_turn::What;
@@ -125,6 +125,50 @@ fn observer_lifecycle_preserves_early_events_and_invalidates_tokens_across_outag
         true
     });
     assert_eq!(tok_raced, None);
+}
+
+#[test]
+fn main_thread_trusts_a_recent_live_check_of_the_same_span() {
+    use agent_screen_model::tap_health::{Check, MAX_AGE_US};
+    let obs = ObserverState::new();
+    let health = std::sync::Mutex::new(None);
+    let prep = obs.begin_enable();
+    assert!(obs.publish_enabled(prep, true, 1_000_000));
+    let tok = obs.token().expect("watching");
+
+    // No live check yet: not trusted.
+    assert_eq!(vouched_token_with(&obs, &health, 1_000_000), None);
+
+    // A live check that saw the tap enabled vouches until it ages out.
+    *health.lock().unwrap() = Some(Check {
+        token: tok,
+        at_us: 1_000_000,
+    });
+    assert_eq!(vouched_token_with(&obs, &health, 1_200_000), Some(tok));
+    assert_eq!(
+        vouched_token_with(&obs, &health, 1_000_001 + MAX_AGE_US),
+        None
+    );
+
+    // An outage after the check moves the token: the old check is void,
+    // even once the tap is back and the check is still young.
+    obs.disable();
+    assert_eq!(vouched_token_with(&obs, &health, 1_300_000), None);
+    let prep = obs.begin_enable();
+    assert!(obs.publish_enabled(prep, true, 1_400_000));
+    assert_eq!(vouched_token_with(&obs, &health, 1_400_000), None);
+
+    // So is a debug outage.
+    let tok2 = obs.token().expect("watching again");
+    *health.lock().unwrap() = Some(Check {
+        token: tok2,
+        at_us: 1_500_000,
+    });
+    assert_eq!(vouched_token_with(&obs, &health, 1_500_000), Some(tok2));
+    obs.set_debug_down(true, 1_600_000);
+    assert_eq!(vouched_token_with(&obs, &health, 1_600_000), None);
+    obs.set_debug_down(false, 1_700_000);
+    assert_eq!(vouched_token_with(&obs, &health, 1_700_000), None);
 }
 
 #[test]

@@ -4,6 +4,7 @@ use super::buttons::user_buttons_at;
 use super::is_agent_screen_tag;
 use crate::mac::native;
 use crate::mac::native::Native;
+use agent_screen_model::tap_health;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -232,13 +233,63 @@ pub fn user_input_seq() -> u64 {
 /// watching or its CGEventTap is currently disabled in WindowServer (even if
 /// a stalled tap thread has not yet processed `TapDisabledByTimeout`).
 /// Two equal tokens prove no disable or recovery occurred between the two reads.
+/// Makes a WindowServer call: never on the main thread. Each answer is kept
+/// for `vouched_token`.
 pub fn observer_token() -> Option<ObserverToken> {
-    observer_token_with(&OBSERVER, || {
+    let at_us = now_us();
+    let token = observer_token_with(&OBSERVER, || {
         TAP.lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
-    })
+    });
+    *HEALTH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        token.map(|token| tap_health::Check { token, at_us });
+    token
+}
+
+/// The last live check of the tap, made off the main thread.
+static HEALTH: std::sync::Mutex<Option<tap_health::Check<ObserverToken>>> =
+    std::sync::Mutex::new(None);
+
+/// The observer's current token when a recent live check vouches for it,
+/// without a WindowServer call, so the main thread may ask.
+fn vouched_token() -> Option<ObserverToken> {
+    vouched_token_with(&OBSERVER, &HEALTH, now_us())
+}
+
+pub(super) fn vouched_token_with(
+    state: &ObserverState,
+    health: &std::sync::Mutex<Option<tap_health::Check<ObserverToken>>>,
+    now_us: u64,
+) -> Option<ObserverToken> {
+    let current = state.token()?;
+    let check = *health
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tap_health::vouches(check.as_ref(), &current, now_us).then_some(current)
+}
+
+/// Ask WindowServer about the tap every `CHECK_EVERY_MS` on a thread of
+/// its own, so readers on the main thread never wait for it.
+fn check_health_forever() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("agent-screen-tap-health".into())
+        .spawn(|| {
+            loop {
+                observer_token();
+                thread::sleep(std::time::Duration::from_millis(tap_health::CHECK_EVERY_MS));
+            }
+        });
+    if spawned.is_err() {
+        STARTED.store(false, Ordering::SeqCst);
+    }
 }
 
 pub(super) fn observer_token_with(
@@ -261,10 +312,11 @@ pub fn observer_user_idle() -> Option<f64> {
 }
 
 /// Idle seconds for all tapped input types while the observer is watching and
-/// its tap is live in WindowServer, unaffected by Agent Screen posts; None
-/// when the observer is not watching or disabled.
+/// a live check from the last `MAX_AGE_US` vouches for its tap, unaffected
+/// by Agent Screen posts; None when the observer is not watching, disabled,
+/// or unchecked. Makes no WindowServer call, so the main thread may ask.
 pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
-    observer_token()?;
+    vouched_token()?;
     OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
 }
 
@@ -377,6 +429,7 @@ pub fn recover_observer() {
                 }
             };
             if published {
+                observer_token();
                 log::info!("input queue: input observer recovered; a new approval is required");
             }
             RECOVERING.store(false, Ordering::Release);
@@ -529,6 +582,8 @@ pub fn watch() {
             let enabled = CGEvent::tap_is_enabled(&tap);
             *TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendablePort(tap));
             OBSERVER.publish_enabled(preparing, enabled, now_us());
+            observer_token();
+            check_health_forever();
             let _ = ready_tx.send(());
             CFRunLoop::run();
             drop(source);
