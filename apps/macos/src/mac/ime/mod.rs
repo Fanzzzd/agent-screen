@@ -17,6 +17,7 @@ mod idle;
 mod source;
 pub use borrow::{may_borrow, type_keys};
 pub use handback::return_front_unless;
+pub(crate) use idle::tidy_user_idle;
 pub use idle::{note_posted, user_idle};
 pub use source::{current_kind, input_method_bundle, secure_input};
 

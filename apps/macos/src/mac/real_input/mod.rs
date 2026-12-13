@@ -12,10 +12,11 @@ mod menu;
 mod observer;
 mod restore;
 pub use menu::pick_menu_item;
+pub(crate) use observer::tidy_tapped_idle;
 pub use observer::{
-    ObserverToken, debug_down, debug_is_down, debug_observer_timeout, note_user_input,
-    note_user_touch, observer_enabled, observer_tapped_idle, observer_token, recover_observer,
-    user_event_at, user_input_seq, watch, watching,
+    ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
+    note_user_input, note_user_touch, observer_enabled, observer_tapped_idle, observer_token,
+    recover_observer, user_event_at, user_input_seq, watch, watching,
 };
 
 pub use buttons::{
@@ -23,8 +24,7 @@ pub use buttons::{
     user_buttons_event,
 };
 #[cfg(test)]
-pub use observer::{noted_here, user_event};
-pub(crate) use observer::{observer_user_idle, vouched_observer_token};
+pub use observer::{noted_here, observer_user_idle, user_event};
 
 #[cfg(test)]
 pub use buttons::user_buttons;

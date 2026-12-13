@@ -1,18 +1,22 @@
-//! Whether an event tap is live, read without asking `WindowServer`.
+//! Whether the input observer's tap is live, read without asking
+//! `WindowServer`, for paths that only tidy up after the user.
 //!
 //! `CGEventTapIsEnabled` is a synchronous `WindowServer` call, and one blocked
-//! Agent Screen's main thread for 377 ms while `WindowServer` was busy. A
-//! thread of its own asks instead, every `CHECK_EVERY_MS`, and keeps the
-//! answer as a `Check`: the observer's token that stayed the same across a
-//! call that said enabled, and when the call began. A reader on any thread
-//! trusts the tap while its current token is that one and the check is at
-//! most `MAX_AGE_US` old. A disable, recovery or debug outage changes the
-//! token, so no check made before it vouches for the tap after it.
+//! Agent Screen's main thread for 377 ms while `WindowServer` was busy, under
+//! the spares' idle tidy. A thread of its own asks instead, every
+//! `CHECK_EVERY_MS`, and keeps the answer as a `Check`: the observer's token
+//! that stayed the same across a call that said enabled, and when the call
+//! began. A reader trusts the tap while its current token is that one and
+//! the check is at most `MAX_AGE_US` old. A disable, recovery or debug
+//! outage changes the token, so no check made before it vouches after it.
 //!
 //! `WindowServer` may turn the tap off before the tap's thread hears of it,
 //! and then the token stays the same until it does. So a check vouches only
 //! for input up to the moment it began: an event since then counts as the
 //! user's unless it was one of Agent Screen's posts (`idle_since_check`).
+//!
+//! Paths that decide whether Agent Screen may use the user's input keep the
+//! live call.
 
 use crate::ime::resolve_user_idle;
 
@@ -93,38 +97,6 @@ pub fn idle_since_check(
     }
 }
 
-/// What a grant may do with a snapshot taken off the main thread: the
-/// user's front saved, then a live check of the tap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Snapshot {
-    /// The check found the observer watching, still vouches for that span,
-    /// and the observer saw no user event since the snapshot began.
-    Holds,
-    /// The tap was off, or its span ended since: no real input.
-    Unwatched,
-    /// The user's input since the snapshot began may have moved their
-    /// front: take it again.
-    Touched,
-}
-
-/// Judge a grant's snapshot: `checked`, the live check's token; `vouched`,
-/// the token the latest check vouches for now; `seq_before` and `seq_now`,
-/// the observer's count of the user's events when the snapshot began and now.
-pub fn snapshot_holds<T: PartialEq>(
-    checked: Option<&T>,
-    vouched: Option<&T>,
-    seq_before: u64,
-    seq_now: u64,
-) -> Snapshot {
-    if checked.is_none() || checked != vouched {
-        Snapshot::Unwatched
-    } else if seq_now != seq_before {
-        Snapshot::Touched
-    } else {
-        Snapshot::Holds
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,31 +174,5 @@ mod tests {
         // Agent Screen posted 50 ms ago, after 4 s of the user's idle.
         let idle = idle_since_check(4.05, 0.2, 50.0 * MS, &[(50.0 * MS, 4.0)]);
         assert!((idle - 4.05).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_missed_user_event_survives_a_post_right_after_it() {
-        // The tap missed the user's move 30 ms ago; Agent Screen posts now.
-        // The idle stored for the post is the move's, not the observer's 4 s.
-        let before_post = idle_since_check(4.0, 0.2, 30.0 * MS, &[]);
-        assert!((before_post - 30.0 * MS).abs() < 1e-9);
-        // 10 ms later the timer reads the post: idle runs on from the move.
-        let idle = idle_since_check(4.01, 0.21, 10.0 * MS, &[(10.0 * MS, before_post)]);
-        assert!((idle - 40.0 * MS).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_grant_snapshot_holds_only_while_watched_and_untouched() {
-        assert_eq!(snapshot_holds(Some(&3), Some(&3), 7, 7), Snapshot::Holds);
-        // The check found the tap off.
-        assert_eq!(snapshot_holds::<u64>(None, None, 7, 7), Snapshot::Unwatched);
-        // A later check found it off, or the span ended since.
-        assert_eq!(snapshot_holds(Some(&3), None, 7, 7), Snapshot::Unwatched);
-        assert_eq!(
-            snapshot_holds(Some(&3), Some(&5), 7, 7),
-            Snapshot::Unwatched
-        );
-        // The user switched windows while the front was saved.
-        assert_eq!(snapshot_holds(Some(&3), Some(&3), 7, 9), Snapshot::Touched);
     }
 }

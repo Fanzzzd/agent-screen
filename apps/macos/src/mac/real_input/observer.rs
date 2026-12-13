@@ -122,21 +122,6 @@ impl ObserverState {
             .is_ok()
     }
 
-    /// Mark the observer disabled for `token`'s span only: a live check that
-    /// found the tap off says so before the tap's thread hears of it, and a
-    /// check that finishes after a recovery leaves the new span alone. True
-    /// when it ended the span.
-    pub(super) fn disable_span(&self, token: ObserverToken) -> bool {
-        self.state
-            .compare_exchange(
-                token.0,
-                (token.0 & !1).wrapping_add(2),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_ok()
-    }
-
     /// Mark the observer disabled and advance its epoch.
     pub(super) fn disable(&self) {
         let _ = self
@@ -166,6 +151,7 @@ impl ObserverState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn idle_at(&self, now_us: u64) -> Option<f64> {
         observed_idle(self.watching(), self.last_us.load(Ordering::SeqCst), now_us)
     }
@@ -247,8 +233,7 @@ pub fn user_input_seq() -> u64 {
 /// watching or its CGEventTap is currently disabled in WindowServer (even if
 /// a stalled tap thread has not yet processed `TapDisabledByTimeout`).
 /// Two equal tokens prove no disable or recovery occurred between the two reads.
-/// Makes a WindowServer call: never on the main thread. Each answer is kept
-/// for `vouched_token`.
+/// Makes a WindowServer call. Each answer is kept for `tidy_tapped_idle`.
 pub fn observer_token() -> Option<ObserverToken> {
     let seq = CHECK_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let at_us = now_us();
@@ -262,18 +247,21 @@ pub fn observer_token() -> Option<ObserverToken> {
     token
 }
 
+/// The tap's port, retained, so the WindowServer call doesn't hold `TAP`'s
+/// lock, which `recover_observer` takes on the main thread.
+fn tap_port() -> Option<CFRetained<CFMachPort>> {
+    TAP.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map(|p| p.0.clone())
+}
+
 /// The latest live check of the tap, made off the main thread.
 static HEALTH: std::sync::Mutex<tap_health::Health<ObserverToken>> =
     std::sync::Mutex::new(tap_health::Health::new());
 
 /// Numbers the live checks as they begin.
 static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// The observer's current token when the latest live check vouches for it,
-/// without a WindowServer call, so the main thread may ask.
-pub(crate) fn vouched_observer_token() -> Option<ObserverToken> {
-    vouched_check(&OBSERVER, &HEALTH, now_us()).map(|c| c.token)
-}
 
 /// The latest live check, when it vouches for the observer's current token.
 pub(super) fn vouched_check(
@@ -293,7 +281,7 @@ pub(super) fn vouched_check(
 }
 
 /// Ask WindowServer about the tap every `CHECK_EVERY_MS` on a thread of
-/// its own, so readers on the main thread never wait for it.
+/// its own, so `tidy_tapped_idle` never waits for it.
 fn check_health_forever() {
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -318,11 +306,6 @@ pub(super) fn observer_token_with(
 ) -> Option<ObserverToken> {
     let before = state.token()?;
     if !tap_enabled() {
-        // WindowServer turned the tap off: end the span now rather than
-        // when the tap's thread hears of it, as its own disable would.
-        if state.disable_span(before) {
-            observer_ended_by_check();
-        }
         return None;
     }
     let after = state.token()?;
@@ -330,19 +313,25 @@ pub(super) fn observer_token_with(
 }
 
 /// Seconds since the user's last noted event. None while the observer
-/// isn't watching, and until it has seen an event since it began. No
-/// WindowServer call: `user_idle` bounds its fallback with it.
-pub(crate) fn observer_user_idle() -> Option<f64> {
+/// isn't watching, and until it has seen an event since it began.
+#[cfg(test)]
+pub fn observer_user_idle() -> Option<f64> {
     OBSERVER.idle_at(now_us())
 }
 
 /// Idle seconds for all tapped input types while the observer is watching and
-/// a live check from the last `MAX_AGE_US` vouches for its tap, unaffected
-/// by Agent Screen posts, and the check's age in seconds; None when the
-/// observer is not watching, disabled, or unchecked. Makes no WindowServer
-/// call, so the main thread may ask. The check vouches only for input up to
-/// its start: `tap_health::idle_since_check` judges what came after.
-pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<(f64, f64)> {
+/// its tap is live in WindowServer, unaffected by Agent Screen posts; None
+/// when the observer is not watching or disabled.
+pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+    observer_token()?;
+    OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+}
+
+/// As `observer_tapped_idle`, with no WindowServer call: the latest check
+/// off the main thread vouches for the tap instead, and its age in seconds
+/// comes along (`tap_health::idle_since_check`). Only for paths that tidy up
+/// after the user; none that decides on the user's input.
+pub(crate) fn tidy_tapped_idle(raw_hid_secs: f64) -> Option<(f64, f64)> {
     let now = now_us();
     let check = vouched_check(&OBSERVER, &HEALTH, now)?;
     let tapped = OBSERVER.tapped_idle_at(raw_hid_secs, now)?;
@@ -350,6 +339,14 @@ pub fn observer_tapped_idle(raw_hid_secs: f64) -> Option<(f64, f64)> {
     Some((tapped, age.as_secs_f64()))
 }
 
+/// Lock-free variant of `observer_tapped_idle` (no `CGEventTapIsEnabled` IPC)
+/// used by `ime::note_posted` right before `CGEvent::post` so key posting
+/// never inserts a live tap IPC after `send_keys`'s final touch check.
+pub fn cached_observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
+    OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+}
+
+#[cfg(test)]
 pub(super) fn observed_idle(watching: bool, last_us: u64, now_us: u64) -> Option<f64> {
     (watching && last_us > 0).then(|| now_us.saturating_sub(last_us) as f64 / 1e6)
 }
@@ -382,37 +379,16 @@ fn notify_user_took_input() {
 
 fn observer_disabled() {
     OBSERVER.disable();
-    end_armed_grant();
-}
-
-/// A live check ended the observer's span: as a tap disable does, it ends
-/// an armed grant.
-fn observer_ended_by_check() {
-    log::warn!("input queue: the observer's tap was off in WindowServer");
-    end_armed_grant();
-}
-
-fn end_armed_grant() {
     if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
         notify_user_took_input();
     }
 }
 
-/// Actual tap health. Makes a WindowServer call.
+/// Actual tap health.
 pub fn observer_enabled() -> bool {
-    tap_port().is_some_and(|tap| CGEvent::tap_is_enabled(&tap))
+    let tap = TAP.lock().unwrap_or_else(|e| e.into_inner());
+    tap.as_ref().is_some_and(|p| CGEvent::tap_is_enabled(&p.0))
 }
-
-/// The tap's port, retained, so no WindowServer call holds `TAP`'s lock.
-fn tap_port() -> Option<CFRetained<CFMachPort>> {
-    TAP.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .map(|p| p.0.clone())
-}
-
-/// Whether the tap was made, read without `TAP`'s lock: the main thread asks.
-static HAS_TAP: AtomicBool = AtomicBool::new(false);
 
 /// Recover only after the shell has revoked the old grant and finished
 /// releasing its inputs. Runs off the main thread so WindowServer event-tap
@@ -421,7 +397,7 @@ pub fn recover_observer() {
     if watching() || debug_is_down() {
         return;
     }
-    let has_tap = HAS_TAP.load(Ordering::SeqCst);
+    let has_tap = TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     // Before Accessibility a key tap makes macOS ask for Input Monitoring:
     // the launch's guard holds here too (#342).
     if !has_tap && !crate::mac::ax::is_trusted() {
@@ -459,17 +435,19 @@ pub fn recover_observer() {
     let _ = thread::Builder::new()
         .name("agent-screen-tap-recover".into())
         .spawn(|| {
-            let published = match tap_port() {
-                Some(tap) => {
-                    let preparing = OBSERVER.begin_enable();
-                    CGEvent::tap_enable(&tap, true);
-                    let enabled = CGEvent::tap_is_enabled(&tap);
-                    OBSERVER.publish_enabled(preparing, enabled, now_us())
+            let published = {
+                let tap = TAP.lock().unwrap_or_else(|e| e.into_inner());
+                match tap.as_ref() {
+                    Some(p) => {
+                        let preparing = OBSERVER.begin_enable();
+                        CGEvent::tap_enable(&p.0, true);
+                        let enabled = CGEvent::tap_is_enabled(&p.0);
+                        OBSERVER.publish_enabled(preparing, enabled, now_us())
+                    }
+                    None => false,
                 }
-                None => false,
             };
             if published {
-                observer_token();
                 log::info!("input queue: input observer recovered; a new approval is required");
             }
             RECOVERING.store(false, Ordering::Release);
@@ -479,8 +457,8 @@ pub fn recover_observer() {
 /// E2E-only control hook: disable the real tap and take its timeout path.
 /// The control handler gates this behind debug_methods and the e2e instance.
 pub fn debug_observer_timeout() {
-    if let Some(tap) = tap_port() {
-        CGEvent::tap_enable(&tap, false);
+    if let Some(p) = TAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        CGEvent::tap_enable(&p.0, false);
     }
     observer_disabled();
 }
@@ -621,7 +599,6 @@ pub fn watch() {
             CGEvent::tap_enable(&tap, true);
             let enabled = CGEvent::tap_is_enabled(&tap);
             *TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendablePort(tap));
-            HAS_TAP.store(true, Ordering::SeqCst);
             OBSERVER.publish_enabled(preparing, enabled, now_us());
             check_health_forever();
             let _ = ready_tx.send(());

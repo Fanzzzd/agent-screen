@@ -210,7 +210,8 @@ impl Core {
     /// `READY` are ready. Window and display
     /// queries run off the UI thread.
     fn tidy(&mut self, cx: &mut Context<Self>) {
-        if crate::mac::ime::user_idle() < idle().as_secs_f64() {
+        // Read on the main thread: no WindowServer call (#495).
+        if crate::mac::ime::tidy_user_idle() < idle().as_secs_f64() {
             return;
         }
         // A display change while an app starts makes Chrome lose the place

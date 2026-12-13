@@ -83,32 +83,17 @@ fn untapped_hid_idle() -> f64 {
 
 /// Compute the user's pre-post idle duration BEFORE a Keyboard Borrow key's
 /// final lock-free Stop / user-touch check so acquiring `POSTED` and reading
-/// CoreGraphics idle counters never run AFTER Stop was already checked. Judged
-/// as `user_idle` judges, so a user event the tap missed since its last check
-/// isn't stored as idle time.
+/// CoreGraphics idle counters never run AFTER Stop was already checked.
 pub(super) fn prepare_post_idle() -> f64 {
-    let untapped = untapped_hid_idle();
-    let history = POSTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    idle_with(&history).min(untapped)
-}
-
-/// The user's idle seconds from the observer and the HID timer, with
-/// `history` locked so no post lands between reading the timer and the
-/// posts' ages, which are measured from the same instant.
-fn idle_with(history: &PostedHistory) -> f64 {
-    let now = Instant::now();
+    let history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
     let raw = raw_hid_idle();
-    let (posts, n) = history.snapshot(now);
-    let posts = &posts[..n];
-    match crate::mac::real_input::observer_tapped_idle(raw) {
-        Some((tapped, check_age)) => {
-            agent_screen_model::tap_health::idle_since_check(tapped, check_age, raw, posts)
-        }
+    let now = Instant::now();
+    let untapped = untapped_hid_idle();
+    match crate::mac::real_input::cached_observer_tapped_idle(raw) {
+        Some(tapped) => tapped.min(untapped),
         None => {
-            let seen = crate::mac::real_input::observer_user_idle();
-            resolve_user_idle(raw, seen, posts)
+            let (posts, n) = history.snapshot(now);
+            resolve_user_idle(raw, None, &posts[..n]).min(untapped)
         }
     }
 }
@@ -127,17 +112,42 @@ pub fn note_posted() {
     commit_posted(idle);
 }
 
-/// Seconds since the user last touched the keyboard, pointer, trackpad or
-/// tablet. While the input observer watches, combines the observer's exact
-/// tapped-input idle with CoreGraphics's contamination-free untapped gesture
-/// and tablet idle; an HID event since the tap's last live check counts
-/// unless Agent Screen posted it (`tap_health::idle_since_check`). Falls back to
-/// `POSTED` when the observer isn't watching yet, or no recent check off
-/// the main thread vouches for its tap; the user's events it saw still count.
-pub fn user_idle() -> f64 {
+/// As `user_idle`, with no WindowServer call, for paths that only tidy up
+/// after the user, such as the spares' tidy on the main thread. The tap's
+/// latest check off the main thread vouches for the observer; an HID event
+/// since that check counts unless Agent Screen posted it.
+pub(crate) fn tidy_user_idle() -> f64 {
     let untapped = untapped_hid_idle();
     let history = POSTED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    idle_with(&history).min(untapped)
+    let now = Instant::now();
+    let raw = raw_hid_idle();
+    let (posts, n) = history.snapshot(now);
+    let posts = &posts[..n];
+    let idle = match crate::mac::real_input::tidy_tapped_idle(raw) {
+        Some((tapped, check_age)) => {
+            agent_screen_model::tap_health::idle_since_check(tapped, check_age, raw, posts)
+        }
+        None => resolve_user_idle(raw, None, posts),
+    };
+    idle.min(untapped)
+}
+
+/// Seconds since the user last touched the keyboard, pointer, trackpad or
+/// tablet. While the input observer watches, combines the observer's exact
+/// tapped-input idle with CoreGraphics's contamination-free untapped gesture
+/// and tablet idle, with zero post-dispatch heuristic. Only falls back to
+/// `POSTED` when the observer isn't watching yet.
+pub fn user_idle() -> f64 {
+    let raw = raw_hid_idle();
+    let untapped = untapped_hid_idle();
+    if let Some(tapped) = crate::mac::real_input::observer_tapped_idle(raw) {
+        return tapped.min(untapped);
+    }
+    let history = POSTED.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = raw_hid_idle();
+    let now = Instant::now();
+    let (posts, n) = history.snapshot(now);
+    resolve_user_idle(raw, None, &posts[..n]).min(untapped)
 }
