@@ -136,13 +136,37 @@ pub fn guards(menus: &[Menu], front: Option<i32>, own: i32) -> Option<i32> {
     front.filter(|&f| f != own && menus.iter().all(|m| m.app != f))
 }
 
+/// The longest a press waits for its menu to show (`opening_wait`): as
+/// long as the guard gives menus to close, the bound on holding the
+/// user's keys already accepted there. On a loaded Mac Finder listed its
+/// menu about 490 ms after the right click, past the 160 ms wait, and
+/// three of the user's keys went into it (VM benchmark r28).
+pub const OPENING_MAX: Duration = CLOSE_WAIT;
+
+/// How long a press waits for its menu, given `slowest`, the longest
+/// delay the guard measured since the press: a window list that took
+/// long, or a look that came late. An idle Mac waits one list interval;
+/// each millisecond of delay adds five, as an app the load slows shows
+/// its menu late by several times what the guard sees, up to
+/// `OPENING_MAX`.
+pub fn opening_wait(slowest: Duration) -> Duration {
+    LIST_EVERY
+        .saturating_add(slowest.saturating_mul(5))
+        .min(OPENING_MAX)
+}
+
 /// A right click or menu button can start tracking before the first
 /// window snapshot sees the menu. Keep the user's input count from
 /// before that action so the first such key still closes the menu.
 #[derive(Clone, Copy, Debug)]
 pub struct Opening {
+    /// The app the press went to: only its menu ends the wait.
+    pub app: i32,
     pub front: i32,
     pub input_from: u64,
+    /// The longest delay the guard measured since the press
+    /// (`opening_wait`).
+    pub slowest: Duration,
 }
 
 impl Opening {
@@ -152,14 +176,46 @@ impl Opening {
             since_open: Duration::ZERO,
         };
         let front = guards(&[menu], front, own)?;
-        Some(Self { front, input_from })
+        Some(Self {
+            app,
+            front,
+            input_from,
+            slowest: Duration::ZERO,
+        })
     }
 
-    /// A click may do nothing. With no menu in the first fresh poll
-    /// after one list interval, let the normal watch continue unheld.
-    pub fn waiting(self, waited: Duration, front: Option<i32>, open: bool) -> bool {
-        !open && front.is_none_or(|f| f == self.front) && waited < LIST_EVERY
+    /// The guard measured a delay of `d`: a slow list or a late look.
+    pub fn note_delay(&mut self, d: Duration) {
+        self.slowest = self.slowest.max(d);
     }
+
+    /// A click may do nothing. With no menu of the press's app in the
+    /// first fresh poll after `opening_wait`, let the normal watch
+    /// continue unheld. Another app's menu, as one closing, doesn't end
+    /// the wait.
+    pub fn waiting(self, waited: Duration, front: Option<i32>, open: &[i32]) -> bool {
+        !open.contains(&self.app)
+            && front.is_none_or(|f| f == self.front)
+            && waited < opening_wait(self.slowest)
+    }
+}
+
+/// What a quick accessibility read says about the control a click hits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opener {
+    /// A menu button or another control that opens a menu.
+    Menu,
+    /// A control that opens none, or no element there.
+    NotMenu,
+    /// The hit test or role read failed or ran out of time.
+    Unknown,
+}
+
+/// Whether a click on a control the read found `opener` starts the short
+/// opening hold. A read that failed can't rule a menu out: a slow app is
+/// just where a menu shows late.
+pub fn guards_click(opener: Opener) -> bool {
+    opener != Opener::NotMenu
 }
 
 /// The guard's own hold.

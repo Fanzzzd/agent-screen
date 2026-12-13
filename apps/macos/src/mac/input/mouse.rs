@@ -71,7 +71,10 @@ fn opens_menu(hit: Hit, at: (f64, f64), button: Button, flags: CGEventFlags) -> 
         Button::Right => true,
         Button::Left => {
             flags.contains(CGEventFlags::MaskControl)
-                || (hit.layer == 0 && crate::mac::ax::menu_button_at(hit.target.pid, at))
+                || (hit.layer == 0
+                    && agent_screen_model::menu_guard::guards_click(
+                        crate::mac::ax::menu_opener_at(hit.target.pid, at),
+                    ))
         }
         Button::Middle => false,
     }

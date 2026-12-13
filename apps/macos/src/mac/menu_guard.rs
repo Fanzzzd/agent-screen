@@ -135,6 +135,7 @@ fn watch(pid: i32, prepared: Option<Prepared>) {
             && next.hold.is_none()
         {
             first.since = next.since;
+            first.opening.app = next.opening.app;
         } else {
             guarding.opening = Some(next);
         }
@@ -183,16 +184,19 @@ struct Guard {
     /// Windows at the menu level where `AXCancel` found no menu, left
     /// alone until they go.
     not_menus: Vec<u32>,
+    /// When its last sleep should have ended, and how late it woke.
+    wake_at: Option<Instant>,
+    late: std::time::Duration,
 }
 
-/// Whether a press that may open a menu still waits for its first
-/// listing (`Opening::waiting`).
-fn opening_waits() -> bool {
+/// Whether a press that may open a menu still waits for its app's menu,
+/// the apps with menus `open` (`Opening::waiting`).
+fn opening_waits(open: &[i32]) -> bool {
     let front = super::input::front();
     lock()
         .opening
         .as_ref()
-        .is_some_and(|p| p.opening.waiting(p.since.elapsed(), front, false))
+        .is_some_and(|p| p.opening.waiting(p.since.elapsed(), front, open))
 }
 
 fn run() {
@@ -206,6 +210,8 @@ fn run() {
         input_from: super::key_hold::user_input_seen(),
         failed: None,
         not_menus: Vec::new(),
+        wake_at: None,
+        late: std::time::Duration::ZERO,
     };
     while guard.look() {
         let wait = guard.closed_at.map_or(LOOK_EVERY, |at| {
@@ -218,6 +224,7 @@ fn run() {
                     .all(|o| !o.dismissal.pending()),
             )
         });
+        guard.wake_at = Some(Instant::now() + wait);
         std::thread::park_timeout(wait);
     }
 }
@@ -226,6 +233,12 @@ impl Guard {
     /// One look. False when the guard has nothing left to watch, and its
     /// thread ends.
     fn look(&mut self) -> bool {
+        // A loaded Mac wakes the guard late: a press's menu may show late
+        // too (`menu_guard::opening_wait`).
+        self.late = self
+            .wake_at
+            .take()
+            .map_or(std::time::Duration::ZERO, |at| at.elapsed());
         let due = self.closed_at.is_some()
             || lock().opening.is_some()
             || self.listed.is_none_or(|at| at.elapsed() >= LIST_EVERY);
@@ -259,7 +272,7 @@ impl Guard {
                 other_hold: super::key_hold::other_holding(),
                 user_input: super::key_hold::user_input_seen() != self.input_from,
                 since_close: self.closed_at.map(|at| at.elapsed()),
-                opening: opening_waits(),
+                opening: opening_waits(&self.open_apps()),
                 closing: self.closing,
             };
             match step(l) {
@@ -298,6 +311,7 @@ impl Guard {
         self.listed = Some(listed);
         let pids: Vec<i32> = lock().apps.iter().map(|(p, _)| *p).collect();
         let menus = open_menus(&pids, &mut self.not_menus);
+        let delay = self.late.max(listed.elapsed());
         let was_empty = self.open.is_empty();
         if was_empty && !menus.is_empty() {
             self.input_from = super::key_hold::user_input_seen();
@@ -323,8 +337,12 @@ impl Guard {
                 dismissal: Dismissal::default(),
             });
         }
+        let open_apps = self.open_apps();
         let mut guarding = lock();
         let open = &self.open;
+        if let Some(p) = &mut guarding.opening {
+            p.opening.note_delay(delay);
+        }
         // A snapshot begun before the press can't rule out its menu.
         // Adopt the hold, including any input that arrived before this
         // snapshot. With no menu, step() immediately releases it.
@@ -332,7 +350,7 @@ impl Guard {
             !p.opening.waiting(
                 listed.saturating_duration_since(p.since),
                 super::input::front(),
-                !open.is_empty(),
+                &open_apps,
             )
         }) {
             if let Some(hold) = p.hold {
@@ -404,11 +422,17 @@ impl Guard {
         }
         if !self.open.iter().any(|o| self.closes(o)) {
             let others = !self.open.is_empty();
-            match after_close(End::NotMenu, self.hold.is_some(), opening_waits(), others) {
+            let opening = opening_waits(&self.open_apps());
+            match after_close(End::NotMenu, self.hold.is_some(), opening, others) {
                 Step::KeepForOpening => self.keep_for_opening(),
                 _ => self.release(End::NotMenu),
             }
         }
+    }
+
+    /// The apps with a menu open.
+    fn open_apps(&self) -> Vec<i32> {
+        self.open.iter().map(|o| o.pid).collect()
     }
 
     /// Whether the close under way covers menu `o` (`closes`).

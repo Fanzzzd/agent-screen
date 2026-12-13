@@ -12,7 +12,7 @@ mod text;
 mod tree;
 mod window;
 
-pub(crate) use actions::menu_button_at;
+pub(crate) use actions::menu_opener_at;
 pub use actions::{
     Action, action_result_if, actions, drag_slider, element_at, on_screen_at,
     open_in_address_field, perform, perform_if, target_at, try_action, try_action_if,

@@ -1,13 +1,14 @@
 use super::Element;
 use super::ffi::{
     Budget, application, attribute, element_attribute, elements_attribute, pid_of, set_attribute,
-    set_attribute_answer_if, settable, string_attribute, window_id,
+    set_attribute_answer_if, settable, string_attribute, try_string_attribute, window_id,
 };
 use super::guarded::{Outcome, write_action};
 use super::menus::item_name;
 use super::placement::MoveError;
 use super::window::{frame, window_element};
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::menu_guard::Opener;
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType};
 use std::ptr::NonNull;
@@ -311,17 +312,34 @@ pub fn element_at(pid: i32, at: (f64, f64)) -> Option<Element> {
 
 /// A quick role check for a posted click. A slow app must not delay
 /// every click for the usual accessibility timeout. Use fresh elements
-/// so these short timeouts don't affect a later action.
-pub(crate) fn menu_button_at(pid: i32, at: (f64, f64)) -> bool {
+/// so these short timeouts don't affect a later action. A hit test or
+/// role read that fails or runs out of time is `Unknown`, not a control
+/// that opens no menu.
+pub(crate) fn menu_opener_at(pid: i32, at: (f64, f64)) -> Opener {
     let budget = Budget(std::time::Instant::now() + std::time::Duration::from_millis(15));
     let app = application(pid);
-    let Some(element) = budget.arm(&app).then(|| element_at_in(&app, at)).flatten() else {
-        return false;
+    if !budget.arm(&app) {
+        return Opener::Unknown;
+    }
+    let element = match try_element_at_in(&app, at) {
+        Ok(Some(element)) => element,
+        Ok(None) => return Opener::NotMenu,
+        Err(_) => return Opener::Unknown,
     };
-    budget.arm(&element)
-        && string_attribute(&element, "AXRole")
-            .as_deref()
-            .is_some_and(agent_screen_model::shared_app::may_open_menu)
+    if !budget.arm(&element) {
+        return Opener::Unknown;
+    }
+    match try_string_attribute(&element, "AXRole") {
+        Ok(role)
+            if role
+                .as_deref()
+                .is_some_and(agent_screen_model::shared_app::may_open_menu) =>
+        {
+            Opener::Menu
+        }
+        Ok(_) => Opener::NotMenu,
+        Err(_) => Opener::Unknown,
+    }
 }
 
 /// The element at a global point of `app`, an application element.

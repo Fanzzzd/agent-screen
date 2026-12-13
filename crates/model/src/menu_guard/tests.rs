@@ -30,6 +30,46 @@ fn holding(menus: &[Menu]) -> Look<'_> {
     }
 }
 
+/// Agent A's menu, still closing, shows in the list while agent B's
+/// right click in Finder waits for its menu: the wait goes on until
+/// Finder's menu shows. From the `CodeRabbit` review of #485.
+#[test]
+fn another_apps_menu_leaves_a_press_waiting() -> Result<(), &'static str> {
+    let opening = Opening::new(FINDER, Some(CURSOR), OWN, 0).ok_or("guard Cursor")?;
+    assert!(opening.waiting(ms(40), Some(CURSOR), &[PREVIEW]));
+    assert!(!opening.waiting(ms(40), Some(CURSOR), &[PREVIEW, FINDER]));
+    // The time limit and a front change still end it.
+    assert!(!opening.waiting(LIST_EVERY, Some(CURSOR), &[PREVIEW]));
+    assert!(!opening.waiting(ms(40), Some(SAFARI), &[PREVIEW]));
+    Ok(())
+}
+
+/// VM benchmark r28: on a loaded Mac Finder listed its right-click menu
+/// about 490 ms after the press, and the guard's looks came up to 76 ms
+/// late. The wait stretches to cover it, and never past `OPENING_MAX`.
+#[test]
+fn a_slow_mac_waits_longer_for_the_menu() -> Result<(), &'static str> {
+    assert_eq!(opening_wait(Duration::ZERO), LIST_EVERY);
+    assert!(opening_wait(ms(76)) >= ms(490));
+    assert_eq!(opening_wait(Duration::from_secs(5)), OPENING_MAX);
+    let mut opening = Opening::new(FINDER, Some(CURSOR), OWN, 0).ok_or("guard Cursor")?;
+    assert!(!opening.waiting(ms(300), Some(CURSOR), &[]));
+    opening.note_delay(ms(76));
+    opening.note_delay(ms(10));
+    assert!(opening.waiting(ms(300), Some(CURSOR), &[]));
+    assert!(!opening.waiting(OPENING_MAX, Some(CURSOR), &[]));
+    Ok(())
+}
+
+/// A hit test that timed out can't rule out a menu button: the click
+/// gets the opening hold. From the `CodeRabbit` review of #485.
+#[test]
+fn an_unanswered_role_read_guards_the_click() {
+    assert!(guards_click(Opener::Menu));
+    assert!(guards_click(Opener::Unknown));
+    assert!(!guards_click(Opener::NotMenu));
+}
+
 /// One agent's menu reached the 10-minute limit while another agent's
 /// opened a moment ago: only the expired one closes, and the guard keeps
 /// holding for the fresh one. From the `CodeRabbit` review of #472.
@@ -120,10 +160,10 @@ fn a_menu_in_a_background_app_is_guarded_and_one_in_the_users_app_or_ours_is_not
 fn a_key_between_the_right_click_and_the_first_menu_snapshot_closes_the_menu()
 -> Result<(), &'static str> {
     let opening = Opening::new(FINDER, Some(CURSOR), OWN, 41).ok_or("guard Cursor")?;
-    assert!(opening.waiting(ms(8), Some(CURSOR), false));
+    assert!(opening.waiting(ms(8), Some(CURSOR), &[]));
     // Finder is already tracking. The user's key is held before the
     // first snapshot showing the menu, so the counter is now 42.
-    assert!(!opening.waiting(ms(110), Some(CURSOR), true));
+    assert!(!opening.waiting(ms(110), Some(CURSOR), &[FINDER]));
     let menus = [menu(FINDER, ms(0))];
     let look = Look {
         hold: Hold::Holding {
@@ -143,11 +183,11 @@ fn an_expected_menu_never_holds_for_itself_or_past_one_window_poll() -> Result<(
     }
     let opening = Opening::new(FINDER, Some(CURSOR), OWN, 0).ok_or("guard Cursor")?;
     assert!(
-        opening.waiting(ms(1), None, false),
+        opening.waiting(ms(1), None, &[]),
         "a missing front is not a switch"
     );
-    assert!(!opening.waiting(ms(1), Some(SAFARI), false));
-    assert!(!opening.waiting(LIST_EVERY, Some(CURSOR), false));
+    assert!(!opening.waiting(ms(1), Some(SAFARI), &[]));
+    assert!(!opening.waiting(LIST_EVERY, Some(CURSOR), &[]));
     assert_eq!(step(holding(&[])), Step::Release(End::MenuClosed));
     Ok(())
 }
