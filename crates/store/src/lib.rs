@@ -64,20 +64,56 @@ const HOLDING_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 #[derive(Debug)]
 #[must_use = "the lock is let go when this drops"]
 pub struct IdentityLock {
-    file: Option<std::fs::File>,
+    file: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl IdentityLock {
-    /// The same lock, held until both drop: for a display's identity
-    /// write, from the hold its creation took. Never waits.
-    pub fn share(&self) -> Option<IdentityLock> {
-        match &self.file {
-            None => Some(IdentityLock { file: None }),
-            Some(file) => file
-                .try_clone()
-                .ok()
-                .map(|file| IdentityLock { file: Some(file) }),
+    /// The same lock, held until every share drops: for a display's
+    /// identity write, from the hold its creation took. Never waits.
+    pub fn share(&self) -> IdentityLock {
+        IdentityLock {
+            file: self.file.clone(),
         }
+    }
+}
+
+/// Writes `update_later_holding` hasn't saved yet, and a wait for them.
+#[derive(Default)]
+struct Holding(std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+/// One of them, counted until it drops.
+struct Held(std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+
+impl Holding {
+    fn add(&self) -> Held {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Held(self.0.clone())
+    }
+
+    fn settle(&self, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        let (count, done) = &*self.0;
+        let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            count = done
+                .wait_timeout(count, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let (count, done) = &*self.0;
+        let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        done.notify_all();
     }
 }
 
@@ -150,6 +186,8 @@ pub struct Store {
     label: String,
     /// The writes `update_later` queued.
     later: Later,
+    /// The writes `update_later_holding` hasn't saved yet.
+    holding: Holding,
 }
 
 thread_local! {
@@ -202,6 +240,7 @@ impl Store {
             machine: Part::disk(Scope::Machine, dir, dir.join("machine.sqlite3"), instance),
             label: seal::instance_label(instance),
             later: Later::default(),
+            holding: Holding::default(),
         }
     }
 
@@ -212,6 +251,7 @@ impl Store {
             machine: Part::memory(Scope::Machine),
             label: "memory".into(),
             later: Later::default(),
+            holding: Holding::default(),
         }
     }
 
@@ -484,25 +524,39 @@ impl Store {
         pause: std::time::Duration,
     ) {
         not_in_job();
+        let held = self.holding.add();
         self.later.push(Box::new(move || {
             if (0..tries).any(|_| self.try_update(&mut job)) {
-                drop(hold);
+                drop((hold, held));
                 return;
             }
             log::warn!("store: {} not saved; trying again, still holding", R::KEY);
-            let retry = move || {
+            // Taken by the retry thread, or back here when there is none,
+            // so the hold never goes unsaved.
+            type Retry = Box<dyn FnOnce() + Send>;
+            let retry: Retry = Box::new(move || {
                 while !self.try_update(&mut job) {
                     std::thread::sleep(pause);
                 }
                 log::info!("store: {} saved at last", R::KEY);
-                drop(hold);
-            };
-            if let Err(error) = std::thread::Builder::new()
+                drop((hold, held));
+            });
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(retry)));
+            let theirs = slot.clone();
+            let spawned = std::thread::Builder::new()
                 .name("store-retry".into())
-                .spawn(retry)
-            {
-                // The hold went with the closure: reclaim may run.
-                log::warn!("store: no retry thread ({error}); {} unsaved", R::KEY);
+                .spawn(move || {
+                    let retry = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(retry) = retry {
+                        retry();
+                    }
+                });
+            if let Err(error) = spawned {
+                log::warn!("store: no retry thread ({error}); retrying here");
+                let retry = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(retry) = retry {
+                    retry();
+                }
             }
         }));
     }
@@ -516,9 +570,13 @@ impl Store {
             && part
                 .with_durable(R::KEY, |conn| {
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    let record = read(&tx, R::KEY)?
-                        .and_then(|text| R::decode(&text))
-                        .unwrap_or_default();
+                    // A record that doesn't decode stays as it is: written
+                    // over, every entry but this one would be lost.
+                    let record = match read(&tx, R::KEY)? {
+                        None => R::default(),
+                        // Logged by `with_durable` as an invalid query.
+                        Some(text) => R::decode(&text).ok_or(rusqlite::Error::InvalidQuery)?,
+                    };
                     let record = {
                         let _in_job = InJob::enter();
                         job(record)
@@ -548,6 +606,14 @@ impl Store {
     /// most `within`. False when some still wait.
     pub fn settle(&self, within: std::time::Duration) -> bool {
         self.later.settle(within)
+    }
+
+    /// Wait until every write `update_later_holding` took is saved, its
+    /// retries included, at most `within`: at quit, so a hold isn't let
+    /// go with the process while its identity is unsaved. False when some
+    /// still wait.
+    pub fn settle_holds(&self, within: std::time::Duration) -> bool {
+        self.holding.settle(within)
     }
 
     /// Hold every instance's ColorSync reclaim back until the hold drops
@@ -584,7 +650,9 @@ impl Store {
             }
         };
         match self.machine.side_lock(IDENTITIES_LOCK, lock, left()) {
-            Ok(file) => Some(IdentityLock { file }),
+            Ok(file) => Some(IdentityLock {
+                file: file.map(std::sync::Arc::new),
+            }),
             Err(error) => {
                 log::warn!("store: no {lock:?} identities lock: {error:?}");
                 None

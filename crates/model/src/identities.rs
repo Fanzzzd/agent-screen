@@ -29,10 +29,19 @@ pub const RECLAIM_WAIT: Duration = Duration::from_secs(10);
 /// A helper run that takes longer is killed. A run takes a second or two.
 pub const RUN_LIMIT: Duration = Duration::from_secs(60);
 
-/// How long a new display with a kept serial waits for a reclaim that
-/// runs now: longer than a run keeps holds back, so a display comes
-/// online without a hold only when that reclaim's process hangs.
+/// How long an agent's new display waits for a reclaim that runs now:
+/// longer than a run keeps holds back, so it is refused only when that
+/// reclaim's process hangs.
 pub const HOLD_WAIT: Duration = Duration::from_secs(RUN_LIMIT.as_secs() + 5);
+
+/// How long a display the user asked for waits: a run takes a second or
+/// two, and the user hears why within moments of the click otherwise.
+pub const USER_HOLD_WAIT: Duration = Duration::from_secs(5);
+
+/// A spare made while the user is away doesn't wait: the idle and launch
+/// checks that let it be made would be stale after a wait. The next tidy
+/// tries again.
+pub const SPARE_HOLD_WAIT: Duration = Duration::ZERO;
 
 #[cfg(test)]
 mod tests {
@@ -50,5 +59,6 @@ mod tests {
     #[test]
     fn a_hold_outwaits_a_whole_reclaim_run() {
         assert!(HOLD_WAIT > RUN_LIMIT);
+        assert!(SPARE_HOLD_WAIT.is_zero() && USER_HOLD_WAIT < HOLD_WAIT);
     }
 }

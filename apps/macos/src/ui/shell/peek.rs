@@ -550,6 +550,7 @@ impl Shell {
                                     DEFAULT_SIZE.1 as u32,
                                     serial,
                                     others,
+                                    agent_screen_model::identities::USER_HOLD_WAIT,
                                 )
                                 .await
                                 {
@@ -637,14 +638,14 @@ impl Shell {
 }
 
 /// No display: another instance's ColorSync cleanup kept the lock that
-/// holds new displays' identities for over a minute (#489).
+/// holds new displays' identities past `USER_HOLD_WAIT` (#489).
 fn explain_colorsync_busy(cx: &mut App) {
     cx.defer(|_| {
         native::alert(
             t("No new display yet", "暂未新建显示器"),
             t(
-                "Another Agent Screen is still cleaning up macOS's list of displays. Try again in a minute.",
-                "另一个 Agent Screen 仍在清理 macOS 的显示器列表。请一分钟后再试。",
+                "Another Agent Screen is still cleaning up macOS's list of displays. Try again in a moment.",
+                "另一个 Agent Screen 仍在清理 macOS 的显示器列表。请稍后再试。",
             ),
         );
     });

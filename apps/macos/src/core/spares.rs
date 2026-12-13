@@ -461,6 +461,7 @@ pub async fn make_display(
             height,
             serial,
             others,
+            agent_screen_model::identities::HOLD_WAIT,
         ))
         .await;
     match made {

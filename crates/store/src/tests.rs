@@ -147,3 +147,53 @@ fn memory_is_never_shared() {
     let mut job = |Identities(all)| Some(Identities(all));
     assert!(!store.try_update(&mut job));
 }
+
+/// A record that doesn't decode is never written over with one entry:
+/// the hold stays, and quit's wait for holds says so.
+#[test]
+fn a_garbled_record_keeps_its_hold_and_its_text() {
+    use records::Identities;
+    use std::time::Duration;
+    let dir = std::env::temp_dir().join(format!("as-store-garbled-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let a: &'static Store = Box::leak(Box::new(Store::open(&dir, None)));
+    assert!(a.put(&Identities::default()));
+    let raw = rusqlite::Connection::open(dir.join("machine.sqlite3")).unwrap();
+    raw.execute(
+        "UPDATE record SET value = 'not json' WHERE key = 'identities'",
+        [],
+    )
+    .unwrap();
+    let hold = a.hold_identity(Duration::ZERO).unwrap();
+    a.save_holding(
+        hold,
+        |Identities(mut all)| {
+            all.insert("3".into(), "C".into());
+            Some(Identities(all))
+        },
+        1,
+        Duration::from_millis(50),
+    );
+    assert!(a.settle(Duration::from_secs(5)));
+    assert!(!a.settle_holds(Duration::from_millis(200)));
+    assert!(a.reclaim_identities(Duration::from_millis(100)).is_none());
+    let text: String = raw
+        .query_row(
+            "SELECT value FROM record WHERE key = 'identities'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(text, "not json");
+    assert!(a.get_shared::<Identities>().is_err());
+    // Repaired, the retry saves it and the hold goes.
+    raw.execute(
+        "UPDATE record SET value = '{}' WHERE key = 'identities'",
+        [],
+    )
+    .unwrap();
+    assert!(a.settle_holds(Duration::from_secs(5)));
+    assert!(a.reclaim_identities(Duration::from_secs(1)).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

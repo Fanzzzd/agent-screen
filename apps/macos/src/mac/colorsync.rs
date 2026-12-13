@@ -19,7 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-use agent_screen_model::identities::{HOLD_WAIT, RECLAIM_WAIT, RUN_LIMIT, kept as kept_slot};
+use agent_screen_model::identities::{RECLAIM_WAIT, RUN_LIMIT, kept as kept_slot};
 use agent_screen_store::IdentityLock;
 
 #[link(name = "ColorSync", kind = "framework")]
@@ -309,12 +309,12 @@ pub fn uuid_of(display: u32) -> Option<String> {
 /// before a creation's job goes to the display worker, so a wait for a
 /// reclaim never holds that worker up, and shared with each display's
 /// identity write (`remember`), so no reclaim runs until the identity is
-/// saved. Waits for a reclaim that runs now; None when that outlasts
-/// `HOLD_WAIT`, and no display is made, since a reclaim could then drop
+/// saved. Waits up to `wait` for a reclaim that runs now; None when that
+/// outlasts it, and no display is made, since a reclaim could then drop
 /// its identity (#489). Blocking: call it off the main thread.
-pub fn hold() -> Option<IdentityLock> {
+pub fn hold(wait: std::time::Duration) -> Option<IdentityLock> {
     let started = std::time::Instant::now();
-    let hold = crate::state::store().hold_identity(HOLD_WAIT);
+    let hold = crate::state::store().hold_identity(wait);
     let waited = started.elapsed();
     if waited > std::time::Duration::from_millis(200) {
         log::info!("colorsync: a new display waited {waited:?} for a reclaim");
@@ -328,7 +328,20 @@ pub fn remember(serial: u32, slot: u32, display: u32, hold: &IdentityLock) {
     if !kept_slot(slot) {
         return;
     }
-    let Some(uuid) = uuid_of(display) else { return };
+    // WindowServer names a display a moment after it comes online at
+    // the latest; without a name there is no record to keep.
+    let mut uuid = uuid_of(display);
+    for _ in 0..20 {
+        if uuid.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        uuid = uuid_of(display);
+    }
+    let Some(uuid) = uuid else {
+        log::warn!("colorsync: display {display} has no identity to remember");
+        return;
+    };
     // Every instance writes this record: the user's and a test one making
     // displays at once would each write back what it read, and one serial's
     // identity would be lost, so the next reclaim unregisters it (#288).
@@ -336,11 +349,7 @@ pub fn remember(serial: u32, slot: u32, display: u32, hold: &IdentityLock) {
     // on the store's thread: the write may wait seconds for another
     // instance's lock or the disk, and no caller waits with it. The hold
     // keeps every instance's reclaim back until it is done.
-    let Some(hold) = hold.share() else {
-        log::warn!("colorsync: display {display}: its identity hold can't be shared");
-        return;
-    };
-    crate::state::store().update_later_holding(hold, move |Identities(mut all)| {
+    crate::state::store().update_later_holding(hold.share(), move |Identities(mut all)| {
         if all.get(&serial.to_string()) == Some(&uuid) {
             return None;
         }

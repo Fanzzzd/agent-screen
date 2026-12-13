@@ -455,8 +455,9 @@ pub async fn create_parked(
     height: u32,
     serial: Serial,
     others: Vec<u32>,
+    hold_wait: std::time::Duration,
 ) -> Result<VirtualDisplay, Unmade> {
-    create_parked_inner(name, width, height, serial, others, false).await
+    create_parked_inner(name, width, height, serial, others, false, hold_wait).await
 }
 
 /// Why `create_parked` made no display.
@@ -487,7 +488,8 @@ pub async fn create_spare_parked(
     serial: Serial,
     others: Vec<u32>,
 ) -> Result<VirtualDisplay, Unmade> {
-    create_parked_inner(name, width, height, serial, others, true).await
+    let wait = agent_screen_model::identities::SPARE_HOLD_WAIT;
+    create_parked_inner(name, width, height, serial, others, true, wait).await
 }
 
 async fn create_parked_inner(
@@ -497,6 +499,7 @@ async fn create_parked_inner(
     serial: Serial,
     others: Vec<u32>,
     require_unlocked: bool,
+    hold_wait: std::time::Duration,
 ) -> Result<VirtualDisplay, Unmade> {
     // Held before the job goes to the display worker: it may wait for a
     // reclaim that runs now, and the worker parks and moves the other
@@ -505,7 +508,7 @@ async fn create_parked_inner(
     let spawned = std::thread::Builder::new()
         .name("identity-hold".into())
         .spawn(move || {
-            let _ = held.send(crate::mac::colorsync::hold());
+            let _ = held.send(crate::mac::colorsync::hold(hold_wait));
         });
     let hold = match spawned {
         Ok(_) => hold.await.ok().flatten(),
@@ -513,7 +516,12 @@ async fn create_parked_inner(
     };
     let Some(hold) = hold else {
         log::warn!("not making {name}: a ColorSync cleanup holds the identities lock");
-        return Err(Unmade::ColorSyncBusy);
+        // A spare tries again at the next tidy, unheard.
+        return Err(if require_unlocked {
+            Unmade::Quietly
+        } else {
+            Unmade::ColorSyncBusy
+        });
     };
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
