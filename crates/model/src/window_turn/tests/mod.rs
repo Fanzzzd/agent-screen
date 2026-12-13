@@ -6,6 +6,7 @@ mod negotiation;
 mod restart;
 mod rules;
 mod transfer;
+mod wait;
 
 const IDLE: u64 = IDLE_MS;
 

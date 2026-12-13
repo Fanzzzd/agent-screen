@@ -449,7 +449,7 @@ pub fn definitions() -> Vec<Value> {
                 "started for you moves at once (ids from list_windows with strays: true), and so does one from another of",
                 "your displays. A window another agent session has moves to you when that session is done with it, has marked",
                 "it free, or has not used it for 30 s. The call returns window_pending after timeout_seconds in line.",
-                "Once the move to your display starts, the call waits for its result.",
+                "Once the move to your display starts, the call waits for its result, up to 10 s past timeout_seconds.",
                 "Nobody asks the user. Any other window is the user's, also one on a display no agent session uses, such as",
                 "one the user made: Agent Screen moves it or asks the user on a card itself, as the user's Autonomy Mode allows,",
                 "and the call waits up to timeout_seconds; handed over, it is on the display as a Handover. When the user told you in this",

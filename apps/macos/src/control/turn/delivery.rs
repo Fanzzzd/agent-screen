@@ -31,16 +31,12 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-// The queue deadline applies until the mover starts delivering to this display.
-// From then on the caller needs the outcome of the transfer, even past the deadline.
-fn queue_timed_out(now: Instant, deadline: Instant, moving_to_us: bool) -> bool {
-    now >= deadline && !moving_to_us
-}
-
 /// place_window for `window`, which another live session has (rules 8,
 /// 10): a place in line, kept while the call waits. The window comes when
 /// the holder is done with it, marks it free or stops using it, and the
-/// mover takes it here. A timeout while still in line returns `window_pending`.
+/// mover takes it here. A timeout while still in line returns `window_pending`;
+/// once the window moves here, the call waits for the outcome, up to
+/// [`window_turn::DELIVERY_GRACE_MS`] past the timeout.
 #[expect(
     clippy::too_many_arguments,
     reason = "window-turn acquisition threads core, display, session, target, and timeout state"
@@ -65,11 +61,10 @@ pub(in crate::control) async fn take_turn(
         ))
     };
     let seconds = timeout.unwrap_or(120.0).clamp(0.0, 600.0);
-    let until = Instant::now() + Duration::from_secs_f64(seconds);
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     let bundle = off(cx, move || crate::mac::app::bundle_id(target.pid)).await;
-    let wait_token = core.update(cx, |c, cx| {
+    let (wait_token, deadline_ms) = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(crate::control::agent::ended_during_lifetime_in(
                 c, id, initial,
@@ -103,7 +98,7 @@ pub(in crate::control) async fn take_turn(
             c.displays
                 .turn_join_with_intent(w, held.display, target.pid, &app, id, intent, now);
         cx.notify();
-        Ok(tok)
+        Ok((tok, now + (seconds * 1000.0) as u64))
     })?;
     if let (Some((_, lt)), Some(seq)) = (initial, request_seq) {
         WAIT_SEQ.with(|m| m.borrow_mut().insert((w, id, lt, wait_token), seq));
@@ -120,9 +115,13 @@ pub(in crate::control) async fn take_turn(
         })
     };
     let outcome = loop {
-        let (arrived, live, known, protected, moving_to_us, superseded) =
+        let (verdict, live, known, protected, moving_to_us, superseded) =
             core.read_with(cx, |c, _| {
                 let slot = c.displays.turns.slot(w);
+                let verdict = c
+                    .displays
+                    .turns
+                    .wait_verdict(w, id, c.elapsed_ms(), deadline_ms);
                 let live = initial
                     .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
                 let protected = c.autonomy.protected(bundle.as_deref());
@@ -130,7 +129,7 @@ pub(in crate::control) async fn take_turn(
                 let superseded =
                     request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq));
                 (
-                    slot.is_some_and(|s| s.holder == id && !s.moving),
+                    verdict,
                     live,
                     slot.is_some(),
                     protected,
@@ -143,7 +142,7 @@ pub(in crate::control) async fn take_turn(
                 core, id, initial, cx,
             ));
         }
-        if arrived {
+        if verdict == window_turn::Wait::Arrived {
             break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
         }
         if let Some((_, lt)) = initial
@@ -168,24 +167,36 @@ pub(in crate::control) async fn take_turn(
                 "the {app} window is no longer with another session; call place_window again"
             )));
         }
-        if looked.elapsed() >= Duration::from_secs(2) {
+        // No lookup while the window moves: between displays it can read as
+        // gone, and forgetting its slot would break the mover's rollback.
+        if looked.elapsed() >= Duration::from_secs(2)
+            && let Some(look) = core.read_with(cx, |c, _| c.displays.turns.look_start(w))
+        {
             let gone = off(cx, move || windows::find(w).is_none()).await;
             if !same_live(cx) {
                 break Err(crate::control::agent::ended_during_lifetime(
                     core, id, initial, cx,
                 ));
             }
-            if gone {
-                core.update(cx, |c, _| c.displays.turns.forget(w));
+            // A move that started or ended during the lookup makes it stale.
+            if gone && core.update(cx, |c, _| c.displays.turns.forget_unseen(w, look)) {
                 break Err(ControlError::not_found(format!(
                     "the {app} window closed while you waited for it"
                 )));
             }
-            // The mover could have started or finished during the lookup.
             looked = Instant::now();
             continue;
         }
-        if queue_timed_out(Instant::now(), until, moving_to_us) {
+        if verdict == window_turn::Wait::Stuck {
+            break Err(ControlError::with_code(
+                "window_pending",
+                format!(
+                    "the {app} window started moving to this display but has not arrived {} s past timeout_seconds. Repeat place_window to see whether it came",
+                    window_turn::DELIVERY_GRACE_MS / 1000
+                ),
+            ));
+        }
+        if verdict == window_turn::Wait::Pending {
             let entries = core.update(cx, |c, _| {
                 let now = c.elapsed_ms();
                 c.displays.turn_entries(id, Some(w), now)
@@ -342,12 +353,13 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                 Next::Back(to, why) => (to, why, true),
                 Next::Stay => continue,
             };
-            let (to_initial, expected_slot_id, expected_waiter_token) =
-                core.read_with(cx, |c, _| {
+            let (to_initial, expected_slot_id, expected_waiter_token, waiting_call) = core
+                .read_with(cx, |c, _| {
                     (
                         c.displays.get(to).map(|d| (d.kind, d.lifetime)),
                         c.displays.turns.slot_id(window),
                         c.displays.turns.waiter_token(window, to),
+                        c.displays.turns.waiting_call(window, to),
                     )
                 });
             let request_seq = (!back)
@@ -398,19 +410,30 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                         {
                             c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
                         }
-                    } else if let Some((_, lt)) = to_initial
-                        && let Some(tok) = expected_waiter_token
+                    }
+                    // The call waiting for this move hears why it failed. A
+                    // return from a visit answers only a call that was in
+                    // flight when the move started.
+                    let call = if back {
+                        waiting_call
+                    } else {
+                        expected_waiter_token
+                    };
+                    if let Some((_, lt)) = to_initial
+                        && let Some(tok) = call
                         && same_to
-                        && c.displays
-                            .turns
-                            .leave_call_token(window, to, tok, c.elapsed_ms())
                     {
-                        let failed = if code == PROTECTED {
-                            Failed::Protected(message)
-                        } else {
-                            Failed::Error(message)
-                        };
-                        FAILED.with(|f| f.borrow_mut().insert((window, to, lt, tok), failed));
+                        let now = c.elapsed_ms();
+                        publish_failed(
+                            &mut c.displays.turns,
+                            window,
+                            to,
+                            lt,
+                            tok,
+                            now,
+                            code,
+                            message,
+                        );
                     }
                     reconcile_ended_handovers(c, cx);
                     cx.notify();
@@ -421,6 +444,35 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
             return;
         }
     }
+}
+
+/// Tell display `to`'s call with token `tok` that the move of `window` to
+/// it failed, if that call still waits for it: `take_turn` reports the
+/// failure instead of `window_pending`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keys the failure by window, waiter, display lifetime and call token"
+)]
+fn publish_failed(
+    turns: &mut window_turn::Turns,
+    window: u32,
+    to: DisplayId,
+    lifetime: u64,
+    tok: u64,
+    now_ms: u64,
+    code: &str,
+    message: String,
+) -> bool {
+    if !turns.leave_call_token(window, to, tok, now_ms) {
+        return false;
+    }
+    let failed = if code == PROTECTED {
+        Failed::Protected(message)
+    } else {
+        Failed::Error(message)
+    };
+    FAILED.with(|f| f.borrow_mut().insert((window, to, lifetime, tok), failed));
+    true
 }
 
 /// A move the mover picked that no longer stands when it starts.
@@ -484,12 +536,38 @@ async fn move_window(
 mod tests {
     use super::*;
 
+    /// A return from a short visit to display 7, whose call waits for it,
+    /// fails: that call hears the failure, and a call that has ended does not.
     #[test]
-    fn queue_deadline_only_expires_while_waiting_for_delivery() {
-        let deadline = Instant::now() + TICK;
-        assert!(!queue_timed_out(deadline - TICK, deadline, false));
-        assert!(queue_timed_out(deadline, deadline, false));
-        assert!(!queue_timed_out(deadline + TICK, deadline, true));
-        assert!(queue_timed_out(deadline + TICK, deadline, false));
+    fn a_failed_return_answers_the_waiting_call_only() {
+        let mut turns = window_turn::Turns::default();
+        turns.ensure_slot(123, 9, 30, "WeCom");
+        let call = turns.join(123, 9, 30, "WeCom", 7, 0);
+        assert_eq!(turns.waiting_call(123, 7), Some(call));
+        assert!(publish_failed(
+            &mut turns,
+            123,
+            7,
+            1,
+            call,
+            2_000,
+            "failed",
+            "it kept going back".into()
+        ));
+        let heard = FAILED.with(|f| f.borrow_mut().remove(&(123, 7, 1, call)));
+        assert!(matches!(heard, Some(Failed::Error(m)) if m == "it kept going back"));
+        assert_eq!(turns.waiting_call(123, 7), None);
+
+        assert!(!publish_failed(
+            &mut turns,
+            123,
+            7,
+            1,
+            call + 1,
+            2_100,
+            PROTECTED,
+            "stale".into()
+        ));
+        assert!(FAILED.with(|f| f.borrow().get(&(123, 7, 1, call + 1)).is_none()));
     }
 }

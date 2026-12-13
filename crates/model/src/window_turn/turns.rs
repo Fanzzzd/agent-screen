@@ -14,7 +14,7 @@ pub struct Turns {
     /// By display and window; window 0 for a display-wide call (rule 7).
     pub(super) usage: BTreeMap<(DisplayId, WindowId), Usage>,
     pub(super) events: Vec<Event>,
-    next_move_token: u64,
+    pub(super) next_move_token: u64,
     pub(super) next_slot_id: u64,
     next_call_token: u64,
     /// Per-display monotonic counter bumped whenever a Window Turn involving

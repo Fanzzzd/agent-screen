@@ -41,8 +41,10 @@ use serde_json::Value;
 mod displays;
 mod entries;
 mod turns;
+mod wait;
 
 pub use turns::{Saved, Turns, avail, avail_with_promise};
+pub use wait::{DELIVERY_GRACE_MS, Look, Wait};
 
 /// A holder with no call on a window for this long has stopped using it.
 pub const IDLE_MS: u64 = 30_000;
