@@ -1112,3 +1112,38 @@ dialog.live::backdrop { background: rgba(5, 5, 7, 0.62); backdrop-filter: blur(8
   .sc-panel p { font-size: 15.5px; }
   .showcase + .also { margin-top: 56px; }
 }
+
+/* Blog: the guide layout. Only blog pages (html.blog) follow a light system appearance. */
+
+.doc-body .post-list { list-style: none; margin: 0; padding: 0; }
+.doc-body .post-list li { margin: 0; padding: 22px 0; border-top: 1px solid var(--line); max-width: none; }
+.doc-body .post-list li:first-child { padding-top: 0; border-top: 0; }
+.doc-body .post-list h2 { font-size: 22px; line-height: 1.3; margin: 0 0 6px; }
+.post-list h2 a { color: var(--label); text-decoration: none; }
+.post-list h2 a:hover { color: var(--link); text-decoration: underline; }
+.doc-body .post-list p { margin: 0 0 6px; }
+.post-list time { font-size: 14px; color: var(--secondary); }
+.post-body h2, .post-body h3 { scroll-margin-top: 84px; }
+.post-body h2:not(:first-child) { margin-top: 44px; }
+.post-body img { display: block; max-width: 100%; height: auto; border-radius: 12px; border: 1px solid var(--line); }
+.post-body blockquote { margin: 24px 0; font-size: 16.5px; font-weight: 400; }
+.post-body blockquote p:last-child { margin-bottom: 0; }
+.post-body hr { border: 0; border-top: 1px solid var(--line); margin: 40px 0; }
+
+@media (prefers-color-scheme: light) {
+  .blog {
+    --bg: #ffffff; --raise: #f5f5f7; --card: #ececf0; --line: rgba(0, 0, 0, 0.1);
+    --label: #1d1d1f; --body: #3a3a3c; --secondary: #6e6e73; --accent: #0071e3; --link: #0066cc;
+  }
+  .blog a:hover { color: #004a99; }
+  .blog code, .blog kbd { background: rgba(0, 0, 0, 0.06); }
+  .blog .top { background: rgba(255, 255, 255, 0.78); }
+  .blog .top nav a:hover, .blog .nav-guides > summary:hover, .blog .nav-guides[open] > summary { background: rgba(0, 0, 0, 0.05); }
+  .blog .top nav a[aria-current="page"] { background: rgba(0, 0, 0, 0.08); }
+  .blog .nav-menu { background: #ffffff; border-color: rgba(0, 0, 0, 0.12); box-shadow: 0 24px 60px rgba(0, 0, 0, 0.14); }
+  .blog .top .nav-menu a:hover { background: rgba(0, 0, 0, 0.05); }
+  .blog .breadcrumb .crumb-home { background: rgba(0, 0, 0, 0.05); }
+  .blog .breadcrumb .crumb-home:hover { background: rgba(0, 0, 0, 0.09); }
+  .blog .doc-hero h1 { background: none; color: var(--label); }
+  .blog .code { background: var(--raise); }
+}

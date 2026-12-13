@@ -853,11 +853,47 @@ The preview generator parses the production Rust control points and stroke const
 
 `apps/macos/scripts/install.sh` builds a release app, quits any running Agent Screen, installs it as `/Applications/Agent Screen.app` and opens it. Debug builds in `target` don't touch the installed copy. An app started from a terminal borrows the terminal's privacy grants, so a build that works from the shell can still lack its own.
 
+## Add a blog post
+
+Posts live in `apps/website/blog/`, one file per post, named `<slug>.md` or `<slug>.html`. The slug is lowercase letters, digits and hyphens, and the post is served at `https://agentscreen.app/blog/<slug>/`. Each file starts with front matter:
+
+```md
+---
+title: How agents share one Mac app
+description: One or two sentences for the index, search results, link cards and the feed.
+published: 2026-12-20
+updated: 2026-12-22
+---
+
+## First section
+
+Text, `code`, [links](/mcp-clients/), **bold**, *italic*, lists, > quotes and ``` fences.
+```
+
+| Field         | Required | Meaning                                                            |
+| ------------- | -------- | ------------------------------------------------------------------ |
+| `title`       | yes      | The h1, the page title and the feed item's title                   |
+| `description` | yes      | The lede under the title, the meta and OG description, the feed's  |
+| `published`   | yes      | `YYYY-MM-DD`; the index and the feed sort by it, newest first      |
+| `updated`     | no       | `YYYY-MM-DD`, defaults to `published`; the sitemap's `lastmod`     |
+| `draft`       | no       | `true` keeps the post out of every generated file                  |
+
+The author is Fanzzzd on every post. A `.md` post uses a small Markdown subset: `##` to `####` headings (the title is the only h1), paragraphs, `-` and `1.` lists, `>` quotes, fenced code, `---` rules, and raw HTML blocks (a line that starts with a tag, up to the next blank line). A `.html` post is an HTML fragment used as is. Put images in `apps/website/public/media/` and link them as `/media/<file>`; the generator adds their `?v=` hash.
+
+Then run the generator and commit what it writes:
+
+```sh
+node apps/website/scripts/blog.mjs           # or: pnpm --dir apps/website run blog
+node apps/website/scripts/blog.mjs --check   # what CI and deploy run; exits 1 when an output is stale
+```
+
+It writes `apps/website/public/blog/<slug>/index.html` (BlogPosting and BreadcrumbList JSON-LD, canonical, OG tags, visible Published and Updated dates), `public/blog/index.html`, `public/blog/rss.xml`, the `/blog/` URLs in `public/sitemap.xml` and the `## Blog` section of `public/llms.txt`. It deletes the page of a post whose source is gone. While the blog has no post, `/blog/` is `noindex` and stays out of the sitemap and `llms.txt`. The Worker redirects `/blog` and `/blog/<slug>` to the slash form with a 301 and serves the feed as `application/rss+xml; charset=utf-8`. `website.yml` runs the check and `node --test apps/website/scripts/blog.test.mjs`, and `cargo test -p agent-screen-mcp --lib published_lists` checks that each post's `dateModified` and Updated date match its sitemap `lastmod`. The tests build the fixtures in `apps/website/scripts/fixtures/blog/` into a temporary folder; they never reach the site.
+
 ## Release
 
 CI (`.github/workflows/ci.yml`) runs two jobs on every push and pull request. A Linux job checks formatting, the changesets and the website's media versions, and runs clippy and the tests of the model crate. One macOS 26 job runs clippy and the tests of the workspace. Pushes to `main` and `release` also build the release binary there and start it on macOS 15, so a symbol macOS 15 lacks fails before a release. A pull request runs one macOS job because GitHub sometimes assigns no macOS runner and cancels the job after 15 minutes: 8% of macOS jobs in November (`docs/research/ci-reliability.md`). `rerun-unassigned.yml` reruns a CI or Release run up to twice when every failed job carries GitHub's "not acquired by Runner" annotation. It never reruns when a step failed, nor a pull request's run once a newer push has its own run. Only `main` saves the Rust cache; pull requests and Release read it. Actions are pinned to commits.
 
-Website CI/CD (`.github/workflows/website.yml`) runs on changes to `apps/website/**` or `skills/agent-screen/SKILL.md`. Pull requests verify media hashes, Worker/script syntax and `wrangler deploy --dry-run` without credentials; merges to `main` deploy to Cloudflare Workers via the `main`-only `website` GitHub Environment (`CLOUDFLARE_API_TOKEN`), smoke-check live endpoints and ping IndexNow. App releases stay single-package under Knope (`.changeset/`), and `release.yml`'s `sync-website` job bumps the pinned `/download` version only after the new DMG is live so `/download` never 404s.
+Website CI/CD (`.github/workflows/website.yml`) runs on changes to `apps/website/**` or `skills/agent-screen/SKILL.md`. Pull requests verify media hashes, the blog's generated files, Worker/script syntax and `wrangler deploy --dry-run` without credentials; merges to `main` deploy to Cloudflare Workers via the `main`-only `website` GitHub Environment (`CLOUDFLARE_API_TOKEN`), smoke-check live endpoints and ping IndexNow. App releases stay single-package under Knope (`.changeset/`), and `release.yml`'s `sync-website` job bumps the pinned `/download` version only after the new DMG is live so `/download` never 404s.
 
 `LSMinimumSystemVersion` in `apps/macos/resources/Info.plist` (15.0) is the one place the minimum macOS lives. `bundle.sh`, `release.sh` and the macOS jobs of CI and Release export it as `MACOSX_DEPLOYMENT_TARGET`: rustc writes it into the binary's `minos`, and the cc crate compiles `apps/macos/native` for it. Unset, rustc writes 11.0 and the cc crate compiles for the SDK (26.5), so clang links a macOS 26-only API without a warning. rustc doesn't tell cargo about the variable, so the build scripts of both binaries rerun on it, and a cached binary is relinked. `.github/scripts/check-deployment-target.sh`, run by `bundle.sh` and after CI's release build, fails when the variable, the runner of `starts-on-macos-15` or a binary's `minos` differs from the plist. To raise the minimum, change the plist, that job, the cask's `depends_on macos:` in `release.sh` and `actool`'s `--minimum-deployment-target` (`bundle.sh`) together.
 
