@@ -25,7 +25,48 @@ fn holding(menus: &[Menu]) -> Look<'_> {
         other_hold: false,
         user_input: false,
         since_close: None,
+        opening: false,
     }
+}
+
+/// Agent A's menu closes while agent B's right click may be opening
+/// another, with no hold of its own. The guard keeps holding until B's
+/// press shows a menu or turns out to open nothing.
+#[test]
+fn a_second_menu_still_opening_keeps_the_guards_hold() {
+    let closed = Look {
+        menus: &[],
+        user_input: true,
+        since_close: Some(ms(100)),
+        opening: true,
+        ..holding(&[])
+    };
+    assert_eq!(step(closed), Step::KeepForOpening);
+    let closed_itself = Look {
+        opening: true,
+        ..holding(&[])
+    };
+    assert_eq!(step(closed_itself), Step::Keep);
+    // Once B's press opened nothing, the hold ends as before.
+    assert_eq!(
+        step(Look {
+            opening: false,
+            ..closed
+        }),
+        Step::Release(End::Closed)
+    );
+    assert_eq!(step(holding(&[])), Step::Release(End::MenuClosed));
+    assert_eq!(after_close(End::NotMenu, true, true), Step::KeepForOpening);
+    // A menu that stayed open still ends the hold, dropping its keys.
+    assert_eq!(
+        after_close(End::CloseTimedOut, true, true),
+        Step::Release(End::CloseTimedOut)
+    );
+    // Nothing held: nothing to keep.
+    assert_eq!(
+        after_close(End::Closed, false, true),
+        Step::Release(End::Closed)
+    );
 }
 
 #[test]

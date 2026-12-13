@@ -383,9 +383,12 @@ pub fn finish(id: u64, why: End) -> bool {
         }
         // A yielding hold never moves the focus. The deadline must
         // also work while the guard is stuck in a window lookup.
-        None => yielding_destination(why, focused_on_agent_display, || {
-            super::input::front() == Some(app)
-        }),
+        None => yielding_destination(
+            why,
+            super::menu_guard::menu_listed(),
+            focused_on_agent_display,
+            || super::input::front() == Some(app),
+        ),
     };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(&*state, State::Holding { id: current, .. } if *current == id) {

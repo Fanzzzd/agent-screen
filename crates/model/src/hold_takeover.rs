@@ -85,14 +85,25 @@ pub fn is_user_input(kind: Kind) -> bool {
 /// when the app is still in front and that window, if accessibility
 /// names one, is not on an Agent Display; a front hold takes over when
 /// an agent's window takes the focus. Otherwise its key downs are
-/// dropped. Never wait for another window lookup on a timeout. On a
-/// normal release check the front last, as the lookup can take time.
+/// dropped. On a normal release check the front last, as the lookup can
+/// take time.
+///
+/// Any other end, as the `BACKSTOP` when the guard thread stalls or an
+/// abandoned hold, drops key downs only while an agent's menu is listed
+/// (`menu_listed`): they could choose a menu command. With no menu listed
+/// the user's typing goes on to their front app. Never wait for a window
+/// lookup then.
 pub fn yielding_destination(
     why: End,
+    menu_listed: bool,
     focused_on_agent_display: impl FnOnce() -> Option<bool>,
     front_is_app: impl FnOnce() -> bool,
 ) -> Destination {
-    if why == End::HandedBack && focused_on_agent_display() != Some(true) && front_is_app() {
+    let send = match why {
+        End::HandedBack => focused_on_agent_display() != Some(true) && front_is_app(),
+        _ => !menu_listed && front_is_app(),
+    };
+    if send {
         Destination::Send
     } else {
         Destination::Discard
@@ -232,7 +243,8 @@ mod tests {
     /// window now: nothing names W1, so nothing raises it.
     #[test]
     fn a_guards_hold_sends_to_the_focused_window_without_moving_focus() {
-        let release = |front, agent| yielding_destination(End::HandedBack, || agent, || front);
+        let release =
+            |front, agent| yielding_destination(End::HandedBack, false, || agent, || front);
         assert_eq!(release(true, Some(false)), Destination::Send);
         // No focused window, or accessibility didn't say: the keys go
         // where the app takes them, as without the hold.
@@ -248,6 +260,7 @@ mod tests {
         let mut queried = false;
         let to = yielding_destination(
             End::TimedOut,
+            true,
             || {
                 queried = true;
                 Some(false)
@@ -274,6 +287,7 @@ mod tests {
         assert_eq!(
             yielding_destination(
                 End::HandedBack,
+                false,
                 || {
                     front.set(false);
                     Some(false)
@@ -282,6 +296,35 @@ mod tests {
             ),
             Destination::Discard
         );
+    }
+
+    /// The guard thread stalled past `BACKSTOP` with no menu listed, or
+    /// the hold was abandoned: the user's typing goes on to their app,
+    /// without a window lookup. With a menu listed, key downs drop.
+    #[test]
+    fn a_stalled_guard_without_a_menu_keeps_the_users_typing() {
+        for why in [End::TimedOut, End::Abandoned] {
+            let mut queried = false;
+            let to = yielding_destination(
+                why,
+                false,
+                || {
+                    queried = true;
+                    Some(true)
+                },
+                || true,
+            );
+            assert_eq!(to, Destination::Send);
+            assert!(!queried);
+            assert_eq!(
+                yielding_destination(why, true, || None, || true),
+                Destination::Discard
+            );
+            assert_eq!(
+                yielding_destination(why, false, || None, || false),
+                Destination::Discard
+            );
+        }
     }
 
     /// The guard closes the menus at its next look and waits up to

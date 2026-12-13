@@ -172,6 +172,10 @@ pub struct Look<'a> {
     pub user_input: bool,
     /// Since the guard asked the menus to close, once it has.
     pub since_close: Option<Duration>,
+    /// A press that may open a menu still waits for its first listing
+    /// (`Opening::waiting`). Its own hold may not have started beside the
+    /// guard's, so the guard's hold must cover it.
+    pub opening: bool,
 }
 
 /// Why the guard closes the agents' menus.
@@ -235,6 +239,24 @@ pub enum Step {
     /// End the hold, if any. Look again at once, as the guard may
     /// hold for a new front app.
     Release(End),
+    /// The menus went, but a press may be opening another: keep holding,
+    /// and stop waiting on the close (`after_close`).
+    KeepForOpening,
+}
+
+/// What follows the menus' end `end`, the guard `holding` the user's
+/// input, while a press may be `opening` another menu. Agent B's right
+/// click while agent A's menu closes may have no hold of its own: the
+/// guard's own hold refused it. Releasing then would replay the user's
+/// keys into B's menu once it shows. A menu that stayed open still ends
+/// the hold: its keys are dropped anyway.
+pub fn after_close(end: End, holding: bool, opening: bool) -> Step {
+    let gone = matches!(end, End::MenuClosed | End::Closed | End::NotMenu);
+    if gone && holding && opening {
+        Step::KeepForOpening
+    } else {
+        Step::Release(end)
+    }
 }
 
 /// The guard's step after look `l`.
@@ -242,14 +264,18 @@ pub fn step(l: Look<'_>) -> Step {
     let holding = matches!(l.hold, Hold::Holding { .. });
     if let Some(asked) = l.since_close {
         return match (l.menus.is_empty(), asked >= CLOSE_WAIT) {
-            (true, _) => Step::Release(End::Closed),
+            (true, _) => after_close(End::Closed, holding, l.opening),
             (false, true) => Step::Release(End::CloseTimedOut),
             (false, false) => Step::Keep,
         };
     }
     if l.menus.is_empty() {
         return if holding {
-            Step::Release(End::MenuClosed)
+            match after_close(End::MenuClosed, holding, l.opening) {
+                // No close to stop waiting on: look again.
+                Step::KeepForOpening => Step::Keep,
+                release => release,
+            }
         } else {
             Step::Keep
         };

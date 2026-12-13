@@ -9,10 +9,11 @@
 
 use agent_screen_model::menu_guard::{
     CLOSE_WAIT, Dismissal, End, Hold, LIST_EVERY, LOOK_EVERY, Look, Menu, Opening, Step,
-    close_poll, step, watching,
+    after_close, close_poll, step, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::model::Rect;
@@ -43,6 +44,16 @@ fn lock() -> std::sync::MutexGuard<'static, Guarding> {
     GUARDING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The guard's last list showed an agent's menu. A hold that ends by its
+/// backstop or is abandoned drops key downs only then
+/// (`hold_takeover::yielding_destination`). Read without the watch lock.
+static MENUS_LISTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the guard's last list showed an agent's menu open.
+pub(crate) fn menu_listed() -> bool {
+    MENUS_LISTED.load(Ordering::Relaxed)
 }
 
 fn own_pid() -> i32 {
@@ -172,6 +183,16 @@ struct Guard {
     not_menus: Vec<u32>,
 }
 
+/// Whether a press that may open a menu still waits for its first
+/// listing (`Opening::waiting`).
+fn opening_waits() -> bool {
+    let front = super::input::front();
+    lock()
+        .opening
+        .as_ref()
+        .is_some_and(|p| p.opening.waiting(p.since.elapsed(), front, false))
+}
+
 fn run() {
     let mut guard = Guard {
         own: own_pid(),
@@ -231,6 +252,7 @@ impl Guard {
                 other_hold: super::key_hold::other_holding(),
                 user_input: super::key_hold::user_input_seen() != self.input_from,
                 since_close: self.closed_at.map(|at| at.elapsed()),
+                opening: opening_waits(),
             };
             match step(l) {
                 Step::Keep => break,
@@ -246,6 +268,10 @@ impl Guard {
                     break;
                 }
                 Step::Release(end) => self.release(end),
+                Step::KeepForOpening => {
+                    self.keep_for_opening();
+                    break;
+                }
             }
         }
         if let Some(started) = self.closed_at {
@@ -269,6 +295,7 @@ impl Guard {
         }
         self.open
             .retain(|o| menus.iter().any(|(p, _, _)| *p == o.pid));
+        MENUS_LISTED.store(!menus.is_empty(), Ordering::Relaxed);
         for (pid, window, bounds) in menus {
             if let Some(o) = self.open.iter_mut().find(|o| o.pid == pid) {
                 if o.window != window {
@@ -315,6 +342,7 @@ impl Guard {
             && self.closed_at.is_none()
         {
             guarding.worker = None;
+            MENUS_LISTED.store(false, Ordering::Relaxed);
             return false;
         }
         true
@@ -356,8 +384,21 @@ impl Guard {
         }
         self.open.retain(|o| !self.not_menus.contains(&o.window));
         if self.open.is_empty() {
-            self.release(End::NotMenu);
+            MENUS_LISTED.store(false, Ordering::Relaxed);
+            match after_close(End::NotMenu, self.hold.is_some(), opening_waits()) {
+                Step::KeepForOpening => self.keep_for_opening(),
+                _ => self.release(End::NotMenu),
+            }
         }
+    }
+
+    /// The menus went while a press may be opening another: keep the
+    /// hold for it, and stop waiting on the close.
+    fn keep_for_opening(&mut self) {
+        if self.closed_at.take().is_some() {
+            log::info!("menu guard: menus closed; holding on while another may be opening");
+        }
+        self.input_from = super::key_hold::user_input_seen();
     }
 
     /// A menu still tracking at the deadline could take a replayed key.
