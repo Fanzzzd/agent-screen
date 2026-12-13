@@ -189,20 +189,14 @@ pub(in crate::control) async fn take_turn(
                     core, id, initial, cx,
                 ));
             }
-            let (at, entries) = core.update(cx, |c, _| {
+            let pending = core.update(cx, |c, _| {
                 let now = c.elapsed_ms();
-                (
-                    c.displays.turns.at_timeout(w, id),
-                    c.displays.turn_entries(id, Some(w), now),
-                )
+                timeout_answer(&mut c.displays, &app, w, id, now)
             });
-            if at == AtTimeout::Arrived {
-                break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
-            }
-            break Err(ControlError::with_code(
-                "window_pending",
-                pending_message(&app, w, at, &entries),
-            ));
+            break match pending {
+                None => Ok(Map::from_iter([("takenFrom".into(), json!(held.label))])),
+                Some(message) => Err(ControlError::with_code("window_pending", message)),
+            };
         }
         cx.background_executor().timer(TICK).await;
     };
@@ -222,12 +216,31 @@ pub(in crate::control) async fn take_turn(
     outcome
 }
 
+/// What display `id`'s call for window `w` answers at its queue timeout:
+/// `None` once the window is here, so the reply's turn news is left
+/// unread for `turn::attach`; otherwise the `window_pending` text, which
+/// carries the turn news it reads for this session, any window's.
+fn timeout_answer<T>(
+    displays: &mut agent_screen_model::model::Displays<T>,
+    app: &str,
+    w: u32,
+    id: DisplayId,
+    now_ms: u64,
+) -> Option<String> {
+    let at = displays.turns.at_timeout(w, id);
+    if at == AtTimeout::Arrived {
+        return None;
+    }
+    let entries = displays.turn_entries(id, Some(w), now_ms);
+    Some(pending_message(app, w, at, &entries))
+}
+
 /// The `window_pending` text at the queue timeout, with the turn news
 /// `turn_entries` just consumed for this session, any window's.
 fn pending_message(app: &str, w: u32, at: AtTimeout, entries: &[window_turn::Entry]) -> String {
     let mut message = if at == AtTimeout::Arriving {
         format!(
-            "the {app} window (window_id {w}) is being moved to this display right now and should arrive in about 2 s. Confirm it with get_window_state or wait_for_change on this display before acting on it, and don't repeat place_window while it moves. If it has not arrived, the move rolled back: call place_window again"
+            "the {app} window (window_id {w}) is being moved to your display now. In about 3 s, call place_window again with the same arguments: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
         )
     } else {
         format!(
@@ -518,35 +531,70 @@ mod tests {
         }
     }
 
-    /// Display 8 asked for WeCom by app name and timed out while it was
-    /// arriving; news of another window (Notes) waits unread for it.
-    #[test]
-    fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
-        let wecom = WindowTarget {
-            pid: 30,
-            window_id: 123,
-        };
-        let notes = WindowTarget {
-            pid: 31,
-            window_id: 456,
-        };
+    /// Display 7 holds WeCom and Notes; display 8 waits in line for WeCom.
+    fn holder_and_asker() -> Displays<()> {
         let mut d: Displays<()> = Displays::default();
         d.add(7, "d7".into(), (800.0, 600.0), Some(owner("holder", 1)), ());
         d.add(8, "d8".into(), (800.0, 600.0), Some(owner("asker", 2)), ());
-        d.get_mut(7).unwrap().claim(wecom, Origin::Launched, None);
-        d.get_mut(7).unwrap().claim(notes, Origin::Launched, None);
+        d.get_mut(7).unwrap().claim(WECOM, Origin::Launched, None);
+        d.get_mut(7).unwrap().claim(NOTES, Origin::Launched, None);
         d.turn_join(123, 7, 30, "WeCom", 8, 0);
-        let moved = d.turn_transfer(7, 8, notes, "Notes", 10).unwrap();
+        // Notes moves to display 8: news display 8 has not read yet.
+        let moved = d.turn_transfer(7, 8, NOTES, "Notes", 10).unwrap();
         assert!(d.turn_moved_if(456, 8, Why::Done, None, 20, moved.move_token, None));
         d.finish_transfer(&moved);
-        d.turn_transfer(7, 8, wecom, "WeCom", 30).unwrap();
-        let at = d.turns.at_timeout(123, 8);
-        assert_eq!(at, AtTimeout::Arriving);
-        let entries = d.turn_entries(8, Some(123), 40);
-        assert!(entries.iter().any(|e| e.w == 456), "{entries:?}");
-        let message = pending_message("WeCom", 123, at, &entries);
+        d
+    }
+
+    const WECOM: WindowTarget = WindowTarget {
+        pid: 30,
+        window_id: 123,
+    };
+    const NOTES: WindowTarget = WindowTarget {
+        pid: 31,
+        window_id: 456,
+    };
+
+    /// The handoff lands during the call's last lookup: the success reply
+    /// reads no news, so `turn::attach` gets WeCom's and Notes' news once.
+    #[test]
+    fn an_arrival_at_the_timeout_leaves_the_news_for_the_reply() {
+        let mut d = holder_and_asker();
+        let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
+        assert!(d.turn_moved_if(123, 8, Why::Done, None, 40, moved.move_token, None));
+        d.finish_transfer(&moved);
+        assert_eq!(timeout_answer(&mut d, "WeCom", 123, 8, 50), None);
+        let heard = |d: &mut Displays<()>| {
+            d.turn_entries(8, Some(123), 60)
+                .into_iter()
+                .filter(|e| e.ev.is_some())
+                .map(|e| e.w)
+                .collect::<Vec<_>>()
+        };
+        let mut first = heard(&mut d);
+        first.sort_unstable();
+        assert_eq!(first, vec![123, 456]);
+        assert!(heard(&mut d).is_empty());
+    }
+
+    /// Display 8 asked for WeCom by app name and timed out while it was
+    /// arriving: the answer names the window, says to repeat the call, and
+    /// carries Notes' unread news.
+    #[test]
+    fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
+        let mut d = holder_and_asker();
+        d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
+        let message = timeout_answer(&mut d, "WeCom", 123, 8, 40).unwrap();
         assert!(message.contains("window_id 123"), "{message}");
-        assert!(message.contains("call place_window again"), "{message}");
-        assert!(message.contains(&window_turn::line(&entries)), "{message}");
+        assert!(
+            message.contains("call place_window again with the same arguments"),
+            "{message}"
+        );
+        assert!(message.contains("\"w\":456"), "{message}");
+        assert!(
+            d.turn_entries(8, Some(123), 50)
+                .iter()
+                .all(|e| e.ev.is_none())
+        );
     }
 }
