@@ -385,12 +385,35 @@ impl Turns {
                 .iter_mut()
                 .find(|w| w.display == waiter && w.call_token == expected_token)
         }) {
-            // A call that already ended keeps the time it ended: a late
-            // cleanup must not stretch its place past PLACE_MS.
+            // Only the call's own return ([`Turns::call_returned`]) dates
+            // its place; a cleanup after it returned must not stretch it.
             if w.in_flight {
                 w.in_flight = false;
                 w.last_call_ms = now_ms;
             }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The call with `expected_token` by `waiter` returned at `now_ms`: its
+    /// place lasts [`super::PLACE_MS`] from now, even when a rollback
+    /// already took it out of the line while it ran.
+    pub fn call_returned(
+        &mut self,
+        window: WindowId,
+        waiter: DisplayId,
+        expected_token: u64,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(w) = self.slots.get_mut(&window).and_then(|s| {
+            s.waiters
+                .iter_mut()
+                .find(|w| w.display == waiter && w.call_token == expected_token)
+        }) {
+            w.in_flight = false;
+            w.last_call_ms = now_ms;
             true
         } else {
             false

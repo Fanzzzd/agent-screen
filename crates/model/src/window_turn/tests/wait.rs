@@ -249,3 +249,27 @@ fn an_automatic_return_to_an_expired_call_earns_no_grace() {
     d.turn_transfer(9, 7, wecom(), "WeCom", 12_500).unwrap();
     assert_eq!(d.turns.wait_verdict(123, 7, 12_600, 12_000), Wait::Pending);
 }
+
+#[test]
+fn a_rollback_before_the_call_returns_leaves_the_place_dated_by_the_return() {
+    let mut d = sessions();
+    let call = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    // The rollback takes the call out of the line at 5 s; the call, busy
+    // with a lookup, returns at 9 s.
+    assert!(d.turns.leave_call_token(123, 8, call, 5_000));
+    assert!(d.turns.call_returned(123, 8, call, 9_000));
+    let place = &d.turns.slot(123).unwrap().waiters[0];
+    assert_eq!(place.last_call_ms, 9_000);
+    assert!(!place.expired(9_000 + PLACE_MS));
+}
+
+#[test]
+fn a_rollback_after_the_call_returns_keeps_the_return_time() {
+    let mut d = sessions();
+    let call = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    assert!(d.turns.call_returned(123, 8, call, 11_000));
+    assert!(d.turns.leave_call_token(123, 8, call, 30_000));
+    let place = &d.turns.slot(123).unwrap().waiters[0];
+    assert_eq!(place.last_call_ms, 11_000);
+    assert!(place.expired(11_000 + PLACE_MS + 1));
+}

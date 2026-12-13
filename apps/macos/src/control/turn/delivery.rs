@@ -232,7 +232,7 @@ pub(in crate::control) async fn take_turn(
     core.update(cx, |c, cx| {
         if initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt)) {
             let now = c.elapsed_ms();
-            if c.displays.turns.leave_call_token(w, id, wait_token, now) {
+            if c.displays.turns.call_returned(w, id, wait_token, now) {
                 reconcile_ended_handovers(c, cx);
                 cx.notify();
             }
@@ -294,7 +294,7 @@ pub(in crate::control) async fn user_move(
                 .is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt))
             {
                 let now = c.elapsed_ms();
-                if c.displays.turns.leave_call_token(w, id, wait_token, now) {
+                if c.displays.turns.call_returned(w, id, wait_token, now) {
                     reconcile_ended_handovers(c, cx);
                     cx.notify();
                 }
