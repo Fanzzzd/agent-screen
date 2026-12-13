@@ -24,7 +24,7 @@ use crate::mac::windows;
 use crate::model::{DisplayId, Displays, WindowId};
 use crate::numbers::Numbers;
 use agent_screen_model::arrangement::OldSide;
-use agent_screen_model::budget::{ColorState, Keeper, Keeps, MadeLimit, Making};
+use agent_screen_model::budget::{ColorState, Holds, Keeper, Keeps, MadeLimit, Making, Room};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
@@ -402,8 +402,33 @@ impl Core {
                 online,
                 &refused,
                 &self.keepers(&old),
+                &self.room(&state, self.making.pending(), old.busy()),
             )),
         }
+    }
+
+    /// What holds the Agent Displays online, as a refusal tells an agent:
+    /// the ones sessions use, the Review Displays that wait for the user,
+    /// the `pending` ones being made, and whether the old side is `frozen`.
+    fn room(&self, state: &ColorState, pending: usize, frozen: bool) -> Room {
+        let mut room = Room {
+            with_helper: state.more_with_helper(),
+            making: pending,
+            frozen,
+            ..Room::default()
+        };
+        for d in self
+            .displays
+            .parkable_ids()
+            .into_iter()
+            .filter_map(|id| self.displays.get(id))
+            .filter(|d| d.is_virtual())
+        {
+            if let Some(holds) = Holds::of(d.is_ended(), d.is_live(), d.owner.is_some()) {
+                room.count(d.id, d.label(), holds);
+            }
+        }
+        room
     }
 
     /// The displays that keep the old side frozen, as a refusal names them
