@@ -1,8 +1,8 @@
 // Updates the pinned release version (and optional YYYY-MM-DD release date) across
 // apps/website/{src/index.js,public/index.html,public/llms.txt,public/llms-full.txt}
 // and the repository's server.json (the MCP Registry entry). When a page that
-// carries the version changes, its <lastmod> in public/sitemap.xml becomes the
-// release date.
+// carries the version changes, its <lastmod> in public/sitemap.xml and its own
+// "dateModified" (and visible Updated date) become the release date.
 //
 // Usage:
 //   node apps/website/scripts/set-release-version.mjs <x.y.z> [YYYY-MM-DD]
@@ -50,6 +50,25 @@ export function updateLlmsTxt(text, version, date) {
     .replace(
       /(This file describes release\s+)[^\s(]+(\s*\(\d{4}-\d{2}-\d{2}\))?/g,
       date ? `$1${version} (${date})` : `$1${version}$2`,
+    );
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// Sets a page's "dateModified" and its visible "Updated <time>" (when it has
+// one) to `date`, so they stay equal to the page's sitemap <lastmod>.
+export function updatePageDate(html, date) {
+  const modified = /("dateModified":\s*)"[^"]*"/;
+  if (!modified.test(html)) {
+    throw new Error('Could not find `"dateModified": "..."` in a page whose <lastmod> changes');
+  }
+  const [y, m, d] = date.split("-").map(Number);
+  const written = `${MONTHS[m - 1]} ${d}, ${y}`;
+  return html
+    .replace(modified, `$1"${date}"`)
+    .replace(
+      /(Updated <time datetime=")[^"]*(">)[^<]*(<\/time>)/,
+      `$1${date}$2${written}$3`,
     );
 }
 
@@ -103,6 +122,7 @@ export function applyReleaseVersion(websiteDir, version, date) {
   // that fails to match leaves the others as they were.
   const writes = new Map();
   const changedLocs = [];
+  const pageOf = new Map();
   const compute = (rel, transform) => {
     const abs = new URL(rel, websiteDir);
     const before = writes.get(rel) ?? readFileSync(abs, "utf8");
@@ -112,12 +132,16 @@ export function applyReleaseVersion(websiteDir, version, date) {
     return true;
   };
   for (const [rel, transform, loc] of files) {
-    if (compute(rel, transform) && loc) changedLocs.push(loc);
+    if (compute(rel, transform) && loc) {
+      changedLocs.push(loc);
+      pageOf.set(loc, rel);
+    }
   }
   // Only pages that changed get a new date, so rerunning for a version
   // already in place leaves the sitemap alone.
   if (changedLocs.length && date) {
     compute("public/sitemap.xml", (s) => updateSitemap(s, changedLocs, date));
+    for (const loc of changedLocs) compute(pageOf.get(loc), (s) => updatePageDate(s, date));
   }
   for (const [rel, text] of writes) writeFileSync(new URL(rel, websiteDir), text);
   const changed = [...writes.keys()];
