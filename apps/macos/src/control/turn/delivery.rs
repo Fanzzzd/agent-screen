@@ -31,10 +31,16 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
+// The queue deadline applies until the mover starts delivering to this display.
+// From then on the caller needs the outcome of the transfer, even past the deadline.
+fn queue_timed_out(now: Instant, deadline: Instant, moving_to_us: bool) -> bool {
+    now >= deadline && !moving_to_us
+}
+
 /// place_window for `window`, which another live session has (rules 8,
 /// 10): a place in line, kept while the call waits. The window comes when
 /// the holder is done with it, marks it free or stops using it, and the
-/// mover takes it here; until then, `window_pending` at `timeout`.
+/// mover takes it here. A timeout while still in line returns `window_pending`.
 #[expect(
     clippy::too_many_arguments,
     reason = "window-turn acquisition threads core, display, session, target, and timeout state"
@@ -163,7 +169,6 @@ pub(in crate::control) async fn take_turn(
             )));
         }
         if looked.elapsed() >= Duration::from_secs(2) {
-            looked = Instant::now();
             let gone = off(cx, move || windows::find(w).is_none()).await;
             if !same_live(cx) {
                 break Err(crate::control::agent::ended_during_lifetime(
@@ -176,13 +181,11 @@ pub(in crate::control) async fn take_turn(
                     "the {app} window closed while you waited for it"
                 )));
             }
+            // The mover could have started or finished during the lookup.
+            looked = Instant::now();
+            continue;
         }
-        if Instant::now() >= until {
-            if !same_live(cx) {
-                break Err(crate::control::agent::ended_during_lifetime(
-                    core, id, initial, cx,
-                ));
-            }
+        if queue_timed_out(Instant::now(), until, moving_to_us) {
             let entries = core.update(cx, |c, _| {
                 let now = c.elapsed_ms();
                 c.displays.turn_entries(id, Some(w), now)
@@ -475,4 +478,18 @@ async fn move_window(
     )
     .await
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_deadline_only_expires_while_waiting_for_delivery() {
+        let deadline = Instant::now() + TICK;
+        assert!(!queue_timed_out(deadline - TICK, deadline, false));
+        assert!(queue_timed_out(deadline, deadline, false));
+        assert!(!queue_timed_out(deadline + TICK, deadline, true));
+        assert!(queue_timed_out(deadline + TICK, deadline, false));
+    }
 }
