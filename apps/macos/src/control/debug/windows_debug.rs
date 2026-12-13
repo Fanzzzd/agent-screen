@@ -22,8 +22,8 @@ pub(super) fn debug_hand_over(
         .ok_or_else(|| ControlError::not_found("no window with that id"))?;
     let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
     shell
-        .update(cx, |shell, cx| {
-            shell.hand_over(window.target, Some(window.bounds), id, gave, cx);
+        .update(cx, |_, cx| {
+            crate::ui::shell::Shell::hand_over(window.target, Some(window.bounds), id, gave, cx);
         })
         .map_err(|e| ControlError::failed(e.to_string()))?;
     Ok(json!({}))

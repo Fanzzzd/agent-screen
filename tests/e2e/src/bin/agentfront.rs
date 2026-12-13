@@ -16,7 +16,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use agent_screen_tests::{
     Control, check, instance, json, profile_pids, quit_profile, run, running_headed, sh_lenient,
@@ -35,13 +35,6 @@ fn agents_profile() -> PathBuf {
             instance().unwrap_or_default()
         ))
         .join("com.google.Chrome")
-}
-
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
 }
 
 /// The instance's browser process: the one Agent Screen started with the
@@ -152,7 +145,7 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
         });
     }
     sleep_ms(500);
-    let began = now_ms();
+    let began = agent_screen_tests::now_ms();
     let log_start = sh_lenient("/bin/date", &["+%Y-%m-%d %H:%M:%S"]);
     let user_front = fronts
         .lock()
@@ -164,7 +157,7 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
     let mut runs: Vec<(usize, i32, u128, u128)> = Vec::new();
     let mut failures = Vec::new();
     for n in 0..launches {
-        let from = now_ms();
+        let from = agent_screen_tests::now_ms();
         let started = Instant::now();
         let launched = control.call(
             "launchApp",
@@ -188,7 +181,7 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
             }
         }
         quit_instance(profile);
-        runs.push((n, pid, from, now_ms()));
+        runs.push((n, pid, from, agent_screen_tests::now_ms()));
         sleep_ms(500);
     }
     sleep_ms(500);

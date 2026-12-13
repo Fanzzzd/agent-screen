@@ -131,7 +131,7 @@ impl Probe {
         {
             note_lookup(at.elapsed());
         }
-        let ms = |at: Option<std::time::Instant>| at.map_or(u64::MAX, super::elapsed_ms);
+        let ms = |at: Option<std::time::Instant>| at.map_or(u64::MAX, crate::num::elapsed_ms);
         // A transient failure: look again while keys may wait for it.
         if seen.focus == Focus::Unanswered {
             self.known = false;

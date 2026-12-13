@@ -56,10 +56,6 @@ pub(crate) fn menu_listed() -> bool {
     MENUS_LISTED.load(Ordering::Relaxed)
 }
 
-fn own_pid() -> i32 {
-    i32::try_from(std::process::id()).unwrap_or(-1)
-}
-
 /// Wake a known menu's guard on the first held key or press. The
 /// input tap must never wait for the guard. If it is listing a new
 /// menu or updating its watch, the usual timed look still sees the
@@ -106,13 +102,13 @@ pub(crate) fn after_input(pid: i32) {
 /// A hold already in progress stays in charge. Never wait on the OS
 /// with the watch lock held.
 pub(crate) fn before_menu(pid: i32) {
-    if pid == own_pid() {
+    if pid == crate::num::own_pid() {
         return;
     }
     let prepared = Opening::new(
         pid,
         super::input::front(),
-        own_pid(),
+        crate::num::own_pid(),
         super::key_hold::user_input_seen(),
     )
     .map(|opening| Prepared {
@@ -124,7 +120,7 @@ pub(crate) fn before_menu(pid: i32) {
 }
 
 fn watch(pid: i32, prepared: Option<Prepared>) {
-    if pid == own_pid() {
+    if pid == crate::num::own_pid() {
         return;
     }
     let mut guarding = lock();
@@ -201,7 +197,7 @@ fn opening_waits(open: &[i32]) -> bool {
 
 fn run() {
     let mut guard = Guard {
-        own: own_pid(),
+        own: crate::num::own_pid(),
         hold: None,
         open: Vec::new(),
         listed: None,

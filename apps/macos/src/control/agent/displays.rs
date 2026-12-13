@@ -9,7 +9,6 @@ use super::screenshot::display_scale;
 use super::user_display::{DisplayBinding, display_binding};
 use crate::control::off;
 use crate::control::server::ControlError;
-use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::{app, windows};
 use crate::model::{
@@ -430,8 +429,8 @@ fn session_displays(c: &Core, key: &str, reused: DisplayId) -> Option<(Value, St
 pub(super) fn describe<H>(d: &crate::model::Display<H>, reused: bool) -> Value {
     let mut out = json!({
         "displayId": d.id,
-        "width": cast::px(d.width),
-        "height": cast::px(d.height),
+        "width": crate::num::round_i64(d.width),
+        "height": crate::num::round_i64(d.height),
         "scale": shot_scale((d.width, d.height)),
         "label": d.label(),
         "reused": reused,

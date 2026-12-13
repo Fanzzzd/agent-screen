@@ -85,11 +85,7 @@ pub(super) fn watch_input() {
 }
 
 /// Start the shell: the menu bar icon, Peek, the Viewer and the guards.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "main.rs hands the handle over; the Shell and its views hold their own clones"
-)]
-pub(crate) fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> {
+pub(crate) fn start(core: &Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> {
     let mtm = MainThreadMarker::new().expect("main thread");
     let (events, mut native_events) = mpsc::unbounded::<Native>();
     native::set_sender(events);
@@ -118,7 +114,7 @@ pub(crate) fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<S
     phone::stream::set_global(&phone_streams);
     phone::reap_leftovers();
     let shell = cx.new(|cx| {
-        cx.observe(&core, |shell: &mut Shell, _, cx| shell.sync(cx))
+        cx.observe(core, |shell: &mut Shell, _, cx| shell.sync(cx))
             .detach();
         Shell::new(core.clone(), streams.clone(), phone_streams.clone(), icon)
     });
@@ -135,7 +131,7 @@ pub(crate) fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<S
     let weak = shell.downgrade();
     CURRENT.with(|c| *c.borrow_mut() = Some(shell.clone()));
 
-    open_panels(&shell, &weak, &core, &streams, &phone_streams, cx)?;
+    open_panels(&shell, &weak, core, &streams, &phone_streams, cx)?;
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Some(event) = native_events.next().await {
@@ -148,8 +144,8 @@ pub(crate) fn start(core: Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<S
         }
     })
     .detach();
-    install_quit_handlers(&core, mtm, cx);
-    cursor_guard(&core, cx);
+    install_quit_handlers(core, mtm, cx);
+    cursor_guard(core, cx);
     // Permissions: the icon shows what's missing, and the setup window
     // opens by itself at launch. Checked often while the user is granting,
     // rarely after, to notice one being turned off.

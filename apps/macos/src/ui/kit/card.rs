@@ -2,7 +2,7 @@
 
 use super::{Badge, HINT_DELAY, LABEL, TITLE, Tone, button, hint, tabular};
 use crate::i18n::t;
-use crate::ui::theme::to_f32;
+use crate::num::to_f32;
 use crate::ui::theme::{self, Theme};
 use gpui::{
     Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,

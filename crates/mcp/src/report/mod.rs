@@ -8,10 +8,10 @@
 //! failure. The relay sender, for a service the owner may run later, is off.
 
 use crate::control::{Control, ControlError, Object};
-use crate::push::PushFmt;
 use crate::session::Session;
 use agent_screen_model::report::{self as model, Draft, Facts, Found, Redactor, Report, Verdict};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -412,9 +412,11 @@ pub async fn run(
             regression_of: Some(number),
         } => {
             if let Some(more) = report.fields.iter_mut().find(|f| f.id == "more") {
-                more.text.push_fmt(format_args!(
+                write!(
+                    more.text,
                     "\nThe same fingerprint is on issue #{number}, closed as fixed: this may be a regression."
-                ));
+                )
+                .ok();
             }
         }
         Verdict::File { .. } => {}

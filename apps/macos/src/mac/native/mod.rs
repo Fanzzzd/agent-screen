@@ -222,15 +222,6 @@ pub(crate) fn set_sender(sender: UnboundedSender<Native>) {
 /// edges, which lets every click through. The Input Bar sits just above.
 pub(crate) const BORDER_LEVEL: isize = 1000;
 
-/// A colour or opacity component as the `f32` Core Animation layers take.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "components lie in 0..=1, where f32 keeps all the precision a layer uses"
-)]
-fn narrow(value: f64) -> f32 {
-    value as f32
-}
-
 /// `window`'s number, which is never negative while the window exists, and 0
 /// otherwise.
 fn window_number(window: &objc2_app_kit::NSWindow) -> u32 {

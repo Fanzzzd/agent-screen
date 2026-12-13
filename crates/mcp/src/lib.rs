@@ -12,7 +12,6 @@ pub mod line;
 mod lock;
 pub mod pipe;
 pub mod process;
-mod push;
 pub mod report;
 mod session;
 mod tools;

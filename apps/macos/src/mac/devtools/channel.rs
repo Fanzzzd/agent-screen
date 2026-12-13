@@ -50,16 +50,6 @@ pub(crate) struct Channel {
     settled: Condvar,
 }
 
-/// A length in points as a whole number for DevTools' window bounds.
-fn whole(points: f64) -> i64 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a rounded float cast saturates, and window bounds are far below i64::MAX"
-    )]
-    let rounded = points.round() as i64;
-    rounded
-}
-
 fn channels() -> std::sync::MutexGuard<'static, HashMap<i32, Arc<Channel>>> {
     static CHANNELS: std::sync::LazyLock<Mutex<HashMap<i32, Arc<Channel>>>> =
         std::sync::LazyLock::new(Default::default);
@@ -274,10 +264,10 @@ impl Channel {
                 "url": url,
                 "newWindow": true,
                 "background": true,
-                "left": whole(frame.x),
-                "top": whole(frame.y),
-                "width": whole(frame.width),
-                "height": whole(frame.height),
+                "left": crate::num::round_i64(frame.x),
+                "top": crate::num::round_i64(frame.y),
+                "width": crate::num::round_i64(frame.width),
+                "height": crate::num::round_i64(frame.height),
             }),
             None,
         );
@@ -573,10 +563,10 @@ impl Channel {
         self.call(
             "Browser.setWindowBounds",
             json!({ "windowId": id, "bounds": {
-                "left": whole(frame.x),
-                "top": whole(frame.y),
-                "width": whole(frame.width),
-                "height": whole(frame.height),
+                "left": crate::num::round_i64(frame.x),
+                "top": crate::num::round_i64(frame.y),
+                "width": crate::num::round_i64(frame.width),
+                "height": crate::num::round_i64(frame.height),
             } }),
             None,
         )

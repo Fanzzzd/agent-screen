@@ -9,7 +9,8 @@
 //! Existing glide, lean, press, ripple and display-shared motion are reused.
 
 use crate::model::{AgentPointer, DisplayId, Rect};
-use crate::ui::theme::{ceil_count, count_f32, to_f32};
+use crate::num::to_f32;
+use crate::ui::theme::{ceil_count, count_f32};
 use agent_screen_model::pointer_geometry as geometry;
 use gpui::{
     App, Bounds, ContentMask, Hsla, IntoElement, PathBuilder, Pixels, Point, Styled, Window,

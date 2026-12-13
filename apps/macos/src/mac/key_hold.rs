@@ -493,7 +493,7 @@ fn send_on(held: &[(Kind, Held)], why: End, started: Instant, to: Destination, m
     let stats = Stats {
         events: held.len(),
         key_downs,
-        ms: super::input::elapsed_ms(started),
+        ms: crate::num::elapsed_ms(started),
         end: why,
         sent,
         discarded: if sent { 0 } else { key_downs },

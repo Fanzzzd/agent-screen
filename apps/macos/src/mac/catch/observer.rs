@@ -47,14 +47,23 @@ pub(crate) struct Catch {
 // threads only through `Catch::target`, whose fields are atomics and mutexes.
 unsafe impl Send for Catch {}
 
-/// Where caught windows go.
 /// A window an app made without describing it yet.
 #[derive(Clone, Copy)]
-enum Undescribed {
+pub(crate) enum Undescribed {
     /// The app gave the window's number.
     Numbered(u32),
     /// The app gave not even that.
     Unnumbered,
+}
+
+impl Undescribed {
+    /// The window's number, if the app gave one.
+    pub(crate) fn window_id(self) -> Option<u32> {
+        match self {
+            Self::Numbered(id) => Some(id),
+            Self::Unnumbered => None,
+        }
+    }
 }
 
 struct Target {
@@ -264,18 +273,9 @@ impl Catch {
     }
 
     /// The first window the app made that it couldn't describe as it
-    /// showed, which a launch's catch would have taken: Some(None) when
-    /// the app didn't give its number either.
-    #[expect(
-        clippy::option_option,
-        reason = "the launch settle in `control` matches this shape: found, then the number if given"
-    )]
-    pub(crate) fn undescribed(&self) -> Option<Option<u32>> {
-        let kept = *lock(&self.target().undescribed);
-        kept.map(|window| match window {
-            Undescribed::Numbered(id) => Some(id),
-            Undescribed::Unnumbered => None,
-        })
+    /// showed, which a launch's catch would have taken.
+    pub(crate) fn undescribed(&self) -> Option<Undescribed> {
+        *lock(&self.target().undescribed)
     }
 
     /// The window id of the last window taken, if any.

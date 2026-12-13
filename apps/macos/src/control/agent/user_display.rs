@@ -166,7 +166,7 @@ pub(super) async fn hit_user_display_at(
     cx: &AsyncApp,
 ) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
     let (hit, front_self) = off(cx, move || {
-        let me = cast::own_pid();
+        let me = crate::num::own_pid();
         let hit = cg::user_display_hit_at(at).map(|h| {
             let pids = if h.owner_known {
                 Some(crate::loan::resolve_user_display_target(at, h.target).0)
@@ -215,7 +215,7 @@ pub(super) async fn direct_keyboard_target_pid(
     cx: &AsyncApp,
 ) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
     let pid = off(cx, app::frontmost_pid).await;
-    if pid == Some(cast::own_pid()) {
+    if pid == Some(crate::num::own_pid()) {
         return Err(ControlError::with_code(
             "blocked",
             "cannot send direct keyboard input to Agent Screen's own window",
@@ -272,8 +272,8 @@ fn screens_json(screens: &[agent_screen_model::physical_display::PhysicalScreen]
                 "screenId": s.id,
                 "name": s.name,
                 "isMain": s.is_main,
-                "width": cast::px(s.width),
-                "height": cast::px(s.height),
+                "width": crate::num::round_i64(s.width),
+                "height": crate::num::round_i64(s.height),
                 "attached": s.attached,
             })
         })
@@ -349,8 +349,8 @@ pub(super) async fn use_display(
         "displayKind": "user",
         "name": name,
         "isMain": chosen.is_main,
-        "width": cast::px(chosen.width),
-        "height": cast::px(chosen.height),
+        "width": crate::num::round_i64(chosen.width),
+        "height": crate::num::round_i64(chosen.height),
         "scale": scale,
         "reused": reused,
         "autonomyMode": mode.as_str(),

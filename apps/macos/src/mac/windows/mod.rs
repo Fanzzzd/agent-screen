@@ -69,10 +69,10 @@ impl Window {
             "windowId": self.target.window_id,
             "app": self.app,
             "title": self.title,
-            "x": cg::trunc_i64(self.bounds.x),
-            "y": cg::trunc_i64(self.bounds.y),
-            "width": cg::trunc_i64(self.bounds.width),
-            "height": cg::trunc_i64(self.bounds.height),
+            "x": crate::num::trunc_i64(self.bounds.x),
+            "y": crate::num::trunc_i64(self.bounds.y),
+            "width": crate::num::trunc_i64(self.bounds.width),
+            "height": crate::num::trunc_i64(self.bounds.height),
             "kind": self.kind_str(),
         })
     }
@@ -107,10 +107,10 @@ impl Window {
                 "windowId": self.target.window_id,
                 "app": self.app,
                 "title": self.title,
-                "x": cg::trunc_i64((self.bounds.x * scale).round()),
-                "y": cg::trunc_i64((self.bounds.y * scale).round()),
-                "width": cg::trunc_i64((self.bounds.width * scale).round()),
-                "height": cg::trunc_i64((self.bounds.height * scale).round()),
+                "x": crate::num::trunc_i64((self.bounds.x * scale).round()),
+                "y": crate::num::trunc_i64((self.bounds.y * scale).round()),
+                "width": crate::num::trunc_i64((self.bounds.width * scale).round()),
+                "height": crate::num::trunc_i64((self.bounds.height * scale).round()),
                 "kind": self.kind_str(),
             })
         }
@@ -337,7 +337,7 @@ pub(crate) fn find_any(window_id: u32) -> Option<Window> {
 /// each shows when it comes back. Blocking: a few Accessibility reads for
 /// each window `keep` takes.
 pub(crate) fn put_away(mut keep: impl FnMut(&Window) -> bool) -> Vec<(Window, PutAway)> {
-    let own = cg::own_pid();
+    let own = crate::num::own_pid();
     let on = cg::on_screen_ids();
     let candidates = cg::all_windows()
         .into_iter()

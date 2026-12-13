@@ -1,12 +1,8 @@
 //! CoreGraphics lookups: displays and the on-screen window list.
 
 mod cf;
-mod num;
 mod windows;
 
-pub(crate) use num::{
-    buffer_len_i32, buffer_len_u32, millis, nonneg, own_pid, trunc_i32, trunc_i64, trunc_u32,
-};
 pub(crate) use windows::is_remote_view_service;
 #[cfg(test)]
 pub(super) use windows::{ALL_BUT_DESKTOP, remote_panels_in, window_bounds_using, windows_listed};
@@ -19,6 +15,7 @@ pub(crate) use windows::{
 };
 
 use crate::model::{DisplayId, Rect};
+use crate::num::{buffer_len_i32, millis, nonneg};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::CGRect;

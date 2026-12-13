@@ -1,11 +1,10 @@
 use super::bootstrap::TIDIED;
-use super::{
-    By, Shell, beep, contains, differs, intersects, narrow, offset, rect, thumbnail_pixels, whole,
-};
+use super::{By, Shell, beep, contains, differs, intersects, offset, rect, thumbnail_pixels};
 use crate::core::Core;
 use crate::i18n::t;
 use crate::mac::native::{self, Native};
 use crate::model::{DEFAULT_SIZE, DisplayId};
+use crate::num::{to_f32 as narrow, trunc_u32 as whole};
 use crate::ui::peek::{self, Peek};
 use agent_screen_model::peek as peek_intent;
 use agent_screen_model::phone::{PhoneId, PhoneInfo};

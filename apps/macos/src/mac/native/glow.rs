@@ -231,8 +231,8 @@ fn set_look(screen: &GlowScreen, state: Glow, look: glow::Look, appearing: bool,
         layer.removeAllAnimations();
     }
     screen.root.setOpacity(1.0);
-    screen.pulse.setOpacity(super::narrow(look.pulse));
-    screen.rims.setOpacity(super::narrow(look.rims));
+    screen.pulse.setOpacity(crate::num::to_f32(look.pulse));
+    screen.rims.setOpacity(crate::num::to_f32(look.rims));
     let delay = if appearing {
         // The rims are at full strength with the window, before any input
         // goes out; only the bloom fades in.
@@ -364,7 +364,7 @@ fn build_glow(
         cast.setShadowPath(Some(&path));
         cast.setShadowColor(Some(&red));
         cast.setShadowRadius(radius);
-        cast.setShadowOpacity(super::narrow(band.opacity));
+        cast.setShadowOpacity(crate::num::to_f32(band.opacity));
         cast.setShadowOffset(CGSize::new(0.0, 0.0));
         bloom.addSublayer(&cast);
     }

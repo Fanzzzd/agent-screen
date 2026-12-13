@@ -95,6 +95,7 @@ FORBIDDEN: Dict[str, Set[str]] = {
     "i18n": RUNTIME,
     "lifecycle": RUNTIME,
     "logger": RUNTIME,
+    "num": RUNTIME | {"mac", "phone", "web", "loan", "transit"},
     "park_side": RUNTIME,
     "reports": RUNTIME,
     "state": RUNTIME,

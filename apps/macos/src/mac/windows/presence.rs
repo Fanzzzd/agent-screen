@@ -326,7 +326,7 @@ pub(crate) fn window_presence(display: DisplayId, window_id: u32) -> (bool, bool
     let Some((pid, layer, bounds)) = cg::on_screen_window_frame(window_id) else {
         return (false, false);
     };
-    let own = cg::own_pid();
+    let own = crate::num::own_pid();
     let eligible =
         pid != own && (0..=8).contains(&layer) && bounds.width > 40.0 && bounds.height > 40.0;
     if !eligible {

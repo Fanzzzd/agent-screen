@@ -322,10 +322,10 @@ pub(super) fn global(
     if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
         return Err(ControlError::invalid(format!(
             "({}, {}) is outside the {}×{} screenshot",
-            cast::px(x),
-            cast::px(y),
-            cast::px(w),
-            cast::px(h)
+            crate::num::round_i64(x),
+            crate::num::round_i64(y),
+            crate::num::round_i64(w),
+            crate::num::round_i64(h)
         )));
     }
     let bounds: Rect = cg::display_bounds(id);
@@ -561,8 +561,8 @@ pub(super) async fn scroll(
                 p,
                 format!(
                     "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
-                    cast::px(delta.0),
-                    cast::px(delta.1),
+                    crate::num::round_i64(delta.0),
+                    crate::num::round_i64(delta.1),
                     modifier_bits(modifiers)
                 ),
                 format!("Scroll at ({x}, {y}) on the user's screen"),

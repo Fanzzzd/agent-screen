@@ -28,8 +28,9 @@ use super::theme;
 use crate::core::Core;
 use crate::i18n::t;
 use crate::model::DisplayId;
+use crate::num::to_f32;
 use crate::phone::stream::{PhoneFrame, PhoneStreams};
-use crate::ui::theme::{Theme, to_f32};
+use crate::ui::theme::Theme;
 use agent_screen_model::phone::PhoneId;
 use gpui::{
     Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,

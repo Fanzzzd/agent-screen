@@ -289,7 +289,10 @@ impl VirtualDisplay {
         settle_mode(self.id, width, height);
         let now = cg::display_bounds(self.id);
         self.size = (width, height);
-        (cg::trunc_u32(now.width), cg::trunc_u32(now.height)) == (width, height)
+        (
+            crate::num::trunc_u32(now.width),
+            crate::num::trunc_u32(now.height),
+        ) == (width, height)
     }
 
     fn create_once(name: &str, width: u32, height: u32, serial: u32) -> Option<Self> {

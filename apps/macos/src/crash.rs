@@ -25,10 +25,6 @@ fn marker_path() -> PathBuf {
     file("running")
 }
 
-fn now_ms() -> u64 {
-    crate::reports::now_ms()
-}
-
 fn read(path: &PathBuf) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
@@ -64,7 +60,7 @@ pub(crate) fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str)
     }
     let record = Record::panic(
         &agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
-        now_ms(),
+        crate::reports::now_ms(),
         std::process::id(),
         &message,
         location,
@@ -283,7 +279,13 @@ pub(crate) fn at_launch() {
                 alive
             })
     });
-    let launch = model::at_launch(record, marker.as_ref(), own, alive, now_ms());
+    let launch = model::at_launch(
+        record,
+        marker.as_ref(),
+        own,
+        alive,
+        crate::reports::now_ms(),
+    );
     if launch.drop_record {
         log::info!("crash: the card showed the last crash at an earlier launch; dropped");
         std::fs::remove_file(record_path()).ok();
@@ -301,7 +303,7 @@ pub(crate) fn at_launch() {
         &Marker {
             pid: own,
             version: agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
-            started_ms: now_ms(),
+            started_ms: crate::reports::now_ms(),
             boot,
             start_us: agent_screen_mcp::process::identity(i64::from(own)).map_or(0, |i| i.start_us),
         }

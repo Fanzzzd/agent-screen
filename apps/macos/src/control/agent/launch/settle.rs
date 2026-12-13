@@ -70,7 +70,7 @@ pub(super) async fn settle_window(
                 .as_ref()
                 .and_then(crate::mac::catch::Catch::undescribed)
         {
-            match undescribed_step(a, kept, asked_at, cx).await {
+            match undescribed_step(a, kept.window_id(), asked_at, cx).await {
                 UndescribedStep::Wait => continue,
                 UndescribedStep::GaveUp(window) => {
                     waiting.gave_up_on_undescribed = true;

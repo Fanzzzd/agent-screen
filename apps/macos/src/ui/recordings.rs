@@ -17,7 +17,7 @@ use gpui::{
 
 /// How far the arrow keys move the playhead.
 const ARROW_SEEK: f64 = 5.0;
-use crate::ui::theme::to_f32;
+use crate::num::to_f32;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;

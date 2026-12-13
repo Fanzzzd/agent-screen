@@ -8,7 +8,6 @@
 
 use super::off;
 use super::server::ControlError;
-use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::windows;
 use crate::model::DisplayId;
@@ -259,7 +258,7 @@ pub(crate) fn settle(c: &mut Core) {
     }
     let now = c.elapsed_ms();
     for (id, window, call, at) in ended {
-        let at = now.saturating_sub(cast::millis(at.elapsed()));
+        let at = now.saturating_sub(crate::num::millis(at.elapsed()));
         c.displays.turns.call_end(id, window, call, at);
     }
 }

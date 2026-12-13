@@ -112,9 +112,9 @@ pub(crate) fn accent() -> Option<([f32; 3], [f32; 3])> {
                 NSColor::controlAccentColor().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace());
             rgb.set(color.map(|c| {
                 [
-                    super::narrow(c.redComponent()),
-                    super::narrow(c.greenComponent()),
-                    super::narrow(c.blueComponent()),
+                    crate::num::to_f32(c.redComponent()),
+                    crate::num::to_f32(c.greenComponent()),
+                    crate::num::to_f32(c.blueComponent()),
                 ]
             }));
         });

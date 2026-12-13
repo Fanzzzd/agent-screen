@@ -6,6 +6,7 @@ use crate::mac::{menubar, update};
 use crate::model::{EndReason, WindowTarget};
 use crate::ui::peek;
 use gpui::{App, AppContext, Context};
+use objc2_app_kit::NSEventModifierFlags;
 
 /// "Safari — Flights", or just the app when the title adds nothing.
 pub(super) fn name(app: &str, title: &str) -> String {
@@ -144,14 +145,14 @@ impl Shell {
         }
         self.autonomy_menu(&menu, cx);
         let create = menu.action(t("New Display", "新建显示器"), MenuAction::CreateDisplay);
-        native::set_key_equivalent(&create, "n", true, false, false, false);
+        native::set_key_equivalent(&create, "n", NSEventModifierFlags::Command);
         menu.action(t("Add Device…", "添加设备…"), MenuAction::AddDevice);
         menu.action(t("Recordings…", "录制列表…"), MenuAction::OpenRecordings);
         menu.action(t("Displays…", "显示器…"), MenuAction::OpenDisplays);
         menu.separator();
         // Agents, wallpaper, AeroSpace and the optional helpers.
         let settings = menu.action(t("Settings…", "设置…"), MenuAction::OpenSettings);
-        native::set_key_equivalent(&settings, ",", true, false, false, false);
+        native::set_key_equivalent(&settings, ",", NSEventModifierFlags::Command);
         menu.action(
             t("Report a Problem…", "报告问题…"),
             MenuAction::ReportProblem,
@@ -176,7 +177,7 @@ impl Shell {
             t("Quit Agent Screen", "退出 Agent Screen"),
             MenuAction::Quit,
         );
-        native::set_key_equivalent(&quit, "q", true, false, false, false);
+        native::set_key_equivalent(&quit, "q", NSEventModifierFlags::Command);
         self.icon.pop_up(menu.into_native());
     }
 
@@ -310,7 +311,13 @@ impl Shell {
         let items = self.autonomy_items(cx);
         if let Some(stop) = &items.stop {
             let stop = menu.action(stop, MenuAction::StopAutonomy);
-            native::set_key_equivalent(&stop, ".", true, false, true, true);
+            native::set_key_equivalent(
+                &stop,
+                ".",
+                NSEventModifierFlags::Command
+                    | NSEventModifierFlags::Option
+                    | NSEventModifierFlags::Control,
+            );
         }
         let sub = native::Menu::new("Autonomy");
         for (mode, title, checked) in &items.modes {

@@ -123,8 +123,8 @@ pub(crate) fn drag_slider(
     // it, and the coordinates are plain numbers.
     let result = unsafe {
         application(target.pid).copy_element_at_position(
-            super::ffi::coord(from.0),
-            super::ffi::coord(from.1),
+            crate::num::to_f32(from.0),
+            crate::num::to_f32(from.1),
             NonNull::from(&mut raw),
         )
     };
@@ -374,8 +374,8 @@ pub(super) fn try_element_at_in(
     // SAFETY: the out pointer is writable and remains valid through the call.
     let error = unsafe {
         app.copy_element_at_position(
-            super::ffi::coord(at.0),
-            super::ffi::coord(at.1),
+            crate::num::to_f32(at.0),
+            crate::num::to_f32(at.1),
             NonNull::from(&mut raw),
         )
     };
@@ -493,8 +493,8 @@ pub(crate) fn on_screen_at(at: (f64, f64)) -> Option<(i32, Element)> {
     // it, and the coordinates are plain numbers.
     let error = unsafe {
         system.copy_element_at_position(
-            super::ffi::coord(at.0),
-            super::ffi::coord(at.1),
+            crate::num::to_f32(at.0),
+            crate::num::to_f32(at.1),
             NonNull::from(&mut raw),
         )
     };

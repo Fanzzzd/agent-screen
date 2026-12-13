@@ -26,7 +26,7 @@ fn turns() -> MutexGuard<'static, Turns> {
 
 fn now_ms() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+    crate::num::elapsed_ms(*START)
 }
 
 /// Why a call sent nothing.

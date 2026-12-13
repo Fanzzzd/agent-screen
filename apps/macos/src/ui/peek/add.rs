@@ -3,10 +3,10 @@
 use super::{EMPTY_ADD_TILE, LABEL_HEIGHT, NARROW, SPACING, WIDE_ADD, thumb_height};
 use crate::i18n::t;
 use crate::model::{DisplayId, Rect, WindowTarget};
+use crate::num::to_f32;
 use crate::ui::kit;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::Theme;
-use crate::ui::theme::to_f32;
 use gpui::{
     AnimationExt, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
     StatefulInteractiveElement, Styled, WeakEntity, div, px, svg,

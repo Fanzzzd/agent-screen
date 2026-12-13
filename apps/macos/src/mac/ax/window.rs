@@ -272,8 +272,8 @@ fn sheet_element(target: WindowTarget) -> Option<Element> {
     // it, and the coordinates are plain numbers.
     let error = unsafe {
         application(target.pid).copy_element_at_position(
-            super::ffi::coord(x),
-            super::ffi::coord(y),
+            crate::num::to_f32(x),
+            crate::num::to_f32(y),
             NonNull::from(&mut raw),
         )
     };

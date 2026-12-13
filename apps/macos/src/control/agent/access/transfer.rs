@@ -202,16 +202,18 @@ struct Xfer<'a> {
     w: u32,
 }
 
+/// Whether a turn waiter is moving and, if so, the app's bundle id.
+enum TurnBundle {
+    None,
+    Waiter(Option<String>),
+}
+
 /// What the move checks off-thread before it starts.
 struct Prep {
     stranded_from_lt: Option<u64>,
     stranded_review: bool,
     auto_check: Option<(Option<String>, agent_screen_model::user_activity::Hands)>,
-    #[expect(
-        clippy::option_option,
-        reason = "outer: a turn waiter is moving; inner: the app has a bundle id"
-    )]
-    turn_bundle: Option<Option<String>>,
+    turn_bundle: TurnBundle,
     move_auth: Option<MoveAuth>,
 }
 
@@ -327,20 +329,23 @@ impl Xfer<'_> {
                     let bundle = (auto_review || turn_waiter).then(|| app::bundle_id(target.pid));
                     let auto = auto_review
                         .then(|| (bundle.clone().flatten(), crate::mac::activity::hands()));
-                    let turn_b = turn_waiter.then(|| bundle.flatten());
+                    let turn_b = if turn_waiter {
+                        TurnBundle::Waiter(bundle.flatten())
+                    } else {
+                        TurnBundle::None
+                    };
                     (stranded, auto, turn_b)
                 })
                 .await
             } else {
-                (false, None, None)
+                (false, None, TurnBundle::None)
             };
         let move_auth = auto_check
             .as_ref()
             .map(|(b, _)| MoveAuth::Review(b.clone()))
-            .or_else(|| {
-                turn_bundle
-                    .as_ref()
-                    .map(|b| MoveAuth::TurnWaiter(b.clone()))
+            .or_else(|| match &turn_bundle {
+                TurnBundle::Waiter(b) => Some(MoveAuth::TurnWaiter(b.clone())),
+                TurnBundle::None => None,
             });
         Ok(Prep {
             stranded_from_lt,
@@ -403,7 +408,7 @@ impl Xfer<'_> {
                 )));
             }
         }
-        if let Some(bundle) = turn_bundle
+        if let TurnBundle::Waiter(bundle) = turn_bundle
             && c.autonomy.protected(bundle.as_deref())
         {
             return Err(ControlError::with_code(

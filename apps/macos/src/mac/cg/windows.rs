@@ -1,7 +1,6 @@
-use super::{
-    active_displays, buffer_len_u32, cf, display_bounds, nonneg, own_pid, rect, window_display_role,
-};
+use super::{active_displays, cf, display_bounds, rect, window_display_role};
 use crate::model::{Rect, WindowTarget};
+use crate::num::{buffer_len_u32, nonneg, own_pid};
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
     CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreate,

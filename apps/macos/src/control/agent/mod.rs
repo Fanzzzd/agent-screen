@@ -80,7 +80,7 @@ impl Drop for CallGuard {
         {
             g.push((
                 std::mem::take(&mut self.key),
-                cast::millis(self.started_at.elapsed()),
+                crate::num::millis(self.started_at.elapsed()),
             ));
         }
     }

@@ -210,12 +210,7 @@ fn file_names(
 /// The pixel size to record display `id` at, whose bounds in points are
 /// `width` by `height`.
 fn capture_pixels(id: DisplayId, width: f64, height: f64) -> (u32, u32) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "display sizes in points are positive and far below u32::MAX; a float cast saturates anyway"
-    )]
-    let points = (width as u32, height as u32);
+    let points = (crate::num::trunc_u32(width), crate::num::trunc_u32(height));
     // Test builds may record at one pixel per point, to compare the cost.
     if cfg!(debug_assertions) && std::env::var("AGENTSCREEN_RECORD_SCALE").as_deref() == Ok("1") {
         return points;

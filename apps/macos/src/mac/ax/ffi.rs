@@ -14,15 +14,6 @@ unsafe extern "C" {
     fn SSAXWindowID(element: &AXUIElement, out: *mut u32) -> bool;
 }
 
-/// A screen coordinate as the `f32` the AX hit-test calls take.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "AX hit-tests take f32 and screen coordinates are far inside its range"
-)]
-pub(crate) fn coord(value: f64) -> f32 {
-    value as f32
-}
-
 pub(crate) fn is_trusted() -> bool {
     // SAFETY: `AXIsProcessTrusted` takes no arguments and only reads this process's accessibility
     // grant.

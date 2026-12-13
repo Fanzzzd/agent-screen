@@ -203,7 +203,7 @@ impl Shared {
             peers: Mutex::default(),
             ledger,
             processes,
-            app: cast::own_pid(),
+            app: crate::num::own_pid(),
             // SAFETY: getuid has no preconditions.
             uid: unsafe { libc::getuid() },
         }

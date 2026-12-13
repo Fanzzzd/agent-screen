@@ -3,10 +3,10 @@ use super::queue::{note_text, unseen_note};
 use super::windows::strayed_note;
 use super::{Cancelled, Output, image, text};
 use crate::control::{Control, ControlError, Object};
-use crate::push::PushFmt;
 use crate::session::Session;
 use agent_screen_model::tree::Scope;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 pub(super) async fn get_window_state(
     a: &Args<'_>,
@@ -163,10 +163,10 @@ pub(super) async fn act_on_element(
         let field = |key: &str| reply.get(key).and_then(Value::as_str).map(String::from);
         let mut out = String::new();
         if let Some(selected) = field("selected") {
-            out.push_fmt(format_args!("Selected:\n{selected}\n\n"));
+            write!(out, "Selected:\n{selected}\n\n").ok();
         }
         if let Some(value) = field("text") {
-            out.push_fmt(format_args!("Value:\n{value}"));
+            write!(out, "Value:\n{value}").ok();
         }
         return Ok(Output::Content(vec![text(out.trim_end().to_string())]));
     }
@@ -400,13 +400,14 @@ pub(super) fn wait_output(
     } else {
         ""
     };
-    let mut cut = String::new();
-    if reply.get("truncated") == Some(&Value::Bool(true)) {
-        cut.push_fmt(format_args!(
+    let mut cut = if reply.get("truncated") == Some(&Value::Bool(true)) {
+        format!(
             " A read stopped at its budget of {} elements, so elements past it are not watched and none counts as gone; pass root to watch the part you need.",
             agent_screen_model::tree::MAX_ELEMENTS
-        ));
-    }
+        )
+    } else {
+        String::new()
+    };
     if reply.get("depthLimited") == Some(&Value::Bool(true)) {
         cut.push_str(" Elements deeper than max_depth are not watched.");
     }

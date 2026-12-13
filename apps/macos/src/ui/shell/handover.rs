@@ -57,7 +57,7 @@ impl Shell {
                 .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
             docked,
         );
-        if places.is_empty() || recent || pid == super::own_pid() {
+        if places.is_empty() || recent || pid == crate::num::own_pid() {
             return gpui::Task::ready(Vec::new());
         }
         cx.spawn(async move |this, cx| {
@@ -247,22 +247,16 @@ impl Shell {
     /// display's Help Request (ADR 0015). A Window Request's Hand Over, a
     /// drag and the launcher rule don't.
     pub(crate) fn hand_over(
-        &mut self,
         target: WindowTarget,
         frame: Option<Rect>,
         id: DisplayId,
         gave: bool,
         cx: &mut Context<Self>,
     ) {
-        self.hand_over_with_seq(target, frame, id, gave, None, cx);
+        Self::hand_over_with_seq(target, frame, id, gave, None, cx);
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "the hook in main.rs calls it on the Shell it looked up"
-    )]
     pub(crate) fn hand_over_with_seq(
-        &mut self,
         target: WindowTarget,
         frame: Option<Rect>,
         id: DisplayId,
@@ -449,7 +443,7 @@ impl Shell {
         if agent.iter().any(|r| r.contains(point)) {
             return;
         }
-        let own = super::own_pid();
+        let own = crate::num::own_pid();
         cx.spawn(async move |shell, cx| {
             let hit = cx
                 .background_spawn(async move {
@@ -536,8 +530,8 @@ impl Shell {
                 .timer(Duration::from_millis(150))
                 .await;
             shell
-                .update(cx, |shell, cx| {
-                    shell.hand_over(drag.target, Some(drag.frame), id, false, cx);
+                .update(cx, |_, cx| {
+                    Self::hand_over(drag.target, Some(drag.frame), id, false, cx);
                 })
                 .ok();
         })

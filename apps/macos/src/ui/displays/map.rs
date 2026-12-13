@@ -5,8 +5,8 @@ use super::Displays;
 use super::arrange::{Grab, Grip, STRIP_GRAB};
 use super::text::tile_name;
 use crate::mac::uc::Snapshot;
-use crate::ui::theme::to_f32;
-use crate::ui::theme::{self, Theme};
+use crate::num::to_f32;
+use crate::ui::theme::Theme;
 use agent_screen_model::arrangement::Side;
 use agent_screen_model::model::{DisplayId, Rect};
 use agent_screen_model::uc::Diagnosis;
@@ -172,8 +172,8 @@ fn menu_bar_ghost((x, y): (f32, f32), width: f32, theme: &Theme) -> AnyElement {
 fn size_text(r: &Rect) -> String {
     format!(
         "{} × {}",
-        theme::round_i64(r.width),
-        theme::round_i64(r.height)
+        crate::num::round_i64(r.width),
+        crate::num::round_i64(r.height)
     )
 }
 

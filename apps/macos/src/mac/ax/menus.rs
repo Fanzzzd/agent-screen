@@ -590,8 +590,8 @@ pub(crate) fn dock_app_at(dock: i32, at: (f64, f64)) -> Option<String> {
     // it, and the coordinates are plain numbers.
     let error = unsafe {
         application(dock).copy_element_at_position(
-            super::ffi::coord(at.0),
-            super::ffi::coord(at.1),
+            crate::num::to_f32(at.0),
+            crate::num::to_f32(at.1),
             NonNull::from(&mut raw),
         )
     };

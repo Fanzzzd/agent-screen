@@ -180,11 +180,7 @@ impl Shell {
     }
 
     /// Show the config file of a client whose config can't be read.
-    #[expect(
-        clippy::unused_self,
-        reason = "the setup window calls it on the Shell it was told through"
-    )]
-    pub(crate) fn reveal_config(&self, id: &'static str) {
+    pub(crate) fn reveal_config(id: &'static str) {
         if let Some(client) = agent_screen_mcp::install::client(id) {
             open_with(&[OsStr::new("-R"), client.config(&agents_env()).as_os_str()]);
         }

@@ -403,46 +403,26 @@ pub(crate) struct Shell {
     reset: setup_ui::ResetStep,
 }
 
-/// A screen measure as a whole pixel count. Measures are far inside `u32`,
-/// and a float-to-integer cast saturates, so a negative or NaN one is 0.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a screen measure is far inside u32, and `as` saturates the rest"
-)]
-pub(crate) fn whole(measure: f64) -> u32 {
-    measure as u32
-}
-
-/// A screen measure as the `f32` the views lay out in. Measures are far
-/// inside `f32` precision.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "a screen measure is far inside f32 range and precision"
-)]
-pub(crate) fn narrow(measure: f64) -> f32 {
-    measure as f32
-}
-
 /// True when two screen measures differ by more than rounding noise.
 pub(crate) fn differs(a: f64, b: f64) -> bool {
     (a - b).abs() > f64::EPSILON
 }
 
-/// This process's id, as the `i32` the window APIs take.
-pub(crate) fn own_pid() -> i32 {
-    i32::try_from(std::process::id()).expect("process ids fit in i32 on macOS")
-}
-
 /// Pixel size a thumbnail needs: twice its width in points, for Retina.
 fn thumbnail_pixels(display: (f64, f64)) -> (u32, u32) {
     let width = f64::from(peek_ui::TILE_WIDTH) * 2.0;
-    (whole(width), whole(width * display.1 / display.0))
+    (
+        crate::num::trunc_u32(width),
+        crate::num::trunc_u32(width * display.1 / display.0),
+    )
 }
 
 /// Pixel size a display is captured at.
 fn pixels(display: (f64, f64)) -> (u32, u32) {
-    (whole(display.0 * 2.0), whole(display.1 * 2.0))
+    (
+        crate::num::trunc_u32(display.0 * 2.0),
+        crate::num::trunc_u32(display.1 * 2.0),
+    )
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {

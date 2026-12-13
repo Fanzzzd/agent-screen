@@ -13,16 +13,6 @@ use std::ptr::NonNull;
 
 /// Each element of the first web area of `target`'s window, breadth
 /// first, at most `limit`: its role, its label and the actions it lists.
-/// `value` rounded to a whole number for a tree line. Screen points and AX
-/// numbers sit far inside `i64`, and `as` saturates beyond it.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the rounded value is a screen point or an AX number, inside i64"
-)]
-fn whole(value: f64) -> i64 {
-    value.round() as i64
-}
-
 pub(crate) fn web_actions(
     target: WindowTarget,
     limit: usize,
@@ -101,8 +91,8 @@ pub(crate) fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> 
     // it, and the coordinates are plain numbers.
     let error = unsafe {
         application(target.pid).copy_element_at_position(
-            super::ffi::coord(at.0),
-            super::ffi::coord(at.1),
+            crate::num::to_f32(at.0),
+            crate::num::to_f32(at.1),
             NonNull::from(&mut raw),
         )
     };
@@ -320,7 +310,7 @@ impl TreeWalker {
             .and_then(CFNumber::as_f64)
             .map(|n| {
                 if n.fract() == 0.0 {
-                    format!("{}", whole(n))
+                    format!("{}", crate::num::round_i64(n))
                 } else {
                     format!("{n}")
                 }
@@ -353,9 +343,12 @@ impl TreeWalker {
                 frame_from(&values[7], &values[8]).filter(|f| f.width > 0.0 && f.height > 0.0)
             {
                 let scale = self.scale;
-                let x = whole((f.x - self.origin.0 + f.width / 2.0) * scale);
-                let y = whole((f.y - self.origin.1 + f.height / 2.0) * scale);
-                let (width, height) = (whole(f.width * scale), whole(f.height * scale));
+                let x = crate::num::round_i64((f.x - self.origin.0 + f.width / 2.0) * scale);
+                let y = crate::num::round_i64((f.y - self.origin.1 + f.height / 2.0) * scale);
+                let (width, height) = (
+                    crate::num::round_i64(f.width * scale),
+                    crate::num::round_i64(f.height * scale),
+                );
                 write!(line, " at ({x},{y}) {width}×{height}")
                     .expect("writing to a String cannot fail");
             }

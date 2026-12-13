@@ -20,18 +20,12 @@ use std::time::{Duration, Instant};
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 pub(crate) fn now_ms() -> u64 {
-    u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+    crate::num::elapsed_ms(*EPOCH)
 }
 
 /// Milliseconds since the user's last input, as the system reports it.
 fn user_idle_ms() -> u64 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "idle seconds are non-negative and far below u64::MAX / 1000; a float cast saturates anyway"
-    )]
-    let ms = (super::ime::user_idle() * 1000.0) as u64;
-    ms
+    crate::num::trunc_u64(super::ime::user_idle() * 1000.0)
 }
 
 struct State {

@@ -6,7 +6,6 @@ use super::super::displays::lifetime::ended_during_lifetime;
 use super::super::launch::{Start, launch};
 use super::frame_window;
 use super::strays::{AppIds, Holders, is_named};
-use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
@@ -219,7 +218,7 @@ pub(in crate::control::agent) fn closed_app(
     wanted: Option<i64>,
     named: Option<&(NamedApp, Option<access::AppId>)>,
 ) -> Option<(i32, std::path::PathBuf, String)> {
-    let own = cast::own_pid();
+    let own = crate::num::own_pid();
     let mut pids: Vec<i32> = match (wanted, named) {
         (Some(window), _) => cg::all_windows()
             .into_iter()

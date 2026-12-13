@@ -25,7 +25,7 @@ pub(super) struct SavedFront {
 
 pub(super) fn save_front() -> SavedFront {
     let pid = app::frontmost_pid();
-    let theirs = pid.filter(|&p| p != crate::mac::input::own_pid());
+    let theirs = pid.filter(|&p| p != crate::num::own_pid());
     let window = theirs.and_then(ax::focused_window_id);
     let main = theirs.and_then(|p| {
         let app = ax::application(p);
@@ -117,7 +117,7 @@ pub(super) fn finish_borrow_hold(
 }
 
 pub(super) fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) -> bool {
-    let our_pid = crate::mac::input::own_pid();
+    let our_pid = crate::num::own_pid();
     let (front_now, focused_app_now, focused_window_now) = read_handback_focus_with(
         saved.pid,
         our_pid,
@@ -306,7 +306,7 @@ pub(super) fn give_back(
     hold_id: Option<u64>,
     cancelled: &std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> bool {
-    let our_pid = crate::mac::input::own_pid();
+    let our_pid = crate::num::own_pid();
     let hand = HandBack {
         saved,
         target,

@@ -4,7 +4,6 @@ use super::Args;
 use super::access::{LOOK_LIMIT, chat_control, look_at, resume_control};
 use super::displays::lifetime::display;
 use crate::control::server::ControlError;
-use crate::control::server::cast;
 use crate::core::Core;
 use crate::model::{ControlAsk, EndReason, Wait};
 use agent_screen_model::request::{Answer, HelpAsked, Kind, Resolution, Woken};
@@ -396,7 +395,7 @@ pub(super) async fn wait_for_control(
     // hand-back, as after a passkey that ended in seconds.
     let idle = core
         .read_with(cx, |c, _| c.displays.get(id).is_some_and(|d| d.takeover))
-        .then(|| cast::float_to_u64(crate::mac::ime::user_idle().floor()));
+        .then(|| crate::num::round_u64(crate::mac::ime::user_idle().floor()));
     let mut out = woken.to_json(closed);
     if let Some(reason) = ended {
         let kind = core.read_with(cx, |c, _| {

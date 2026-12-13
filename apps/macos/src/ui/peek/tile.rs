@@ -5,11 +5,11 @@ use super::pills::{access_pill, wait_pills};
 use super::{LABEL_HEIGHT, RESIZE, Remind, SPACING, THUMB_HEIGHT, TILE_WIDTH};
 use crate::i18n::t;
 use crate::model::DisplayId;
+use crate::num::to_f32;
 use crate::ui::kit;
 use crate::ui::pointer;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{AccessLine, Status, Wait};
-use crate::ui::theme::to_f32;
 use crate::ui::theme::{self, Theme};
 use gpui::{
     AnimationExt, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Role,

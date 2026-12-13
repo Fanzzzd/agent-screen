@@ -213,7 +213,7 @@ impl Setup {
                 t("Show File…", "显示文件…"),
                 Some(theme.orange),
                 theme,
-                move |cx| tell(&shell, cx, move |shell, _| shell.reveal_config(id)),
+                move |_| crate::ui::shell::Shell::reveal_config(id),
             ),
             pill => {
                 let on = pill.connected();

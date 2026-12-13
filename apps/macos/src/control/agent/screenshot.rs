@@ -7,7 +7,6 @@ use super::input::popups::{add_popup_note, remember_shot};
 use super::user_display::{display_binding, display_size, live_user_display_guard};
 use super::windows::strays::add_strayed;
 use crate::control::server::ControlError;
-use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::screenshot::Format;
 use crate::mac::{screenshot as capture, windows};
@@ -54,7 +53,7 @@ pub(super) fn display_scale(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncAp
 pub(super) fn in_shot(mut window: Value, scale: f64) -> Value {
     for key in ["x", "y", "width", "height"] {
         if let Some(n) = window[key].as_f64() {
-            window[key] = json!(cast::px(n * scale));
+            window[key] = json!(crate::num::round_i64(n * scale));
         }
     }
     window
@@ -158,8 +157,8 @@ fn zoom_region(p: &Args<'_>, scale: f64, pixels: (f64, f64)) -> Result<Option<Re
             if !(0.0 <= x0 && x0 < x1 && x1 <= w && 0.0 <= y0 && y0 < y1 && y1 <= h) {
                 return Err(ControlError::invalid(format!(
                     "region must lie within the {}×{} screenshot, x0 < x1 and y0 < y1",
-                    cast::px(w),
-                    cast::px(h)
+                    crate::num::round_i64(w),
+                    crate::num::round_i64(h)
                 )));
             }
             Some(Rect::new(

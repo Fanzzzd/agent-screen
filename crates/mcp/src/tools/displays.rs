@@ -1,9 +1,9 @@
 use super::args::{Args, parse_expect_seconds, parse_purpose};
 use super::{Output, image};
 use crate::control::{Control, ControlError, Object};
-use crate::push::PushFmt;
 use crate::session::Session;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 pub(super) async fn create_display(
     a: &Args<'_>,
@@ -351,9 +351,11 @@ pub(super) fn end_output(list: &Object) -> Value {
         );
         if unset > 0 {
             let them = if unset == 1 { "it" } else { "them" };
-            note.push_fmt(format_args!(
+            write!(
+                note,
                 " {unset} had no disposition, so the user decides {them} without your verdict."
-            ));
+            )
+            .ok();
         }
         note
     };

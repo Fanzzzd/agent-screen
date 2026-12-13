@@ -2,7 +2,6 @@
 //! server and the setting without changing either
 //! (`agent_screen_model::spaces`). Under a millisecond.
 
-use super::cg;
 use agent_screen_model::spaces::Facts;
 
 unsafe extern "C" {
@@ -18,7 +17,10 @@ pub(crate) fn facts() -> Facts {
     // SAFETY: `buffer` is writable for the `size` bytes passed, and the shim
     // writes at most that many.
     let count = unsafe {
-        SSManagedDisplayIdentifiers(buffer.as_mut_ptr(), cg::buffer_len_i32(buffer.len()))
+        SSManagedDisplayIdentifiers(
+            buffer.as_mut_ptr(),
+            crate::num::buffer_len_i32(buffer.len()),
+        )
     };
     let entries = (count >= 0).then(|| {
         // SAFETY: `buffer` was zero-filled and the shim writes a

@@ -2,9 +2,9 @@ use super::Output;
 use super::args::{Args, parse_expect_seconds, parse_purpose, parse_turn_promise};
 use super::queue::add_app_note;
 use crate::control::{Control, ControlError, Object};
-use crate::push::PushFmt;
 use crate::session::Session;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 pub(super) async fn list_windows(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
     let reply = control
@@ -482,9 +482,11 @@ pub(super) fn strayed_note(result: &serde_json::Map<String, Value>) -> String {
         } else {
             "If you need it, call place_window with that id: Agent Screen moves it or asks the user for it, as the user's Autonomy Mode allows."
         };
-        note.push_fmt(format_args!(
+        write!(
+            note,
             " A new {app} window, {id}, opened on the user's screen and stayed there: the user was using the app too, or it opened long after your last action. {next}"
-        ));
+        )
+        .ok();
     }
     note
 }

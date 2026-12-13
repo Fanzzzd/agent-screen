@@ -344,7 +344,7 @@ pub(crate) fn ours_lately(pid: i32) -> bool {
 /// Blocking.
 pub(crate) fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
     use agent_screen_model::transit::{GESTURE_MS, Press, front};
-    let ms = |at: std::time::Instant| crate::mac::cg::millis(at.elapsed());
+    let ms = |at: std::time::Instant| crate::num::millis(at.elapsed());
     let holding =
         super::ime::holding(pid) || super::armed_hold::holding() || super::real_input::holding(pid);
     let now = std::time::Instant::now();
@@ -446,7 +446,7 @@ pub(crate) fn recent_windows() -> Vec<(u32, u64)> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .filter_map(|(at, towards)| match towards {
-            Towards::Window(window, _) => Some((*window, crate::mac::cg::millis(at.elapsed()))),
+            Towards::Window(window, _) => Some((*window, crate::num::millis(at.elapsed()))),
             _ => None,
         })
         .collect()

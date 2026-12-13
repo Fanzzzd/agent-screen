@@ -608,17 +608,6 @@ pub(crate) fn watch_alerts(core: Entity<Core>, cx: &mut App) {
 /// How often the closet is looked at while no Agent Display is open.
 const CLOSET_LOOK: Duration = Duration::from_secs(5);
 
-/// A length in points as whole pixels. Display sizes are positive and far
-/// below `u32::MAX`, and `as` saturates anything else.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "display sizes in points are positive and far below u32::MAX; `as` saturates the rest"
-)]
-pub(crate) fn whole_px(points: f64) -> u32 {
-    points as u32
-}
-
 fn log_sent_home(moved: Vec<String>) {
     for alert in moved {
         log::info!(

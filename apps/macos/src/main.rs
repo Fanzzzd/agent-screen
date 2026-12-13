@@ -43,6 +43,7 @@ mod loan;
 mod logger;
 #[cfg(target_os = "macos")]
 mod mac;
+mod num;
 mod park_side;
 #[cfg(target_os = "macos")]
 #[cfg_attr(
@@ -163,15 +164,15 @@ fn register_layer_hooks() {
         put_back_stranded: |display, cx| {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) =
-                    shell.update(cx, |shell, cx| shell.put_back_stranded(display, cx))
+                    shell.update(cx, |_, cx| ui::shell::Shell::put_back_stranded(display, cx))
             {
                 log::debug!("put_back_stranded skipped: {error}");
             }
         },
         hand_over_with_seq: |target, frame, display, gave, req_seq, cx| {
             if let Some(shell) = ui::shell::current()
-                && let Err(error) = shell.update(cx, |shell, cx| {
-                    shell.hand_over_with_seq(target, frame, display, gave, req_seq, cx);
+                && let Err(error) = shell.update(cx, |_, cx| {
+                    ui::shell::Shell::hand_over_with_seq(target, frame, display, gave, req_seq, cx);
                 })
             {
                 log::debug!("hand_over_with_seq skipped: {error}");
@@ -629,7 +630,7 @@ fn start_app(cx: &mut App) {
     core::watch_colorsync(core.clone(), cx);
     core::watch_idle(core.clone(), cx);
     core::watch_uc(core.clone(), cx);
-    if let Err(error) = ui::shell::start(core.clone(), cx) {
+    if let Err(error) = ui::shell::start(&core, cx) {
         log::error!("Agent Screen: UI failed: {error}");
     }
     start_web_preview(cx);

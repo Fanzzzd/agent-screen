@@ -16,16 +16,6 @@ use std::cell::Cell;
 /// card draws one outline, its border, and one shadow, this one.
 pub(crate) const PANEL_MARGIN: [f64; 4] = [8., 28., 40., 28.];
 
-/// A screen measurement in GPUI's `f32`. Screen geometry is far inside
-/// `f32` range, so narrowing loses nothing a pixel could show.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "screen geometry is bounded and GPUI draws in f32"
-)]
-pub(crate) const fn to_f32(value: f64) -> f32 {
-    value as f32
-}
-
 /// A small count (rows, steps, tiles) as `f32`; counts past `u16::MAX`
 /// saturate, far beyond anything laid out.
 pub(crate) fn count_f32(count: usize) -> f32 {
@@ -47,14 +37,6 @@ pub(crate) fn ceil_count(value: f32) -> usize {
     value.max(0.).ceil() as usize
 }
 
-/// A pixel offset rounded to a whole number.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "screen coordinates are far inside i64 range"
-)]
-pub(crate) fn round_i64(value: f64) -> i64 {
-    value.round() as i64
-}
 const PANEL_SHADOW: [(f32, f32, f32); 2] = [
     // Opacity, drop, blur: a tight contact shadow and a soft wide one.
     (0.12, 1., 2.5),
@@ -79,7 +61,7 @@ pub(crate) fn panel_shadow() -> Vec<BoxShadow> {
 /// fills the window less `PANEL_MARGIN`, with its shadow behind it. The
 /// card keeps its own border, the one outline.
 pub(crate) fn shadowed(radius: f32, card: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(to_f32(m)));
+    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(crate::num::to_f32(m)));
     let place = |d: Div| d.absolute().top(top).left(left).bottom(bottom).right(right);
     div()
         .size_full()
@@ -91,7 +73,7 @@ pub(crate) fn shadowed(radius: f32, card: impl IntoElement) -> Div {
 /// The window's root around content that draws its own shadow: the content
 /// fills the window less `PANEL_MARGIN`.
 pub(crate) fn in_margin(content: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(to_f32(m)));
+    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(crate::num::to_f32(m)));
     div().size_full().relative().child(
         div()
             .absolute()

@@ -15,7 +15,6 @@
 //! The rules are in `agent_screen_model::front_hold`.
 
 use super::off;
-use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::key_hold;
 use crate::model::{DisplayId, WindowTarget};
@@ -120,7 +119,7 @@ async fn run_hold(
                 0
             }
         });
-        let elapsed = cast::millis(started.elapsed());
+        let elapsed = crate::num::millis(started.elapsed());
         match front_hold::next(
             phase,
             elapsed,
@@ -213,7 +212,7 @@ pub(crate) async fn hold(
     initiator: Initiator,
     cx: &mut AsyncApp,
 ) -> Option<End> {
-    let own = cast::own_pid();
+    let own = crate::num::own_pid();
     let app = core.read_with(cx, |c, _| c.input_queue.waits_on(display))?;
     if expected_app.is_some_and(|want| want != app) {
         log::info!(

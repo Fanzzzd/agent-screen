@@ -14,7 +14,6 @@ use super::{
     Arm, GRAB, HOLDS, Hold, drag_to, ensure_still_acting, global, guard_agent_point,
     live_generation, modifiers, outside_menu_bar, show_pointer, stopped_input, title_bar_for,
 };
-use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
 use crate::core::Core;
@@ -270,8 +269,8 @@ impl DragCall<'_> {
         if dragged == Sent::Nowhere {
             return Err(ControlError::not_found(format!(
                 "nothing at ({}, {}) to drag",
-                cast::px(p.number("fromX").unwrap_or(0.0)),
-                cast::px(p.number("fromY").unwrap_or(0.0))
+                crate::num::round_i64(p.number("fromX").unwrap_or(0.0)),
+                crate::num::round_i64(p.number("fromY").unwrap_or(0.0))
             )));
         }
         Ok(Arm::Finish(Ok(json!({ "route": "posted" }))))

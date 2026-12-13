@@ -298,12 +298,18 @@ impl Core {
         let candidates: Vec<(DisplayId, u32, u32)> = self
             .displays
             .virtual_displays()
-            .map(|d| (d.id, super::whole_px(d.width), super::whole_px(d.height)))
+            .map(|d| {
+                (
+                    d.id,
+                    crate::num::trunc_u32(d.width),
+                    crate::num::trunc_u32(d.height),
+                )
+            })
             .chain(self.spares.iter().map(|s| {
                 (
                     s.handle.id,
-                    super::whole_px(s.size.0),
-                    super::whole_px(s.size.1),
+                    crate::num::trunc_u32(s.size.0),
+                    crate::num::trunc_u32(s.size.1),
                 )
             }))
             .collect();
@@ -320,8 +326,10 @@ impl Core {
                     let mut wrong = Vec::new();
                     for (id, width, height) in candidates {
                         let now = crate::mac::cg::display_bounds(id);
-                        if (super::whole_px(now.width), super::whole_px(now.height))
-                            == (width, height)
+                        if (
+                            crate::num::trunc_u32(now.width),
+                            crate::num::trunc_u32(now.height),
+                        ) == (width, height)
                         {
                             matched.push(id);
                         } else {

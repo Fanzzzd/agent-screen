@@ -43,7 +43,14 @@ fn arrangement_key(before: &[arrangement::Screen]) -> Option<String> {
         .map(|d| {
             let b = cg::display_bounds(d);
             let uuid = crate::mac::colorsync::uuid_of(d)?;
-            Some((d, uuid, (cg::trunc_u32(b.width), cg::trunc_u32(b.height))))
+            Some((
+                d,
+                uuid,
+                (
+                    crate::num::trunc_u32(b.width),
+                    crate::num::trunc_u32(b.height),
+                ),
+            ))
         })
         .collect::<Option<Vec<_>>>()?;
     let sizes: Vec<(u32, (u32, u32))> = before
@@ -51,7 +58,10 @@ fn arrangement_key(before: &[arrangement::Screen]) -> Option<String> {
         .map(|s| {
             (
                 s.id,
-                (cg::trunc_u32(s.rect.width), cg::trunc_u32(s.rect.height)),
+                (
+                    crate::num::trunc_u32(s.rect.width),
+                    crate::num::trunc_u32(s.rect.height),
+                ),
             )
         })
         .collect();
@@ -162,7 +172,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         }
     }
     for &(d, (x, y)) in plan.origins.iter().chain(&parked) {
-        config.origin(d, cg::trunc_i32(x), cg::trunc_i32(y));
+        config.origin(d, crate::num::trunc_i32(x), crate::num::trunc_i32(y));
     }
     let completed = config.complete(PERMANENTLY);
     drop(users);
@@ -348,7 +358,7 @@ pub(super) fn release_on_user(
 fn put_back(origins: &[(u32, (f64, f64))]) {
     if let Ok(mut config) = Config::begin() {
         for &(d, (x, y)) in origins {
-            config.origin(d, cg::trunc_i32(x), cg::trunc_i32(y));
+            config.origin(d, crate::num::trunc_i32(x), crate::num::trunc_i32(y));
         }
         config.complete(FOR_SESSION);
     }
@@ -384,7 +394,10 @@ pub(crate) fn restore_mode(id: u32, width: u32, height: u32) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let now = cg::display_bounds(id);
-    (cg::trunc_u32(now.width), cg::trunc_u32(now.height)) == (width, height)
+    (
+        crate::num::trunc_u32(now.width),
+        crate::num::trunc_u32(now.height),
+    ) == (width, height)
 }
 
 /// Switch display `id` to `width` × `height` points at `scale`. True once

@@ -300,7 +300,7 @@ async fn until(what: impl Fn() -> bool) -> bool {
 #[test]
 fn the_sweep_ends_only_an_mcp_peer_launchd_adopted_and_still_the_same_process() {
     runtime().block_on(async {
-        let me = cast::own_pid();
+        let me = crate::num::own_pid();
         let fake = orphan(&["AgentScreen", "mcp", "--v1"]);
         // The test process's own pid version, as its socket reports it.
         *fake.version.lock().unwrap() = crate::mac::app::pid_version(me);

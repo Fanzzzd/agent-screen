@@ -5,8 +5,8 @@ use super::{
     CLIENTS, Client, Done, Env, Options, Removed, Skill, State, client, install, server_name,
     skills, status, uninstall,
 };
-use crate::push::PushFmt;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::path::Path;
 
 pub const USAGE: &str = "  AgentScreen mcp status [--json]
@@ -176,26 +176,27 @@ fn status_output(exe: &Path, env: &Env, as_json: bool) -> Output {
             State::NotConnected => "not connected".to_string(),
             State::InvalidConfig(e) => format!("invalid config, left alone: {e}"),
         };
-        text.push_fmt(format_args!(
-            "{} ({}): {state}, {}\n",
+        writeln!(
+            text,
+            "{} ({}): {state}, {}",
             s.client.name,
             s.client.id,
             s.config.display()
-        ));
+        )
+        .ok();
     }
     if !missing.is_empty() {
-        text.push_fmt(format_args!(
-            "Not found on this Mac: {}\n",
-            missing.join(", ")
-        ));
+        writeln!(text, "Not found on this Mac: {}", missing.join(", ")).ok();
     }
     for (who, path, copy) in &copies {
         if *copy != skills::Copy::Missing || *who == "shared" {
-            text.push_fmt(format_args!(
-                "Skill ({who}): {}, {}\n",
+            writeln!(
+                text,
+                "Skill ({who}): {}, {}",
                 skill_key(copy),
                 path.display()
-            ));
+            )
+            .ok();
         }
     }
     Output { text, code: 0 }
@@ -282,10 +283,12 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
         text.push_str("Dry run: nothing is written.\n");
     }
     if report.outcomes.is_empty() {
-        text.push_fmt(format_args!(
-            "No agent client found. For another MCP client, add a stdio server with command\n{}\nand arguments [\"mcp\"]. See docs/clients.md.\n",
+        writeln!(
+            text,
+            "No agent client found. For another MCP client, add a stdio server with command\n{}\nand arguments [\"mcp\"]. See docs/clients.md.",
             exe.display()
-        ));
+        )
+        .ok();
     }
     for o in &report.outcomes {
         let line = match &o.result {
@@ -296,20 +299,17 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
             Ok(done) => done.to_string(),
             Err(error) => format!("failed: {error}"),
         };
-        text.push_fmt(format_args!("{}: {line}\n", o.client.name));
+        writeln!(text, "{}: {line}", o.client.name).ok();
         if let Some(skill) = &o.skill {
-            text.push_fmt(format_args!("{}\n", skill_line(o.client.name, skill)));
+            writeln!(text, "{}", skill_line(o.client.name, skill)).ok();
         }
     }
     if let Some(skill) = &report.shared_skill {
-        text.push_fmt(format_args!("{}\n", skill_line("Shared", skill)));
+        writeln!(text, "{}", skill_line("Shared", skill)).ok();
     }
     if !report.missing.is_empty() {
         let names: Vec<&str> = report.missing.iter().map(|c| c.name).collect();
-        text.push_fmt(format_args!(
-            "Not found on this Mac: {}\n",
-            names.join(", ")
-        ));
+        writeln!(text, "Not found on this Mac: {}", names.join(", ")).ok();
     }
     Output { text, code }
 }
@@ -357,7 +357,7 @@ fn uninstall_output(exe: &Path, env: &Env, args: &Args) -> Output {
             Ok(Removed::NotThere) => "not connected".to_string(),
             Err(error) => format!("failed: {error}"),
         };
-        text.push_fmt(format_args!("{}: {line}\n", r.client.name));
+        writeln!(text, "{}: {line}", r.client.name).ok();
     }
     Output { text, code }
 }

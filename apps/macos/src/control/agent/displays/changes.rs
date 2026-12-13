@@ -2,7 +2,6 @@
 
 use super::super::user_display::is_user_display;
 use super::super::windows::opened::{adopt_opened, last_look, latest_action, same_action};
-use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::windows;
 use crate::model::{DEFAULT_SIZE, DisplayId};
@@ -81,7 +80,7 @@ pub(in crate::control::agent) async fn settle_display(
 /// ScreenCaptureKit only delivers a frame when something changed.
 /// The small stream that counts a display's changes, at the size it runs.
 fn change_pixels(size: (f64, f64)) -> (u32, u32) {
-    (416, cast::px_u32(416.0 * size.1 / size.0))
+    (416, crate::num::round_u32(416.0 * size.1 / size.0))
 }
 
 /// Before an action: have the display's changes counted, so the stream is

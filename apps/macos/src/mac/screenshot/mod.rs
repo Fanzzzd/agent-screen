@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 mod content_cache_tests;
 mod encode;
 
+use crate::num::{buffer_len_u32 as px, trunc_u32 as whole};
 use encode::{
     CFRelease, CGContextDrawImage, CGImageCreateWithImageInRect, coordinate, draw_and_encode,
-    plain, px, rgb_bitmap_context, whole,
+    plain, rgb_bitmap_context,
 };
 pub(crate) use encode::{encode, encode_cg_image, encode_pixel_buffer};
 

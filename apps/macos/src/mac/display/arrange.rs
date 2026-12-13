@@ -153,7 +153,7 @@ pub(super) fn tuck_away_restoring(
         && let Ok(mut config) = Config::begin()
     {
         for &(d, (x, y)) in &moves {
-            config.origin(d, cg::trunc_i32(x), cg::trunc_i32(y));
+            config.origin(d, crate::num::trunc_i32(x), crate::num::trunc_i32(y));
         }
         // For this session only. Made permanent, macOS took a second
         // longer to finish, 2.3 s against 1.3 s, and still showed the
@@ -221,7 +221,11 @@ pub(crate) fn arrange(
     let parked = plan(&screens, &[]);
     let mut config = Config::begin().map_err(ArrangeError::Refused)?;
     for &(d, (x, y)) in origins.iter().chain(&parked) {
-        let err = config.origin(d, cg::trunc_i32(x.round()), cg::trunc_i32(y.round()));
+        let err = config.origin(
+            d,
+            crate::num::trunc_i32(x.round()),
+            crate::num::trunc_i32(y.round()),
+        );
         if err != 0 {
             config.cancel();
             log::warn!("arrangement {origins:?}: stage display {d} refused ({err})");

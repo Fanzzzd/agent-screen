@@ -322,7 +322,7 @@ impl Scene {
     /// seen before, and of one of the apps watched (`pids`) that came on
     /// screen while watching, which may still fade in or move.
     fn look(&mut self, pids: &[i32]) -> Vec<Listed> {
-        let me = super::input::own_pid();
+        let me = crate::num::own_pid();
         let ids = cg::on_screen_ids_ordered();
         let mut unlisted = false;
         for &id in &ids {

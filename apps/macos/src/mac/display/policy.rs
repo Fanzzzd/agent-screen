@@ -118,7 +118,7 @@ fn started_us(pid: i32) -> Option<u64> {
     // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays,
     // for which all-zero bytes is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = cg::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
+    let size = crate::num::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
     // SAFETY: `info` is writable for the `size` bytes passed, and the call
     // fills it with a `proc_bsdinfo`, returning a different size on failure.
     let got =

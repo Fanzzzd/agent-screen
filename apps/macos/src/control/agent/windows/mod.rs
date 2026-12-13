@@ -17,7 +17,6 @@ use super::displays::lifetime::{display, ended_during_lifetime_in};
 use super::screenshot::display_scale;
 use super::user_display::{DisplayBinding, display_binding, live_user_display_guard};
 use crate::control::off;
-use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
@@ -237,10 +236,10 @@ pub(super) async fn frame_window(
         (
             "window".into(),
             json!({
-                "x": cast::px(frame.x),
-                "y": cast::px(frame.y),
-                "width": cast::px(frame.width),
-                "height": cast::px(frame.height),
+                "x": crate::num::round_i64(frame.x),
+                "y": crate::num::round_i64(frame.y),
+                "width": crate::num::round_i64(frame.width),
+                "height": crate::num::round_i64(frame.height),
             }),
         ),
     ]))

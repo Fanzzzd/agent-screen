@@ -168,8 +168,8 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
     let frame = screen.frame();
     let scale = screen.backingScaleFactor().max(1.0);
     let (width, height) = (
-        crate::mac::cg::trunc_u32((frame.size.width * scale).round()),
-        crate::mac::cg::trunc_u32((frame.size.height * scale).round()),
+        crate::num::trunc_u32((frame.size.width * scale).round()),
+        crate::num::trunc_u32((frame.size.height * scale).round()),
     );
     if width == 0 || height == 0 {
         return None;

@@ -149,14 +149,20 @@ fn fill(menu: &Menu, nodes: Vec<Node>) {
                 // AXMenuItemCmdModifiers: bit 3 means no Command; bits 0-2
                 // add Shift, Option and Control.
                 if let Some((key, mods)) = key {
-                    set_key_equivalent(
-                        &item,
-                        &key,
-                        mods & 8 == 0,
-                        mods & 1 != 0,
-                        mods & 2 != 0,
-                        mods & 4 != 0,
-                    );
+                    let mut mask = objc2_app_kit::NSEventModifierFlags::empty();
+                    if mods & 8 == 0 {
+                        mask |= objc2_app_kit::NSEventModifierFlags::Command;
+                    }
+                    if mods & 1 != 0 {
+                        mask |= objc2_app_kit::NSEventModifierFlags::Shift;
+                    }
+                    if mods & 2 != 0 {
+                        mask |= objc2_app_kit::NSEventModifierFlags::Option;
+                    }
+                    if mods & 4 != 0 {
+                        mask |= objc2_app_kit::NSEventModifierFlags::Control;
+                    }
+                    set_key_equivalent(&item, &key, mask);
                 }
                 if checked {
                     set_checked(&item);

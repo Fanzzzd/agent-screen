@@ -50,7 +50,7 @@ const DRAG_THRESHOLD: f64 = 3.0;
 /// `ReturnFocus`.
 pub(crate) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+    crate::num::elapsed_ms(*START.get_or_init(Instant::now))
 }
 
 /// Monotonic timestamp of the most recent drag session end, for detecting

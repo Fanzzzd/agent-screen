@@ -20,7 +20,7 @@ impl Shell {
         if crate::mac::real_input::holding(pid) {
             return;
         }
-        let own = super::own_pid();
+        let own = crate::num::own_pid();
         let instance = crate::mac::devtools::is_agents(pid);
         let displays = &self.core.read(cx).displays;
         let started = |p: i32| displays.virtual_displays().any(|d| d.started.contains(&p));
@@ -220,7 +220,7 @@ impl Shell {
         let Some(display) = self.viewer.as_ref().and(self.viewer_display) else {
             return;
         };
-        if crate::mac::input::front() != Some(super::own_pid()) {
+        if crate::mac::input::front() != Some(crate::num::own_pid()) {
             return;
         }
         let now = std::time::Instant::now();
@@ -302,8 +302,8 @@ impl Shell {
                             }
                         })
                         .await;
-                    this.update(cx, |shell, cx| {
-                        shell.hand_over(window.target, Some(window.bounds), display, false, cx);
+                    this.update(cx, |_, cx| {
+                        Self::hand_over(window.target, Some(window.bounds), display, false, cx);
                     })
                     .ok();
                 }

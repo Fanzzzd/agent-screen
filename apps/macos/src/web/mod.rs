@@ -182,13 +182,8 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
 }
 
 /// `points` as pixels on a 2x display.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "display sizes in points are positive and far below u32::MAX; `as` saturates the rest"
-)]
 fn doubled(points: f64) -> u32 {
-    (points * 2.0) as u32
+    crate::num::trunc_u32(points * 2.0)
 }
 
 /// Issue a fresh 128-bit token for `display` (`points` in display points) and

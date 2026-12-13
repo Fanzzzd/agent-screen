@@ -1,5 +1,4 @@
 use super::main_executable;
-use crate::mac::cg;
 use objc2_app_kit::NSRunningApplication;
 use std::path::{Path, PathBuf};
 
@@ -81,10 +80,10 @@ pub(super) fn pid_path_into(pid: i32, buffer: &mut [u8]) -> Option<usize> {
         libc::proc_pidpath(
             pid,
             buffer.as_mut_ptr().cast(),
-            cg::buffer_len_u32(buffer.len()),
+            crate::num::buffer_len_u32(buffer.len()),
         )
     };
-    cg::nonneg(length).filter(|&n| n > 0)
+    crate::num::nonneg(length).filter(|&n| n > 0)
 }
 
 fn check_pid_executable(pid: i32, wanted: &[u8], buffer: &mut [u8]) -> PidPathCheck {
@@ -229,10 +228,10 @@ fn process_ids() -> Vec<i32> {
     let bytes = unsafe {
         libc::proc_listallpids(
             pids.as_mut_ptr().cast(),
-            cg::buffer_len_i32(pids.len() * size_of::<i32>()),
+            crate::num::buffer_len_i32(pids.len() * size_of::<i32>()),
         )
     };
-    let Some(bytes) = cg::nonneg(bytes).filter(|&n| n > 0) else {
+    let Some(bytes) = crate::num::nonneg(bytes).filter(|&n| n > 0) else {
         return Vec::new();
     };
     pids.truncate(bytes);
@@ -253,7 +252,7 @@ pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
     // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays,
     // for which all-zero bytes is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = cg::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
+    let size = crate::num::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
     // SAFETY: `info` is writable for the `size` bytes passed, and the call
     // fills it with a `proc_bsdinfo` or returns a different size on failure.
     let read =

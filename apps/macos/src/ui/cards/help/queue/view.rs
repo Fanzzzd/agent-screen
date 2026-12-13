@@ -3,7 +3,6 @@
 use crate::core::Core;
 use crate::i18n::t;
 use crate::model::DisplayId;
-use crate::ui::theme;
 use agent_screen_model::input_queue::Plan;
 use std::cell::{Cell, RefCell};
 
@@ -86,8 +85,8 @@ fn plan_text(plan: &Plan) -> String {
             let at = |p: (f64, f64)| {
                 format!(
                     "({}, {})",
-                    theme::round_i64(p.0 - drag.area.x),
-                    theme::round_i64(p.1 - drag.area.y)
+                    crate::num::round_i64(p.0 - drag.area.x),
+                    crate::num::round_i64(p.1 - drag.area.y)
                 )
             };
             let (from, to) = (at(drag.from), at(drag.to));

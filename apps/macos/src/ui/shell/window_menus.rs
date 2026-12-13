@@ -286,7 +286,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.close_picker(true, cx);
-        self.hand_over(target, None, id, true, cx);
+        Self::hand_over(target, None, id, true, cx);
     }
 
     /// A click on the Viewer's menu bar: open the menu under that title,

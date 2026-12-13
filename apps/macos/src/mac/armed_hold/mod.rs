@@ -428,7 +428,7 @@ fn hold_status_with(id: u64, tap_enabled: impl FnOnce() -> bool) -> (bool, bool,
             let active = !*tap_failed && !*tap_broken && tap_enabled();
             let grace = armed
                 .deadline(*mode)
-                .is_some_and(|deadline| millis(*started) >= deadline);
+                .is_some_and(|deadline| crate::num::elapsed_ms(*started) >= deadline);
             let is_holding = armed.first().is_some();
             (active, grace, is_holding)
         }
@@ -473,7 +473,7 @@ fn post_while_armed_with(
             let active = !*tap_failed && !*tap_broken && tap_enabled();
             let grace = armed
                 .deadline(*mode)
-                .is_some_and(|deadline| millis(*started) >= deadline);
+                .is_some_and(|deadline| crate::num::elapsed_ms(*started) >= deadline);
             let is_holding = armed.first().is_some();
             (active, grace, is_holding)
         }
@@ -507,7 +507,7 @@ pub(crate) fn grace_over() -> bool {
             ..
         } => armed
             .deadline(*mode)
-            .is_some_and(|deadline| millis(*started) >= deadline),
+            .is_some_and(|deadline| crate::num::elapsed_ms(*started) >= deadline),
         _ => false,
     }
 }
@@ -545,10 +545,6 @@ pub(crate) fn disarm_if_empty() -> bool {
         }
         State::Armed { .. } | State::Draining { .. } => false,
     }
-}
-
-fn millis(since: Instant) -> u64 {
-    crate::mac::input::elapsed_ms(since)
 }
 
 /// Mark a `State::Draining` hold expired at its 3 s hard limit and disable

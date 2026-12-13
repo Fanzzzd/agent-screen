@@ -3,7 +3,7 @@
 //! change, the file is left alone.
 
 use super::{State, server_name};
-use crate::push::PushFmt;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use yaml_rust2::{Yaml, YamlLoader, yaml::Hash};
 
@@ -125,7 +125,7 @@ fn emit(name: &str, fields: &[(Yaml, Yaml)], indent: usize) -> Result<String, St
     let pad = " ".repeat(indent);
     let mut out = format!("{pad}{}:\n", scalar(name));
     for (k, v) in fields {
-        out.push_fmt(format_args!("{pad}  {}: {}\n", flow(k)?, flow(v)?));
+        writeln!(out, "{pad}  {}: {}", flow(k)?, flow(v)?).ok();
     }
     Ok(out)
 }
@@ -411,7 +411,7 @@ fn edit_in_place(
                 eol => eol,
             };
             for (k, new) in &added {
-                out.push_fmt(format_args!("{pad}{}: {new}{eol}", scalar(k)));
+                write!(out, "{pad}{}: {new}{eol}", scalar(k)).ok();
             }
         }
     }

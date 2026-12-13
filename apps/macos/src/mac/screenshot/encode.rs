@@ -48,26 +48,9 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// A size in points or pixels as a whole number of pixels, for ScreenCaptureKit:
-/// fractions are dropped and anything negative is 0.
-pub(super) fn whole(value: f64) -> u32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a float to int cast saturates, and display sizes are far below u32::MAX"
-    )]
-    let pixels = value as u32;
-    pixels
-}
-
-/// A pixel count for ScreenCaptureKit's `u32` sizes.
-pub(super) fn px(count: usize) -> u32 {
-    u32::try_from(count).unwrap_or(u32::MAX)
-}
-
 /// A pixel count as a coordinate.
 pub(super) fn coordinate(count: usize) -> f64 {
-    f64::from(px(count))
+    f64::from(crate::num::buffer_len_u32(count))
 }
 
 pub(super) fn rgb_bitmap_context(
@@ -187,7 +170,10 @@ pub(crate) fn encode_pixel_buffer(
 /// size.
 pub(super) fn plain(size: (f64, f64), format: Format) -> Result<Shot, String> {
     use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext};
-    let (width, height) = (whole(size.0) as usize, whole(size.1) as usize);
+    let (width, height) = (
+        crate::num::trunc_u32(size.0) as usize,
+        crate::num::trunc_u32(size.1) as usize,
+    );
     let context = rgb_bitmap_context(width, height, 0, "could not draw the screenshot")?;
     CGContext::set_rgb_fill_color(Some(&context), 0.13, 0.13, 0.14, 1.0);
     CGContext::fill_rect(

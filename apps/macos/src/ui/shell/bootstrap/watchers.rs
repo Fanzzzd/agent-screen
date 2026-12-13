@@ -110,7 +110,7 @@ pub(super) fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) 
                     shell.front_by_mode(cx);
                     shell.refresh_counts(cx);
                     if shell.icon_rect().is_some() {
-                        shell.icon.keep_place();
+                        crate::mac::native::StatusIcon::keep_place();
                     }
                     // A Review Display closes once its last window goes,
                     // whenever that happens, and so does the Transit

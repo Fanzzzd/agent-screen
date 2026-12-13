@@ -60,14 +60,10 @@ pub(crate) fn inject_mouse(kind: NSEventType, x: f64, y: f64) -> Result<(), Stri
     inject(&event)
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "the debug control hands over the script it parsed; each event kind stores its own copy"
-)]
 pub(crate) fn inject_key(
     key: TestKey,
     source: Option<Source>,
-    script: Option<Script>,
+    script: Option<&Script>,
     kinds: &[NSEventType],
 ) -> Result<&'static str, String> {
     let TestKey {
@@ -103,7 +99,7 @@ pub(crate) fn inject_key(
         )
         .ok_or("no event")?;
         SOURCE.with(|s| s.set(source));
-        SCRIPT.with(|s| s.borrow_mut().clone_from(&script));
+        SCRIPT.with(|s| *s.borrow_mut() = script.cloned());
         ROUTED.with(|r| r.set(None));
         let injected = inject(&event);
         SOURCE.with(|s| s.set(None));

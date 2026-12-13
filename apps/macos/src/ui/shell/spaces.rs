@@ -20,11 +20,7 @@ impl Shell {
     /// user dragged onto any display, or parked at an edge with a good part
     /// showing, stays where they put it. A few looks, since the move may
     /// come late.
-    #[expect(
-        clippy::unused_self,
-        reason = "the hook in main.rs calls it on the Shell it looked up"
-    )]
-    pub(crate) fn put_back_stranded(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn put_back_stranded(id: DisplayId, cx: &mut Context<Self>) {
         use agent_screen_model::regather::{HAND_BACK_PASSES_MS, stranded};
         cx.spawn(async move |this, cx| {
             for wait in HAND_BACK_PASSES_MS {

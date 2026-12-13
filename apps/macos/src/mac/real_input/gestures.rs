@@ -272,7 +272,7 @@ pub(crate) fn drag(
     } = glide.run(&mut release, from);
     let travelled = began.elapsed();
     if stopped.is_none() {
-        let so_far = over.map_or(0, crate::mac::input::elapsed_ms);
+        let so_far = over.map_or(0, crate::num::elapsed_ms);
         let rest = agent_screen_model::real_drag::rest_before_release(so_far);
         thread::sleep(Duration::from_millis(rest));
     }

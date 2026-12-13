@@ -1,5 +1,4 @@
 use super::{Args, AsyncApp, ControlError, Core, Entity, Value, json, off};
-use crate::control::server::cast;
 use crate::mac::armed_hold;
 use crate::mac::cg;
 use objc2_app_kit::NSEventType;
@@ -180,7 +179,8 @@ pub(super) async fn debug_viewer_input(
                 characters: &characters,
                 repeat: p.int("repeat").unwrap_or(0) == 1,
             };
-            viewer_input::inject_key(key, source, script, kinds).map(|route| routed = Some(route))
+            viewer_input::inject_key(key, source, script.as_ref(), kinds)
+                .map(|route| routed = Some(route))
         }
         // Shift pressed (`down`: 1) or released.
         Some("shift") => {
@@ -470,8 +470,8 @@ pub(super) async fn debug_glow(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value,
         .map(|g| {
             (
                 g.window,
-                cast::px_usize(g.frame.width * g.backing),
-                cast::px_usize(g.frame.height * g.backing),
+                crate::num::round_usize(g.frame.width * g.backing),
+                crate::num::round_usize(g.frame.height * g.backing),
             )
         })
         .collect();
@@ -513,8 +513,8 @@ pub(super) async fn debug_glow(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value,
                 .map(|(_, shot)| match shot {
                     Ok((w, h, a)) => {
                         let read = |(x, y): (f64, f64)| {
-                            let px = cast::px_usize((x * g.backing).floor()).min(w - 1);
-                            let py = cast::px_usize((y * g.backing).floor()).min(h - 1);
+                            let px = crate::num::round_usize((x * g.backing).floor()).min(w - 1);
+                            let py = crate::num::round_usize((y * g.backing).floor()).min(h - 1);
                             (f64::from(a[py * w + px]) / 255.0 * 1000.0).round() / 1000.0
                         };
                         let mut places = Map::new();

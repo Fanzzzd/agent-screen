@@ -27,7 +27,7 @@ pub(crate) fn save() -> Saved {
         .map(|e| CGEvent::location(Some(&e)))
         .map_or((0.0, 0.0), |p| (p.x, p.y));
     let front = crate::mac::app::frontmost_pid();
-    let theirs = front.filter(|&p| p != crate::mac::input::own_pid());
+    let theirs = front.filter(|&p| p != crate::num::own_pid());
     let window = theirs.and_then(crate::mac::ax::focused_window_id);
     let main = theirs.and_then(|pid| {
         let app = crate::mac::ax::application(pid);
@@ -66,7 +66,7 @@ pub(crate) fn restore_by_mode(saved: Saved) -> bool {
     };
     // Agent Screen's own window, as its Settings, was in front: the loan
     // left its app there, so Agent Screen comes back itself.
-    if front == crate::mac::input::own_pid() {
+    if front == crate::num::own_pid() {
         crate::mac::ime::return_front_unless(front, || false);
     }
     // macOS names the app front before its window is key again; a text
@@ -126,7 +126,7 @@ fn restore_with(saved: Saved, touched: fn() -> bool) {
         CGAssociateMouseAndMouseCursorPosition(true);
     }
     if !touched()
-        && let Some(front) = saved.front.filter(|&p| p != crate::mac::input::own_pid())
+        && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())
     {
         // Their windows first, so the app comes forward with them main
         // and focused, and their keys go back there. The main window, then
@@ -348,7 +348,7 @@ pub(crate) fn debug_forward(
                     let mut m = moved
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    m.0.get_or_insert_with(|| crate::mac::input::elapsed_ms(start));
+                    m.0.get_or_insert_with(|| crate::num::elapsed_ms(start));
                     m.1 += 1;
                 }
                 away = off;
@@ -356,11 +356,11 @@ pub(crate) fn debug_forward(
             }
         });
         let came = come_forward(target, || true);
-        let ready_at = crate::mac::input::elapsed_ms(start);
+        let ready_at = crate::num::elapsed_ms(start);
         let mut moved_after = None;
         while start.elapsed() < watch {
             if moved_after.is_none() && crate::mac::cg::window_bounds(target.window_id) != before {
-                moved_after = Some(crate::mac::input::elapsed_ms(start));
+                moved_after = Some(crate::num::elapsed_ms(start));
             }
             thread::sleep(Duration::from_millis(5));
         }

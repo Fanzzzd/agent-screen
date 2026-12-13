@@ -154,8 +154,7 @@ fn take_armed_for_drain(
             let drain_id = *id;
             let borrow = *borrow;
             let now_inst = now_instant(*started);
-            let now_ms =
-                crate::mac::input::millis_u64(now_inst.saturating_duration_since(*started));
+            let now_ms = crate::num::millis(now_inst.saturating_duration_since(*started));
             let deadline_ms = armed
                 .first()
                 .unwrap_or(now_ms)

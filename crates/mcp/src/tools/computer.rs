@@ -4,8 +4,8 @@ use super::args::{
 use super::windows::strayed_note;
 use super::{image, text};
 use crate::control::{Control, ControlError, Object};
-use crate::push::PushFmt;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::time::Duration;
 
 const ACTIONS: &[&str] = &[
@@ -406,12 +406,14 @@ fn route_of(result: &Object) -> Option<String> {
 
 fn add_route_and_wait(header: &mut String, done: &Done) {
     if let Some(route) = &done.route {
-        header.push_fmt(format_args!(" Input route: {route}."));
+        write!(header, " Input route: {route}.").ok();
     }
     if let Some(waited) = done.waited {
-        header.push_fmt(format_args!(
+        write!(
+            header,
             " The request waited {waited} s for the user's answer."
-        ));
+        )
+        .ok();
     }
 }
 

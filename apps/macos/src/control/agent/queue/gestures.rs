@@ -7,7 +7,6 @@ use super::super::input::show_pointer;
 use super::super::{Args, reply};
 use super::{input_queue_action_as, interrupted_note, mode_note, resolve_queue_intent};
 use crate::control::off;
-use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::input::Button;
@@ -49,7 +48,12 @@ pub(in crate::control::agent) async fn queued_drag(
         None => (target, frame, from_pid),
     };
     let area = cg::display_bounds(id);
-    let point = |p: (f64, f64)| (cast::px(p.0 - area.x), cast::px(p.1 - area.y));
+    let point = |p: (f64, f64)| {
+        (
+            crate::num::round_i64(p.0 - area.x),
+            crate::num::round_i64(p.1 - area.y),
+        )
+    };
     let reason = match to {
         Some(to) => format!(
             "Drag from {:?} to {:?} on this display",
@@ -433,10 +437,10 @@ fn describe_popup(
     let scale = shot_scale(size);
     let area: Rect = cg::display_bounds(id);
     let frame = [
-        cast::px((popup.bounds.x - area.x) * scale),
-        cast::px((popup.bounds.y - area.y) * scale),
-        cast::px(popup.bounds.width * scale),
-        cast::px(popup.bounds.height * scale),
+        crate::num::round_i64((popup.bounds.x - area.x) * scale),
+        crate::num::round_i64((popup.bounds.y - area.y) * scale),
+        crate::num::round_i64(popup.bounds.width * scale),
+        crate::num::round_i64(popup.bounds.height * scale),
     ];
     out["popup"] = json!({
         "windowId": popup.window,

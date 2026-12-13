@@ -271,24 +271,9 @@ static ACTIVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// The front app's pid, 0 for none.
 static FRONT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// This process's pid as the `i32` that AppKit, Accessibility and SkyLight use.
-pub(crate) fn own_pid() -> i32 {
-    i32::try_from(std::process::id()).unwrap_or(-1)
-}
-
-/// Milliseconds in `d`, saturating at `u64::MAX`.
-pub(crate) fn millis_u64(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Milliseconds since `since`, saturating at `u64::MAX`.
-pub(crate) fn elapsed_ms(since: std::time::Instant) -> u64 {
-    millis_u64(since.elapsed())
-}
-
 pub(crate) fn note_activation(front: Option<i32>) {
     // Already noted at the user's press in the Viewer.
-    let own = own_pid();
+    let own = crate::num::own_pid();
     if front == Some(own) && FRONT.load(std::sync::atomic::Ordering::Relaxed) == own {
         return;
     }
@@ -311,7 +296,7 @@ pub(crate) fn note_activation(front: Option<i32>) {
 /// activation by a click, and without a key window it would wait for the
 /// press, which the Viewer's monitor keeps, to make one.
 pub(crate) fn note_viewer_press(viewer: u32) {
-    let own = own_pid();
+    let own = crate::num::own_pid();
     if front() != Some(own) {
         note_activation(Some(own));
     }

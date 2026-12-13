@@ -343,7 +343,7 @@ impl Core {
         self.warming = true;
         let size = crate::model::DEFAULT_SIZE;
         let (serial, name, slot) =
-            self.next_name_held((super::whole_px(size.0), super::whole_px(size.1)));
+            self.next_name_held((crate::num::trunc_u32(size.0), crate::num::trunc_u32(size.1)));
         let others = self.virtual_ids();
         cx.spawn(async move |this, cx| {
             let _slot = slot;
@@ -356,8 +356,8 @@ impl Core {
                     }
                     display::create_spare_parked(
                         spare_name,
-                        super::whole_px(size.0),
-                        super::whole_px(size.1),
+                        crate::num::trunc_u32(size.0),
+                        crate::num::trunc_u32(size.1),
                         serial,
                         others,
                     )
@@ -422,7 +422,7 @@ pub(crate) async fn make_display(
     size: (f64, f64),
     cx: &mut AsyncApp,
 ) -> Result<Option<(VirtualDisplay, String)>, String> {
-    let (width, height) = (super::whole_px(size.0), super::whole_px(size.1));
+    let (width, height) = (crate::num::trunc_u32(size.0), crate::num::trunc_u32(size.1));
     let (spare_ids, scope) = core.read_with(cx, |c, _| (c.spare_ids(), c.park_scope()));
     let snap = cx
         .background_executor()

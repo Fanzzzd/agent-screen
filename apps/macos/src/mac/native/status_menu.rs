@@ -164,11 +164,7 @@ impl StatusIcon {
 
     /// The icon shows on the user's screen: keep AppKit's place for it, to
     /// restore at the next launch.
-    #[expect(
-        clippy::unused_self,
-        reason = "a method of the one status icon, called as `icon.keep_place()` by the shell"
-    )]
-    pub(crate) fn keep_place(&self) {
+    pub(crate) fn keep_place() {
         let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
         let (place, shown) = (
             NSString::from_str(ICON_PLACE),
@@ -461,33 +457,9 @@ impl Menu {
     }
 }
 
-/// Set an item's key equivalent, as AX menus describe it.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "one flag per modifier key, passed by the menu builders in this order"
-)]
-pub(crate) fn set_key_equivalent(
-    item: &NSMenuItem,
-    key: &str,
-    command: bool,
-    shift: bool,
-    option: bool,
-    control: bool,
-) {
+/// Set an item's key equivalent and modifier mask.
+pub(crate) fn set_key_equivalent(item: &NSMenuItem, key: &str, mask: NSEventModifierFlags) {
     item.setKeyEquivalent(&NSString::from_str(&key.to_lowercase()));
-    let mut mask = NSEventModifierFlags::empty();
-    if command {
-        mask |= NSEventModifierFlags::Command;
-    }
-    if shift {
-        mask |= NSEventModifierFlags::Shift;
-    }
-    if option {
-        mask |= NSEventModifierFlags::Option;
-    }
-    if control {
-        mask |= NSEventModifierFlags::Control;
-    }
     item.setKeyEquivalentModifierMask(mask);
 }
 

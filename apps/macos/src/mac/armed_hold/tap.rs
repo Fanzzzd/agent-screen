@@ -1,5 +1,5 @@
 use super::delivery::{finish_id, is_release, prune_non_releases};
-use super::{Held, Queued, State, TURN_WAIT, grace_later, limit_later, millis, state};
+use super::{Held, Queued, State, TURN_WAIT, grace_later, limit_later, state};
 use agent_screen_model::autonomy::{Mode, stop_chord};
 use agent_screen_model::key_hold::{ArmedEvent, ArmedVerdict, Kind};
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
@@ -289,7 +289,7 @@ pub(super) fn handle_seen_with(
     }
     let was_holding = armed.first().is_some();
     let mode = *mode;
-    match armed.see(seen, mode, millis(*started)) {
+    match armed.see(seen, mode, crate::num::elapsed_ms(*started)) {
         ArmedVerdict::Stop => {
             drop(guard);
             dispatch2::DispatchQueue::main()

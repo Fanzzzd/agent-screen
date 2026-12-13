@@ -16,7 +16,6 @@ use super::{
     show_pointer, stopped_input, target,
 };
 use crate::control::server::ControlError;
-use crate::control::server::cast;
 use crate::control::shared_app::Beside;
 use crate::control::{off, shared_app};
 use crate::core::Core;
@@ -404,8 +403,8 @@ impl ClickCall<'_> {
             Some(window) => Ok(json!({ "windowId": window.window_id })),
             None => Err(ControlError::not_found(format!(
                 "nothing at ({}, {}): no window there to click",
-                cast::px(p.number("x").unwrap_or(0.0)),
-                cast::px(p.number("y").unwrap_or(0.0))
+                crate::num::round_i64(p.number("x").unwrap_or(0.0)),
+                crate::num::round_i64(p.number("y").unwrap_or(0.0))
             ))),
         }))
     }

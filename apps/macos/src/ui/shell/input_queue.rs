@@ -16,7 +16,7 @@ pub(super) const MIN_QUEUE_HEIGHT: f32 = 200.0;
 /// `visible`: it stays clear of the Input Bar at the bottom.
 pub(super) fn queue_max_height(visible: NSRect) -> f32 {
     let bar = f64::from(input_bar::size().1);
-    super::narrow((visible.size.height - 6.0 - BAR_MARGIN - bar - 16.0).clamp(240.0, 640.0))
+    crate::num::to_f32((visible.size.height - 6.0 - BAR_MARGIN - bar - 16.0).clamp(240.0, 640.0))
 }
 
 impl Shell {

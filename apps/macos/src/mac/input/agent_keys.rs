@@ -179,7 +179,7 @@ impl Forwarder {
             // that drops keys coming too fast gets it (#369). Before the
             // field is read, so a cmd+a or Delete just sent has applied.
             if let Some(at) = w.last_key {
-                let since = super::elapsed_ms(at);
+                let since = crate::num::elapsed_ms(at);
                 let wait = agent_screen_model::typing::first_key_wait(since);
                 if wait > 0 {
                     thread::sleep(Duration::from_millis(wait));
