@@ -125,13 +125,9 @@ pub(crate) fn tidy_user_idle() -> f64 {
     let raw = raw_hid_idle();
     let (posts, n) = history.snapshot(now);
     let posts = &posts[..n];
-    let idle = match crate::mac::real_input::tidy_tapped_idle(raw) {
-        Some((tapped, check_age)) => {
-            agent_screen_model::tap_health::idle_since_check(tapped, check_age, raw, posts)
-        }
-        None => resolve_user_idle(raw, None, posts),
-    };
-    idle.min(untapped)
+    let vouched = crate::mac::real_input::tidy_tapped_idle(raw);
+    let observed = crate::mac::real_input::cached_observer_tapped_idle(raw);
+    agent_screen_model::tap_health::tidy_idle(vouched, observed, raw, posts).min(untapped)
 }
 
 /// Seconds since the user last touched the keyboard, pointer, trackpad or

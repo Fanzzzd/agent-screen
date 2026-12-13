@@ -97,6 +97,24 @@ pub fn idle_since_check(
     }
 }
 
+/// The tidy's idle seconds. `vouched`, the observer's tapped idle and the
+/// age of the check that vouches for it; without one, `observed`, what the
+/// observer saw anyway, still caps the `POSTED` fallback, so a user event
+/// right after an Agent Screen post isn't read as the post.
+pub fn tidy_idle(
+    vouched: Option<(f64, f64)>,
+    observed: Option<f64>,
+    raw_hid_secs: f64,
+    recent_posts: &[(f64, f64)],
+) -> f64 {
+    match vouched {
+        Some((tapped, check_age)) => {
+            idle_since_check(tapped, check_age, raw_hid_secs, recent_posts)
+        }
+        None => resolve_user_idle(raw_hid_secs, observed, recent_posts),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +184,24 @@ mod tests {
         // WindowServer turned the tap off after the check; the user moved
         // the mouse 50 ms ago and the observer never saw it.
         let idle = idle_since_check(4.0, 0.2, 50.0 * MS, &[]);
+        assert!((idle - 50.0 * MS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_stale_check_still_counts_what_the_observer_saw() {
+        // 61 s idle, Agent Screen posted 10 ms ago, the user moved 2 ms
+        // later, and the check aged out. The observer saw the move.
+        let posts = [(10.0 * MS, 61.0)];
+        let idle = tidy_idle(None, Some(8.0 * MS), 8.0 * MS, &posts);
+        assert!((idle - 8.0 * MS).abs() < 1e-9);
+        // With no observer, the fallback reads the post as before.
+        let idle = tidy_idle(None, None, 8.0 * MS, &posts);
+        assert!((idle - 61.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_fresh_check_judges_input_after_it() {
+        let idle = tidy_idle(Some((4.0, 0.2)), Some(4.0), 50.0 * MS, &[]);
         assert!((idle - 50.0 * MS).abs() < 1e-9);
     }
 
