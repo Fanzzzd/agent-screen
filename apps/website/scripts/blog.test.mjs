@@ -398,10 +398,30 @@ test("the scripts run their main through a symlinked path", () => {
   const blog = spawnSync(process.execPath, [join(dir, "blog.mjs"), "--src", FIXTURES, "--public", pub, "--check"]);
   assert.equal(blog.status, 1);
   assert.match(String(blog.stderr), /stale/);
-  // version-media.mjs through a symlink runs main, which always prints a line outside --check.
-  // The site is current (CI's check runs first), so this run changes no file.
-  symlinkSync(join(here, "version-media.mjs"), join(dir, "version-media.mjs"));
-  const media = spawnSync(process.execPath, [join(dir, "version-media.mjs")]);
-  assert.equal(media.status, 0, String(media.stderr));
-  assert.match(String(media.stdout), /versions in all HTML files are current/);
+  // version-media.mjs --check through a symlink fails on a stale copy of a site in a temporary folder.
+  const root = mkdtempSync(join(tmpdir(), "media-link-"));
+  const site = join(root, "apps", "website");
+  for (const sub of ["scripts", "public", "src"]) mkdirSync(join(site, sub), { recursive: true });
+  mkdirSync(join(root, "skills", "agent-screen"), { recursive: true });
+  copyFileSync(join(here, "version-media.mjs"), join(site, "scripts", "version-media.mjs"));
+  writeFileSync(join(site, "public", "styles.css"), "body{}");
+  writeFileSync(join(site, "public", "index.html"), '<link rel="stylesheet" href="/styles.css?v=old">\n"softwareVersion": "1.0.0"\n');
+  writeFileSync(join(site, "src", "index.js"), 'const LATEST = "1.0.0";\n');
+  writeFileSync(join(root, "skills", "agent-screen", "SKILL.md"), "skill\n");
+  writeFileSync(join(site, "public", "SKILL.md"), "skill\n");
+  symlinkSync(join(site, "scripts", "version-media.mjs"), join(dir, "version-media.mjs"));
+  const media = spawnSync(process.execPath, [join(dir, "version-media.mjs"), "--check"]);
+  assert.equal(media.status, 1);
+  assert.match(String(media.stderr), /Stale .* versions in: index\.html/);
+  assert.ok(readFileSync(join(site, "public", "index.html"), "utf8").includes("?v=old"));
+});
+
+test("updateLlms drops a Blog section that ends the file, and every copy of it", () => {
+  const post = { title: "P", url: "https://agentscreen.app/blog/p/", description: "d" };
+  const last = "# x\n\n## Install\n\nsteps\n\n## Blog\n\n- [Old](https://agentscreen.app/blog/old/): gone\n";
+  assert.equal(updateLlms(last, []), "# x\n\n## Install\n\nsteps\n\n");
+  const twice = "# x\n\n## Blog\n\n- [A](u): a\n\n## Install\n\nsteps\n\n## Blog\n\n- [B](u): b\n";
+  const out = updateLlms(twice, [post]);
+  assert.equal(out.split("## Blog\n").length, 2);
+  assert.ok(!out.includes("[A]") && !out.includes("[B]") && out.includes("- [P](https://agentscreen.app/blog/p/): d"));
 });

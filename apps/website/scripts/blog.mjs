@@ -520,7 +520,8 @@ export function updateSitemap(xml, posts) {
 
 // Replaces the "## Blog" section of llms.txt, placed before "## Install". An empty blog has none.
 export function updateLlms(text, posts) {
-  const kept = text.replace(/^## Blog\n[\s\S]*?(?=^## )/m, "");
+  // A section ends at the next "## " heading or at the end of the file; every copy goes.
+  const kept = text.replace(/^## Blog\n[\s\S]*?(?=^## |(?![\s\S]))/gm, "");
   if (!posts.length) return kept;
   const section = `## Blog\n\n- [Blog index](${BLOG}) and [RSS feed](${BLOG}rss.xml)\n${posts
     .map((p) => `- [${p.title.replace(/[\\[\]]/g, "\\$&")}](${p.url}): ${p.description}`)
