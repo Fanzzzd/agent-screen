@@ -537,7 +537,7 @@ impl Shell {
                                 let made =
                                     crate::mac::display::reuse_parked(handle, w, h, resize, others)
                                         .await;
-                                (made, false)
+                                (made, None)
                             }
                             Err((serial, others)) => {
                                 // A new display stops every window on the Mac
@@ -553,23 +553,24 @@ impl Shell {
                                 )
                                 .await
                                 {
-                                    Ok(made) => (Some(made), false),
-                                    // Paused: the user hears why below.
-                                    Err(refused) => (None, refused.is_some()),
+                                    Ok(made) => (Some(made), None),
+                                    // The user hears why below.
+                                    Err(unmade) => (None, Some(unmade)),
                                 }
                             }
                         }
                     }
                 })
                 .await;
-            let (made, refused) = made;
+            let (made, unmade) = made;
             let _ = shell.update(cx, |shell, cx| {
                 shell.creating = shell.creating.saturating_sub(1);
                 let Some(handle) = made else {
-                    if refused {
-                        shell.explain_paused(cx);
-                    } else {
-                        beep();
+                    use crate::mac::display::Unmade;
+                    match unmade {
+                        Some(Unmade::Refused(_)) => shell.explain_paused(cx),
+                        Some(Unmade::ColorSyncBusy) => explain_colorsync_busy(cx),
+                        Some(Unmade::Quietly) | None => beep(),
                     }
                     if shell.peek.shown() {
                         shell.show_peek(cx);
@@ -633,4 +634,18 @@ impl Shell {
             }
         });
     }
+}
+
+/// No display: another instance's ColorSync cleanup kept the lock that
+/// holds new displays' identities for over a minute (#489).
+fn explain_colorsync_busy(cx: &mut App) {
+    cx.defer(|_| {
+        native::alert(
+            t("No new display yet", "暂未新建显示器"),
+            t(
+                "Another Agent Screen is still cleaning up macOS's list of displays. Try again in a minute.",
+                "另一个 Agent Screen 仍在清理 macOS 的显示器列表。请一分钟后再试。",
+            ),
+        );
+    });
 }

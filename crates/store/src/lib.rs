@@ -52,9 +52,11 @@ const IDENTITIES_LOCK: &str = "identities";
 /// whoever waits for the identities lock, so neither a hold nor a reclaim
 /// waits forever behind a stream of the other.
 const IDENTITIES_TURN: &str = "identities-turn";
-/// How many times `update_later_holding` tries its write: each waits up
-/// to 5 s for another process's write lock.
+/// How many times `update_later_holding` tries its write on the store's
+/// thread: each waits up to 5 s for another process's write lock.
 const HOLDING_TRIES: usize = 6;
+/// How often it tries again after those, on a thread of its own.
+const HOLDING_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A `flock` on the machine's identities lock (`Store::hold_identity`,
 /// `Store::reclaim_identities`), let go when it drops. Empty for a store
@@ -457,45 +459,89 @@ impl Store {
             .push(Box::new(move || self.update(|record| ((), job(record)))));
     }
 
-    /// `update_later`, keeping `hold` until the write is committed: an
-    /// `IdentityLock` from `hold_identity` holds reclaim back until the
-    /// identity is saved. A write that fails, such as one that waited out
-    /// another process's write lock, runs again, `job` on the record read
-    /// then, up to `HOLDING_TRIES` times; only then the hold goes unsaved.
+    /// `update_later`, keeping `hold` until the write is in the file the
+    /// next launch and every other instance read: an `IdentityLock` from
+    /// `hold_identity` holds reclaim back until the identity is saved. A
+    /// write that fails, such as one that waited out another process's
+    /// write lock, runs again, `job` on the record read then, up to
+    /// `HOLDING_TRIES` times on the store's thread, then every
+    /// `HOLDING_PAUSE` on a thread of its own, still holding, until it is
+    /// saved or the app quits. A database living in memory saves nothing,
+    /// so its hold stays.
     pub fn update_later_holding<R: Record + Default + 'static, H: Send + 'static>(
         &'static self,
         hold: H,
+        job: impl FnMut(R) -> Option<R> + Send + 'static,
+    ) {
+        self.save_holding(hold, job, HOLDING_TRIES, HOLDING_PAUSE);
+    }
+
+    fn save_holding<R: Record + Default + 'static, H: Send + 'static>(
+        &'static self,
+        hold: H,
         mut job: impl FnMut(R) -> Option<R> + Send + 'static,
+        tries: usize,
+        pause: std::time::Duration,
     ) {
         not_in_job();
         self.later.push(Box::new(move || {
-            let saved = (1..=HOLDING_TRIES).any(|_| self.try_update(&mut job));
-            if !saved {
-                log::warn!("store: {} not saved; its hold goes", R::KEY);
+            if (0..tries).any(|_| self.try_update(&mut job)) {
+                drop(hold);
+                return;
             }
-            drop(hold);
+            log::warn!("store: {} not saved; trying again, still holding", R::KEY);
+            let retry = move || {
+                while !self.try_update(&mut job) {
+                    std::thread::sleep(pause);
+                }
+                log::info!("store: {} saved at last", R::KEY);
+                drop(hold);
+            };
+            if let Err(error) = std::thread::Builder::new()
+                .name("store-retry".into())
+                .spawn(retry)
+            {
+                // The hold went with the closure: reclaim may run.
+                log::warn!("store: no retry thread ({error}); {} unsaved", R::KEY);
+            }
         }));
     }
 
-    /// One `update` of `job`: whether it committed.
+    /// One `update` of `job`: whether it committed to a file every
+    /// process reads.
     fn try_update<R: Record + Default>(&self, job: &mut impl FnMut(R) -> Option<R>) -> bool {
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
-        self.part(R::SCOPE)
-            .with(R::KEY, |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let record = read(&tx, R::KEY)?
-                    .and_then(|text| R::decode(&text))
-                    .unwrap_or_default();
-                let record = {
-                    let _in_job = InJob::enter();
-                    job(record)
-                };
-                if let Some(record) = record {
-                    write(&tx, R::KEY, &record.encode(), None)?;
-                }
-                tx.commit()
-            })
-            .is_some()
+        let part = self.part(R::SCOPE);
+        part.shared()
+            && part
+                .with_durable(R::KEY, |conn| {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let record = read(&tx, R::KEY)?
+                        .and_then(|text| R::decode(&text))
+                        .unwrap_or_default();
+                    let record = {
+                        let _in_job = InJob::enter();
+                        job(record)
+                    };
+                    if let Some(record) = record {
+                        write(&tx, R::KEY, &record.encode(), None)?;
+                    }
+                    tx.commit()
+                })
+                .is_some()
+    }
+
+    /// The record from the machine's database when every instance reads
+    /// the same one: `Err` when it can't be read or the database lives in
+    /// memory for this launch, so another instance's entries are missing.
+    pub fn get_shared<R: Record>(&self) -> Result<Option<R>, Unreadable> {
+        debug_assert!(R::SCOPE == Scope::Machine);
+        let found = self.try_get::<R>()?;
+        if self.part(R::SCOPE).shared() {
+            Ok(found)
+        } else {
+            Err(Unreadable)
+        }
     }
 
     /// Wait until every write `update_later` queued so far is done, at

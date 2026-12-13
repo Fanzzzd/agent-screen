@@ -466,8 +466,12 @@ pub async fn make_display(
     match made {
         Ok(made) => Ok(Some((made, name))),
         // A display landed on the user's screen, or would.
-        Err(Some(why)) => Err(why),
-        Err(None) => Ok(None),
+        Err(display::Unmade::Refused(why)) => Err(why),
+        Err(display::Unmade::ColorSyncBusy) => Err(
+            "another Agent Screen's ColorSync cleanup is still running; try again in a minute"
+                .into(),
+        ),
+        Err(display::Unmade::Quietly) => Ok(None),
     }
 }
 

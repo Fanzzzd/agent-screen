@@ -455,8 +455,26 @@ pub async fn create_parked(
     height: u32,
     serial: Serial,
     others: Vec<u32>,
-) -> Result<VirtualDisplay, Option<String>> {
+) -> Result<VirtualDisplay, Unmade> {
     create_parked_inner(name, width, height, serial, others, false).await
+}
+
+/// Why `create_parked` made no display.
+#[derive(Debug)]
+pub enum Unmade {
+    /// Nothing to tell: macOS refused it, or a spare's Mac locked.
+    Quietly,
+    /// New displays are paused, or this one landed on the user's screen.
+    Refused(String),
+    /// Another instance's ColorSync cleanup kept its lock past
+    /// `HOLD_WAIT`, so the display's identity couldn't be held (#489).
+    ColorSyncBusy,
+}
+
+impl From<Option<String>> for Unmade {
+    fn from(why: Option<String>) -> Self {
+        why.map_or(Unmade::Quietly, Unmade::Refused)
+    }
 }
 
 /// Like [`create_parked`], for background warm spares: aborts cleanly on the
@@ -468,7 +486,7 @@ pub async fn create_spare_parked(
     height: u32,
     serial: Serial,
     others: Vec<u32>,
-) -> Result<VirtualDisplay, Option<String>> {
+) -> Result<VirtualDisplay, Unmade> {
     create_parked_inner(name, width, height, serial, others, true).await
 }
 
@@ -479,20 +497,27 @@ async fn create_parked_inner(
     serial: Serial,
     others: Vec<u32>,
     require_unlocked: bool,
-) -> Result<VirtualDisplay, Option<String>> {
+) -> Result<VirtualDisplay, Unmade> {
+    // Held before the job goes to the display worker: it may wait for a
+    // reclaim that runs now, and the worker parks and moves the other
+    // displays meanwhile. The checks and snapshots below come after it.
+    let (held, hold) = futures::channel::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("identity-hold".into())
+        .spawn(move || {
+            let _ = held.send(crate::mac::colorsync::hold());
+        });
+    let hold = match spawned {
+        Ok(_) => hold.await.ok().flatten(),
+        Err(_) => None,
+    };
+    let Some(hold) = hold else {
+        log::warn!("not making {name}: a ColorSync cleanup holds the identities lock");
+        return Err(Unmade::ColorSyncBusy);
+    };
     // Creation and parking share the display worker. Otherwise two new
     // displays can choose positions from an incomplete set of origins.
     configure(move || {
-        // First, before the checks and snapshots below: it may wait for a
-        // reclaim that runs now, and the Mac may lock or its displays
-        // change meanwhile.
-        let hold = match crate::mac::colorsync::hold() {
-            Ok(hold) => hold,
-            Err(why) => {
-                log::warn!("not making {name}: {why}");
-                return Err(Some(why));
-            }
-        };
         if require_unlocked && (!cg::users_awake() || cg::screen_locked()) {
             return Err(None);
         }
@@ -544,9 +569,11 @@ async fn create_parked_inner(
                 crate::lifecycle::note("released", filler.id, "filler from failed creation");
             }
         }
+        drop(hold);
         parked.map_err(|not_made| refusal_after(&not_made))
     })
     .await
+    .map_err(Unmade::from)
 }
 
 /// Reuse a spare without publishing it while a larger mode overlaps the

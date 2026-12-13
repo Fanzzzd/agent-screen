@@ -126,6 +126,16 @@ impl Part {
             .then_some(done)
     }
 
+    /// Whether every process reads what this part writes: a file, open,
+    /// never memory, neither a store made in memory nor a file that fell
+    /// back to it (`Health::Volatile`).
+    pub(super) fn shared(&self) -> bool {
+        let mut open = self.lock();
+        let opened = open.get_or_insert_with(|| self.open());
+        matches!(self.place, Place::Disk { .. })
+            && matches!(opened.health, Health::Ok | Health::Recovered)
+    }
+
     /// `with`, on the connection `open` guards.
     fn run<T>(
         &self,

@@ -13,7 +13,7 @@ use agent_screen_store::records::Identities;
 use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::uuid::{CFUUID, CFUUIDRef};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -263,7 +263,7 @@ pub fn reclaim() -> Result<Report, String> {
         INSTALLED.to_string(),
         "reclaim".to_string(),
     ];
-    for uuid in kept() {
+    for uuid in kept()? {
         args.push("--keep".into());
         args.push(uuid);
     }
@@ -305,29 +305,21 @@ pub fn uuid_of(display: u32) -> Option<String> {
     Some(text.to_string().to_ascii_uppercase())
 }
 
-/// Identities of serials, shared by every instance of the app: the
-/// machine's `identities` record (ADR 0035).
-fn identities() -> BTreeMap<String, String> {
-    crate::state::store()
-        .get::<Identities>()
-        .map(|i| i.0)
-        .unwrap_or_default()
-}
-
-/// Hold every instance's reclaim back while displays are made: taken on
-/// the display worker before anything else a creation does, and shared
-/// with each display's identity write (`remember`), so no reclaim runs
-/// until the identity is saved. Waits for a reclaim that runs now. An
-/// error when the lock can't be had: the display isn't made, since a
-/// reclaim could then drop its identity (#489).
-pub fn hold() -> Result<IdentityLock, String> {
+/// Hold every instance's reclaim back while displays are made: taken
+/// before a creation's job goes to the display worker, so a wait for a
+/// reclaim never holds that worker up, and shared with each display's
+/// identity write (`remember`), so no reclaim runs until the identity is
+/// saved. Waits for a reclaim that runs now; None when that outlasts
+/// `HOLD_WAIT`, and no display is made, since a reclaim could then drop
+/// its identity (#489). Blocking: call it off the main thread.
+pub fn hold() -> Option<IdentityLock> {
     let started = std::time::Instant::now();
     let hold = crate::state::store().hold_identity(HOLD_WAIT);
     let waited = started.elapsed();
     if waited > std::time::Duration::from_millis(200) {
         log::info!("colorsync: a new display waited {waited:?} for a reclaim");
     }
-    hold.ok_or_else(|| "a ColorSync cleanup is still running; try again in a minute".into())
+    hold
 }
 
 /// Remember display `display`'s identity under its serial, if its slot is
@@ -357,12 +349,20 @@ pub fn remember(serial: u32, slot: u32, display: u32, hold: &IdentityLock) {
     });
 }
 
-/// The identities reclaim keeps.
-fn kept() -> BTreeSet<String> {
-    identities()
+/// The identities reclaim keeps: those of serials, shared by every
+/// instance of the app in the machine's `identities` record (ADR 0035).
+/// An error when the record can't be read, or the machine's database
+/// lives in memory for this launch: an empty set would drop them all.
+fn kept() -> Result<BTreeSet<String>, String> {
+    let all = crate::state::store()
+        .get_shared::<Identities>()
+        .map_err(|_| "the identities record can't be read; reclaim waits".to_string())?
+        .map(|i| i.0)
+        .unwrap_or_default();
+    Ok(all
         .into_values()
         .filter(|uuid| agent_screen_colorsync::policy::is_uuid(uuid))
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
