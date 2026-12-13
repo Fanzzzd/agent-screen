@@ -1,21 +1,21 @@
 //! A window the user handed over goes back to them when the agent ends its
 //! display (#161). An agent ended a display with WeCom's window on it as a
 //! Handover; the window stayed on the ended display, and the same session's
-//! next place_window for WeCom failed, saying other agent sessions held the
+//! next `place_window` for WeCom failed, saying other agent sessions held the
 //! window, though there were none.
 //!
 //! A stage session starts Field on a user stand-in stage and gives it up to
 //! the user. The agent session, over MCP, takes it with the user's words,
-//! launches Login itself, and calls end_display. The script checks:
+//! launches Login itself, and calls `end_display`. The script checks:
 //!
 //! - Field is back on the stage at once, while Login keeps the ended
 //!   display in review;
 //! - the same session's next display takes Field again with the user's
 //!   words;
-//! - place_window for Login, which waits on the ended display, says the
+//! - `place_window` for Login, which waits on the ended display, says the
 //!   display waits for the user's review and blames no other session.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e endhandover
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e endhandover
 //!
 //! Makes 3 displays: the stage, the ended display and the next one. No
 //! real pointer or keyboard input, and nothing on the user's screens moves.
@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let tag = format!("--endhandover-{}", std::process::id());
@@ -96,7 +96,7 @@ fn test(tag: &str, login: &str) -> Result<()> {
             "environment": { "FIELD_DISPLAY": stage_id.to_string() }
         }),
     )?;
-    let pid = field["pid"].as_u64().context("Field's pid")? as u32;
+    let pid = u32::try_from(field["pid"].as_u64().context("Field's pid")?)?;
     let window = field["window"]["windowId"]
         .as_u64()
         .context("Field's window")?;
@@ -181,8 +181,12 @@ fn test(tag: &str, login: &str) -> Result<()> {
     );
 
     end_fixtures(tag);
-    let _ = client.call("end_display", json!({ "display_id": second }));
+    client
+        .call("end_display", json!({ "display_id": second }))
+        .ok();
     client.close();
-    let _ = stage.call("endDisplay", json!({ "displayId": stage_id }));
+    stage
+        .call("endDisplay", json!({ "displayId": stage_id }))
+        .ok();
     Ok(())
 }

@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     // The test app's own log, where GPUI says when it skipped a draw.
@@ -46,7 +46,10 @@ fn log_path() -> PathBuf {
 
 fn read_from(file: &Path, at: u64) -> String {
     let bytes = std::fs::read(file).unwrap_or_default();
-    String::from_utf8_lossy(&bytes[(at as usize).min(bytes.len())..]).to_string()
+    String::from_utf8_lossy(
+        &bytes[usize::try_from(at).map_or(bytes.len(), |at| at.min(bytes.len()))..],
+    )
+    .to_string()
 }
 
 fn test(app_log: &Path) -> Result<()> {
@@ -111,7 +114,7 @@ fn test(app_log: &Path) -> Result<()> {
         .iter()
         .filter(|l| l.contains("Drawable") || l.contains("semaphore"))
         .count();
-    println!(
+    agent_screen_tests::e2e_println!(
         "     main thread waited for a drawable {waited} times, of {} stalls",
         stalls.len()
     );

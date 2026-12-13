@@ -23,11 +23,11 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if !out().join("Field.app").exists() {
-        eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+        agent_screen_tests::e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
         return ExitCode::FAILURE;
     }
     run(|| {

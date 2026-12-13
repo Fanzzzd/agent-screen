@@ -1,12 +1,12 @@
 //! The agents' Chrome window stays where it is through a Takeover and the
-//! hand-back (#319). launch_app opens a page in the agents' own Chrome
+//! hand-back (#319). `launch_app` opens a page in the agents' own Chrome
 //! instance (ADR 0022) on the Agent Display; the agent asks for help, the
 //! user takes the display over and hands it back without changing
 //! anything: by a Takeover alone, the Help Card's Take Over, the Viewer's
 //! button, and a click on the tab strip in the Viewer, with the Viewer on
 //! a stage display. The window's frame, sampled every 50 ms from before
 //! the request until 4 s after the hand-back, never changes, stays inside
-//! the display, and list_windows still lists it there. The jump the issue
+//! the display, and `list_windows` still lists it there. The jump the issue
 //! saw doesn't happen on every Mac: a last round moves the window during
 //! the Takeover until only its left 20 points show, on the display's right
 //! edge, and the hand-back must put it back. The Viewer takes the
@@ -29,7 +29,8 @@ use std::time::Duration;
 
 use agent_screen_tests::{
     Control, check, cut, instance, json, open_stage, out, probe, quit_profile, run, running_headed,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, wait_for_unlocked, windows_of,
+    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, trunc_i64, wait_for_unlocked,
+    windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -65,7 +66,7 @@ fn serve() -> Result<u16> {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || {
-                let _ = answer(stream);
+                answer(stream).ok();
             });
         }
     });
@@ -125,7 +126,7 @@ struct Watch {
 }
 
 impl Watch {
-    fn start(pid: u32, window: u64) -> Watch {
+    fn start(pid: u32, window: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let seen: Seen = Arc::default();
         let (s, v) = (stop.clone(), seen.clone());
@@ -136,14 +137,14 @@ impl Watch {
                 let now = frame_of(pid, window);
                 if last != Some(now) {
                     v.lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push((began.elapsed().as_millis(), now));
                     last = Some(now);
                 }
                 sleep_ms(50);
             }
         });
-        Watch {
+        Self {
             stop,
             seen,
             thread: Some(thread),
@@ -153,15 +154,18 @@ impl Watch {
     fn finish(mut self) -> Vec<(u128, Option<Frame>)> {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            t.join().ok();
         }
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if !agent_screen_model::agent_browser::verified(BUNDLE) {
@@ -174,7 +178,7 @@ fn main() -> ExitCode {
     let port = match serve() {
         Ok(port) => port,
         Err(e) => {
-            eprintln!("no loopback server: {e:#}");
+            agent_screen_tests::e2e_eprintln!("no loopback server: {e:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -207,7 +211,7 @@ fn test(stand_in: bool, port: u16, user_profile: &Path) -> Result<()> {
     let display = bounds(id)?;
     if stand_in {
         // Stands in for the user's own Chrome.
-        let _ = std::fs::remove_dir_all(user_profile);
+        std::fs::remove_dir_all(user_profile).ok();
         control.call(
             "launchApp",
             json!({ "sessionKey": KEY, "displayId": id, "app": APP, "arguments": [
@@ -239,7 +243,7 @@ fn test(stand_in: bool, port: u16, user_profile: &Path) -> Result<()> {
     // Settled: the page loaded and the window stopped moving.
     sleep_ms(2000);
     let start = frame_of(pid, window).context("no frame for the agents' window")?;
-    println!("display {display:?}, agents' window {window} at {start:?}");
+    agent_screen_tests::e2e_println!("display {display:?}, agents' window {window} at {start:?}");
     check(
         "the agents' window starts inside the display",
         inside(start, display),
@@ -307,9 +311,10 @@ fn strand(control: &Control, pid: u32, left: f64, top: f64) -> Result<()> {
     let window = window["result"]["windowId"]
         .as_i64()
         .with_context(|| format!("no window for the page: {window}"))?;
+    let (left_px, top_px) = (trunc_i64(left), trunc_i64(top));
     devtools(
         "Browser.setWindowBounds",
-        json!({ "windowId": window, "bounds": { "left": left as i64, "top": top as i64 } }),
+        json!({ "windowId": window, "bounds": { "left": left_px, "top": top_px } }),
     )?;
     Ok(())
 }
@@ -418,7 +423,7 @@ fn round(
     );
     if let Some(f) = end.filter(|f| !inside(*f, display)) {
         // Put it back for the next round, as place_window would.
-        println!("putting window {window} back from {f:?}");
+        agent_screen_tests::e2e_println!("putting window {window} back from {f:?}");
         control.call(
             "debugMoveWindow",
             json!({ "pid": pid, "windowId": window, "x": start[0], "y": start[1] }),

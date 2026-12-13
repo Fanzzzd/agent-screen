@@ -10,7 +10,7 @@
 //! elements ignore accessibility presses, so the agent's clicks did
 //! nothing.
 //!
-//! Dia is your own browser, so the script skips unless E2E_DIA=1. It never
+//! Dia is your own browser, so the script skips unless `E2E_DIA=1`. It never
 //! quits, moves, focuses or navigates a window of yours. It serves two
 //! pages from a loopback server and prints their address:
 //!
@@ -20,10 +20,10 @@
 //!   app, so you can keep your hands off; otherwise type there yourself for
 //!   the whole run. The page reports focus, blur and that keys arrive,
 //!   never what they are, and whether the box ever holds the agent's text.
-//! - `/agent`: launch_app opens it on the Agent Display, in the agents'
+//! - `/agent`: `launch_app` opens it on the Agent Display, in the agents'
 //!   instance. It logs its clicks, keys, focus, field values and submits.
 //!
-//! launch_app starts the agents' Dia with no URL first, then opens /agent
+//! `launch_app` starts the agents' Dia with no URL first, then opens /agent
 //! in it through its pipe, and the test app runs with the shared fallback
 //! off: should Dia refuse a second instance, the test fails and nothing
 //! opens in your Dia. Then: a click on the agent's field focuses it, typed text lands in it,
@@ -35,7 +35,7 @@
 //!
 //!     E2E_DIA=1 AGENTSCREEN_INSTANCE=e2e cargo e2e diafocused
 //!
-//! E2E_BROWSER="Google Chrome" with E2E_CHROME=1 checks the same with your
+//! `E2E_BROWSER="Google` Chrome" with `E2E_CHROME=1` checks the same with your
 //! own Chrome in front, the case #222 reported: open /user in one of your
 //! Chrome windows instead.
 //!
@@ -90,7 +90,7 @@ type Log = Arc<Mutex<Vec<(String, String)>>>;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let b = browser();
@@ -116,14 +116,14 @@ fn main() -> ExitCode {
     let port = match serve(log.clone()) {
         Ok(port) => port,
         Err(e) => {
-            eprintln!("no loopback server: {e:#}");
+            agent_screen_tests::e2e_eprintln!("no loopback server: {e:#}");
             return ExitCode::FAILURE;
         }
     };
     let profile = agents_profile(b.bundle_id);
     run(|| {
         let user_url = format!("http://127.0.0.1:{port}/user");
-        println!(
+        agent_screen_tests::e2e_println!(
             "open {user_url} in one of your {app} windows, click its text box and keep {app} in front until the script ends",
             app = b.app
         );
@@ -150,7 +150,9 @@ fn main() -> ExitCode {
         // The agents' Dia goes before its display: a display that goes
         // first hands its windows to your screen.
         quit_profile(&profile);
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+        control
+            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+            .ok();
         stop_test_app();
         result
     })
@@ -177,10 +179,12 @@ fn browser_pids(process: &str) -> Vec<i32> {
 
 fn start_hidtype(bundle_id: &str) -> Option<std::process::Child> {
     if !Path::new(HIDTYPE).exists() {
-        println!("no {HIDTYPE}: type in your browser window yourself for the whole run");
+        agent_screen_tests::e2e_println!(
+            "no {HIDTYPE}: type in your browser window yourself for the whole run"
+        );
         return None;
     }
-    let _ = std::fs::remove_file(HIDTYPE_STOP);
+    std::fs::remove_file(HIDTYPE_STOP).ok();
     std::process::Command::new(HIDTYPE)
         .args(["600", bundle_id])
         .stdout(std::process::Stdio::piped())
@@ -192,9 +196,9 @@ fn stop_hidtype(child: Option<std::process::Child>) {
     let Some(child) = child else {
         return;
     };
-    let _ = std::fs::write(HIDTYPE_STOP, b"");
+    std::fs::write(HIDTYPE_STOP, b"").ok();
     if let Ok(output) = child.wait_with_output() {
-        println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+        agent_screen_tests::e2e_println!("{}", String::from_utf8_lossy(&output.stdout).trim());
     }
 }
 
@@ -256,7 +260,7 @@ fn serve(log: Log) -> Result<u16> {
         for stream in listener.incoming().flatten() {
             let log = log.clone();
             std::thread::spawn(move || {
-                let _ = answer(stream, &log);
+                answer(stream, &log).ok();
             });
         }
     });
@@ -286,7 +290,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
                     .unwrap_or_default()
             };
             log.lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((field("w"), field("e")));
             (String::new(), "text/plain")
         }
@@ -328,7 +332,7 @@ fn decode(s: &str) -> String {
 
 fn events(log: &Log, page: &str, from: usize) -> Vec<String> {
     log.lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .skip(from)
         .filter(|(p, _)| p == page)
@@ -337,7 +341,9 @@ fn events(log: &Log, page: &str, from: usize) -> Vec<String> {
 }
 
 fn mark(log: &Log) -> usize {
-    log.lock().unwrap_or_else(|e| e.into_inner()).len()
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
 }
 
 fn seen_within(log: &Log, page: &str, from: usize, event: &str, ms: u64) -> bool {
@@ -377,7 +383,7 @@ fn wait_for_user(log: &Log, pid: i32) -> Result<()> {
             && front_pid() == Some(pid)
             && focused_window(pid) != 0
         {
-            println!("your Dia window is ready");
+            agent_screen_tests::e2e_println!("your Dia window is ready");
             return Ok(());
         }
         sleep_ms(500);

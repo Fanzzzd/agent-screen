@@ -1,4 +1,4 @@
-//! place_window offers a window of the user's in another AeroSpace
+//! `place_window` offers a window of the user's in another AeroSpace
 //! workspace, where AeroSpace keeps it on its closet display, and finds an
 //! app by its bundle id or .app path as well as by name (#133). An agent asked for the
 //! user's WeCom window and got `not_found`: it had named the app by its
@@ -28,11 +28,11 @@ const HIDDEN: &str = "e2e-closet";
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if sh_lenient("aerospace", &["list-workspaces", "--focused"]).is_empty() {
-        println!("skipped: AeroSpace isn't running");
+        agent_screen_tests::e2e_println!("skipped: AeroSpace isn't running");
         return ExitCode::SUCCESS;
     }
     run(|| {
@@ -76,6 +76,7 @@ fn workspace_of(window: u64) -> Option<String> {
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test() -> Result<()> {
     agent_screen_tests::countdown();
     sign_step("Field opens and goes to a hidden workspace / Field 打开后移到隐藏工作区");
@@ -137,7 +138,9 @@ fn test() -> Result<()> {
     // display; stock AeroSpace tucks them into a corner of a screen.
     let closet = sh_lenient(tool("onscreen")?, &["closet"]);
     if closet.is_empty() {
-        println!("     no closet display: this AeroSpace hides windows in a screen corner");
+        agent_screen_tests::e2e_println!(
+            "     no closet display: this AeroSpace hides windows in a screen corner"
+        );
     } else {
         let field: Vec<&str> = closet.lines().filter(|l| l.contains("\"Field\"")).collect();
         check(
@@ -170,7 +173,7 @@ fn test() -> Result<()> {
         json!({ "display_id": id, "app": "app.agentscreen.e2e.field" }),
     )?;
     let answered = answer.join().expect("answer thread");
-    println!("     answer: {answered:?}");
+    agent_screen_tests::e2e_println!("     answer: {answered:?}");
     check(
         "the app's bundle id finds its window in another workspace, and the user is asked",
         refused.is_error && refused.text().contains("declined"),
@@ -184,7 +187,7 @@ fn test() -> Result<()> {
         json!({ "display_id": id, "app": path.to_string_lossy() }),
     )?;
     let answered = answer.join().expect("answer thread");
-    println!("     answer: {answered:?}");
+    agent_screen_tests::e2e_println!("     answer: {answered:?}");
     check(
         "the app's .app path finds its window too",
         by_path.is_error && by_path.text().contains("declined"),
@@ -203,7 +206,7 @@ fn test() -> Result<()> {
         json!({ "display_id": id, "window_id": window }),
     )?;
     let answered = answer.join().expect("answer thread");
-    println!("     answer: {answered:?}");
+    agent_screen_tests::e2e_println!("     answer: {answered:?}");
     check(
         "a window in another workspace comes over when the user hands it over",
         !placed.is_error,

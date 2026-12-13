@@ -1,25 +1,25 @@
 //! Accessibility presses in real Dia, shared with the user (#222). It
-//! measures whether AXEnhancedUserInterface makes Dia's page elements list
-//! AXPress, and checks that act_on_element press reaches the page either
+//! measures whether `AXEnhancedUserInterface` makes Dia's page elements list
+//! `AXPress`, and checks that `act_on_element` press reaches the page either
 //! way. Dia 1.58 answers kAXErrorNotImplemented to the attribute and keeps
-//! it false, so its elements list no AXPress and a press is a posted click.
+//! it false, so its elements list no `AXPress` and a press is a posted click.
 //!
-//! Dia is your own browser, so the script skips unless E2E_DIA=1. It never
+//! Dia is your own browser, so the script skips unless `E2E_DIA=1`. It never
 //! closes, moves or navigates a window of yours, and you don't need to
 //! touch the Mac. With your app in front (Finder when you start it from
 //! Dia), it opens its page in a new Dia window on the Agent Display with
 //! `launch_app` and reads the actions each page element lists. Then it
-//! sets AXEnhancedUserInterface for Dia (debugEnhancedUi), reads them
+//! sets `AXEnhancedUserInterface` for Dia (debugEnhancedUi), reads them
 //! again and prints both. `act_on_element press` on a button, a link and a
 //! div with role=button must fire the page's click handler, through
-//! accessibility where the element lists AXPress and as a posted click
+//! accessibility where the element lists `AXPress` and as a posted click
 //! where not. If Dia has a window of yours, the script brings Dia forward
 //! twice, a few seconds each, without raising a window, so that window has
 //! focus: a click on the button must go in through accessibility where
-//! AXPress is listed, or wait in the Input Queue (withdrawn) where not,
+//! `AXPress` is listed, or wait in the Input Queue (withdrawn) where not,
 //! while your window keeps focus and the front app stays Dia (sampled
 //! every 10 ms); then a click on the text field and `type "abc"` print
-//! whether Dia's fields take text through AXValue. It prints one
+//! whether Dia's fields take text through `AXValue`. It prints one
 //! `place_window` of its own window and Dia's CPU time over 10 s with the
 //! attribute set and unset, and checks your Dia windows' frames and
 //! AeroSpace's focused workspace. At the end it puts back the attribute's
@@ -37,8 +37,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, Value, check, cut, fronts_during, instance, json, probe, run, sh_lenient, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, Value, check, cut, fronts_during, instance, json, probe, round_i64, run, sh_lenient,
+    skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 
@@ -79,7 +79,7 @@ const PRESSED: [(&str, &str); 3] = [
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if std::env::var("E2E_DIA").as_deref() != Ok("1") {
@@ -92,7 +92,7 @@ fn main() -> ExitCode {
     let port = match serve(log.clone()) {
         Ok(port) => port,
         Err(e) => {
-            eprintln!("no loopback server: {e:#}");
+            agent_screen_tests::e2e_eprintln!("no loopback server: {e:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -108,9 +108,10 @@ fn main() -> ExitCode {
         let control = Control::connect()?;
         let found = enhanced(&control, dia, None, None)?;
         let was = found["enhanced"].as_bool();
-        println!(
+        agent_screen_tests::e2e_println!(
             "     Dia {dia}: AXManualAccessibility {}, AXEnhancedUserInterface {}",
-            found["manual"], found["enhanced"]
+            found["manual"],
+            found["enhanced"]
         );
         control.call("debugFrontWait", json!({ "ms": 1500 }))?;
         let made = control.call(
@@ -130,7 +131,7 @@ fn main() -> ExitCode {
             format!("found {was:?}, now {now:?}"),
         );
         if front_pid() != Some(original) {
-            let _ = probe(&["activate", &original.to_string()]);
+            probe(&["activate", &original.to_string()]).ok();
             sleep_ms(500);
         }
         if let Some(window) = opened {
@@ -142,8 +143,10 @@ fn main() -> ExitCode {
                 said.trim(),
             );
         }
-        let _ = control.call("debugFrontWait", json!({ "ms": 0 }));
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+        control.call("debugFrontWait", json!({ "ms": 0 })).ok();
+        control
+            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+            .ok();
         stop_test_app();
         check(
             "the app you were in is in front again",
@@ -160,6 +163,7 @@ fn main() -> ExitCode {
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(
     control: &Control,
     id: &Value,
@@ -201,27 +205,28 @@ fn test(
     };
     let tree0 = tree(control, id, window)?;
     let lines: Vec<&str> = tree0.lines().filter(|l| l.contains("\"press ")).collect();
-    println!("     the page's elements: {lines:?}");
+    agent_screen_tests::e2e_println!("     the page's elements: {lines:?}");
 
     // Step 4: what Dia lists with AXManualAccessibility alone.
     let base = enhanced(control, dia, None, Some(window))?;
     let base_actions = page_actions(&base);
-    println!("     actions before: {base_actions:?}");
+    agent_screen_tests::e2e_println!("     actions before: {base_actions:?}");
     let base_press = presses(&base_actions);
 
     // Step 5: AXEnhancedUserInterface on.
     let started = Instant::now();
     let on = enhanced(control, dia, Some(true), Some(window))?;
-    println!(
+    agent_screen_tests::e2e_println!(
         "     set on: answered {}, now {}",
-        on["answered"], on["enhanced"]
+        on["answered"],
+        on["enhanced"]
     );
     let mut on_actions = page_actions(&on);
     while presses(&on_actions) < 2 && started.elapsed() < Duration::from_secs(2) {
         sleep_ms(200);
         on_actions = page_actions(&enhanced(control, dia, None, Some(window))?);
     }
-    println!(
+    agent_screen_tests::e2e_println!(
         "     actions after {} ms: {on_actions:?}",
         started.elapsed().as_millis()
     );
@@ -232,7 +237,7 @@ fn test(
             .any(|(l, a)| l == label && a.iter().any(|a| a == "AXPress"))
     };
     let listed = lists("press button") && lists("press link");
-    println!(
+    agent_screen_tests::e2e_println!(
         "     Dia takes AXEnhancedUserInterface: {took}; the button and the link list AXPress with it: {listed} ({base_press} pressable before, {} after)",
         presses(&on_actions)
     );
@@ -265,7 +270,7 @@ fn test(
         } else {
             "posted click"
         };
-        println!("     press {label}: {route}, page {page:?}");
+        agent_screen_tests::e2e_println!("     press {label}: {route}, page {page:?}");
         fired.push((label, route, clicked, route == expected));
     }
     let press_fires = fired.len() == PRESSED.len()
@@ -285,7 +290,7 @@ fn test(
     let mut beside = false;
     if user_window == window {
         leave_dia(yours);
-        println!(
+        agent_screen_tests::e2e_println!(
             "     steps 7 and 4.3 skipped: Dia focused the script's window, so it has no window of yours to work beside (your Dia windows on screen: {})",
             yours_before.len()
         );
@@ -300,14 +305,17 @@ fn test(
                 "click",
                 json!({ "sessionKey": KEY, "displayId": id, "x": button.0, "y": button.1 }),
             );
-            let _ = watch.join();
+            watch.join().ok();
             reply
         })?;
         let page = since(log, from);
-        let focus = focus.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let focus = focus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         leave_dia(yours);
         withdraw(control, id, &clicked);
-        println!(
+        agent_screen_tests::e2e_println!(
             "     click beside your window: {}",
             cut(&said(&clicked), 400)
         );
@@ -362,14 +370,14 @@ fn test(
         let page = since(log, from);
         withdraw(control, id, &picked);
         withdraw(control, id, &typed);
-        println!(
+        agent_screen_tests::e2e_println!(
             "     field click: {} | type: {} | page {page:?}",
             cut(&said(&picked), 300),
             cut(&said(&typed), 300)
         );
         let through_value = typed.as_ref().is_ok_and(|v| v["route"] == "accessibility")
             && page.iter().any(|e| e == "input f abc");
-        println!(
+        agent_screen_tests::e2e_println!(
             "     4.3: type in Dia's field beside your window {}",
             if through_value {
                 "went in through AXValue"
@@ -389,21 +397,23 @@ fn test(
                 "x": 40, "y": 40, "width": 900, "height": 640 }),
     );
     let place_ms = placed_at.elapsed().as_millis();
-    println!(
+    agent_screen_tests::e2e_println!(
         "     place_window with it set: {place_ms} ms, {}",
         cut(&said(&placed), 200)
     );
     let cpu_on = cpu_seconds(Duration::from_secs(10));
     enhanced(control, dia, Some(false), None)?;
     let cpu_off = cpu_seconds(Duration::from_secs(10));
-    println!("     Dia CPU over 10 s: set {cpu_on:.2} s, unset {cpu_off:.2} s");
+    agent_screen_tests::e2e_println!(
+        "     Dia CPU over 10 s: set {cpu_on:.2} s, unset {cpu_off:.2} s"
+    );
     let after: Vec<_> = frames(dia).into_iter().filter(|f| f.0 != window).collect();
     check(
         "your Dia windows' frames are unchanged",
         after == yours_before,
         format!("before {yours_before:?}, after {after:?}"),
     );
-    println!(
+    agent_screen_tests::e2e_println!(
         "     Phase C probe (AXPress listed, press fires, click beside your window): {}",
         match (listed, beside) {
             (false, _) => "FAIL, Dia lists no AXPress",
@@ -417,10 +427,12 @@ fn test(
 /// Withdraw the input request a reply names, if any.
 fn withdraw(control: &Control, id: &Value, reply: &Result<Value>) {
     if let Some(n) = request_number(reply) {
-        let _ = control.call(
-            "inputQueue",
-            json!({ "sessionKey": KEY, "displayId": id, "action": "withdraw", "requestId": n }),
-        );
+        control
+            .call(
+                "inputQueue",
+                json!({ "sessionKey": KEY, "displayId": id, "action": "withdraw", "requestId": n }),
+            )
+            .ok();
     }
 }
 
@@ -498,7 +510,7 @@ fn bring_dia(dia: i32) -> Result<u64> {
 }
 
 fn leave_dia(yours: i32) {
-    let _ = probe(&["activate", &yours.to_string()]);
+    probe(&["activate", &yours.to_string()]).ok();
     sleep_ms(500);
 }
 
@@ -512,7 +524,9 @@ fn sample_focus(
         let started = Instant::now();
         while started.elapsed() < span {
             let w = focused_window(dia);
-            into.lock().unwrap_or_else(|e| e.into_inner()).push(w);
+            into.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(w);
             sleep_ms(10);
         }
     })
@@ -604,7 +618,7 @@ fn frames(pid: i32) -> Vec<(u64, i64, i64, i64, i64)> {
     let mut frames: Vec<_> = window_records(pid)
         .iter()
         .filter_map(|w| {
-            let n = |k: &str| w[k].as_f64().map(|v| v.round() as i64);
+            let n = |k: &str| w[k].as_f64().map(round_i64);
             Some((
                 w["id"].as_u64()?,
                 n("x")?,
@@ -642,7 +656,7 @@ fn element(tree: &str, label: &str) -> Result<(String, (i64, i64))> {
     Ok((line.to_string(), (x.trim().parse()?, y.trim().parse()?)))
 }
 
-/// The number get_window_state gives the element labelled `label`.
+/// The number `get_window_state` gives the element labelled `label`.
 fn number(tree: &str, label: &str) -> Result<u64> {
     let (line, _) = element(tree, label)?;
     line.trim_start()
@@ -674,11 +688,15 @@ fn said(reply: &Result<Value>) -> String {
 }
 
 fn mark(log: &Log) -> usize {
-    log.lock().unwrap_or_else(|e| e.into_inner()).len()
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
 }
 
 fn since(log: &Log, from: usize) -> Vec<String> {
-    log.lock().unwrap_or_else(|e| e.into_inner())[from..].to_vec()
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[from..]
+        .to_vec()
 }
 
 /// Wait up to `ms` for the page to report `event` after `from`.
@@ -703,7 +721,7 @@ fn serve(log: Log) -> Result<u16> {
         for stream in listener.incoming().flatten() {
             let log = log.clone();
             std::thread::spawn(move || {
-                let _ = answer(stream, &log);
+                answer(stream, &log).ok();
             });
         }
     });
@@ -724,7 +742,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
         Some(("/log", query)) => {
             let event = query.strip_prefix("e=").unwrap_or_default();
             log.lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(decode(event));
             String::new()
         }

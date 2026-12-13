@@ -48,12 +48,12 @@ pub fn sh_lenient(command: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> String
         .unwrap_or_default()
 }
 
-/// Run an AppleScript; its output, empty when it fails.
+/// Run an `AppleScript`; its output, empty when it fails.
 pub fn osa(script: &str) -> String {
     sh_lenient("/usr/bin/osascript", &["-e", script])
 }
 
-/// Run an AppleScript; fail when it fails.
+/// Run an `AppleScript`; fail when it fails.
 pub fn try_osa(script: &str) -> Result<String> {
     sh("/usr/bin/osascript", &["-e", script])
 }
@@ -72,7 +72,7 @@ pub fn quit_discarding(name: &str) -> bool {
     .is_ok()
 }
 
-/// The text of TextEdit's front document, whole: windowState cuts long
+/// The text of `TextEdit`'s front document, whole: windowState cuts long
 /// values short.
 pub fn document_text() -> String {
     osa("tell application \"TextEdit\" to get text of front document")

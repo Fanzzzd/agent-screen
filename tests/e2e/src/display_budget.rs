@@ -1,8 +1,9 @@
 use anyhow::{Result, bail};
+use std::fmt::Write as _;
 use std::path::Path;
 
 /// Test displays made in the last hour, across every script and agent on
-/// this Mac, when E2E_DISPLAYS_PER_HOUR sets a limit; none by default.
+/// this Mac, when `E2E_DISPLAYS_PER_HOUR` sets a limit; none by default.
 /// Each new display makes WindowServer and ColorSync reconfigure, and about
 /// 60 in 11 minutes froze the Mac on 2026-10-20.
 fn displays_per_hour() -> usize {
@@ -34,10 +35,9 @@ pub fn spend_display() -> Result<()> {
         );
     }
     times.push(now);
-    use std::fmt::Write as _;
     let mut text = String::new();
     for t in &times {
-        let _ = writeln!(text, "{t}");
+        writeln!(text, "{t}").ok();
     }
     std::fs::write(ledger, text)?;
     Ok(())

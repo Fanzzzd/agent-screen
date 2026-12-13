@@ -8,7 +8,7 @@
 //!
 //! Only clients with a command that lists one server's tools without a
 //! model run here. Codex's `codex mcp list` reads the config and connects
-//! to nothing. OpenCode's `opencode mcp list` also starts every server in
+//! to nothing. `OpenCode`'s `opencode mcp list` also starts every server in
 //! the user's own config, and Claude Code's `claude mcp list` checks them
 //! all, so neither runs here.
 //!
@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -47,13 +47,13 @@ fn binary() -> String {
 /// A client's command line, found on PATH or in its usual install place.
 fn find(name: &str) -> Option<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut places: Vec<PathBuf> = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
+    let path = std::env::var("PATH").unwrap_or_default();
+    path.split(':')
         .map(|dir| Path::new(dir).join(name))
-        .collect();
-    places.push(Path::new(&home).join(".local/bin").join(name));
-    places.into_iter().find(|p| p.is_file())
+        .chain(std::iter::once(
+            Path::new(&home).join(".local/bin").join(name),
+        ))
+        .find(|p| p.is_file())
 }
 
 /// A fresh project folder for one client, a git repository outside this
@@ -62,7 +62,7 @@ fn project(client: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir()
         .join(format!("agent-screen-mcpclients-{}", std::process::id()))
         .join(client);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir)?;
     Command::new("/usr/bin/git")
         .args(["init", "-q"])
@@ -87,8 +87,8 @@ fn output(mut command: Command, dir: &Path, seconds: u64) -> Result<String> {
             break;
         }
         if start.elapsed() > Duration::from_secs(seconds) {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill().ok();
+            child.wait().ok();
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -121,7 +121,7 @@ fn test() -> Result<()> {
         };
         // A project's server loads only once approved.
         let approved = output(cli(&["mcp", "enable", SERVER]), &dir, 60)?;
-        println!("     {}", approved.trim());
+        agent_screen_tests::e2e_println!("     {}", approved.trim());
         let text = output(cli(&["mcp", "list-tools", SERVER]), &dir, 60)?;
         check(
             "Cursor's CLI lists create_display",
@@ -130,12 +130,13 @@ fn test() -> Result<()> {
         );
         ran += 1;
     } else {
-        println!("     Cursor's CLI (cursor-agent) is not installed");
+        agent_screen_tests::e2e_println!("     Cursor's CLI (cursor-agent) is not installed");
     }
 
-    let _ = std::fs::remove_dir_all(
+    std::fs::remove_dir_all(
         std::env::temp_dir().join(format!("agent-screen-mcpclients-{}", std::process::id())),
-    );
+    )
+    .ok();
     check("at least one real client was installed", ran > 0, "")
         .then_some(())
         .context("no client to run")?;

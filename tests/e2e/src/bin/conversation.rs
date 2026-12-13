@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("set AGENTSCREEN_INSTANCE");
+        agent_screen_tests::e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -27,13 +27,16 @@ fn main() -> ExitCode {
             .display_id()
             .context("create_display gave no display_id")?;
         let result = test(&client, &other, display_id);
-        let _ = client.call("end_display", json!({"display_id": display_id}));
+        client
+            .call("end_display", json!({"display_id": display_id}))
+            .ok();
         client.close();
         other.close();
         result
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(client: &McpClient, other: &McpClient, display_id: u64) -> Result<()> {
     let status = || {
         client.call(

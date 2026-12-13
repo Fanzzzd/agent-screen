@@ -35,7 +35,7 @@ pub fn serve(log: Log) -> Result<u16> {
         for stream in listener.incoming().flatten() {
             let log = log.clone();
             std::thread::spawn(move || {
-                let _ = answer(stream, &log);
+                answer(stream, &log).ok();
             });
         }
     });
@@ -61,7 +61,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
     if let Some(n) = path.strip_prefix("/link?n=") {
         let reached = if agents_cookie { "agents" } else { "user" };
         log.lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!("link {n} {reached}"));
     }
     let cookie = if path.starts_with("/agent") {
@@ -73,7 +73,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
         Some(("/log", query)) => {
             let event = query.strip_prefix("e=").unwrap_or_default();
             log.lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(decode(event));
             ""
         }
@@ -105,16 +105,18 @@ fn decode(s: &str) -> String {
     out
 }
 
-pub fn mark(log: &Log) -> usize {
-    log.lock().unwrap_or_else(|e| e.into_inner()).len()
+pub(crate) fn mark(log: &Log) -> usize {
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
 }
 
-pub fn seen_within(log: &Log, from: usize, event: &str, ms: u64) -> bool {
+pub(crate) fn seen_within(log: &Log, from: usize, event: &str, ms: u64) -> bool {
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(ms) {
         if log
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .skip(from)
             .any(|e| e == event)
@@ -126,9 +128,9 @@ pub fn seen_within(log: &Log, from: usize, event: &str, ms: u64) -> bool {
     false
 }
 
-pub fn since(log: &Log, from: usize) -> Vec<String> {
+pub(crate) fn since(log: &Log, from: usize) -> Vec<String> {
     log.lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .skip(from)
         .cloned()

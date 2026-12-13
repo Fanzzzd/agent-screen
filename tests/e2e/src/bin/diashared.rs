@@ -6,7 +6,7 @@
 //! same routes on an owned Electron fixture; this is the acceptance run in
 //! the browser the issue names.
 //!
-//! Dia is your own browser, so the script skips unless E2E_DIA=1, and it
+//! Dia is your own browser, so the script skips unless `E2E_DIA=1`, and it
 //! never quits, moves, focuses or navigates a window of yours. It serves
 //! two pages from a loopback server and prints their address:
 //!
@@ -57,7 +57,7 @@ type Log = Arc<Mutex<Vec<(String, String, Instant)>>>;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if std::env::var("E2E_DIA").as_deref() != Ok("1") {
@@ -72,13 +72,13 @@ fn main() -> ExitCode {
     let port = match serve(log.clone()) {
         Ok(port) => port,
         Err(e) => {
-            eprintln!("no loopback server: {e:#}");
+            agent_screen_tests::e2e_eprintln!("no loopback server: {e:#}");
             return ExitCode::FAILURE;
         }
     };
     run(|| {
         let user_url = format!("http://127.0.0.1:{port}/user");
-        println!(
+        agent_screen_tests::e2e_println!(
             "open {user_url} in one of your Dia windows, click its text box and keep typing there until the script ends"
         );
         sign_step(&format!("Dia: open {user_url} and keep typing"));
@@ -99,7 +99,9 @@ fn main() -> ExitCode {
         if let Some(window) = opened {
             close(pid, window);
         }
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+        control
+            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+            .ok();
         stop_test_app();
         result
     })
@@ -186,7 +188,7 @@ fn serve(log: Log) -> Result<u16> {
         for stream in listener.incoming().flatten() {
             let log = log.clone();
             std::thread::spawn(move || {
-                let _ = answer(stream, &log);
+                answer(stream, &log).ok();
             });
         }
     });
@@ -241,11 +243,9 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
 }
 
 fn note(log: &Log, page: &str, event: &str) {
-    log.lock().unwrap_or_else(|e| e.into_inner()).push((
-        page.to_string(),
-        event.to_string(),
-        Instant::now(),
-    ));
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((page.to_string(), event.to_string(), Instant::now()));
 }
 
 /// A query value, percent-decoded.
@@ -277,7 +277,7 @@ fn decode(s: &str) -> String {
 /// What `page` reported from entry `from` on.
 fn events(log: &Log, page: &str, from: usize) -> Vec<String> {
     log.lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .skip(from)
         .filter(|(p, _, _)| p == page)
@@ -286,7 +286,9 @@ fn events(log: &Log, page: &str, from: usize) -> Vec<String> {
 }
 
 fn mark(log: &Log) -> usize {
-    log.lock().unwrap_or_else(|e| e.into_inner()).len()
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
 }
 
 /// Wait up to `ms` for `page` to report `event` after `from`.
@@ -315,7 +317,7 @@ fn wait_for_user(log: &Log, pid: i32) -> Result<()> {
             && front_pid() == Some(pid)
             && focused_window(pid) != 0
         {
-            println!("your Dia window is ready");
+            agent_screen_tests::e2e_println!("your Dia window is ready");
             return Ok(());
         }
         sleep_ms(500);
@@ -407,7 +409,7 @@ fn unclear(reply: &Result<Value>) -> bool {
 
 fn note_unclear(what: &str, reply: &Result<Value>) {
     if unclear(reply) {
-        println!(
+        agent_screen_tests::e2e_println!(
             "note: Dia ignored the accessibility press on {what}, and the answer says it can't tell"
         );
     }
@@ -448,6 +450,7 @@ fn user_touched(log: &Log, from: usize) -> Vec<String> {
         .collect()
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(
     control: &Control,
     id: &Value,
@@ -518,7 +521,9 @@ fn test(
     // loading: every call hands focus back as it ends, so a hand-back only
     // after the call's own wait for the page would come after the image.
     let launch_events: Vec<(String, String, Instant)> = {
-        let all = log.lock().unwrap_or_else(|e| e.into_inner());
+        let all = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         all.iter().skip(launch_mark).cloned().collect()
     };
     let at = |page: &str, event: &str, after: usize| {
@@ -545,7 +550,7 @@ fn test(
         .filter(|(_, e, _)| e != "typing" && e != "key")
         .map(|(p, e, t)| format!("{} {p} {e}", ms(t)))
         .collect();
-    println!("launch_app answered at {replied} ms; pages: {timeline:?}");
+    agent_screen_tests::e2e_println!("launch_app answered at {replied} ms; pages: {timeline:?}");
     let key_window_ms = match (lost, regained) {
         (Some(l), Some(r)) => Some(ms(&launch_events[r].2) - ms(&launch_events[l].2)),
         _ => None,
@@ -574,16 +579,23 @@ fn test(
     // Your keys typed while the new window had Dia's key focus were held
     // and sent on to your window once it had its focus back.
     let held = control.call("debugKeyHold", json!({})).unwrap_or_default();
-    let held_downs = held["keyDowns"].as_u64().unwrap_or(0) as usize;
-    let until = launch_started + Duration::from_millis(replied as u64 + 500);
+    let held_downs = usize::try_from(held["keyDowns"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
+    let until = launch_started
+        + Duration::from_millis(
+            u64::try_from(replied)
+                .unwrap_or(u64::MAX)
+                .saturating_add(500),
+        );
     let reached = {
-        let all = log.lock().unwrap_or_else(|e| e.into_inner());
+        let all = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         all.iter()
             .skip(launch_mark)
             .filter(|(p, e, t)| p == "user" && e == "key" && *t <= until)
             .count()
     };
-    println!(
+    agent_screen_tests::e2e_println!(
         "your keys were held for {} ms: {held}",
         held["ms"].as_u64().unwrap_or(0)
     );
@@ -690,7 +702,7 @@ fn test(
         cut(&refusal, 400),
     );
 
-    let _ = click(query);
+    click(query).ok();
     let return_mark = mark(log);
     let returned = key("Return");
     sleep_ms(500);

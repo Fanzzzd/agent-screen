@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -55,7 +55,7 @@ fn test() -> Result<()> {
     let before_log = logged().len();
     let switched = sh_lenient(tool("mode")?, &[&id.to_string(), "800", "600"]);
     let dropped = mode(id)?;
-    println!("  switched to 800×600: {} (now {dropped})", switched.trim());
+    agent_screen_tests::e2e_println!("  switched to 800×600: {} (now {dropped})", switched.trim());
     // Agent Screen may switch it back before the first look above, and
     // notes it in the display log once done.
     let noted = || {

@@ -4,11 +4,11 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e load
 //!
-//! LOAD_DISPLAYS sets how many (12), LOAD_SECONDS how long each sample runs
+//! `LOAD_DISPLAYS` sets how many (12), `LOAD_SECONDS` how long each sample runs
 //! (20). Then every agent types and takes the screenshot after, all at
 //! once, while a plain AppKit app's main thread is timed: the stutter the
 //! user's apps see. Uses the Electron fixture when Chrome is the user's.
-//! AGENTSCREEN_DISPLAY_HZ and AGENTSCREEN_DISPLAY_SCALE pass through to
+//! `AGENTSCREEN_DISPLAY_HZ` and `AGENTSCREEN_DISPLAY_SCALE` pass through to
 //! the test build, to compare refresh rates and 1x with 2x. Skips when
 //! Chrome is running with windows; quits the copies it started.
 
@@ -16,8 +16,8 @@ use std::process::{Command, ExitCode};
 
 use agent_screen_tests::kill_ours;
 use agent_screen_tests::{
-    Control, fixture, json, out, quit_profile, run, running_headed, sh_lenient, skip, sleep_ms,
-    start_test_app, stop_test_app, tool,
+    Control, count_usize, f64_from_usize, fixture, json, out, quit_profile, run, running_headed,
+    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 
@@ -79,7 +79,7 @@ fn sample(label: &str, seconds: u64) -> Result<()> {
     let output = Command::new("/bin/sh").args(["-c", &script]).output()?;
     let lag: serde_json::Value =
         serde_json::from_str(lagging.join().unwrap_or_default().trim()).unwrap_or_default();
-    println!(
+    agent_screen_tests::e2e_println!(
         "{label}: {}; other app late: max {} ms, {} times over 50 ms, {} ms in all",
         String::from_utf8_lossy(&output.stdout).trim(),
         lag["max"],
@@ -89,6 +89,7 @@ fn sample(label: &str, seconds: u64) -> Result<()> {
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Result<()> {
     sample("no displays", seconds)?;
     let page = format!("file://{}", fixture("web/signup.html").display());
@@ -102,23 +103,22 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
             json!({ "sessionKey": key, "client": "load", "title": format!("Load {n}"), "width": 1100, "height": 700 }),
         )?;
         let id = display["displayId"].as_u64().context("display id")?;
-        let launched = match electron {
-            Some(electron) => control.call(
+        let launched = if let Some(electron) = electron {
+            control.call(
                 "launchApp",
                 json!({ "sessionKey": key, "displayId": id, "app": electron.to_str(),
-                        "arguments": [fixture("electron").to_str()] }),
-            )?,
-            None => {
-                let profile = out().join(format!("load-{n}-profile"));
-                let _ = std::fs::remove_dir_all(&profile);
-                control.call(
-                    "launchApp",
-                    json!({ "sessionKey": key, "displayId": id, "app": "Google Chrome", "arguments": [
-                        format!("--user-data-dir={}", profile.display()),
-                        "--no-first-run", "--no-default-browser-check", "--new-window", page,
-                    ] }),
-                )?
-            }
+                    "arguments": [fixture("electron").to_str()] }),
+            )?
+        } else {
+            let profile = out().join(format!("load-{n}-profile"));
+            std::fs::remove_dir_all(&profile).ok();
+            control.call(
+                "launchApp",
+                json!({ "sessionKey": key, "displayId": id, "app": "Google Chrome", "arguments": [
+                    format!("--user-data-dir={}", profile.display()),
+                    "--no-first-run", "--no-default-browser-check", "--new-window", page,
+                ] }),
+            )?
         };
         // The page's text field: the sign-up form's in Chrome, the
         // harness's, near the bottom left, in Electron.
@@ -136,10 +136,12 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
     // A focused field, so each page blinks its caret as an agent's would.
     sleep_ms(3000);
     for ((control, key, id), (x, y)) in agents.iter().zip(&fields) {
-        let _ = control.call(
-            "click",
-            json!({ "sessionKey": key, "displayId": id, "x": x, "y": y }),
-        );
+        control
+            .call(
+                "click",
+                json!({ "sessionKey": key, "displayId": id, "x": x, "y": y }),
+            )
+            .ok();
     }
     sleep_ms(3000);
     sample(&format!("{count} displays, idle pages"), seconds)?;
@@ -158,7 +160,7 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
             )?;
             times.push(started.elapsed().as_millis());
         }
-        println!("windowState {label}: {times:?} ms");
+        agent_screen_tests::e2e_println!("windowState {label}: {times:?} ms");
         Ok(())
     };
     time_state("with no recording")?;
@@ -168,7 +170,9 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
     sleep_ms(2000);
     time_state("while every display records")?;
     for (control, key, id) in &agents {
-        let _ = control.call("recordStop", json!({ "sessionKey": key, "displayId": id }));
+        control
+            .call("recordStop", json!({ "sessionKey": key, "displayId": id }))
+            .ok();
     }
     // Every agent at work at once: a key, then the screenshot once its
     // display is still, over and over.
@@ -208,11 +212,11 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
     steps.sort_unstable();
     let at = |q: f64| {
         steps
-            .get(((steps.len() as f64 * q) as usize).min(steps.len().saturating_sub(1)))
+            .get(count_usize(f64_from_usize(steps.len()) * q).min(steps.len().saturating_sub(1)))
             .copied()
             .unwrap_or(0)
     };
-    println!(
+    agent_screen_tests::e2e_println!(
         "agent steps while all work: {} steps, median {} ms, p90 {} ms, max {} ms",
         steps.len(),
         at(0.5),

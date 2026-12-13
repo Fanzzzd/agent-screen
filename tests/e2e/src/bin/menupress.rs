@@ -1,4 +1,4 @@
-//! act_on_element press on an Electron app's menu item (issue #39). The
+//! `act_on_element` press on an Electron app's menu item (issue #39). The
 //! fixture's Go > Previous view has no shortcut and writes
 //! `event.triggeredByAccelerator` from its click handler. AppKit runs an
 //! accessibility press with no current event, and Electron reads anything
@@ -15,9 +15,9 @@
 //! pointer and your front app come back. Declined, nothing is chosen.
 //! File > Open Recent > notes.txt, one submenu down, allowed, is chosen
 //! the same way: the loan crosses into the submenu and clicks the item.
-//! With real_input false, the press goes through accessibility again.
+//! With `real_input` false, the press goes through accessibility again.
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e menupress
 //!
@@ -55,6 +55,8 @@ unsafe extern "C" {
 }
 
 fn cursor() -> Point {
+    // SAFETY: `CGEventCreate` with a null source returns an event we own (or null,
+    // which `CGEventGetLocation` reads as the origin); we release it once, after reading.
     unsafe {
         let event = CGEventCreate(std::ptr::null());
         let at = CGEventGetLocation(event);
@@ -63,9 +65,12 @@ fn cursor() -> Point {
     }
 }
 
+const PREVIOUS: (&str, &str) = ("Go", "Previous view");
+const RECENT: (&str, &str) = ("File", "notes.txt");
+
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -85,9 +90,10 @@ fn main() -> ExitCode {
         let result = test(&electron, &mut pid);
         // Only the instance this script started: another script's may run.
         if let Some(pid) = pid {
-            let _ = std::process::Command::new("/bin/kill")
+            std::process::Command::new("/bin/kill")
                 .arg(pid.to_string())
-                .status();
+                .status()
+                .ok();
         }
         stop_test_app();
         result
@@ -135,21 +141,26 @@ fn new_lines(log: &std::path::Path, before: usize, quiet: u64) -> Vec<String> {
 fn test(electron: &std::path::Path, pid: &mut Option<i64>) -> Result<()> {
     let control = Control::connect()?;
     let log = out().join("menupress.log");
-    let _ = std::fs::remove_file(&log);
+    std::fs::remove_file(&log).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Menu press", "width": 1100, "height": 700 }),
     )?;
     let id = display["displayId"].clone();
     let result = cases(&control, electron, &id, &log, pid);
-    let _ = control.call(
-        "inputQueue",
-        json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-    );
-    let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+    control
+        .call(
+            "inputQueue",
+            json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+        )
+        .ok();
+    control
+        .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
     result
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn cases(
     control: &Control,
     electron: &std::path::Path,
@@ -211,8 +222,6 @@ fn cases(
             &format!(r#"menuitem "{name}""#),
         )
     };
-    const PREVIOUS: (&str, &str) = ("Go", "Previous view");
-    const RECENT: (&str, &str) = ("File", "notes.txt");
     let press = |real_input: Option<bool>| -> Result<Result<Value>> {
         let element = item(PREVIOUS)?;
         let mut params = at(json!({ "element": element, "action": "press" }));
@@ -235,7 +244,7 @@ fn cases(
             json!({ "sessionKey": KEY, "surface": surface, "displayId": id }),
         )?;
         let reply = call.wait();
-        println!("asked: {asked}");
+        agent_screen_tests::e2e_println!("asked: {asked}");
         Ok(reply)
     };
 
@@ -257,8 +266,7 @@ fn cases(
     );
     check(
         "a press in the background asks for nothing",
-        queued["requests"].as_array().is_some_and(|r| r.is_empty())
-            && queued["grantActive"] == false,
+        queued["requests"].as_array().is_some_and(Vec::is_empty) && queued["grantActive"] == false,
         queued.to_string(),
     );
 

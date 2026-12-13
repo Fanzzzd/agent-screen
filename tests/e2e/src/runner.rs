@@ -9,20 +9,20 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 /// Write one formatted line to stdout for E2E harness output without tripping
 /// workspace-wide `clippy::print_stdout`.
 pub fn write_stdout_line(args: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stdout(), "{args}").ok();
+    writeln!(std::io::stdout(), "{args}").ok();
 }
 
 /// Write formatted text (no trailing newline) to stdout for E2E harness output.
 pub fn write_stdout(args: std::fmt::Arguments<'_>) {
     let mut out = std::io::stdout();
-    let _ = out.write_fmt(args).ok();
-    let _ = out.flush().ok();
+    out.write_fmt(args).ok();
+    out.flush().ok();
 }
 
 /// Write one formatted line to stderr for E2E harness output without tripping
 /// workspace-wide `clippy::print_stderr`.
 pub fn write_stderr_line(args: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "{args}").ok();
+    writeln!(std::io::stderr(), "{args}").ok();
 }
 
 /// Print a line to stdout from an E2E harness binary.
@@ -62,7 +62,7 @@ pub(super) static FIRST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::M
 fn note_failure(label: &str) {
     FIRST_FAILURE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert_with(|| label.to_string());
 }
 
@@ -70,9 +70,9 @@ pub fn check(label: &str, ok: bool, detail: impl AsRef<str>) -> bool {
     let detail = detail.as_ref();
     let tag = if ok { "ok  " } else { "FAIL" };
     if detail.is_empty() {
-        println!("{tag} {label}");
+        e2e_println!("{tag} {label}");
     } else {
-        println!("{tag} {label}: {detail}");
+        e2e_println!("{tag} {label}: {detail}");
     }
     sign_step(&format!("{} {label}", if ok { "✓" } else { "✗" }));
     if ok {
@@ -101,12 +101,20 @@ pub fn voided(count: isize) {
 /// Stop here without failing, unless the test showed a window on the
 /// user's screen first.
 pub fn skip(reason: &str) -> ! {
-    println!("skip: {reason}");
+    e2e_println!("skip: {reason}");
     if !finish_sighting() {
         finish_sign(Outcome::Failed);
+        #[expect(
+            clippy::exit,
+            reason = "E2E skip terminates the script process immediately"
+        )]
         std::process::exit(1);
     }
     finish_sign(Outcome::Skipped(reason));
+    #[expect(
+        clippy::exit,
+        reason = "E2E skip terminates the script process immediately"
+    )]
     std::process::exit(0);
 }
 
@@ -130,7 +138,7 @@ pub fn hold_e2e_lock() -> Result<Option<std::fs::File>> {
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            eprintln!(
+            e2e_eprintln!(
                 "waiting for {E2E_LOCK}: another e2e run holds it. If this run is under lockf on that file already, set AGENTSCREEN_E2E_LOCKED=1"
             );
             file.lock().with_context(|| format!("lock {E2E_LOCK}"))?;
@@ -153,8 +161,10 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
     // the script's setup come first. A failed build fails the script when
     // it starts the app.
     open_sign();
-    if manifest::needs_app(&name) {
-        let _ = bundle_debug();
+    if manifest::needs_app(&name)
+        && let Err(e) = bundle_debug()
+    {
+        e2e_eprintln!("bundle_debug failed, the app start will report it: {e:#}");
     }
     // The Swift helpers and fixture apps too: built on first use, they
     // compiled after the countdown and kept a hands-off user waiting.
@@ -175,18 +185,21 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
         }
     }
     finish_sighting();
-    if let Some(at) = *YOU_ACTED.lock().unwrap_or_else(|e| e.into_inner()) {
-        println!(
+    if let Some(at) = *YOU_ACTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        e2e_println!(
             "note: you used the mouse or keyboard {at} s into the run; a failure may come from that"
         );
     }
     let n = failed();
     if n > 0 {
-        println!("{n} failed");
+        e2e_println!("{n} failed");
         finish_sign(Outcome::Failed);
         ExitCode::FAILURE
     } else {
-        println!("all passed");
+        e2e_println!("all passed");
         finish_sign(Outcome::Passed);
         ExitCode::SUCCESS
     }

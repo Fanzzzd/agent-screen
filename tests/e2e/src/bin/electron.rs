@@ -1,5 +1,5 @@
 //! An Electron window on an Agent Display, from `fixtures/electron`:
-//! launch_app starts a new instance with arguments (issue #14); a click and
+//! `launch_app` starts a new instance with arguments (issue #14); a click and
 //! a double click on HTML5-draggable rows act like real ones and leave the
 //! renderer alive (#18, #20); a drag from just outside the window's right
 //! edge resizes it from the first move on (#15); and the screenshot after
@@ -8,15 +8,15 @@
 //! than the display stays on it, and so does one its app grows past the
 //! display or moves to the main screen after it shows (#19).
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e electron
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, fixture, instance, json, kill_ours, out, probe, run,
-    skip, sleep_ms, start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, f64_from_i64, fixture, instance, json, kill_ours, out,
+    probe, run, skip, sleep_ms, start_test_app, stop_test_app, trunc_i64,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -24,7 +24,7 @@ use serde_json::Value;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -88,7 +88,7 @@ fn edge_in_shot(control: &Control, id: &Value, y: i64, name: &str) -> Result<i64
     std::fs::write(&path, data)?;
     let span = probe(&[
         "span",
-        path.to_str().unwrap(),
+        path.to_str().expect("e2e paths are valid UTF-8"),
         &y.to_string(),
         "0",
         "255",
@@ -272,11 +272,11 @@ fn clicks(
         window["width"].as_i64().context("width")?,
     );
     // Rows sit below the title bar, 54 pt apart, in screenshot pixels.
-    let scale = width as f64 / 640.0;
+    let scale = f64_from_i64(width) / 640.0;
     let row = |n: i64| {
         (
-            x + (60.0 * scale) as i64,
-            y + ((28.0 + 8.0 + 23.0 + (n - 1) as f64 * 54.0) * scale) as i64,
+            x + trunc_i64(60.0 * scale),
+            y + trunc_i64((28.0 + 8.0 + 23.0 + f64_from_i64(n - 1) * 54.0) * scale),
         )
     };
 
@@ -319,8 +319,8 @@ fn clicks(
     );
     // A text field 8 pt above the bottom of the 480 pt window.
     let (fx, fy) = (
-        x + (60.0 * scale) as i64,
-        y + ((480.0 - 8.0 - 15.0) * scale) as i64,
+        x + trunc_i64(60.0 * scale),
+        y + trunc_i64((480.0 - 8.0 - 15.0) * scale),
     );
     control.call("click", json!({ "displayId": id, "x": fx, "y": fy }))?;
     control.call("type", json!({ "displayId": id, "text": "hi there" }))?;
@@ -338,9 +338,9 @@ fn clicks(
     // screenshot waits for the change it makes.
     if !background {
         sleep_ms(6000);
-        let (lx, ly) = (x + ((640.0 - 8.0 - 60.0) * scale) as i64, fy);
+        let (lx, ly) = (x + trunc_i64((640.0 - 8.0 - 60.0) * scale), fy);
         control.call("click", json!({ "displayId": id, "x": lx, "y": ly }))?;
-        let red = red_in_shot(control, id, fy - (40.0 * scale) as i64)?;
+        let red = red_in_shot(control, id, fy - trunc_i64(40.0 * scale))?;
         check(
             "the screenshot after an action shows what the app drew a moment later",
             red,
@@ -364,7 +364,7 @@ fn red_in_shot(control: &Control, id: &Value, y: i64) -> Result<bool> {
     std::fs::write(&path, data)?;
     let span = probe(&[
         "span",
-        path.to_str().unwrap(),
+        path.to_str().expect("e2e paths are valid UTF-8"),
         &y.to_string(),
         "255",
         "0",
@@ -400,10 +400,12 @@ fn resize(control: &Control, id: &Value, window: &Value) -> Result<()> {
         let listed = now["x"].as_i64().unwrap_or(0) + now["width"].as_i64().unwrap_or(0);
         widths.push((to, listed, edge));
     }
-    let _ = control.call(
-        "mouseUp",
-        json!({ "displayId": id, "x": right - 160, "y": middle }),
-    );
+    control
+        .call(
+            "mouseUp",
+            json!({ "displayId": id, "x": right - 160, "y": middle }),
+        )
+        .ok();
     let first = widths[0];
     check(
         "the first move after the press resizes the window",

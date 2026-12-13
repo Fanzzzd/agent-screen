@@ -3,7 +3,7 @@
 //! `sharedbrowser` checks the same on an owned Electron fixture; this is
 //! the run in the browser the issue names.
 //!
-//! Dia is your own browser, so the script skips unless E2E_DIA=1. It never
+//! Dia is your own browser, so the script skips unless `E2E_DIA=1`. It never
 //! closes, moves or navigates a window of yours, and you don't need to
 //! touch the Mac. Started from Dia, it uses Finder as the app you leave
 //! Dia for, and gives Dia the front back at the end. It brings Dia to the
@@ -52,7 +52,7 @@ log('loaded');
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if std::env::var("E2E_DIA").as_deref() != Ok("1") {
@@ -65,7 +65,7 @@ fn main() -> ExitCode {
     let port = match serve(log.clone()) {
         Ok(port) => port,
         Err(e) => {
-            eprintln!("no loopback server: {e:#}");
+            agent_screen_tests::e2e_eprintln!("no loopback server: {e:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -91,7 +91,7 @@ fn main() -> ExitCode {
         // The app you were in back in front, then only the script's window
         // closes, on the display.
         if front_pid() != Some(original) {
-            let _ = probe(&["activate", &original.to_string()]);
+            probe(&["activate", &original.to_string()]).ok();
             sleep_ms(500);
         }
         if let Some(window) = opened {
@@ -103,7 +103,9 @@ fn main() -> ExitCode {
                 said.trim(),
             );
         }
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+        control
+            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+            .ok();
         stop_test_app();
         check(
             "the app you were in is in front again",
@@ -191,10 +193,10 @@ fn test(
     let (ran, fronts) = fronts_during(6, Some(&dia_text), || {
         let leave = std::thread::spawn(move || {
             sleep_ms(1000);
-            let _ = probe(&["activate", &yours.to_string()]);
+            probe(&["activate", &yours.to_string()]).ok();
         });
         let ran = key("x");
-        let _ = leave.join();
+        leave.join().ok();
         ran
     })?;
     let page = since(log, from);
@@ -304,11 +306,15 @@ fn said(reply: &Result<Value>) -> String {
 }
 
 fn mark(log: &Log) -> usize {
-    log.lock().unwrap_or_else(|e| e.into_inner()).len()
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
 }
 
 fn since(log: &Log, from: usize) -> Vec<String> {
-    log.lock().unwrap_or_else(|e| e.into_inner())[from..].to_vec()
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[from..]
+        .to_vec()
 }
 
 /// Wait up to `ms` for the page to report `event` after `from`.
@@ -333,7 +339,7 @@ fn serve(log: Log) -> Result<u16> {
         for stream in listener.incoming().flatten() {
             let log = log.clone();
             std::thread::spawn(move || {
-                let _ = answer(stream, &log);
+                answer(stream, &log).ok();
             });
         }
     });
@@ -354,7 +360,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
         Some(("/log", query)) => {
             let event = query.strip_prefix("e=").unwrap_or_default();
             log.lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(decode(event));
             String::new()
         }

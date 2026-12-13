@@ -23,11 +23,11 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if !out().join("Field.app").exists() {
-        eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+        agent_screen_tests::e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -75,7 +75,14 @@ fn test() -> Result<()> {
     );
     sh_lenient(
         "/usr/bin/open",
-        &["-g", "-n", out().join("Field.app").to_str().unwrap()],
+        &[
+            "-g",
+            "-n",
+            out()
+                .join("Field.app")
+                .to_str()
+                .expect("e2e paths are valid UTF-8"),
+        ],
     );
     let mut here = false;
     for _ in 0..60 {
@@ -112,7 +119,14 @@ fn test() -> Result<()> {
     );
     sh_lenient(
         "/usr/bin/open",
-        &["-g", "-n", out().join("Field.app").to_str().unwrap()],
+        &[
+            "-g",
+            "-n",
+            out()
+                .join("Field.app")
+                .to_str()
+                .expect("e2e paths are valid UTF-8"),
+        ],
     );
     let mut shown = Vec::new();
     for _ in 0..40 {

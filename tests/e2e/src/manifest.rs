@@ -29,89 +29,89 @@ pub enum Area {
 }
 
 impl Area {
-    pub const ALL: &[Area] = &[
-        Area::ViewerInput,
-        Area::InputMethod,
-        Area::AgentInput,
-        Area::InputQueue,
-        Area::Displays,
-        Area::Windows,
-        Area::WindowAccess,
-        Area::Takeover,
-        Area::Autonomy,
-        Area::Peek,
-        Area::Viewer,
-        Area::Elements,
-        Area::Browser,
-        Area::Screenshots,
-        Area::Phones,
-        Area::Recording,
-        Area::Settings,
-        Area::Release,
-        Area::Performance,
+    pub const ALL: &[Self] = &[
+        Self::ViewerInput,
+        Self::InputMethod,
+        Self::AgentInput,
+        Self::InputQueue,
+        Self::Displays,
+        Self::Windows,
+        Self::WindowAccess,
+        Self::Takeover,
+        Self::Autonomy,
+        Self::Peek,
+        Self::Viewer,
+        Self::Elements,
+        Self::Browser,
+        Self::Screenshots,
+        Self::Phones,
+        Self::Recording,
+        Self::Settings,
+        Self::Release,
+        Self::Performance,
     ];
 
     /// The name `--area` takes and the docs' headings use.
     pub fn name(self) -> &'static str {
         match self {
-            Area::ViewerInput => "viewer-input",
-            Area::InputMethod => "input-method",
-            Area::AgentInput => "agent-input",
-            Area::InputQueue => "input-queue",
-            Area::Displays => "displays",
-            Area::Windows => "windows",
-            Area::WindowAccess => "window-access",
-            Area::Takeover => "takeover",
-            Area::Autonomy => "autonomy",
-            Area::Peek => "peek",
-            Area::Viewer => "viewer",
-            Area::Elements => "elements",
-            Area::Browser => "browser",
-            Area::Screenshots => "screenshots",
-            Area::Phones => "phones",
-            Area::Recording => "recording",
-            Area::Settings => "settings",
-            Area::Release => "release",
-            Area::Performance => "performance",
+            Self::ViewerInput => "viewer-input",
+            Self::InputMethod => "input-method",
+            Self::AgentInput => "agent-input",
+            Self::InputQueue => "input-queue",
+            Self::Displays => "displays",
+            Self::Windows => "windows",
+            Self::WindowAccess => "window-access",
+            Self::Takeover => "takeover",
+            Self::Autonomy => "autonomy",
+            Self::Peek => "peek",
+            Self::Viewer => "viewer",
+            Self::Elements => "elements",
+            Self::Browser => "browser",
+            Self::Screenshots => "screenshots",
+            Self::Phones => "phones",
+            Self::Recording => "recording",
+            Self::Settings => "settings",
+            Self::Release => "release",
+            Self::Performance => "performance",
         }
     }
 
     pub fn about(self) -> &'static str {
         match self {
-            Area::ViewerInput => "the user's clicks, keys, drags and scrolls in the Viewer",
-            Area::InputMethod => {
+            Self::ViewerInput => "the user's clicks, keys, drags and scrolls in the Viewer",
+            Self::InputMethod => {
                 "composing with an input method in the Viewer, and the agent's Keyboard Borrow"
             }
-            Area::AgentInput => {
+            Self::AgentInput => {
                 "the agent's clicks, keys, typing and scrolls, sent in the background"
             }
-            Area::InputQueue => {
+            Self::InputQueue => {
                 "Input Requests, the Input Queue, Input Grants and Input Loans, which use the user's real pointer"
             }
-            Area::Displays => {
+            Self::Displays => {
                 "an Agent Display's life, from creation and parking to spares and review"
             }
-            Area::Windows => "Placement, launch_app, and whose a new window is",
-            Area::WindowAccess => "Window Requests, Handovers and Window Authorization",
-            Area::Takeover => "Takeover, Help Requests, Control Requests and conversation control",
-            Area::Autonomy => "Autonomy Modes, In Use, At Rest and Stop",
-            Area::Peek => "Peek and the menu bar icon",
-            Area::Viewer => "the Viewer's picture, header and Agent Pointer",
-            Area::Elements => "get_window_state and act_on_element on menus, selects and controls",
-            Area::Browser => "web pages in Chrome, Safari and Electron, and the DevTools pipe",
-            Area::Screenshots => "the agent's screenshots",
-            Area::Phones => {
+            Self::Windows => "Placement, launch_app, and whose a new window is",
+            Self::WindowAccess => "Window Requests, Handovers and Window Authorization",
+            Self::Takeover => "Takeover, Help Requests, Control Requests and conversation control",
+            Self::Autonomy => "Autonomy Modes, In Use, At Rest and Stop",
+            Self::Peek => "Peek and the menu bar icon",
+            Self::Viewer => "the Viewer's picture, header and Agent Pointer",
+            Self::Elements => "get_window_state and act_on_element on menus, selects and controls",
+            Self::Browser => "web pages in Chrome, Safari and Electron, and the DevTools pipe",
+            Self::Screenshots => "the agent's screenshots",
+            Self::Phones => {
                 "connected Phone Screens through use_display, their tiles, Viewer and Takeover"
             }
-            Area::Recording => "a Recording's video, sound and timeline",
-            Area::Settings => "the Settings window and permission setup",
-            Area::Release => "self-update and the release bundle",
-            Area::Performance => "what displays, launches and input cost, in numbers",
+            Self::Recording => "a Recording's video, sound and timeline",
+            Self::Settings => "the Settings window and permission setup",
+            Self::Release => "self-update and the release bundle",
+            Self::Performance => "what displays, launches and input cost, in numbers",
         }
     }
 
-    pub fn named(name: &str) -> Option<Area> {
-        Area::ALL.iter().copied().find(|a| a.name() == name)
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|a| a.name() == name)
     }
 }
 
@@ -130,9 +130,9 @@ pub enum Tier {
 impl Tier {
     pub fn name(self) -> &'static str {
         match self {
-            Tier::Core => "core",
-            Tier::Full => "full",
-            Tier::Manual => "manual",
+            Self::Core => "core",
+            Self::Full => "full",
+            Self::Manual => "manual",
         }
     }
 }
@@ -156,9 +156,9 @@ pub enum Drive {
 impl Drive {
     pub fn name(self) -> &'static str {
         match self {
-            Drive::Real => "real",
-            Drive::Hook => "hook",
-            Drive::Agent => "agent",
+            Self::Real => "real",
+            Self::Hook => "hook",
+            Self::Agent => "agent",
         }
     }
 }
@@ -192,27 +192,27 @@ pub struct Script {
 }
 
 impl Script {
-    const fn hands_off(mut self) -> Script {
+    const fn hands_off(mut self) -> Self {
         self.hands_off = true;
         self
     }
 
-    const fn user_acts(mut self, text: &'static str) -> Script {
+    const fn user_acts(mut self, text: &'static str) -> Self {
         self.user_acts = text;
         self
     }
 
-    const fn no_app(mut self) -> Script {
+    const fn no_app(mut self) -> Self {
         self.app = false;
         self
     }
 
-    const fn env(mut self, env: &'static [(&'static str, &'static str)]) -> Script {
+    const fn env(mut self, env: &'static [(&'static str, &'static str)]) -> Self {
         self.env = env;
         self
     }
 
-    const fn manual(mut self, note: &'static str) -> Script {
+    const fn manual(mut self, note: &'static str) -> Self {
         self.tier = Tier::Manual;
         self.note = note;
         self
@@ -244,7 +244,11 @@ const fn script(
     }
 }
 
-use Area::*;
+use Area::{
+    AgentInput, Autonomy, Browser, Displays, Elements, InputMethod, InputQueue, Peek, Performance,
+    Phones, Recording, Release, Screenshots, Settings, Takeover, Viewer, ViewerInput, WindowAccess,
+    Windows,
+};
 use Drive::{Agent, Hook, Real};
 use Tier::{Core, Full};
 
@@ -519,7 +523,7 @@ mod tests {
         for &area in Area::ALL {
             let runs = |tier| SCRIPTS.iter().any(|s| s.tier == tier && s.covers(area));
             assert!(
-                runs(Tier::Core) || !runs(Tier::Full),
+                runs(Core) || !runs(Full),
                 "no core script covers {}",
                 area.name()
             );

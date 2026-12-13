@@ -9,20 +9,20 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e loanfocus
 //!
-//! E2E_LOOPS rounds, 20 by default, about 5 s each. Makes 1 display. Takes
+//! `E2E_LOOPS` rounds, 20 by default, about 5 s each. Makes 1 display. Takes
 //! the front app each round and gives it back: hands off.
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, env_count, fixture, instance, json, locked, out, run, sh_lenient, skip,
+    Control, Value, check, env_usize, fixture, instance, json, locked, out, run, sh_lenient, skip,
     sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -42,7 +42,9 @@ fn main() -> ExitCode {
         let id = made["displayId"].clone();
         let result = rounds(&control, &id, &electron);
         quit_harness();
-        let _ = control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }));
+        control
+            .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+            .ok();
         result
     })
 }
@@ -72,7 +74,7 @@ fn harness(control: &Control, id: &Value) -> Result<Option<Value>> {
 }
 
 fn rounds(control: &Control, id: &Value, electron: &std::path::Path) -> Result<()> {
-    let loops = env_count("E2E_LOOPS", 20.0) as usize;
+    let loops = env_usize("E2E_LOOPS", 20);
     let mut moved = 0;
     let mut tripped = 0;
     let mut others = 0;
@@ -123,7 +125,7 @@ fn rounds(control: &Control, id: &Value, electron: &std::path::Path) -> Result<(
         moved += usize::from(!stayed);
         tripped += usize::from(seen["trips"].as_u64().unwrap_or(0) > 0);
         others += usize::from(touched);
-        println!(
+        agent_screen_tests::e2e_println!(
             "     round {round:2}: came {} ready {} AeroSpace moved it at {} ({} times), moved after ready {}, others changed {}, before {} after {}",
             seen["came"],
             seen["readyAtMs"],

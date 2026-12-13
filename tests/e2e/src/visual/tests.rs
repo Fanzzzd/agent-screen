@@ -91,7 +91,7 @@ fn runs_on_other_macos_builds_or_scales_do_not_compare() {
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir =
         std::env::temp_dir().join(format!("agent-screen-visual-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -195,7 +195,7 @@ fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
         e.contains("extra.png: on disk but not in the manifest"),
         "{e}"
     );
-    let _ = std::fs::remove_dir_all(&dir3);
+    std::fs::remove_dir_all(&dir3).ok();
     // A name that could reach outside the folder.
     let mut m3 = m2;
     m3.files
@@ -206,8 +206,8 @@ fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
             .to_string()
             .contains("not a shot file name")
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&dir2);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
 }
 
 fn row(file: &str, status: Status) -> Row {

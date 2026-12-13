@@ -1,5 +1,5 @@
 //! A new display that lands on the user's screen goes at once, and the
-//! next create_display makes none (#220).
+//! next `create_display` makes none (#220).
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e mirrorsafe
 //!
@@ -18,7 +18,7 @@ use anyhow::Result;
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {

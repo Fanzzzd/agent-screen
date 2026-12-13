@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, card_of, check, cut, debug_pid, instance, json, listening, run, sleep_ms,
-    start_test_app, stop_test_app, windows_of,
+    Control, Value, card_of, check, cut, debug_pid, instance, json, listening, pid_i32, run,
+    sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -24,7 +24,7 @@ const ENV: &[(&str, &str)] = &[("AGENTSCREEN_LANG", "en")];
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -98,11 +98,12 @@ fn quiet(label: &str) -> Result<()> {
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test() -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_default();
     // A clean slate: a normal quit, and no crash left from an earlier run.
     stop_test_app();
-    let _ = std::fs::remove_file(state("crash"));
+    std::fs::remove_file(state("crash")).ok();
     start_test_app(ENV)?;
     quiet("no crash card after a clean start")?;
     let marker = read(&state("running"));
@@ -216,7 +217,7 @@ fn test() -> Result<()> {
     // A kill past the panic hook: the marker stays and its process is gone.
     let pid = debug_pid().context("no test app")?;
     // SAFETY: a signal to this checkout's test app.
-    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    unsafe { libc::kill(pid_i32(pid), libc::SIGKILL) };
     check("the kill stops the app", wait_gone(), "");
     start_test_app(ENV)?;
     let c = wait_card(5000, shown)?;

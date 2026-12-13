@@ -1,11 +1,11 @@
-//! A native pop-up button and combo box chosen with act_on_element
-//! set_value while their menus stay closed (#79). The pop-up takes its item's
+//! A native pop-up button and combo box chosen with `act_on_element`
+//! `set_value` while their menus stay closed (#79). The pop-up takes its item's
 //! title as type-ahead, sent to the fixture's process only; the combo box
-//! takes AXValue and AXConfirm. The fixture writes what it holds and how
+//! takes `AXValue` and `AXConfirm`. The fixture writes what it holds and how
 //! often a menu opened into its title: tests/e2e/tools/menuchoice.swift.
 //! A title with a space is refused before any key, as a space can open the
 //! menu and an AppKit pop-up lists no items to tell whether the part before
-//! it is enough. So are a pop-up that takes no focus and a WebKit page's
+//! it is enough. So are a pop-up that takes no focus and a `WebKit` page's
 //! select. A wrong-case title, an earlier item that starts with the title,
 //! a rejected combo commit and unsafe titles fail and say so; a Takeover
 //! during either choice stops it.
@@ -26,9 +26,17 @@ use serde_json::Value;
 
 const KEY: &str = "menuchoice";
 
+enum Outcome {
+    Chosen,
+    /// Refused before any key: the pop-up is as it was.
+    Refused(&'static str),
+    /// Typed, then the check failed and said so.
+    Failed(&'static str),
+}
+
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -41,6 +49,11 @@ fn main() -> ExitCode {
     })
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    clippy::too_many_lines,
+    reason = "one linear scenario"
+)]
 fn test(fixture: &std::path::Path) -> Result<()> {
     let c = Control::connect()?;
     let display = c.call(
@@ -50,8 +63,8 @@ fn test(fixture: &std::path::Path) -> Result<()> {
     let id = display["displayId"].as_u64().context("display id")?;
     let marker = out().join("menuchoice-setter");
     let pane_state = out().join("menuchoice-pane-state");
-    let _ = std::fs::remove_file(&marker);
-    let _ = std::fs::remove_file(&pane_state);
+    std::fs::remove_file(&marker).ok();
+    std::fs::remove_file(&pane_state).ok();
     let result = (|| -> Result<()> {
         let launch = c.call(
             "launchApp",
@@ -118,13 +131,6 @@ fn test(fixture: &std::path::Path) -> Result<()> {
 
         // A title with a space, which is never typed, a repeated key, CJK,
         // and a title an earlier item starts with.
-        enum Outcome {
-            Chosen,
-            /// Refused before any key: the pop-up is as it was.
-            Refused(&'static str),
-            /// Typed, then the check failed and said so.
-            Failed(&'static str),
-        }
         let fruit = element("popupbutton", "Fruit")?;
         for (value, outcome) in [
             ("Dragon fruit", Outcome::Refused("never types one")),
@@ -335,10 +341,11 @@ for w in list {{
             }
             sleep_ms(50);
         }
-        let _ = c.call(
+        c.call(
             "click",
             json!({ "sessionKey": KEY, "displayId": id, "x": 635, "y": 194 }),
-        );
+        )
+        .ok();
         let mut pane_shown = String::new();
         for _ in 0..20 {
             pane_shown = std::fs::read_to_string(&pane_state).unwrap_or_default();
@@ -348,7 +355,7 @@ for w in list {{
             sleep_ms(50);
         }
         if let Ok((mx, my, mw, mh)) = menu_bounds() {
-            let _ = c.call(
+            c.call(
                 "click",
                 json!({
                     "sessionKey": KEY,
@@ -356,7 +363,8 @@ for w in list {{
                     "x": (mx + mw * 0.5).round(),
                     "y": (my + mh * 0.82).round()
                 }),
-            );
+            )
+            .ok();
             for _ in 0..20 {
                 pane_shown = std::fs::read_to_string(&pane_state).unwrap_or_default();
                 if pane_shown.contains("pane=Manually") && pane_shown.contains("paneMenu=0") {
@@ -370,9 +378,10 @@ for w in list {{
             pane_shown.contains("pane=Manually") && pane_shown.contains("paneMenu=0"),
             pane_shown,
         );
-        let _ = std::process::Command::new("/usr/bin/pkill")
+        std::process::Command::new("/usr/bin/pkill")
             .args(["-f", "MenuPane.appex/Contents/MacOS/MenuPane"])
-            .status();
+            .status()
+            .ok();
         sleep_ms(150);
 
         // #205 + #207: pop-up button inside an NSWindow.beginSheet sheet,
@@ -439,10 +448,11 @@ for w in list {{
 
         // Open Frequency's NSMenu (#207) and click "Manually" inside it.
         let freq = sheet_element("popupbutton", "Frequency")?;
-        let _ = sheet_call(
+        sheet_call(
             "elementAction",
             json!({ "element": freq, "action": "press" }),
-        );
+        )
+        .ok();
         for _ in 0..20 {
             if title()?.contains("sheetMenu=1") {
                 break;
@@ -451,7 +461,7 @@ for w in list {{
         }
         let mut shown = title()?;
         if let Ok((mx, my, mw, mh)) = menu_bounds() {
-            let _ = c.call(
+            c.call(
                 "click",
                 json!({
                     "sessionKey": KEY,
@@ -459,7 +469,8 @@ for w in list {{
                     "x": (mx + mw * 0.5).round(),
                     "y": (my + mh * 0.82).round()
                 }),
-            );
+            )
+            .ok();
             for _ in 0..20 {
                 shown = title()?;
                 if shown.contains("sheet=Manually ") && shown.contains("sheetMenu=0") {
@@ -476,10 +487,11 @@ for w in list {{
 
         // Open Frequency's NSMenu again and click outside on the host window to dismiss it (#207).
         let freq = sheet_element("popupbutton", "Frequency")?;
-        let _ = sheet_call(
+        sheet_call(
             "elementAction",
             json!({ "element": freq, "action": "press" }),
-        );
+        )
+        .ok();
         for _ in 0..20 {
             if title()?.contains("sheetMenu=1") {
                 break;
@@ -488,7 +500,7 @@ for w in list {{
         }
         let mut shown = title()?;
         if menu_bounds().is_ok() {
-            let _ = c.call(
+            c.call(
                 "click",
                 json!({
                     "sessionKey": KEY,
@@ -496,7 +508,8 @@ for w in list {{
                     "x": 70,
                     "y": 500
                 }),
-            );
+            )
+            .ok();
             for _ in 0..20 {
                 shown = title()?;
                 if shown.contains("sheetMenu=0") {
@@ -511,20 +524,23 @@ for w in list {{
             shown,
         );
         if let Ok(done) = sheet_element("button", "Done") {
-            let _ = sheet_call(
+            sheet_call(
                 "elementAction",
                 json!({ "element": done, "action": "press" }),
-            );
+            )
+            .ok();
         }
         Ok(())
     })();
     // The fixture's window goes before its display does, so macOS can't
     // move it onto the user's screen.
-    let _ = std::process::Command::new("/usr/bin/pkill")
+    std::process::Command::new("/usr/bin/pkill")
         .args(["-f", "MenuPane.appex/Contents/MacOS/MenuPane"])
-        .status();
+        .status()
+        .ok();
     kill_ours(our_binary("MenuChoice"));
     sleep_ms(500);
-    let _ = c.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+    c.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
     result
 }

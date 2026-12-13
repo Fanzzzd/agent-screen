@@ -39,11 +39,11 @@ pub struct Control {
 }
 
 impl Control {
-    pub fn connect() -> Result<Control> {
-        Control::connect_to(&socket_path())
+    pub fn connect() -> Result<Self> {
+        Self::connect_to(&socket_path())
     }
 
-    pub fn connect_to(path: &std::path::Path) -> Result<Control> {
+    pub fn connect_to(path: &std::path::Path) -> Result<Self> {
         let socket = UnixStream::connect(path)
             .with_context(|| format!("connecting to {}", path.display()))?;
         let pending: Pending = Arc::default();
@@ -55,14 +55,21 @@ impl Control {
                 let Ok(reply) = serde_json::from_str::<Reply>(&line) else {
                     continue;
                 };
-                if let Some(to) = replies.lock().unwrap().remove(&reply.id) {
-                    let _ = to.send(reply);
+                if let Some(to) = replies
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&reply.id)
+                {
+                    to.send(reply).ok();
                 }
             }
             // Closed: callers still waiting get an error.
-            replies.lock().unwrap().clear();
+            replies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         });
-        Ok(Control {
+        Ok(Self {
             socket: Mutex::new(socket),
             pending,
             next_id: AtomicU64::new(1),
@@ -70,6 +77,10 @@ impl Control {
     }
 
     /// Write a request and go on; its reply comes with [`ControlCall::wait`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers build the params inline with `json!`; the signature is shared by every script"
+    )]
     pub fn begin(&self, method: &str, params: Value) -> Result<ControlCall> {
         crate::countdown_before(method);
         if method == "createDisplay" {
@@ -78,9 +89,17 @@ impl Control {
         crate::stop_if_you_acted(method)?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
-        self.pending.lock().unwrap().insert(id, to);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, to);
         let line = json!({ "id": id, "method": method, "params": params });
-        writeln!(self.socket.lock().unwrap(), "{line}")?;
+        writeln!(
+            self.socket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            "{line}"
+        )?;
         Ok(ControlCall {
             method: method.into(),
             reply: from,
@@ -131,10 +150,10 @@ impl ControlCall {
 
 impl Drop for Control {
     fn drop(&mut self) {
-        let _ = self
-            .socket
+        self.socket
             .lock()
-            .unwrap()
-            .shutdown(std::net::Shutdown::Both);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown(std::net::Shutdown::Both)
+            .ok();
     }
 }

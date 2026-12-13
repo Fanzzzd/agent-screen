@@ -19,12 +19,13 @@
 //! pointer for one click near the left edge of your main screen: keep your
 //! hands off the Mac. Makes 1 display.
 
+use std::fmt::Write as _;
 use std::process::ExitCode;
 
 use agent_screen_model::glow::{self, CONTRACT, FOLLOW, Glow};
 use agent_screen_tests::{
     Control, Value, allow_on_your_screen, check, debug_pid, hid, hidclick_app, instance, json,
-    kill_ours, locked, our_binary, out, probe, run, sh, skip, sleep_ms, start_test_app,
+    kill_ours, locked, our_binary, out, probe, run, same_pt, sh, skip, sleep_ms, start_test_app,
     stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
@@ -34,7 +35,7 @@ const KEY: &str = "glow";
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -50,13 +51,17 @@ fn main() -> ExitCode {
         )?;
         let id = made["displayId"].clone();
         let result = test(&control, &id, pid);
-        let _ = show(&control, &id, "glow-off");
+        show(&control, &id, "glow-off").ok();
         kill_ours(our_binary("HIDClick"));
-        let _ = control.call(
-            "inputQueue",
-            json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-        );
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+        control
+            .call(
+                "inputQueue",
+                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+            )
+            .ok();
+        control
+            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+            .ok();
         stop_test_app();
         result
     })
@@ -133,11 +138,13 @@ fn judge(label: &str, reply: &Value, state: Glow, screens: usize) {
             let mut row = format!("{place:>6}:");
             for c in CONTRACT {
                 let a = alpha(screen, place, c.0);
-                row += &format!(
+                write!(
+                    row,
                     " {}={}",
                     key(c.0),
-                    a.map_or("-".into(), |a| format!("{a:.3}"))
-                );
+                    a.map_or_else(|| "-".to_string(), |a| format!("{a:.3}"))
+                )
+                .ok();
                 ok &= a.is_some_and(|a| glow::meets(c, a, state));
             }
             table.push(row);
@@ -183,7 +190,7 @@ fn judge(label: &str, reply: &Value, state: Glow, screens: usize) {
             screen["alpha"]["centre"].as_f64() == Some(0.0),
             screen["alpha"]["centre"].to_string(),
         );
-        println!(
+        agent_screen_tests::e2e_println!(
             "     {name}, scale {}:\n{}",
             screen["scale"],
             table.join("\n")
@@ -203,7 +210,11 @@ fn red_rim(control: &Control, id: &Value) -> Result<(usize, usize)> {
         .decode(shot["data"].as_str().context("image data")?)?;
     let path = out().join("glow-agent-display.png");
     std::fs::write(&path, data)?;
-    let size = probe(&["imagesize", path.to_str().unwrap()]).unwrap_or_default();
+    let size = probe(&[
+        "imagesize",
+        path.to_str().expect("e2e paths are valid UTF-8"),
+    ])
+    .unwrap_or_default();
     let (w, h) = size
         .split_once(' ')
         .and_then(|(w, h)| Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?)))
@@ -223,7 +234,7 @@ fn red_rim(control: &Control, id: &Value) -> Result<(usize, usize)> {
         .filter(|(x, y)| {
             let px: Vec<f64> = probe(&[
                 "pixel",
-                path.to_str().unwrap(),
+                path.to_str().expect("e2e paths are valid UTF-8"),
                 &x.to_string(),
                 &y.to_string(),
             ])
@@ -246,10 +257,17 @@ fn picture(pid: u32, name: &str) {
         .enumerate()
     {
         let file = out().join(format!("{name}-{n}.png"));
-        let _ = sh(
+        sh(
             "/usr/sbin/screencapture",
-            &["-x", "-o", "-l", &w.id.to_string(), file.to_str().unwrap()],
-        );
+            &[
+                "-x",
+                "-o",
+                "-l",
+                &w.id.to_string(),
+                file.to_str().expect("e2e paths are valid UTF-8"),
+            ],
+        )
+        .ok();
     }
 }
 
@@ -332,10 +350,12 @@ fn test(control: &Control, id: &Value, pid: u32) -> Result<()> {
             stopped["state"]
         ),
     );
-    let _ = control.call(
-        "inputQueue",
-        json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-    );
+    control
+        .call(
+            "inputQueue",
+            json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+        )
+        .ok();
 
     // The Input Bar as during a Keyboard Borrow, just above the glow's
     // level; its Stop takes it away.
@@ -347,8 +367,7 @@ fn test(control: &Control, id: &Value, pid: u32) -> Result<()> {
     show(control, id, "input-bar-keyboard")?;
     let shown = bar();
     if let Some(b) = &shown {
-        let _ =
-            agent_screen_tests::capture("glow-input-bar-keyboard", [b.x, b.y, b.width, b.height]);
+        agent_screen_tests::capture("glow-input-bar-keyboard", [b.x, b.y, b.width, b.height]).ok();
     }
     show(control, id, "input-bar-stop")?;
     check(
@@ -364,7 +383,7 @@ fn test(control: &Control, id: &Value, pid: u32) -> Result<()> {
 /// glow, reaches the script's own window there.
 fn click_through(control: &Control, id: &Value) -> Result<()> {
     let counts = out().join("glow-hidclick.txt");
-    let _ = std::fs::remove_file(&counts);
+    std::fs::remove_file(&counts).ok();
     let app = hidclick_app()?;
     allow_on_your_screen(
         "HIDClick",
@@ -379,12 +398,16 @@ fn click_through(control: &Control, id: &Value) -> Result<()> {
     let mut strip = None;
     let mut strip_pid = None;
     for _ in 0..50 {
-        strip_pid = agent_screen_tests::pid_of(our_binary("HIDClick").to_str().unwrap());
+        strip_pid = agent_screen_tests::pid_of(
+            our_binary("HIDClick")
+                .to_str()
+                .expect("e2e paths are valid UTF-8"),
+        );
         strip = strip_pid
             .map(windows_of)
             .unwrap_or_default()
             .into_iter()
-            .find(|w| w.x == 0.0 && w.width == 60.0);
+            .find(|w| same_pt(w.x, 0.0) && same_pt(w.width, 60.0));
         if strip.is_some() {
             break;
         }
@@ -409,7 +432,7 @@ fn click_through(control: &Control, id: &Value) -> Result<()> {
     show(control, id, "glow-off")?;
     let at: Vec<&str> = pointer.split_whitespace().collect();
     if let [x, y] = at[..] {
-        let _ = hid(&["warp", x, y]);
+        hid(&["warp", x, y]).ok();
     }
     check(
         "a click at 4 pt from the screen's edge goes through the Live glow to the window under it",

@@ -2,7 +2,7 @@
 //! 0025), with `debugActivity` playing their idle time and the real
 //! pointer doing the click:
 //!
-//! - At rest, a `real_input` click on the HIDClick fixture runs with no
+//! - At rest, a `real_input` click on the `HIDClick` fixture runs with no
 //!   card: the Red Glow goes armed, live, off; `openedBy` is `mode`; the
 //!   pointer and the stand-in front app (keyholder) are back after.
 //! - With the hands busy the request waits, `waitingOn` `userActive`. A
@@ -27,7 +27,7 @@
 //!   says so.
 //! - A Protected App's target opens the card in Auto.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e autoinput
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e autoinput
 //!
 //! Makes 1 display. Moves your pointer and puts a small window in front on
 //! your screen for about three minutes: keep your hands off the Mac. Writes only
@@ -51,7 +51,7 @@ const GUARD_BUNDLE: &str = "app.agentscreen.e2e.autoguardclick";
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if locked() {
@@ -78,30 +78,39 @@ fn main() -> ExitCode {
             )?;
             let id = made["displayId"].clone();
             let result = test(&control, &id, &mut pids);
-            let _ = control.call("debugActivity", json!({ "clear": true }));
-            let _ = control.call(
-                "debugAutonomy",
-                json!({ "holdFails": false, "observerDown": false, "tickOff": false }),
-            );
-            let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
-            let _ = control.call(
-                "inputQueue",
-                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-            );
+            control.call("debugActivity", json!({ "clear": true })).ok();
+            control
+                .call(
+                    "debugAutonomy",
+                    json!({ "holdFails": false, "observerDown": false, "tickOff": false }),
+                )
+                .ok();
+            control
+                .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                .ok();
+            control
+                .call(
+                    "inputQueue",
+                    json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                )
+                .ok();
             for pid in &pids {
-                let _ = std::process::Command::new("/bin/kill")
+                std::process::Command::new("/bin/kill")
                     .arg(pid.to_string())
-                    .status();
+                    .status()
+                    .ok();
             }
-            let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
             result
         });
         let at: Vec<&str> = pointer.split_whitespace().collect();
         if let [x, y] = at[..] {
-            let _ = hid(&["warp", x, y]);
+            hid(&["warp", x, y]).ok();
         }
         if probe(&["frontpid"]).unwrap_or_default() != front {
-            let _ = probe(&["activate", front.trim()]);
+            probe(&["activate", front.trim()]).ok();
         }
         agent_screen_tests::restore_input_source(source);
         stop_test_app();
@@ -119,7 +128,7 @@ fn seen(title: &str, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// Launch a HIDClick app on the display: its window and the middle of its
+/// Launch a `HIDClick` app on the display: its window and the middle of its
 /// button.
 fn launch(
     control: &Control,
@@ -189,6 +198,7 @@ fn where_now() -> (f64, f64) {
     (parts.next().unwrap_or(0.0), parts.next().unwrap_or(0.0))
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     let status = || {
         control.call(
@@ -444,11 +454,11 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     if injected["kept"] != true {
         // Without the hold's own handler there is no safe way to press a
         // key: these checks don't run, and no key went out.
-        println!(
+        agent_screen_tests::e2e_println!(
             "skip: the user's key during a mode's loan: {}; sent no key",
             injected["refused"]
         );
-        let _ = dragged;
+        dragged.ok();
     } else {
         sleep_ms(1500);
         let queue = status()?;
@@ -485,7 +495,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         if !waiting["requestId"].is_null() {
             withdraw(&waiting["requestId"])?;
         }
-        let _ = call.wait();
+        call.wait().ok();
     }
 
     // A Protected App's target asks, in Auto too.

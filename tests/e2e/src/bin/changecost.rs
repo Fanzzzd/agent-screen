@@ -3,8 +3,8 @@
 //! Animation and one by its main thread, and every stretch where they stood
 //! still counts. The test build makes one display of a size no spare has,
 //! ends it, and quits, which removes it. Set the test build's knobs in the
-//! environment to compare: AGENTSCREEN_DISPLAY_SCALE, AGENTSCREEN_DISPLAY_HZ,
-//! AGENTSCREEN_NO_PARK, AGENTSCREEN_MAX_PIXELS.
+//! environment to compare: `AGENTSCREEN_DISPLAY_SCALE`, `AGENTSCREEN_DISPLAY_HZ`,
+//! `AGENTSCREEN_NO_PARK`, `AGENTSCREEN_MAX_PIXELS`.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e changecost
 //!
@@ -14,13 +14,13 @@ use std::io::{BufRead, BufReader};
 use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, instance, json, now_ms, run, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, instance, json, now_millis, now_ms, run, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(test)
@@ -43,7 +43,7 @@ fn test() -> Result<()> {
     sleep_ms(4000);
     let control = Control::connect()?;
     let width = 1000 + 8 * (now_ms() / 1000 % 50);
-    let added = now_ms() as u64;
+    let added = now_millis();
     let made = control.call(
         "createDisplay",
         json!({ "sessionKey": "cost", "title": "Cost", "width": width, "height": 700 }),
@@ -55,12 +55,12 @@ fn test() -> Result<()> {
         json!({ "sessionKey": "cost", "displayId": id }),
     )?;
     sleep_ms(2000);
-    let removed = now_ms() as u64;
+    let removed = now_millis();
     stop_test_app();
     sleep_ms(6000);
-    let _ = frames.kill();
+    frames.kill().ok();
     let gaps: Vec<(String, u64, u64)> = lines
-        .map_while(|l| l.ok())
+        .map_while(std::result::Result::ok)
         .filter_map(|l| {
             let mut parts = l.split(' ').skip(1);
             Some((
@@ -88,7 +88,7 @@ fn test() -> Result<()> {
     ] {
         let (ca, ca_max, ca_n) = sum(from, to, "ca");
         let (main, main_max, main_n) = sum(from, to, "main");
-        println!(
+        agent_screen_tests::e2e_println!(
             "{what}: Core Animation stood still {ca} ms in {ca_n} stops (longest {ca_max}), main-thread animation {main} ms in {main_n} (longest {main_max})"
         );
     }

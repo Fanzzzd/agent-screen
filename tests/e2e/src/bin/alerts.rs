@@ -1,9 +1,9 @@
 //! A system alert that lands on an Agent Display goes to the main display
 //! (issue #22). The script shows two alerts in turn and moves each onto the
 //! display; Agent Screen moves it back within 2 s. The first is its own
-//! alert, drawn by UserNotificationCenter as macOS's prompts are. The second
-//! stands in for the Apple Account sign-in alert, which FollowUpUI draws:
-//! `tools/followup.swift` run as a binary named FollowUpUI. Each alert shows
+//! alert, drawn by `UserNotificationCenter` as macOS's prompts are. The second
+//! stands in for the Apple Account sign-in alert, which `FollowUpUI` draws:
+//! `tools/followup.swift` run as a binary named `FollowUpUI`. Each alert shows
 //! on the user's screen for a moment at the start and the end, after a
 //! countdown there.
 //!
@@ -20,7 +20,7 @@ use serde_json::Value;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -59,7 +59,7 @@ fn alert_window(pid: u32) -> Option<Alert> {
         })
 }
 
-/// The stand-in for FollowUpUI: tools/followup.swift under that name.
+/// The stand-in for `FollowUpUI`: tools/followup.swift under that name.
 fn follow_up() -> Result<Child> {
     let built = tool("followup")?;
     let named = out().join("FollowUpUI");
@@ -97,7 +97,7 @@ fn test() -> Result<()> {
             pid.context("the test alert didn't show")?,
         )
     })();
-    let _ = alert.kill();
+    alert.kill().ok();
     result?;
 
     sign_step("an Apple Account sign-in alert from FollowUpUI");
@@ -110,11 +110,13 @@ fn test() -> Result<()> {
         sleep_ms(100);
     }
     let result = sent_home(&control, &bounds, "FollowUpUI", pid);
-    let _ = follow.kill();
-    let _ = control.call(
-        "endDisplay",
-        json!({ "sessionKey": "alerts", "displayId": id }),
-    );
+    follow.kill().ok();
+    control
+        .call(
+            "endDisplay",
+            json!({ "sessionKey": "alerts", "displayId": id }),
+        )
+        .ok();
     result
 }
 

@@ -7,8 +7,8 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e barleak
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
-//! Makes 1 display. Nothing shows on your screen. BARLEAK_ROUNDS sets how
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
+//! Makes 1 display. Nothing shows on your screen. `BARLEAK_ROUNDS` sets how
 //! many times the harness starts and quits (default 6).
 
 use std::process::ExitCode;
@@ -22,7 +22,7 @@ use base64::Engine;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -44,7 +44,12 @@ fn main() -> ExitCode {
 fn quit_harness() {
     let _ = sh_lenient(
         "/usr/bin/pkill",
-        &["-f", fixture("electron").to_str().unwrap()],
+        &[
+            "-f",
+            fixture("electron")
+                .to_str()
+                .expect("e2e paths are valid UTF-8"),
+        ],
     );
 }
 
@@ -55,9 +60,13 @@ fn leaked(control: &Control, id: &Value, n: usize) -> Result<usize> {
         .decode(shot["data"].as_str().context("image data")?)?;
     let path = out().join(format!("barleak-{n}.png"));
     std::fs::write(&path, data)?;
-    Ok(probe(&["strip", path.to_str().unwrap(), "24"])?
-        .trim()
-        .parse()?)
+    Ok(probe(&[
+        "strip",
+        path.to_str().expect("e2e paths are valid UTF-8"),
+        "24",
+    ])?
+    .trim()
+    .parse()?)
 }
 
 fn test(electron: &std::path::Path) -> Result<()> {
@@ -105,7 +114,7 @@ fn test(electron: &std::path::Path) -> Result<()> {
                         .lines()
                         .filter(|l| l.contains("\"layer\":25") || l.contains("\"layer\":24"))
                         .collect();
-                    println!(
+                    agent_screen_tests::e2e_println!(
                         "round {round} shot {i}: {n} px in the strip\n  {}",
                         bar.join("\n  ")
                     );
@@ -122,6 +131,8 @@ fn test(electron: &std::path::Path) -> Result<()> {
         );
         Ok(())
     })();
-    let _ = control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }));
+    control
+        .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+        .ok();
     result
 }

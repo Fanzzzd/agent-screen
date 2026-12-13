@@ -1,4 +1,4 @@
-//! launch_app on an app that already runs on the display, with the same
+//! `launch_app` on an app that already runs on the display, with the same
 //! arguments, as an agent that lost track of its window does (issue #29).
 //! The Electron fixture allows one instance, as packaged Electron apps do:
 //! the second one quits at once. The call must not answer "did not start".
@@ -16,7 +16,7 @@ use serde_json::Value;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -44,9 +44,10 @@ fn main() -> ExitCode {
 
 /// Only the instances this script started: another script's may run.
 fn kill(pid: i64) {
-    let _ = std::process::Command::new("/bin/kill")
+    std::process::Command::new("/bin/kill")
         .arg(pid.to_string())
-        .status();
+        .status()
+        .ok();
 }
 
 fn launch(control: &Control, id: &Value, electron: &std::path::Path) -> Result<Value> {
@@ -83,7 +84,7 @@ fn test(electron: &std::path::Path, pids: &mut Vec<i64>) -> Result<()> {
     if let Some(pid) = again.as_ref().ok().and_then(|a| a["pid"].as_i64()) {
         pids.push(pid);
     }
-    println!("second launch in {took} ms: {again:?}");
+    agent_screen_tests::e2e_println!("second launch in {took} ms: {again:?}");
     let error = again
         .as_ref()
         .err()
@@ -99,9 +100,11 @@ fn test(electron: &std::path::Path, pids: &mut Vec<i64>) -> Result<()> {
         again.as_ref().is_ok_and(|a| !a["window"].is_null()) || error.contains("already running"),
         format!("{again:?}"),
     );
-    let _ = control.call(
-        "endDisplay",
-        json!({ "sessionKey": "launchagain", "displayId": id }),
-    );
+    control
+        .call(
+            "endDisplay",
+            json!({ "sessionKey": "launchagain", "displayId": id }),
+        )
+        .ok();
     Ok(())
 }

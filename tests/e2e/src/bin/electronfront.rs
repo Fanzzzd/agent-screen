@@ -1,5 +1,5 @@
 //! Posted input into a background Electron app leaves your front app in
-//! front (#273). The Electron harness in HARNESS_PAIR mode has its agent
+//! front (#273). The Electron harness in `HARNESS_PAIR` mode has its agent
 //! window on the display and its user window on your main screen; the
 //! harness comes to the front once, so its user window is key, then a
 //! stand-in for your own app (keyholder) takes the front. With the
@@ -12,13 +12,13 @@
 //! came and went: the focus record had gone to a window already key.
 //!
 //! The front app is sampled every 5 ms by four sources (probe
-//! frontsources): AppKit's activation notices, NSWorkspace, LaunchServices
+//! frontsources): AppKit's activation notices, `NSWorkspace`, LaunchServices
 //! and WindowServer. None may name the harness, the stand-in must never
 //! stop being active or lose its key window, and the harness must not
 //! say `app active`, which Electron logs when AppKit calls it active: a
 //! focus record told it so before (#273).
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //! Puts the harness's user window and the stand-in on your main screen
 //! for about 50 seconds and takes the front for the stand-in; keep your
 //! hands off the keyboard and mouse.
@@ -40,7 +40,7 @@ const KEY: &str = "electronfront";
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let electron = std::env::var("E2E_ELECTRON")
@@ -72,15 +72,17 @@ fn main() -> ExitCode {
         )?;
         let id = made["displayId"].clone();
         let log = out().join("electronfront-keys.log");
-        let _ = std::fs::remove_file(&log);
+        std::fs::remove_file(&log).ok();
         let mut holder = None;
         let result = test(&control, &id, &electron, &log, &mut holder);
         if let Some(mut h) = holder {
-            let _ = h.kill();
-            let _ = h.wait();
+            h.kill().ok();
+            h.wait().ok();
         }
         quit_harness();
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+        control
+            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+            .ok();
         restore(&before);
         stop_test_app();
         result
@@ -242,6 +244,7 @@ fn holder_lines(out: &std::sync::Arc<std::sync::Mutex<String>>, from: usize) -> 
         .unwrap_or_default()
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(
     control: &Control,
     id: &Value,
@@ -311,7 +314,9 @@ fn test(
         {
             break;
         }
-        println!("     the harness didn't come to the front with its user window key; once more");
+        agent_screen_tests::e2e_println!(
+            "     the harness didn't come to the front with its user window key; once more"
+        );
     }
     // Then the user switches to another app: the stand-in takes the front,
     // and the harness keeps its user window as its key window.
@@ -351,7 +356,7 @@ fn test(
             holder_lines(&printed, 0)
         );
     }
-    println!("     harness pid {pid}, stand-in pid {holder_pid}");
+    agent_screen_tests::e2e_println!("     harness pid {pid}, stand-in pid {holder_pid}");
 
     let tree = control.call(
         "windowState",
@@ -509,15 +514,15 @@ fn report(
     holder: &[String],
 ) {
     let seen = timed(log, from);
-    println!("     {what}:");
+    agent_screen_tests::e2e_println!("     {what}:");
     for l in sources {
-        println!("       front {l}");
+        agent_screen_tests::e2e_println!("       front {l}");
     }
     for l in &seen {
-        println!("       harness {l}");
+        agent_screen_tests::e2e_println!("       harness {l}");
     }
     for l in holder {
-        println!("       stand-in {l}");
+        agent_screen_tests::e2e_println!("       stand-in {l}");
     }
     let named = naming(sources, pid);
     check(

@@ -1,14 +1,14 @@
 //! A click with your real pointer in an agent's window of your own Dia
-//! (#255). Dia takes the loan's AXFrontmost write and stays behind, so the
+//! (#255). Dia takes the loan's `AXFrontmost` write and stays behind, so the
 //! loan must bring it forward another way, or the click fails with "the
 //! app didn't come to the front".
 //!
-//! Dia is your own browser, so the script skips unless E2E_DIA=1. It opens
+//! Dia is your own browser, so the script skips unless `E2E_DIA=1`. It opens
 //! its agent page, one big button, in a new Dia window on the Agent Display
 //! with `launch_app`, and clicks it with realInput twice, allowed as the
 //! card's Allow does: once while another app is in front (Finder when you
 //! start it from Dia), and once while Dia is in front with your window
-//! focused. Each click must reach the agent's page with route real_input.
+//! focused. Each click must reach the agent's page with route `real_input`.
 //! Afterwards the app that was in front is back, your Dia windows have
 //! the frames they had, AeroSpace shows the workspaces it showed, and with
 //! Dia in front your window is Dia's focused and main window again. At the
@@ -49,7 +49,7 @@ log('loaded');
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if std::env::var("E2E_DIA").as_deref() != Ok("1") {
@@ -65,7 +65,7 @@ fn main() -> ExitCode {
     let port = match serve(log.clone()) {
         Ok(port) => port,
         Err(e) => {
-            eprintln!("no loopback server: {e:#}");
+            agent_screen_tests::e2e_eprintln!("no loopback server: {e:#}");
             return ExitCode::FAILURE;
         }
     };
@@ -85,12 +85,14 @@ fn main() -> ExitCode {
         let id = made["displayId"].clone();
         let mut opened = None;
         let result = test(&control, &id, dia, other, port, &log, &mut opened);
-        let _ = control.call(
-            "inputQueue",
-            json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-        );
+        control
+            .call(
+                "inputQueue",
+                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+            )
+            .ok();
         if front_pid() != Some(original) {
-            let _ = probe(&["activate", &original.to_string()]);
+            probe(&["activate", &original.to_string()]).ok();
             sleep_ms(500);
         }
         if let Some(window) = opened {
@@ -102,7 +104,9 @@ fn main() -> ExitCode {
                 said.trim(),
             );
         }
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+        control
+            .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+            .ok();
         stop_test_app();
         check(
             "the app you were in is in front again",
@@ -113,6 +117,7 @@ fn main() -> ExitCode {
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(
     control: &Control,
     id: &Value,
@@ -202,10 +207,10 @@ fn test(
                         sleep_ms(100);
                     }
                 });
-                let _ = control.call(
+                control.call(
                     "debugShow",
                     json!({ "sessionKey": KEY, "surface": "input-queue-allow", "displayId": id }),
-                );
+                ).ok();
                 let reply = call.wait();
                 // The pointer and front app come back after the reply.
                 sleep_ms(1500);
@@ -220,7 +225,7 @@ fn test(
                 && page.iter().any(|e| e == "click true"),
             format!("{} | page {page:?}", cut(&said(&reply), 400)),
         );
-        println!("     {round}: fronts {fronts:?}");
+        agent_screen_tests::e2e_println!("     {round}: fronts {fronts:?}");
         check(
             &format!("{round}: the app that was in front is in front again"),
             front_pid() == Some(front),
@@ -252,10 +257,12 @@ fn test(
                 ),
             );
         }
-        let _ = control.call(
-            "inputQueue",
-            json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-        );
+        control
+            .call(
+                "inputQueue",
+                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+            )
+            .ok();
         sleep_ms(1000);
     }
     Ok(())
@@ -328,11 +335,15 @@ fn said(reply: &Result<Value>) -> String {
 }
 
 fn mark(log: &Log) -> usize {
-    log.lock().unwrap_or_else(|e| e.into_inner()).len()
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
 }
 
 fn since(log: &Log, from: usize) -> Vec<String> {
-    log.lock().unwrap_or_else(|e| e.into_inner())[from..].to_vec()
+    log.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[from..]
+        .to_vec()
 }
 
 /// Wait up to `ms` for the page to report `event` after `from`.
@@ -357,7 +368,7 @@ fn serve(log: Log) -> Result<u16> {
         for stream in listener.incoming().flatten() {
             let log = log.clone();
             std::thread::spawn(move || {
-                let _ = answer(stream, &log);
+                answer(stream, &log).ok();
             });
         }
     });
@@ -378,7 +389,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
         Some(("/log", query)) => {
             let event = query.strip_prefix("e=").unwrap_or_default();
             log.lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(decode(event));
             String::new()
         }

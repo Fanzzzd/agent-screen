@@ -1,4 +1,4 @@
-//! An app launch_app starts doesn't show its first window on your screen
+//! An app `launch_app` starts doesn't show its first window on your screen
 //! (#358). Field starts LAUNCHES times (default 10) in each of three ways
 //! an app shows its first window: made key, ordered front without being
 //! key, as a sign-in app does, and with the app activating itself first.
@@ -23,7 +23,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, allow_on_your_screen, check, env_count, field_app, instance, json, kill_ours,
+    McpClient, allow_on_your_screen, check, env_usize, field_app, instance, json, kill_ours,
     now_ms, our_binary, pid_of, run, skip, sleep_ms, start_test_app, stop_test_app,
     system_alert_in_front, watch_flash,
 };
@@ -34,7 +34,7 @@ const MODES: [(&str, bool); 3] = [("key", false), ("regardless", false), ("activ
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     // Before the app starts: a run that can't check the modes Agent Screen
@@ -72,7 +72,7 @@ fn test(app: &str) -> Result<()> {
         .call("create_display", json!({ "title": "Launch flash" }))?
         .display_id()
         .context("display id")?;
-    let launches = env_count("LAUNCHES", 10.0) as usize;
+    let launches = env_usize("LAUNCHES", 10);
     let result = (|| -> Result<()> {
         for (mode, measured) in MODES {
             if !picks(mode) {
@@ -129,7 +129,7 @@ fn test(app: &str) -> Result<()> {
                 shown.join(" ")
             );
             if measured {
-                println!("measured {mode}: {detail}");
+                agent_screen_tests::e2e_println!("measured {mode}: {detail}");
             } else {
                 check(
                     &format!("{mode}: no start of Field showed on your main display"),
@@ -140,7 +140,7 @@ fn test(app: &str) -> Result<()> {
         }
         Ok(())
     })();
-    let _ = client.call("end_display", json!({ "display_id": id }));
+    client.call("end_display", json!({ "display_id": id })).ok();
     client.close();
     result
 }

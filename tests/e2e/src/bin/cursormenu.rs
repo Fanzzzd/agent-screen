@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, fixture, json, out, quit_profile, run, running, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, f64_from_i64, fixture, json, out, quit_profile, run,
+    running, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -66,7 +66,7 @@ fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = profile();
     let extensions = out().join("cursor-extensions");
-    let _ = std::fs::remove_dir_all(&profile);
+    std::fs::remove_dir_all(&profile).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Cursor", "width": 1440, "height": 900 }),
@@ -129,12 +129,13 @@ fn test() -> Result<()> {
         .map(|c| (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0)))
         .filter(|p| !before.contains(&format!("at ({},{})", p.0, p.1)))
         .collect();
-    println!("     find boxes that appeared: {new:?}");
+    agent_screen_tests::e2e_println!("     find boxes that appeared: {new:?}");
     let height = launched["window"]["height"].as_f64().unwrap_or(754.0);
     let top = launched["window"]["y"].as_f64().unwrap_or(0.0);
     check(
         "Edit > Find pressed with the terminal focused runs as ⌘F there: the terminal's find box opens",
-        new.iter().any(|&(_, y)| (y as f64) >= top + height / 2.0),
+        new.iter()
+            .any(|&(_, y)| f64_from_i64(y) >= top + height / 2.0),
         format!("{new:?}; window from y {top}, {height} high"),
     );
     check(

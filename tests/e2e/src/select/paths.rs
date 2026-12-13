@@ -1,6 +1,10 @@
 //! Source path to e2e test area mapping table.
 
-use crate::manifest::Area::{self, *};
+use crate::manifest::Area::{
+    self, AgentInput, Autonomy, Browser, Displays, Elements, InputMethod, InputQueue, Peek,
+    Performance, Phones, Recording, Release, Screenshots, Settings, Takeover, Viewer, ViewerInput,
+    WindowAccess, Windows,
+};
 
 /// Source paths and the areas they belong to, as globs from the repository
 /// root: `*` stays inside one folder, `**` crosses folders. A file takes

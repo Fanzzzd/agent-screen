@@ -1,6 +1,6 @@
 //! How long a running app's new window shows on the user's screen before it
-//! moves: TextEdit launched again RUNS times (default 15), with the
-//! distribution. TextEdit must not be in use.
+//! moves: `TextEdit` launched again RUNS times (default 15), with the
+//! distribution. `TextEdit` must not be in use.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e E2E_NOW=1 cargo e2e flash
 //!     FILES=1 AGENTSCREEN_RUNNING_TURN_MS=0 ...   a file window that comes late
@@ -26,7 +26,7 @@ fn main() -> ExitCode {
         let mut sorted = times.clone();
         sorted.sort_unstable();
         let all: Vec<String> = times.iter().map(i64::to_string).collect();
-        println!(
+        agent_screen_tests::e2e_println!(
             "flash ms: median {}, max {}, over 34: {}/{} ({})",
             json!(sorted.get(sorted.len() / 2)),
             json!(sorted.last()),
@@ -82,7 +82,9 @@ fn test(times: &mut Vec<i64>) -> Result<()> {
         Ok(())
     })();
 
-    let _ = client.tool("end_display", json!({ "display_id": display_id }));
+    client
+        .tool("end_display", json!({ "display_id": display_id }))
+        .ok();
     // Fails when TextEdit has quit already.
     quit_discarding("TextEdit");
     client.close();

@@ -1,16 +1,16 @@
 //! A running app whose window the user closed comes back onto the display
 //! by itself, in Ask mode and with no words from the user (#413): nothing
 //! asks the user to click the app's Dock icon. Field starts outside
-//! launch_app, hidden, and closes its window, as a chat app the user keeps
+//! `launch_app`, hidden, and closes its window, as a chat app the user keeps
 //! running does; a reopen shows the window again without activating Field.
 //!
-//! 1. place_window names Field on display A: Field reopens its window
+//! 1. `place_window` names Field on display A: Field reopens its window
 //!    there.
 //! 2. Field closes it again (SIGHUP) while A still has its record;
-//!    launch_app names Field on display B: it reopens there, and A's
+//!    `launch_app` names Field on display B: it reopens there, and A's
 //!    record moves to B.
 //! 3. Field closes it again while B has its record, and B ends with that
-//!    record; place_window on A reopens it there.
+//!    record; `place_window` on A reopens it there.
 //!
 //! Each time the front app stays the same and the reply names the window.
 //!
@@ -31,7 +31,7 @@ use anyhow::{Context, Result, bail};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -180,13 +180,13 @@ fn close(field: u64, state: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Start Field outside launch_app with its window closed: its pid and the
+/// Start Field outside `launch_app` with its window closed: its pid and the
 /// file its state ("minimized hidden visible") goes to.
 fn start_field() -> Result<(u64, PathBuf)> {
     let marker = format!("--closedwindow-{}", std::process::id());
     let out_file = out().join("closedwindow.txt");
     let state = out_file.with_extension("txt.away");
-    let _ = std::fs::remove_file(&state);
+    std::fs::remove_file(&state).ok();
     let mut args: Vec<String> = ["-n", "-g", "-j"].map(String::from).to_vec();
     for e in [
         "FIELD_AWAY=close".to_string(),

@@ -1,6 +1,6 @@
 //! The only app on a display quits, and the display stays the agent's
 //! (issue #43, ADR 0004): it ends in review, not when its last app quits
-//! while the session lives. The next launch_app on it works, and a
+//! while the session lives. The next `launch_app` on it works, and a
 //! screenshot of it too.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e lastapp
@@ -17,12 +17,12 @@ use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     let field = out().join("Field.app");
     if !field.exists() {
-        eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+        agent_screen_tests::e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -48,7 +48,7 @@ fn test(field: &std::path::Path) -> Result<()> {
     let id = made.display_id().context("display id")?;
     let launched = client.call(
         "launch_app",
-        json!({ "display_id": id, "app": field.to_str().unwrap() }),
+        json!({ "display_id": id, "app": field.to_str().expect("e2e paths are valid UTF-8") }),
     )?;
     check(
         "launch_app puts Field on the display",
@@ -77,13 +77,13 @@ fn test(field: &std::path::Path) -> Result<()> {
     );
     let again = client.tool(
         "launch_app",
-        json!({ "display_id": id, "app": field.to_str().unwrap() }),
+        json!({ "display_id": id, "app": field.to_str().expect("e2e paths are valid UTF-8") }),
     )?;
     check(
         "after its only app quit, launch_app on the display works",
         again.window().is_some(),
         cut(again.text(), 200),
     );
-    let _ = client.tool("end_display", json!({ "display_id": id }));
+    client.tool("end_display", json!({ "display_id": id })).ok();
     Ok(())
 }

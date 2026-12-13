@@ -11,13 +11,14 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, run, sh, sleep_ms, start_test_app, stop_test_app,
+    Control, check, instance, json, run, same_pt, sh, sleep_ms, start_test_app, stop_test_app,
+    trunc_u64,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -61,10 +62,10 @@ print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin
             let [id, vendor, model, x, y, width, height] = v[..] else {
                 return None;
             };
-            let closet = vendor as u32 == 0x4145 && model as u32 == 1;
+            let closet = trunc_u64(vendor) == 0x4145 && trunc_u64(model) == 1;
             (!closet).then_some(Shown {
-                id: id as u64,
-                vendor: vendor as u32,
+                id: trunc_u64(id),
+                vendor: u32::try_from(trunc_u64(vendor)).ok()?,
                 x,
                 y,
                 width,
@@ -96,15 +97,15 @@ fn test() -> Result<()> {
     // The rightmost display's top, the topmost one's when several end there.
     let top = users
         .iter()
-        .filter(|d| d.x + d.width == right)
+        .filter(|d| same_pt(d.x + d.width, right))
         .map(|d| d.y)
         .fold(f64::MAX, f64::min);
     // Touching along a segment of positive length, not just at a corner.
     let shares_edge = |a: &Shown, b: &Shown| {
         let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) > a0.max(b0);
-        ((a.x == b.x + b.width || a.x + a.width == b.x)
+        ((same_pt(a.x, b.x + b.width) || same_pt(a.x + a.width, b.x))
             && overlap(a.y, a.y + a.height, b.y, b.y + b.height))
-            || ((a.y == b.y + b.height || a.y + a.height == b.y)
+            || ((same_pt(a.y, b.y + b.height) || same_pt(a.y + a.height, b.y))
                 && overlap(a.x, a.x + a.width, b.x, b.x + b.width))
     };
 
@@ -138,11 +139,11 @@ fn test() -> Result<()> {
     }
     check(
         "the first touches the rightmost user display only at its top-right corner",
-        one.y + one.height == top,
+        same_pt(one.y + one.height, top),
         format!("{one:?}"),
     );
-    let beside = two.x == one.x + one.width && two.y == one.y;
-    let above = two.x == one.x && two.y + two.height == one.y;
+    let beside = same_pt(two.x, one.x + one.width) && same_pt(two.y, one.y);
+    let above = same_pt(two.x, one.x) && same_pt(two.y + two.height, one.y);
     check(
         "the second sits beside the first while the row fits, else above it",
         if one.width + two.width <= width {

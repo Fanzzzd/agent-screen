@@ -1,7 +1,7 @@
 //! App Notes (ADR 0037) on the real path: one session records a note for
 //! Calculator with `app_notes`, a credential is refused, and another
-//! session gets the note with its launch_app and not again with its
-//! get_window_state; its next session after a change sees it once more.
+//! session gets the note with its `launch_app` and not again with its
+//! `get_window_state`; its next session after a change sees it once more.
 //! The e2e instance keeps its own notes, so the user's never change.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e appnotes
@@ -22,7 +22,7 @@ const NOTE: &str = "- Press digits with act_on_element press; the display is a s
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     if running("Calculator") {
@@ -33,10 +33,12 @@ fn main() -> ExitCode {
         let result = test();
         quit_app("Calculator");
         if let Ok(client) = McpClient::start(&[]) {
-            let _ = client.call(
-                "app_notes",
-                json!({ "action": "reset", "bundle_id": CALCULATOR }),
-            );
+            client
+                .call(
+                    "app_notes",
+                    json!({ "action": "reset", "bundle_id": CALCULATOR }),
+                )
+                .ok();
             client.close();
         }
         stop_test_app();

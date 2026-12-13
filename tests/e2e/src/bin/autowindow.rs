@@ -13,7 +13,7 @@
 //! - The display's end returns the mode's Handovers to the stage, and the
 //!   window taken by turn to its holder.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e autowindow
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e autowindow
 //!
 //! Makes 2 displays: the stage and the agent's. Writes only the e2e
 //! instance's `autonomy-e2e.json`, and puts it back.
@@ -33,7 +33,7 @@ const GUARD_BUNDLE: &str = "app.agentscreen.e2e.autoguard";
 
 fn main() -> ExitCode {
     if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -43,8 +43,10 @@ fn main() -> ExitCode {
         let mut pids = Vec::new();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&mut pids));
         if let Ok(control) = Control::connect() {
-            let _ = control.call("debugActivity", json!({ "clear": true }));
-            let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
+            control.call("debugActivity", json!({ "clear": true })).ok();
+            control
+                .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                .ok();
         }
         for pid in pids {
             sh_lenient("/bin/kill", &["-TERM", &pid.to_string()]);
@@ -110,6 +112,7 @@ fn by_mode(placed: &ToolResult) -> bool {
     !placed.is_error && placed.get("authority") == "mode"
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(pids: &mut Vec<u64>) -> Result<()> {
     let stage = Control::connect()?;
     let field = field_app()?;

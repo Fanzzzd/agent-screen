@@ -6,7 +6,7 @@
 //! its old frame. Escape closes the menu and leaves the keyboard where it
 //! was before the click, and a search that matches nothing says so.
 //!
-//! Field starts hidden through `open -g -j`, outside launch_app, so its
+//! Field starts hidden through `open -g -j`, outside `launch_app`, so its
 //! window is the user's: minimized while the app is hidden, then the app
 //! shows. The keys are posted to the app's process, so they reach the menu
 //! through AppKit and GPUI as the user's would, without the user's
@@ -30,7 +30,7 @@ use serde_json::Value;
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
+        agent_screen_tests::e2e_eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
         return ExitCode::FAILURE;
     }
     run(|| {
@@ -92,7 +92,7 @@ fn test(field: &mut Option<u64>) -> Result<()> {
     let empty = wait_menu(&control, |m| m["query"] == "zzqx")?;
     check(
         "a search that matches nothing shows no row",
-        empty["shown"].as_array().is_some_and(|s| s.is_empty()) && empty["selected"].is_null(),
+        empty["shown"].as_array().is_some_and(Vec::is_empty) && empty["selected"].is_null(),
         empty.to_string(),
     );
     keys(app, &["key:escape"])?;
@@ -200,7 +200,7 @@ fn open(control: &Control) -> Result<Value> {
         bail!("no Give button in the Viewer: {viewer}");
     };
     let (x, y) = (fx + gx + gw / 2.0, fy + gy + gh / 2.0);
-    println!("     real click on Give at ({x}, {y})");
+    agent_screen_tests::e2e_println!("     real click on Give at ({x}, {y})");
     hid(&["click", &x.to_string(), &y.to_string()])?;
     wait_menu(control, |m| m["open"] == true && m["loading"] == false)
 }
@@ -222,20 +222,20 @@ fn wait_menu(control: &Control, done: impl Fn(&Value) -> bool) -> Result<Value> 
 /// Press `keys` in the test app, through its process.
 fn keys(app: u32, keys: &[&str]) -> Result<()> {
     let mut args = vec![app.to_string()];
-    args.extend(keys.iter().map(|k| k.to_string()));
+    args.extend(keys.iter().map(ToString::to_string));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     sh(tool("postkeys")?, &refs)?;
     sleep_ms(200);
     Ok(())
 }
 
-/// Start Field minimized, titled `title`, outside launch_app: its pid and
+/// Start Field minimized, titled `title`, outside `launch_app`: its pid and
 /// the file its state goes to.
 fn start_field(title: &str) -> Result<(u64, PathBuf)> {
     let marker = format!("--givesearch-{}", std::process::id());
     let state = out().join("givesearch.txt");
     for ext in ["txt.away", "txt.awayframe"] {
-        let _ = std::fs::remove_file(state.with_extension(ext));
+        std::fs::remove_file(state.with_extension(ext)).ok();
     }
     let mut args: Vec<String> = ["-n", "-g", "-j"].map(String::from).to_vec();
     for e in [
