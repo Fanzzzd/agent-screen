@@ -115,8 +115,9 @@ pub fn note_posted() {
 /// Seconds since the user last touched the keyboard, pointer, trackpad or
 /// tablet. While the input observer watches, combines the observer's exact
 /// tapped-input idle with CoreGraphics's contamination-free untapped gesture
-/// and tablet idle, with zero post-dispatch heuristic. Only falls back to
-/// `POSTED` when the observer isn't watching yet.
+/// and tablet idle, with zero post-dispatch heuristic. Falls back to
+/// `POSTED` when the observer isn't watching yet, or no recent check off
+/// the main thread vouches for its tap; the user's events it saw still count.
 pub fn user_idle() -> f64 {
     let raw = raw_hid_idle();
     let untapped = untapped_hid_idle();
@@ -127,5 +128,6 @@ pub fn user_idle() -> f64 {
     let raw = raw_hid_idle();
     let now = Instant::now();
     let (posts, n) = history.snapshot(now);
-    resolve_user_idle(raw, None, &posts[..n]).min(untapped)
+    let seen = crate::mac::real_input::observer_user_idle();
+    resolve_user_idle(raw, seen, &posts[..n]).min(untapped)
 }

@@ -54,9 +54,11 @@ impl Shell {
             .get_or_insert_with(activity::Waiting::start);
         self.mode_opening = true;
         cx.spawn(async move |this, cx| {
-            let hands = cx
+            // The tap's live check runs here, off the main thread: a grant
+            // opens only while the observer keeps the token it checked.
+            let (hands, observed) = cx
                 .background_executor()
-                .spawn(async { activity::hands() })
+                .spawn(async { (activity::hands(), real_input::observer_token()) })
                 .await;
             let decision = autonomy::decide(mode, Crossing::RealInput, Subject::default(), &hands);
             let saved = match decision {
@@ -105,9 +107,9 @@ impl Shell {
                     shell.relook_mode(sample_ms, cx);
                     return;
                 }
-                // The observer may have gone during those reads: no glow,
-                // no real input.
-                if !real_input::watching() {
+                // The observer may have gone during those reads, or its
+                // tap was off in WindowServer: no glow, no real input.
+                if observed.is_none() || real_input::current_observer_token() != observed {
                     shell.mode_blocked(Blocker::Observer, cx);
                     return;
                 }

@@ -149,6 +149,10 @@ fn main_thread_trusts_a_recent_live_check_of_the_same_span() {
         vouched_token_with(&obs, &health, 1_000_001 + MAX_AGE_US),
         None
     );
+    // Unvouched, `user_idle` still bounds its fallback with what the
+    // observer saw: a key 2 ms after an Agent Screen post counts.
+    obs.record_input(1_200_000);
+    assert_eq!(obs.idle_at(1_000_001 + MAX_AGE_US), Some(0.800_001));
 
     // An outage after the check moves the token: the old check is void,
     // even once the tap is back and the check is still young.
