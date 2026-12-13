@@ -1,4 +1,4 @@
-// Writes ?v=<hash of the file> into every reference to a /media/ file, the og.png link card, /styles.css and /analytics.js in every HTML file under public/: attribute values, srcset, CSS url() and JSON-LD URLs, never text.
+// Writes ?v=<hash of the file> after every /media/ URL, the og.png link card, /styles.css and /analytics.js in every HTML file under public/.
 // The Worker lets browsers keep versioned /media/ files, /styles.css and /analytics.js for a year, so run this after any of them changes.
 // `node scripts/version-media.mjs --check` changes nothing and exits 1 if a version is stale.
 import { createHash } from "node:crypto";
@@ -6,9 +6,9 @@ import { readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-// A whole asset URL: the path, on this site (https: or protocol-relative, any case, optional :443) or with no origin, then an optional query and #fragment.
-// /styles.css.map or "Caching /styles.css" never match. The fragment stays as it was.
-const ASSET_URL = /^((?:(?:[Hh][Tt][Tt][Pp][Ss]:)?\/\/[Aa][Gg][Ee][Nn][Tt][Ss][Cc][Rr][Ee][Ee][Nn]\.[Aa][Pp][Pp](?::443)?)?)(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)(\?[^#\s]*)?(#\S*)?$/;
+// An asset path counts only when the URL ends right after it or goes on with a query or fragment,
+// so /styles.css never matches /styles.css.map. The query stops before any #fragment, which stays as it was.
+const ASSET_URL = /(\/media\/[\w.-]+|\/og\.png|\/styles\.css|\/analytics\.js)(?=$|["'?#\s>])(\?[^"'\s>#]*)?/g;
 
 // Sets v= in the query, in place when it is there, appended otherwise, and keeps every other parameter.
 export function withVersion(query, version) {
@@ -26,90 +26,9 @@ export function withVersion(query, version) {
   return `?${out.join(sep)}`;
 }
 
-// Versions one URL when the whole of it, past any surrounding whitespace, is an asset URL;
-// anything else comes back unchanged.
-function versionUrl(value, versionOf) {
-  const [, before, url, after] = /^(\s*)([\s\S]*?)(\s*)$/.exec(value);
-  const m = ASSET_URL.exec(url);
-  if (!m) return value;
-  const [, origin, path, query, fragment = ""] = m;
-  return `${before}${origin}${path}${withVersion(query, versionOf(path))}${fragment}${after}`;
-}
-
-// CSS url(...) references, quoted or bare, in a style attribute or a <style> block. Comments and
-// strings are skipped, so content: "url(/media/x.webp)" stays as it was.
-function versionCss(css, versionOf) {
-  return css.replace(
-    /\/\*[\s\S]*?\*\/|(?<![\w-])(url\(\s*)(?:"([^"]*)"|'([^']*)'|([^"'()\s]+))(\s*\))|"(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'/gi,
-    (whole, open, dq, sq, bare, close) => {
-      if (!open) return whole;
-      const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
-      return `${open}${quote}${versionUrl(dq ?? sq ?? bare, versionOf)}${quote}${close}`;
-    },
-  );
-}
-
-// srcset, parsed as the HTML spec does: each candidate is a URL (a run without whitespace,
-// whose trailing commas end the candidate) and then descriptors up to the next comma. So a
-// comma inside a URL's query, as in ?crop=1,2, stays part of the URL.
-function versionSrcset(value, versionOf) {
-  let out = "";
-  let rest = value;
-  while (rest) {
-    const [token, lead, raw] = /^([\s,]*)(\S*)/.exec(rest);
-    const trail = /,*$/.exec(raw)[0];
-    const url = raw.slice(0, raw.length - trail.length);
-    rest = rest.slice(token.length);
-    let descriptors = "";
-    if (!trail) {
-      descriptors = /^[^,]*/.exec(rest)[0];
-      rest = rest.slice(descriptors.length);
-    }
-    out += `${lead}${url ? versionUrl(url, versionOf) : ""}${trail}${descriptors}`;
-  }
-  return out;
-}
-
-// Every attribute of one start tag. A value is rewritten only when it is a whole asset URL,
-// so content="Caching /styles.css" stays as it was.
-function versionTag(tag, versionOf) {
-  return tag.replace(/(\s[^\s"'<>\/=]+\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/g, (whole, lead, dq, sq, bare) => {
-    const value = dq ?? sq ?? bare;
-    const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : "";
-    const name = lead.trim().slice(0, -1).trim().toLowerCase();
-    let next;
-    if (name === "srcset" || name === "imagesrcset") next = versionSrcset(value, versionOf);
-    else if (name === "style") next = versionCss(value, versionOf);
-    else next = versionUrl(value, versionOf);
-    return next === value ? whole : `${lead}${quote}${next}${quote}`;
-  });
-}
-
-// JSON-LD: only string values that are a whole asset URL, such as "image". A "headline" that
-// names /styles.css is text and stays as it was.
-function versionJsonLd(json, versionOf) {
-  return json.replace(/"((?:[^"\\]|\\.)*)"/g, (whole, value) => {
-    const next = versionUrl(value, versionOf);
-    return next === value ? whole : `"${next}"`;
-  });
-}
-
-// Rewrites the asset references in one HTML string: attribute values that are a whole asset URL,
-// srcset candidates, CSS url() and whole-URL JSON-LD strings. Text, comments and other scripts
-// stay as they were. versionOf(path) gives the hash for a path such as /styles.css.
+// Rewrites every asset URL in one HTML string; versionOf(path) gives the hash for a path such as /styles.css.
 export function versionUrls(html, versionOf) {
-  const TOKEN =
-    /<!--[\s\S]*?-->|<(script|style)\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/\1\s*>|<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>/gi;
-  return html.replace(TOKEN, (whole, raw, attrs, body) => {
-    if (whole.startsWith("<!--")) return whole;
-    if (!raw) return versionTag(whole, versionOf);
-    const open = versionTag(`<${raw}${attrs}>`, versionOf);
-    const close = whole.slice(`<${raw}${attrs}>`.length + body.length);
-    let inner = body;
-    if (raw.toLowerCase() === "style") inner = versionCss(body, versionOf);
-    else if (/\btype\s*=\s*["']?application\/ld\+json/i.test(attrs)) inner = versionJsonLd(body, versionOf);
-    return `${open}${inner}${close}`;
-  });
+  return html.replace(ASSET_URL, (_, path, query) => `${path}${withVersion(query, versionOf(path))}`);
 }
 
 function collectHtml(dir, out = []) {

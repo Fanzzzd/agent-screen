@@ -878,7 +878,7 @@ updated: 2026-12-22
 
 The author is Fanzzzd on every post. The title is the page's only h1, so start the body's headings at h2. A title or description with a control character fails the build, since the feed is XML. A `.md` file in `apps/website/blog/` fails the build: there is no Markdown.
 
-Put a post's images in `apps/website/public/media/blog/` and link them as `/media/blog/<file>`. `version-media.mjs` adds `?v=` hashes only to files directly in `/media/`, so files in `/media/blog/` are revalidated on each visit, as before; use a new file name when an image changes. `version-media.mjs` versions only real asset references (attribute values, `srcset`, CSS `url()` and JSON-LD URLs), so an asset path in a body's text or code stays as written.
+Put a post's images in `apps/website/public/media/blog/` and link them as `/media/blog/<file>`. `version-media.mjs` adds `?v=` hashes only to files directly in `/media/`, so files in `/media/blog/` are revalidated on each visit, as before; use a new file name when an image changes. `version-media.mjs` also versions this site's asset paths it finds in a body's text, such as `/styles.css"` in code; escape the quote as `&quot;` in code samples.
 
 Then run the generator and commit what it writes:
 
