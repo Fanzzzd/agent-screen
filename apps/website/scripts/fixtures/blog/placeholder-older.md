@@ -25,6 +25,6 @@ echo "<hi>" && exit 0
 
 ---
 
-<figure class="doc-figure"><img src="diagram.png" alt="Fixture image" width="64" height="64"></figure>
+<figure class="doc-figure"><img src="/og.png" alt="Fixture image" width="1200" height="630"></figure>
 
 ## First section
