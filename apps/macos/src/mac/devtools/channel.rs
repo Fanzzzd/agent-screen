@@ -25,9 +25,9 @@ enum State {
 
 type Answer = Result<Value, String>;
 
-pub struct Channel {
+pub(crate) struct Channel {
     pid: i32,
-    writer: Mutex<std::fs::File>,
+    writer: Mutex<File>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, mpsc::Sender<Answer>>>,
     /// Recent events, for `Input.dragIntercepted`.
@@ -47,34 +47,52 @@ pub struct Channel {
     /// Pages from outside with no address yet, since when (#235).
     addressless: Mutex<HashMap<String, Instant>>,
     /// Signaled as each new page is decided, for a wait on `addressless`.
-    settled: std::sync::Condvar,
+    settled: Condvar,
+}
+
+/// A length in points as a whole number for DevTools' window bounds.
+fn whole(points: f64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a rounded float cast saturates, and window bounds are far below i64::MAX"
+    )]
+    let rounded = points.round() as i64;
+    rounded
 }
 
 fn channels() -> std::sync::MutexGuard<'static, HashMap<i32, Arc<Channel>>> {
     static CHANNELS: std::sync::LazyLock<Mutex<HashMap<i32, Arc<Channel>>>> =
         std::sync::LazyLock::new(Default::default);
-    CHANNELS.lock().unwrap_or_else(|e| e.into_inner())
+    CHANNELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Whether Agent Screen holds a live pipe to `pid`.
-pub fn has_pipe(pid: i32) -> bool {
-    channels()
-        .get(&pid)
-        .is_some_and(|c| *c.state.lock().unwrap_or_else(|e| e.into_inner()) != State::Dead)
+pub(crate) fn has_pipe(pid: i32) -> bool {
+    channels().get(&pid).is_some_and(|c| {
+        *c.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            != State::Dead
+    })
 }
 
 /// The app's pipe, once it answers on it; waits up to `wait` for a pipe
 /// still starting.
-pub fn channel(pid: i32, wait: Duration) -> Option<Arc<Channel>> {
+pub(crate) fn channel(pid: i32, wait: Duration) -> Option<Arc<Channel>> {
     let channel = channels().get(&pid).cloned()?;
     let started = Instant::now();
-    let mut state = channel.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = channel
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     while *state == State::Starting {
         let left = wait.checked_sub(started.elapsed())?;
         state = channel
             .changed
             .wait_timeout(state, left)
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
     }
     (*state == State::Ready).then(|| channel.clone())
@@ -82,14 +100,17 @@ pub fn channel(pid: i32, wait: Duration) -> Option<Arc<Channel>> {
 
 impl Channel {
     fn set_state(&self, state: State) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *s != State::Dead {
             *s = state;
         }
         self.changed.notify_all();
     }
 
-    fn read(&self, mut reader: std::fs::File) {
+    fn read(&self, mut reader: File) {
         let mut buffer = Vec::new();
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
@@ -110,13 +131,19 @@ impl Channel {
         for (_, waiting) in self
             .pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
         {
-            let _ = waiting.send(Err("the app closed its DevTools pipe".into()));
+            // The caller gave up waiting when its receiver is gone.
+            waiting
+                .send(Err("the app closed its DevTools pipe".into()))
+                .ok();
         }
         let mut all = channels();
-        if all.get(&self.pid).is_some_and(|c| std::ptr::eq(&**c, self)) {
+        if all
+            .get(&self.pid)
+            .is_some_and(|c| std::ptr::eq(&raw const **c, self))
+        {
             all.remove(&self.pid);
         }
     }
@@ -129,14 +156,15 @@ impl Channel {
             let waiting = self
                 .pending
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
             if let Some(waiting) = waiting {
                 let answer = match message.get("error") {
                     Some(e) => Err(e["message"].as_str().unwrap_or("error").to_string()),
                     None => Ok(message["result"].clone()),
                 };
-                let _ = waiting.send(answer);
+                // The caller gave up waiting when its receiver is gone.
+                waiting.send(answer).ok();
             }
             return;
         }
@@ -145,7 +173,7 @@ impl Channel {
         {
             self.sessions
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|_, s| s != session);
         }
         if self.discovering.load(Ordering::SeqCst)
@@ -159,7 +187,10 @@ impl Channel {
                 message["method"] == "Target.targetCreated",
             );
         }
-        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         events.push_back(message);
         while events.len() > 64 {
             events.pop_front();
@@ -188,27 +219,31 @@ impl Channel {
         session: Option<&str>,
     ) -> mpsc::Receiver<Answer> {
         let (tx, rx) = mpsc::channel();
-        let mut message = json!({ "id": id, "method": method, "params": params });
+        let mut message = json!({ "id": id, "method": method });
+        message["params"] = params;
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
         self.pending
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, tx.clone());
         let mut bytes = serde_json::to_vec(&message).unwrap_or_default();
         bytes.push(0);
         let written = self
             .writer
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .write_all(&bytes);
         if written.is_err() {
             self.pending
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
-            let _ = tx.send(Err("the app's DevTools pipe is closed".into()));
+            // `rx` is returned below, so this cannot fail; a caller that
+            // already dropped it no longer waits.
+            tx.send(Err("the app's DevTools pipe is closed".into()))
+                .ok();
         }
         rx
     }
@@ -230,7 +265,7 @@ impl Channel {
     /// Open a new browser window showing `url`, at `frame` in global
     /// points, in the background. Chromium makes it there, so it never
     /// shows elsewhere first.
-    pub fn new_window(&self, url: &str, frame: Rect) -> Result<NewPage, String> {
+    pub(crate) fn new_window(&self, url: &str, frame: Rect) -> Result<NewPage, String> {
         let before = self.page_windows();
         self.creating.fetch_add(1, Ordering::SeqCst);
         let created = self.call(
@@ -239,15 +274,18 @@ impl Channel {
                 "url": url,
                 "newWindow": true,
                 "background": true,
-                "left": frame.x.round() as i64,
-                "top": frame.y.round() as i64,
-                "width": frame.width.round() as i64,
-                "height": frame.height.round() as i64,
+                "left": whole(frame.x),
+                "top": whole(frame.y),
+                "width": whole(frame.width),
+                "height": whole(frame.height),
             }),
             None,
         );
         // Its own target event may come just after the answer.
-        *self.created_until.lock().unwrap_or_else(|e| e.into_inner()) =
+        *self
+            .created_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(Instant::now() + Duration::from_secs(1));
         self.creating.fetch_sub(1, Ordering::SeqCst);
         let Some(target) = created?["targetId"].as_str().map(String::from) else {
@@ -282,7 +320,7 @@ impl Channel {
     /// Load `url` in the visible page of the window on `display`, in global
     /// points, for a browser that gives its windows no frame (Dia): each
     /// page says whether it is visible and where its window is.
-    pub fn navigate_visible_page(&self, display: Rect, url: &str) -> Result<(), String> {
+    pub(crate) fn navigate_visible_page(&self, display: Rect, url: &str) -> Result<(), String> {
         let targets = self.call("Target.getTargets", json!({}), None)?;
         let pages: Vec<String> = targets["targetInfos"]
             .as_array()
@@ -317,7 +355,7 @@ impl Channel {
     }
 
     /// A command for a test, in the page `target` when given.
-    pub fn raw(&self, method: &str, params: Value, target: Option<&str>) -> Answer {
+    pub(crate) fn raw(&self, method: &str, params: Value, target: Option<&str>) -> Answer {
         let session = target.map(|t| self.session(t)).transpose()?;
         self.call(method, params, session.as_deref())
     }
@@ -327,14 +365,25 @@ impl Channel {
     /// pipe, then a page still without an address waits up to `LINK_SECS`.
     pub(super) fn settle(&self) {
         use agent_screen_model::agent_browser::LINK_SECS;
-        let _ = self.call("Target.getTargets", json!({}), None);
-        let waiting = self.addressless.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self
-            .settled
-            .wait_timeout_while(waiting, Duration::from_secs(LINK_SECS), |w| {
-                w.retain(|_, at| at.elapsed() < Duration::from_secs(LINK_SECS));
-                !w.is_empty()
-            });
+        if let Err(error) = self.call("Target.getTargets", json!({}), None) {
+            log::debug!(
+                "devtools: pid {}: listing targets failed: {error}",
+                self.pid
+            );
+        }
+        let waiting = self
+            .addressless
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Settled or timed out: either way the pages are as decided as they
+        // will get.
+        drop(
+            self.settled
+                .wait_timeout_while(waiting, Duration::from_secs(LINK_SECS), |w| {
+                    w.retain(|_, at| at.elapsed() < Duration::from_secs(LINK_SECS));
+                    !w.is_empty()
+                }),
+        );
     }
 
     /// Report the browser's new pages, for links that reach the agents'
@@ -370,7 +419,10 @@ impl Channel {
             return;
         };
         let url = info["url"].as_str().unwrap_or_default();
-        let mut addressless = self.addressless.lock().unwrap_or_else(|e| e.into_inner());
+        let mut addressless = self
+            .addressless
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         addressless.retain(|_, at| at.elapsed() < Duration::from_secs(LINK_SECS));
         let origin = if created {
             PageOrigin {
@@ -379,7 +431,7 @@ impl Channel {
                     || self
                         .created_until
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .is_some_and(|until| Instant::now() < until),
                 agent_acted: crate::mac::catch::agent_drove(self.pid),
                 user_acted: crate::mac::catch::user_acted_within(Duration::from_secs(LINK_SECS)),
@@ -416,7 +468,9 @@ impl Channel {
                 addressless.remove(target);
                 // Set before the page moves, so the user's browser isn't
                 // started a second time meanwhile (`start_users_browser`).
-                *FORWARDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                *FORWARDED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
                 let (pid, target, url) = (self.pid, target.to_string(), url.to_string());
                 std::thread::spawn(move || forward_link(pid, &target, &url));
             }
@@ -426,7 +480,7 @@ impl Channel {
     }
 
     /// How many page targets the browser has: its tabs, across its windows.
-    pub fn page_count(&self) -> Option<usize> {
+    pub(crate) fn page_count(&self) -> Option<usize> {
         let targets = self.call("Target.getTargets", json!({}), None).ok()?;
         Some(
             targets["targetInfos"]
@@ -438,13 +492,13 @@ impl Channel {
     }
 
     /// Quit the browser, as its own Quit command would.
-    pub fn close_browser(&self) -> bool {
+    pub(crate) fn close_browser(&self) -> bool {
         self.call("Browser.close", json!({}), None).is_ok()
     }
 
     /// Close the pages of the browser window whose frame, in global points,
     /// is `frame`. How many it closed.
-    pub fn close_window_at(&self, frame: Rect) -> usize {
+    pub(crate) fn close_window_at(&self, frame: Rect) -> usize {
         let Ok(targets) = self.call("Target.getTargets", json!({}), None) else {
             return 0;
         };
@@ -465,7 +519,7 @@ impl Channel {
 
     /// The browser window that shows target `id`, and its frame in global
     /// points.
-    pub fn window_of(&self, id: &str) -> Option<(i64, Rect)> {
+    pub(crate) fn window_of(&self, id: &str) -> Option<(i64, Rect)> {
         let window = self
             .call(
                 "Browser.getWindowForTarget",
@@ -489,7 +543,7 @@ impl Channel {
     /// global points, through Chromium: Dia ignores `--window-size` and
     /// keeps its first window at the size of the main screen. Only that
     /// window: the instance is shared by every session.
-    pub fn fit_window(&self, current: Rect, frame: Rect) -> bool {
+    pub(crate) fn fit_window(&self, current: Rect, frame: Rect) -> bool {
         let Ok(targets) = self.call("Target.getTargets", json!({}), None) else {
             return false;
         };
@@ -506,18 +560,23 @@ impl Channel {
             return false;
         };
         // A maximized or full-screen window takes no frame until normal.
-        let _ = self.call(
+        if let Err(error) = self.call(
             "Browser.setWindowBounds",
             json!({ "windowId": id, "bounds": { "windowState": "normal" } }),
             None,
-        );
+        ) {
+            log::debug!(
+                "devtools: pid {}: restoring the window failed: {error}",
+                self.pid
+            );
+        }
         self.call(
             "Browser.setWindowBounds",
             json!({ "windowId": id, "bounds": {
-                "left": frame.x.round() as i64,
-                "top": frame.y.round() as i64,
-                "width": frame.width.round() as i64,
-                "height": frame.height.round() as i64,
+                "left": whole(frame.x),
+                "top": whole(frame.y),
+                "width": whole(frame.width),
+                "height": whole(frame.height),
             } }),
             None,
         )
@@ -525,7 +584,7 @@ impl Channel {
     }
 
     /// Close a page target, such as a tab opened in the wrong window.
-    pub fn close_target(&self, target: &str) -> bool {
+    pub(crate) fn close_target(&self, target: &str) -> bool {
         self.call("Target.closeTarget", json!({ "targetId": target }), None)
             .is_ok()
     }
@@ -553,7 +612,7 @@ impl Channel {
         if let Some(s) = self
             .sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(target)
         {
             return Ok(s.clone());
@@ -569,14 +628,17 @@ impl Channel {
             .to_string();
         self.sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(target.to_string(), session.clone());
         Ok(session)
     }
 
     /// The data of an HTML5 drag the page started in `session`, taken.
     pub(super) fn intercepted(&self, session: &str) -> Option<Value> {
-        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let i = events.iter().position(|e| {
             e["method"] == "Input.dragIntercepted" && e["sessionId"].as_str() == Some(session)
         })?;
@@ -586,7 +648,7 @@ impl Channel {
     pub(super) fn forget_intercepted(&self, session: &str) {
         self.events
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|e| {
                 !(e["method"] == "Input.dragIntercepted"
                     && e["sessionId"].as_str() == Some(session))
@@ -609,7 +671,7 @@ pub(super) fn attach(pid: i32, writer: File, reader: File) -> std::io::Result<()
         creating: AtomicUsize::new(0),
         created_until: Mutex::new(None),
         addressless: Mutex::new(HashMap::new()),
-        settled: std::sync::Condvar::new(),
+        settled: Condvar::new(),
     });
     channels().insert(pid, channel.clone());
     {
@@ -623,7 +685,9 @@ pub(super) fn attach(pid: i32, writer: File, reader: File) -> std::io::Result<()
         .name("agent-screen-reap".into())
         .spawn(move || {
             let mut status = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
+            // SAFETY: `status` is a valid out-pointer; `pid` is the child
+            // this module spawned, and nothing else reaps it.
+            unsafe { libc::waitpid(pid, &raw mut status, 0) };
             log::debug!("devtools: pid {pid} exited");
             channels().remove(&pid);
         })?;
@@ -633,20 +697,17 @@ pub(super) fn attach(pid: i32, writer: File, reader: File) -> std::io::Result<()
         .name("agent-screen-devtools-hello".into())
         .spawn(move || {
             let answer = channel.send("Browser.getVersion", json!({}), None);
-            let state = match answer.recv_timeout(HELLO_WAIT) {
-                Ok(Ok(version)) => {
-                    log::info!(
-                        "devtools: pid {pid} answers on its pipe: {}",
-                        version["product"].as_str().unwrap_or("?")
-                    );
-                    State::Ready
-                }
-                _ => {
-                    log::info!(
-                        "devtools: pid {pid} didn't answer on its pipe; it has none (the app may strip the switch)"
-                    );
-                    State::Dead
-                }
+            let state = if let Ok(Ok(version)) = answer.recv_timeout(HELLO_WAIT) {
+                log::info!(
+                    "devtools: pid {pid} answers on its pipe: {}",
+                    version["product"].as_str().unwrap_or("?")
+                );
+                State::Ready
+            } else {
+                log::info!(
+                    "devtools: pid {pid} didn't answer on its pipe; it has none (the app may strip the switch)"
+                );
+                State::Dead
             };
             channel.set_state(state);
             if state == State::Dead {

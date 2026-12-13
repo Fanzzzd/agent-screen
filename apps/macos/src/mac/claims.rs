@@ -22,7 +22,9 @@ fn path() -> std::path::PathBuf {
 /// Preserve the desired state and retry while its file snapshot is dirty.
 /// Production callers stay best-effort: publication failures only log.
 fn change(apply: impl FnOnce(&mut Claims) -> bool) {
-    let mut claims = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut claims = CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(error) = claims.publish(false, apply, write) {
         log::warn!("claims: could not write {}: {error}", path().display());
     }
@@ -50,11 +52,11 @@ fn write_at(claims: &Claims, path: &std::path::Path) -> std::io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
-pub fn add_display(display: u32) {
+pub(crate) fn add_display(display: u32) {
     change(|c| c.add_display(display));
 }
 
-pub fn remove_display(display: u32) {
+pub(crate) fn remove_display(display: u32) {
     change(|c| c.remove_display(display));
 }
 
@@ -68,7 +70,7 @@ fn online() -> Vec<(u32, crate::model::Rect)> {
 /// A window about to move into `bounds`: claimed for them when they are one
 /// of the claimed displays, and true then. Going anywhere else, it keeps its
 /// claim until [`release_once_off`] sees it off.
-pub fn moving_into(window: u32, bounds: crate::model::Rect) -> bool {
+pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> bool {
     let online = online();
     let mut onto = false;
     change(|c| {
@@ -79,8 +81,10 @@ pub fn moving_into(window: u32, bounds: crate::model::Rect) -> bool {
 }
 
 /// The display a window is claimed for, if it is claimed.
-pub fn display_of(window: u32) -> Option<u32> {
-    let claims = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn display_of(window: u32) -> Option<u32> {
+    let claims = CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     claims.desired().display_of(window)
 }
 
@@ -88,19 +92,21 @@ pub fn display_of(window: u32) -> Option<u32> {
 /// them, by its frame in the window list. After a move that went through, it
 /// looks again for up to 0.5 s, as an app or AeroSpace may take a moment to
 /// put the window where it was asked. Blocking.
-pub fn is_off(window: u32, moved: bool) -> bool {
+pub(crate) fn is_off(window: u32, moved: bool) -> bool {
     is_off_or_filed(window, moved, || false)
 }
 
 /// [`is_off`], for a window sent to an AeroSpace workspace: `filed` asks
 /// AeroSpace whether the window is in that workspace, and it counts as off
 /// once it is, though its frame hasn't followed yet. Blocking.
-pub fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() -> bool) -> bool {
+pub(crate) fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_millis(500);
     loop {
         let online = online();
         let claimed = {
-            let claims = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+            let claims = CLAIMS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             claims.desired().claimed_bounds(&online)
         };
         let frame = super::cg::window_bounds(window);
@@ -121,7 +127,7 @@ pub fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() -> bool
 /// After a move meant to take a window off the claimed displays: release it
 /// once it is off all of them, and say whether it is. A failed move, or a
 /// window still on one, keeps its claim. Blocking.
-pub fn release_once_off(window: u32, moved: bool) -> bool {
+pub(crate) fn release_once_off(window: u32, moved: bool) -> bool {
     if !is_off(window, moved) {
         if display_of(window).is_some() {
             log::warn!(
@@ -135,15 +141,17 @@ pub fn release_once_off(window: u32, moved: bool) -> bool {
 }
 
 /// A window that stays where it is on one of the claimed displays.
-pub fn claim(window: u32, display: u32) {
+pub(crate) fn claim(window: u32, display: u32) {
     change(|c| c.claim(window, display));
 }
 
 /// Claim a window that stays on a claimed display, and say whether the
 /// claim file now names it there. False when the display isn't claimed or
 /// the file couldn't be written.
-pub fn claim_confirmed(window: u32, display: u32) -> bool {
-    let mut claims = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn claim_confirmed(window: u32, display: u32) -> bool {
+    let mut claims = CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(error) = claims.publish(false, |c| c.claim(window, display), write) {
         log::warn!("claims: could not write {}: {error}", path().display());
         return false;
@@ -154,28 +162,36 @@ pub fn claim_confirmed(window: u32, display: u32) -> bool {
 /// A window about to leave for the user's screen through AeroSpace, which
 /// only moves a window that isn't claimed. Confirm it left with [`is_off`],
 /// and claim it again if it didn't.
-pub fn release(window: u32) {
+pub(crate) fn release(window: u32) {
     change(|c| c.release(window));
 }
 
 /// Write the claim file again as it is: AeroSpace refreshes when its
 /// directory changes, reading the claims first.
-pub fn touch() {
-    let claims = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn touch() {
+    let claims = CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let published = claims.published().clone();
-    if !published.is_empty() {
-        let _ = write(&published);
+    if !published.is_empty()
+        && let Err(error) = write(&published)
+    {
+        log::warn!("claims: rewriting the claim file failed: {error}");
     }
 }
 
 /// On quit: AeroSpace lays out what is left as the user's.
-pub fn delete() {
-    let _ = std::fs::remove_file(path());
+pub(crate) fn delete() {
+    if let Err(error) = std::fs::remove_file(path())
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("claims: removing the claim file failed: {error}");
+    }
 }
 
 /// Remove the claim files of Agent Screens that died without removing
 /// their own, as after a kill or a crash. At start.
-pub fn sweep_dead() {
+pub(crate) fn sweep_dead() {
     let own = path();
     let Some(dir) = own.parent() else {
         return;
@@ -188,7 +204,7 @@ pub fn sweep_dead() {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     let stale = agent_screen_model::claims::stale_claim_files(&names, std::process::id(), |pid| {
-        agent_screen_mcp::process::identity(pid as i64).map(|i| i.executable)
+        agent_screen_mcp::process::identity(i64::from(pid)).map(|i| i.executable)
     });
     for name in stale {
         if std::fs::remove_file(dir.join(&name)).is_ok() {
@@ -199,8 +215,10 @@ pub fn sweep_dead() {
 
 /// Write the claims again, after a panic the app lived through removed
 /// the file: AeroSpace would lay out the agents' windows as the user's.
-pub fn republish() {
-    let mut claims = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+pub(crate) fn republish() {
+    let mut claims = CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(error) = claims.publish(true, |_| false, write) {
         log::warn!("claims: could not write {}: {error}", path().display());
     }

@@ -56,7 +56,7 @@ fn heard_apps(
     let name = |pid: &i32| {
         apps.iter()
             .find(|a| a.process_id() == *pid)
-            .map(|a| a.application_name())
+            .map(SCRunningApplication::application_name)
             .unwrap_or_else(|| format!("pid {pid}"))
     };
     let names = heard.iter().map(name).collect();
@@ -116,7 +116,9 @@ pub(super) fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
     let mark = began.clone();
     let callbacks = RecordingCallbacks::new()
         .on_start(move || {
-            mark.lock().unwrap().get_or_insert_with(Instant::now);
+            mark.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(Instant::now);
         })
         .on_fail(move |error| {
             failed_sink.complete(Err(error));
@@ -152,7 +154,7 @@ pub(super) fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
     {
         let stream = stream.clone();
         let (heard, left_out, running) = (heard.clone(), left_out.clone(), running.clone());
-        let mut pids: Vec<i32> = apps.iter().map(|a| a.process_id()).collect();
+        let mut pids: Vec<i32> = apps.iter().map(SCRunningApplication::process_id).collect();
         std::thread::spawn(move || {
             while running.load(std::sync::atomic::Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
@@ -160,7 +162,7 @@ pub(super) fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
                     continue;
                 };
                 let (apps, names, left) = heard_apps(id, &content);
-                let now: Vec<i32> = apps.iter().map(|a| a.process_id()).collect();
+                let now: Vec<i32> = apps.iter().map(SCRunningApplication::process_id).collect();
                 if now == pids {
                     continue;
                 }
@@ -179,8 +181,14 @@ pub(super) fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
                             "recording of display {id} hears {names:?}, leaves out {left:?}"
                         );
                         pids = now;
-                        heard.lock().unwrap().extend(names);
-                        left_out.lock().unwrap().extend(left);
+                        heard
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(names);
+                        left_out
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend(left);
                     }
                     Err(error) => log::warn!("recording of display {id}: sound filter: {error}"),
                 }
@@ -207,8 +215,12 @@ pub(super) fn stop_sound_stream(sound: Sound) -> StoppedSound {
     sound
         .running
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    let _ = sound.stream.remove_recording_output(&sound.output);
-    let _ = sound.stream.stop_capture();
+    if let Err(error) = sound.stream.remove_recording_output(&sound.output) {
+        log::debug!("recording sound: detaching the output failed: {error:?}");
+    }
+    if let Err(error) = sound.stream.stop_capture() {
+        log::debug!("recording sound: stopping the stream failed: {error:?}");
+    }
     let Sound {
         stream,
         output,
@@ -224,13 +236,13 @@ pub(super) fn stop_sound_stream(sound: Sound) -> StoppedSound {
     drop(stream);
     let heard: Vec<String> = heard
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .cloned()
         .collect();
     let left_out: Vec<String> = left_out
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .cloned()
         .collect();
@@ -262,7 +274,9 @@ pub(super) fn finish_sound(
     let written = wait_for_terminal_with(&finished, FINISH_WAIT, || {
         writer_shutdown_deadline(video_ok)
     });
-    let sound_began = *began.lock().unwrap_or_else(|e| e.into_inner());
+    let sound_began = *began
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let timed_out = matches!(written, Err(mpsc::RecvTimeoutError::Timeout));
     let problem = match (written, video_began, sound_began) {
         _ if !video_ok => Some("the video itself failed".to_string()),
@@ -285,12 +299,15 @@ pub(super) fn finish_sound(
                     let mode = std::fs::metadata(video)
                         .map(|m| m.permissions().mode())
                         .unwrap_or(0o644);
-                    let _ =
-                        std::fs::set_permissions(&joined, std::fs::Permissions::from_mode(mode));
+                    if let Err(error) =
+                        std::fs::set_permissions(&joined, std::fs::Permissions::from_mode(mode))
+                    {
+                        log::warn!("recording sound: setting permissions failed: {error}");
+                    }
                     match std::fs::rename(&joined, video) {
                         Ok(()) => None,
                         Err(e) => {
-                            let _ = std::fs::remove_file(&joined);
+                            super::discard(&joined);
                             Some(e.to_string())
                         }
                     }
@@ -309,7 +326,7 @@ pub(super) fn finish_sound(
         defer_unlink_after_terminal(finished, file, cb_handle);
     } else {
         cb_handle.release_sender();
-        let _ = std::fs::remove_file(&file);
+        super::discard(&file);
     }
     if let Some(problem) = &problem {
         log::info!("recording sound: {problem}");

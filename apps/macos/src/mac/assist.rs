@@ -48,14 +48,14 @@ const DRAG_THRESHOLD: f64 = 3.0;
 
 /// Monotonic clock in milliseconds shared by `Follow`, `StuckWatch` and
 /// `ReturnFocus`.
-pub fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Monotonic timestamp of the most recent drag session end, for detecting
 /// a drop that left a stale entry unchanged.
-pub fn last_drop_ms() -> Option<u64> {
+pub(crate) fn last_drop_ms() -> Option<u64> {
     LAST_DROP_MS.get()
 }
 
@@ -143,12 +143,15 @@ define_class!(
         // always reach DragTile directly in this non-activating panel.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            // SAFETY: `-[NSView hitTest:]` takes an NSPoint and returns the
+            // hit NSView or nil, which `*mut NSView` models; `super(self)`
+            // calls the superclass implementation on this very object.
             let hit: *mut NSView = unsafe { msg_send![super(self), hitTest: point] };
             if hit.is_null() {
                 std::ptr::null_mut()
             } else {
                 let view: &NSView = self;
-                view as *const NSView as *mut NSView
+                std::ptr::from_ref::<NSView>(view).cast_mut()
             }
         }
 
@@ -205,6 +208,8 @@ define_class!(
                 icon.setSize(NSSize::new(ICON, ICON));
                 let inset = (TILE - ICON) / 2.0;
                 let frame = NSRect::new(NSPoint::new(inset, inset), NSSize::new(ICON, ICON));
+                // SAFETY: the contents are an NSImage, which AppKit accepts as
+                // dragging-item contents (a pasteboard-writable object).
                 unsafe { item.setDraggingFrame_contents(frame, Some(&icon)) };
             }
             let items = NSArray::from_retained_slice(&[item]);
@@ -221,6 +226,9 @@ define_class!(
 impl DragTile {
     fn new(frame: NSRect, mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(());
+        // SAFETY: `this` is an allocated, ivar-initialised `DragTile`;
+        // `-[NSView initWithFrame:]` takes an NSRect and returns the
+        // initialised object.
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 }
@@ -243,14 +251,14 @@ thread_local! {
 
 fn label(
     text: &str,
-    font: Retained<NSFont>,
-    color: Retained<NSColor>,
+    font: &NSFont,
+    color: &NSColor,
     frame: NSRect,
     mtm: MainThreadMarker,
 ) -> Retained<NSTextField> {
     let field = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    field.setFont(Some(&font));
-    field.setTextColor(Some(&color));
+    field.setFont(Some(font));
+    field.setTextColor(Some(color));
     field.setFrame(frame);
     field
 }
@@ -270,6 +278,8 @@ fn build(mtm: MainThreadMarker) -> Assist {
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(true);
     panel.setMovable(false);
+    // SAFETY: the panel is owned by `Retained` here, so AppKit must not
+    // release it on close as well; `false` keeps one owner.
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -310,21 +320,23 @@ fn build(mtm: MainThreadMarker) -> Assist {
         icon.setImage(Some(&image));
     }
     // Clicks go to DragTile via its hitTest: override; unregister drop targets too.
-    let _: () = unsafe { msg_send![&icon, unregisterDraggedTypes] };
+    // SAFETY: `-[NSView unregisterDraggedTypes]` takes no arguments and
+    // returns void.
+    let () = unsafe { msg_send![&icon, unregisterDraggedTypes] };
     tile.addSubview(&icon);
     card.addSubview(&tile);
 
     let title = label(
         "",
-        NSFont::boldSystemFontOfSize(13.0),
-        NSColor::labelColor(),
+        &NSFont::boldSystemFontOfSize(13.0),
+        &NSColor::labelColor(),
         NSRect::ZERO,
         mtm,
     );
     let detail = label(
         "",
-        NSFont::systemFontOfSize(11.5),
-        NSColor::secondaryLabelColor(),
+        &NSFont::systemFontOfSize(11.5),
+        &NSColor::secondaryLabelColor(),
         NSRect::ZERO,
         mtm,
     );
@@ -340,7 +352,7 @@ fn build(mtm: MainThreadMarker) -> Assist {
 
 /// What the helper asks the user to do.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Step {
+pub(crate) enum Step {
     /// Normal grant flow: drag the app icon into System Settings' list (or
     /// toggle an existing switch).
     Drag,
@@ -354,7 +366,7 @@ pub enum Step {
 
 /// Show the helper for `p` and start following System Settings from a fresh
 /// cold-launch window.
-pub fn show(p: super::permissions::Permission) {
+pub(crate) fn show(p: super::permissions::Permission) {
     PENDING_HIDE.set(false);
     set_content(p, Step::Drag);
     // The permission check's next look places it once System Settings appears.
@@ -362,7 +374,7 @@ pub fn show(p: super::permissions::Permission) {
 }
 
 /// Update the helper's copy in place without resetting the follow state.
-pub fn set_content(p: super::permissions::Permission, step: Step) {
+pub(crate) fn set_content(p: super::permissions::Permission, step: Step) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -426,7 +438,7 @@ pub fn set_content(p: super::permissions::Permission, step: Step) {
 
 /// Show the helper at a point, global top-left, without following System
 /// Settings; for checking its look.
-pub fn preview(p: super::permissions::Permission, step: Step, x: f64, y: f64) {
+pub(crate) fn preview(p: super::permissions::Permission, step: Step, x: f64, y: f64) {
     PENDING_HIDE.set(false);
     set_content(p, step);
     FOLLOW.with(|f| f.borrow_mut().stop());
@@ -440,7 +452,7 @@ pub fn preview(p: super::permissions::Permission, step: Step, x: f64, y: f64) {
     });
 }
 
-pub fn hide() {
+pub(crate) fn hide() {
     FOLLOW.with(|f| f.borrow_mut().stop());
     DRAG_ORIGIN.set(None);
     if DRAGGING.get() {
@@ -456,7 +468,7 @@ pub fn hide() {
     });
 }
 
-pub fn is_shown() -> bool {
+pub(crate) fn is_shown() -> bool {
     FOLLOW.with(|f| f.borrow().is_shown())
 }
 
@@ -464,7 +476,7 @@ pub fn is_shown() -> bool {
 /// in global top-left points, whether it is the front app, and whether a modal
 /// sheet (such as "Quit & Reopen / Later" or Touch ID) is currently open.
 #[derive(Clone, Copy, Debug)]
-pub struct Settings {
+pub(crate) struct Settings {
     pub running: bool,
     pub pid: Option<i32>,
     window: Option<crate::model::Rect>,
@@ -474,7 +486,7 @@ pub struct Settings {
 
 /// Exact display name macOS shows for this bundle in System Settings privacy
 /// lists (`CFBundleDisplayName`, falling back to `CFBundleName`), cached once.
-pub fn bundle_display_name() -> &'static str {
+pub(crate) fn bundle_display_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| {
         let bundle = NSBundle::mainBundle();
@@ -501,7 +513,7 @@ pub fn bundle_display_name() -> &'static str {
 /// "System Audio Recording Only"), which guarantees we never mis-scan
 /// Accessibility or another single-list privacy pane and never mix the
 /// secondary audio-only list into duplicate counts.
-pub fn inspect_screen_recording_list(pid: i32) -> Option<ListSnapshot> {
+pub(crate) fn inspect_screen_recording_list(pid: i32) -> Option<ListSnapshot> {
     let app_name = bundle_display_name();
     if !ax::is_trusted() || app_name.is_empty() {
         return None;
@@ -535,9 +547,7 @@ pub fn inspect_screen_recording_list(pid: i32) -> Option<ListSnapshot> {
         if ax::string_attribute(&row, "AXRole").as_deref() != Some("AXRow") {
             continue;
         }
-        let Some((matched, is_on)) = inspect_row(&row, app_name, &toggle_id, deadline) else {
-            continue;
-        };
+        let (matched, is_on) = inspect_row(&row, app_name, &toggle_id, deadline);
         if matched {
             matching_rows += 1;
             any_on |= is_on;
@@ -570,6 +580,8 @@ fn collect_lists(el: &AXUIElement, depth: usize, deadline: Instant, out: &mut Ve
     }
     let role = ax::string_attribute(el, "AXRole");
     if matches!(role.as_deref(), Some("AXOutline" | "AXTable")) {
+        // SAFETY: `el` is a live reference, so the pointer is non-null and
+        // valid; `retain` takes its own +1 on the CF object.
         out.push(unsafe { CFRetained::retain(NonNull::from(el)) });
         return;
     }
@@ -589,10 +601,13 @@ fn inspect_row(
     app_name: &str,
     toggle_id: &str,
     deadline: Instant,
-) -> Option<(bool, bool)> {
+) -> (bool, bool) {
     let mut name_match = false;
     let mut checkbox_on = None;
-    let mut stack = vec![(unsafe { CFRetained::retain(NonNull::from(row)) }, 0usize)];
+    // SAFETY: `row` is a live reference, so the pointer is non-null and
+    // valid; `retain` takes its own +1 on the CF object.
+    let root = unsafe { CFRetained::retain(NonNull::from(row)) };
+    let mut stack = vec![(root, 0usize)];
     while let Some((el, depth)) = stack.pop() {
         if depth > 5 || Instant::now() >= deadline {
             continue;
@@ -616,7 +631,7 @@ fn inspect_row(
             }
         }
     }
-    Some((name_match, checkbox_on.unwrap_or(false)))
+    (name_match, checkbox_on.unwrap_or(false))
 }
 
 fn checkbox_is_on(el: &AXUIElement) -> bool {
@@ -624,7 +639,7 @@ fn checkbox_is_on(el: &AXUIElement) -> bool {
         return false;
     };
     val.downcast_ref::<CFNumber>()
-        .and_then(|n| n.as_i64())
+        .and_then(CFNumber::as_i64)
         .is_some_and(|n| n != 0)
 }
 
@@ -635,7 +650,7 @@ fn rects_overlap(a: crate::model::Rect, b: crate::model::Rect) -> bool {
 /// Find the Settings window and any modal or macOS auth sheet over it. Off
 /// the main thread: the window list can wait on WindowServer for a second
 /// when displays change.
-pub fn look() -> Settings {
+pub(crate) fn look() -> Settings {
     let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
         SETTINGS,
     ));
@@ -719,7 +734,7 @@ fn place(w: crate::model::Rect) -> NSPoint {
 /// Follow the Settings window. False once System Settings has quit (after
 /// appearing) or failed to launch within `STARTUP_GRACE_MS`, so the caller can
 /// stop.
-pub fn tick(settings: Settings) -> bool {
+pub(crate) fn tick(settings: Settings) -> bool {
     LAST_SETTINGS_RECT.set(settings.window);
     let front_window = settings.window.filter(|_| settings.front);
     let action = FOLLOW.with(|f| {

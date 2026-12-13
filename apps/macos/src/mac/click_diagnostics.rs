@@ -8,19 +8,19 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-pub const TARGET: &str = "AgentScreen::viewer_click";
-pub const SWITCH: &str = "AGENTSCREEN_VIEWER_CLICK_DIAGNOSTICS";
+pub(crate) const TARGET: &str = "AgentScreen::viewer_click";
+pub(crate) const SWITCH: &str = "AGENTSCREEN_VIEWER_CLICK_DIAGNOSTICS";
 
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var(SWITCH).as_deref() == Ok("1"))
 }
 
 #[derive(Clone, Copy)]
-pub struct Click(u64);
+pub(crate) struct Click(u64);
 
 #[derive(Clone, Copy)]
-pub enum Phase {
+pub(crate) enum Phase {
     Down,
     Up,
 }
@@ -33,7 +33,7 @@ thread_local! {
 }
 
 impl Click {
-    pub fn begin() -> Option<Self> {
+    pub(crate) fn begin() -> Option<Self> {
         Self::when(enabled())
     }
 
@@ -43,7 +43,7 @@ impl Click {
     }
 }
 
-pub fn within<T>(click: Option<Click>, phase: Phase, action: impl FnOnce() -> T) -> T {
+pub(crate) fn within<T>(click: Option<Click>, phase: Phase, action: impl FnOnce() -> T) -> T {
     struct Restore(Option<(Click, Phase)>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -54,7 +54,7 @@ pub fn within<T>(click: Option<Click>, phase: Phase, action: impl FnOnce() -> T)
     action()
 }
 
-pub enum Event {
+pub(crate) enum Event {
     Mapping {
         display: u32,
         window_frame: [f64; 4],
@@ -153,7 +153,7 @@ impl Event {
 }
 
 /// The closure is not evaluated without a Viewer click scope.
-pub fn emit(event: impl FnOnce() -> Event) {
+pub(crate) fn emit(event: impl FnOnce() -> Event) {
     let Some((click, phase)) = ACTIVE.with(Cell::get) else {
         return;
     };
@@ -185,7 +185,7 @@ pub fn emit(event: impl FnOnce() -> Event) {
 
 /// The same window-local point the event stamper writes. Missing bounds
 /// retain its existing zero-origin fallback.
-pub fn local_point(at: (f64, f64), bounds: Option<Rect>) -> (f64, f64) {
+pub(crate) fn local_point(at: (f64, f64), bounds: Option<Rect>) -> (f64, f64) {
     let origin = bounds.map_or((0.0, 0.0), |b| (b.x, b.y));
     (at.0 - origin.0, at.1 - origin.1)
 }
@@ -204,8 +204,8 @@ pub(super) mod tests {
     fn disabled_clicks_do_not_evaluate_or_emit_metadata() {
         let out = capture(|| {
             within(Click::when(false), Phase::Down, || {
-                emit(|| panic!("metadata collected"))
-            })
+                emit(|| panic!("metadata collected"));
+            });
         });
         assert!(out.is_empty());
     }
@@ -219,7 +219,7 @@ pub(super) mod tests {
                 emit(|| Event::Grab { held: false });
                 within(inner, Phase::Up, || emit(|| Event::Grab { held: true }));
                 within(None, Phase::Down, || {
-                    emit(|| panic!("disabled nested scope leaked"))
+                    emit(|| panic!("disabled nested scope leaked"));
                 });
                 emit(|| Event::Grab { held: false });
                 let result = std::panic::catch_unwind(|| {
@@ -350,7 +350,7 @@ pub(super) mod tests {
                         global: at,
                         bounds,
                         local: local_point(at, bounds),
-                    })
+                    });
                 });
             }
             emit(|| panic!("scope leaked"));

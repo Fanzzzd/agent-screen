@@ -48,6 +48,28 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// A size in points or pixels as a whole number of pixels, for ScreenCaptureKit:
+/// fractions are dropped and anything negative is 0.
+pub(super) fn whole(value: f64) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a float to int cast saturates, and display sizes are far below u32::MAX"
+    )]
+    let pixels = value as u32;
+    pixels
+}
+
+/// A pixel count for ScreenCaptureKit's `u32` sizes.
+pub(super) fn px(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// A pixel count as a coordinate.
+pub(super) fn coordinate(count: usize) -> f64 {
+    f64::from(px(count))
+}
+
 pub(super) fn rgb_bitmap_context(
     width: usize,
     height: usize,
@@ -55,6 +77,9 @@ pub(super) fn rgb_bitmap_context(
     error: &str,
 ) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGContext>, String> {
     let space = objc2_core_graphics::CGColorSpace::new_device_rgb().ok_or("no color space")?;
+    // SAFETY: a null data pointer asks CoreGraphics to allocate the bitmap
+    // itself, and `space` is a live color space for the call; the context
+    // retains it.
     unsafe {
         objc2_core_graphics::CGBitmapContextCreate(
             std::ptr::null_mut(),
@@ -78,6 +103,10 @@ pub(super) unsafe fn draw_and_encode(
 ) -> Result<Shot, String> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     let context = rgb_bitmap_context(width, height, 0, error)?;
+    // SAFETY: the caller guarantees `image` is a live CGImage for the call.
+    // `context` is a live bitmap context, which `CGContextDrawImage` and
+    // `CGBitmapContextCreateImage` accept, and the drawn image it makes is
+    // +1 owned by the `CFRetained` it comes in.
     unsafe {
         CGContextDrawImage(
             objc2_core_foundation::CFRetained::as_ptr(&context)
@@ -85,7 +114,7 @@ pub(super) unsafe fn draw_and_encode(
                 .cast(),
             CGRect::new(
                 CGPoint::new(0.0, 0.0),
-                CGSize::new(width as f64, height as f64),
+                CGSize::new(coordinate(width), coordinate(height)),
             ),
             image,
         );
@@ -105,7 +134,7 @@ pub(super) unsafe fn draw_and_encode(
 /// Convert a 420f `CVPixelBuffer` from `Capture` into a JPEG or PNG, scaling
 /// down proportionally when wider than `max_width`. Blocking: call off the
 /// main thread.
-pub fn encode_pixel_buffer(
+pub(crate) fn encode_pixel_buffer(
     buffer: &core_video::pixel_buffer::CVPixelBuffer,
     max_width: usize,
     format: Format,
@@ -116,6 +145,8 @@ pub fn encode_pixel_buffer(
     impl Drop for CfImage {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` is a non-null +1 CGImage from
+                // `VTCreateCGImageFromCVPixelBuffer`, released only here.
                 unsafe { CFRelease(self.0) };
             }
         }
@@ -127,11 +158,13 @@ pub fn encode_pixel_buffer(
         return Err("empty pixel buffer".into());
     }
     let mut raw_image: *mut c_void = std::ptr::null_mut();
+    // SAFETY: the buffer pointer is a live CVPixelBuffer for the call, null
+    // options are allowed, and `raw_image` is a valid out-pointer.
     let status = unsafe {
         VTCreateCGImageFromCVPixelBuffer(
             buffer.as_concrete_TypeRef().cast(),
             std::ptr::null(),
-            &mut raw_image,
+            &raw mut raw_image,
         )
     };
     if status != 0 || raw_image.is_null() {
@@ -145,6 +178,8 @@ pub fn encode_pixel_buffer(
     }
     let dst_w = max_w;
     let dst_h = ((src_h * dst_w + (src_w / 2)) / src_w).max(1);
+    // SAFETY: `image.0` is the live, non-null CGImage that `image` owns until
+    // the end of this function.
     unsafe { draw_and_encode(image.0, dst_w, dst_h, format, "could not draw scaled frame") }
 }
 
@@ -152,7 +187,7 @@ pub fn encode_pixel_buffer(
 /// size.
 pub(super) fn plain(size: (f64, f64), format: Format) -> Result<Shot, String> {
     use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext};
-    let (width, height) = (size.0 as usize, size.1 as usize);
+    let (width, height) = (whole(size.0) as usize, whole(size.1) as usize);
     let context = rgb_bitmap_context(width, height, 0, "could not draw the screenshot")?;
     CGContext::set_rgb_fill_color(Some(&context), 0.13, 0.13, 0.14, 1.0);
     CGContext::fill_rect(
@@ -175,12 +210,12 @@ pub(super) fn plain(size: (f64, f64), format: Format) -> Result<Shot, String> {
 }
 
 /// JPEG at quality 0.8, or PNG, through ImageIO.
-pub fn encode(image: &CGImage, format: Format) -> Result<Shot, String> {
+pub(crate) fn encode(image: &CGImage, format: Format) -> Result<Shot, String> {
     encode_raw(image.as_ptr().cast(), image.width(), image.height(), format)
 }
 
 /// Encode a raw `CGImageRef` pointer to PNG or JPEG through ImageIO.
-pub fn encode_cg_image(
+pub(crate) fn encode_cg_image(
     image: *const c_void,
     width: usize,
     height: usize,
@@ -210,6 +245,10 @@ fn encode_raw(
                 &[Retained::into_super(Retained::into_super(NSNumber::new_f64(0.8))).into()],
             )
         });
+    // SAFETY: `data` and `kind` are live NSMutableData and NSString objects
+    // (toll-free bridged to CFMutableData and CFString) for the call; `image`
+    // is a live CGImage the caller owns; `destination` is checked non-null and
+    // released exactly once, after it is finalized.
     unsafe {
         let destination = CGImageDestinationCreateWithData(
             Retained::as_ptr(&data).cast(),

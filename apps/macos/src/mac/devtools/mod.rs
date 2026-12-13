@@ -26,16 +26,16 @@ mod drag;
 #[cfg(test)]
 mod tests;
 
-pub use agents::{
+pub(crate) use agents::{
     any_agents, close_agents_window, end_agents, hold_agents, is_agents, mark_agents,
     on_agents_activated, quit_agents, start_users_browser,
 };
-pub use channel::{Channel, channel, has_pipe};
+pub(crate) use channel::{Channel, channel, has_pipe};
 pub(crate) use drag::Drag;
 
 /// A launch's hold on the agents' instances: no idle quit starts until it
 /// drops.
-pub struct AgentsHold(());
+pub(crate) struct AgentsHold(());
 
 /// The calls a drag makes to a page. `Pipe` is the real one; the tests
 /// swap in a recorder to fail any step.
@@ -60,7 +60,7 @@ pub(crate) struct Pipe(Page);
 
 /// Where a page the pipe asked for went.
 #[derive(Debug)]
-pub enum NewPage {
+pub(crate) enum NewPage {
     /// Into a new window, which the launch's catch takes: the window that
     /// shows `target`.
     Window { target: String },
@@ -77,7 +77,7 @@ pub enum NewPage {
 /// Whether the app at `bundle` is built on Chromium: Chrome, Edge, Brave,
 /// Arc and every Electron or CEF app ship Chromium's resources in a
 /// framework of their own.
-pub fn is_chromium(bundle: &Path) -> bool {
+pub(crate) fn is_chromium(bundle: &Path) -> bool {
     let Ok(frameworks) = std::fs::read_dir(bundle.join("Contents/Frameworks")) else {
         return false;
     };
@@ -91,8 +91,8 @@ pub fn is_chromium(bundle: &Path) -> bool {
 }
 
 /// The engine of the web pages an app shows: Chromium by its framework,
-/// Gecko by Firefox's, and WebKit for any other app with a web area.
-pub fn engine(pid: i32) -> Option<Engine> {
+/// Gecko by Firefox's, and `WebKit` for any other app with a web area.
+pub(crate) fn engine(pid: i32) -> Option<Engine> {
     let bundle = super::app::bundle_of(pid)?;
     Some(if is_chromium(&bundle) {
         Engine::Chromium
@@ -124,10 +124,13 @@ fn c_string(s: &str) -> std::io::Result<std::ffi::CString> {
 /// Two pipes, every end close-on-exec, so no other child inherits them.
 fn pipe() -> std::io::Result<(RawFd, RawFd)> {
     let mut fds = [0; 2];
+    // SAFETY: `fds` is an array of the two ints `pipe` fills in.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     for fd in fds {
+        // SAFETY: `fd` is a descriptor just returned by `pipe`; `F_SETFD`
+        // takes the flags by value.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     Ok((fds[0], fds[1]))
@@ -154,7 +157,7 @@ fn environment(extra: &[(String, String)]) -> Vec<String> {
 /// own TCC responsibility, the working directory /, nothing on stdin and
 /// stdout, and no other descriptor of Agent Screen's. The new pid; the
 /// pipe registers once the app answers on it.
-pub fn spawn(
+pub(crate) fn spawn(
     bundle: &Path,
     arguments: &[String],
     extra_environment: &[(String, String)],
@@ -170,9 +173,11 @@ pub fn spawn(
         .iter()
         .map(|e| c_string(e))
         .collect::<std::io::Result<Vec<_>>>()?;
-    let mut argv_ptrs: Vec<*mut libc::c_char> = argv.iter().map(|a| a.as_ptr() as *mut _).collect();
+    let mut argv_ptrs: Vec<*mut libc::c_char> =
+        argv.iter().map(|a| a.as_ptr().cast_mut()).collect();
     argv_ptrs.push(std::ptr::null_mut());
-    let mut envp_ptrs: Vec<*mut libc::c_char> = envp.iter().map(|e| e.as_ptr() as *mut _).collect();
+    let mut envp_ptrs: Vec<*mut libc::c_char> =
+        envp.iter().map(|e| e.as_ptr().cast_mut()).collect();
     envp_ptrs.push(std::ptr::null_mut());
 
     // Commands go from `to_app.1` to the app's fd 3; answers come from its
@@ -181,6 +186,8 @@ pub fn spawn(
     let from_app = match pipe() {
         Ok(p) => p,
         Err(e) => {
+            // SAFETY: both descriptors came from `pipe` above and are not
+            // used again.
             unsafe {
                 libc::close(to_app.0);
                 libc::close(to_app.1);
@@ -191,53 +198,86 @@ pub fn spawn(
     let null = c"/dev/null";
     let root = c"/";
     let mut pid: libc::pid_t = 0;
+    // SAFETY: `actions` and `attrs` are valid locals initialised before use and
+    // destroyed once after `posix_spawn`; every path string is a NUL-terminated
+    // C string, and `argv_ptrs` and `envp_ptrs` are NULL-terminated arrays of
+    // pointers into `argv` and `envp`, all outliving the call. The descriptors
+    // duped into the child are valid, and the parent's child-side ends are
+    // closed exactly once here.
     let result = unsafe {
         let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
         let mut attrs: libc::posix_spawnattr_t = std::ptr::null_mut();
-        libc::posix_spawn_file_actions_init(&mut actions);
-        libc::posix_spawnattr_init(&mut attrs);
-        libc::posix_spawn_file_actions_addopen(&mut actions, 0, null.as_ptr(), libc::O_RDONLY, 0);
-        libc::posix_spawn_file_actions_addopen(&mut actions, 1, null.as_ptr(), libc::O_WRONLY, 0);
-        libc::posix_spawn_file_actions_addopen(&mut actions, 2, null.as_ptr(), libc::O_WRONLY, 0);
-        libc::posix_spawn_file_actions_adddup2(&mut actions, to_app.0, 3);
-        libc::posix_spawn_file_actions_adddup2(&mut actions, from_app.1, 4);
-        libc::posix_spawn_file_actions_addchdir_np(&mut actions, root.as_ptr());
+        libc::posix_spawn_file_actions_init(&raw mut actions);
+        libc::posix_spawnattr_init(&raw mut attrs);
+        libc::posix_spawn_file_actions_addopen(
+            &raw mut actions,
+            0,
+            null.as_ptr(),
+            libc::O_RDONLY,
+            0,
+        );
+        libc::posix_spawn_file_actions_addopen(
+            &raw mut actions,
+            1,
+            null.as_ptr(),
+            libc::O_WRONLY,
+            0,
+        );
+        libc::posix_spawn_file_actions_addopen(
+            &raw mut actions,
+            2,
+            null.as_ptr(),
+            libc::O_WRONLY,
+            0,
+        );
+        libc::posix_spawn_file_actions_adddup2(&raw mut actions, to_app.0, 3);
+        libc::posix_spawn_file_actions_adddup2(&raw mut actions, from_app.1, 4);
+        libc::posix_spawn_file_actions_addchdir_np(&raw mut actions, root.as_ptr());
         let mut all: libc::sigset_t = 0;
         let mut none: libc::sigset_t = 0;
-        libc::sigfillset(&mut all);
-        libc::sigemptyset(&mut none);
-        libc::posix_spawnattr_setsigdefault(&mut attrs, &all);
-        libc::posix_spawnattr_setsigmask(&mut attrs, &none);
+        libc::sigfillset(&raw mut all);
+        libc::sigemptyset(&raw mut none);
+        libc::posix_spawnattr_setsigdefault(&raw mut attrs, &raw const all);
+        libc::posix_spawnattr_setsigmask(&raw mut attrs, &raw const none);
         libc::posix_spawnattr_setflags(
-            &mut attrs,
-            (libc::POSIX_SPAWN_CLOEXEC_DEFAULT
-                | libc::POSIX_SPAWN_SETSIGDEF
-                | libc::POSIX_SPAWN_SETSIGMASK) as libc::c_short
+            &raw mut attrs,
+            libc::c_short::try_from(
+                libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+                    | libc::POSIX_SPAWN_SETSIGDEF
+                    | libc::POSIX_SPAWN_SETSIGMASK,
+            )
+            .expect("the spawn flags fit posix_spawnattr_setflags' short")
                 | POSIX_SPAWN_SETSID,
         );
-        responsibility_spawnattrs_setdisclaim(&mut attrs, 1);
+        responsibility_spawnattrs_setdisclaim(&raw mut attrs, 1);
         let r = libc::posix_spawn(
-            &mut pid,
+            &raw mut pid,
             executable.as_ptr(),
-            &actions,
-            &attrs,
+            &raw const actions,
+            &raw const attrs,
             argv_ptrs.as_ptr(),
             envp_ptrs.as_ptr(),
         );
-        libc::posix_spawn_file_actions_destroy(&mut actions);
-        libc::posix_spawnattr_destroy(&mut attrs);
+        libc::posix_spawn_file_actions_destroy(&raw mut actions);
+        libc::posix_spawnattr_destroy(&raw mut attrs);
         libc::close(to_app.0);
         libc::close(from_app.1);
         r
     };
     if result != 0 {
+        // SAFETY: the parent's ends of both pipes are valid and not used
+        // again.
         unsafe {
             libc::close(to_app.1);
             libc::close(from_app.0);
         }
         return Err(std::io::Error::from_raw_os_error(result));
     }
+    // SAFETY: `to_app.1` is the parent's open write end of a pipe made here,
+    // and this `File` becomes its only owner.
     let writer = unsafe { std::fs::File::from_raw_fd(to_app.1) };
+    // SAFETY: `from_app.0` is the parent's open read end of a pipe made here,
+    // and this `File` becomes its only owner.
     let reader = unsafe { std::fs::File::from_raw_fd(from_app.0) };
     channel::attach(pid, writer, reader)?;
     log::info!("devtools: started pid {pid} with a pipe");
@@ -264,7 +304,7 @@ fn page_view(value: &Value) -> Option<PageView> {
 }
 
 /// A page under a point, and where its viewport is.
-pub struct Page {
+pub(crate) struct Page {
     channel: Arc<Channel>,
     session: String,
     viewport: Viewport,
@@ -273,7 +313,7 @@ pub struct Page {
 
 impl Page {
     /// The window the page shows in.
-    pub fn window(&self) -> WindowTarget {
+    pub(crate) fn window(&self) -> WindowTarget {
         self.window
     }
 }
@@ -330,7 +370,7 @@ fn page_at(
         .find(|&d| super::cg::display_bounds(d).contains(at))
         .and_then(|d| {
             let points = super::cg::display_bounds(d).width;
-            super::cg::pixel_size(d).map(|(w, _)| w as f64 / points)
+            super::cg::pixel_size(d).map(|(w, _)| f64::from(w) / points)
         })
         .unwrap_or(1.0);
     let (chosen, viewport) = rules::choose(bounds, area, backing, &views).ok_or_else(|| {
@@ -353,7 +393,7 @@ fn page_at(
 }
 
 /// How a drag that starts at a point goes out, and what it needs.
-pub enum Route {
+pub(crate) enum Route {
     Pipe(Page),
     Posted,
     /// A web page with no pipe: the app's name.
@@ -364,9 +404,9 @@ pub enum Route {
 
 /// How a drag starting at the global point `at` goes out: through the
 /// window's app's pipe when it is in a web page and the app has one, or
-/// nowhere when it is in a Chromium or WebKit page and the app has none.
+/// nowhere when it is in a Chromium or `WebKit` page and the app has none.
 /// Blocks on the app; call it off the main thread.
-pub fn route(window: Option<(WindowTarget, Rect)>, at: (f64, f64)) -> Route {
+pub(crate) fn route(window: Option<(WindowTarget, Rect)>, at: (f64, f64)) -> Route {
     let Some((target, bounds)) = window else {
         return Route::Posted;
     };
@@ -402,7 +442,7 @@ pub fn route(window: Option<(WindowTarget, Rect)>, at: (f64, f64)) -> Route {
 
 /// What became of choosing a web page's `<select>` option through the pipe.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SelectChoice {
+pub(crate) enum SelectChoice {
     /// No pipe, or the point is in a frame from another site, which the
     /// page's script can't look into: choose another way.
     Unpiped,
@@ -434,7 +474,7 @@ pub enum SelectChoice {
 /// one input event and one change event, as from the user's choice in the
 /// open menu. A page script sees them as untrusted (`isTrusted` false), as
 /// for any script's events.
-const CHOOSE: &str = r#"((x, y, title, expected) => {
+const CHOOSE: &str = r"((x, y, title, expected) => {
   let doc = document, hit = null;
   for (let depth = 0; depth < 8; depth++) {
     hit = doc.elementFromPoint(x, y);
@@ -466,7 +506,7 @@ const CHOOSE: &str = r#"((x, y, title, expected) => {
   select.dispatchEvent(new Event('input', { bubbles: true }));
   select.dispatchEvent(new Event('change', { bubbles: true }));
   return JSON.stringify({ kind: 'chosen' });
-})"#;
+})";
 
 /// Choose the option titled `title` of the select at the global point `at`
 /// of `window`, whose frame is `bounds`, through the app's pipe: nothing
@@ -475,7 +515,7 @@ const CHOOSE: &str = r#"((x, y, title, expected) => {
 /// else may be another one, and is left alone. `stopped` is asked just
 /// before the page's script runs. Blocks on the app; call it off the main
 /// thread.
-pub fn choose_option(
+pub(crate) fn choose_option(
     window: WindowTarget,
     bounds: Rect,
     at: (f64, f64),
@@ -527,7 +567,7 @@ pub fn choose_option(
 
 /// What an agent hears when its drag lands in a web page of an app that
 /// has no pipe.
-pub fn refused_message(app: &str) -> String {
+pub(crate) fn refused_message(app: &str) -> String {
     format!(
         "{app} shows a web page there, and a drag in a web page needs a DevTools pipe into the app, which {app} doesn't have: launch_app didn't start it with one. Agent Screen won't press the user's own mouse button for it, so nothing was sent. To drag here, start a new instance with launch_app (for a browser, with arguments such as --user-data-dir=/tmp/profile, as a browser's default profile takes no pipe). A fresh profile has separate sign-ins and does not keep the user's existing login session. If that session is required, keep this window and call request_help for the user to do the drag; starting another profile will not add a pipe to this window. To select text, click and then shift-click, or use the keyboard."
     )

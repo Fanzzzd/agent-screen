@@ -31,7 +31,7 @@ use std::collections::HashMap;
 
 /// Whether macOS lets Agent Screen notify.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Auth {
+pub(crate) enum Auth {
     /// Not known yet.
     #[default]
     Unknown,
@@ -44,7 +44,7 @@ pub enum Auth {
 
 /// What the user did with a notification about a display.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Action {
+pub(crate) enum Action {
     /// Clicked it: open the display.
     Open,
     /// A Help Request's Take Over.
@@ -57,7 +57,7 @@ pub enum Action {
 
 /// What a notification tells the user about a display.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Note {
+pub(crate) enum Note {
     /// The agent asks for help, with its reason. `answers`: its agent
     /// understands Continue and Reply. `takeover`: the display supports
     /// Viewer Takeover (false for physical User Displays).
@@ -91,12 +91,12 @@ pub enum Note {
 impl Note {
     fn prefix(&self) -> &'static str {
         match self {
-            Note::Help { .. } => "help",
-            Note::Input(_) => "input",
-            Note::Window { .. } => "window",
-            Note::Elsewhere { .. } => "where",
-            Note::Control(_) => "control",
-            Note::Review { .. } | Note::Disconnected { .. } => "review",
+            Self::Help { .. } => "help",
+            Self::Input(_) => "input",
+            Self::Window { .. } => "window",
+            Self::Elsewhere { .. } => "where",
+            Self::Control(_) => "control",
+            Self::Review { .. } | Self::Disconnected { .. } => "review",
         }
     }
 }
@@ -161,7 +161,7 @@ define_class!(
                         display,
                         request,
                         action,
-                    })
+                    });
                 });
             }
             handler.call(());
@@ -222,7 +222,9 @@ const USER_ANSWERS_CATEGORY: &str = "help-user-answers";
 /// The user info key of a Help Request notification's request id.
 const REQUEST_KEY: &str = "request";
 
-pub fn install() {
+pub(crate) fn install() {
+    // SAFETY: `Delegate` is a class defined in this file that inherits
+    // `NSObject`, whose `-init` takes no arguments and returns the object.
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
     center().setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let take_over = UNNotificationAction::actionWithIdentifier_title_options(
@@ -269,8 +271,10 @@ pub fn install() {
 
 /// Ask macOS whether Agent Screen may notify; the answer arrives as
 /// `Native::NotificationAuth`.
-pub fn check() {
+pub(crate) fn check() {
     let done = RcBlock::new(|settings: core::ptr::NonNull<UNNotificationSettings>| {
+        // SAFETY: UserNotifications passes a valid settings object to the
+        // completion handler and keeps it alive until the handler returns.
         let status = unsafe { settings.as_ref() }.authorizationStatus();
         let auth = if status == UNAuthorizationStatus::NotDetermined {
             Auth::NotAsked
@@ -285,8 +289,10 @@ pub fn check() {
 }
 
 /// Show macOS's prompt, when it still shows one; then check again.
-pub fn request() {
+pub(crate) fn request() {
     let done = RcBlock::new(|granted: Bool, error: *mut NSError| {
+        // SAFETY: UserNotifications passes either null or a valid NSError
+        // that lives until the handler returns.
         if let Some(error) = unsafe { error.as_ref() } {
             log::warn!("notifications: {}", error.localizedDescription());
         }
@@ -299,49 +305,9 @@ pub fn request() {
     );
 }
 
-/// Post `note` about a display, replacing what its notification of the
-/// same kind said; or withdraw both of its notifications with `None`.
-/// Posting the same note again does nothing. `agent` names the client,
-/// `task` is the rest of the Display Label.
-pub fn update(display: u32, agent: &str, task: &str, note: Option<Note>) {
-    let Some(note) = note else {
-        for prefix in ["help", "window", "where", "control", "review", "input"] {
-            withdraw(display, prefix);
-        }
-        return;
-    };
-    let id = identifier(note.prefix(), display);
-    let before = POSTED.with(|p| p.borrow().get(&id).cloned());
-    if before.as_ref() == Some(&note) {
-        return;
-    }
-    POSTED.with(|p| p.borrow_mut().insert(id.clone(), note.clone()));
-    let same_words = matches!(
-        (&before, &note),
-        (Some(Note::Help { reason: old, .. }), Note::Help { reason, .. }) if old == reason
-    );
-    // The agent asked again with the same words: the banner stays, and
-    // answers the new request (`answering`).
-    let same_actions = matches!(
-        (&before, &note),
-        (
-            Some(Note::Help {
-                answers: old_a,
-                takeover: old_t,
-                ..
-            }),
-            Note::Help {
-                answers,
-                takeover,
-                ..
-            }
-        ) if old_a == answers && old_t == takeover
-    );
-    if same_words && same_actions {
-        return;
-    }
-
-    let (title, body) = match &note {
+/// The title and body of the notification that says `note` for `agent`.
+fn words(agent: &str, note: &Note) -> (String, String) {
+    match note {
         Note::Input(reason) => (
             tf!("{agent} wants to use your mouse", "{agent} 想用你的鼠标"),
             tf!(
@@ -445,7 +411,87 @@ pub fn update(display: u32, agent: &str, task: &str, note: Option<Note>) {
                 )
             },
         ),
+    }
+}
+
+/// Sound, action buttons and the request number of a Help Request's
+/// notification.
+fn decorate_help(
+    content: &UNMutableNotificationContent,
+    id: &str,
+    request: u64,
+    answers: bool,
+    takeover: bool,
+    same_words: bool,
+) {
+    if !same_words {
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+    }
+    let category = match (takeover, answers) {
+        (true, true) => Some(ANSWERS_CATEGORY),
+        (true, false) => Some(HELP_CATEGORY),
+        (false, true) => Some(USER_ANSWERS_CATEGORY),
+        (false, false) => None,
     };
+    if let Some(category) = category {
+        content.setCategoryIdentifier(&NSString::from_str(category));
+    }
+    SHOWN.with(|s| s.borrow_mut().insert(id.to_owned(), request));
+    let key = NSString::from_str(REQUEST_KEY);
+    let value = NSNumber::new_u64(request);
+    let info = NSDictionary::<NSString, NSNumber>::from_slices(&[&*key], &[&*value]);
+    // SAFETY: the dictionary's generic types only narrow its keys and
+    // values, and a string to a number is a property list, as user
+    // info must be.
+    unsafe {
+        let info: Retained<NSDictionary> = Retained::cast_unchecked(info);
+        content.setUserInfo(&info);
+    }
+}
+
+/// Post `note` about a display, replacing what its notification of the
+/// same kind said; or withdraw both of its notifications with `None`.
+/// Posting the same note again does nothing. `agent` names the client,
+/// `task` is the rest of the Display Label.
+pub(crate) fn update(display: u32, agent: &str, task: &str, note: Option<Note>) {
+    let Some(note) = note else {
+        for prefix in ["help", "window", "where", "control", "review", "input"] {
+            withdraw(display, prefix);
+        }
+        return;
+    };
+    let id = identifier(note.prefix(), display);
+    let before = POSTED.with(|p| p.borrow().get(&id).cloned());
+    if before.as_ref() == Some(&note) {
+        return;
+    }
+    POSTED.with(|p| p.borrow_mut().insert(id.clone(), note.clone()));
+    let same_words = matches!(
+        (&before, &note),
+        (Some(Note::Help { reason: old, .. }), Note::Help { reason, .. }) if old == reason
+    );
+    // The agent asked again with the same words: the banner stays, and
+    // answers the new request (`answering`).
+    let same_actions = matches!(
+        (&before, &note),
+        (
+            Some(Note::Help {
+                answers: old_a,
+                takeover: old_t,
+                ..
+            }),
+            Note::Help {
+                answers,
+                takeover,
+                ..
+            }
+        ) if old_a == answers && old_t == takeover
+    );
+    if same_words && same_actions {
+        return;
+    }
+
+    let (title, body) = words(agent, &note);
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(&title));
     content.setSubtitle(&NSString::from_str(task));
@@ -462,73 +508,54 @@ pub fn update(display: u32, agent: &str, task: &str, note: Option<Note>) {
         ..
     } = &note
     {
-        if !same_words {
-            content.setSound(Some(&UNNotificationSound::defaultSound()));
-        }
-        let category = match (*takeover, *answers) {
-            (true, true) => Some(ANSWERS_CATEGORY),
-            (true, false) => Some(HELP_CATEGORY),
-            (false, true) => Some(USER_ANSWERS_CATEGORY),
-            (false, false) => None,
-        };
-        if let Some(category) = category {
-            content.setCategoryIdentifier(&NSString::from_str(category));
-        }
-        SHOWN.with(|s| s.borrow_mut().insert(id.clone(), *request));
-        let key = NSString::from_str(REQUEST_KEY);
-        let value = NSNumber::new_u64(*request);
-        let info = NSDictionary::<NSString, NSNumber>::from_slices(&[&*key], &[&*value]);
-        // SAFETY: the dictionary's generic types only narrow its keys and
-        // values, and a string to a number is a property list, as user
-        // info must be.
-        unsafe {
-            let info: Retained<NSDictionary> = Retained::cast_unchecked(info);
-            content.setUserInfo(&info);
-        }
+        decorate_help(&content, &id, *request, *answers, *takeover, same_words);
     }
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
         &NSString::from_str(&id),
         &content,
         None,
     );
-    let added = RcBlock::new(move |error: *mut NSError| match unsafe { error.as_ref() } {
-        // Not allowed: the Help Card and the menu bar icon still show it.
-        Some(error) => log::info!("notification not posted: {}", error.localizedDescription()),
-        None => {
-            let id = id.clone();
-            // Withdrawn while macOS was adding it.
-            native::main_async(move || {
-                if POSTED.with(|p| !p.borrow().contains_key(&id)) {
-                    withdraw_id(&id);
-                }
-            });
+    let added = RcBlock::new(move |error: *mut NSError| {
+        // SAFETY: UserNotifications passes either null or a valid NSError
+        // that lives until the handler returns.
+        if let Some(error) = unsafe { error.as_ref() } {
+            // Not allowed: the Help Card and the menu bar icon still show it.
+            log::info!("notification not posted: {}", error.localizedDescription());
+            return;
         }
+        let id = id.clone();
+        // Withdrawn while macOS was adding it.
+        native::main_async(move || {
+            if POSTED.with(|p| !p.borrow().contains_key(&id)) {
+                withdraw_id(&id);
+            }
+        });
     });
     center().addNotificationRequest_withCompletionHandler(&request, Some(&added));
 }
 
 /// Withdraw only the Help Request's notification of a display.
-pub fn withdraw_help(display: u32) {
+pub(crate) fn withdraw_help(display: u32) {
     withdraw(display, "help");
 }
 
 /// Withdraw only the Window Request's notification of a display.
-pub fn withdraw_window(display: u32) {
+pub(crate) fn withdraw_window(display: u32) {
     withdraw(display, "window");
 }
 
 /// Withdraw the note saying where an app's windows are, so the next one
 /// shows again.
-pub fn withdraw_where(display: u32) {
+pub(crate) fn withdraw_where(display: u32) {
     withdraw(display, "where");
 }
 
 /// Withdraw only the Control Request's notification of a display.
-pub fn withdraw_control(display: u32) {
+pub(crate) fn withdraw_control(display: u32) {
     withdraw(display, "control");
 }
 
-pub fn withdraw_input(display: u32) {
+pub(crate) fn withdraw_input(display: u32) {
     withdraw(display, "input");
 }
 
