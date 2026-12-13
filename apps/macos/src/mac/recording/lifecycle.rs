@@ -101,8 +101,7 @@ pub(crate) fn start_reserved(
         width: bounds.width,
         height: bounds.height,
     };
-    let writer = open_timeline(&timeline, logical, pixels, codec)?;
-    let mut partial = PartialFiles(vec![timeline.clone(), video.clone()]);
+    let (writer, mut partial) = open_timeline(&timeline, &video, logical, pixels, codec)?;
     if let Err(error) = stream.start_capture() {
         abandon_timeline(writer, &mut partial, &timeline);
         cleanup_partial_output(
@@ -256,19 +255,25 @@ fn output_configuration(
     Ok((configured, codec))
 }
 
-/// Create the timeline file and write its metadata line.
+/// Create the timeline file, arm cleanup immediately after creation, and write
+/// its metadata line.
 fn open_timeline(
     timeline: &Path,
+    video: &Path,
     logical: Size,
     pixels: (u32, u32),
     codec: &str,
-) -> Result<BufWriter<std::fs::File>, String> {
+) -> Result<(BufWriter<std::fs::File>, PartialFiles), String> {
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(timeline)
         .map_err(|e| format!("can't write {}: {e}", timeline.display()))?;
+    // Armed right after `create_new` (and before `writer` so drop closes the fd
+    // before removing the file) so a write or flush failure never leaves an
+    // incomplete timeline behind.
+    let partial = PartialFiles(vec![timeline.to_path_buf(), video.to_path_buf()]);
     let mut writer = BufWriter::new(file);
     writeln!(
         writer,
@@ -285,7 +290,7 @@ fn open_timeline(
     )
     .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
-    Ok(writer)
+    Ok((writer, partial))
 }
 
 /// Stop the recording of display `id` that `token` names after `LONGEST`, if

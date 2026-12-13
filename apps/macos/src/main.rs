@@ -3,12 +3,21 @@
 //! or keyboard.
 
 // Before the modules, so the macros are in scope in each of them.
-/// Write to stdout for a CLI subcommand, whose stdout is its result. A
-/// reader that closed the pipe is nothing to report.
+/// Write to stdout for a CLI subcommand and flush it. A closed pipe exits
+/// cleanly; any other write or flush failure (such as ENOSPC on a redirected
+/// dump) prints to stderr and returns `Err(1)`.
 macro_rules! cli_out {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        write!(std::io::stdout(), $($arg)*).ok();
+        let mut out = std::io::stdout().lock();
+        match out.write_fmt(format_args!($($arg)*)).and_then(|()| out.flush()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(err) => {
+                cli_err!("Agent Screen: failed writing stdout: {err}\n");
+                Err(1)
+            }
+        }
     }};
 }
 
@@ -269,8 +278,7 @@ fn colorsync(command: Option<&str>) -> i32 {
     let prompt = "Agent Screen wants to keep macOS's list of displays short, so the Mac doesn't stutter when displays change.";
     let result = match command {
         None => {
-            cli_out!("helper: {:?}\n", colorsync::helper());
-            return 0;
+            return cli_out!("helper: {:?}\n", colorsync::helper()).map_or_else(|c| c, |()| 0);
         }
         Some("setup") => colorsync::set_up(prompt).map(|()| "set up".to_string()),
         Some("remove") => colorsync::remove(prompt).map(|()| "removed".to_string()),
@@ -281,10 +289,7 @@ fn colorsync(command: Option<&str>) -> i32 {
         Some(other) => Err(format!("unknown command {other}")),
     };
     match result {
-        Ok(done) => {
-            cli_out!("{done}\n");
-            0
-        }
+        Ok(done) => cli_out!("{done}\n").map_or_else(|c| c, |()| 0),
         Err(error) => {
             cli_err!("Agent Screen colorsync: {error}\n");
             1
@@ -311,15 +316,16 @@ fn permissions_cli(args: &[String]) -> i32 {
         return 1;
     }
     if !yes {
-        cli_out!(
+        if let Err(code) = cli_out!(
             "This clears only Agent Screen's Screen Recording, Accessibility and Input Monitoring entries ({}), ends any open Agent Displays, and reopens Settings so you can turn them on again.\nReset? [y/N] ",
             mac::permissions::bundle_id()
-        );
-        std::io::stdout().flush().ok();
+        ) {
+            return code;
+        }
         let mut answer = String::new();
         std::io::stdin().lock().read_line(&mut answer).ok();
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            cli_out!("Nothing was reset.\n");
+            let _ = cli_out!("Nothing was reset.\n").ok();
             return 1;
         }
     }
@@ -344,14 +350,14 @@ fn permissions_cli(args: &[String]) -> i32 {
                     );
                     return 1;
                 }
-                if reply["result"]["status"] == "confirm" {
+                let printed = if reply["result"]["status"] == "confirm" {
                     cli_out!(
                         "Agent Screen's Settings asks too: press Reset & Reopen there to reset.\n"
-                    );
+                    )
                 } else {
-                    cli_out!("Agent Screen quits, resets its permissions and opens Settings.\n");
-                }
-                return 0;
+                    cli_out!("Agent Screen quits, resets its permissions and opens Settings.\n")
+                };
+                return printed.map_or_else(|c| c, |()| 0);
             }
             Err(e) => matches!(
                 e.kind(),
@@ -372,10 +378,8 @@ fn permissions_cli(args: &[String]) -> i32 {
         return 1;
     }
     match mac::permissions::reset_and_relaunch() {
-        Ok(()) => {
-            cli_out!("Agent Screen's permissions reset now; Settings opens next.\n");
-            0
-        }
+        Ok(()) => cli_out!("Agent Screen's permissions reset now; Settings opens next.\n")
+            .map_or_else(|c| c, |()| 0),
         Err(error) => {
             cli_err!("Agent Screen permissions: {error}\n");
             1
@@ -415,26 +419,20 @@ fn app_menu(cx: &mut App) {
 /// on to start it.
 fn cli() -> Option<i32> {
     match std::env::args().nth(1).as_deref() {
-        Some("--help" | "-h" | "help") => {
-            cli_out!("{USAGE}");
-            Some(0)
-        }
-        Some("--version" | "-V") => {
+        Some("--help" | "-h" | "help") => Some(cli_out!("{USAGE}").map_or_else(|c| c, |()| 0)),
+        Some("--version" | "-V") => Some(
             cli_out!(
                 "{}\n",
                 agent_screen_mcp::diagnostics::version(env!("CARGO_PKG_VERSION"))
-            );
-            Some(0)
-        }
+            )
+            .map_or_else(|c| c, |()| 0),
+        ),
         Some("diagnostics") => {
             match agent_screen_mcp::diagnostics::cli(
                 &std::env::args().skip(2).collect::<Vec<_>>(),
                 env!("CARGO_PKG_VERSION"),
             ) {
-                Ok(report) => {
-                    cli_out!("{report}");
-                    Some(0)
-                }
+                Ok(report) => Some(cli_out!("{report}").map_or_else(|c| c, |()| 0)),
                 Err(error) => {
                     cli_err!("{error}\n");
                     Some(2)
@@ -481,10 +479,9 @@ fn mcp_cli() -> Option<i32> {
         if let Some(out) = agent_screen_mcp::install::cli::run(&command, rest, &exe, &env) {
             if out.code == 2 {
                 cli_err!("{}", out.text);
-            } else {
-                cli_out!("{}", out.text);
+                return Some(out.code);
             }
-            return Some(out.code);
+            return Some(cli_out!("{}", out.text).map_or_else(|c| c, |()| out.code));
         }
     }
     // `AgentScreen mcp`: the pipe a client starts over stdio. It forwards

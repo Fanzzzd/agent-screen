@@ -69,35 +69,45 @@ impl Report {
     }
 }
 
-/// UUIDs of the online displays, upper case.
-pub fn online() -> BTreeSet<String> {
+/// UUIDs of the online displays, upper case. Fails if CoreGraphics cannot list
+/// online displays or any online display's UUID cannot be formatted, so
+/// reclamation never acts on an incomplete set.
+pub fn online() -> Result<BTreeSet<String>, String> {
     let mut ids = [0u32; 64];
     let mut count = 0u32;
     // SAFETY: `ids` holds 64 `u32`s, the capacity passed as `max`, and `count`
     // is a valid `u32` out-parameter; both outlive the call.
-    unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
-    ids[..(count as usize).min(ids.len())]
-        .iter()
-        .filter_map(|&display| {
-            // SAFETY: takes a plain display ID; returns a +1 retained UUID or null.
-            let id = unsafe { CGDisplayCreateUUIDFromDisplayID(display) };
-            if id.is_null() {
-                return None;
-            }
-            // SAFETY: `id` is non-null and owned by us (Create rule), so the
-            // wrapper takes over the one retain and releases it on drop.
-            let id = unsafe { CFUUID::wrap_under_create_rule(id) };
-            // SAFETY: `id` is a live CFUUID and a null allocator selects the
-            // default one; the result is a +1 retained CFString or null.
-            let text = unsafe { CFUUIDCreateString(std::ptr::null(), id.as_concrete_TypeRef()) };
-            if text.is_null() {
-                return None;
-            }
-            // SAFETY: `text` is non-null and owned by us (Create rule).
-            let text = unsafe { CFString::wrap_under_create_rule(text) };
-            Some(text.to_string().to_ascii_uppercase())
-        })
-        .collect()
+    let status = unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
+    if status != 0 {
+        return Err(format!(
+            "CGGetOnlineDisplayList failed with status {status}"
+        ));
+    }
+    let mut uuids = BTreeSet::new();
+    for &display in &ids[..(count as usize).min(ids.len())] {
+        // SAFETY: takes a plain display ID; returns a +1 retained UUID or null.
+        let id = unsafe { CGDisplayCreateUUIDFromDisplayID(display) };
+        if id.is_null() {
+            return Err(format!(
+                "CGDisplayCreateUUIDFromDisplayID returned null for online display {display}"
+            ));
+        }
+        // SAFETY: `id` is non-null and owned by us (Create rule), so the
+        // wrapper takes over the one retain and releases it on drop.
+        let id = unsafe { CFUUID::wrap_under_create_rule(id) };
+        // SAFETY: `id` is a live CFUUID and a null allocator selects the
+        // default one; the result is a +1 retained CFString or null.
+        let text = unsafe { CFUUIDCreateString(std::ptr::null(), id.as_concrete_TypeRef()) };
+        if text.is_null() {
+            return Err(format!(
+                "CFUUIDCreateString returned null for online display {display}"
+            ));
+        }
+        // SAFETY: `text` is non-null and owned by us (Create rule).
+        let text = unsafe { CFString::wrap_under_create_rule(text) };
+        uuids.insert(text.to_string().to_ascii_uppercase());
+    }
+    Ok(uuids)
 }
 
 /// Unregister, giving up after `UNREGISTER_LIMIT`: `SimpleDisplay` saw the
@@ -328,7 +338,7 @@ pub fn languages() -> BTreeSet<String> {
 
 /// One run. Needs root and the lock.
 pub fn run(keep: &BTreeSet<String>) -> Result<Report, String> {
-    let online = online();
+    let online = online()?;
     let (registry, _, _, _, _) = read()?;
     let bytes_before = std::fs::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
     let plan = policy::plan(&registry, &online, keep).map_err(|e| e.0)?;
@@ -341,7 +351,7 @@ pub fn run(keep: &BTreeSet<String>) -> Result<Report, String> {
     for uuid in &plan.remove {
         // A display that came online since keeps its record: look again
         // right before each one.
-        if self::online().contains(uuid) {
+        if self::online()?.contains(uuid) {
             continue;
         }
         if unregister(uuid)? {

@@ -472,10 +472,30 @@ mod required_params_tests {
 
     #[test]
     fn a_missing_or_mistyped_integer_is_an_error() {
-        let p = params(&json!({ "text": "7", "null": null }));
-        for key in ["absent", "text", "null"] {
+        let p = params(&json!({ "text": "7", "null": null, "frac": 7.8, "neg_frac": -1.2 }));
+        for key in ["absent", "text", "null", "frac", "neg_frac"] {
             let error = Args(&p).require_int(key).unwrap_err();
             assert_eq!(message(error), format!("{key} must be an integer"));
         }
+        assert_eq!(Args(&p).int("frac"), None);
+        assert_eq!(Args(&p).int("neg_frac"), None);
+    }
+
+    #[test]
+    fn negative_element_index_misses_element_zero() {
+        let mut numbers = crate::numbers::Numbers::default();
+        assert_eq!(numbers.renumber(vec!["first", "second"]), vec![0, 1]);
+        assert_eq!(
+            crate::control::agent::elements::lookup_numbered(&numbers, 0),
+            (Some("first"), true)
+        );
+        assert_eq!(
+            crate::control::agent::elements::lookup_numbered(&numbers, -1),
+            (None, false)
+        );
+        assert_eq!(
+            crate::control::agent::elements::lookup_numbered(&numbers, i64::MIN),
+            (None, false)
+        );
     }
 }

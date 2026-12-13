@@ -289,6 +289,16 @@ pub(super) async fn element_action(
     Ok(Arm::Finish(Ok(json!({}))))
 }
 
+/// Look up a numbered element without clamping negative indices onto element `0`.
+pub(super) fn lookup_numbered<T: Clone + Eq + std::hash::Hash>(
+    numbers: &numbers::Numbers<T>,
+    index: i64,
+) -> (Option<T>, bool) {
+    usize::try_from(index).ok().map_or((None, false), |idx| {
+        (numbers.get(idx).cloned(), numbers.issued(idx))
+    })
+}
+
 /// The element the agent numbered, checked to be in the window still.
 async fn numbered_element(
     core: &Entity<Core>,
@@ -298,13 +308,9 @@ async fn numbered_element(
     cx: &mut AsyncApp,
 ) -> Result<ax::Element, ControlError> {
     let element = core.read_with(cx, |c, _| {
-        let numbers = c.elements.get(&(id, target.window_id));
-        numbers.map(|n| {
-            (
-                n.get(cast::count(index)).cloned(),
-                n.issued(cast::count(index)),
-            )
-        })
+        c.elements
+            .get(&(id, target.window_id))
+            .map(|n| lookup_numbered(n, index))
     });
     let element = match element {
         None => {

@@ -635,7 +635,23 @@ impl Args<'_> {
     }
     pub(super) fn int(&self, key: &str) -> Option<i64> {
         let value = self.0.get(key)?;
-        value.as_i64().or_else(|| value.as_f64().map(cast::px))
+        value.as_i64().or_else(|| {
+            // Integers a double holds exactly, matching `crates/mcp/src/tools/args.rs`:
+            // whole numbers like `3.0` work, while fractional values like `7.8` are
+            // rejected instead of silently rounding onto another live target.
+            const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+            value
+                .as_f64()
+                .filter(|f| f.fract() == 0.0 && f.abs() <= EXACT)
+                .map(|f| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "a whole number within 2^53 fits an i64"
+                    )]
+                    let whole = f as i64;
+                    whole
+                })
+        })
     }
     pub(super) fn bool(&self, key: &str) -> Option<bool> {
         self.0.get(key)?.as_bool()

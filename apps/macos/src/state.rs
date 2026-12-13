@@ -103,10 +103,7 @@ pub(crate) fn dump_command(args: &[String]) -> i32 {
     let dir = agent_screen_mcp::endpoint::state_dir();
     let dump = Store::open(&dir, instance.as_deref()).dump();
     match serde_json::to_string_pretty(&dump.to_json()) {
-        Ok(text) => {
-            cli_out!("{text}\n");
-            0
-        }
+        Ok(text) => cli_out!("{text}\n").map_or_else(|c| c, |()| 0),
         Err(error) => {
             cli_err!("{error}\n");
             1
