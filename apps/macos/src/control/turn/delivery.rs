@@ -175,9 +175,13 @@ pub(in crate::control) async fn take_turn(
                     "the {app} window closed while you waited for it"
                 )));
             }
-            // The mover could have started or finished during the lookup.
+            // The mover could have started or finished during the lookup:
+            // check again, but past the deadline decide now from fresh
+            // state, never via the protection fallback.
             looked = Instant::now();
-            continue;
+            if Instant::now() < until {
+                continue;
+            }
         }
         if Instant::now() >= until {
             if !same_live(cx) {
@@ -192,28 +196,13 @@ pub(in crate::control) async fn take_turn(
                     c.displays.turn_entries(id, Some(w), now),
                 )
             });
-            match at {
-                AtTimeout::Arrived => {
-                    break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
-                }
-                AtTimeout::Arriving => {
-                    break Err(ControlError::with_code(
-                        "window_pending",
-                        format!(
-                            "the {app} window is being moved to this display right now and should arrive in about 2 s. Before acting on it, confirm it is here with get_window_state or wait_for_change on this display. Don't call place_window again for it"
-                        ),
-                    ));
-                }
-                AtTimeout::InLine => {}
+            if at == AtTimeout::Arrived {
+                break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
             }
-            let mut message = format!(
-                "the {app} window is with another agent session, which is using it. It moves to you when that session is done with it, marks it free, or has not used it for 30 s. Repeat place_window, or do other work first. Nobody asks the user, so don't ask them to quit the app"
-            );
-            if !entries.is_empty() {
-                message.push('\n');
-                message.push_str(&window_turn::line(&entries));
-            }
-            break Err(ControlError::with_code("window_pending", message));
+            break Err(ControlError::with_code(
+                "window_pending",
+                pending_message(&app, w, at, &entries),
+            ));
         }
         cx.background_executor().timer(TICK).await;
     };
@@ -231,6 +220,25 @@ pub(in crate::control) async fn take_turn(
         WAIT_SEQ.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
     }
     outcome
+}
+
+/// The `window_pending` text at the queue timeout, with the turn news
+/// `turn_entries` just consumed for this session, any window's.
+fn pending_message(app: &str, w: u32, at: AtTimeout, entries: &[window_turn::Entry]) -> String {
+    let mut message = if at == AtTimeout::Arriving {
+        format!(
+            "the {app} window (window_id {w}) is being moved to this display right now and should arrive in about 2 s. Confirm it with get_window_state or wait_for_change on this display before acting on it, and don't repeat place_window while it moves. If it has not arrived, the move rolled back: call place_window again"
+        )
+    } else {
+        format!(
+            "the {app} window is with another agent session, which is using it. It moves to you when that session is done with it, marks it free, or has not used it for 30 s. Repeat place_window, or do other work first. Nobody asks the user, so don't ask them to quit the app"
+        )
+    };
+    if !entries.is_empty() {
+        message.push('\n');
+        message.push_str(&window_turn::line(entries));
+    }
+    message
 }
 
 /// The user's words name the window (rule 17): it moves now, in any state,
@@ -494,4 +502,51 @@ async fn move_window(
     )
     .await
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_screen_model::model::{Displays, Origin, Owner};
+
+    fn owner(key: &str, connection: u64) -> Owner {
+        Owner {
+            session_key: key.into(),
+            client: "Codex".into(),
+            title: key.into(),
+            connection,
+        }
+    }
+
+    /// Display 8 asked for WeCom by app name and timed out while it was
+    /// arriving; news of another window (Notes) waits unread for it.
+    #[test]
+    fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
+        let wecom = WindowTarget {
+            pid: 30,
+            window_id: 123,
+        };
+        let notes = WindowTarget {
+            pid: 31,
+            window_id: 456,
+        };
+        let mut d: Displays<()> = Displays::default();
+        d.add(7, "d7".into(), (800.0, 600.0), Some(owner("holder", 1)), ());
+        d.add(8, "d8".into(), (800.0, 600.0), Some(owner("asker", 2)), ());
+        d.get_mut(7).unwrap().claim(wecom, Origin::Launched, None);
+        d.get_mut(7).unwrap().claim(notes, Origin::Launched, None);
+        d.turn_join(123, 7, 30, "WeCom", 8, 0);
+        let moved = d.turn_transfer(7, 8, notes, "Notes", 10).unwrap();
+        assert!(d.turn_moved_if(456, 8, Why::Done, None, 20, moved.move_token, None));
+        d.finish_transfer(&moved);
+        d.turn_transfer(7, 8, wecom, "WeCom", 30).unwrap();
+        let at = d.turns.at_timeout(123, 8);
+        assert_eq!(at, AtTimeout::Arriving);
+        let entries = d.turn_entries(8, Some(123), 40);
+        assert!(entries.iter().any(|e| e.w == 456), "{entries:?}");
+        let message = pending_message("WeCom", 123, at, &entries);
+        assert!(message.contains("window_id 123"), "{message}");
+        assert!(message.contains("call place_window again"), "{message}");
+        assert!(message.contains(&window_turn::line(&entries)), "{message}");
+    }
 }

@@ -121,7 +121,6 @@ pub struct Want {
     pub s: Option<u64>,
 }
 
-/// What the holder says it needs of a window.
 /// What a `place_window` call waiting in line for a window answers when
 /// its `timeout_seconds` runs out (ADR 0030). The timeout is a hard limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +135,7 @@ pub enum AtTimeout {
     InLine,
 }
 
+/// What the holder says it needs of a window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Turn {
     /// Using it: wait. Takeable after [`IDLE_MS`] without a call.
