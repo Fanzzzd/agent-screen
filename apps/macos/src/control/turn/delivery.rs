@@ -127,14 +127,17 @@ pub(in crate::control) async fn take_turn(
         let (verdict, live, known, protected, moving_to_us, superseded) =
             core.read_with(cx, |c, _| {
                 let slot = c.displays.turns.slot(w);
-                let verdict = c
-                    .displays
-                    .turns
-                    .wait_verdict(w, id, c.elapsed_ms(), deadline_ms);
+                let verdict =
+                    c.displays
+                        .turns
+                        .wait_verdict(w, id, wait_token, c.elapsed_ms(), deadline_ms);
                 let live = initial
                     .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
                 let protected = c.autonomy.protected(bundle.as_deref());
-                let moving_to_us = slot.is_some_and(|s| s.moving && s.moving_to == Some(id));
+                // Per call: a newer call by this display owns a move to it.
+                let moving_to_us = slot.is_some_and(|s| {
+                    s.moving && s.moving_to == Some(id) && s.moving_call() == Some(wait_token)
+                });
                 let superseded =
                     request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq));
                 (
@@ -150,6 +153,9 @@ pub(in crate::control) async fn take_turn(
             break Err(crate::control::agent::ended_during_lifetime(
                 core, id, initial, cx,
             ));
+        }
+        if verdict == window_turn::Wait::Replaced {
+            break Err(replaced_err());
         }
         if verdict == window_turn::Wait::Arrived {
             break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
@@ -604,8 +610,9 @@ mod tests {
         assert!(matches!(heard, Some(Failed::Error(m)) if m == "it kept going back"));
         assert_eq!(turns.waiting_call(123, 7, 2_000), None);
 
-        // The call returned at 2 s: a late failure with its own token.
+        // The call returns at 2 s: a late failure with its own token.
         WAITING.with(|m| m.borrow_mut().remove(&key));
+        assert!(turns.call_returned(123, 7, call, 2_000));
         let place = |t: &window_turn::Turns| {
             t.slot(123)
                 .and_then(|s| s.waiters.iter().find(|w| w.display == 7))

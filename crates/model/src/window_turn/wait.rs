@@ -13,6 +13,8 @@ pub const DELIVERY_GRACE_MS: u64 = 10_000;
 /// What a call waiting in line for a window does at a given moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
+    /// A newer call by the same display replaced this one.
+    Replaced,
     /// The window is on the caller's display, with no move running.
     Arrived,
     /// Wait on: the timeout has not passed, or the window is moving to the
@@ -56,7 +58,7 @@ impl Turns {
 }
 
 impl Turns {
-    /// Display `waiter`'s call for `window`, whose queue timeout is
+    /// Display `waiter`'s call `token` for `window`, whose queue timeout is
     /// `deadline_ms`, at `now_ms`. The timeout limits the wait in line
     /// only: once the window moves to `waiter`, the call waits for the
     /// outcome, up to [`DELIVERY_GRACE_MS`] past the timeout.
@@ -64,12 +66,24 @@ impl Turns {
         &self,
         window: WindowId,
         waiter: DisplayId,
+        token: u64,
         now_ms: u64,
         deadline_ms: u64,
     ) -> Wait {
         let slot = self.slot(window);
-        if slot.is_some_and(|s| s.holder == waiter && !s.moving) {
-            return Wait::Arrived;
+        if let Some(s) = slot {
+            if s.waiters
+                .iter()
+                .any(|w| w.display == waiter && w.call_token != token)
+            {
+                return Wait::Replaced;
+            }
+            if s.holder == waiter && !s.moving {
+                return match s.arrived_call {
+                    Some(call) if call != token => Wait::Replaced,
+                    _ => Wait::Arrived,
+                };
+            }
         }
         if now_ms < deadline_ms {
             return Wait::Keep;
@@ -77,12 +91,7 @@ impl Turns {
         // Only a move that started while this call still waited in line
         // earns the grace; an automatic return to an expired call does not.
         let moving_to_us = slot.is_some_and(|s| {
-            s.moving
-                && s.moving_to == Some(waiter)
-                && s.moving_call.is_some()
-                && s.waiters
-                    .iter()
-                    .any(|w| w.display == waiter && Some(w.call_token) == s.moving_call)
+            s.moving && s.moving_to == Some(waiter) && s.moving_call == Some(token)
         });
         if !moving_to_us {
             Wait::Pending

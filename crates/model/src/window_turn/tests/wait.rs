@@ -3,6 +3,9 @@ use super::*;
 /// The queue timeout of display 8's call, in ms since start.
 const DEADLINE: u64 = 1_000;
 
+/// The call token of display 8's call in [`waiting`].
+const CALL: u64 = 1;
+
 /// Display 8 waits in line for display 7's window, call in flight.
 fn waiting() -> Displays<()> {
     let mut d = sessions();
@@ -14,11 +17,11 @@ fn waiting() -> Displays<()> {
 fn in_line_past_the_timeout_is_pending() {
     let d = waiting();
     assert_eq!(
-        d.turns.wait_verdict(123, 8, DEADLINE - 1, DEADLINE),
+        d.turns.wait_verdict(123, 8, CALL, DEADLINE - 1, DEADLINE),
         Wait::Keep
     );
     assert_eq!(
-        d.turns.wait_verdict(123, 8, DEADLINE, DEADLINE),
+        d.turns.wait_verdict(123, 8, CALL, DEADLINE, DEADLINE),
         Wait::Pending
     );
 }
@@ -27,9 +30,12 @@ fn in_line_past_the_timeout_is_pending() {
 fn a_move_to_another_display_past_the_timeout_is_pending() {
     let mut d = waiting();
     d.turn_transfer(7, 9, wecom(), "WeCom", 900).unwrap();
-    assert_eq!(d.turns.wait_verdict(123, 8, 900, DEADLINE), Wait::Keep);
     assert_eq!(
-        d.turns.wait_verdict(123, 8, DEADLINE, DEADLINE),
+        d.turns.wait_verdict(123, 8, CALL, 900, DEADLINE),
+        Wait::Keep
+    );
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, DEADLINE, DEADLINE),
         Wait::Pending
     );
 }
@@ -38,12 +44,24 @@ fn a_move_to_another_display_past_the_timeout_is_pending() {
 fn a_move_to_the_caller_outlasts_the_timeout_until_the_grace_runs_out() {
     let mut d = waiting();
     d.turn_transfer(7, 8, wecom(), "WeCom", 900).unwrap();
-    assert_eq!(d.turns.wait_verdict(123, 8, DEADLINE, DEADLINE), Wait::Keep);
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, DEADLINE, DEADLINE),
+        Wait::Keep
+    );
     // A normal delivery confirms about 1.5 s after it starts.
-    assert_eq!(d.turns.wait_verdict(123, 8, 2_500, DEADLINE), Wait::Keep);
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, 2_500, DEADLINE),
+        Wait::Keep
+    );
     let cap = DEADLINE + DELIVERY_GRACE_MS;
-    assert_eq!(d.turns.wait_verdict(123, 8, cap - 1, DEADLINE), Wait::Keep);
-    assert_eq!(d.turns.wait_verdict(123, 8, cap, DEADLINE), Wait::Stuck);
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, cap - 1, DEADLINE),
+        Wait::Keep
+    );
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, cap, DEADLINE),
+        Wait::Stuck
+    );
 }
 
 #[test]
@@ -52,9 +70,15 @@ fn arrival_after_the_timeout_is_arrived() {
     let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 900).unwrap();
     let tok = moved.move_token;
     assert!(d.turn_moved_if(123, 8, Why::Done, None, 2_500, tok, None));
-    assert_eq!(d.turns.wait_verdict(123, 8, 2_500, DEADLINE), Wait::Arrived);
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, 2_500, DEADLINE),
+        Wait::Arrived
+    );
     let cap = DEADLINE + DELIVERY_GRACE_MS;
-    assert_eq!(d.turns.wait_verdict(123, 8, cap, DEADLINE), Wait::Arrived);
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, cap, DEADLINE),
+        Wait::Arrived
+    );
 }
 
 #[test]
@@ -64,8 +88,14 @@ fn a_rolled_back_move_past_the_timeout_is_pending() {
     let tok = moved.move_token.unwrap();
     d.undo_transfer(moved);
     d.turns.stop_moving(123, tok);
-    assert_eq!(d.turns.wait_verdict(123, 8, 900, DEADLINE), Wait::Keep);
-    assert_eq!(d.turns.wait_verdict(123, 8, 2_000, DEADLINE), Wait::Pending);
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, 900, DEADLINE),
+        Wait::Keep
+    );
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, 2_000, DEADLINE),
+        Wait::Pending
+    );
 }
 
 #[test]
@@ -108,7 +138,10 @@ fn a_move_that_ends_during_a_lookup_keeps_the_slot() {
     let tok = moved.move_token;
     assert!(d.turn_moved_if(123, 8, Why::Done, None, 1_000, tok, None));
     assert!(!d.turns.forget_unseen(123, look));
-    assert_eq!(d.turns.wait_verdict(123, 8, 1_000, DEADLINE), Wait::Arrived);
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, CALL, 1_000, DEADLINE),
+        Wait::Arrived
+    );
 }
 
 #[test]
@@ -150,7 +183,10 @@ fn a_failed_return_from_a_short_visit_answers_the_waiting_holder() {
     let moved = d.turn_transfer(9, 7, wecom(), "WeCom", 11_900).unwrap();
     let tok = moved.move_token.unwrap();
     let deadline = 12_000;
-    assert_eq!(d.turns.wait_verdict(123, 7, 12_500, deadline), Wait::Keep);
+    assert_eq!(
+        d.turns.wait_verdict(123, 7, call, 12_500, deadline),
+        Wait::Keep
+    );
     // The placement fails and rolls back: the call's own token still
     // names it, so the mover can answer it with the failure.
     d.undo_transfer(moved);
@@ -159,7 +195,7 @@ fn a_failed_return_from_a_short_visit_answers_the_waiting_holder() {
     assert!(d.turns.leave_call_token(123, 7, call, 12_600));
     assert_eq!(d.turns.waiting_call(123, 7, 11_300), None);
     assert_eq!(
-        d.turns.wait_verdict(123, 7, 12_600, deadline),
+        d.turns.wait_verdict(123, 7, call, 12_600, deadline),
         Wait::Pending
     );
 }
@@ -179,7 +215,7 @@ fn no_move_starts_to_a_call_past_its_timeout() {
             .is_err()
     );
     assert_eq!(
-        d.turns.wait_verdict(123, 8, DEADLINE, DEADLINE),
+        d.turns.wait_verdict(123, 8, CALL, DEADLINE, DEADLINE),
         Wait::Pending
     );
     // A new call by display 8 waits in line again.
@@ -200,18 +236,6 @@ fn another_window_moving_during_a_lookup_leaves_it_valid() {
     assert!(d.turn_moved_if(456, 9, Why::Done, None, 1_000, moved.move_token, None));
     assert!(d.turns.forget_unseen(123, look));
     assert!(d.turns.slot(123).is_none());
-}
-
-#[test]
-fn a_late_cleanup_keeps_the_time_a_call_ended() {
-    let mut d = sessions();
-    let call = d.turn_join(123, 7, 30, "WeCom", 8, 0);
-    // The call returns at 11 s; a rollback cleans up at 30 s.
-    assert!(d.turns.leave_call_token(123, 8, call, 11_000));
-    assert!(d.turns.leave_call_token(123, 8, call, 30_000));
-    let place = &d.turns.slot(123).unwrap().waiters[0];
-    assert_eq!(place.last_call_ms, 11_000);
-    assert!(place.expired(11_000 + PLACE_MS + 1));
 }
 
 #[test]
@@ -247,7 +271,10 @@ fn an_automatic_return_to_an_expired_call_earns_no_grace() {
     assert_eq!(d.turn_next(123, 12_500), Next::Back(7, Why::Done));
     assert_eq!(d.turns.waiting_call(123, 7, 12_500), None);
     d.turn_transfer(9, 7, wecom(), "WeCom", 12_500).unwrap();
-    assert_eq!(d.turns.wait_verdict(123, 7, 12_600, 12_000), Wait::Pending);
+    assert_eq!(
+        d.turns.wait_verdict(123, 7, call, 12_600, 12_000),
+        Wait::Pending
+    );
 }
 
 #[test]
@@ -272,4 +299,46 @@ fn a_rollback_after_the_call_returns_keeps_the_return_time() {
     let place = &d.turns.slot(123).unwrap().waiters[0];
     assert_eq!(place.last_call_ms, 11_000);
     assert!(place.expired(11_000 + PLACE_MS + 1));
+}
+
+#[test]
+fn a_rolled_back_call_keeps_its_place_until_it_returns() {
+    let mut d = sessions();
+    let call = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    assert!(d.turns.leave_call_token(123, 8, call, 1_000));
+    assert_eq!(d.turns.waiting_call(123, 8, 1_000), None);
+    // The call stays busy past PLACE_MS: its place is not pruned.
+    d.turns.prune(1_000 + PLACE_MS + 1);
+    assert_eq!(d.turns.waiter_token(123, 8), Some(call));
+    // Its return starts the 120 s.
+    assert!(d.turns.call_returned(123, 8, call, 200_000));
+    d.turns.prune(200_000 + PLACE_MS);
+    assert_eq!(d.turns.waiter_token(123, 8), Some(call));
+}
+
+#[test]
+fn an_older_call_of_the_same_display_gets_neither_grace_nor_the_window() {
+    let mut d = sessions();
+    let old = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    let new = d.turn_join(123, 7, 30, "WeCom", 8, 500);
+    assert_ne!(old, new);
+    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 900).unwrap();
+    assert_eq!(d.turns.slot(123).unwrap().moving_call(), Some(new));
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, old, DEADLINE, DEADLINE),
+        Wait::Replaced
+    );
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, new, DEADLINE, DEADLINE),
+        Wait::Keep
+    );
+    assert!(d.turn_moved_if(123, 8, Why::Done, None, 2_500, moved.move_token, None));
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, old, 2_500, DEADLINE),
+        Wait::Replaced
+    );
+    assert_eq!(
+        d.turns.wait_verdict(123, 8, new, 2_500, DEADLINE),
+        Wait::Arrived
+    );
 }

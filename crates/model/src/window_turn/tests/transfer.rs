@@ -97,7 +97,7 @@ fn stale_waiter_token_and_replaced_source_display_are_never_mutated() {
             .iter()
             .find(|w| w.display == 8)
             .unwrap()
-            .in_flight
+            .calling(210)
     );
     d.undo_transfer(moved);
     d.turns

@@ -337,6 +337,7 @@ impl Turns {
                 w.last_call_ms = now_ms;
                 w.call_token = call_token;
                 w.until_ms = None;
+                w.withdrawn = false;
                 if intent.purpose.is_some() {
                     w.purpose = intent.purpose;
                 }
@@ -353,6 +354,7 @@ impl Turns {
                 purpose: intent.purpose,
                 expect_secs: intent.expect_secs,
                 until_ms: None,
+                withdrawn: false,
             }),
         }
         call_token
@@ -370,27 +372,25 @@ impl Turns {
         }
     }
 
-    /// Mark `waiter` inactive ONLY if its active `call_token` still matches
-    /// `expected_token`, so stale cleanup after Take Back or a newer call
-    /// never clears a newer waiter's `in_flight` flag.
+    /// Take `waiter`'s call out of the line ONLY if its `call_token` still
+    /// matches `expected_token`, so stale cleanup after Take Back or a newer
+    /// call never touches a newer call. The call still runs: its place lasts
+    /// until it returns.
     pub fn leave_call_token(
         &mut self,
         window: WindowId,
         waiter: DisplayId,
         expected_token: u64,
-        now_ms: u64,
+        _now_ms: u64,
     ) -> bool {
         if let Some(w) = self.slots.get_mut(&window).and_then(|s| {
             s.waiters
                 .iter_mut()
                 .find(|w| w.display == waiter && w.call_token == expected_token)
         }) {
-            // Only the call's own return ([`Turns::call_returned`]) dates
-            // its place; a cleanup after it returned must not stretch it.
-            if w.in_flight {
-                w.in_flight = false;
-                w.last_call_ms = now_ms;
-            }
+            // No move to it starts any more. Only the call's own return
+            // ([`Turns::call_returned`]) ends it and dates its place.
+            w.withdrawn = true;
             true
         } else {
             false
@@ -489,6 +489,7 @@ impl Turns {
             });
             slot.move_token = Some(token);
             slot.moves += 1;
+            slot.arrived_call = None;
         }
         self.bump_move_epoch(holder);
         if let Some(dest) = to {

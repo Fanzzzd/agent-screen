@@ -545,7 +545,7 @@ impl<H> Displays<H> {
         slot.moving = false;
         slot.moving_to = None;
         slot.moving_short_visit = false;
-        slot.moving_call = None;
+        slot.arrived_call = slot.moving_call.take();
         slot.move_token = None;
         // A return saved across a restart whose session is not back: the
         // window counted as done with its holder, which gave it on.
