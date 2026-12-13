@@ -146,33 +146,17 @@
     });
   });
 
-  // Peek on the home page: count each time it opens, and what opened it.
-  var wrap = document.querySelector('.peek-wrap');
-  if (wrap && window.MutationObserver) {
-    var trigger = 'hover';
-    wrap.addEventListener('pointerenter', function (e) {
-      if (e.pointerType === 'mouse') trigger = 'hover';
-    });
-    wrap.addEventListener('focusin', function () {
-      if (trigger !== 'icon_click' && trigger !== 'try_button') trigger = 'focus';
-    });
-    document.addEventListener(
-      'click',
-      function (e) {
-        var t = e.target instanceof Element ? e.target : null;
-        if (!t) return;
-        if (t.closest('.try')) trigger = 'try_button';
-        else if (t.closest('.peek-btn')) trigger = 'icon_click';
-      },
-      true
-    );
-    var open = wrap.classList.contains('open');
+  // Watch 4 agents live on the home page: count each time the dialog opens.
+  // Only the .try button opens it, and the dialog's open attribute is the source of truth.
+  var live = document.getElementById('live');
+  if (live && 'open' in live && window.MutationObserver) {
+    // A dialog opened before this deferred script ran still counts once.
+    var liveOpen = live.open;
+    if (liveOpen) capture('peek_opened', { trigger: 'try_button' });
     new MutationObserver(function () {
-      var now = wrap.classList.contains('open');
-      if (now && !open) capture('peek_opened', { trigger: trigger });
-      open = now;
-      if (!now) trigger = 'hover';
-    }).observe(wrap, { attributes: true, attributeFilter: ['class'] });
+      if (live.open && !liveOpen) capture('peek_opened', { trigger: 'try_button' });
+      liveOpen = live.open;
+    }).observe(live, { attributes: true, attributeFilter: ['open'] });
   }
 
   // toggle doesn't bubble; listen in the capture phase.
