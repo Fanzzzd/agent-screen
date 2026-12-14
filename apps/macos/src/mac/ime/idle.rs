@@ -95,13 +95,12 @@ pub(super) fn prepare_post_idle() -> f64 {
     let raw = raw_hid_idle();
     let now = Instant::now();
     let untapped = untapped_hid_idle();
-    match crate::mac::real_input::cached_observer_tapped_idle(raw) {
-        Some(tapped) => tapped.min(untapped),
-        None => {
-            let (posts, n) = history.snapshot(now);
-            let seen = crate::mac::real_input::last_seen_idle();
-            resolve_user_idle(raw, seen, &posts[..n]).min(untapped)
-        }
+    if let Some(tapped) = crate::mac::real_input::cached_observer_tapped_idle(raw) {
+        tapped.min(untapped)
+    } else {
+        let (posts, n) = history.snapshot(now);
+        let seen = crate::mac::real_input::last_seen_idle();
+        resolve_user_idle(raw, seen, &posts[..n]).min(untapped)
     }
 }
 
