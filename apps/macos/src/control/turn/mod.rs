@@ -265,6 +265,9 @@ pub(crate) fn settle(c: &mut Core) {
 }
 
 /// Display `id` says `turn` / `purpose` / `promise` for `window`, or for every window on it.
+/// A named window the display has no say in changes nothing, checked in
+/// the same step as the change: the error names the display that has it
+/// (#542).
 pub(super) async fn apply_turn(
     core: &Entity<Core>,
     id: DisplayId,
@@ -273,9 +276,19 @@ pub(super) async fn apply_turn(
     purpose: Option<String>,
     promise: Promise,
     cx: &mut AsyncApp,
-) {
+) -> Result<(), ControlError> {
     let here = off(cx, move || windows::on_display(id)).await;
     let changed = core.update(cx, |c, cx| {
+        settle(c);
+        // The window list came from before this step: a window with a
+        // turn is checked by its turn as it stands now.
+        if let Some(w) = window
+            && (c.displays.turns.slot(w).is_some()
+                || !here.iter().any(|x| x.layer == 0 && x.target.window_id == w))
+            && let Err(no) = c.displays.turn_say(id, w)
+        {
+            return Err(ControlError::not_found(no.message(w, id)));
+        }
         let now = c.elapsed_ms();
         let mut changed = false;
         for w in here
@@ -324,11 +337,12 @@ pub(super) async fn apply_turn(
             );
             cx.notify();
         }
-        changed
-    });
+        Ok(changed)
+    })?;
     if changed {
         ensure_mover(core, cx);
     }
+    Ok(())
 }
 
 /// The `turns` entries display `id` reads on this reply, put on it: a

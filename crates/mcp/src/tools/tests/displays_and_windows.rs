@@ -2,7 +2,9 @@ use super::args;
 use crate::control::Object;
 use crate::tools::args::decode;
 use crate::tools::displays::{end_output, end_reply_output, needs_newer_app};
-use crate::tools::windows::{access_output, launch_output, place_output, window_access_params};
+use crate::tools::windows::{
+    access_output, disposition_output, launch_output, place_output, window_access_params,
+};
 use crate::tools::{definitions, read_only};
 use serde_json::{Value, json};
 
@@ -539,4 +541,28 @@ fn end_reply_output_separates_user_display_from_virtual_review() {
     })));
     assert_eq!(virt["ended"], true);
     assert_eq!(virt["review"][0]["window_id"], 1);
+}
+
+#[test]
+fn a_refused_turn_leaves_the_disposition_and_says_why() {
+    let reply = serde_json::from_value(json!({
+        "handedOver": false,
+        "turnRefused": "window 5 is on your display 9, not on display 8"
+    }))
+    .unwrap();
+    let out = disposition_output(
+        &reply,
+        json!({ "disposition": "close", "turn": "done", "purpose": "send" }),
+    );
+    assert_eq!(out["disposition"], "close");
+    assert!(out.get("turn").is_none(), "{out}");
+    assert!(out.get("purpose").is_none(), "{out}");
+    assert!(
+        out["turn_refused"]
+            .as_str()
+            .is_some_and(|m| m.contains("display 9")),
+        "{out}"
+    );
+    let kept = disposition_output(&serde_json::Map::new(), json!({ "turn": "done" }));
+    assert_eq!(kept, json!({ "turn": "done" }));
 }

@@ -6,6 +6,7 @@ mod lookups;
 mod negotiation;
 mod restart;
 mod rules;
+mod say;
 mod transfer;
 mod wait;
 

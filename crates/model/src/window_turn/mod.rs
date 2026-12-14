@@ -479,6 +479,70 @@ pub enum Next {
     Back(DisplayId, Why),
 }
 
+/// Why a display has no say in a window's turn
+/// ([`crate::model::Displays::turn_say`]): a `turn` it names for the
+/// window would change nothing, so the call fails instead (#542).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSay {
+    /// Display `holder` has the window.
+    Elsewhere { holder: DisplayId, whose: Whose },
+    /// A move of the window runs, to display `to` when known: the display
+    /// that has it is the one it lands on.
+    Moving { to: Option<DisplayId> },
+    /// No Agent Display has it.
+    Nowhere,
+}
+
+/// Whose the display that has a window is, to the asking display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whose {
+    /// Another display of the asking session.
+    Ours,
+    /// A live display of another Agent Session.
+    Theirs,
+    /// A display no live session uses: a Review Display, or one with no
+    /// session.
+    Nobodys,
+}
+
+impl NoSay {
+    /// The error display `id`'s call naming window `w` answers.
+    pub fn message(self, w: WindowId, id: DisplayId) -> String {
+        match self {
+            Self::Elsewhere {
+                holder,
+                whose: Whose::Ours,
+            } => format!(
+                "window {w} is on your display {holder}, not on display {id}, so nothing changed. Say its turn with display_id {holder}"
+            ),
+            Self::Elsewhere {
+                holder,
+                whose: Whose::Theirs,
+            } => format!(
+                "window {w} is on display {holder}, another agent session's, not on display {id}, so nothing changed. Only the display that has a window says its turn"
+            ),
+            Self::Elsewhere {
+                holder,
+                whose: Whose::Nobodys,
+            } => format!(
+                "window {w} is on display {holder}, not on display {id}, so nothing changed. Only the display that has a window says its turn"
+            ),
+            Self::Moving { to: Some(to) } if to == id => format!(
+                "window {w} is moving to display {id} now, so nothing changed. Say its turn again once it has landed, in about 3 s"
+            ),
+            Self::Moving { to: Some(to) } => format!(
+                "window {w} is moving to display {to} now, not to display {id}, so nothing changed. Only the display that has a window says its turn"
+            ),
+            Self::Moving { to: None } => format!(
+                "window {w} is moving between displays now, so nothing changed. In about 3 s, call list_windows and say its turn on the display that has it"
+            ),
+            Self::Nowhere => format!(
+                "no window with that id on display {id}, so nothing changed; call list_windows for its windows"
+            ),
+        }
+    }
+}
+
 /// How the reader stands to the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum St {

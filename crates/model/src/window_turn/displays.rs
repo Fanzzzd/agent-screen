@@ -1,6 +1,7 @@
 use super::{
-    Avail, Away, DisplayId, Ev, Event, Holder, Intent, Next, Record, SHORT_VISIT_STARVATION_MS,
-    Saved, Slot, Turn, Waiter, Why, WindowId, avail_with_promise, peer,
+    Avail, Away, DisplayId, Ev, Event, Holder, Intent, Next, NoSay, Record,
+    SHORT_VISIT_STARVATION_MS, Saved, Slot, Turn, Waiter, Whose, Why, WindowId, avail_with_promise,
+    peer,
 };
 use crate::held::Transfer;
 use crate::model::{Displays, Disposition, WindowTarget};
@@ -13,6 +14,37 @@ impl<H> Displays<H> {
             Some(o) => peer(&o.client, &o.title),
             None => d.label(),
         })
+    }
+
+    /// Whether display `id`, which doesn't show `window`, still has a say
+    /// in its turn: its turn says the display has it, or the window is
+    /// away from it on a visit (rule 12). Otherwise the display that has
+    /// it, or the move that runs, so a `turn` meant for the window isn't
+    /// dropped unheard (#542).
+    pub fn turn_say(&self, id: DisplayId, window: WindowId) -> Result<(), NoSay> {
+        let holder = match self.turns.slot(window) {
+            // Rule 12 holds through a move: `done` gives up the return.
+            Some(s) if s.away.as_ref().is_some_and(|a| a.from == id) => return Ok(()),
+            // The turn it lands with replaces any said meanwhile.
+            Some(s) if s.moving => return Err(NoSay::Moving { to: s.moving_to }),
+            Some(s) if s.holder == id => return Ok(()),
+            Some(s) => Some(s.holder),
+            None => self.recorded_display_of(window),
+        };
+        match holder {
+            Some(holder) if holder == id => Ok(()),
+            Some(holder) => Err(NoSay::Elsewhere {
+                holder,
+                whose: if self.same_session(id, holder) {
+                    Whose::Ours
+                } else if self.get(holder).and_then(|d| d.session()).is_some() {
+                    Whose::Theirs
+                } else {
+                    Whose::Nobodys
+                },
+            }),
+            None => Err(NoSay::Nowhere),
+        }
     }
 
     /// The holder's display as a turn sees it.

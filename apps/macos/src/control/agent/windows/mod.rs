@@ -517,6 +517,8 @@ pub(super) async fn set_disposition(
                 "disposition, turn, or purpose is required",
             ));
         }
+        // A window this display has no say in fails as the turn is
+        // applied, in the same step (#542).
         return Ok(json!({}));
     }
     let wanted = p.int("windowId");

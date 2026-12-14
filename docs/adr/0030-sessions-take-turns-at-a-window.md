@@ -8,7 +8,7 @@ ADR 0017 sent every request for a window another live Agent Session holds to the
 
 A window a live session holds moves to another session with no card, in every Autonomy Mode. What moves it is the state the holder reports and its own calls, not the user's activity.
 
-The holder says one of three states with `turn`, a parameter on calls it already makes (`set_disposition`, `act_on_element`, `get_window_state`, `wait_for_change`, `place_window`, `computer`). It takes effect when the call ends. On `computer` it covers every window on the display. `end_display` is `done` for every window on the display.
+The holder says one of three states with `turn`, a parameter on calls it already makes (`set_disposition`, `act_on_element`, `get_window_state`, `wait_for_change`, `place_window`, `computer`). It takes effect when the call ends. On `computer` it covers every window on the display. `end_display` is `done` for every window on the display. Only the display that has the window, or the one it is away from (rule 12), says its turn: `set_disposition` naming a window from another display changes nothing, so it fails and names the display that has it (#542).
 
 - `use` (正在占用), the default. A taker waits while a read runs, during the first 30 s of a wait, and for 30 s after the holder's last call on the window.
 - `free` (暂时不用，可以拿走). A taker may take it between the holder's input steps: only 30 s after an input blocks, and not once a later call said `free`. Reads and waits never block. Input does not clear `free`.

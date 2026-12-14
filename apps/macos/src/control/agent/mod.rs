@@ -195,6 +195,7 @@ pub(crate) async fn handle(
             promise,
             turn_window,
             turn_call: turn_call.is_some(),
+            only_turn,
         },
         &mut reply,
         cx,
@@ -310,6 +311,23 @@ struct TurnAfter<'a> {
     promise: agent_screen_model::window_turn::Promise,
     turn_window: Option<u32>,
     turn_call: bool,
+    /// A `set_disposition` that only says a turn or purpose.
+    only_turn: bool,
+}
+
+/// The display has no say in the window the call named, so its turn
+/// changed nothing (#542). A `set_disposition` that only said the turn
+/// answers that. Any other call did its own work, a disposition written
+/// included, and keeps its answer: an object reply carries the refusal as
+/// its `turnRefused`.
+fn turn_refused(reply: &mut Reply, error: ControlError, only_turn: bool) {
+    match reply {
+        Ok(_) if only_turn => *reply = Err(error),
+        Ok(object) => {
+            object.insert("turnRefused".into(), json!(error.message));
+        }
+        Err(_) => {}
+    }
 }
 
 async fn note_turn_after(
@@ -327,8 +345,10 @@ async fn note_turn_after(
         promise,
         turn_window,
         turn_call,
+        only_turn,
     } = after;
     // `inputQueue` carries `purpose` for its queue request, not Window Turns.
+    let mut refused = false;
     if method != "inputQueue"
         && (turn.is_some() || purpose.is_some())
         && let Some(id) = shown
@@ -336,14 +356,19 @@ async fn note_turn_after(
         let every = turn_window.is_none()
             && (crate::control::turn::reply_scope(method, None).is_none()
                 || method == "setDisposition");
-        if turn_window.is_some() || every {
-            crate::control::turn::apply_turn(core, id, turn_window, turn, purpose, promise, cx)
-                .await;
+        if (turn_window.is_some() || every)
+            && let Err(error) =
+                crate::control::turn::apply_turn(core, id, turn_window, turn, purpose, promise, cx)
+                    .await
+        {
+            refused = true;
+            turn_refused(reply, error, only_turn);
         }
     }
     // A call that names a window without reading or acting on it, as
     // place_window or launch_app, counts as use of it (ADR 0030).
     if agent_call
+        && !refused
         && !turn_call
         && let Some(id) = shown
         && let Some(w) = turn_window.or_else(|| {
