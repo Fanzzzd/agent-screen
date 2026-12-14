@@ -46,9 +46,11 @@ release_paths=(
 # Of those, the files where only version lines may change.
 version_paths=(apps/macos/Cargo.toml ':(glob)crates/*/Cargo.toml' Cargo.lock)
 
-# Whether <commit> differs from the target only as a release does.
+# Whether <commit> differs from the target only as a release does: 0 when
+# it does, 1 when it doesn't, 2 when git or the filter failed, which the
+# caller treats as an error, never as a match.
 promotable() {
-  local excludes=() path
+  local excludes=() path status=0
   for path in "${release_paths[@]}"; do
     if [[ "$path" == ':(glob)'* ]]; then
       excludes+=(":(exclude,glob)${path#:(glob)}")
@@ -56,17 +58,33 @@ promotable() {
       excludes+=(":(exclude)$path")
     fi
   done
-  git diff --quiet --no-renames "$1" "$target" -- . "${excludes[@]}" || return 1
+  git diff --quiet --no-renames "$1" "$target" -- . "${excludes[@]}" || status=$?
+  case "$status" in
+    0) ;;
+    1) return 1 ;;
+    *) return 2 ;;
+  esac
   # Every changed line in the manifests and the lockfile moves the app's
   # version from the nightly's to the release's, as knope does.
-  local changed old new
-  changed="$(git diff -U0 --no-renames "$1" "$target" -- "${version_paths[@]}")"
-  changed="$(grep -E '^[-+]' <<< "$changed" | grep -vE '^(--- a/|\+\+\+ b/|--- /dev/null|\+\+\+ /dev/null)' || true)"
+  local diff changed old new
+  diff="$(git diff -U0 --no-renames "$1" "$target" -- "${version_paths[@]}")" || return 2
+  # awk exits 0 with no lines printed, so an empty result means no change.
+  changed="$(printf '%s\n' "$diff" | awk '
+    /^(--- a\/|\+\+\+ b\/|--- \/dev\/null|\+\+\+ \/dev\/null)/ { next }
+    /^[-+]/ { print }
+  ')" || return 2
   [[ -n "$changed" ]] || return 0
   old="$(version_at "$1")"
   new="$(version_at "$target")"
   [[ -n "$old" && -n "$new" ]] || return 1
-  ! grep -qvxF -e "-version = \"$old\"" -e "+version = \"$new\"" <<< "$changed"
+  # grep -v: 1 when every line is a version move, 0 when one isn't.
+  status=0
+  printf '%s\n' "$changed" | grep -qvxF -e "-version = \"$old\"" -e "+version = \"$new\"" || status=$?
+  case "$status" in
+    1) return 0 ;;
+    0) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 version_at() { # <commit>
@@ -84,7 +102,13 @@ while read -r tag type published commit; do
     continue
   fi
   [[ -n "$newest" ]] || newest="$tag"
-  promotable "$commit" || continue
+  status=0
+  promotable "$commit" || status=$?
+  if ((status == 2)); then
+    echo "::error::Could not compare $target with $tag ($commit). Not releasing on an unchecked diff."
+    exit 1
+  fi
+  ((status == 0)) || continue
   if ((now - published >= soak)); then
     out "nightly=$tag"
     out "published=$published"

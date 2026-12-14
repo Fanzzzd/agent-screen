@@ -147,6 +147,21 @@ expect "a new crate" 1 "No nightly was built from"
 git reset -q --hard HEAD^
 expect "the release pull request itself" 0 "nightly=nightly-build/0.1.41-nightly.20261201.5"
 
+# The same release, with the manifest diff or its filter failing: an error,
+# never a pass on an unchecked diff.
+shims="$(mktemp -d)"
+real_git="$(command -v git)"
+printf '#!/usr/bin/env bash\nif [[ "$1" == diff && "$2" == -U0 ]]; then exit 128; fi\nexec "%s" "$@"\n' "$real_git" > "$shims/git"
+chmod +x "$shims/git"
+PATH="$shims:$PATH" expect "a failing manifest diff" 1 "Could not compare"
+clear_shims() { rm -f "$shims/git" "$shims/awk"; }
+clear_shims
+printf '#!/usr/bin/env bash\nexit 2\n' > "$shims/awk"
+chmod +x "$shims/awk"
+PATH="$shims:$PATH" expect "a failing diff filter" 1 "Could not compare"
+clear_shims
+rmdir "$shims"
+
 # No nightly at all.
 git checkout -q "$squashed"
 for t in $(git tag -l 'nightly-build/*'); do git tag -d "$t"; done > /dev/null
