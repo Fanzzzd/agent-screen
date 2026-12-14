@@ -72,7 +72,8 @@ impl ObserverState {
     /// or not. None before the first.
     pub(super) fn seen_idle_at(&self, now_us: u64) -> Option<f64> {
         let seen = self.seen_us.load(Ordering::SeqCst);
-        (seen > 0).then(|| now_us.saturating_sub(seen) as f64 / 1e6)
+        (seen > 0)
+            .then(|| std::time::Duration::from_micros(now_us.saturating_sub(seen)).as_secs_f64())
     }
 
     fn debug_is_down(&self) -> bool {
@@ -297,18 +298,18 @@ pub(super) fn vouched_check(
 /// Ask WindowServer about the tap once, off the main thread, so the next
 /// `tidy_tapped_idle` has a fresh check. The spares' tidy calls it just
 /// before each tidy, and once more after its window probe (#505).
-pub fn check_tap_health() {
+pub(crate) fn check_tap_health() {
     observer_token();
 }
 
 /// How many live checks of the tap began, for `debugInputObserver`.
-pub fn tap_checks() -> u64 {
+pub(crate) fn tap_checks() -> u64 {
     CHECK_SEQ.load(Ordering::SeqCst)
 }
 
 /// Seconds since the latest user event the observer saw, across outages.
 /// Caps the idle fallbacks while it isn't watching.
-pub fn last_seen_idle() -> Option<f64> {
+pub(crate) fn last_seen_idle() -> Option<f64> {
     OBSERVER.seen_idle_at(now_us())
 }
 
