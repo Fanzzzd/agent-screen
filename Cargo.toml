@@ -37,6 +37,7 @@ strum = { version = "0.28", features = ["derive"] }
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
+tokio-util = "0.7"
 
 # Frames present off the main thread; see vendor/gpui_apple/Cargo.toml.
 [patch."https://github.com/zed-industries/zed"]

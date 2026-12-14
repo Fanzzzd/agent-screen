@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, oneshot};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) type Object = Map<String, Value>;
 
@@ -171,10 +172,19 @@ impl ControlError {
 
 type Reply = Result<Object, ControlError>;
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Connection {
     writer: Mutex<Writer>,
     pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
+    _receive_task: Option<AbortOnDrop>,
 }
 
 /// How `Control` reaches the app.
@@ -234,6 +244,14 @@ pub struct Control {
     trees: parking_lot::Mutex<HashMap<TreeKey, (String, bool)>>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
+    /// Cancels background tasks owned by this `Control` when dropped.
+    cancel: CancellationToken,
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// A window's tree in one read scope: display, window and scope.
@@ -385,8 +403,13 @@ impl Control {
     pub fn new(link: AppLink, ledger: Arc<Ledger>) -> Self {
         Self {
             link,
+            connection: Mutex::default(),
+            next_id: AtomicU64::default(),
+            greeting: parking_lot::Mutex::default(),
             ledger,
-            ..Self::default()
+            trees: parking_lot::Mutex::default(),
+            notes_seen: crate::session::NotesSeen::default(),
+            cancel: CancellationToken::new(),
         }
     }
 
@@ -513,9 +536,14 @@ impl Control {
     pub async fn greet(self: &Arc<Self>, method: &str, params: Value) {
         if self.greeting.lock().is_none() && matches!(self.link, AppLink::Socket) {
             let control = Arc::downgrade(self);
+            let cancel = self.cancel.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    }
                     let Some(control) = control.upgrade() else {
                         return;
                     };
@@ -582,7 +610,7 @@ impl Control {
 fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
     let pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
     let open = Arc::new(AtomicBool::new(true));
-    tokio::spawn(receive(
+    let receive_task = tokio::spawn(receive(
         BufReader::new(reader),
         pending.clone(),
         open.clone(),
@@ -591,6 +619,7 @@ fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
         writer: Mutex::new(writer),
         pending,
         open,
+        _receive_task: Some(AbortOnDrop(receive_task.abort_handle())),
     })
 }
 

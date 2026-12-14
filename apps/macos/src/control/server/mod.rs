@@ -30,6 +30,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) mod cast;
 
@@ -334,8 +336,9 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                 .expect("control runtime");
             runtime.block_on(async move {
                 let listener = UnixListener::from_std(std_listener).expect("control listener");
+                let mut tasks = JoinSet::new();
                 let sweeper = shared.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let mut every = tokio::time::interval(SWEEP_EVERY);
                     loop {
                         every.tick().await;
@@ -343,6 +346,7 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                     }
                 });
                 loop {
+                    while tasks.try_join_next().is_some() {}
                     let stream = match listener.accept().await {
                         Ok((stream, _)) => stream,
                         // Out of descriptors, accept fails at once each
@@ -354,7 +358,7 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                         }
                     };
                     let connection = shared.connection();
-                    tokio::spawn(accept(stream, connection, shared.clone()));
+                    tasks.spawn(accept(stream, connection, shared.clone()));
                 }
             });
         })?;
@@ -413,11 +417,11 @@ fn identified(shared: &Shared, connection: u64, peer: Option<Peer>) {
     }
 }
 
-/// Wraps a pipe's reader: when it reaches the end, `close` says so at once,
+/// Wraps a pipe's reader: when it reaches the end, `closed` cancels at once,
 /// before the MCP host has finished with its calls.
 struct UntilEnd<R> {
     inner: R,
-    close: tokio::sync::watch::Sender<bool>,
+    closed: CancellationToken,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for UntilEnd<R> {
@@ -431,8 +435,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for UntilEnd<R> {
         if let std::task::Poll::Ready(result) = &polled
             && (result.is_err() || (buf.filled().len() == before && buf.remaining() > 0))
         {
-            // No receiver left means the pipe is already closed.
-            self.close.send(true).ok();
+            self.closed.cancel();
         }
         polled
     }
@@ -493,11 +496,11 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
                     // The host's own connections into the app close when
                     // the pipe does, so the session's Disconnect Grace
                     // starts then, whatever calls the host still holds.
-                    let (close, closed) = tokio::sync::watch::channel(false);
-                    let link = in_process(shared.clone(), closed);
+                    let closed = CancellationToken::new();
+                    let link = in_process(shared.clone(), closed.clone());
                     let reader = UntilEnd {
                         inner: reader,
-                        close: close.clone(),
+                        closed: closed.clone(),
                     };
                     let client = agent_screen_mcp::host::Client::piped(hello);
                     let ledger = shared.ledger.clone();
@@ -506,7 +509,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
                     {
                         log::info!("control: pipe on connection {connection} ended: {error}");
                     }
-                    close.send(true).ok();
+                    closed.cancel();
                 }
                 crate::autonomy::client_closed(connection);
             }
@@ -537,8 +540,8 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
 
 /// The MCP host's way into the app: each call opens a v1 connection to this
 /// handler over in-process streams, which closes when the host lets it go
-/// or when `closed` turns true.
-fn in_process(shared: Arc<Shared>, closed: tokio::sync::watch::Receiver<bool>) -> AppLink {
+/// or when `closed` is cancelled.
+fn in_process(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
     AppLink::InProcess(Arc::new(move || {
         // One stream each way, so dropping the host's writer is an EOF here
         // and the app's closing is one there.
@@ -566,9 +569,17 @@ fn in_process(shared: Arc<Shared>, closed: tokio::sync::watch::Receiver<bool>) -
     }))
 }
 
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A v1 connection: app-level NDJSON requests, from a v1 MCP process or an
 /// MCP host in this app. `first` is its first line, already read. It ends
-/// at the reader's end, or when `closed` turns true; then `ended` runs and
+/// at the reader's end, or when `closed` is cancelled; then `ended` runs and
 /// the app hears the connection closed, before replies still pending.
 async fn serve<R, W>(
     mut reader: BufReader<R>,
@@ -576,7 +587,7 @@ async fn serve<R, W>(
     first: Option<String>,
     connection: u64,
     events: &mpsc::UnboundedSender<Event>,
-    mut closed: Option<tokio::sync::watch::Receiver<bool>>,
+    closed: Option<CancellationToken>,
     ended: impl FnOnce(),
 ) where
     R: AsyncRead + Unpin + Send,
@@ -584,13 +595,14 @@ async fn serve<R, W>(
 {
     // Replies are written in the order they finish, from one task.
     let (lines, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let write_task = tokio::spawn(async move {
+    let mut write_task = AbortOnDrop(tokio::spawn(async move {
         while let Some(line) = outgoing.recv().await {
             if writer.write_all(&line).await.is_err() {
                 break;
             }
         }
-    });
+    }));
+    let mut responders = JoinSet::new();
 
     let mut pending = first;
     let mut line = String::new();
@@ -600,13 +612,13 @@ async fn serve<R, W>(
         if let Some(first) = pending.take() {
             line = first;
         } else {
-            let read = match closed.as_mut() {
+            let read = match closed.as_ref() {
                 // The close first: a call still running after the pipe
                 // ended may open a connection and send at once, and the
                 // app must not serve it.
                 Some(closed) => tokio::select! {
                     biased;
-                    _ = closed.wait_for(|c| *c) => break,
+                    () = closed.cancelled() => break,
                     read = read_capped(&mut reader, &mut bytes, LINE_MAX) => read,
                 },
                 None => read_capped(&mut reader, &mut bytes, LINE_MAX).await,
@@ -672,8 +684,9 @@ async fn serve<R, W>(
         {
             break;
         }
+        while responders.try_join_next().is_some() {}
         let lines = lines.clone();
-        tokio::spawn(async move {
+        responders.spawn(async move {
             let message = match answer.await {
                 Ok(Ok(result)) => json!({ "id": id, "result": result }),
                 Ok(Err(error)) => json!({ "id": id, "error": error.into_wire() }),
@@ -691,12 +704,14 @@ async fn serve<R, W>(
     // The app side is gone at shutdown.
     events.unbounded_send(Event::Closed { connection }).ok();
     drop(lines);
-    if closed.is_some_and(|c| *c.borrow()) {
+    if closed.as_ref().is_some_and(CancellationToken::is_cancelled) {
         // Its MCP host is gone: nobody reads the replies still pending.
-        write_task.abort();
+        responders.abort_all();
+        write_task.0.abort();
     }
+    while responders.join_next().await.is_some() {}
     // An aborted writer reports itself cancelled.
-    write_task.await.ok();
+    (&mut write_task.0).await.ok();
 }
 
 #[derive(Deserialize)]
