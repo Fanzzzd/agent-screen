@@ -1,0 +1,12 @@
+# Nextest configuration (aligned with zed-industries/zed and astral-sh/uv).
+# Terminates hung tests instead of stalling runs and catches leaked subprocesses
+# or inherited file descriptors.
+
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+leak-timeout = "5s"
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+leak-timeout = "5s"

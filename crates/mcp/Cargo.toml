@@ -1,8 +1,8 @@
 [package]
 name = "agent-screen-mcp"
 version = "0.1.54"
-edition = "2024"
-license = "MIT"
+edition.workspace = true
+license.workspace = true
 publish = false
 description = "Agent Screen's MCP server: the stdio pipe a client starts, and the MCP host with the tools that the app runs for each pipe."
 
@@ -14,21 +14,21 @@ name = "agent-screen-mcp"
 path = "src/main.rs"
 
 [dependencies]
-agent-screen-model = { path = "../model" }
-agent-screen-store = { path = "../store" }
+agent-screen-model.workspace = true
+agent-screen-store.workspace = true
 rmcp = { version = "3.5", default-features = false, features = ["server", "transport-io"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
+serde.workspace = true
+serde_json.workspace = true
 serde_path_to_error = "0.1"
 schemars = "1"
-anyhow = "1"
-clap = { version = "4", features = ["derive", "string"] }
-dirs = "6"
-fs-err = "3"
-parking_lot = "0.12"
-strum = { version = "0.28", features = ["derive"] }
-tempfile = "3"
+anyhow.workspace = true
+clap = { workspace = true, features = ["string"] }
+dirs.workspace = true
+fs-err.workspace = true
+parking_lot.workspace = true
+strum.workspace = true
+tempfile.workspace = true
 toml_edit = "0.25"
 url = "2"
 yaml-rust2 = { version = "0.13", default-features = false }
@@ -37,7 +37,7 @@ yaml-rust2 = { version = "0.13", default-features = false }
 insta = { version = "1", features = ["json"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [lints]
 workspace = true
