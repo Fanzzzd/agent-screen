@@ -84,6 +84,34 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
     outcome
 }
 
+/// Privacy-safe static label for structured logs so arbitrary unknown tool
+/// names supplied by an MCP client never enter logs.
+pub(crate) fn log_label(name: &str) -> &'static str {
+    match name {
+        "computer" => "computer",
+        "place_window" => "place_window",
+        "get_window_state" => "get_window_state",
+        "wait_for_change" => "wait_for_change",
+        "act_on_element" => "act_on_element",
+        "get_diagnostics" => "get_diagnostics",
+        "report_issue" => "report_issue",
+        "create_display" => "create_display",
+        "use_display" => "use_display",
+        "record_display" => "record_display",
+        "end_display" => "end_display",
+        "wait_for_control" => "wait_for_control",
+        "request_help" => "request_help",
+        "request_control" => "request_control",
+        "window_access" => "window_access",
+        "list_windows" => "list_windows",
+        "app_notes" => "app_notes",
+        "set_disposition" => "set_disposition",
+        "launch_app" => "launch_app",
+        "input_queue" => "input_queue",
+        _ => "unknown",
+    }
+}
+
 pub(crate) async fn run(
     name: &str,
     args: &Object,
@@ -242,6 +270,20 @@ pub(crate) fn with_turns(
             }
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod log_label_tests {
+    use super::*;
+
+    #[test]
+    fn log_label_covers_every_declared_tool_and_redacts_unknown_names() {
+        for def in definitions() {
+            let name = def["name"].as_str().expect("tool name");
+            assert_eq!(log_label(name), name);
+        }
+        assert_eq!(log_label("arbitrary_secret_tool_name"), "unknown");
     }
 }
 

@@ -19,6 +19,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tracing::Instrument as _;
 
 const INSTRUCTIONS: &[&str] = &[
     "Agent Screen gives this session its own virtual display for operating GUI apps in the background.",
@@ -144,12 +145,18 @@ impl ServerHandler for Host {
         let session = session::identify(&self.client.env, &meta, client.as_deref());
         let args = request.arguments.unwrap_or_default();
 
+        let session_tag = agent_screen_model::ended::session_tag(Some(&session.key));
         if request.name == "report_issue" {
             let client = context.client_info().map(|info| crate::report::ClientInfo {
                 name: Some(info.name),
                 version: Some(info.version),
             });
             let ct = context.ct.clone();
+            let span = tracing::info_span!(
+                "mcp.tool",
+                tool = "report_issue",
+                session = %session_tag
+            );
             let result = match tools::report_issue(
                 &args,
                 &session,
@@ -158,6 +165,7 @@ impl ServerHandler for Host {
                 self.pipe_report(),
                 Box::pin(async move { ct.cancelled().await }),
             )
+            .instrument(span)
             .await
             {
                 Ok(object) => json!({
@@ -172,15 +180,34 @@ impl ServerHandler for Host {
         }
         let ct = context.ct.clone();
         let cancelled: tools::Cancelled = Box::pin(async move { ct.cancelled().await });
+        let display_id = args.get("display_id").and_then(Value::as_i64);
+        let window_id = args.get("window_id").and_then(Value::as_i64);
+        let tool = tools::log_label(&request.name);
+        let span = tracing::info_span!(
+            "mcp.tool",
+            tool,
+            session = %session_tag,
+            display_id,
+            window_id
+        );
         let run = tools::run(&request.name, &args, &session, &self.control, cancelled);
         let run = control::TURNS.scope(std::cell::RefCell::default(), async move {
             let outcome = run.await;
             (outcome, control::TURNS.with(std::cell::RefCell::take))
         });
-        let (outcome, turns) = control::SESSION_KEY.scope(session.key.clone(), run).await;
+        let (outcome, turns) = control::SESSION_KEY
+            .scope(session.key.clone(), run)
+            .instrument(span.clone())
+            .await;
         let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
-            let display = args.get("display_id").and_then(Value::as_i64);
-            map_ended_with_app(error, display, &session.key, self.control.ledger())
+            map_ended_with_app(error, display_id, &session.key, self.control.ledger())
+        });
+        span.in_scope(|| {
+            tracing::debug!(
+                ok = outcome.is_ok(),
+                error_code = outcome.as_ref().err().map(|e| e.code.as_str()),
+                "mcp tool finished"
+            );
         });
         let result = match outcome {
             Ok(Output::Object(mut object)) => {

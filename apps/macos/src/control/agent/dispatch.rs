@@ -33,8 +33,36 @@ use agent_screen_mcp::protocol::ControlMethod;
 use gpui::{AsyncApp, Entity};
 use serde_json::Value;
 use std::ops::ControlFlow;
+use tracing::Instrument as _;
 
 pub(super) async fn handle_one(
+    core: Entity<Core>,
+    connection: u64,
+    method: &str,
+    p: Params,
+    cx: &mut AsyncApp,
+) -> Reply {
+    let display_id = p.get("displayId").and_then(Value::as_i64);
+    let span = tracing::debug_span!(
+        "control.dispatch",
+        connection,
+        method = ControlMethod::log_label(method),
+        display_id
+    );
+    let out = handle_one_inner(core, connection, method, p, cx)
+        .instrument(span.clone())
+        .await;
+    span.in_scope(|| {
+        tracing::debug!(
+            ok = out.is_ok(),
+            error_code = out.as_ref().err().map(|e| e.code),
+            "control dispatch finished"
+        );
+    });
+    out
+}
+
+async fn handle_one_inner(
     core: Entity<Core>,
     connection: u64,
     method: &str,

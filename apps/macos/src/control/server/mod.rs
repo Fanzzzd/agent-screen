@@ -32,6 +32,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 pub(crate) mod cast;
 
@@ -358,7 +359,10 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                         }
                     };
                     let connection = shared.connection();
-                    tasks.spawn(accept(stream, connection, shared.clone()));
+                    tasks.spawn(
+                        accept(stream, connection, shared.clone())
+                            .instrument(tracing::info_span!("control.connection", connection)),
+                    );
                 }
             });
         })?;
@@ -672,6 +676,11 @@ async fn serve<R, W>(
             Value::Object(params) => params,
             _ => Map::new(),
         };
+        let span = tracing::debug_span!(
+            "control.request",
+            connection,
+            method = agent_screen_mcp::protocol::ControlMethod::log_label(&method)
+        );
         let (reply, answer) = oneshot::channel();
         if events
             .unbounded_send(Event::Request {
@@ -686,24 +695,22 @@ async fn serve<R, W>(
         }
         while responders.try_join_next().is_some() {}
         let lines = lines.clone();
-        responders.spawn(async move {
-            let message = match answer.await {
-                Ok(Ok(result)) => json!({ "id": id, "result": result }),
-                Ok(Err(error)) => json!({ "id": id, "error": error.into_wire() }),
-                Err(_) => {
-                    json!({ "id": id, "error": { "code": "failed", "message": "the app dropped the request" } })
-                }
-            };
-            let mut bytes = serde_json::to_vec(&message).unwrap_or_default();
-            bytes.push(b'\n');
-            // The writer ends first when the connection drops.
-            lines.send(bytes).ok();
-        });
+        responders.spawn(
+            async move {
+                let bytes = format_reply_line(&id, answer.await);
+                // The writer ends first when the connection drops.
+                lines.send(bytes).ok();
+            }
+            .instrument(span),
+        );
     }
     ended();
     // The app side is gone at shutdown.
     events.unbounded_send(Event::Closed { connection }).ok();
     drop(lines);
+    // Release the read half before draining pending responders so a
+    // disconnected client's socket FD is not pinned by a slow reply.
+    drop(reader);
     if closed.as_ref().is_some_and(CancellationToken::is_cancelled) {
         // Its MCP host is gone: nobody reads the replies still pending.
         responders.abort_all();
@@ -712,6 +719,19 @@ async fn serve<R, W>(
     while responders.join_next().await.is_some() {}
     // An aborted writer reports itself cancelled.
     (&mut write_task.0).await.ok();
+}
+
+fn format_reply_line(id: &Value, answer: Result<Reply, oneshot::Canceled>) -> Vec<u8> {
+    let message = match answer {
+        Ok(Ok(result)) => json!({ "id": id, "result": result }),
+        Ok(Err(error)) => json!({ "id": id, "error": error.into_wire() }),
+        Err(_) => {
+            json!({ "id": id, "error": { "code": "failed", "message": "the app dropped the request" } })
+        }
+    };
+    let mut bytes = serde_json::to_vec(&message).unwrap_or_default();
+    bytes.push(b'\n');
+    bytes
 }
 
 #[derive(Deserialize)]
