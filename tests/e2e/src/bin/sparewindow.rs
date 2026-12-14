@@ -6,11 +6,11 @@
 //! window off its display, and the regather logged `put back: false` and
 //! left it there.
 //!
-//! The test build counts you idle at once (AGENTSCREEN_IDLE_SECS=0), so a
-//! tidy every 30 s (AGENTSCREEN_TIDY_SECS) makes the spares, and each
+//! The test build counts you idle at once (`AGENTSCREEN_IDLE_SECS=0`), so a
+//! tidy every 30 s (`AGENTSCREEN_TIDY_SECS`) makes the spares, and each
 //! creation's first display counts as a unit twin
-//! (AGENTSCREEN_TEST_UNIT_TWIN=1). The script makes a display and opens
-//! Field on it with launch_app. Every 50 ms it notes where Field's window
+//! (`AGENTSCREEN_TEST_UNIT_TWIN=1`). The script makes a display and opens
+//! Field on it with `launch_app`. Every 50 ms it notes where Field's window
 //! is: it must exist the whole time, and stay on its display while the
 //! first spare is made. Once that change's regather has settled
 //! (`debugRegather`), the script moves the window onto the spare, as macOS
@@ -18,8 +18,8 @@
 //! until the second spare's display change, whose regather must bring it
 //! back. The old regather
 //! counted a spare as an Agent Display and left it there, out of sight.
-//! With E2E_LOG=FILE it also reads the app's log: the window is back, and
-//! nothing went to your screen or vanished. E2E_DIA=1 uses a new window of
+//! With `E2E_LOG=FILE` it also reads the app's log: the window is back, and
+//! nothing went to your screen or vanished. `E2E_DIA=1` uses a new window of
 //! your running Dia in place of Field, and closes only that window.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e sparewindow
@@ -31,40 +31,38 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, field_app, fixture, instance, json, kill_ours, our_binary, pid_of, probe, run,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_main, e2e_println, field_app, fixture, json, kill_ours, our_binary, pid_of,
+    probe, run, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let dia = std::env::var("E2E_DIA").as_deref() == Ok("1");
-    if dia && dia_pid().is_none() {
-        skip("Dia isn't running");
-    }
-    run(|| {
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_IDLE_SECS", "0"),
-            ("AGENTSCREEN_TEST_UNIT_TWIN", "1"),
-            ("AGENTSCREEN_TIDY_SECS", "30"),
-        ])?;
-        let result = if dia {
-            let page = format!("file://{}", fixture("web/keys.html").display());
-            test("Dia", Some(&page))
-        } else {
-            let field = field_app()?;
-            kill_ours(our_binary("Field"));
-            let result = test(field.to_str().context("field path")?, None);
-            kill_ours(our_binary("Field"));
+    e2e_main(|| {
+        let dia = std::env::var("E2E_DIA").as_deref() == Ok("1");
+        if dia && dia_pid().is_none() {
+            skip("Dia isn't running");
+        }
+        run(|| {
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_IDLE_SECS", "0"),
+                ("AGENTSCREEN_TEST_UNIT_TWIN", "1"),
+                ("AGENTSCREEN_TIDY_SECS", "30"),
+            ])?;
+            let result = if dia {
+                let page = format!("file://{}", fixture("web/keys.html").display());
+                test("Dia", Some(&page))
+            } else {
+                let field = field_app()?;
+                kill_ours(our_binary("Field"));
+                let result = test(field.to_str().context("field path")?, None);
+                kill_ours(our_binary("Field"));
+                result
+            };
+            stop_test_app();
             result
-        };
-        stop_test_app();
-        result
+        })
     })
 }
 
@@ -179,7 +177,7 @@ fn stayed(when: &str, watched: &Watched, pid: i64, wid: i64, id: u64) {
         format!("{last:?}; off meanwhile: {:?}", watched.off),
     );
     if !watched.off.is_empty() {
-        println!(
+        e2e_println!(
             "     {when}: off its display in {} samples, first {}",
             watched.off.len(),
             watched.off[0]
@@ -221,7 +219,7 @@ fn changes(from: usize) {
                 .any(|k| l.contains(k))
         })
         .collect();
-    println!("     display changes:\n       {}", lines.join("\n       "));
+    e2e_println!("     display changes:\n       {}", lines.join("\n       "));
 }
 
 fn app_log() -> String {
@@ -309,6 +307,43 @@ fn test(app: &str, page: Option<&str>) -> Result<()> {
     let Some(first) = settled else {
         bail!("the regather never settled");
     };
+    check_window_returns_from_spare(&control, spare, (pid, wid), first)?;
+    let watched = watch(pid, wid, id, Duration::from_secs(60), 1, || {
+        spares().len() >= 2
+    });
+    let after = regather_settles(&control, first)?;
+    check(
+        "the idle app makes a second spare through a unit twin, and its regather settles",
+        watched.done && twins() >= 2 && after.is_some(),
+        format!(
+            "spares {:?}, twins released {}, regather {after:?}",
+            spares(),
+            twins()
+        ),
+    );
+    stayed("as the second spare was made", &watched, pid, wid, id);
+    changes(from);
+    check_regather_log(from_app, wid, id);
+    if page.is_some() && window(pid, wid).is_some() {
+        let said = probe(&["close", &pid.to_string(), &wid.to_string()]).unwrap_or_default();
+        e2e_println!("     closing the script's Dia window: {}", said.trim());
+        sleep_ms(1000);
+    }
+    control
+        .call(
+            "endDisplay",
+            json!({ "sessionKey": "sparewindow", "displayId": id }),
+        )
+        .ok();
+    Ok(())
+}
+
+fn check_window_returns_from_spare(
+    control: &Control,
+    spare: u64,
+    (pid, wid): (i64, i64),
+    first: u64,
+) -> Result<()> {
     // As macOS drops a window elsewhere when the displays change: the
     // agent's window on the spare, which no session shows. The next
     // display change, the second spare, must bring it back.
@@ -326,28 +361,17 @@ fn test(app: &str, page: Option<&str>) -> Result<()> {
     );
     // Nothing brings it back before the next display change.
     sleep_ms(1500);
-    let (generation, _) = regather(&control)?;
+    let (generation, _) = regather(control)?;
     let still = window(pid, wid);
     check(
         "the window stays on the spare until the displays change again",
         generation == first && still.is_some_and(|f| inside(f, onto)),
         format!("regather {generation} (was {first}), window {still:?}"),
     );
-    let watched = watch(pid, wid, id, Duration::from_secs(60), 1, || {
-        spares().len() >= 2
-    });
-    let after = regather_settles(&control, first)?;
-    check(
-        "the idle app makes a second spare through a unit twin, and its regather settles",
-        watched.done && twins() >= 2 && after.is_some(),
-        format!(
-            "spares {:?}, twins released {}, regather {after:?}",
-            spares(),
-            twins()
-        ),
-    );
-    stayed("as the second spare was made", &watched, pid, wid, id);
-    changes(from);
+    Ok(())
+}
+
+fn check_regather_log(from_app: usize, wid: i64, id: u64) {
     if std::env::var("E2E_LOG").is_ok() {
         let log = app_log();
         let lines: Vec<&str> = log[from_app.min(log.len())..]
@@ -358,7 +382,7 @@ fn test(app: &str, page: Option<&str>) -> Result<()> {
                     || l.contains("tries to put it back")
             })
             .collect();
-        println!("     regather log:\n       {}", lines.join("\n       "));
+        e2e_println!("     regather log:\n       {}", lines.join("\n       "));
         check(
             "the regather put the window back, and handed nothing to your screen",
             lines
@@ -370,14 +394,4 @@ fn test(app: &str, page: Option<&str>) -> Result<()> {
             format!("{lines:#?}"),
         );
     }
-    if page.is_some() && window(pid, wid).is_some() {
-        let said = probe(&["close", &pid.to_string(), &wid.to_string()]).unwrap_or_default();
-        println!("     closing the script's Dia window: {}", said.trim());
-        sleep_ms(1000);
-    }
-    let _ = control.call(
-        "endDisplay",
-        json!({ "sessionKey": "sparewindow", "displayId": id }),
-    );
-    Ok(())
 }

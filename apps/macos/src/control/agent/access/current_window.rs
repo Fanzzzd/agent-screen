@@ -8,7 +8,7 @@ use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::{autonomy, held::Held};
 use gpui::{AsyncApp, Entity};
 
-/// Where a window place_window asked for is when the user answers.
+/// Where a window `place_window` asked for is when the user answers.
 pub(in crate::control::agent) enum Now {
     Gone,
     /// On the asking display already.

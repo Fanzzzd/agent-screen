@@ -75,17 +75,6 @@ impl Timeline {
             }
             match value["event"].as_str() {
                 Some("recording") => {
-                    let size = |key: &str| -> Option<Size> {
-                        let a = value[key].as_array()?;
-                        if a.len() != 2 {
-                            return None;
-                        }
-                        let size = Size {
-                            width: a[0].as_f64()?,
-                            height: a[1].as_f64()?,
-                        };
-                        size.valid().then_some(size)
-                    };
                     if result.logical.is_some()
                         || value["version"] != 1
                         || value["pointerClock"] != "recorded_duration"
@@ -98,8 +87,8 @@ impl Timeline {
                         invalid = true;
                         continue;
                     }
-                    result.logical = size("logicalSize");
-                    result.video = size("videoSize");
+                    result.logical = size_in(&value, "logicalSize");
+                    result.video = size_in(&value, "videoSize");
                     if result.logical.is_none() || result.video.is_none() {
                         invalid = true;
                     }
@@ -279,6 +268,10 @@ impl Scrub {
     }
 
     /// A move while held. Nothing when the position hasn't changed.
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact match: the scrub target has not moved"
+    )]
     pub fn drag(&mut self, fraction: f64, duration: f64) -> Option<ScrubCommand> {
         let current = self.target?;
         let at = position(fraction, duration)?;
@@ -304,6 +297,18 @@ impl Scrub {
     pub fn shown(&self, player_seconds: f64) -> f64 {
         self.target.unwrap_or(player_seconds)
     }
+}
+
+fn size_in(value: &serde_json::Value, key: &str) -> Option<Size> {
+    let pair = value[key].as_array()?;
+    if pair.len() != 2 {
+        return None;
+    }
+    let size = Size {
+        width: pair[0].as_f64()?,
+        height: pair[1].as_f64()?,
+    };
+    size.valid().then_some(size)
 }
 
 fn position(fraction: f64, duration: f64) -> Option<f64> {
@@ -434,6 +439,7 @@ pub fn pointer_event(
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in playback tests")]
 mod tests {
     use super::*;
 

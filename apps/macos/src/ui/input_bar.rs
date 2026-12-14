@@ -14,12 +14,13 @@ use super::theme;
 use crate::core::Core;
 use crate::i18n::t;
 use crate::model::DisplayId;
+use agent_screen_model::autonomy::Mode;
 use std::cell::Cell;
 
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div, prelude::FluentBuilder,
-    px,
+    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div,
+    prelude::FluentBuilder, px,
 };
 
 thread_local! {
@@ -32,23 +33,23 @@ thread_local! {
 }
 
 /// Show the bar as during a Keyboard Borrow on `display`, or stop.
-pub fn preview_keyboard(display: Option<DisplayId>) {
+pub(crate) fn preview_keyboard(display: Option<DisplayId>) {
     KEYBOARD_PREVIEW.with(|p| p.set(display));
 }
 
-pub fn previewing() -> bool {
+pub(crate) fn previewing() -> bool {
     KEYBOARD_PREVIEW.with(Cell::get).is_some() || switched()
 }
 
 /// How long the bar says "Switched to Ask" after Stop in Auto or YOLO.
-pub const SWITCHED_MS: u64 = 3_000;
+pub(crate) const SWITCHED_MS: u64 = 3_000;
 
 thread_local! {
     static SWITCHED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 /// Stop in Auto or YOLO switched to Ask: the bar says so for 3 s.
-pub fn note_switched() {
+pub(crate) fn note_switched() {
     SWITCHED.with(|s| s.set(Some(std::time::Instant::now())));
 }
 
@@ -60,7 +61,7 @@ fn switched() -> bool {
 
 /// The bar's Stop during a Keyboard Borrow: no key goes after the one
 /// going now, and a preview ends.
-pub fn stop_keyboard() {
+pub(crate) fn stop_keyboard() {
     crate::mac::ime::stop_typing();
     preview_keyboard(None);
 }
@@ -79,17 +80,17 @@ enum Stops {
 const HEIGHT: f32 = 40.;
 
 /// The size the bar's window should have.
-pub fn size() -> (f32, f32) {
+pub(crate) fn size() -> (f32, f32) {
     FIT.with(Cell::get)
 }
 
-pub struct InputBar {
+pub(crate) struct InputBar {
     shell: WeakEntity<Shell>,
     core: Entity<Core>,
 }
 
 impl InputBar {
-    pub fn new(
+    pub(crate) fn new(
         shell: WeakEntity<Shell>,
         core: Entity<Core>,
         window: &mut Window,
@@ -98,7 +99,96 @@ impl InputBar {
         cx.observe(&core, |_, _, cx| cx.notify()).detach();
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        InputBar { shell, core }
+        Self { shell, core }
+    }
+}
+
+struct BarState {
+    title: String,
+    how: Option<&'static str>,
+    clock: Option<String>,
+    stops: Stops,
+}
+
+fn bar_state(core: &Core) -> Option<BarState> {
+    let preview = KEYBOARD_PREVIEW.with(Cell::get);
+    let borrowing = core
+        .displays
+        .list
+        .iter()
+        .find(|d| (d.keyboard_borrowed() || preview == Some(d.id)) && !d.is_ended());
+    let mode = crate::autonomy::mode();
+    let chord = t("⌃⌥⌘. to stop", "按 ⌃⌥⌘. 停止");
+    let state = if core.input_queue.queue.grant().is_some() {
+        let view = running_view(core, None);
+        let title = queue_title(&view);
+        let (how, clock) = match view.phase {
+            _ if mode == Mode::Yolo => (Some(chord), None),
+            Phase::Waiting { idle, limit, .. } => (
+                None,
+                Some(format!("{} / {}", kit::clock(idle), kit::clock(limit))),
+            ),
+            _ => (Some(t("Move the mouse to stop", "动鼠标即可停止")), None),
+        };
+        let stops = if mode.acts() {
+            Stops::Autonomy
+        } else {
+            Stops::Grant
+        };
+        BarState {
+            title,
+            how,
+            clock,
+            stops,
+        }
+    } else if borrowing.is_some() || crate::mac::ime::borrowing() {
+        // The display can end while its worker still types.
+        let agent = shown_client(borrowing.map_or(UNNAMED_CLIENT, |d| d.agent_name()));
+        BarState {
+            title: tf!("{agent} is using your keyboard", "{agent} 正在用你的键盘"),
+            how: Some(if mode == Mode::Yolo {
+                chord
+            } else {
+                t("Press a key to stop", "按任意键停止")
+            }),
+            clock: None,
+            stops: if mode.acts() {
+                Stops::Autonomy
+            } else {
+                Stops::Keyboard
+            },
+        }
+    } else if switched() {
+        BarState {
+            title: t("Switched to Ask", "已切换到询问").to_string(),
+            how: None,
+            clock: None,
+            stops: Stops::Nothing,
+        }
+    } else {
+        return None;
+    };
+    Some(state)
+}
+
+fn press_stop(stops: Stops, shell: &WeakEntity<Shell>, cx: &mut App) {
+    match stops {
+        Stops::Grant => {
+            tell(shell, cx, Shell::revoke_input);
+        }
+        Stops::Keyboard => {
+            stop_keyboard();
+            tell(shell, cx, |shell, cx| {
+                shell.sync_glow(cx);
+            });
+        }
+        Stops::Autonomy => {
+            preview_keyboard(None);
+            tell(shell, cx, |shell, cx| {
+                shell.stop_autonomy(crate::autonomy::Source::InputBar, cx);
+            });
+        }
+        Stops::Nothing => {}
     }
 }
 
@@ -106,60 +196,16 @@ impl Render for InputBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
         let core = self.core.read(cx);
-        let preview = KEYBOARD_PREVIEW.with(Cell::get);
-        let borrowing = core
-            .displays
-            .list
-            .iter()
-            .find(|d| (d.keyboard_borrowed() || preview == Some(d.id)) && !d.is_ended());
-        use agent_screen_model::autonomy::Mode;
-        let mode = crate::autonomy::mode();
-        let chord = t("⌃⌥⌘. to stop", "按 ⌃⌥⌘. 停止");
-        let chip = core.input_queue.queue.mode_grant();
-        let (title, how, clock, stops) = if core.input_queue.queue.grant().is_some() {
-            let view = running_view(core, None);
-            let title = queue_title(&view);
-            let (how, clock) = match view.phase {
-                _ if mode == Mode::Yolo => (Some(chord), None),
-                Phase::Waiting { idle, limit, .. } => (
-                    None,
-                    Some(format!("{} / {}", kit::clock(idle), kit::clock(limit))),
-                ),
-                _ => (Some(t("Move the mouse to stop", "动鼠标即可停止")), None),
-            };
-            let stops = if mode.acts() {
-                Stops::Autonomy
-            } else {
-                Stops::Grant
-            };
-            (title, how, clock, stops)
-        } else if borrowing.is_some() || crate::mac::ime::borrowing() {
-            // The display can end while its worker still types.
-            let agent = shown_client(borrowing.map_or(UNNAMED_CLIENT, |d| d.agent_name()));
-            (
-                tf!("{agent} is using your keyboard", "{agent} 正在用你的键盘"),
-                Some(if mode == Mode::Yolo {
-                    chord
-                } else {
-                    t("Press a key to stop", "按任意键停止")
-                }),
-                None,
-                if mode.acts() {
-                    Stops::Autonomy
-                } else {
-                    Stops::Keyboard
-                },
-            )
-        } else if switched() {
-            (
-                t("Switched to Ask", "已切换到询问").to_string(),
-                None,
-                None,
-                Stops::Nothing,
-            )
-        } else {
+        let Some(state) = bar_state(core) else {
             return div().into_any_element();
         };
+        let BarState {
+            title,
+            how,
+            clock,
+            stops,
+        } = state;
+        let chip = core.input_queue.queue.mode_grant();
         let (shell, stop) = (self.shell.clone(), self.shell.clone());
         // The root fills the window; the bar keeps its own size, which
         // the window then takes. Stretched to the root's height, it would
@@ -245,27 +291,7 @@ impl Render for InputBar {
                                 .flex_none()
                                 .h(px(30.))
                                 .px(px(13.))
-                                .on_click(move |_, _, cx| match stops {
-                                    Stops::Grant => {
-                                        tell(&stop, cx, |shell, cx| shell.revoke_input(cx))
-                                    }
-                                    Stops::Keyboard => {
-                                        stop_keyboard();
-                                        tell(&stop, cx, |shell, cx| {
-                                            shell.sync_glow(cx);
-                                        })
-                                    }
-                                    Stops::Autonomy => {
-                                        preview_keyboard(None);
-                                        tell(&stop, cx, |shell, cx| {
-                                            shell.stop_autonomy(
-                                                crate::autonomy::Source::InputBar,
-                                                cx,
-                                            )
-                                        })
-                                    }
-                                    Stops::Nothing => {}
-                                }),
+                                .on_click(move |_, _, cx| press_stop(stops, &stop, cx)),
                         )
                     })
                     .when(matches!(stops, Stops::Nothing), |d| d.pr(px(14.)))
@@ -281,10 +307,10 @@ impl Render for InputBar {
                                 let old = FIT.with(Cell::get);
                                 if (fit.0 - old.0).abs() > 0.5 || (fit.1 - old.1).abs() > 0.5 {
                                     FIT.with(|f| f.set(fit));
-                                    tell(&shell, cx, |shell, cx| shell.fit_bar(cx));
+                                    tell(&shell, cx, Shell::fit_bar);
                                 }
                             },
-                            |_, _, _, _| {},
+                            |_, (), _, _| {},
                         )
                         .absolute()
                         .top_0()

@@ -77,7 +77,7 @@ pub fn stroke_widths(size: f64) -> (f64, f64) {
 
 /// The drawing caller supplies a finite hotspot/lean and positive finite
 /// size/stretch, as the existing shared motion does. This transform does
-/// not sanitize arbitrary input; invalid-image tests cover fit_image only.
+/// not sanitize arbitrary input; invalid-image tests cover `fit_image` only.
 #[derive(Clone, Copy, Debug)]
 pub struct Transform {
     pub hotspot: Vertex,
@@ -217,7 +217,7 @@ mod tests {
         let mut from = TIP;
         for curve in OUTLINE {
             for i in 0..=100 {
-                let p = at(from, curve, i as f64 / 100.0);
+                let p = at(from, curve, f64::from(i) / 100.0);
                 assert!(p.0 * AXIS.0 + p.1 * AXIS.1 >= -1e-8);
             }
             from = curve.to;
@@ -240,7 +240,7 @@ mod tests {
             let mut from = TIP;
             for curve in OUTLINE {
                 for i in 0..=20 {
-                    let p = t.map(at(from, curve, i as f64 / 20.0));
+                    let p = t.map(at(from, curve, f64::from(i) / 20.0));
                     let b = t.bounds();
                     assert!(p.0 >= b.x && p.0 <= b.max_x() && p.1 >= b.y && p.1 <= b.max_y());
                 }

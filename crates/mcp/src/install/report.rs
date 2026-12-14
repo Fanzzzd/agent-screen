@@ -19,15 +19,15 @@ pub enum Done {
 impl std::fmt::Display for Done {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Done::Already => write!(f, "already connected"),
-            Done::AddedTo(path) => write!(f, "added to {}", path.display()),
-            Done::Repointed { from, config } => write!(
+            Self::Already => write!(f, "already connected"),
+            Self::AddedTo(path) => write!(f, "added to {}", path.display()),
+            Self::Repointed { from, config } => write!(
                 f,
                 "repointed from {} in {}",
                 from.display(),
                 config.display()
             ),
-            Done::Updated(path) => write!(f, "updated in {}", path.display()),
+            Self::Updated(path) => write!(f, "updated in {}", path.display()),
         }
     }
 }
@@ -50,7 +50,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options {
+        Self {
             clients: None,
             skill: true,
             dry_run: false,

@@ -18,46 +18,25 @@
 //! `AGENTSCREEN_KEEP_CONNECT_POLICY=1` turns that off, to test the
 //! unmirror. No app launches or pointer input.
 
+use agent_screen_model::sync::LockExt as _;
 use std::io::{BufRead, BufReader};
 use std::process::{ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 
 use agent_screen_tests::{
-    Control, check, debug_pid, instance, json, listening, now_ms, run, sh, sh_lenient, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, check, debug_pid, e2e_println, json, listening, now_ms,
+    online_display_bounds as online, run_e2e_only, sh, sh_lenient, skip, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         if listening() {
             skip("the e2e instance is already running; this test restarts it");
         }
         test()
     })
-}
-
-/// Every online display and its frame, the closet and other instances'
-/// included.
-fn online() -> Result<Vec<String>> {
-    let text = sh(
-        "/usr/bin/swift",
-        &[
-            "-e",
-            "import CoreGraphics
-var ids = [CGDirectDisplayID](repeating: 0, count: 64); var n: UInt32 = 0
-CGGetOnlineDisplayList(64, &ids, &n)
-for d in ids.prefix(Int(n)) { let b = CGDisplayBounds(d)
-print(d, b.origin.x, b.origin.y, b.width, b.height) }",
-        ],
-    )?;
-    let mut lines: Vec<_> = text.lines().map(str::to_string).collect();
-    lines.sort();
-    Ok(lines)
 }
 
 fn main_display() -> Result<u32> {
@@ -120,9 +99,9 @@ while true {{
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if line == "ready" {
-                    let _ = ready_tx.send(());
+                    ready_tx.send(()).ok();
                 } else {
-                    into.lock().unwrap().push(line);
+                    into.locked().push(line);
                 }
             }
         });
@@ -134,18 +113,20 @@ while true {{
 
     /// Stop, and give each change as (epoch ms, width, height, mirrored).
     fn stop(mut self) -> Vec<(u128, u32, u32, bool)> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill().ok();
+        self.child.wait().ok();
         self.lines
-            .lock()
-            .unwrap()
+            .locked()
             .iter()
             .filter_map(|l| {
-                let p: Vec<&str> = l.split(' ').collect();
-                match p.as_slice() {
-                    [t, w, h, m] => {
-                        Some((t.parse().ok()?, w.parse().ok()?, h.parse().ok()?, *m != "0"))
-                    }
+                let parts: Vec<&str> = l.split(' ').collect();
+                match parts.as_slice() {
+                    [at, width, height, mirrored] => Some((
+                        at.parse().ok()?,
+                        width.parse().ok()?,
+                        height.parse().ok()?,
+                        *mirrored != "0",
+                    )),
                     _ => None,
                 }
             })
@@ -223,14 +204,14 @@ fn attempt(user: u32, key: &str, size: (u32, u32)) -> Result<Attempt> {
         .lines()
         .map(str::to_string)
         .collect();
-    println!("{key}: reply {reply:?}");
+    e2e_println!("{key}: reply {reply:?}");
     for line in &lines {
-        println!("{key}: {line}");
+        e2e_println!("{key}: {line}");
     }
-    println!("{key}: user display samples {samples:?}");
+    e2e_println!("{key}: user display samples {samples:?}");
     if let Some(mut sampling) = sampling {
-        let _ = sampling.wait();
-        println!("{key}: sample in /tmp/unmirror-{key}.sample.txt");
+        sampling.wait().ok();
+        e2e_println!("{key}: sample in /tmp/unmirror-{key}.sample.txt");
     }
     // loginwindow logs each display's mode as it sees it: the user's
     // display inactive while mirrored, then active at its own mode.
@@ -251,7 +232,7 @@ fn attempt(user: u32, key: &str, size: (u32, u32)) -> Result<Attempt> {
     for line in modes.lines().filter(|l| l.contains("Mode")) {
         let at = line.get(..23).unwrap_or(line);
         let what = line.find("Display 0x").map_or(line, |i| &line[i..]);
-        println!("{key}: loginwindow {at} {what}");
+        e2e_println!("{key}: loginwindow {at} {what}");
     }
     stop_test_app();
     Ok(Attempt {
@@ -357,7 +338,7 @@ fn test() -> Result<()> {
                 ),
             );
             if !mirrored {
-                println!(
+                e2e_println!(
                     "note: macOS didn't mirror display {}; its set has a stored arrangement of that size",
                     i + 1
                 );

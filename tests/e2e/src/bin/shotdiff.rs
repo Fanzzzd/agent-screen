@@ -13,7 +13,7 @@
 //!
 //! Reads only the pictures each folder's `manifest.json` lists, and
 //! refuses a folder where one is missing, differs from its sha256, or a
-//! picture lies unlisted. A BASE_DIR with no manifest and no pictures
+//! picture lies unlisted. A `BASE_DIR` with no manifest and no pictures
 //! stands for a base from before `shots`: every picture is new. Refuses
 //! folders taken on different macOS builds or at different scales. Exits
 //! 0 once the report is written, whatever changed; with
@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::visual::{self, Image, Manifest, Row, Status};
+use agent_screen_tests::{e2e_eprintln, e2e_println};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
@@ -64,7 +65,7 @@ fn main() -> ExitCode {
     match parse(&args).and_then(|args| compare(&args).map(|rows| (args, rows))) {
         Ok((args, rows)) => {
             let counts = visual::summary(&rows);
-            println!(
+            e2e_println!(
                 "{} changed, {} new, {} removed, {} same; report in {}",
                 counts["changed"],
                 counts["new"],
@@ -80,7 +81,7 @@ fn main() -> ExitCode {
             }
         }
         Err(e) => {
-            eprintln!("shotdiff: {e:#}");
+            e2e_eprintln!("shotdiff: {e:#}");
             ExitCode::from(2)
         }
     }
@@ -137,7 +138,7 @@ fn resolve(p: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Err when BASE_DIR or HEAD_DIR is, holds or lies inside OUT_DIR or one
+/// Err when `BASE_DIR` or `HEAD_DIR` is, holds or lies inside `OUT_DIR` or one
 /// of the folders shotdiff empties and writes there: `before`, `after`
 /// and `diff` would delete or overwrite the pictures it reads.
 fn check_no_overlap(base: &Path, head: &Path, out: &Path) -> Result<()> {
@@ -204,7 +205,7 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
             }
             (false, true) => {
                 let b = Image::read(&args.head.join(file))?;
-                let total = b.width as u64 * b.height as u64;
+                let total = u64::from(b.width) * u64::from(b.height);
                 row(Status::New, total, total, None)
             }
             _ => row(Status::Removed, 0, 0, None),
@@ -238,7 +239,7 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
     );
     for kind in ["before", "after"] {
         let dir = args.out.join(kind);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir)?;
     }
     for path in &section.attachments {
@@ -255,7 +256,7 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
     let mut attachments = String::new();
     for path in &section.attachments {
         use std::fmt::Write as _;
-        let _ = writeln!(attachments, "./{path}");
+        writeln!(attachments, "./{path}").ok();
     }
     std::fs::write(args.out.join("attachments.txt"), attachments)?;
     Ok(rows)
@@ -268,7 +269,7 @@ mod tests {
     #[test]
     fn inputs_overlapping_the_output_are_refused() {
         let root = std::env::temp_dir().join(format!("shotdiff-overlap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(&root).ok();
         for dir in ["base", "head", "out/before"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -288,6 +289,6 @@ mod tests {
             let e = check_no_overlap(&b, &h, &o).unwrap_err().to_string();
             assert!(e.contains("overlaps"), "{e}");
         }
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(&root).ok();
     }
 }

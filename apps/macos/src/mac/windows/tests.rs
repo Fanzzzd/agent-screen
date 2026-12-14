@@ -66,7 +66,8 @@ fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
         f();
-        let _ = done.send(());
+        // The caller gave up after 300 ms and dropped its receiver.
+        done.send(()).ok();
     });
     finished.recv_timeout(Duration::from_millis(300)).is_ok()
 }
@@ -80,9 +81,9 @@ fn a_stuck_move_home_blocks_neither_reads_nor_other_windows() {
         let lanes = lanes.clone();
         move || {
             lanes.home(1, move || {
-                let _ = entered.send(());
+                entered.send(()).ok();
                 // An app that doesn't answer Accessibility.
-                let _ = held.recv_timeout(Duration::from_secs(5));
+                held.recv_timeout(Duration::from_secs(5)).ok();
                 true
             })
         }
@@ -103,18 +104,18 @@ fn a_stuck_move_home_blocks_neither_reads_nor_other_windows() {
     let other_move = finishes({
         let lanes = lanes.clone();
         move || {
-            let _ = lanes.agent_move(3, || Ok(()));
-            let _ = lanes.unless_returned_since(4, 0, true, || Ok(()));
+            lanes.agent_move(3, || Ok(())).ok();
+            lanes.unless_returned_since(4, 0, true, || Ok(())).ok();
         }
     });
     // The same window waits its turn.
     let same = finishes({
         let lanes = lanes.clone();
         move || {
-            let _ = lanes.agent_move(1, || Ok(()));
+            lanes.agent_move(1, || Ok(())).ok();
         }
     });
-    let _ = release.send(());
+    release.send(()).ok();
     stuck.join().unwrap();
     assert!(read, "the main thread's read waited for an OS call");
     assert!(

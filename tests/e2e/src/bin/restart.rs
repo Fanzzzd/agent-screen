@@ -1,39 +1,37 @@
 //! The app aborts on a panic while an agent works (issue #43, after the
 //! abort of #40): the log keeps the panic's message, its displays go with
 //! it and macOS moves their windows to the user's screen. The agent's next
-//! call naming the old display says the app quit, and after create_display
-//! the windows of apps it started there are strays it can place_window back.
+//! call naming the old display says the app quit, and after `create_display`
+//! the windows of apps it started there are strays it can `place_window` back.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e restart
 //!
 //! Makes 2 displays. Field's window shows on your screen between the quit
-//! and the place_window, a few seconds.
+//! and the `place_window`, a few seconds.
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, allow_on_your_screen, check, cut, debug_pid, instance, json, kill_ours,
-    listening, our_binary, out, pid_of, run, running, sh_lenient, sleep_ms, start_test_app,
-    stop_test_app, windows_of,
+    Control, McpClient, allow_on_your_screen, check, cut, debug_pid, e2e_eprintln, e2e_main,
+    e2e_println, instance, json, kill_ours, listening, our_binary, out, pid_of, run, running,
+    sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let field = out().join("Field.app");
-    if !field.exists() {
-        eprintln!("no Field.app; run `cargo e2e ime` once to make it");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&field);
-        kill_ours(our_binary("Field"));
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let field = out().join("Field.app");
+        if !field.exists() {
+            e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(&field);
+            kill_ours(our_binary("Field"));
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -43,7 +41,7 @@ fn test(field: &std::path::Path) -> Result<()> {
     let old = first.display_id().context("display id")?;
     let launched = client.call(
         "launch_app",
-        json!({ "display_id": old, "app": field.to_str().unwrap() }),
+        json!({ "display_id": old, "app": &field.to_string_lossy() }),
     )?;
     let window = launched.window().context("Field's window")?;
 
@@ -74,7 +72,7 @@ fn test(field: &std::path::Path) -> Result<()> {
     );
     sleep_ms(1000);
     if let Some(field) = pid_of(&our_binary("Field").to_string_lossy()) {
-        println!("  Field's windows: {:?}", windows_of(field));
+        e2e_println!("  Field's windows: {:?}", windows_of(field));
     }
     start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
 
@@ -112,7 +110,7 @@ fn test(field: &std::path::Path) -> Result<()> {
             }
             sleep_ms(100);
         }
-        println!("     AeroSpace files Field's window: {}", filed());
+        e2e_println!("     AeroSpace files Field's window: {}", filed());
     }
     let second = client.call("create_display", json!({ "width": 900, "height": 600 }))?;
     let id = second.display_id().context("display id")?;
@@ -133,13 +131,13 @@ fn test(field: &std::path::Path) -> Result<()> {
         .unwrap_or_default()
         .iter()
         .any(|w| w.window_id == window.window_id);
-    println!("     stray: {listed}, {}", strays.text());
+    e2e_println!("     stray: {listed}, {}", strays.text());
     if listed {
         let placed = client.call(
             "place_window",
             json!({ "display_id": id, "window_id": window.window_id }),
         )?;
-        println!("     place_window: {}", placed.text());
+        e2e_println!("     place_window: {}", placed.text());
     }
     sleep_ms(1500);
     check(

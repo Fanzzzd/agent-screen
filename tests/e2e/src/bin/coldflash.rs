@@ -1,4 +1,4 @@
-//! Chrome's first window when launch_app starts it (issue #123): RUNS times
+//! Chrome's first window when `launch_app` starts it (issue #123): RUNS times
 //! (default 20) on one display, each on a new throwaway profile, so Chrome
 //! has no saved window place. Chrome creates the window on the main screen,
 //! clear, and draws it about 250 ms later; it must be on the display by
@@ -12,8 +12,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, env_count, json, out, quit_profile, run, running_headed, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, e2e_println, env_usize, json, out, quit_profile, run, running_headed, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -43,10 +43,10 @@ fn test() -> Result<()> {
         json!({ "sessionKey": KEY, "title": "Cold flash", "width": 1100, "height": 700 }),
     )?;
     let id = display["displayId"].as_u64().context("display id")?;
-    let runs = env_count("RUNS", 20.0) as usize;
+    let runs = env_usize("RUNS", 20);
     let mut placed = 0;
     for run in 1..=runs {
-        let _ = std::fs::remove_dir_all(profile());
+        std::fs::remove_dir_all(profile()).ok();
         let launched = control.call(
             "launchApp",
             json!({ "sessionKey": KEY, "displayId": id, "app": "Google Chrome", "arguments": [
@@ -56,7 +56,7 @@ fn test() -> Result<()> {
         );
         match launched {
             Ok(l) if l["window"]["windowId"].is_u64() => placed += 1,
-            other => println!("run {run}: no window: {other:?}"),
+            other => e2e_println!("run {run}: no window: {other:?}"),
         }
         quit_profile(&profile());
         sleep_ms(500);
@@ -66,6 +66,8 @@ fn test() -> Result<()> {
         placed == runs,
         format!("{placed}/{runs}"),
     );
-    let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+    control
+        .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
     Ok(())
 }

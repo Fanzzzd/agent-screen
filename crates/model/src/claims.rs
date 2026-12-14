@@ -1,9 +1,9 @@
 //! What Agent Screen tells a window manager is its own: the displays it made
-//! and the windows on them that are the agents'. AeroSpace leaves both alone
+//! and the windows on them that are the agents'. `AeroSpace` leaves both alone
 //! while the claim is live (the fork's AGENT-SCREEN.md, Claims).
 //!
 //! A window is claimed before it moves onto a claimed display and keeps its
-//! claim until it is off all of them. AeroSpace leaves an unclaimed window
+//! claim until it is off all of them. `AeroSpace` leaves an unclaimed window
 //! where its app put it once it has taken it back before, so a window
 //! released while still on an Agent Display can stay there, out of sight.
 
@@ -19,7 +19,7 @@ pub struct Claims {
 
 impl Claims {
     pub const fn new() -> Self {
-        Claims {
+        Self {
             displays: BTreeSet::new(),
             windows: BTreeMap::new(),
         }
@@ -107,16 +107,16 @@ pub enum AfterLeaving {
     /// Its frame is off every claimed display: the claim goes.
     Release,
     /// The move failed, the window is still on a claimed display, or where
-    /// it is can't be read: the claim stays, so AeroSpace leaves the window
+    /// it is can't be read: the claim stays, so `AeroSpace` leaves the window
     /// alone instead of stranding it on a display the user can't see.
     Keep,
 }
 
 /// Whether a window that was to leave the claimed displays, with `frame`
-/// now, is off them: its middle is on none of `claimed`, the way AeroSpace
-/// places a window on a monitor. A window sent to an AeroSpace workspace
-/// counts as off once AeroSpace files it there (`filed`), before its frame
-/// follows: AeroSpace lays it out on that workspace's monitor, and a claim
+/// now, is off them: its middle is on none of `claimed`, the way `AeroSpace`
+/// places a window on a monitor. A window sent to an `AeroSpace` workspace
+/// counts as off once `AeroSpace` files it there (`filed`), before its frame
+/// follows: `AeroSpace` lays it out on that workspace's monitor, and a claim
 /// back would pull it out of the workspace again.
 pub fn after_leaving(
     moved: bool,
@@ -175,9 +175,9 @@ impl Publication {
     }
 }
 
-/// The claim files in AeroSpace's claims folder that no running Agent
+/// The claim files in `AeroSpace`'s claims folder that no running Agent
 /// Screen owns: `claims/<pid>.json` of a process that died without
-/// removing it, as after a kill or a crash (#288). AeroSpace would keep
+/// removing it, as after a kill or a crash (#288). `AeroSpace` would keep
 /// leaving those displays and windows alone. `executable` says what runs
 /// as a pid now, None for nothing; another app with a reused pid owns none.
 pub fn stale_claim_files(

@@ -68,9 +68,9 @@ pub(super) trait Desk {
         0.0
     }
     /// Send one key event to the front app.
-    fn post(&mut self, chord: &KeyChord, down: bool);
+    fn post(&mut self, chord: KeyChord, down: bool);
     /// Send one key event using the pre-computed `idle` from `prepare_post`.
-    fn post_prepared(&mut self, chord: &KeyChord, down: bool, _idle: f64) {
+    fn post_prepared(&mut self, chord: KeyChord, down: bool, _idle: f64) {
         self.post(chord, down);
     }
     /// Atomically inspect hold status and run `authorize` right before posting
@@ -78,7 +78,7 @@ pub(super) trait Desk {
     /// authorization and `CGEvent::post` so hold teardown cannot win the gap).
     fn try_post_key_down(
         &mut self,
-        chord: &KeyChord,
+        chord: KeyChord,
         idle: f64,
         _sent: usize,
         mut authorize: impl FnMut(&mut Self, bool, bool, bool) -> Option<Typed>,
@@ -153,7 +153,7 @@ pub(super) fn check_setup_stop(desk: &mut impl Desk, watch: Watch) -> Option<Bor
 /// the next the moment Takeover or `BorrowCheck` says why.
 pub(super) fn send_keys(desk: &mut impl Desk, keys: &[KeyChord], watch: Watch) -> Typed {
     let started = desk.now();
-    for (sent, chord) in keys.iter().enumerate() {
+    for (sent, &chord) in keys.iter().enumerate() {
         if desk.cancelled() {
             return Typed::Cancelled(sent);
         }
@@ -226,7 +226,7 @@ pub(super) struct Mac {
 }
 
 impl Mac {
-    fn build_event(&self, chord: &KeyChord, down: bool) -> Option<CFRetained<CGEvent>> {
+    fn build_event(&self, chord: KeyChord, down: bool) -> Option<CFRetained<CGEvent>> {
         let event = CGEvent::new_keyboard_event(self.source.as_deref(), chord.code, down)?;
         CGEvent::set_flags(Some(&event), crate::mac::input::flags(chord.modifiers));
         // Agent Screen's own: an armed hold lets it pass.
@@ -319,12 +319,12 @@ impl Desk for Mac {
         prepare_post_idle()
     }
 
-    fn post(&mut self, chord: &KeyChord, down: bool) {
+    fn post(&mut self, chord: KeyChord, down: bool) {
         let idle = prepare_post_idle();
         self.post_prepared(chord, down, idle);
     }
 
-    fn post_prepared(&mut self, chord: &KeyChord, down: bool, idle: f64) {
+    fn post_prepared(&mut self, chord: KeyChord, down: bool, idle: f64) {
         let Some(event) = self.build_event(chord, down) else {
             return;
         };
@@ -334,7 +334,7 @@ impl Desk for Mac {
 
     fn try_post_key_down(
         &mut self,
-        chord: &KeyChord,
+        chord: KeyChord,
         idle: f64,
         sent: usize,
         mut authorize: impl FnMut(&mut Self, bool, bool, bool) -> Option<Typed>,

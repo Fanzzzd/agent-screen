@@ -2,7 +2,7 @@
 //! 0025), with `debugActivity` playing their idle time and the real
 //! pointer doing the click:
 //!
-//! - At rest, a `real_input` click on the HIDClick fixture runs with no
+//! - At rest, a `real_input` click on the `HIDClick` fixture runs with no
 //!   card: the Red Glow goes armed, live, off; `openedBy` is `mode`; the
 //!   pointer and the stand-in front app (keyholder) are back after.
 //! - With the hands busy the request waits, `waitingOn` `userActive`. A
@@ -27,7 +27,7 @@
 //!   says so.
 //! - A Protected App's target opens the card in Auto.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e autoinput
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e autoinput
 //!
 //! Makes 1 display. Moves your pointer and puts a small window in front on
 //! your screen for about three minutes: keep your hands off the Mac. Writes only
@@ -40,9 +40,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_screen_tests::{
-    Control, Holder, Value, allow_on_your_screen, at_rest, check, hid, hidclick_app, instance,
-    json, locked, probe, put_back_autonomy, run, set_autonomy_file, skip, sleep_ms, start_test_app,
-    stop_test_app, tool_app_as, wait_glow, watch_glow,
+    Control, Holder, Value, allow_on_your_screen, at_rest, check, e2e_only_main, e2e_println, hid,
+    hidclick_app, json, locked, probe, put_back_autonomy, run, set_autonomy_file, skip, sleep_ms,
+    start_test_app, stop_test_app, tool_app_as, wait_glow, watch_glow,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -50,63 +50,70 @@ const KEY: &str = "autoinput";
 const GUARD_BUNDLE: &str = "app.agentscreen.e2e.autoguardclick";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip("the screen is locked, and this test moves the real pointer");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "keyholder",
-            240_000,
-            "the stand-in for your front app, on your screen on purpose",
-        );
-        stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
-        let pointer = hid(&["where"])?;
-        let front = probe(&["frontpid"])?;
-        // The keys it posts are typed as keys, not into an input method.
-        let source = agent_screen_tests::plain_keyboard();
-        let mut pids = Vec::new();
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
-            let control = Control::connect()?;
-            let made = control.call(
+    e2e_only_main(|| {
+        if locked() {
+            skip("the screen is locked, and this test moves the real pointer");
+        }
+        run(|| {
+            allow_on_your_screen(
+                "keyholder",
+                240_000,
+                "the stand-in for your front app, on your screen on purpose",
+            );
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
+            let pointer = hid(&["where"])?;
+            let front = probe(&["frontpid"])?;
+            // The keys it posts are typed as keys, not into an input method.
+            let source = agent_screen_tests::plain_keyboard();
+            let mut pids = Vec::new();
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+                let control = Control::connect()?;
+                let made = control.call(
                 "createDisplay",
                 json!({ "sessionKey": KEY, "title": "Auto input", "width": 1280, "height": 800 }),
             )?;
-            let id = made["displayId"].clone();
-            let result = test(&control, &id, &mut pids);
-            let _ = control.call("debugActivity", json!({ "clear": true }));
-            let _ = control.call(
-                "debugAutonomy",
-                json!({ "holdFails": false, "observerDown": false, "tickOff": false }),
-            );
-            let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
-            let _ = control.call(
-                "inputQueue",
-                json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
-            );
-            for pid in &pids {
-                let _ = std::process::Command::new("/bin/kill")
-                    .arg(pid.to_string())
-                    .status();
+                let id = made["displayId"].clone();
+                let result = test(&control, &id, &mut pids);
+                control.call("debugActivity", json!({ "clear": true })).ok();
+                control
+                    .call(
+                        "debugAutonomy",
+                        json!({ "holdFails": false, "observerDown": false, "tickOff": false }),
+                    )
+                    .ok();
+                control
+                    .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                    .ok();
+                control
+                    .call(
+                        "inputQueue",
+                        json!({ "sessionKey": KEY, "displayId": id, "action": "done" }),
+                    )
+                    .ok();
+                for pid in &pids {
+                    std::process::Command::new("/bin/kill")
+                        .arg(pid.to_string())
+                        .status()
+                        .ok();
+                }
+                control
+                    .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                    .ok();
+                result
+            });
+            let at: Vec<&str> = pointer.split_whitespace().collect();
+            if let [x, y] = at[..] {
+                hid(&["warp", x, y]).ok();
             }
-            let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+            if probe(&["frontpid"]).unwrap_or_default() != front {
+                probe(&["activate", front.trim()]).ok();
+            }
+            agent_screen_tests::restore_input_source(source);
+            stop_test_app();
+            put_back_autonomy(before);
             result
-        });
-        let at: Vec<&str> = pointer.split_whitespace().collect();
-        if let [x, y] = at[..] {
-            let _ = hid(&["warp", x, y]);
-        }
-        if probe(&["frontpid"]).unwrap_or_default() != front {
-            let _ = probe(&["activate", front.trim()]);
-        }
-        agent_screen_tests::restore_input_source(source);
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+        })
     })
 }
 
@@ -119,7 +126,7 @@ fn seen(title: &str, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// Launch a HIDClick app on the display: its window and the middle of its
+/// Launch a `HIDClick` app on the display: its window and the middle of its
 /// button.
 fn launch(
     control: &Control,
@@ -189,6 +196,7 @@ fn where_now() -> (f64, f64) {
     (parts.next().unwrap_or(0.0), parts.next().unwrap_or(0.0))
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     let status = || {
         control.call(
@@ -444,11 +452,11 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     if injected["kept"] != true {
         // Without the hold's own handler there is no safe way to press a
         // key: these checks don't run, and no key went out.
-        println!(
+        e2e_println!(
             "skip: the user's key during a mode's loan: {}; sent no key",
             injected["refused"]
         );
-        let _ = dragged;
+        dragged.ok();
     } else {
         sleep_ms(1500);
         let queue = status()?;
@@ -485,7 +493,7 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         if !waiting["requestId"].is_null() {
             withdraw(&waiting["requestId"])?;
         }
-        let _ = call.wait();
+        call.wait().ok();
     }
 
     // A Protected App's target asks, in Auto too.

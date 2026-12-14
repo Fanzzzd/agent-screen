@@ -9,23 +9,11 @@
 use std::collections::HashSet;
 use std::process::ExitCode;
 
-use agent_screen_tests::{
-    Control, check, debug_pid, instance, json, open_stage, run, start_test_app, stop_test_app,
-    windows_of,
-};
+use agent_screen_tests::{Control, check, debug_pid, json, open_stage, run_e2e_en, windows_of};
 use anyhow::{Result, bail};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        stop_test_app();
-        result
-    })
+    run_e2e_en(test)
 }
 
 fn test() -> Result<()> {

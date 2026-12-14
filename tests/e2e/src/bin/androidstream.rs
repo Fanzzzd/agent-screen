@@ -20,8 +20,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, instance, json, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_only_main, f64_from_u64, json, put_back_autonomy, run, set_autonomy_file,
+    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -52,27 +52,25 @@ fn serials(adb: &str) -> Vec<String> {
 }
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let Some(adb) = adb() else {
-        skip("adb isn't installed");
-    };
-    let serials = serials(&adb);
-    if serials.is_empty() {
-        skip("no Android phone or emulator is connected");
-    }
-    run(|| {
-        stop_test_app();
-        let before = set_autonomy_file(&json!({
-            "mode": "ask", "protected": [],
-        }))?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")])
-            .and_then(|()| serials.iter().try_for_each(|s| test(&adb, s)));
-        stop_test_app();
-        put_back_autonomy(before);
-        result
+    e2e_only_main(|| {
+        let Some(adb) = adb() else {
+            skip("adb isn't installed");
+        };
+        let serials = serials(&adb);
+        if serials.is_empty() {
+            skip("no Android phone or emulator is connected");
+        }
+        run(|| {
+            stop_test_app();
+            let before = set_autonomy_file(&json!({
+                "mode": "ask", "protected": [],
+            }))?;
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")])
+                .and_then(|()| serials.iter().try_for_each(|s| test(&adb, s)));
+            stop_test_app();
+            put_back_autonomy(before);
+            result
+        })
     })
 }
 
@@ -88,6 +86,7 @@ fn frames(control: &Control, id: &str) -> Result<u64> {
     Ok(stream(control, id)?.0["frames"].as_u64().unwrap_or(0))
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(adb: &str, serial: &str) -> Result<()> {
     let control = Control::connect()?;
     let id = format!("android:{serial}");
@@ -162,7 +161,7 @@ fn test(adb: &str, serial: &str) -> Result<()> {
         );
     }
     let secs = t.elapsed().as_secs_f64();
-    let fps = (frames(&control, &id)? - before) as f64 / secs;
+    let fps = f64_from_u64(frames(&control, &id)? - before) / secs;
     check(
         &format!("{serial}: {fps:.0} frames a second while Settings scrolls"),
         fps >= 20.0,
@@ -200,7 +199,9 @@ fn test(adb: &str, serial: &str) -> Result<()> {
         home.error.is_none(),
         format!("{:?}", home.error),
     );
-    let _ = control.send("endDisplay", json!({ "displayId": handle }));
+    control
+        .send("endDisplay", json!({ "displayId": handle }))
+        .ok();
 
     // Closing the Viewer stops the stream and leaves nothing on the phone.
     control.call("debugShow", json!({ "surface": "collapse" }))?;

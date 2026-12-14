@@ -83,7 +83,8 @@ fn skips_comments_in_the_list() {
 #[test]
 fn writes_through_a_symlink() {
     let dir = std::env::temp_dir().join(format!("agent-screen-link-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    // A leftover directory from an earlier run may not exist.
+    std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
     let (real, link) = (dir.join("real.toml"), dir.join("aerospace.toml"));
     std::fs::write(&real, "old").unwrap();
@@ -101,7 +102,11 @@ fn writes_through_a_symlink() {
 
 /// Reads the AeroSpace running on this Mac; changes nothing.
 #[test]
-#[ignore]
+#[ignore = "reads the AeroSpace running on this Mac, which CI does not have"]
+#[expect(
+    clippy::print_stdout,
+    reason = "a manual diagnostic whose output is the point; run with --nocapture"
+)]
 fn reads_the_running_aerospace() {
     println!("ignoring: {:?}, config: {:?}", ignoring(), config_path());
 }

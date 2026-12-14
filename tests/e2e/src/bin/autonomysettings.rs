@@ -17,23 +17,23 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, instance, json, put_back_autonomy, run, set_autonomy_file, sleep_ms,
+    Control, Value, check, json, put_back_autonomy, run_e2e_only, set_autonomy_file, sleep_ms,
     start_test_app, stop_test_app, stored_autonomy,
 };
 use anyhow::Result;
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
-            let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
-            let _ = control.call("debugShow", json!({ "surface": "setup-close" }));
+            control
+                .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                .ok();
+            control
+                .call("debugShow", json!({ "surface": "setup-close" }))
+                .ok();
         }
         stop_test_app();
         put_back_autonomy(before);
@@ -59,6 +59,7 @@ fn stored() -> String {
     stored_autonomy().unwrap_or_default()
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let state = |c: &Control| c.call("debugAutonomy", json!({}));

@@ -18,7 +18,7 @@ use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
 
-/// What the Autonomy Mode made of a place_window for the user's windows.
+/// What the Autonomy Mode made of a `place_window` for the user's windows.
 pub(in crate::control::agent) enum ByMode {
     /// It took this one, as a Handover.
     Took(Map<String, Value>, WindowTarget),
@@ -126,9 +126,12 @@ pub(in crate::control::agent) async fn by_mode(
     let decisions: Vec<autonomy::Decision> = subjects
         .iter()
         .zip(&held)
-        .map(|(s, &held)| match held {
-            true => autonomy::Decision::AskPath,
-            false => autonomy::decide(mode, autonomy::Crossing::UserWindow, *s, &hands),
+        .map(|(s, &held)| {
+            if held {
+                autonomy::Decision::AskPath
+            } else {
+                autonomy::decide(mode, autonomy::Crossing::UserWindow, *s, &hands)
+            }
         })
         .collect();
     if let Some(i) = decisions.iter().position(|d| *d == autonomy::Decision::Go) {
@@ -175,7 +178,7 @@ pub(in crate::control::agent) fn card_note(
 /// took the window before handover confirmation (#414).
 pub(in crate::control::agent) const HELD_ELSEWHERE: &str = "held_elsewhere";
 
-/// hand_over's internal code when a recovery's window came onto the user's
+/// `hand_over`'s internal code when a recovery's window came onto the user's
 /// screen before it moved (`windows::NOW_ON_SCREEN`): `recover_onto` sends
 /// it through the consent flow, and never returns this code to an agent.
 pub(in crate::control::agent) const NOW_ON_SCREEN: &str = "now_on_screen";

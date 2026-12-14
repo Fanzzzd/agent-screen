@@ -14,7 +14,7 @@ impl<H> Displays<H> {
     pub fn handovers_at_end(&self, id: DisplayId) -> Vec<WindowTarget> {
         self.get(id)
             .filter(|d| d.ended.is_some_and(EndReason::returns_handovers))
-            .map(|d| d.handovers())
+            .map(crate::model::Display::handovers)
             .unwrap_or_default()
     }
 

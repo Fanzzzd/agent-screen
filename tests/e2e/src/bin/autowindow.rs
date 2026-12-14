@@ -13,7 +13,7 @@
 //! - The display's end returns the mode's Handovers to the stage, and the
 //!   window taken by turn to its holder.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e autowindow
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e autowindow
 //!
 //! Makes 2 displays: the stage and the agent's. Writes only the e2e
 //! instance's `autonomy-e2e.json`, and puts it back.
@@ -22,9 +22,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, Value, check, field_app, instance, json, open_user_stage,
-    put_back_autonomy, run, set_autonomy_file, sh_lenient, sign_step, sleep_ms, start_test_app,
-    stop_test_app, tool_app_as,
+    Control, McpClient, ToolResult, answer_window_soon as answer_soon, check, field_app, json,
+    open_user_stage, put_back_autonomy, run_e2e_only, set_autonomy_file, sh_lenient, sign_step,
+    sleep_ms, start_test_app, stop_test_app, tool_app_as,
 };
 use anyhow::{Context, Result};
 
@@ -32,19 +32,17 @@ use anyhow::{Context, Result};
 const GUARD_BUNDLE: &str = "app.agentscreen.e2e.autoguard";
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         // A fresh instance reads the file at launch.
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
         let mut pids = Vec::new();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&mut pids));
         if let Ok(control) = Control::connect() {
-            let _ = control.call("debugActivity", json!({ "clear": true }));
-            let _ = control.call("debugShow", json!({ "surface": "autonomy-ask" }));
+            control.call("debugActivity", json!({ "clear": true })).ok();
+            control
+                .call("debugShow", json!({ "surface": "autonomy-ask" }))
+                .ok();
         }
         for pid in pids {
             sh_lenient("/bin/kill", &["-TERM", &pid.to_string()]);
@@ -83,17 +81,6 @@ fn give_to_user(stage: &Control, stage_id: u64, window: u64) -> Result<()> {
     Ok(())
 }
 
-/// Answer the card on display `id` once it shows, as its button would.
-fn answer_soon(id: u64, give: bool) -> std::thread::JoinHandle<Result<Value>> {
-    std::thread::spawn(move || {
-        sleep_ms(800);
-        Control::connect()?.call(
-            "debugAnswerWindow",
-            json!({ "displayId": id, "give": give }),
-        )
-    })
-}
-
 fn on_stage(stage: &Control, stage_id: u64, window: u64) -> Result<bool> {
     let listed = stage.call("listWindows", json!({ "displayId": stage_id }))?;
     Ok(listed["windows"]
@@ -110,6 +97,7 @@ fn by_mode(placed: &ToolResult) -> bool {
     !placed.is_error && placed.get("authority") == "mode"
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(pids: &mut Vec<u64>) -> Result<()> {
     let stage = Control::connect()?;
     let field = field_app()?;

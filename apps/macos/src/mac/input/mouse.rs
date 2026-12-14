@@ -119,7 +119,9 @@ impl Worker {
             self.closed = true;
             return None;
         }
-        let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+        let popup_menu = i64::from(CGWindowLevelForKey(
+            CGWindowLevelKey::PopUpMenuWindowLevelKey,
+        ));
         let Some(hit) = hit else {
             // Clicking empty space on a display where an NSMenu (`layer == 101`)
             // is stuck open should still cancel that menu (#207).
@@ -391,8 +393,13 @@ impl Worker {
         if first {
             let (dx, dy) = (to.0 - from.0, to.1 - from.1);
             let length = dx.hypot(dy);
-            for k in 1..(length.ceil() as i32).min(9) {
-                let t = k as f64 / length;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the length is clamped to at most 9.0 before the cast"
+            )]
+            let eased_steps = length.ceil().min(9.0) as i32;
+            for k in 1..eased_steps {
+                let t = f64::from(k) / length;
                 let step = (from.0 + dx * t, from.1 + dy * t);
                 if !post(step) {
                     return sent;
@@ -482,6 +489,7 @@ impl Worker {
         // AppKit routes a scroll by its location in the window, and drops it
         // when that point misses: give it relative to the window that draws it.
         let local = hit.scroll_location(at, routed);
+        // SAFETY: `event` is a live CGEvent borrowed for the call, and the point is passed by value; the native side checks SkyLight's symbols.
         unsafe { SSEventSetWindowLocation(&event, CGPoint::new(local.0, local.1)) };
         deliver_if(&event, hit.target.pid, false, || source.allowed())
     }

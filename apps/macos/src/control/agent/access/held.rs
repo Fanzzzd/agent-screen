@@ -17,9 +17,9 @@ use agent_screen_model::held::Held;
 use agent_screen_model::placement::NamedApp;
 use agent_screen_model::{autonomy, held, window_turn};
 use gpui::{AsyncApp, Entity};
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
-/// The window place_window names that another Agent Session holds on its
+/// The window `place_window` names that another Agent Session holds on its
 /// display, or that waits on a Review Display, with its holder: the first
 /// match, display by display.
 pub(in crate::control::agent) async fn held_window(
@@ -67,7 +67,7 @@ pub(in crate::control::agent) async fn held_window(
     })
 }
 
-/// place_window for a window another session holds. A live session's
+/// `place_window` for a window another session holds. A live session's
 /// moves by Window Turn, with no card, in every Autonomy Mode (ADR 0030),
 /// except a Protected App's, which the user gives on the Window Request
 /// card. A Review Display's window is the user's to give (ADR 0017): YOLO
@@ -147,39 +147,7 @@ pub(in crate::control::agent) async fn take_held(
             reply.insert("by".into(), json!("chat"));
             reply
         }
-        _ if yolo => {
-            let mut reply = transfer_window_inner(
-                core,
-                held.display,
-                &held.label,
-                id,
-                initial,
-                target,
-                &app,
-                window_turn::Why::User,
-                None,
-                true,
-                None,
-                cx,
-            )
-            .await?;
-            let line = format!(
-                "autonomy: took {app} window {} from {} for display {id} ({}, review)",
-                target.window_id,
-                held.label,
-                mode.as_str()
-            );
-            log::info!("{line}");
-            crate::lifecycle::line(&line);
-            crate::mac::recording::note(
-                id,
-                json!({ "action": "placeWindow", "by": "mode", "autonomyMode": mode.as_str(), "windowId": target.window_id }),
-            );
-            reply.insert("by".into(), json!("mode"));
-            reply.insert("authority".into(), json!("mode"));
-            reply.insert("autonomyMode".into(), json!(mode.as_str()));
-            reply
-        }
+        _ if yolo => take_review_by_mode(core, id, initial, &window, &held, mode, cx).await?,
         _ if review || subject.protected => {
             let note = if review {
                 card_note(
@@ -207,92 +175,12 @@ pub(in crate::control::agent) async fn take_held(
             .await?
         }
         _ => {
-            let seq = core.update(cx, |c, cx| {
-                if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                    return Err(ended_during_lifetime_in(c, id, initial));
-                }
-                let seq = c.begin_window_request(id);
-                cx.notify();
-                Ok(seq)
-            })?;
-            match crate::control::turn::take_turn(
-                core,
-                id,
-                initial,
-                window.clone(),
-                held.clone(),
-                Some(seq),
-                timeout,
-                intent.clone(),
-                cx,
-            )
-            .await
-            {
-                Ok(mut reply) => {
-                    reply.insert("by".into(), json!("turn"));
-                    reply.insert("windowId".into(), json!(target.window_id));
-                    reply
-                }
-                Err(e) if e.code == crate::control::turn::PROTECTED => {
-                    // `No restrictions` turned off while queued in Window
-                    // Turn: fall back to the Protected App card only if this
-                    // request still owns the display's sequence (#414).
-                    let current = match where_now(core, id, target, cx).await {
-                        Now::Here => {
-                            let mut r = Map::new();
-                            r.insert("windowId".into(), json!(target.window_id));
-                            return Ok(r);
-                        }
-                        Now::Held(h) => Some(h),
-                        Now::Users(_) => None,
-                        Now::Unheld => {
-                            return Err(ControlError::failed(format!(
-                                "the {app} window moved to another display while waiting, so nothing moved. Call list_windows on your displays, then place_window again"
-                            )));
-                        }
-                        Now::Gone => {
-                            return Err(ControlError::failed(format!(
-                                "the {app} window closed while waiting"
-                            )));
-                        }
-                    };
-                    request_window(
-                        core,
-                        id,
-                        initial,
-                        window,
-                        current,
-                        Some(crate::autonomy::CardNote::Protected(app.clone())),
-                        Some(seq),
-                        timeout,
-                        intent,
-                        cx,
-                    )
-                    .await?
-                }
-                Err(e) if e.code == crate::control::turn::HOLDER_ENDED => {
-                    // The holder ended or lost the window before waiter
-                    // registration: re-resolve through `Asked::TakeTurn` so an
-                    // ended source goes through the Review Display decision
-                    // (card in Ask/Auto, direct in YOLO) (#414).
-                    let rem = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
-                    request_window_with(
-                        core,
-                        id,
-                        initial,
-                        window,
-                        None,
-                        None,
-                        Some(seq),
-                        timeout,
-                        intent,
-                        Some(Asked::TakeTurn { remaining: rem }),
-                        cx,
-                    )
-                    .await?
-                }
-                Err(e) => return Err(e),
+            let (reply, finished) =
+                via_window_turn(core, id, initial, window, held, timeout, intent, cx).await?;
+            if finished {
+                return Ok(reply);
             }
+            reply
         }
     };
     core.read_with(cx, |c, _| {
@@ -318,7 +206,11 @@ pub(in crate::control::agent) fn settle_ended_holder(
     newly_landed: bool,
     cx: &mut gpui::Context<Core>,
 ) -> bool {
-    if !c.displays.get(holder).is_some_and(|d| d.is_ended()) {
+    if !c
+        .displays
+        .get(holder)
+        .is_some_and(agent_screen_model::model::Display::is_ended)
+    {
         return false;
     }
     if newly_landed {
@@ -329,4 +221,158 @@ pub(in crate::control::agent) fn settle_ended_holder(
     }
     c.return_deferred_end_handover(holder, window, cx);
     false
+}
+
+/// A held window with no card to answer: queue in Window Turn, and fall
+/// back to the card only when the turn says it must. `true` when the
+/// window was already here, so the reply is final.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the Window Turn path threads display, session, window, holder and timing"
+)]
+async fn via_window_turn(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    window: windows::Window,
+    held: Held,
+    timeout: Option<f64>,
+    intent: window_turn::Intent,
+    cx: &mut AsyncApp,
+) -> Result<(Map<String, Value>, bool), ControlError> {
+    let target = window.target;
+    let app = window.app.clone();
+    let reply = {
+        let seq = core.update(cx, |c, cx| {
+            if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+                return Err(ended_during_lifetime_in(c, id, initial));
+            }
+            let seq = c.begin_window_request(id);
+            cx.notify();
+            Ok(seq)
+        })?;
+        match crate::control::turn::take_turn(
+            core,
+            id,
+            initial,
+            window.clone(),
+            held.clone(),
+            Some(seq),
+            timeout,
+            intent.clone(),
+            cx,
+        )
+        .await
+        {
+            Ok(mut reply) => {
+                reply.insert("by".into(), json!("turn"));
+                reply.insert("windowId".into(), json!(target.window_id));
+                reply
+            }
+            Err(e) if e.code == crate::control::turn::PROTECTED => {
+                // `No restrictions` turned off while queued in Window
+                // Turn: fall back to the Protected App card only if this
+                // request still owns the display's sequence (#414).
+                let current = match where_now(core, id, target, cx).await {
+                    Now::Here => {
+                        let mut r = Map::new();
+                        r.insert("windowId".into(), json!(target.window_id));
+                        return Ok((r, true));
+                    }
+                    Now::Held(h) => Some(h),
+                    Now::Users(_) => None,
+                    Now::Unheld => {
+                        return Err(ControlError::failed(format!(
+                            "the {app} window moved to another display while waiting, so nothing moved. Call list_windows on your displays, then place_window again"
+                        )));
+                    }
+                    Now::Gone => {
+                        return Err(ControlError::failed(format!(
+                            "the {app} window closed while waiting"
+                        )));
+                    }
+                };
+                request_window(
+                    core,
+                    id,
+                    initial,
+                    window,
+                    current,
+                    Some(crate::autonomy::CardNote::Protected(app.clone())),
+                    Some(seq),
+                    timeout,
+                    intent,
+                    cx,
+                )
+                .await?
+            }
+            Err(e) if e.code == crate::control::turn::HOLDER_ENDED => {
+                // The holder ended or lost the window before waiter
+                // registration: re-resolve through `Asked::TakeTurn` so an
+                // ended source goes through the Review Display decision
+                // (card in Ask/Auto, direct in YOLO) (#414).
+                let rem = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
+                request_window_with(
+                    core,
+                    id,
+                    initial,
+                    window,
+                    None,
+                    None,
+                    Some(seq),
+                    timeout,
+                    intent,
+                    Some(Asked::TakeTurn { remaining: rem }),
+                    cx,
+                )
+                .await?
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    Ok((reply, false))
+}
+
+async fn take_review_by_mode(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    window: &windows::Window,
+    held: &Held,
+    mode: autonomy::Mode,
+    cx: &mut AsyncApp,
+) -> Reply {
+    let target = window.target;
+    let app = window.app.as_str();
+    let mut reply = transfer_window_inner(
+        core,
+        held.display,
+        &held.label,
+        id,
+        initial,
+        target,
+        app,
+        window_turn::Why::User,
+        None,
+        true,
+        None,
+        cx,
+    )
+    .await?;
+    let line = format!(
+        "autonomy: took {app} window {} from {} for display {id} ({}, review)",
+        target.window_id,
+        held.label,
+        mode.as_str()
+    );
+    log::info!("{line}");
+    crate::lifecycle::line(&line);
+    crate::mac::recording::note(
+        id,
+        json!({ "action": "placeWindow", "by": "mode", "autonomyMode": mode.as_str(), "windowId": target.window_id }),
+    );
+    reply.insert("by".into(), json!("mode"));
+    reply.insert("authority".into(), json!("mode"));
+    reply.insert("autonomyMode".into(), json!(mode.as_str()));
+    Ok(reply)
 }

@@ -1,4 +1,4 @@
-//! Shorter forms of a window's element tree, as get_window_state writes
+//! Shorter forms of a window's element tree, as `get_window_state` writes
 //! it: one element a line, "[n] role ..." indented two spaces a level, the
 //! app's menu titles last. A tree of a mail app ran to 200 elements, over
 //! 6,000 tokens, and every element action sent it again (#30).

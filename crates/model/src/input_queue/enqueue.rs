@@ -78,7 +78,7 @@ impl Queue {
     /// Called after held-input cleanup and any normal restoration. Until
     /// then a second grant cannot overwrite the saved physical state.
     pub fn acknowledge_end(&mut self, id: u64) -> bool {
-        if self.active.is_some() || !self.pending_end.is_some_and(|end| end.id == id) {
+        if self.active.is_some() || self.pending_end.is_none_or(|end| end.id != id) {
             return false;
         }
         self.pending_end = None;
@@ -115,7 +115,7 @@ impl Queue {
     /// The request a retry of `operation` by `owner` joins: the latest one
     /// of that kind (`front`) with the same operation, waiting, running or
     /// ended and not yet read, unless a newer action replaced it or the
-    /// agent withdrew it. A retry after input_pending then waits on it, or
+    /// agent withdrew it. A retry after `input_pending` then waits on it, or
     /// reads what came of it, and never sends the action a second time.
     pub fn retry_of(&self, owner: &Owner, operation: &str, front: bool) -> Option<RequestId> {
         self.requests
@@ -381,9 +381,47 @@ impl Queue {
         self.insert(owner, operation, reason, now, true, false, false, false)
     }
 
+    fn retry(&mut self, id: RequestId, reason: String, ask_only: bool, each: bool, now: u64) {
+        // Expire first: a retry at or after the idle deadline must not
+        // make the old grant busy again.
+        self.tick(now);
+        let mode_grant = self.mode_grant().is_some();
+        if let Some(r) = self.requests.get_mut(&id) {
+            r.waiters += 1;
+            // Never weaken protection on retry: attaching a protected or
+            // per-request `each` plan to an earlier unprotected/planless
+            // request upgrades its flags, invalidates stale approval state,
+            // and updates the shown reason.
+            if r.status == Status::Queued {
+                let upgraded = (ask_only && !r.ask_only) || (each && !r.each);
+                if ask_only {
+                    r.ask_only = true;
+                }
+                if each && !r.each {
+                    r.each = true;
+                    r.approved = false;
+                }
+                if upgraded {
+                    if !reason.trim().is_empty() {
+                        r.reason = reason;
+                    }
+                    self.approval = self.approval.saturating_add(1);
+                }
+                if (r.each && !r.approved) || (r.ask_only && mode_grant) {
+                    r.times.allowed = None;
+                }
+            }
+        }
+        self.refresh_idle(now);
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal queue insertion takes explicit request metadata and clock"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "independent request flags, named at each call site"
     )]
     fn insert(
         &mut self,
@@ -400,37 +438,7 @@ impl Queue {
             return Err(EnqueueError::Closed);
         }
         if let Some(id) = self.retry_of(&owner, &operation, front) {
-            // Expire first: a retry at or after the idle deadline must not
-            // make the old grant busy again.
-            self.tick(now);
-            let mode_grant = self.mode_grant().is_some();
-            if let Some(r) = self.requests.get_mut(&id) {
-                r.waiters += 1;
-                // Never weaken protection on retry: attaching a protected or
-                // per-request `each` plan to an earlier unprotected/planless
-                // request upgrades its flags, invalidates stale approval state,
-                // and updates the shown reason.
-                if r.status == Status::Queued {
-                    let upgraded = (ask_only && !r.ask_only) || (each && !r.each);
-                    if ask_only {
-                        r.ask_only = true;
-                    }
-                    if each && !r.each {
-                        r.each = true;
-                        r.approved = false;
-                    }
-                    if upgraded {
-                        if !reason.trim().is_empty() {
-                            r.reason = reason;
-                        }
-                        self.approval = self.approval.saturating_add(1);
-                    }
-                    if (r.each && !r.approved) || (r.ask_only && mode_grant) {
-                        r.times.allowed = None;
-                    }
-                }
-            }
-            self.refresh_idle(now);
+            self.retry(id, reason, ask_only, each, now);
             return Ok(id);
         }
         if operation.trim().is_empty() || reason.trim().is_empty() {

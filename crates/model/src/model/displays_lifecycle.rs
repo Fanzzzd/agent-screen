@@ -1,6 +1,7 @@
 use super::{Display, DisplayId, DisplayKind, Displays, EndReason, Owner};
 use crate::request::Requests;
-use std::collections::BTreeMap;
+use crate::takeover_end::Watch;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl<H> Displays<H> {
     /// Re-register `ids` in `queue` using each display's current `Owner` after
@@ -46,13 +47,13 @@ impl<H> Displays<H> {
             disconnected_at_ms: None,
             ended: None,
             records: BTreeMap::new(),
-            started: Default::default(),
-            returned: Default::default(),
+            started: BTreeSet::new(),
+            returned: BTreeSet::new(),
             returned_records: BTreeMap::new(),
-            user_made: Default::default(),
-            released: Default::default(),
+            user_made: BTreeSet::new(),
+            released: BTreeSet::new(),
             takeover: false,
-            takeover_watch: Default::default(),
+            takeover_watch: Watch::default(),
             requests: Requests::default(),
             keyboard_borrows: 0,
             pointer: None,
@@ -62,7 +63,7 @@ impl<H> Displays<H> {
             given_back: BTreeMap::new(),
             give_back_serial: 0,
             handing_over: BTreeMap::new(),
-            given: Default::default(),
+            given: BTreeSet::new(),
             handle,
         });
         self.publish_recorded_owners();
@@ -96,13 +97,13 @@ impl<H> Displays<H> {
             disconnected_at_ms: None,
             ended: None,
             records: BTreeMap::new(),
-            started: Default::default(),
-            returned: Default::default(),
+            started: BTreeSet::new(),
+            returned: BTreeSet::new(),
             returned_records: BTreeMap::new(),
-            user_made: Default::default(),
-            released: Default::default(),
+            user_made: BTreeSet::new(),
+            released: BTreeSet::new(),
             takeover: false,
-            takeover_watch: Default::default(),
+            takeover_watch: Watch::default(),
             requests: Requests::default(),
             keyboard_borrows: 0,
             pointer: None,
@@ -112,7 +113,7 @@ impl<H> Displays<H> {
             given_back: BTreeMap::new(),
             give_back_serial: 0,
             handing_over: BTreeMap::new(),
-            given: Default::default(),
+            given: BTreeSet::new(),
             handle,
         });
     }
@@ -202,7 +203,7 @@ impl<H> Displays<H> {
         if !taken.contains(&title) {
             return title.to_string();
         }
-        (2..)
+        (2..=taken.len() + 2)
             .map(|n| format!("{title} {n}"))
             .find(|t| !taken.contains(&t.as_str()))
             .unwrap_or_else(|| title.to_string())
@@ -293,7 +294,7 @@ impl<H> Displays<H> {
     pub fn for_session(&self, session_key: &str) -> Option<&Display<H>> {
         self.sessions
             .get(session_key)
-            .and_then(|s| s.current())
+            .and_then(crate::session::Session::current)
             .and_then(|id| self.get(id))
     }
 
@@ -337,14 +338,18 @@ impl<H> Displays<H> {
         true
     }
 
-    /// Display `id` of session `key` ended by end_display while the session goes on: the
+    /// Display `id` of session `key` ended by `end_display` while the session goes on: the
     /// apps it started become its latest live display's, with what the
     /// user said of their windows, so their next windows are the session's
     /// strays there and no display holds them against it (ADR 0016). The
     /// windows on `id` keep their records for review; the ones the user
     /// gave to another session stay given (ADR 0017).
     fn hand_on_apps(&mut self, id: DisplayId, key: &str) {
-        let Some(to) = self.sessions.get(key).and_then(|s| s.current()) else {
+        let Some(to) = self
+            .sessions
+            .get(key)
+            .and_then(crate::session::Session::current)
+        else {
             return;
         };
         let Some(from) = self.get_mut(id) else {

@@ -1,4 +1,4 @@
-//! type and key with via_input_method go through the input method (issue
+//! type and key with `via_input_method` go through the input method (issue
 //! #23, ADR 0008). In a text field on the display, Apple's pinyin turns
 //! "nihao" and space into 你好, where plain typing gives the letters, and a
 //! key through it starts a composition. The
@@ -15,19 +15,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, field_app, instance, json, kill_ours, our_binary, out, probe, run, sh_lenient,
-    skip, sleep_ms, start_test_app, stop_test_app,
+    Control, check, field_app, json, kill_ours, our_binary, out, probe, run_e2e, sh_lenient, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 const PINYIN: &str = "com.apple.inputmethod.SCIM.ITABC";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let mut waited = 0;
         while idle() < 3.0 {
             if waited > 60 {
@@ -52,11 +48,12 @@ fn idle() -> f64 {
         .unwrap_or(0.0)
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(field: &Path) -> Result<()> {
     let control = Control::connect()?;
     let key = "ime";
     let saved = out().join("field.txt");
-    let _ = std::fs::remove_file(&saved);
+    std::fs::remove_file(&saved).ok();
     let read = || std::fs::read_to_string(&saved).unwrap_or_default();
     let display = control.call(
         "createDisplay",
@@ -65,8 +62,8 @@ fn test(field: &Path) -> Result<()> {
     let id = display["displayId"].clone();
     control.call(
         "launchApp",
-        json!({ "sessionKey": key, "displayId": id, "app": field.to_str().unwrap(),
-                "environment": { "FIELD_OUT": saved.to_str().unwrap() } }),
+        json!({ "sessionKey": key, "displayId": id, "app": field.to_str().expect("e2e paths are valid UTF-8"),
+                "environment": { "FIELD_OUT": saved.to_str().expect("e2e paths are valid UTF-8") } }),
     )?;
     sleep_ms(800);
     let windows = control.call("listWindows", json!({ "sessionKey": key, "displayId": id }))?;

@@ -9,7 +9,7 @@ fn names(scripts: &[&'static Script]) -> Vec<&'static str> {
 
 fn for_change(files: &[&str]) -> Selection {
     select(&Wanted {
-        changed: Some(files.iter().map(|f| f.to_string()).collect()),
+        changed: Some(files.iter().map(ToString::to_string).collect()),
         ..Wanted::default()
     })
 }

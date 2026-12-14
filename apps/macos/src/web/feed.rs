@@ -6,6 +6,7 @@ use super::{
 };
 use crate::mac::capture::{Frame, Latest};
 use crate::model::DisplayId;
+use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::web_preview::{PreviewToken, PreviewTokens, Route, preview_size};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -103,7 +104,10 @@ fn release_feed_lease(
             .is_some_and(|cur| cur.generation == feed.generation)
         {
             reg.feeds.remove(&display);
-            let _ = state.events.unbounded_send(Event::Unsubscribe { display });
+            state
+                .events
+                .unbounded_send(Event::Unsubscribe { display })
+                .ok();
         }
     }
 }
@@ -137,7 +141,7 @@ impl ClientLease {
     /// Release, keeping an idle `/frame.jpg` feed alive for the grace period.
     pub(super) fn finish_with_grace(mut self) {
         let state = self.state.clone();
-        let mut reg = state.registry.lock().unwrap();
+        let mut reg = state.registry.locked();
         extend_frame_grace(&state, &mut reg, self.display, &self.feed);
         self.release(&mut reg);
     }
@@ -149,7 +153,7 @@ impl Drop for ClientLease {
             return;
         }
         let state = self.state.clone();
-        let mut reg = state.registry.lock().unwrap();
+        let mut reg = state.registry.locked();
         self.release(&mut reg);
     }
 }
@@ -163,7 +167,7 @@ pub(super) enum Resolved {
 
 /// Route `target` and take the lease its response needs.
 pub(super) fn resolve_target(state: &Arc<ServerState>, target: &str) -> Option<Resolved> {
-    let mut reg = state.registry.lock().unwrap();
+    let mut reg = state.registry.locked();
     let (entry, token, route) = reg.tokens.resolve(target)?;
     let display = entry.display;
     let label = entry.label.clone();
@@ -197,12 +201,15 @@ fn spawn_feed(
     ));
     reg.feeds.insert(display, feed.clone());
     let (reply_tx, reply_rx) = oneshot::channel();
-    let _ = state.events.unbounded_send(Event::Subscribe {
-        display,
-        fps: STREAM_FPS,
-        pixels: target_pixels,
-        reply: reply_tx,
-    });
+    state
+        .events
+        .unbounded_send(Event::Subscribe {
+            display,
+            fps: STREAM_FPS,
+            pixels: target_pixels,
+            reply: reply_tx,
+        })
+        .ok();
     let state_for_task = state.clone();
     let feed_for_task = feed.clone();
     state.runtime.spawn(async move {
@@ -212,18 +219,21 @@ fn spawn_feed(
 }
 
 fn abort_failed_feed(state: &ServerState, feed: &FeedHandle) {
-    let mut reg = state.registry.lock().unwrap();
+    let mut reg = state.registry.locked();
     feed.expired.store(true, Ordering::Release);
-    let _ = feed.grace_until.lock().unwrap().take();
+    let _ = feed.grace_until.locked().take();
     if reg
         .feeds
         .get(&feed.display)
         .is_some_and(|cur| cur.generation == feed.generation)
     {
         reg.feeds.remove(&feed.display);
-        let _ = state.events.unbounded_send(Event::Unsubscribe {
-            display: feed.display,
-        });
+        state
+            .events
+            .unbounded_send(Event::Unsubscribe {
+                display: feed.display,
+            })
+            .ok();
     }
     feed.stop.notify_waiters();
 }
@@ -237,15 +247,15 @@ fn extend_frame_grace(
     if feed.expired.load(Ordering::Acquire) || feed.stream_clients.load(Ordering::Acquire) > 0 {
         return;
     }
-    if !reg
+    if reg
         .feeds
         .get(&display)
-        .is_some_and(|cur| cur.generation == feed.generation)
+        .is_none_or(|cur| cur.generation != feed.generation)
     {
         return;
     }
     let deadline = tokio::time::Instant::now() + FRAME_LEASE_GRACE;
-    let mut guard = feed.grace_until.lock().unwrap();
+    let mut guard = feed.grace_until.locked();
     let was_none = guard.is_none();
     *guard = Some(deadline);
     drop(guard);
@@ -268,8 +278,8 @@ async fn run_grace_task(state: Arc<ServerState>, display: DisplayId, feed: Arc<F
         tokio::pin!(stop);
         stop.as_mut().enable();
         let deadline = {
-            let mut reg = state.registry.lock().unwrap();
-            let mut guard = feed.grace_until.lock().unwrap();
+            let mut reg = state.registry.locked();
+            let mut guard = feed.grace_until.locked();
             match *guard {
                 None => return,
                 Some(_) if feed.expired.load(Ordering::Acquire) => {
@@ -288,8 +298,8 @@ async fn run_grace_task(state: Arc<ServerState>, display: DisplayId, feed: Arc<F
             }
         };
         tokio::select! {
-            _ = &mut stop => {}
-            _ = tokio::time::sleep_until(deadline) => {}
+            () = &mut stop => {}
+            () = tokio::time::sleep_until(deadline) => {}
         }
     }
 }
@@ -304,7 +314,7 @@ fn acquire_stream_lease(
         existing.leases.fetch_add(1, Ordering::AcqRel);
         existing.active_clients.fetch_add(1, Ordering::AcqRel);
         existing.stream_clients.fetch_add(1, Ordering::AcqRel);
-        if existing.grace_until.lock().unwrap().take().is_some() {
+        if existing.grace_until.locked().take().is_some() {
             existing.leases.fetch_sub(1, Ordering::AcqRel);
             existing.stop.notify_waiters();
         }
@@ -334,36 +344,97 @@ fn acquire_frame_target(
     Resolved::FrameWait(ClientLease::new(state, display, feed, false))
 }
 
+async fn await_latest(
+    state: &ServerState,
+    feed: &FeedHandle,
+    reply_rx: oneshot::Receiver<Option<Arc<Latest>>>,
+) -> Option<Arc<Latest>> {
+    tokio::pin!(reply_rx);
+    loop {
+        let stop = feed.stop.notified();
+        tokio::pin!(stop);
+        stop.as_mut().enable();
+        if feed.stopped() {
+            return None;
+        }
+        tokio::select! {
+            () = &mut stop => {
+                if feed.stopped() {
+                    return None;
+                }
+            }
+            res = &mut reply_rx => {
+                if let Ok(Some(latest)) = res {
+                    return Some(latest);
+                }
+                abort_failed_feed(state, feed);
+                return None;
+            }
+        }
+    }
+}
+
+async fn next_new_frame(
+    feed: &FeedHandle,
+    latest: &Latest,
+    last_delivered: u64,
+) -> Option<(Frame, u64)> {
+    loop {
+        let stop = feed.stop.notified();
+        let frame_wake = latest.notify.notified();
+        tokio::pin!(stop);
+        tokio::pin!(frame_wake);
+        stop.as_mut().enable();
+        frame_wake.as_mut().enable();
+        if feed.stopped() {
+            return None;
+        }
+        let candidate = latest
+            .current()
+            .filter(|(_, delivered)| *delivered != last_delivered);
+        if candidate.is_some() {
+            return candidate;
+        }
+        tokio::select! {
+            () = &mut stop => {
+                if feed.stopped() {
+                    return None;
+                }
+            }
+            () = &mut frame_wake => {}
+        }
+    }
+}
+
+async fn pace(feed: &FeedHandle, remaining: std::time::Duration) -> bool {
+    let sleep_fut = tokio::time::sleep(remaining);
+    tokio::pin!(sleep_fut);
+    loop {
+        let stop = feed.stop.notified();
+        tokio::pin!(stop);
+        stop.as_mut().enable();
+        if feed.stopped() {
+            return false;
+        }
+        tokio::select! {
+            () = &mut stop => {
+                if feed.stopped() {
+                    return false;
+                }
+            }
+            () = &mut sleep_fut => return !feed.stopped(),
+        }
+    }
+}
+
 async fn run_feed(
     state: Arc<ServerState>,
     feed: Arc<FeedHandle>,
     reply_rx: oneshot::Receiver<Option<Arc<Latest>>>,
     frames_tx: watch::Sender<Option<EncodedFrame>>,
 ) {
-    let latest = {
-        tokio::pin!(reply_rx);
-        loop {
-            let stop = feed.stop.notified();
-            tokio::pin!(stop);
-            stop.as_mut().enable();
-            if feed.stopped() {
-                return;
-            }
-            tokio::select! {
-                _ = &mut stop => {
-                    if feed.stopped() {
-                        return;
-                    }
-                }
-                res = &mut reply_rx => break match res {
-                    Ok(Some(latest)) => latest,
-                    _ => {
-                        abort_failed_feed(&state, &feed);
-                        return;
-                    }
-                },
-            }
-        }
+    let Some(latest) = await_latest(&state, &feed, reply_rx).await else {
+        return;
     };
 
     let mut seq = 0u64;
@@ -374,19 +445,16 @@ async fn run_feed(
         return;
     }
 
-    let first_jpeg = match initial_frame {
-        Some((frame, delivered)) => {
-            last_delivered = delivered;
-            encode_off_main(Source::Buffer(frame)).await
-        }
-        None => {
-            last_delivered = latest.delivered.load(Ordering::Acquire);
-            let source = Source::Display {
-                display: feed.display,
-                pixels: feed.target_pixels,
-            };
-            encode_off_main(source).await
-        }
+    let first_jpeg = if let Some((frame, delivered)) = initial_frame {
+        last_delivered = delivered;
+        encode_off_main(Source::Buffer(frame)).await
+    } else {
+        last_delivered = latest.delivered.load(Ordering::Acquire);
+        let source = Source::Display {
+            display: feed.display,
+            pixels: feed.target_pixels,
+        };
+        encode_off_main(source).await
     };
 
     let bytes = match first_jpeg {
@@ -404,65 +472,24 @@ async fn run_feed(
         return;
     }
     seq += 1;
-    let _ = frames_tx.send(Some(EncodedFrame {
-        seq,
-        data: Arc::from(bytes),
-    }));
+    frames_tx
+        .send(Some(EncodedFrame {
+            seq,
+            data: Arc::from(bytes),
+        }))
+        .ok();
     let mut last_encoded_at = Instant::now();
 
     loop {
-        if feed.stopped() {
+        let Some(next_frame) = next_new_frame(&feed, &latest, last_delivered).await else {
             return;
-        }
-        let next_frame = {
-            let stop = feed.stop.notified();
-            let frame_wake = latest.notify.notified();
-            tokio::pin!(stop);
-            tokio::pin!(frame_wake);
-            stop.as_mut().enable();
-            frame_wake.as_mut().enable();
-            if feed.stopped() {
-                return;
-            }
-            let candidate = latest
-                .current()
-                .filter(|(_, delivered)| *delivered != last_delivered);
-            if let Some(ready) = candidate {
-                ready
-            } else {
-                tokio::select! {
-                    _ = &mut stop => {
-                        if feed.stopped() {
-                            return;
-                        }
-                        continue;
-                    }
-                    _ = &mut frame_wake => continue,
-                }
-            }
         };
 
         let elapsed = last_encoded_at.elapsed();
-        if elapsed < MIN_FRAME_INTERVAL {
-            let remaining = MIN_FRAME_INTERVAL.saturating_sub(elapsed);
-            let sleep_fut = tokio::time::sleep(remaining);
-            tokio::pin!(sleep_fut);
-            loop {
-                let stop = feed.stop.notified();
-                tokio::pin!(stop);
-                stop.as_mut().enable();
-                if feed.stopped() {
-                    return;
-                }
-                tokio::select! {
-                    _ = &mut stop => {
-                        if feed.stopped() {
-                            return;
-                        }
-                    }
-                    _ = &mut sleep_fut => break,
-                }
-            }
+        if elapsed < MIN_FRAME_INTERVAL
+            && !pace(&feed, MIN_FRAME_INTERVAL.saturating_sub(elapsed)).await
+        {
+            return;
         }
         if feed.stopped() {
             return;
@@ -482,10 +509,12 @@ async fn run_feed(
             Ok(bytes) => {
                 last_delivered = delivered;
                 seq += 1;
-                let _ = frames_tx.send(Some(EncodedFrame {
-                    seq,
-                    data: Arc::from(bytes),
-                }));
+                frames_tx
+                    .send(Some(EncodedFrame {
+                        seq,
+                        data: Arc::from(bytes),
+                    }))
+                    .ok();
             }
             // The next delivery is retried, paced like any other frame.
             Err(error) => log::warn!(
@@ -517,13 +546,13 @@ async fn wait_for_initial_buffer(feed: &FeedHandle, latest: &Latest) -> Option<(
             return latest.current();
         }
         tokio::select! {
-            _ = &mut stop => {
+            () = &mut stop => {
                 if feed.stopped() {
                     return None;
                 }
             }
-            _ = &mut frame_wake => {}
-            _ = tokio::time::sleep_until(deadline) => return latest.current(),
+            () = &mut frame_wake => {}
+            () = tokio::time::sleep_until(deadline) => return latest.current(),
         }
     }
 }

@@ -96,7 +96,10 @@ impl Setup {
                 move |cx| {
                     let id = id.clone();
                     local(&this, cx, move |setup, cx| {
-                        let _ = crate::app_notes::change(|notes| Ok(notes.delete(&id)));
+                        if let Err(error) = crate::app_notes::change(|notes| Ok(notes.delete(&id)))
+                        {
+                            log::warn!("app notes: {error}");
+                        }
                         setup.app_notes = crate::app_notes::all();
                         cx.notify();
                     });
@@ -131,7 +134,11 @@ impl Setup {
                 theme,
                 move |cx| {
                     local(&this, cx, |setup, cx| {
-                        let _ = crate::app_notes::change(|notes| Ok(notes.clear_learned()));
+                        if let Err(error) =
+                            crate::app_notes::change(|notes| Ok(notes.clear_learned()))
+                        {
+                            log::warn!("app notes: {error}");
+                        }
                         setup.app_notes = crate::app_notes::all();
                         cx.notify();
                     });
@@ -156,7 +163,11 @@ impl Setup {
                 theme,
                 move |cx| {
                     local(&this, cx, |setup, cx| {
-                        let _ = crate::app_notes::change(|notes| Ok(notes.restore_built_in()));
+                        if let Err(error) =
+                            crate::app_notes::change(|notes| Ok(notes.restore_built_in()))
+                        {
+                            log::warn!("app notes: {error}");
+                        }
                         setup.app_notes = crate::app_notes::all();
                         cx.notify();
                     });

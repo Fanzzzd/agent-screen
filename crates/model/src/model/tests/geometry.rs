@@ -1,3 +1,5 @@
+#![expect(clippy::float_cmp, reason = "exact float equality in geometry tests")]
+
 use super::*;
 
 #[test]
@@ -48,8 +50,8 @@ fn a_zoomed_window_is_kept_below_the_reserved_strip() {
 #[test]
 fn each_size_keeps_its_serial_so_its_arrangement_stays_stored() {
     let taken = |s: &[u32]| s.iter().copied().collect();
-    let mut sizes = super::SerialSizes::default();
-    let lease = |sizes: &mut super::SerialSizes, size, at, held: &[u32]| {
+    let mut sizes = SerialSizes::default();
+    let lease = |sizes: &mut SerialSizes, size, at, held: &[u32]| {
         let serial = sizes.serial_for(10_001, &taken(held), size);
         sizes.leased(serial, size, at);
         serial
@@ -65,24 +67,24 @@ fn each_size_keeps_its_serial_so_its_arrangement_stays_stored() {
     assert_eq!(lease(&mut sizes, (1280, 800), 5, &[a]), 10_003);
     // Once every slot has a size, a new size takes the one leased
     // longest ago.
-    for (i, w) in (0..super::SIZE_SLOTS - 3).zip(2000u32..) {
+    for (i, w) in (0..SIZE_SLOTS - 3).zip(2000u32..) {
         lease(&mut sizes, (w, 800), 10 + u64::from(i), &[]);
     }
     assert_eq!(lease(&mut sizes, (999, 999), 100, &[]), a);
     // A second display of a size held already takes no other size's
     // serial: one past the slots.
     let held = sizes.serial_for(10_001, &taken(&[a]), (999, 999));
-    assert_eq!(held, 10_001 + super::SIZE_SLOTS);
+    assert_eq!(held, 10_001 + SIZE_SLOTS);
     // Past the slots held at once: the lowest free, as before.
-    let all: Vec<u32> = (10_001..10_001 + super::SIZE_SLOTS).collect();
+    let all: Vec<u32> = (10_001..10_001 + SIZE_SLOTS).collect();
     assert_eq!(
         lease(&mut sizes, (1280, 800), 101, &all),
-        10_001 + super::SIZE_SLOTS
+        10_001 + SIZE_SLOTS
     );
-    let back = super::SerialSizes::from_json(&sizes.to_json()).unwrap();
+    let back = SerialSizes::from_json(&sizes.to_json()).unwrap();
     assert_eq!(back, sizes);
     assert_eq!(
-        super::SerialSizes::from_json(&serde_json::json!({"serials": [[1, 2]]})),
+        SerialSizes::from_json(&serde_json::json!({"serials": [[1, 2]]})),
         None
     );
 }
@@ -90,13 +92,10 @@ fn each_size_keeps_its_serial_so_its_arrangement_stays_stored() {
 #[test]
 fn serials_fill_the_lowest_gap() {
     let taken = |s: &[u32]| s.iter().copied().collect();
-    assert_eq!(super::lowest_free_serial(1, &taken(&[])), 1);
-    assert_eq!(super::lowest_free_serial(1, &taken(&[1, 2, 4])), 3);
+    assert_eq!(lowest_free_serial(1, &taken(&[])), 1);
+    assert_eq!(lowest_free_serial(1, &taken(&[1, 2, 4])), 3);
     // A test instance's range starts higher and ignores the user's.
-    assert_eq!(
-        super::lowest_free_serial(10_001, &taken(&[1, 10_001])),
-        10_002
-    );
+    assert_eq!(lowest_free_serial(10_001, &taken(&[1, 10_001])), 10_002);
 }
 
 #[test]
@@ -108,7 +107,7 @@ fn screenshots_fit_the_image_budget() {
 
 #[test]
 fn help_steps_are_short_and_few() {
-    let steps = |s: &[&str]| help_steps(s.iter().map(|s| s.to_string()).collect());
+    let steps = |s: &[&str]| help_steps(s.iter().map(ToString::to_string).collect());
     assert_eq!(
         steps(&[" Click the terminal ", "Type it"]).unwrap(),
         ["Click the terminal", "Type it"]
@@ -122,7 +121,7 @@ fn help_steps_are_short_and_few() {
 fn a_frame_request_in_screenshot_pixels_lands_on_the_display() {
     use super::{FrameRequest, frame_in_shot};
     let area = Rect::new(4448.0, -870.0, 2560.0, 1600.0);
-    let scale = super::shot_scale((2560.0, 1600.0));
+    let scale = shot_scale((2560.0, 1600.0));
     let current = Rect::new(4548.0, -770.0, 800.0, 600.0);
     // x, y, width and height scale up to points from the display corner.
     let all = FrameRequest {
@@ -224,9 +223,9 @@ fn a_frame_request_never_reaches_past_the_display() {
 #[test]
 fn a_failed_read_of_the_serials_is_never_kept_as_empty() {
     let none = std::collections::BTreeSet::new();
-    let mut stored = super::SerialSizes::default();
+    let mut stored = SerialSizes::default();
     stored.leased(10_002, (1200, 750), 1);
-    let mut book = super::SerialBook::default();
+    let mut book = SerialBook::default();
     // The read fails: this lease picks from nothing and keeps nothing.
     let first = book.lease(|| Err(()), 10_001, &none, (1200, 750), 2);
     assert_eq!(first, 10_001);
@@ -245,7 +244,7 @@ fn a_failed_read_of_the_serials_is_never_kept_as_empty() {
     );
     assert_eq!(later, 10_002);
     // A record never saved is an empty one, kept.
-    let mut fresh = super::SerialBook::default();
+    let mut fresh = SerialBook::default();
     assert_eq!(
         fresh.lease(|| Ok::<_, ()>(None), 10_001, &none, (800, 600), 5),
         10_001

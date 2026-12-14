@@ -1,8 +1,14 @@
 use super::Shell;
+use crate::control::agent::{
+    keep_reopened_with_user, reopened_can_return, reopened_token, reopened_user_took_for,
+};
 use crate::mac::{cg, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use gpui::{App, Context};
+use agent_screen_model::spaces::{self, Candidate};
+use gpui::{App, AsyncApp, Context, WeakEntity};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 impl Shell {
@@ -14,7 +20,7 @@ impl Shell {
     /// user dragged onto any display, or parked at an edge with a good part
     /// showing, stays where they put it. A few looks, since the move may
     /// come late.
-    pub fn put_back_stranded(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(crate) fn put_back_stranded(id: DisplayId, cx: &mut Context<Self>) {
         use agent_screen_model::regather::{HAND_BACK_PASSES_MS, stranded};
         cx.spawn(async move |this, cx| {
             for wait in HAND_BACK_PASSES_MS {
@@ -81,8 +87,7 @@ impl Shell {
     /// Space, after the window is seen still recorded there: a Take Back
     /// or the display ending meanwhile wins. One look at a time; a request
     /// meanwhile runs one more after it.
-    pub fn gather_stray_spaces(&mut self, cx: &mut Context<Self>) {
-        use agent_screen_model::spaces::{self, Candidate};
+    pub(crate) fn gather_stray_spaces(&mut self, cx: &mut Context<Self>) {
         use std::sync::atomic::Ordering;
         if self.space_gathering {
             self.space_gather_again = true;
@@ -104,275 +109,20 @@ impl Shell {
                 let (uuids, moves) = if windows.is_empty() {
                     (HashMap::new(), Some(Vec::new()))
                 } else {
-                    cx.background_executor()
-                        .spawn(async move {
-                            let Some(displays) = cg::display_spaces() else {
-                                return (HashMap::new(), None);
-                            };
-                            let mut uuids: HashMap<DisplayId, Option<String>> = HashMap::new();
-                            let candidates: Vec<Candidate> = windows
-                                .iter()
-                                .filter_map(|(&window, &(id, _pid))| {
-                                    let uuid = uuids
-                                        .entry(id)
-                                        .or_insert_with(|| cg::display_uuid(id))
-                                        .clone()?;
-                                    Some(Candidate {
-                                        window,
-                                        display_uuid: uuid,
-                                        window_spaces: cg::window_spaces(window)?,
-                                    })
-                                })
-                                .collect();
-                            let moves = spaces::stray_moves(&displays, &candidates);
-                            let resolved: HashMap<DisplayId, String> = uuids
-                                .into_iter()
-                                .filter_map(|(id, u)| u.map(|u| (id, u)))
-                                .collect();
-                            (resolved, Some(moves))
-                        })
-                        .await
+                    stray_moves(cx, windows).await
                 };
                 if let Some(moves) = moves {
                     let Ok(wanted) = this.update(cx, |shell, _| shell.space_moves.wanted(&moves))
                     else {
                         return;
                     };
-                    for (idx, &(window, space)) in wanted.iter().enumerate() {
-                        let check = this
-                            .update(cx, |shell, cx| {
-                                if shell.space_gather_again
-                                    || shell.space_epoch.load(Ordering::SeqCst) != epoch
-                                {
-                                    for &(w, s) in &wanted[idx..] {
-                                        shell.space_moves.forget(w, s);
-                                    }
-                                    return None;
-                                }
-                                let owner = shell
-                                    .core
-                                    .read(cx)
-                                    .displays
-                                    .space_eligible()
-                                    .get(&window)
-                                    .copied();
-                                let Some((id, pid)) = owner else {
-                                    shell.space_moves.forget(window, space);
-                                    return Some(None);
-                                };
-                                let Some(uuid) = uuids.get(&id).cloned() else {
-                                    shell.space_moves.forget(window, space);
-                                    return Some(None);
-                                };
-                                Some(Some((id, pid, uuid, windows::times_returned(window))))
-                            })
-                            .ok();
-                        let Some(step) = check else {
-                            return;
-                        };
-                        let Some(entry) = step else {
+                    for idx in 0..wanted.len() {
+                        match next_stray(&this, cx, &wanted[idx..], epoch, &uuids) {
+                            Pick::Ended => return,
                             // A newer Space/screen change arrived: abandon stale moves and rescan.
-                            break;
-                        };
-                        let Some((id, pid, uuid, seen)) = entry else {
-                            continue;
-                        };
-                        let target = WindowTarget {
-                            pid,
-                            window_id: window,
-                        };
-                        let (reopen_tok, expected_serial, display_lifetime) = this
-                            .update(cx, |shell, cx| {
-                                let d = shell.core.read(cx).displays.get(id);
-                                let serial = d.and_then(|d| d.record_serial(window));
-                                let lifetime = d.map(|d| d.lifetime);
-                                (crate::control::agent::reopened_token(target), serial, lifetime)
-                            })
-                            .unwrap_or((None, None, None));
-                        if let Some(tok) = reopen_tok
-                            && cx
-                                .background_executor()
-                                .spawn(async move {
-                                    crate::control::agent::reopened_user_took_for(
-                                        target,
-                                        Some(tok),
-                                    )
-                                })
-                                .await
-                        {
-                            let uuid_check = uuid.clone();
-                            let kept = this
-                                .update(cx, |shell, cx| {
-                                    windows::try_in_window_lane(window, || {
-                                        let owns = crate::control::agent::reopened_can_return(
-                                            target, tok,
-                                        ) && shell
-                                            .core
-                                            .read(cx)
-                                            .displays
-                                            .space_eligible()
-                                            .get(&window)
-                                            == Some(&(id, pid))
-                                            && shell.core.read(cx).displays.get(id).is_some_and(
-                                                |d| {
-                                                    !d.is_handing_over(window)
-                                                        && d.record_serial(window)
-                                                            == expected_serial
-                                                },
-                                            );
-                                        if !owns {
-                                            return false;
-                                        }
-                                        let still_stray = windows::physical_display_of(target)
-                                            .is_none()
-                                            && windows::still_stray_on_space(
-                                                window,
-                                                pid,
-                                                &uuid_check,
-                                                space,
-                                            );
-                                        if still_stray
-                                            && crate::control::agent::reopened_can_return(
-                                                target, tok,
-                                            )
-                                        {
-                                            shell.space_moves.forget(window, space);
-                                            shell.core.update(cx, |core, cx| {
-                                                crate::control::agent::keep_reopened_with_user(
-                                                    core, id, target,
-                                                );
-                                                cx.notify();
-                                            });
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                    .unwrap_or(false)
-                                })
-                                .unwrap_or(false);
-                            if kept {
-                                log::info!(
-                                    "spaces: window {window} stays on its Space; the user used its app since the reopen"
-                                );
-                                continue;
-                            }
-                        }
-                        let epoch_ref = space_epoch.clone();
-                        let uuid_move = uuid.clone();
-                        let outcome = cx
-                            .background_executor()
-                            .spawn(async move {
-                                windows::move_to_space_unless_returned_if(
-                                    window,
-                                    id,
-                                    pid,
-                                    &uuid_move,
-                                    space,
-                                    seen,
-                                    &epoch_ref,
-                                    epoch,
-                                    move || {
-                                        let (Some(ser), Some(lt)) =
-                                            (expected_serial, display_lifetime)
-                                        else {
-                                            return false;
-                                        };
-                                        if !windows::has_record_serial(id, lt, window, ser, None) {
-                                            return false;
-                                        }
-                                        let Some(tok) = reopen_tok else {
-                                            return true;
-                                        };
-                                        if !crate::control::agent::reopened_can_return(target, tok)
-                                        {
-                                            return false;
-                                        }
-                                        let user_took =
-                                            crate::control::agent::reopened_user_took_for(
-                                                target,
-                                                Some(tok),
-                                            );
-                                        !user_took
-                                            && crate::control::agent::reopened_can_return(
-                                                target, tok,
-                                            )
-                                            && windows::has_record_serial(id, lt, window, ser, None)
-                                    },
-                                )
-                            })
-                            .await;
-                        match outcome {
-                            windows::SpaceMove::Moved => {
-                                log::info!(
-                                    "spaces: moved window {window} of display {id} to Space {space}"
-                                );
-                            }
-                            windows::SpaceMove::Skipped => {
-                                let user_took = if let Some(tok) = reopen_tok {
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            crate::control::agent::reopened_user_took_for(
-                                                target,
-                                                Some(tok),
-                                            )
-                                        })
-                                        .await
-                                } else {
-                                    false
-                                };
-                                let uuid_skip = uuid.clone();
-                                let _ = this.update(cx, |shell, cx| {
-                                    shell.space_moves.forget(window, space);
-                                    if user_took && let Some(tok) = reopen_tok {
-                                        windows::try_in_window_lane(window, || {
-                                            let owns = crate::control::agent::reopened_can_return(
-                                                target, tok,
-                                            ) && shell
-                                                .core
-                                                .read(cx)
-                                                .displays
-                                                .space_eligible()
-                                                .get(&window)
-                                                == Some(&(id, pid))
-                                                && shell
-                                                    .core
-                                                    .read(cx)
-                                                    .displays
-                                                    .get(id)
-                                                    .is_some_and(|d| {
-                                                        !d.is_handing_over(window)
-                                                            && d.record_serial(window)
-                                                                == expected_serial
-                                                    });
-                                            if owns
-                                                && windows::physical_display_of(target).is_none()
-                                                && windows::still_stray_on_space(
-                                                    window, pid, &uuid_skip, space,
-                                                )
-                                                && crate::control::agent::reopened_can_return(
-                                                    target, tok,
-                                                )
-                                            {
-                                                shell.core.update(cx, |core, cx| {
-                                                    crate::control::agent::keep_reopened_with_user(
-                                                        core, id, target,
-                                                    );
-                                                    cx.notify();
-                                                });
-                                            }
-                                        });
-                                    }
-                                });
-                            }
-                            windows::SpaceMove::Unavailable => {
-                                static SAID: std::sync::Once = std::sync::Once::new();
-                                SAID.call_once(|| {
-                                    log::warn!(
-                                        "spaces: this macOS can't move window {window} of display {id} to Space {space}: SkyLight lacks the bridged Space move"
-                                    )
-                                });
-                            }
+                            Pick::Rescan => break,
+                            Pick::Skip => {}
+                            Pick::Stray(stray) => stray.gather(cx, &space_epoch, epoch).await,
                         }
                     }
                 }
@@ -402,4 +152,289 @@ impl Shell {
     ) -> std::collections::BTreeMap<agent_screen_model::model::WindowId, (DisplayId, i32)> {
         self.core.read(cx).displays.space_eligible()
     }
+}
+
+async fn stray_moves(
+    cx: &AsyncApp,
+    windows: std::collections::BTreeMap<u32, (DisplayId, i32)>,
+) -> (HashMap<DisplayId, String>, Option<Vec<(u32, u64)>>) {
+    cx.background_executor()
+        .spawn(async move {
+            let Some(displays) = cg::display_spaces() else {
+                return (HashMap::new(), None);
+            };
+            let mut uuids: HashMap<DisplayId, Option<String>> = HashMap::new();
+            let candidates: Vec<Candidate> = windows
+                .iter()
+                .filter_map(|(&window, &(id, _pid))| {
+                    let uuid = uuids
+                        .entry(id)
+                        .or_insert_with(|| cg::display_uuid(id))
+                        .clone()?;
+                    Some(Candidate {
+                        window,
+                        display_uuid: uuid,
+                        window_spaces: cg::window_spaces(window)?,
+                    })
+                })
+                .collect();
+            let moves = spaces::stray_moves(&displays, &candidates);
+            let resolved: HashMap<DisplayId, String> = uuids
+                .into_iter()
+                .filter_map(|(id, u)| u.map(|u| (id, u)))
+                .collect();
+            (resolved, Some(moves))
+        })
+        .await
+}
+
+enum Pick<'a> {
+    /// The Shell is gone: the gather ends.
+    Ended,
+    /// A newer Space or screen change arrived: the rest is stale.
+    Rescan,
+    /// This window has no owner on a display any more.
+    Skip,
+    Stray(Stray<'a>),
+}
+
+struct Stray<'a> {
+    this: &'a WeakEntity<Shell>,
+    window: u32,
+    space: u64,
+    id: DisplayId,
+    pid: i32,
+    uuid: String,
+    seen: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Reopen {
+    token: Option<u64>,
+    serial: Option<u64>,
+    lifetime: Option<u64>,
+}
+
+fn next_stray<'a>(
+    this: &'a WeakEntity<Shell>,
+    cx: &mut AsyncApp,
+    wanted: &[(u32, u64)],
+    epoch: u64,
+    uuids: &HashMap<DisplayId, String>,
+) -> Pick<'a> {
+    let (window, space) = wanted[0];
+    let check = this
+        .update(cx, |shell, cx| {
+            if shell.space_gather_again || shell.space_epoch.load(Ordering::SeqCst) != epoch {
+                for &(w, s) in wanted {
+                    shell.space_moves.forget(w, s);
+                }
+                return None;
+            }
+            let owner = shell
+                .core
+                .read(cx)
+                .displays
+                .space_eligible()
+                .get(&window)
+                .copied();
+            let Some((id, pid)) = owner else {
+                shell.space_moves.forget(window, space);
+                return Some(None);
+            };
+            let Some(uuid) = uuids.get(&id).cloned() else {
+                shell.space_moves.forget(window, space);
+                return Some(None);
+            };
+            Some(Some((id, pid, uuid, windows::times_returned(window))))
+        })
+        .ok();
+    match check {
+        None => Pick::Ended,
+        Some(None) => Pick::Rescan,
+        Some(Some(None)) => Pick::Skip,
+        Some(Some(Some((id, pid, uuid, seen)))) => Pick::Stray(Stray {
+            this,
+            window,
+            space,
+            id,
+            pid,
+            uuid,
+            seen,
+        }),
+    }
+}
+
+impl Stray<'_> {
+    fn target(&self) -> WindowTarget {
+        WindowTarget {
+            pid: self.pid,
+            window_id: self.window,
+        }
+    }
+
+    async fn gather(&self, cx: &mut AsyncApp, space_epoch: &Arc<AtomicU64>, epoch: u64) {
+        let (window, space, id) = (self.window, self.space, self.id);
+        let reopen = self.reopen(cx);
+        if let Some(tok) = reopen.token
+            && self.user_took(cx, tok).await
+            && self.keep_with_user_if_stray(cx, tok, reopen.serial)
+        {
+            log::info!(
+                "spaces: window {window} stays on its Space; the user used its app since the reopen"
+            );
+            return;
+        }
+        match self.move_to_space(cx, space_epoch, epoch, reopen).await {
+            windows::SpaceMove::Moved => {
+                log::info!("spaces: moved window {window} of display {id} to Space {space}");
+            }
+            windows::SpaceMove::Skipped => self.after_skipped(cx, reopen).await,
+            windows::SpaceMove::Unavailable => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    log::warn!(
+                        "spaces: this macOS can't move window {window} of display {id} to Space {space}: SkyLight lacks the bridged Space move"
+                    );
+                });
+            }
+        }
+    }
+
+    fn reopen(&self, cx: &mut AsyncApp) -> Reopen {
+        let (id, window, target) = (self.id, self.window, self.target());
+        self.this
+            .update(cx, |shell, cx| {
+                let d = shell.core.read(cx).displays.get(id);
+                Reopen {
+                    token: reopened_token(target),
+                    serial: d.and_then(|d| d.record_serial(window)),
+                    lifetime: d.map(|d| d.lifetime),
+                }
+            })
+            .unwrap_or(Reopen {
+                token: None,
+                serial: None,
+                lifetime: None,
+            })
+    }
+
+    async fn user_took(&self, cx: &AsyncApp, token: u64) -> bool {
+        let target = self.target();
+        cx.background_executor()
+            .spawn(async move { reopened_user_took_for(target, Some(token)) })
+            .await
+    }
+
+    fn returnable(&self, shell: &Shell, token: u64, serial: Option<u64>, cx: &App) -> bool {
+        let (id, window) = (self.id, self.window);
+        reopened_can_return(self.target(), token)
+            && shell.core.read(cx).displays.space_eligible().get(&window) == Some(&(id, self.pid))
+            && shell
+                .core
+                .read(cx)
+                .displays
+                .get(id)
+                .is_some_and(|d| !d.is_handing_over(window) && d.record_serial(window) == serial)
+    }
+
+    fn keep_with_user_if_stray(&self, cx: &mut AsyncApp, token: u64, serial: Option<u64>) -> bool {
+        let (id, window, space, target) = (self.id, self.window, self.space, self.target());
+        self.this
+            .update(cx, |shell, cx| {
+                windows::try_in_window_lane(window, || {
+                    if !self.returnable(shell, token, serial, cx) {
+                        return false;
+                    }
+                    let still_stray = windows::physical_display_of(target).is_none()
+                        && windows::still_stray_on_space(window, self.pid, &self.uuid, space);
+                    if still_stray && reopened_can_return(target, token) {
+                        shell.space_moves.forget(window, space);
+                        shell.core.update(cx, |core, cx| {
+                            keep_reopened_with_user(core, id, target);
+                            cx.notify();
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
+    async fn move_to_space(
+        &self,
+        cx: &AsyncApp,
+        space_epoch: &Arc<AtomicU64>,
+        epoch: u64,
+        reopen: Reopen,
+    ) -> windows::SpaceMove {
+        let (window, space, id, pid, seen) =
+            (self.window, self.space, self.id, self.pid, self.seen);
+        let target = self.target();
+        let (epoch_ref, uuid) = (space_epoch.clone(), self.uuid.clone());
+        cx.background_executor()
+            .spawn(async move {
+                windows::move_to_space_unless_returned_if(
+                    window,
+                    id,
+                    pid,
+                    &uuid,
+                    space,
+                    seen,
+                    &epoch_ref,
+                    epoch,
+                    move || may_move(id, target, window, reopen),
+                )
+            })
+            .await
+    }
+
+    async fn after_skipped(&self, cx: &mut AsyncApp, reopen: Reopen) {
+        let (id, window, space, target) = (self.id, self.window, self.space, self.target());
+        let user_took = match reopen.token {
+            Some(tok) => self.user_took(cx, tok).await,
+            None => false,
+        };
+        self.this
+            .update(cx, |shell, cx| {
+                shell.space_moves.forget(window, space);
+                if user_took && let Some(tok) = reopen.token {
+                    windows::try_in_window_lane(window, || {
+                        if self.returnable(shell, tok, reopen.serial, cx)
+                            && windows::physical_display_of(target).is_none()
+                            && windows::still_stray_on_space(window, self.pid, &self.uuid, space)
+                            && reopened_can_return(target, tok)
+                        {
+                            shell.core.update(cx, |core, cx| {
+                                keep_reopened_with_user(core, id, target);
+                                cx.notify();
+                            });
+                        }
+                    });
+                }
+            })
+            .ok();
+    }
+}
+
+fn may_move(id: DisplayId, target: WindowTarget, window: u32, reopen: Reopen) -> bool {
+    let (Some(ser), Some(lt)) = (reopen.serial, reopen.lifetime) else {
+        return false;
+    };
+    if !windows::has_record_serial(id, lt, window, ser, None) {
+        return false;
+    }
+    let Some(tok) = reopen.token else {
+        return true;
+    };
+    if !reopened_can_return(target, tok) {
+        return false;
+    }
+    let user_took = reopened_user_took_for(target, Some(tok));
+    !user_took
+        && reopened_can_return(target, tok)
+        && windows::has_record_serial(id, lt, window, ser, None)
 }

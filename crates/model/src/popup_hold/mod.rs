@@ -250,6 +250,10 @@ impl BackgroundNote {
 /// it, the app is in front or not (`app_front`), and its pop-ups are known
 /// to close when it leaves the front (`learned`). An app in front shows
 /// its pop-ups, and one that closed there closed for another reason.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "public API: each flag is one independent fact"
+)]
 pub fn background_note(
     seen_open: bool,
     seen_closed: bool,
@@ -281,6 +285,10 @@ pub fn learns(seen_open: bool, seen_closed: bool, app_front: bool) -> bool {
 
 /// How a hold ended, for `learned_from_hold`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about how a hold ended"
+)]
 pub struct HoldEnd {
     /// The session acted on the display after the click that opened the
     /// pop-up: that input may have closed it, as a choice in a menu does.
@@ -322,6 +330,10 @@ pub fn learned_from_hold(owner: i32, end: HoldEnd) -> bool {
 /// What happened to the app's pop-ups after a background click, from looks
 /// at the window list.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent sightings of the app's pop-ups, read by the macOS side"
+)]
 pub struct Watch {
     pub seen_open: bool,
     pub seen_closed: bool,

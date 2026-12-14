@@ -433,13 +433,13 @@ mod tests {
             let on = |instance| allowed(method, None, true, false, instance);
             match reach {
                 Reach::Inspect | Reach::Test => {
-                    assert!(on(None) && on(Some("dev")) && on(Some("e2e")), "{method}")
+                    assert!(on(None) && on(Some("dev")) && on(Some("e2e")), "{method}");
                 }
                 Reach::Consent => {
-                    assert!(!on(None) && on(Some("dev")) && on(Some("e2e")), "{method}")
+                    assert!(!on(None) && on(Some("dev")) && on(Some("e2e")), "{method}");
                 }
                 Reach::E2e => {
-                    assert!(!on(None) && !on(Some("dev")) && on(Some("e2e")), "{method}")
+                    assert!(!on(None) && !on(Some("dev")) && on(Some("e2e")), "{method}");
                 }
             }
         }

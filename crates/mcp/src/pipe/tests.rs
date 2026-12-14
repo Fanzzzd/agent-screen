@@ -71,13 +71,13 @@ struct FakeApp {
 }
 
 impl FakeApp {
-    async fn accept(accepted: &mut Accepted) -> FakeApp {
+    async fn accept(accepted: &mut Accepted) -> Self {
         let stream = tokio::time::timeout(Duration::from_secs(5), accepted.recv())
             .await
             .expect("a connection")
             .unwrap();
         let (r, w) = tokio::io::split(stream);
-        FakeApp {
+        Self {
             lines: BufReader::new(r).lines(),
             out: w,
         }
@@ -222,7 +222,7 @@ struct DropSignalReader<R> {
 impl<R> Drop for DropSignalReader<R> {
     fn drop(&mut self) {
         if let Some(tx) = self.on_drop.take() {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
     }
 }
@@ -258,7 +258,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PauseOnReplayWrite<W> {
             return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         }
         if let Some(tx) = self.on_replay.take() {
-            let _ = tx.send(());
+            tx.send(()).ok();
         }
         if let Some(rx) = self.wait_closed.as_mut() {
             match std::pin::Pin::new(rx).poll(cx) {
@@ -287,7 +287,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PauseOnReplayWrite<W> {
 /// as-9uf: both the existing connection and the reopened retry connection
 /// close and finish their `forward()` teardown before the request registers
 /// in `inflight`. The request is never written, the client gets one CLOSED
-/// reply (not MAY_HAVE_RUN), and the next request recovers cleanly.
+/// reply (not `MAY_HAVE_RUN`), and the next request recovers cleanly.
 #[tokio::test]
 async fn a_request_whose_retry_connection_also_closes_is_still_answered() {
     let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();

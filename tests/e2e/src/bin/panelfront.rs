@@ -19,8 +19,8 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     McpClient, allow_on_your_screen, check, field_app, instance, json, kill_ours, now_ms,
-    our_binary, out, put_back_autonomy, run, set_autonomy_file, sh, sh_lenient, sleep_ms,
-    start_test_app, stop_test_app, tool, tool_app_as,
+    our_binary, out, parse_fronts as fronts, put_back_autonomy, run, set_autonomy_file, sh,
+    sh_lenient, sleep_ms, start_test_app, stop_test_app, tool, tool_app_as,
 };
 use anyhow::{Context, Result, bail};
 
@@ -60,20 +60,6 @@ fn main() -> ExitCode {
 
 /// The apps that came to the front: (epoch ms, pid, name).
 type Fronts = Vec<(u128, i64, String)>;
-
-fn fronts(output: &str) -> Fronts {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, ' ');
-            Some((
-                parts.next()?.parse().ok()?,
-                parts.next()?.parse().ok()?,
-                parts.next().unwrap_or_default().to_string(),
-            ))
-        })
-        .collect()
-}
 
 /// What came to the front while `during` ran and `watch_ms` after it
 /// began, with the time `during` began.

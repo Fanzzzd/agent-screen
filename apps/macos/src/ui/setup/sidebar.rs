@@ -13,13 +13,38 @@ use gpui::{
     Role, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, svg,
 };
 
+fn nav_mark(mark: rules::Mark, theme: &Theme) -> Option<AnyElement> {
+    match mark {
+        rules::Mark::None => None,
+        rules::Mark::Orange => Some(widgets::dot(7., theme.orange).into_any_element()),
+        rules::Mark::Red => Some(widgets::dot(7., theme.red).into_any_element()),
+        rules::Mark::Count(n) => Some(
+            div()
+                .flex_none()
+                .min_w(px(17.))
+                .h(px(17.))
+                .px(px(5.))
+                .rounded_full()
+                .bg(theme.orange.opacity(0.9))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(gpui::white())
+                .child(n.to_string())
+                .into_any_element(),
+        ),
+    }
+}
+
 impl Setup {
     /// The jump action for a row of Needs You.
     pub(super) fn jump_to(&self, pane: Pane, row: String) -> impl Fn(&mut App) + 'static {
         let this = self.this.clone();
         move |cx| {
             let row = row.clone();
-            local(&this, cx, move |setup, cx| setup.jump(pane, row, cx))
+            local(&this, cx, move |setup, cx| setup.jump(pane, row, cx));
         }
     }
 
@@ -44,28 +69,7 @@ impl Setup {
                 Pane::Updates => ("icons/update.svg", t("Updates", "更新")),
             };
             let on = self.pane == pane;
-            let mark = match rules::mark(pane, &facts, &pairs) {
-                rules::Mark::None => None,
-                rules::Mark::Orange => Some(widgets::dot(7., theme.orange).into_any_element()),
-                rules::Mark::Red => Some(widgets::dot(7., theme.red).into_any_element()),
-                rules::Mark::Count(n) => Some(
-                    div()
-                        .flex_none()
-                        .min_w(px(17.))
-                        .h(px(17.))
-                        .px(px(5.))
-                        .rounded_full()
-                        .bg(theme.orange.opacity(0.9))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(gpui::white())
-                        .child(n.to_string())
-                        .into_any_element(),
-                ),
-            };
+            let mark = nav_mark(rules::mark(pane, &facts, &pairs), theme);
             let trailing = (pane == Pane::Autonomy).then(|| {
                 let yolo = self.autonomy == Mode::Yolo;
                 div()
@@ -213,7 +217,7 @@ impl Setup {
                         t("Cancel", "取消"),
                         None,
                         theme,
-                        move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_move(cx)),
+                        move |cx| tell(&cancel, cx, super::super::shell::Shell::cancel_move),
                     ))
                     .child(key_button(
                         "setup-move-replace",
@@ -221,7 +225,7 @@ impl Setup {
                         Some(theme.orange),
                         theme,
                         move |cx| {
-                            tell(&shell, cx, |shell, cx| shell.move_to_applications(true, cx))
+                            tell(&shell, cx, |shell, cx| shell.move_to_applications(true, cx));
                         },
                     ))
                     .into_any_element()
@@ -237,8 +241,8 @@ impl Setup {
                 theme,
                 move |cx| {
                     tell(&shell, cx, |shell, cx| {
-                        shell.move_to_applications(false, cx)
-                    })
+                        shell.move_to_applications(false, cx);
+                    });
                 },
             )
             .into_any_element(),

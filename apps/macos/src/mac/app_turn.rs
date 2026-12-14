@@ -11,6 +11,7 @@
 
 use crate::model::DisplayId;
 use agent_screen_model::app_turn::{Enter, Turn, Turns, WAIT_MS, What};
+use agent_screen_model::sync::LockExt as _;
 use std::cell::RefCell;
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -19,17 +20,17 @@ static TURNS: Mutex<Turns> = Mutex::new(Turns::new());
 static FREED: Condvar = Condvar::new();
 
 fn turns() -> MutexGuard<'static, Turns> {
-    TURNS.lock().unwrap_or_else(|e| e.into_inner())
+    TURNS.locked()
 }
 
 fn now_ms() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    START.elapsed().as_millis() as u64
+    crate::num::elapsed_ms(*START)
 }
 
 /// Why a call sent nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Busy {
+pub(crate) enum Busy {
     /// Another display's turn at `pid` outlasted the wait.
     Turn { pid: i32, holder: Turn, secs: u64 },
     /// `pid`'s key window stayed on display `holder`, another session's,
@@ -38,16 +39,16 @@ pub enum Busy {
 }
 
 impl Busy {
-    pub fn pid(self) -> i32 {
+    pub(crate) fn pid(self) -> i32 {
         match self {
-            Busy::Turn { pid, .. } | Busy::KeyWindow { pid, .. } => pid,
+            Self::Turn { pid, .. } | Self::KeyWindow { pid, .. } => pid,
         }
     }
 }
 
 /// A display's turn at a process, until dropped.
 #[derive(Debug)]
-pub struct Held {
+pub(crate) struct Held {
     pid: i32,
     display: DisplayId,
 }
@@ -61,7 +62,7 @@ impl Drop for Held {
 
 /// Take `pid`'s turn for `display`, waiting up to `WAIT_MS` for another
 /// display's.
-pub fn hold(pid: i32, display: DisplayId, what: What) -> Result<Held, Busy> {
+pub(crate) fn hold(pid: i32, display: DisplayId, what: What) -> Result<Held, Busy> {
     match hold_while(pid, display, what, Instant::now(), || true) {
         Ok(held) => Ok(held),
         Err(Stop::Busy(busy)) => Err(busy),
@@ -71,7 +72,7 @@ pub fn hold(pid: i32, display: DisplayId, what: What) -> Result<Held, Busy> {
 
 /// Why [`hold_while`] took no turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stop {
+pub(crate) enum Stop {
     Busy(Busy),
     /// `go` turned false during the wait.
     Cancelled,
@@ -83,7 +84,7 @@ const LOOK: Duration = Duration::from_millis(50);
 /// [`hold`], counting the wait from `since` and giving up as soon as `go`
 /// turns false: a loan's wait ends at once when the user touches their
 /// mouse or keyboard, or stops the grant.
-pub fn hold_while(
+pub(crate) fn hold_while(
     pid: i32,
     display: DisplayId,
     what: What,
@@ -97,7 +98,7 @@ pub fn hold_while(
         if !go() {
             return Err(Stop::Cancelled);
         }
-        let waited = since.elapsed().as_millis() as u64;
+        let waited = since.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         match held.enter(pid, display, what, now_ms(), waited) {
             Enter::Go => return Ok(Held { pid, display }),
             Enter::Refuse { holder } => {
@@ -113,7 +114,7 @@ pub fn hold_while(
                 let left = Duration::from_millis(WAIT_MS.saturating_sub(waited).max(1));
                 held = FREED
                     .wait_timeout(held, left.min(LOOK))
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .0;
             }
         }
@@ -143,7 +144,7 @@ fn wait_out_loan(pid: i32, go: impl Fn() -> bool) -> bool {
         }
         held = FREED
             .wait_timeout(held, left.min(LOOK))
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0;
     }
 }
@@ -151,7 +152,7 @@ fn wait_out_loan(pid: i32, go: impl Fn() -> bool) -> bool {
 /// Before input to `pid` that moves no key focus, as a hover: wait out a
 /// loan only, from any thread. A process refused once in a job is refused
 /// again at once.
-pub fn pass(pid: i32, go: impl Fn() -> bool) -> bool {
+pub(crate) fn pass(pid: i32, go: impl Fn() -> bool) -> bool {
     if HERE.with(|here| here.borrow().busy.is_some_and(|b| b.pid() == pid)) {
         return false;
     }
@@ -170,7 +171,7 @@ thread_local! {
 }
 
 /// Bind this thread to `display`'s input.
-pub fn bind(display: DisplayId) {
+pub(crate) fn bind(display: DisplayId) {
     HERE.with(|here| here.borrow_mut().display = Some(display));
 }
 
@@ -178,7 +179,7 @@ pub fn bind(display: DisplayId) {
 /// thread, take the process's turn for the rest of the job; elsewhere, wait
 /// out a loan. False when nothing may go out; the job's [`job_done`] says
 /// why. A process refused once in a job is refused again at once.
-pub fn take(pid: i32, what: What) -> bool {
+pub(crate) fn take(pid: i32, what: What) -> bool {
     take_while(pid, what, || true)
 }
 
@@ -217,13 +218,13 @@ pub(crate) fn take_while(pid: i32, what: What, go: impl Fn() -> bool) -> bool {
 }
 
 /// Note why the job sends nothing.
-pub fn note(busy: Busy) {
+pub(crate) fn note(busy: Busy) {
     HERE.with(|here| here.borrow_mut().busy = Some(busy));
 }
 
 /// The job on this thread is done: its turns end. Why it was refused, if
 /// it was.
-pub fn job_done() -> Option<Busy> {
+pub(crate) fn job_done() -> Option<Busy> {
     let (held, busy) = HERE.with(|here| {
         let mut here = here.borrow_mut();
         (std::mem::take(&mut here.held), here.busy.take())

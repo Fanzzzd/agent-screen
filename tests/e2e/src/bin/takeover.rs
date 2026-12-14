@@ -10,9 +10,9 @@
 use std::process::{Command, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, Rect, allow_on_your_screen, check, document_text, instance, json, open_stage, probe,
-    quit_discarding, quoted, run, running, skip, sleep_ms, start_test_app, stop_test_app,
-    type_in_viewer, wait_for_unlocked, wait_gone,
+    Control, Rect, allow_on_your_screen, check, document_text, e2e_main, e2e_println, json,
+    open_stage, probe, quit_discarding, quoted, run, running, skip, sleep_ms, start_test_app,
+    stop_test_app, type_in_viewer, wait_for_unlocked, wait_gone,
 };
 use anyhow::{Context, Result};
 
@@ -26,28 +26,26 @@ fn watch_front(stolen: &mut Vec<String>) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("TextEdit") {
-        skip("TextEdit is the user's");
-    }
-    if !wait_for_unlocked() {
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let result = test(&control);
-        // TextEdit must be gone before the app quits: one still quitting
-        // loses its display, and macOS shows its window on your screen.
-        if quit_discarding("TextEdit") && !wait_gone("TextEdit", 5000) {
-            println!("     TextEdit still runs 5 s after it was asked to quit");
+    e2e_main(|| {
+        if running("TextEdit") {
+            skip("TextEdit is the user's");
         }
-        drop(control);
-        stop_test_app();
-        result
+        if !wait_for_unlocked() {
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let result = test(&control);
+            // TextEdit must be gone before the app quits: one still quitting
+            // loses its display, and macOS shows its window on your screen.
+            if quit_discarding("TextEdit") && !wait_gone("TextEdit", 5000) {
+                e2e_println!("     TextEdit still runs 5 s after it was asked to quit");
+            }
+            drop(control);
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -75,23 +73,7 @@ fn test(control: &Control) -> Result<()> {
     sleep_ms(1200);
     watch_front(&mut stolen)?;
 
-    let frame = control.call("debugViewer", json!({}))?["frame"].clone();
-    let [fx, fy, fw, fh]: Rect = serde_json::from_value(frame.clone())?;
-    // A missing size reads as NaN, which no comparison passes.
-    let main: Vec<f64> = probe(&["main"])?
-        .split(' ')
-        .map(|v| v.parse().unwrap_or(f64::NAN))
-        .collect();
-    let (mw, mh) = (
-        main.first().copied().unwrap_or(f64::NAN),
-        main.get(1).copied().unwrap_or(f64::NAN),
-    );
-    let on_main = fx < mw && fx + fw > 0.0 && fy < mh && fy + fh > 0.0;
-    check(
-        "the Viewer opens on the stage, not the user's screen",
-        !on_main,
-        frame.to_string(),
-    );
+    let [fx, fy, _, _] = check_viewer_on_stage(control)?;
 
     // A screen recording spreads an overlay over every display, the agent's
     // too; clicks must still reach the app under it. The overlay is the
@@ -160,12 +142,37 @@ fn test(control: &Control) -> Result<()> {
             quoted(&document_text()),
         );
     } else {
-        println!(
+        e2e_println!(
             "skip the user's keys reach the agent's app: {source} composes them; got {}",
             quoted(&document_text())
         );
     }
 
+    check_hand_back(control, id, &mut stolen)
+}
+
+fn check_viewer_on_stage(control: &Control) -> Result<Rect> {
+    let frame = control.call("debugViewer", json!({}))?["frame"].clone();
+    let [fx, fy, fw, fh]: Rect = serde_json::from_value(frame.clone())?;
+    // A missing size reads as NaN, which no comparison passes.
+    let main: Vec<f64> = probe(&["main"])?
+        .split(' ')
+        .map(|v| v.parse().unwrap_or(f64::NAN))
+        .collect();
+    let (mw, mh) = (
+        main.first().copied().unwrap_or(f64::NAN),
+        main.get(1).copied().unwrap_or(f64::NAN),
+    );
+    let on_main = fx < mw && fx + fw > 0.0 && fy < mh && fy + fh > 0.0;
+    check(
+        "the Viewer opens on the stage, not the user's screen",
+        !on_main,
+        frame.to_string(),
+    );
+    Ok([fx, fy, fw, fh])
+}
+
+fn check_hand_back(control: &Control, id: u64, stolen: &mut Vec<String>) -> Result<()> {
     // A wait that times out while the user holds the display says how long
     // they have left the mouse and keyboard alone, so an agent can remind
     // them to hand back.
@@ -199,7 +206,7 @@ fn test(control: &Control) -> Result<()> {
         document_text().ends_with("Agent again."),
         quoted(&document_text()),
     );
-    watch_front(&mut stolen)?;
+    watch_front(stolen)?;
     check(
         "the test's apps never came to the front",
         stolen.is_empty(),

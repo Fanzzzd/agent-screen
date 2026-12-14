@@ -385,7 +385,7 @@ impl Queue {
     }
 
     /// Returns true when this call ends the grant normally. The durable
-    /// pending_end carries the restoration obligation even when another
+    /// `pending_end` carries the restoration obligation even when another
     /// queue method called tick internally.
     pub fn tick(&mut self, now: u64) -> bool {
         // A pop-up a real click opened holds the grant, its cap at most

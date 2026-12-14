@@ -21,7 +21,7 @@ pub(in crate::control::agent) async fn web_route(at: (f64, f64), cx: &mut AsyncA
     .await
 }
 
-pub(in crate::control::agent) fn unmapped(why: String) -> ControlError {
+pub(in crate::control::agent) fn unmapped(why: &str) -> ControlError {
     ControlError::failed(format!(
         "the app shows a web page there, but Agent Screen couldn't tell which of its pages is under the point ({why}), so nothing was sent. Take a screenshot and try again."
     ))
@@ -31,7 +31,7 @@ pub(in crate::control::agent) fn modifier_bits(m: crate::keychord::Modifiers) ->
     agent_screen_model::devtools::modifier_bits(m.alt, m.control, m.command, m.shift)
 }
 
-/// left_click_drag in a web page, through the app's DevTools pipe: a press,
+/// `left_click_drag` in a web page, through the app's DevTools pipe: a press,
 /// a hold, 20 even steps and a pause before the release, as a posted drag
 /// has. Nothing reaches WindowServer, so the session's button state and
 /// the user's pointer stay theirs.

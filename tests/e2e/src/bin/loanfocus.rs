@@ -9,41 +9,36 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e loanfocus
 //!
-//! E2E_LOOPS rounds, 20 by default, about 5 s each. Makes 1 display. Takes
+//! `E2E_LOOPS` rounds, 20 by default, about 5 s each. Makes 1 display. Takes
 //! the front app each round and gives it back: hands off.
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, check, env_count, fixture, instance, json, locked, out, run, sh_lenient, skip,
-    sleep_ms, start_test_app,
+    Control, Value, check, e2e_main, e2e_println, env_usize, fixture, harness_window as harness,
+    json, locked, require_electron, run, sh_lenient, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let key = "loanfocus";
-        let made = control.call(
-            "createDisplay",
-            json!({ "sessionKey": key, "title": "Loan focus", "width": 1280, "height": 800 }),
-        )?;
-        let id = made["displayId"].clone();
-        let result = rounds(&control, &id, &electron);
-        quit_harness();
-        let _ = control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }));
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let key = "loanfocus";
+            let made = control.call(
+                "createDisplay",
+                json!({ "sessionKey": key, "title": "Loan focus", "width": 1280, "height": 800 }),
+            )?;
+            let id = made["displayId"].clone();
+            let result = rounds(&control, &id, &electron);
+            quit_harness();
+            control
+                .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+                .ok();
+            result
+        })
     })
 }
 
@@ -62,17 +57,8 @@ fn quit_harness() {
     }
 }
 
-fn harness(control: &Control, id: &Value) -> Result<Option<Value>> {
-    let list = control.call("listWindows", json!({ "displayId": id }))?;
-    Ok(list["windows"].as_array().and_then(|w| {
-        w.iter()
-            .find(|w| w["app"].as_str() == Some("Electron") && w["kind"] == "window")
-            .cloned()
-    }))
-}
-
 fn rounds(control: &Control, id: &Value, electron: &std::path::Path) -> Result<()> {
-    let loops = env_count("E2E_LOOPS", 20.0) as usize;
+    let loops = env_usize("E2E_LOOPS", 20);
     let mut moved = 0;
     let mut tripped = 0;
     let mut others = 0;
@@ -123,7 +109,7 @@ fn rounds(control: &Control, id: &Value, electron: &std::path::Path) -> Result<(
         moved += usize::from(!stayed);
         tripped += usize::from(seen["trips"].as_u64().unwrap_or(0) > 0);
         others += usize::from(touched);
-        println!(
+        e2e_println!(
             "     round {round:2}: came {} ready {} AeroSpace moved it at {} ({} times), moved after ready {}, others changed {}, before {} after {}",
             seen["came"],
             seen["readyAtMs"],

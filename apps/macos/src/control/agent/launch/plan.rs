@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 impl Start {
-    pub(super) fn parse(p: &Args) -> Result<Start, ControlError> {
+    pub(super) fn parse(p: &Args) -> Result<Self, ControlError> {
         let arguments = match p.0.get("arguments") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items
@@ -50,11 +50,11 @@ impl Start {
                 "environment names are non-empty, without =",
             ));
         }
-        Ok(Start {
+        Ok(Self {
             arguments,
             environment,
             agents: None,
-            agents_start: false,
+            shared_instance: false,
             reopen_only: None,
             reopen_pid: None,
         })
@@ -88,15 +88,15 @@ impl Start {
     }
 
     /// The same start with `switches` ahead of the agent's arguments.
-    pub(super) fn with_switches(&self, switches: Vec<String>) -> Start {
-        Start {
+    pub(super) fn with_switches(&self, switches: Vec<String>) -> Self {
+        Self {
             arguments: switches
                 .into_iter()
                 .chain(self.arguments.iter().cloned())
                 .collect(),
             environment: self.environment.clone(),
             agents: None,
-            agents_start: false,
+            shared_instance: false,
             reopen_only: None,
             reopen_pid: None,
         }

@@ -1,7 +1,7 @@
 use super::*;
 
 /// This Mac's built-in display at its default 1728 × 1117 points, as
-/// NSScreen reports its auxiliary areas: the left one ends at 771, the
+/// `NSScreen` reports its auxiliary areas: the left one ends at 771, the
 /// right one starts at 956, with a 32 pt safe-area top.
 const MACBOOK: Screen = Screen {
     width: 1728.0,
@@ -34,29 +34,32 @@ fn ends(o: &Outline) -> Vec<Point> {
 }
 
 /// Points along the outline, a few per curve.
-fn walk(o: &Outline) -> Vec<Point> {
-    let mut at = o.start;
+fn walk(shape: &Outline) -> Vec<Point> {
+    let mut at = shape.start;
     let mut out = vec![at];
-    for s in &o.segments {
-        match *s {
-            Segment::Line(p) => out.push(p),
-            Segment::Curve(a, b, p) => {
+    for seg in &shape.segments {
+        match *seg {
+            Segment::Line(end) => out.push(end),
+            Segment::Curve(c1, c2, end) => {
                 for i in 1..=16 {
-                    let t = i as f64 / 16.0;
-                    let m = 1.0 - t;
-                    let f = |q0: f64, q1: f64, q2: f64, q3: f64| {
-                        m * m * m * q0
-                            + 3.0 * m * m * t * q1
-                            + 3.0 * m * t * t * q2
+                    let t = f64::from(i) / 16.0;
+                    let rest = 1.0 - t;
+                    let bezier = |q0: f64, q1: f64, q2: f64, q3: f64| {
+                        rest * rest * rest * q0
+                            + 3.0 * rest * rest * t * q1
+                            + 3.0 * rest * t * t * q2
                             + t * t * t * q3
                     };
-                    out.push((f(at.0, a.0, b.0, p.0), f(at.1, a.1, b.1, p.1)));
+                    out.push((
+                        bezier(at.0, c1.0, c2.0, end.0),
+                        bezier(at.1, c1.1, c2.1, end.1),
+                    ));
                 }
             }
         }
         at = ends(&Outline {
             start: at,
-            segments: vec![*s],
+            segments: vec![*seg],
         })[0];
     }
     out
@@ -128,19 +131,19 @@ fn a_top_corner_leaves_and_meets_its_edges_along_them() {
     let w = MACBOOK.width;
     let mut at = ends(&o)[0];
     let mut cubics = Vec::new();
-    for s in &o.segments[1..4] {
-        let Segment::Curve(a, b, p) = *s else {
-            panic!("{s:?}")
+    for seg in &o.segments[1..4] {
+        let Segment::Curve(c1, c2, end) = *seg else {
+            panic!("{seg:?}")
         };
-        cubics.push([at, a, b, p]);
-        at = p;
+        cubics.push([at, c1, c2, end]);
+        at = end;
     }
     assert!(cubics[0][1].1.abs() < 1e-9);
     assert!((cubics[2][2].0 - w).abs() < 1e-9);
     let flip = |q: Point| (w - q.1, w - q.0);
-    let [s, a, b, p] = cubics[1];
-    assert!(near(flip(s), p));
-    assert!(near(flip(a), b));
+    let [start, c1, c2, end] = cubics[1];
+    assert!(near(flip(start), end));
+    assert!(near(flip(c1), c2));
     assert!(near(flip(cubics[0][0]), cubics[2][3]));
 }
 
@@ -362,25 +365,28 @@ fn a_notch_that_does_not_fit_is_left_out() {
 }
 
 /// The outline as a polygon, 64 chords a curve.
-fn polygon(o: &Outline) -> Vec<Point> {
-    let mut at = o.start;
+fn polygon(shape: &Outline) -> Vec<Point> {
+    let mut at = shape.start;
     let mut out = vec![at];
-    for s in &o.segments {
-        match *s {
-            Segment::Line(p) => at = p,
-            Segment::Curve(a, b, p) => {
+    for seg in &shape.segments {
+        match *seg {
+            Segment::Line(end) => at = end,
+            Segment::Curve(c1, c2, end) => {
                 for i in 1..64 {
-                    let t = i as f64 / 64.0;
-                    let m = 1.0 - t;
-                    let f = |q0: f64, q1: f64, q2: f64, q3: f64| {
-                        m * m * m * q0
-                            + 3.0 * m * m * t * q1
-                            + 3.0 * m * t * t * q2
+                    let t = f64::from(i) / 64.0;
+                    let rest = 1.0 - t;
+                    let bezier = |q0: f64, q1: f64, q2: f64, q3: f64| {
+                        rest * rest * rest * q0
+                            + 3.0 * rest * rest * t * q1
+                            + 3.0 * rest * t * t * q2
                             + t * t * t * q3
                     };
-                    out.push((f(at.0, a.0, b.0, p.0), f(at.1, a.1, b.1, p.1)));
+                    out.push((
+                        bezier(at.0, c1.0, c2.0, end.0),
+                        bezier(at.1, c1.1, c2.1, end.1),
+                    ));
                 }
-                at = p;
+                at = end;
             }
         }
         out.push(at);
@@ -412,6 +418,11 @@ fn past(p: Point, polygon: &[Point]) -> f64 {
 }
 
 #[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "panel sizes are whole, positive points"
+)]
 fn the_outline_stays_on_the_bezel_arts_glass() {
     // Points on the glass's edge in Apple's bezel art, near the top
     // corners and the notch, against the outline at one point per

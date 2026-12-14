@@ -1,6 +1,11 @@
 //! Peek: the strip of live thumbnails of Agent Displays that drops out of the menu bar icon.
 
 mod add;
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    reason = "ui/peek/phone_tile.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 mod phone_tile;
 mod pills;
 mod tile;
@@ -8,8 +13,8 @@ mod tile;
 #[cfg(test)]
 mod tests;
 
-pub use add::Remind;
-pub use tile::{Slide, thumb_height, waiting};
+pub(crate) use add::Remind;
+pub(crate) use tile::{Slide, thumb_height, waiting};
 
 use add::add_tiles;
 use phone_tile::phone_tile;
@@ -23,7 +28,9 @@ use super::theme;
 use crate::core::Core;
 use crate::i18n::t;
 use crate::model::DisplayId;
+use crate::num::to_f32;
 use crate::phone::stream::{PhoneFrame, PhoneStreams};
+use crate::ui::theme::Theme;
 use agent_screen_model::phone::PhoneId;
 use gpui::{
     Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
@@ -32,14 +39,14 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-pub const TILE_WIDTH: f32 = 208.;
+pub(crate) const TILE_WIDTH: f32 = 208.;
 const THUMB_HEIGHT: f32 = 130.;
 /// The narrowest a tile gets when many displays share the card.
 const MIN_TILE: f32 = 120.;
 
 const LABEL_HEIGHT: f32 = 38.;
-pub const PADDING: f32 = 10.;
-pub const SPACING: f32 = 10.;
+pub(crate) const PADDING: f32 = 10.;
+pub(crate) const SPACING: f32 = 10.;
 /// With displays or phones around, New Display and Add Device stack in a
 /// narrow column at the end.
 const NARROW: f32 = 44.;
@@ -49,7 +56,7 @@ const WIDE_ADD: f32 = EMPTY_ADD_TILE * 2. + SPACING;
 /// The narrowest a phone's tile gets: room for its name and status.
 const MIN_PHONE: f32 = 104.;
 /// Peek's row: display tiles, phone tiles as wide as their picture, the "+".
-pub const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::Row {
+pub(crate) const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::Row {
     max_tile: TILE_WIDTH,
     min_tile: MIN_TILE,
     thumb_ratio: THUMB_HEIGHT / TILE_WIDTH,
@@ -62,12 +69,12 @@ pub const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::Row {
 const RADIUS: f32 = 18.;
 /// Room around the card in Peek's window, top, left, bottom, right, for
 /// the shadow Peek draws itself (`native::own_shadow`).
-pub const MARGIN: [f64; 4] = theme::PANEL_MARGIN;
+pub(crate) const MARGIN: [f64; 4] = theme::PANEL_MARGIN;
 /// A tile grows in or shrinks out over this, as Peek's frame changes with
 /// it (`Shell::show_peek`).
-pub const RESIZE: Duration = Duration::from_millis(260);
+pub(crate) const RESIZE: Duration = Duration::from_millis(260);
 
-pub struct Peek {
+pub(crate) struct Peek {
     shell: WeakEntity<Shell>,
     core: Entity<Core>,
     streams: Entity<Streams>,
@@ -79,7 +86,7 @@ pub struct Peek {
     pub active_phone: Option<PhoneId>,
     /// Windows on each display, refreshed by the shell.
     pub counts: HashMap<DisplayId, usize>,
-    /// Tile width: TILE_WIDTH unless that many tiles would not fit.
+    /// Tile width: `TILE_WIDTH` unless that many tiles would not fit.
     pub tile: f32,
     /// A Peek opened by a click takes the keyboard.
     pub focus: FocusHandle,
@@ -111,7 +118,7 @@ pub struct Peek {
 }
 
 impl Peek {
-    pub fn new(
+    pub(crate) fn new(
         shell: WeakEntity<Shell>,
         core: Entity<Core>,
         streams: Entity<Streams>,
@@ -123,19 +130,19 @@ impl Peek {
         // Light and dark switch while the panel is up.
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
-        cx.subscribe(&streams, |peek: &mut Peek, _, _: &NewFrame, cx| {
+        cx.subscribe(&streams, |peek: &mut Self, _, _: &NewFrame, cx| {
             if peek.shown {
                 cx.notify();
             }
         })
         .detach();
-        cx.subscribe(&phone_streams, |peek: &mut Peek, _, _: &PhoneFrame, cx| {
+        cx.subscribe(&phone_streams, |peek: &mut Self, _, _: &PhoneFrame, cx| {
             if peek.shown {
                 cx.notify();
             }
         })
         .detach();
-        Peek {
+        Self {
             shell,
             core,
             streams,
@@ -200,9 +207,9 @@ impl Peek {
             } else if let Some(pid) = phone_ids.get(index.saturating_sub(ids.len())).cloned() {
                 tell(&shell, cx, move |shell, cx| shell.select_phone(pid, cx));
             } else if index == displays_and_phones {
-                tell(&shell, cx, |shell, cx| shell.create_display(cx));
+                tell(&shell, cx, Shell::create_display);
             } else {
-                tell(&shell, cx, |shell, cx| shell.open_device_card(cx));
+                tell(&shell, cx, Shell::open_device_card);
             }
         };
         let displays = displays_and_phones;
@@ -214,7 +221,7 @@ impl Peek {
                     open(index, cx);
                 }
             }
-            "escape" => tell(&self.shell, cx, |shell, cx| shell.hide_peek(cx)),
+            "escape" => tell(&self.shell, cx, Shell::hide_peek),
             "n" if keys.modifiers.platform => open(displays, cx),
             digit if !keys.modifiers.modified() => match digit.parse::<usize>() {
                 Ok(n) if (1..=9).contains(&n) && n <= displays => open(n - 1, cx),
@@ -253,11 +260,12 @@ impl Peek {
                     cx.background_executor()
                         .timer(RESIZE + Duration::from_millis(40))
                         .await;
-                    let _ = peek.update(cx, |peek, cx| {
+                    peek.update(cx, |peek, cx| {
                         peek.leaving.retain(|(l, _)| *l != id);
                         peek.looks.remove(&id);
                         cx.notify();
-                    });
+                    })
+                    .ok();
                 })
                 .detach();
             }
@@ -268,20 +276,20 @@ impl Peek {
 
     /// Card size and display tile width for `displays` tiles, the phones
     /// (screen sizes) and the "+", no wider than `room`: tiles shrink down
-    /// to MIN_TILE to fit, and a phone's tile is as wide as its picture
+    /// to `MIN_TILE` to fit, and a phone's tile is as wide as its picture
     /// ([`ROW`]).
-    pub fn size(displays: usize, phones: &[(f64, f64)], room: f64) -> (f64, f64, f32) {
-        let tile = ROW.tile(displays, phones, room as f32);
+    pub(crate) fn size(displays: usize, phones: &[(f64, f64)], room: f64) -> (f64, f64, f32) {
+        let tile = ROW.tile(displays, phones, to_f32(room));
         let width = ROW.width(tile, displays, phones);
         let height = PADDING * 2. + thumb_height(tile) + LABEL_HEIGHT;
-        (width as f64, height as f64, tile)
+        (f64::from(width), f64::from(height), tile)
     }
 }
 
 /// Virtual Agent Displays in use first, then the ones waiting for review,
 /// then the Transit Display while a window waits there (ADR 0031). Physical
 /// User Displays never appear in Peek, so Peek never captures itself.
-pub fn ordered(core: &Core) -> Vec<DisplayId> {
+pub(crate) fn ordered(core: &Core) -> Vec<DisplayId> {
     let transit = core.displays.transit.display;
     let live =
         core.displays.list.iter().filter(|d| {
@@ -302,22 +310,26 @@ pub fn ordered(core: &Core) -> Vec<DisplayId> {
 
 /// A display's name on its tile and in the menu bar: its Display Label, or
 /// for the Transit Display "Transit (n)" with its window count.
-pub fn label(core: &Core, id: DisplayId) -> String {
+pub(crate) fn label(core: &Core, id: DisplayId) -> String {
     if core.displays.transit.display == Some(id) {
         crate::transit::label(core.displays.transit.count())
     } else {
-        core.displays.get(id).map(|d| d.label()).unwrap_or_default()
+        core.displays
+            .get(id)
+            .map(agent_screen_model::model::Display::label)
+            .unwrap_or_default()
     }
 }
 
-impl Render for Peek {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = theme::theme(window);
-        let ids = ordered(self.core.read(cx));
-        self.follow(&ids, cx);
-        let core = self.core.read(cx);
-        let streams = self.streams.read(cx);
-        let mut tiles: Vec<gpui::AnyElement> = Vec::new();
+impl Peek {
+    fn live_tiles(
+        &mut self,
+        ids: &[DisplayId],
+        core: &Core,
+        streams: &Streams,
+        theme: &Theme,
+    ) -> Vec<gpui::AnyElement> {
+        let mut tiles = Vec::new();
         for (index, id) in ids.iter().enumerate() {
             let Some(display) = core.displays.get(*id) else {
                 continue;
@@ -326,7 +338,7 @@ impl Render for Peek {
             // The agent waits for the user to leave an app, or in Auto for
             // a window or their hands: they may answer it now.
             let (status, waiting) =
-                super::status::with_waits(core, *id, Status::of(display, count, &theme));
+                super::status::with_waits(core, *id, Status::of(display, count, theme));
             let pointer = (!display.takeover && !display.is_ended())
                 .then_some(display.pointer)
                 .flatten();
@@ -346,7 +358,7 @@ impl Render for Peek {
                 label,
                 crate::mac::recording::is_recording(*id),
                 AccessLine::of(display, core.displays.access(*id)),
-                status,
+                &status,
                 waiting,
                 frame,
                 pointer,
@@ -355,7 +367,7 @@ impl Render for Peek {
                 self.focused == Some(index),
                 self.remind.as_ref().filter(|r| r.display == *id),
                 self.tile,
-                &theme,
+                theme,
                 &self.shell,
             );
             tiles.push(if self.entering.contains(id) {
@@ -364,6 +376,10 @@ impl Render for Peek {
                 built.into_any_element()
             });
         }
+        tiles
+    }
+
+    fn add_leaving_tiles(&self, tiles: &mut Vec<gpui::AnyElement>, theme: &Theme) {
         for (id, index) in &self.leaving {
             // As it last looked, deaf to clicks: its display is gone.
             let look = self.looks.get(id).cloned();
@@ -376,7 +392,7 @@ impl Render for Peek {
                     look.label,
                     false,
                     None,
-                    look.status,
+                    &look.status,
                     Wait::None,
                     look.frame,
                     None,
@@ -385,7 +401,7 @@ impl Render for Peek {
                     false,
                     None,
                     self.tile,
-                    &theme,
+                    theme,
                     &WeakEntity::new_invalid(),
                 )
                 .into_any_element(),
@@ -402,6 +418,10 @@ impl Render for Peek {
                 grow(("tile-out", *id), self.tile, false, ghost).into_any_element(),
             );
         }
+    }
+
+    fn pending_tiles(&self, theme: &Theme) -> Vec<gpui::AnyElement> {
+        let mut tiles = Vec::new();
         for index in 0..self.pending {
             let waiting = div().w(px(self.tile)).flex().flex_col().child(
                 div()
@@ -420,9 +440,30 @@ impl Render for Peek {
                             .child(t("Preparing…", "准备中…")),
                     ),
             );
-            tiles
-                .push(grow(("pending", index as u32), self.tile, true, waiting).into_any_element());
+            tiles.push(
+                grow(
+                    ("pending", u32::try_from(index).unwrap_or(u32::MAX)),
+                    self.tile,
+                    true,
+                    waiting,
+                )
+                .into_any_element(),
+            );
         }
+        tiles
+    }
+}
+
+impl Render for Peek {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme::theme(window);
+        let ids = ordered(self.core.read(cx));
+        self.follow(&ids, cx);
+        let core = self.core.read(cx);
+        let streams = self.streams.read(cx);
+        let mut tiles = self.live_tiles(&ids, core, streams, &theme);
+        self.add_leaving_tiles(&mut tiles, &theme);
+        tiles.extend(self.pending_tiles(&theme));
         // One tile per physical phone, as narrow as its picture (#378).
         let phones = core.phones.shown();
         let phone_streams = self.phone_streams.read(cx);
@@ -447,7 +488,7 @@ impl Render for Peek {
         let shell = self.shell.clone();
         let add_display_focused = self.focused == Some(ids.len() + phones.len());
         let add_device_focused = self.focused == Some(ids.len() + phones.len() + 1);
-        let [top, left, bottom, right] = MARGIN.map(|m| m as f32);
+        let [top, left, bottom, right] = MARGIN.map(to_f32);
         let card = div()
             .id("card")
             .absolute()
@@ -492,32 +533,29 @@ impl Render for Peek {
         let slid = self.slide.filter(|slide| {
             slide.started.elapsed() < RESIZE || (viewport - slide.to.1).abs() > 0.5
         });
-        let card = match slid {
-            Some(slide) => {
-                let t = (slide.started.elapsed().as_secs_f32() / RESIZE.as_secs_f32()).min(1.);
-                if t < 1. {
-                    window.request_animation_frame();
-                }
-                let t = gpui::ease_out_quint()(t);
-                let mix = |a: f32, b: f32| a + (b - a) * t;
-                let width = mix(slide.from.1, slide.to.1);
-                if self.shown {
-                    log_card(width);
-                }
-                card.left(px(left + mix(slide.from.0, slide.to.0)))
-                    .w(px(width))
+        let card = if let Some(slide) = slid {
+            let t = (slide.started.elapsed().as_secs_f32() / RESIZE.as_secs_f32()).min(1.);
+            if t < 1. {
+                window.request_animation_frame();
             }
-            None => {
-                if self.shown {
-                    log_card(viewport);
-                }
-                card.left(px(left)).right(px(right))
+            let t = gpui::ease_out_quint()(t);
+            let mix = |a: f32, b: f32| a + (b - a) * t;
+            let width = mix(slide.from.1, slide.to.1);
+            if self.shown {
+                log_card(width);
             }
+            card.left(px(left + mix(slide.from.0, slide.to.0)))
+                .w(px(width))
+        } else {
+            if self.shown {
+                log_card(viewport);
+            }
+            card.left(px(left)).right(px(right))
         };
         div()
             .id("peek")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|peek: &mut Peek, e: &KeyDownEvent, _, cx| peek.key(e, cx)))
+            .on_key_down(cx.listener(|peek: &mut Self, e: &KeyDownEvent, _, cx| peek.key(e, cx)))
             .role(Role::Group)
             .aria_label("Agent Screen")
             .size_full()

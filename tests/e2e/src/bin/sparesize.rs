@@ -7,24 +7,16 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, listening, probe, run, skip, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, check, json, listening, probe, run_e2e, skip, sleep_ms, with_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         if listening() {
             skip("the test instance is already running; this test needs an empty spare list");
         }
-        start_test_app(&[])?;
-        let result = test();
-        stop_test_app();
-        result
+        with_test_app(&[], test)
     })
 }
 

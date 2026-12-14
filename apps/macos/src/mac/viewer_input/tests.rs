@@ -3,8 +3,8 @@ use super::events::remote_point;
 use super::ime_bridge::caret_on_image;
 use super::private_tap::{PrivateTapGate, clear_menu_press_matching};
 use super::release::{
-    DroppedKey, ReleasePlan, apply_layout_plan, apply_show_plan, plan_release_after_takeover,
-    plan_release_mouse_matching,
+    DroppedKey, MenuClear, ReleasePlan, apply_layout_plan, apply_show_plan,
+    plan_release_after_takeover, plan_release_mouse_matching,
 };
 use super::{Down, PressedButton, State};
 use crate::mac::click_diagnostics as diagnostics;
@@ -33,6 +33,7 @@ mod click_diagnostics_tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "exact float equality in geometry test")]
     fn a_caret_on_the_display_lands_on_its_image() {
         // A 1280x900 display shown at half size, 20 pt in and 60 pt down.
         let display = Rect::new(4288.0, -2340.0, 1280.0, 900.0);
@@ -59,13 +60,13 @@ mod click_diagnostics_tests {
                     || display,
                     |b, g| metadata(point, b, g),
                 );
-            })
+            });
         });
         let global = mapped.unwrap();
         let modal = Rect::new(4680.0, -1981.0, 497.0, 182.0);
         let local = diagnostics::local_point(global, Some(modal));
-        assert!((global.0 - 5123.346875).abs() < 0.000001);
-        assert!((global.1 + 1831.565555555556).abs() < 0.000001);
+        assert!((global.0 - 5_123.346_875).abs() < 0.000_001);
+        assert!((global.1 + 1_831.565_555_555_556).abs() < 0.000_001);
         assert!(Rect::new(5090.0, -1844.0, 68.0, 26.0).contains(global));
         assert_eq!((local.0 + modal.x, local.1 + modal.y), global);
         assert_eq!(rows[0]["global"], json!([global.0, global.1]));
@@ -135,7 +136,7 @@ mod click_diagnostics_tests {
                     )
                     .is_some()
                 );
-            })
+            });
         });
         assert_eq!(queries.get(), 1);
         assert!(rows.is_empty());
@@ -365,7 +366,10 @@ mod held_release_tests {
         plan_release_mouse_matching(&mut s, true, Some(PressedButton::other(2)), &mut plan_mid);
         assert!(plan_mid.had_mouse);
         assert_eq!(plan_mid.notify, Some((10, false)));
-        assert_eq!(plan_mid.clear_menu, Some(Some(PressedButton::other(2))));
+        assert_eq!(
+            plan_mid.clear_menu,
+            Some(MenuClear::Only(PressedButton::other(2)))
+        );
         assert!(s.pressed.is_none());
     }
 

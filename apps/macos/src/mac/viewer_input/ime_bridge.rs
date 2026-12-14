@@ -5,7 +5,7 @@ use super::{
     CALLS, COMPOSED_KEYS, FLUSHING, GENERATION, HELD_MS, INJECTING, MARKED, REPLAYING, SCRIPT,
     SECURE_FOUND, SOURCE, STATE,
 };
-use super::{Down, Held, Script, State, Through, given_up, note_route};
+use super::{Down, Held, Script, State, Through, given_up, note_route, window_at};
 use crate::mac::input::Forwarder;
 use crate::mac::native::Native;
 use crate::mac::{cg, native};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// The user's input source, or the one a test stands in.
 pub(super) fn source_now() -> Source {
     SOURCE
-        .with(|s| s.get())
+        .with(Cell::get)
         .unwrap_or_else(crate::mac::ime::current_kind)
 }
 
@@ -42,7 +42,7 @@ pub(super) fn next_generation() -> u64 {
 
 /// The input method marked `text`, or None: it cancelled. A composition
 /// that starts belongs to the current generation.
-pub fn set_marked(text: Option<&str>) {
+pub(crate) fn set_marked(text: Option<&str>) {
     CALLS.with(|c| {
         if let Some(calls) = c.borrow_mut().as_mut() {
             calls.push(Call::Marked(text.unwrap_or_default().into()));
@@ -61,13 +61,13 @@ pub fn set_marked(text: Option<&str>) {
     });
 }
 
-pub fn marked() -> Option<String> {
+pub(crate) fn marked() -> Option<String> {
     MARKED.with(|m| m.borrow().as_ref().map(|(t, _)| t.clone()))
 }
 
 /// The input method made a call the Viewer can't follow, such as
 /// replacing text already sent.
-pub fn ignored() {
+pub(crate) fn ignored() {
     CALLS.with(|c| {
         if let Some(calls) = c.borrow_mut().as_mut() {
             calls.push(Call::Ignored);
@@ -80,7 +80,7 @@ pub fn ignored() {
 /// The input context discards its marked text too, and text from it that
 /// comes after is dropped.
 /// Keys held for a lookup go with it.
-pub fn drop_composition() {
+pub(crate) fn drop_composition() {
     drop_marked();
     clear_held();
 }
@@ -127,7 +127,7 @@ fn start_wait(s: &mut State) {
     s.wait += 1;
     let wait = s.wait;
     native::main_after(Duration::from_millis(viewer_keys::HOLD_MS), move || {
-        wait_ended(wait)
+        wait_ended(wait);
     });
 }
 
@@ -142,7 +142,7 @@ fn note_wait(since: Instant) {
 }
 
 /// How long held keys waited, in milliseconds, for tests.
-pub fn held_ms() -> Vec<f64> {
+pub(crate) fn held_ms() -> Vec<f64> {
     HELD_MS.with(|h| h.borrow().clone())
 }
 
@@ -173,7 +173,7 @@ fn wait_ended(wait: u64) {
 
 /// A lookup of the shown target's focus answered: held keys go on as it
 /// says, and a composition never reaches a password field.
-pub fn lookup_answered() {
+pub(crate) fn lookup_answered() {
     secure_found();
     if secrecy() != Secrecy::Unknown {
         STATE.with(|s| {
@@ -195,7 +195,7 @@ pub(super) fn flush_before_click(event: &NSEvent, mtm: MainThreadMarker) {
         };
         let ours = event
             .window(mtm)
-            .is_some_and(|w| &*w as *const NSWindow as usize == s.window);
+            .is_some_and(|w| &raw const *w as usize == s.window);
         ours && !s.held.is_empty()
     });
     if held {
@@ -296,7 +296,7 @@ fn replay(held: Held, mtm: MainThreadMarker) {
 
 /// Commit the input method's marked text as typed, as a native field does
 /// when the Viewer gives up the keyboard.
-pub fn commit_composition() {
+pub(crate) fn commit_composition() {
     if let Some(text) = take_for_commit() {
         send_text(&text);
     }
@@ -322,18 +322,18 @@ pub(super) fn take_for_commit() -> Option<String> {
 fn discard_in_input_context() {
     native::main_async(|| {
         let window = STATE.with(|s| s.try_borrow().map(|s| s.window).unwrap_or(0));
-        if window == 0 {
+        let Some(window) = window_at(window) else {
             return;
-        }
-        let window = unsafe { &*(window as *const NSWindow) };
+        };
         if let Some(context) = input_context(window) {
+            // SAFETY: `context` is the live NSTextInputContext of the Viewer's view; `discardMarkedText` takes no arguments and returns nothing.
             let _: () = unsafe { objc2::msg_send![context, discardMarkedText] };
         }
     });
 }
 
 /// How many focus lookups the shown display's Viewer asked for, for tests.
-pub fn inspections() -> Option<u64> {
+pub(crate) fn inspections() -> Option<u64> {
     STATE.with(|s| {
         s.try_borrow()
             .ok()?
@@ -345,13 +345,13 @@ pub fn inspections() -> Option<u64> {
 
 /// Whether the target of the display the Viewer shows has a password
 /// field focused, as last looked up, or secure input is on.
-pub fn secure() -> bool {
+pub(crate) fn secure() -> bool {
     secrecy() == Secrecy::Secure
 }
 
 /// Whether the shown target's focus is a password field, or unknown since
 /// it may have moved.
-pub fn secrecy() -> Secrecy {
+pub(crate) fn secrecy() -> Secrecy {
     STATE.with(|s| {
         s.try_borrow()
             .ok()
@@ -390,7 +390,7 @@ pub(super) fn routing_secrecy(forwarder: &Forwarder) -> Secrecy {
 /// A lookup found a password field focused in a target: a composition in
 /// the Viewer is dropped, never committed, so none of it reaches the field
 /// as text, and the keys that made it go to the field as keys.
-pub fn secure_found() {
+pub(crate) fn secure_found() {
     if marked().is_none() || !secure() {
         return;
     }
@@ -416,7 +416,7 @@ pub fn secure_found() {
 /// it, the key's outcome decides; otherwise, as for a candidate the user
 /// clicked, it goes to the target only if it ends a composition of the
 /// current generation.
-pub fn commit(text: &str) {
+pub(crate) fn commit(text: &str) {
     let in_key = CALLS.with(|c| {
         c.borrow_mut()
             .as_mut()
@@ -479,7 +479,7 @@ fn send_text(text: &str) {
 }
 
 /// A key through the input context, and what the target gets for it.
-pub(super) fn through_input_method(key: Through) {
+pub(super) fn through_input_method(key: &Through) {
     let code = key.event.keyCode();
     let characters = key
         .event
@@ -493,6 +493,8 @@ pub(super) fn through_input_method(key: Through) {
         Some(script) => run_script(&key.window, script, &characters),
         None => {
             if let Some(context) = input_context(&key.window) {
+                // SAFETY: `context` is the live NSTextInputContext of the Viewer's view;
+                // `handleEvent:` takes an `NSEvent` (retained by `key`) and returns BOOL.
                 let _: bool = unsafe { objc2::msg_send![context, handleEvent: &*key.event] };
             }
         }
@@ -579,7 +581,10 @@ fn watch_commands(window: &NSWindow) {
             return;
         }
         if let Some(Some(original)) = ORIGINAL.get() {
+            // SAFETY: `original` is the address of the view's own `doCommandBySelector:` implementation, which
+            // `watch_commands` stored from `set_implementation`, so it has the `Command` signature.
             let original: Command = unsafe { std::mem::transmute::<usize, Command>(*original) };
+            // SAFETY: AppKit called `noted` with the receiver, selector and argument of that very message, and `original` is its implementation.
             unsafe { original(this, cmd, selector) };
         }
     }
@@ -588,14 +593,16 @@ fn watch_commands(window: &NSWindow) {
         let method = view
             .class()
             .instance_method(objc2::sel!(doCommandBySelector:))?;
+        // SAFETY: `Imp` is the untyped form of an implementation pointer; `noted` has the `(id, SEL, SEL)` signature `doCommandBySelector:` expects.
         let ours: Imp = unsafe { std::mem::transmute::<Command, Imp>(noted) };
+        // SAFETY: the replacement has the method's signature (see above), and the old implementation is kept in `ORIGINAL` and called through.
         let original = unsafe { method.set_implementation(ours) };
         Some(original as usize)
     });
 }
 
 /// Tests: what the input method does, through the view's own
-/// NSTextInputClient methods.
+/// `NSTextInputClient` methods.
 fn run_script(window: &NSWindow, script: Script, characters: &str) {
     let result = match script {
         Script::Mark(text) => text_input(window, &text, false),
@@ -604,9 +611,12 @@ fn run_script(window: &NSWindow, script: Script, characters: &str) {
         Script::InsertCommand(text) => text_input(window, &text, true).map(|()| {
             let view = window.firstResponder();
             if let Some(view) = view {
-                let _: () = unsafe {
-                    objc2::msg_send![&*view, doCommandBySelector: objc2::sel!(insertNewline:)]
-                };
+                // SAFETY: `view` is the Viewer window's live first responder, retained for this call.
+                // `doCommandBySelector:` is NSResponder's NSTextInputClient method taking one SEL and returning void.
+                unsafe {
+                    let () =
+                        objc2::msg_send![&*view, doCommandBySelector: objc2::sel!(insertNewline:)];
+                }
             }
         }),
         Script::Nothing => Ok(()),
@@ -619,7 +629,7 @@ fn run_script(window: &NSWindow, script: Script, characters: &str) {
 /// The target's caret in the Viewer's window, in points from its top-left
 /// corner, as x, y, width, height: where the input method shows its
 /// candidates. The point last clicked when the target doesn't say.
-pub fn caret_in_window() -> Option<[f64; 4]> {
+pub(crate) fn caret_in_window() -> Option<[f64; 4]> {
     STATE.with(|s| {
         let s = s.try_borrow().ok()?;
         let (display, forwarder) = s.display.as_ref()?;
@@ -650,21 +660,22 @@ pub(super) fn caret_on_image(
 /// own text views do with modifier changes.
 pub(super) fn input_method_sees(window: &NSWindow, event: &NSEvent) {
     if let Some(context) = input_context(window) {
+        // SAFETY: `context` is the live NSTextInputContext of the Viewer's view; `handleEvent:` takes an `NSEvent` and returns BOOL.
         let _: bool = unsafe { objc2::msg_send![context, handleEvent: event] };
     }
 }
 
 /// Whether the Viewer's input context is AppKit's current one, for tests:
 /// the input method composes only through the current context.
-pub fn input_context_current() -> bool {
+pub(crate) fn input_context_current() -> bool {
     let window = STATE.with(|s| s.try_borrow().map(|s| s.window).unwrap_or(0));
-    if window == 0 {
+    let Some(window) = window_at(window) else {
         return false;
-    }
-    let window = unsafe { &*(window as *const NSWindow) };
+    };
     let Some(ours) = input_context(window) else {
         return false;
     };
+    // SAFETY: `currentInputContext` is a class method taking no arguments and returning an NSTextInputContext or nil.
     let current: *mut objc2::runtime::AnyObject =
         unsafe { objc2::msg_send![objc2::class!(NSTextInputContext), currentInputContext] };
     std::ptr::eq(current.cast_const(), ours)
@@ -673,6 +684,8 @@ pub fn input_context_current() -> bool {
 /// The input context of the Viewer's view, GPUI's.
 fn input_context(window: &NSWindow) -> Option<&objc2::runtime::AnyObject> {
     let view = window.firstResponder()?;
+    // SAFETY: `inputContext` takes no arguments and returns an NSTextInputContext or nil, on any NSView-like responder; a responder without it is not a view.
     let context: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![&*view, inputContext] };
+    // SAFETY: `context` is nil or an input context the view owns, valid while `window` (and so the view) is, which the returned lifetime ties to.
     unsafe { context.as_ref() }
 }

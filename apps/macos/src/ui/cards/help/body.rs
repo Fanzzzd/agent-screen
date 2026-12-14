@@ -167,7 +167,7 @@ impl HelpCard {
                             .on_click(move |_, _, cx| {
                                 tell(&give, cx, move |shell, cx| {
                                     shell.answer_window(id, Some(lifetime), request_id, true, cx);
-                                })
+                                });
                             }),
                     )
                     .child(
@@ -180,7 +180,7 @@ impl HelpCard {
                             .on_click(move |_, _, cx| {
                                 tell(&keep, cx, move |shell, cx| {
                                     shell.answer_window(id, Some(lifetime), request_id, false, cx);
-                                })
+                                });
                             }),
                     ),
             )
@@ -232,7 +232,7 @@ impl HelpCard {
                         .on_click(move |_, _, cx| {
                             tell(&give, cx, move |shell, cx| {
                                 shell.answer_control(id, true, cx);
-                            })
+                            });
                         }),
                     )
                     .child(
@@ -246,7 +246,7 @@ impl HelpCard {
                         .on_click(move |_, _, cx| {
                             tell(&keep, cx, move |shell, cx| {
                                 shell.answer_control(id, false, cx);
-                            })
+                            });
                         }),
                     ),
             )
@@ -331,7 +331,7 @@ impl HelpCard {
                     .tooltip_show_delay(HINT_DELAY)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
-                        tell(&open, cx, move |shell, cx| shell.card_open(id, cx))
+                        tell(&open, cx, move |shell, cx| shell.card_open(id, cx));
                     })
             })
             .child(
@@ -379,7 +379,7 @@ impl HelpCard {
                     )
                     .flex_1()
                     .on_click(move |_, _, cx| {
-                        tell(&take_over, cx, move |shell, cx| shell.open_for_help(id, cx))
+                        tell(&take_over, cx, move |shell, cx| shell.open_for_help(id, cx));
                     }),
                 )
             })
@@ -388,8 +388,8 @@ impl HelpCard {
                     .map(|b| if takeover { b.px(px(16.)) } else { b.flex_1() });
                 row.child(go.on_click(move |_, _, cx| {
                     tell(&go_on, cx, move |shell, cx| {
-                        let _ = shell.answer_help(id, request, Answer::Continue, cx);
-                    })
+                        shell.answer_help(id, request, Answer::Continue, cx).ok();
+                    });
                 }))
             })
             .when(!answers, |row| {
@@ -397,7 +397,7 @@ impl HelpCard {
                     card_button("help-later", t("Later", "稍后"), Tone::Plain, theme)
                         .px(px(16.))
                         .on_click(move |_, _, cx| {
-                            tell(&later, cx, move |shell, cx| shell.card_later(id, cx))
+                            tell(&later, cx, move |shell, cx| shell.card_later(id, cx));
                         }),
                 )
             })

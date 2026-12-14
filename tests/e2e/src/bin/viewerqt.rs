@@ -3,7 +3,7 @@
 //! through the Viewer and got the chat under the list, with 0.1.32 too:
 //! the list closed before the click arrived. A Swift stand-in passed while
 //! WeCom failed, so this one is Qt: tools/qtlist.py, a search box run by
-//! PySide6 (`qt_list_app`), with its results in each kind of window a Qt
+//! `PySide6` (`qt_list_app`), with its results in each kind of window a Qt
 //! app opens them in: Qt's own pop-up, a borderless window that takes the
 //! keys and closes when it loses key, as WeCom's does, and one that never
 //! takes the keys and closes when its app loses active.
@@ -18,19 +18,19 @@
 //!   makes the list's app lose active;
 //! - the user clicks a result while the Viewer is already in front.
 //!
-//!     AGENTSCREEN_INSTANCE=e2e cargo e2e viewerqt
+//!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e viewerqt
 //!
 //! Makes 2 displays: the stage and the list's. A sign on your screen counts
 //! down from 3 and says when you have the machine back. The first run
-//! downloads PySide6 into target/e2e/qtenv. The list's app comes to the
+//! downloads `PySide6` into target/e2e/qtenv. The list's app comes to the
 //! front for a moment in each kind's run; your app is in front again when
 //! the run ends.
 
 use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
-    Control, Rect, allow_on_your_screen, check, hid, instance, json, kill_ours, let_continue,
-    on_screen, open_user_stage, our_binary, out, qt_list_app, run, sh_lenient, sign_step, skip,
+    Control, Rect, allow_on_your_screen, check, e2e_println, hid, json, kill_ours, let_continue,
+    on_screen, open_user_stage, our_binary, out, qt_list_app, run_e2e, sh_lenient, sign_step, skip,
     sleep_ms, start_test_app, stop_test_app, window_titled, windows_of,
 };
 use anyhow::{Context, Result};
@@ -39,11 +39,7 @@ use serde_json::Value;
 const KEY: &str = "viewerqt";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let Some(app) = qt_list_app()? else {
             skip("no PySide6 for the Qt list; see the line above");
         };
@@ -168,7 +164,7 @@ impl List {
 
     /// An agent's call. Right after a real click the user still holds the
     /// display for a moment: Let Continue hands it back.
-    fn agent(&self, method: &str, params: Value) -> Result<Value> {
+    fn agent(&self, method: &str, params: &Value) -> Result<Value> {
         let mut tries = 0;
         loop {
             match self.control.call(method, params.clone()) {
@@ -195,13 +191,13 @@ impl List {
         let search = self.on_display(Self::center(&self.state()["search"]))?;
         self.agent(
             "click",
-            json!({ "sessionKey": KEY, "displayId": self.id, "x": search.0, "y": search.1 }),
+            &json!({ "sessionKey": KEY, "displayId": self.id, "x": search.0, "y": search.1 }),
         )?;
         sleep_ms(300);
         // What an earlier case left in the box goes.
         self.agent(
             "key",
-            json!({ "sessionKey": KEY, "displayId": self.id, "keys": "cmd+a" }),
+            &json!({ "sessionKey": KEY, "displayId": self.id, "keys": "cmd+a" }),
         )?;
         // A list in a window of its own gets it in two calls, as an agent
         // often types: the results open on the first, and the second goes
@@ -215,7 +211,7 @@ impl List {
         for &text in calls {
             self.agent(
                 "type",
-                json!({ "sessionKey": KEY, "displayId": self.id, "text": text }),
+                &json!({ "sessionKey": KEY, "displayId": self.id, "text": text }),
             )?;
             sleep_ms(300);
         }
@@ -245,7 +241,7 @@ impl List {
 /// `bundle`'s app in front, then `settle` ms for it to draw. `open` takes
 /// `target`, a bundle path or `-b` and the id.
 fn bring_to_front(target: &[&str], bundle: &str, settle: u64) {
-    let _ = Command::new("/usr/bin/open").args(target).status();
+    Command::new("/usr/bin/open").args(target).status().ok();
     for _ in 0..20 {
         if frontmost("bundleid") == bundle {
             break;
@@ -290,7 +286,7 @@ fn test(app: &std::path::Path) -> Result<()> {
         size,
         state: out().join("qtlist.json"),
         log: out().join("qtlist.log"),
-        pid: Default::default(),
+        pid: std::cell::Cell::default(),
     };
     for mode in ["completer", "keyed", "frameless"] {
         list.mode = mode;
@@ -311,12 +307,12 @@ fn test(app: &std::path::Path) -> Result<()> {
 /// Every case with the results in a `mode` window (tools/qtlist.py).
 fn cases(list: &List, app: &std::path::Path) -> Result<()> {
     let (id, mode, log) = (list.id, list.mode, &list.log);
-    let _ = std::fs::remove_file(&list.state);
-    let _ = std::fs::remove_file(log);
+    std::fs::remove_file(&list.state).ok();
+    std::fs::remove_file(log).ok();
     let label = |what: &str| format!("{mode}: {what}");
     let launched = list.agent(
         "launchApp",
-        json!({
+        &json!({
             "sessionKey": KEY,
             "displayId": id,
             "app": app.to_str(),
@@ -327,8 +323,9 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
             },
         }),
     )?;
-    println!("{mode}: launchApp: {launched}");
-    list.pid.set(launched["pid"].as_u64().unwrap_or(0) as u32);
+    e2e_println!("{mode}: launchApp: {launched}");
+    list.pid
+        .set(u32::try_from(launched["pid"].as_u64().unwrap_or(0)).unwrap_or(0));
     // Qt takes a few seconds to start the first time.
     let started = list.wait(150, |s| s["rows"].as_array().is_some_and(|r| !r.is_empty()));
     check(
@@ -349,7 +346,7 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
         mark(list, "agent-pick");
         list.agent(
             "click",
-            json!({ "sessionKey": KEY, "displayId": id, "x": at.0, "y": at.1 }),
+            &json!({ "sessionKey": KEY, "displayId": id, "x": at.0, "y": at.1 }),
         )?;
         let got = wait_pick(list);
         check(
@@ -371,6 +368,40 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
         format!("before {}, after {}", opened["open"], shown),
     );
 
+    check_pick_with_other_app_in_front(list)?;
+
+    // 4. The user clicks a result while the Viewer is in front. The last
+    // click took the display over; Let Continue hands it back.
+    let_continue(&list.control, id)?;
+    let opened = list.open()?;
+    if shows(
+        &label("the results with the Viewer in front"),
+        list,
+        &opened,
+    ) {
+        let at = list.item2_in_viewer(&opened)?;
+        mark(list, "pick-with-viewer-in-front");
+        hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
+        let got = wait_pick(list);
+        check(
+            &label(
+                "with the Viewer in front, a real click on a Qt result picks it, not the row under it",
+            ),
+            got["got"] == "item2" && is_fresh_pick(list),
+            got["got"].to_string(),
+        );
+    }
+
+    e2e_println!(
+        "{mode}: the Qt list's log:\n{}",
+        std::fs::read_to_string(log).unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
+    let mode = list.mode;
+    let label = |what: &str| format!("{mode}: {what}");
     // 3. The user clicks a result while another app is in front, and the
     // agent opened the results meanwhile, as it did in WeCom. Either the
     // user's own app is in front, or the list's app made itself the front
@@ -437,33 +468,6 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
             key.to_string(),
         );
     }
-
-    // 4. The user clicks a result while the Viewer is in front. The last
-    // click took the display over; Let Continue hands it back.
-    let_continue(&list.control, id)?;
-    let opened = list.open()?;
-    if shows(
-        &label("the results with the Viewer in front"),
-        list,
-        &opened,
-    ) {
-        let at = list.item2_in_viewer(&opened)?;
-        mark(list, "pick-with-viewer-in-front");
-        hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
-        let got = wait_pick(list);
-        check(
-            &label(
-                "with the Viewer in front, a real click on a Qt result picks it, not the row under it",
-            ),
-            got["got"] == "item2" && is_fresh_pick(list),
-            got["got"].to_string(),
-        );
-    }
-
-    println!(
-        "{mode}: the Qt list's log:\n{}",
-        std::fs::read_to_string(log).unwrap_or_default()
-    );
     Ok(())
 }
 
@@ -494,10 +498,11 @@ fn wait_pick(list: &List) -> Value {
 
 /// A line in the Qt list's log that the next case starts here.
 fn mark(list: &List, case: &str) {
-    let _ = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .append(true)
         .open(&list.log)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, format!("--- {case}\n").as_bytes()));
+        .and_then(|mut f| std::io::Write::write_all(&mut f, format!("--- {case}\n").as_bytes()))
+        .ok();
 }
 
 /// Whether the log shows a pick of item2 after the last case mark, with no

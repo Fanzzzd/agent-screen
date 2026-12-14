@@ -1,5 +1,5 @@
 //! A new display that lands on the user's screen goes at once, and the
-//! next create_display makes none (#220).
+//! next `create_display` makes none (#220).
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e mirrorsafe
 //!
@@ -11,43 +11,18 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, instance, json, listening, run, sh, skip, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, check, json, listening, online_display_bounds as online, run_e2e_only, skip, sleep_ms,
+    with_test_app,
 };
 use anyhow::Result;
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e_only(|| {
         if listening() {
             skip("the e2e instance is already running; this test needs its own startup settings");
         }
-        start_test_app(&[("AGENTSCREEN_TEST_LANDED_ON_USER", "1")])?;
-        let result = test();
-        stop_test_app();
-        result
+        with_test_app(&[("AGENTSCREEN_TEST_LANDED_ON_USER", "1")], test)
     })
-}
-
-/// Include other instances and the closet: none of their frames may change.
-fn online() -> Result<Vec<String>> {
-    let text = sh(
-        "/usr/bin/swift",
-        &[
-            "-e",
-            "import CoreGraphics
-var ids = [CGDirectDisplayID](repeating: 0, count: 64); var n: UInt32 = 0
-CGGetOnlineDisplayList(64, &ids, &n)
-for d in ids.prefix(Int(n)) { let b = CGDisplayBounds(d)
-print(d, b.origin.x, b.origin.y, b.width, b.height) }",
-        ],
-    )?;
-    let mut lines: Vec<_> = text.lines().map(str::to_string).collect();
-    lines.sort();
-    Ok(lines)
 }
 
 fn display_log() -> String {

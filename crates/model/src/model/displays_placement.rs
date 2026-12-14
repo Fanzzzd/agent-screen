@@ -38,7 +38,7 @@ impl<H> Displays<H> {
     }
 
     /// Move a window's record from display `from` to display `to`, both
-    /// live displays of one session, as place_window moves it between them.
+    /// live displays of one session, as `place_window` moves it between them.
     /// The record keeps its origin, Disposition and home, so a Handover
     /// stays a Handover and still goes home. A window `from` never recorded
     /// becomes `to`'s as launched when `from`'s session started its app,
@@ -155,7 +155,7 @@ impl<H> Displays<H> {
     }
 
     /// Of an app's windows on the session's other displays, in the order
-    /// found, the first place_window may move onto display `to`: not one
+    /// found, the first `place_window` may move onto display `to`: not one
     /// the user took back or made, nor one on a display the user is
     /// operating. None when every one is refused.
     pub fn first_movable(

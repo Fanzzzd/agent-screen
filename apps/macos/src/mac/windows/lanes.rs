@@ -4,6 +4,7 @@ use super::{all, confirmed_on_user_display, place_if, recover_if, space_eligible
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::placement::{RaiseStep, raise_step};
+use agent_screen_model::sync::LockExt as _;
 
 /// What Agent Screen knows of windows the user took back, and a lane per
 /// window for the OS calls that move it. A move for the agent, a frame
@@ -13,7 +14,7 @@ use agent_screen_model::placement::{RaiseStep, raise_step};
 /// state, never across an OS call: the main thread reads it, and windows
 /// never wait for each other.
 #[derive(Default)]
-pub struct Lanes {
+pub(crate) struct Lanes {
     state: std::sync::Mutex<Returns>,
     lanes: std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<std::sync::Mutex<()>>>>,
 }
@@ -28,23 +29,17 @@ struct Returns {
 
 impl Lanes {
     fn state(&self) -> std::sync::MutexGuard<'_, Returns> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.locked()
     }
 
     /// Run `f` in the window's lane, after the window's earlier OS calls.
     fn in_lane<T>(&self, window: u32, f: impl FnOnce() -> T) -> T {
-        let lane = self
-            .lanes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(window)
-            .or_default()
-            .clone();
-        let held = lane.lock().unwrap_or_else(|e| e.into_inner());
+        let lane = self.lanes.locked().entry(window).or_default().clone();
+        let held = lane.locked();
         let out = f();
         drop(held);
         // Nobody else waits on it: let it go.
-        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lanes = self.lanes.locked();
         if lanes
             .get(&window)
             .is_some_and(|l| std::sync::Arc::strong_count(l) == 2)
@@ -59,13 +54,7 @@ impl Lanes {
     /// live location and commit `keep_reopened_with_user` atomically without
     /// ever blocking or deadlocking (#413).
     fn try_in_lane<T>(&self, window: u32, f: impl FnOnce() -> T) -> Option<T> {
-        let lane = self
-            .lanes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(window)
-            .or_default()
-            .clone();
+        let lane = self.lanes.locked().entry(window).or_default().clone();
         let held = match lane.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -73,7 +62,7 @@ impl Lanes {
         };
         let out = f();
         drop(held);
-        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lanes = self.lanes.locked();
         if lanes
             .get(&window)
             .is_some_and(|l| std::sync::Arc::strong_count(l) == 2)
@@ -85,17 +74,17 @@ impl Lanes {
 
     /// Whether the user took the window back and nobody handed it over
     /// since. Never waits for an OS call.
-    pub fn taken_back(&self, window: u32) -> bool {
+    pub(crate) fn taken_back(&self, window: u32) -> bool {
         self.state().returned.contains(&window)
     }
 
     /// How many times a window went home so far. Never waits for an OS call.
-    pub fn times_returned(&self, window: u32) -> u64 {
+    pub(crate) fn times_returned(&self, window: u32) -> u64 {
         self.state().count.get(&window).copied().unwrap_or(0)
     }
 
     /// Move for the agent, unless the user took the window back.
-    pub fn agent_move<T>(
+    pub(crate) fn agent_move<T>(
         &self,
         window: u32,
         f: impl FnOnce() -> Result<T, String>,
@@ -111,7 +100,7 @@ impl Lanes {
     /// Mark the window as the user's, then send it home with `home`. A
     /// window `home` couldn't move off the display is the agent's to move
     /// again.
-    pub fn home(&self, window: u32, home: impl FnOnce() -> bool) -> bool {
+    pub(crate) fn home(&self, window: u32, home: impl FnOnce() -> bool) -> bool {
         self.in_lane(window, || {
             let was_returned = {
                 let mut state = self.state();
@@ -129,7 +118,7 @@ impl Lanes {
     /// Run `f`, for a hand-over or a frame write decided when the window had
     /// gone home `seen` times, unless it went home again since. With
     /// `handed_over`, the window is the agent's to move from now on.
-    pub fn unless_returned_since<T>(
+    pub(crate) fn unless_returned_since<T>(
         &self,
         window: u32,
         seen: u64,
@@ -149,11 +138,11 @@ impl Lanes {
     }
 }
 
-static LANES: std::sync::LazyLock<super::Lanes> = std::sync::LazyLock::new(Lanes::default);
+static LANES: std::sync::LazyLock<Lanes> = std::sync::LazyLock::new(Lanes::default);
 
 /// Move a window onto a display for the agent, unless the user took it
 /// back. Blocking.
-pub fn place_for_agent(
+pub(crate) fn place_for_agent(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
@@ -164,7 +153,7 @@ pub fn place_for_agent(
 /// Move a window onto a display for the agent inside the per-window move lane,
 /// aborting before any native move if `still_valid()` turns false (e.g. the
 /// display ended or was replaced). Blocking.
-pub fn place_for_agent_if(
+pub(crate) fn place_for_agent_if(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
@@ -184,7 +173,7 @@ pub fn place_for_agent_if(
 /// before `AXSize` after the window has already left `from`), then checks
 /// `still_valid()` right after the blocking source lookup and before the
 /// native write.
-pub fn place_from_review_if(
+pub(crate) fn place_from_review_if(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
@@ -208,7 +197,7 @@ pub fn place_from_review_if(
 /// first and `still_valid()` right after (atomically in the lane before the
 /// native write), and clears `LANES.returned` once the move lands so settling
 /// retries succeed.
-pub fn place_stranded_on_review_if(
+pub(crate) fn place_stranded_on_review_if(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
@@ -234,7 +223,7 @@ pub fn place_stranded_on_review_if(
 /// displays changed (#291), decided when it had gone home `seen` times,
 /// unless it went home since: a Take Back, in the same lane, always wins.
 /// Blocking.
-pub fn put_back_unless_returned(
+pub(crate) fn put_back_unless_returned(
     target: WindowTarget,
     bounds: Rect,
     seen: u64,
@@ -245,7 +234,7 @@ pub fn put_back_unless_returned(
 /// `put_back_unless_returned`, aborting inside the move lane before any AX
 /// lookup, App Turn wait, or native write if `still_valid()` turns false
 /// (#413). Blocking.
-pub fn put_back_unless_returned_if(
+pub(crate) fn put_back_unless_returned_if(
     target: WindowTarget,
     bounds: Rect,
     seen: u64,
@@ -267,26 +256,26 @@ pub fn put_back_unless_returned_if(
 /// Run `f` serialized on `window`'s per-window move lane so background frame
 /// writes (such as repark shifts) never race Take Back or `keep_reopened_with_user`
 /// commits (#413). Blocking.
-pub fn in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> T {
+pub(crate) fn in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> T {
     LANES.in_lane(window, f)
 }
 
 /// Non-blocking per-window lane guard for main-thread ownership commits:
 /// returns `None` if a background move currently holds `window`'s lane (#413).
-pub fn try_in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn try_in_window_lane<T>(window: u32, f: impl FnOnce() -> T) -> Option<T> {
     LANES.try_in_lane(window, f)
 }
 
 /// Whether `window` (belonging to `expected_pid`) is still off `expected_space`
 /// according to a fresh SkyLight Space snapshot (#413). Blocking.
-pub fn still_stray_on_space(
+pub(crate) fn still_stray_on_space(
     window: u32,
     expected_pid: i32,
     display_uuid: &str,
     expected_space: u64,
 ) -> bool {
     use agent_screen_model::spaces::{self, Candidate};
-    if !cg::listed(window).is_some_and(|w| w.pid == expected_pid) {
+    if cg::listed(window).is_none_or(|w| w.pid != expected_pid) {
         return false;
     }
     let Some(displays) = cg::display_spaces() else {
@@ -312,7 +301,7 @@ pub fn still_stray_on_space(
 /// the window is positively confirmed on-screen on a physical User Display (and
 /// off `from_display` and every Agent Display) AND `still_ours()` holds right
 /// after (#413). Blocking.
-pub fn return_reopened_if(
+pub(crate) fn return_reopened_if(
     target: WindowTarget,
     from_display: DisplayId,
     still_ours: impl Fn() -> bool,
@@ -325,7 +314,9 @@ pub fn return_reopened_if(
             return confirmed_on_user_display(target) && still_ours();
         }
         let main = cg::display_bounds(cg::main_display());
-        let _ = ax::move_into_if(target, main, &still_ours);
+        if let Err(error) = ax::move_into_if(target, main, &still_ours) {
+            log::debug!("return reopened: move to main display: {error:?}");
+        }
         !physically_on_display(from_display, target)
             && confirmed_on_user_display(target)
             && still_ours()
@@ -335,7 +326,7 @@ pub fn return_reopened_if(
 /// Outcome of attempting to move a stray window back to its display's Space
 /// inside the per-window move lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpaceMove {
+pub(crate) enum SpaceMove {
     /// Submitted to SkyLight.
     Moved,
     /// Skipped because Take Back, Takeover, display end, or a Space switch
@@ -354,7 +345,7 @@ pub enum SpaceMove {
     clippy::too_many_arguments,
     reason = "lane window move threads window, target space, cancellation predicate, and restore state"
 )]
-pub fn move_to_space_unless_returned_if(
+pub(crate) fn move_to_space_unless_returned_if(
     window: u32,
     expected_display: DisplayId,
     expected_pid: i32,
@@ -371,7 +362,7 @@ pub fn move_to_space_unless_returned_if(
     match LANES.unless_returned_since(window, seen, false, || {
         if !still_valid()
             || space_eligible_owner(window) != Some((expected_display, expected_pid))
-            || !cg::listed(window).is_some_and(|w| w.pid == expected_pid)
+            || cg::listed(window).is_none_or(|w| w.pid != expected_pid)
         {
             return Ok(SpaceMove::Skipped);
         }
@@ -415,13 +406,13 @@ pub fn move_to_space_unless_returned_if(
 /// Mark a window as the user's, after any move for the agent in flight,
 /// then send it home with `home`, before any later one. `home` says whether
 /// the window left the display, and so does this. Blocking.
-pub fn return_home(window: u32, home: impl FnOnce() -> bool) -> bool {
+pub(crate) fn return_home(window: u32, home: impl FnOnce() -> bool) -> bool {
     LANES.home(window, home)
 }
 
 /// How many times a window went home so far: read on the main thread when
 /// a move or frame write is decided. Doesn't wait for any OS call.
-pub fn times_returned(window: u32) -> u64 {
+pub(crate) fn times_returned(window: u32) -> u64 {
     LANES.times_returned(window)
 }
 
@@ -431,7 +422,7 @@ pub fn times_returned(window: u32) -> u64 {
 /// it is taken back or Kept, or once `still_valid()` turns false. A
 /// recovery that leaves it off the display, or whose display ended
 /// meanwhile, is undone. Blocking.
-pub fn recover_own_if(
+pub(crate) fn recover_own_if(
     target: WindowTarget,
     display: DisplayId,
     seen: u64,
@@ -468,13 +459,13 @@ pub fn recover_own_if(
 /// Both are published synchronously before any move home starts, so a
 /// background frame write decided earlier, such as a repark shift, checks
 /// this right before every AX write (#413). Never waits for an OS call.
-pub fn is_users(window: u32) -> bool {
+pub(crate) fn is_users(window: u32) -> bool {
     LANES.taken_back(window) || crate::autonomy::is_kept_now(window)
 }
 
-/// place_handed_over_if's error when a recovery's window came onto the
+/// `place_handed_over_if`'s error when a recovery's window came onto the
 /// user's screen since it was chosen: it needs the user's consent now.
-pub const NOW_ON_SCREEN: &str = "the window came onto the user's screen meanwhile";
+pub(crate) const NOW_ON_SCREEN: &str = "the window came onto the user's screen meanwhile";
 
 /// Move a window handed over onto a display, unless it went home again
 /// since the hand-over was decided (`seen` from `times_returned`) or
@@ -482,7 +473,7 @@ pub const NOW_ON_SCREEN: &str = "the window came onto the user's screen meanwhil
 /// With `require_off_screen`, a recovery's, a window now on the user's
 /// screen stays there (`NOW_ON_SCREEN`). What the recovery of an off-screen
 /// window changed, kept for its way home. Blocking.
-pub fn place_handed_over_if(
+pub(crate) fn place_handed_over_if(
     target: WindowTarget,
     display: DisplayId,
     screen_name: Option<&str>,
@@ -538,7 +529,7 @@ pub fn place_handed_over_if(
 
 /// Write a window's frame for the agent, unless it went home since `seen`.
 /// Blocking.
-pub fn write_frame_unless_returned<T>(
+pub(crate) fn write_frame_unless_returned<T>(
     window: u32,
     seen: u64,
     write: impl FnOnce() -> Result<T, String>,
@@ -547,7 +538,7 @@ pub fn write_frame_unless_returned<T>(
 }
 
 /// Raise a window the agent placed above its app's other windows on Agent
-/// Display `display` (#342), with AXRaise, which orders it front and
+/// Display `display` (#342), with `AXRaise`, which orders it front and
 /// activates nothing (ADR 0022). In the window's lane, after any Take Back
 /// in flight, and not once it went home since `seen` (`times_returned`).
 /// The AX element is found first, as that may wait on the app; each raise
@@ -556,7 +547,7 @@ pub fn write_frame_unless_returned<T>(
 /// `Raise`: never for a window off the display, one whose app is the
 /// user's front app or a front app that can't be read. The step it ended
 /// at: `Front` once it is in front of its app's windows there. Blocking.
-pub fn raise_on_display_if(
+pub(crate) fn raise_on_display_if(
     target: WindowTarget,
     display: DisplayId,
     seen: u64,

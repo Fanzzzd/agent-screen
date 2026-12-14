@@ -1,16 +1,20 @@
-//! Which spare displays to reuse, keep or retire so WindowServer unit numbers
+//! Which spare displays to reuse, keep or retire so `WindowServer` unit numbers
 //! stay contiguous from the bottom up.
 //!
-//! WindowServer assigns a new `CGVirtualDisplay` the unit number
+//! `WindowServer` assigns a new `CGVirtualDisplay` the unit number
 //! `base + active_virtual_count` rather than filling a gap below an online
 //! virtual display. Releasing a spare with unit 8 while unit 9 stays online
 //! makes every later display creation collide with unit 9 ("unit twin"),
-//! forcing a throwaway filler display and extra WindowServer reconfigurations.
+//! forcing a throwaway filler display and extra `WindowServer` reconfigurations.
 
 use crate::model::Rect;
 
 /// Facts about one spare display, gathered on the caller's side.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts gathered about one spare display"
+)]
 pub struct SpareInfo {
     pub size: (f64, f64),
     pub unit: Option<u32>,
@@ -111,7 +115,7 @@ pub fn retire_instead(
 /// back to the user's screen.
 ///
 /// - Any spare that still holds an unrecorded/stray window (`has_windows`)
-///   releases so WindowServer moves the stuck window onto the user's screen
+///   releases so `WindowServer` moves the stuck window onto the user's screen
 ///   instead of hiding it on an invisible spare forever.
 /// - `physically_covered` spares (covered by another live display's recorded
 ///   window) stay in the pool rather than releasing onto the user's screen or
@@ -227,34 +231,35 @@ mod tests {
     const DEFAULT: (f64, f64) = (1280.0, 800.0);
     const WIDE: (f64, f64) = (1728.0, 1117.0);
 
+    fn spare(unit: u32, expired: bool) -> SpareInfo {
+        SpareInfo {
+            size: DEFAULT,
+            unit: Some(unit),
+            expired,
+            has_windows: false,
+            physically_covered: false,
+            frozen: false,
+        }
+    }
+
+    fn wide(mut s: SpareInfo) -> SpareInfo {
+        s.size = WIDE;
+        s
+    }
+
+    fn windowed(mut s: SpareInfo) -> SpareInfo {
+        s.has_windows = true;
+        s
+    }
+
+    fn frozen(mut s: SpareInfo) -> SpareInfo {
+        s.frozen = true;
+        s
+    }
+
     #[test]
     fn pick_spare_prefers_matching_size_with_lowest_unit_then_lowest_unit_to_resize() {
-        let spares = [
-            SpareInfo {
-                size: DEFAULT,
-                unit: Some(9),
-                expired: false,
-                has_windows: false,
-                physically_covered: false,
-                frozen: false,
-            },
-            SpareInfo {
-                size: DEFAULT,
-                unit: Some(8),
-                expired: false,
-                has_windows: false,
-                physically_covered: false,
-                frozen: false,
-            },
-            SpareInfo {
-                size: WIDE,
-                unit: Some(7),
-                expired: false,
-                has_windows: false,
-                physically_covered: false,
-                frozen: false,
-            },
-        ];
+        let spares = [spare(9, false), spare(8, false), wide(spare(7, false))];
         assert_eq!(pick_spare(&spares, DEFAULT), Some(1));
         assert_eq!(pick_spare(&spares, WIDE), Some(2));
         assert_eq!(pick_spare(&spares, (1024.0, 768.0)), Some(2));
@@ -265,47 +270,13 @@ mod tests {
         // Reproduction of displays.log unit-twin chain: spares at unit 8 and
         // unit 9 both aged past SPARE_LIFE while READY = 1; keeping unit 9 and
         // releasing unit 8 made every later create collide with unit 9.
-        let spares = [
-            SpareInfo {
-                size: DEFAULT,
-                unit: Some(8),
-                expired: true,
-                has_windows: false,
-                physically_covered: false,
-                frozen: false,
-            },
-            SpareInfo {
-                size: DEFAULT,
-                unit: Some(9),
-                expired: true,
-                has_windows: false,
-                physically_covered: false,
-                frozen: false,
-            },
-        ];
+        let spares = [spare(8, true), spare(9, true)];
         assert_eq!(keep_spares(&spares, true, 1, &[]), vec![true, false]);
 
         // Even when cold (warm = false), an expired spare at unit 8 stays
         // while a live display at unit 9 is online, whereas unit 10 above it
         // releases.
-        let spares_around_live = [
-            SpareInfo {
-                size: DEFAULT,
-                unit: Some(8),
-                expired: true,
-                has_windows: false,
-                physically_covered: false,
-                frozen: false,
-            },
-            SpareInfo {
-                size: DEFAULT,
-                unit: Some(10),
-                expired: true,
-                has_windows: false,
-                physically_covered: false,
-                frozen: false,
-            },
-        ];
+        let spares_around_live = [spare(8, true), spare(10, true)];
         assert_eq!(
             keep_spares(&spares_around_live, false, 3, &[9]),
             vec![true, false]
@@ -314,24 +285,7 @@ mod tests {
 
     #[test]
     fn spares_holding_stray_windows_are_never_reused_and_release_if_stuck() {
-        let spares = [
-            SpareInfo {
-                size: DEFAULT,
-                unit: Some(7),
-                expired: false,
-                has_windows: true,
-                physically_covered: false,
-                frozen: false,
-            },
-            SpareInfo {
-                size: WIDE,
-                unit: Some(9),
-                expired: false,
-                has_windows: false,
-                physically_covered: false,
-                frozen: false,
-            },
-        ];
+        let spares = [windowed(spare(7, false)), wide(spare(9, false))];
         // Unit 7 matches DEFAULT and has the lower unit, yet holds a window:
         // pick_spare skips it and chooses unit 9 instead; when all spares hold
         // windows, pick_spare returns None so no session inherits the window.
@@ -348,23 +302,7 @@ mod tests {
     fn frozen_and_free() -> [SpareInfo; 2] {
         // Unit 7 is frozen on the old side after a change of side; unit 9
         // is free on the new side.
-        let frozen = SpareInfo {
-            size: DEFAULT,
-            unit: Some(7),
-            expired: true,
-            has_windows: false,
-            physically_covered: false,
-            frozen: true,
-        };
-        let free = SpareInfo {
-            size: WIDE,
-            unit: Some(9),
-            expired: true,
-            has_windows: false,
-            physically_covered: false,
-            frozen: false,
-        };
-        [frozen, free]
+        [frozen(spare(7, true)), wide(spare(9, true))]
     }
 
     #[test]
@@ -377,12 +315,9 @@ mod tests {
         assert_eq!(keep_spares(&spares, false, 3, &[]), vec![true, false]);
         assert_eq!(keep_spares(&spares[..1], false, 0, &[]), vec![true]);
         // A stray window that tidy couldn't move doesn't release it either.
-        let windowed = SpareInfo {
-            has_windows: true,
-            ..spares[0]
-        };
-        assert_eq!(keep_spares(&[windowed], false, 0, &[]), vec![true]);
-        assert_eq!(pick_spare(&[windowed], DEFAULT), None);
+        let stuck = windowed(spares[0]);
+        assert_eq!(keep_spares(&[stuck], false, 0, &[]), vec![true]);
+        assert_eq!(pick_spare(&[stuck], DEFAULT), None);
         // Never retired in favor of an ending display either.
         assert_eq!(retire_instead(&spares[..1], 0, Some(3)), None);
     }
@@ -398,19 +333,7 @@ mod tests {
         assert_eq!(keep_spares(&spares, true, 3, &[]), vec![true, true]);
         // The pool is not full with only the frozen spare in it.
         assert_eq!(retire_instead(&spares[..1], 1, Some(3)), None);
-        let full = [spares[0], spares[1]];
-        assert_eq!(retire_instead(&full, 1, Some(3)), Some(1));
-    }
-
-    fn spare(unit: u32, expired: bool) -> SpareInfo {
-        SpareInfo {
-            size: DEFAULT,
-            unit: Some(unit),
-            expired,
-            has_windows: false,
-            physically_covered: false,
-            frozen: false,
-        }
+        assert_eq!(retire_instead(&spares, 1, Some(3)), Some(1));
     }
 
     #[test]
@@ -419,7 +342,7 @@ mod tests {
         // past SPARE_LIFE, the user active within WARM: an hour of tidy
         // ticks releases nothing, so nothing is remade when the next
         // session takes one.
-        let spares = [spare(7, true), spare(8, true), spare(9, true)];
+        let spares = [7, 8, 9].map(|u| spare(u, true));
         for _ in 0..240 {
             assert_eq!(keep_spares(&spares, true, 3, &[6]), vec![true; 3]);
         }
@@ -428,12 +351,7 @@ mod tests {
 
     #[test]
     fn warm_spares_past_the_cap_release_from_the_top_unit() {
-        let spares = [
-            spare(9, true),
-            spare(7, true),
-            spare(8, true),
-            spare(10, true),
-        ];
+        let spares = [9, 7, 8, 10].map(|u| spare(u, true));
         assert_eq!(
             keep_spares(&spares, true, 3, &[]),
             vec![true, true, true, false]
@@ -444,12 +362,7 @@ mod tests {
     fn fresh_spares_past_the_cap_release_from_the_top_unit_after_thaw() {
         // Fresh spares from both sides after an old side thaws still respect
         // max_spares, releasing highest units first.
-        let spares = [
-            spare(9, false),
-            spare(7, false),
-            spare(8, false),
-            spare(10, false),
-        ];
+        let spares = [9, 7, 8, 10].map(|u| spare(u, false));
         assert_eq!(
             keep_spares(&spares, true, 3, &[]),
             vec![true, true, true, false]
@@ -475,14 +388,8 @@ mod tests {
 
     #[test]
     fn a_warm_spare_with_a_stuck_window_still_releases() {
-        let stuck = SpareInfo {
-            has_windows: true,
-            ..spare(7, false)
-        };
-        assert_eq!(
-            keep_spares(&[stuck, spare(8, true)], true, 3, &[]),
-            vec![false, true]
-        );
+        let spares = [windowed(spare(7, false)), spare(8, true)];
+        assert_eq!(keep_spares(&spares, true, 3, &[]), vec![false, true]);
     }
 
     #[test]

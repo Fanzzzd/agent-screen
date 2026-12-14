@@ -36,11 +36,11 @@ impl What {
     /// What the holder is doing, for a reply: "typing into".
     pub fn doing(self) -> &'static str {
         match self {
-            What::Keys => "typing into",
-            What::Pointer => "clicking in",
-            What::Menu => "pressing a menu item in",
-            What::Launch => "opening a window of",
-            What::Loan => "using the user's pointer in",
+            Self::Keys => "typing into",
+            Self::Pointer => "clicking in",
+            Self::Menu => "pressing a menu item in",
+            Self::Launch => "opening a window of",
+            Self::Loan => "using the user's pointer in",
         }
     }
 }
@@ -86,7 +86,7 @@ pub struct Turns {
 
 impl Turns {
     pub const fn new() -> Self {
-        Turns {
+        Self {
             held: BTreeMap::new(),
         }
     }
@@ -139,7 +139,7 @@ impl Turns {
 }
 
 /// The `app_busy` reply for a call refused by `holder`'s turn, `secs` into
-/// it: "Claude Code · Book flights is typing into WeCom (9 s). Nothing was
+/// it: "Claude Code · Book flights is typing into `WeCom` (9 s). Nothing was
 /// sent. Repeat the call."
 pub fn busy_text(holder: &str, app: &str, what: What, secs: u64) -> String {
     format!(

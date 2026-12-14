@@ -82,12 +82,18 @@ pub(crate) struct Drag<W: DragWire = Pipe> {
 impl Drag {
     /// Press the left button at `at` in the page. An HTML5 drag the page
     /// starts from here is caught in the browser, not handed to macOS.
-    pub fn press(page: Page, at: (f64, f64), modifiers: i64) -> Result<Drag, String> {
-        Drag::begin(Pipe(page), at, modifiers)
+    pub(crate) fn press(page: Page, at: (f64, f64), modifiers: i64) -> Result<Self, String> {
+        Self::begin(Pipe(page), at, modifiers)
     }
 
-    pub fn window(&self) -> u32 {
+    pub(crate) fn window(&self) -> u32 {
         self.wire.0.window.window_id
+    }
+}
+
+fn log_failure(step: &str, result: Result<(), String>) {
+    if let Err(error) = result {
+        log::debug!("devtools: {step} failed: {error}");
     }
 }
 
@@ -96,10 +102,10 @@ impl<W: DragWire> Drag<W> {
         wire.forget_intercepted();
         if let Err(e) = wire.intercept_drags(true) {
             // A call that timed out may have landed.
-            let _ = wire.intercept_drags(false);
+            log_failure("turning drag interception off", wire.intercept_drags(false));
             return Err(e);
         }
-        let mut drag = Drag {
+        let mut drag = Self {
             wire,
             data: None,
             at,
@@ -108,7 +114,7 @@ impl<W: DragWire> Drag<W> {
         };
         // A press that timed out may have landed: let go either way.
         if let Err(e) = drag.wire.mouse("mousePressed", at, modifiers, 1) {
-            let _ = drag.let_go();
+            log_failure("letting go", drag.let_go());
             return Err(e);
         }
         Ok(drag)
@@ -124,7 +130,7 @@ impl<W: DragWire> Drag<W> {
 
     /// Move with the button held; once the page has started an HTML5 drag,
     /// the drag moves over its targets.
-    pub fn move_to(&mut self, at: (f64, f64)) -> Result<(), String> {
+    pub(crate) fn move_to(&mut self, at: (f64, f64)) -> Result<(), String> {
         self.at = at;
         if self.data.is_none() {
             self.mouse("mouseMoved", at, 1)?;
@@ -144,7 +150,7 @@ impl<W: DragWire> Drag<W> {
     /// Release at `at`: an HTML5 drag drops there. The button comes up and
     /// interception goes off even when a drag event fails, which cancels
     /// the page's drag first.
-    pub fn release(mut self, at: (f64, f64)) -> Result<(), String> {
+    pub(crate) fn release(mut self, at: (f64, f64)) -> Result<(), String> {
         self.at = at;
         if self.data.is_none() {
             // A drag the page started on the last move.
@@ -153,7 +159,7 @@ impl<W: DragWire> Drag<W> {
             if let Some(data) = self.data.clone() {
                 // Failing here leaves `data` for `let_go` to cancel.
                 if let Err(e) = self.drag_event("dragEnter", at, &data) {
-                    let _ = self.let_go();
+                    log_failure("letting go", self.let_go());
                     return Err(e);
                 }
             }
@@ -161,7 +167,7 @@ impl<W: DragWire> Drag<W> {
         let dropped = match self.data.clone() {
             Some(data) => self
                 .drag_event("dragOver", at, &data)
-                .and_then(|_| self.drag_event("drop", at, &data)),
+                .and_then(|()| self.drag_event("drop", at, &data)),
             None => Ok(()),
         };
         if dropped.is_ok() {
@@ -172,8 +178,8 @@ impl<W: DragWire> Drag<W> {
     }
 
     /// Let go where the drag is, dropping nothing: the user took over.
-    pub fn cancel(mut self) {
-        let _ = self.let_go();
+    pub(crate) fn cancel(mut self) {
+        log_failure("letting go", self.let_go());
     }
 
     /// Cancel the page's drag if it has one (including one intercepted during
@@ -184,20 +190,23 @@ impl<W: DragWire> Drag<W> {
             return Ok(());
         }
         if let Some(data) = self.data.take().or_else(|| self.wire.take_intercepted()) {
-            let _ = self.drag_event("dragCancel", self.at, &data);
+            log_failure(
+                "cancelling the drag",
+                self.drag_event("dragCancel", self.at, &data),
+            );
         }
         let released = self.mouse("mouseReleased", self.at, 0);
         let intercept_off = self.wire.intercept_drags(false);
         released.and(intercept_off)
     }
 
-    pub fn at(&self) -> (f64, f64) {
+    pub(crate) fn at(&self) -> (f64, f64) {
         self.at
     }
 }
 
 impl<W: DragWire> Drop for Drag<W> {
     fn drop(&mut self) {
-        let _ = self.let_go();
+        log_failure("letting go", self.let_go());
     }
 }

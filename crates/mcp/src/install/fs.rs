@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 /// The config's text; None when there is no file yet.
-pub fn read(path: &Path) -> Result<Option<String>, String> {
+pub(super) fn read(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -43,7 +43,7 @@ fn target(path: &Path) -> Result<PathBuf, String> {
 /// a crash leaves the old file or the new one, never half of one. When the
 /// file changed since it read `before`, as a client saving its own config
 /// meanwhile, nothing is written and the caller reads it again.
-pub fn write(path: &Path, before: Option<&str>, text: &str) -> Result<Written, String> {
+pub(super) fn write(path: &Path, before: Option<&str>, text: &str) -> Result<Written, String> {
     let fail = |e: std::io::Error| format!("could not write {}: {e}", path.display());
     let target = target(path)?;
     let dir = target
@@ -74,25 +74,25 @@ pub fn write(path: &Path, before: Option<&str>, text: &str) -> Result<Written, S
         Ok(())
     })();
     if let Err(e) = result {
-        let _ = std::fs::remove_file(&temp);
+        std::fs::remove_file(&temp).ok();
         return Err(fail(e));
     }
     let now = read(&target).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
+        std::fs::remove_file(&temp).ok();
     })?;
     if now.as_deref() != before {
-        let _ = std::fs::remove_file(&temp);
+        std::fs::remove_file(&temp).ok();
         return Ok(Written::Changed);
     }
     std::fs::rename(&temp, &target).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
+        std::fs::remove_file(&temp).ok();
         fail(e)
     })?;
     Ok(Written::Done)
 }
 
 #[derive(Debug, PartialEq)]
-pub enum Written {
+pub(super) enum Written {
     Done,
     /// The file changed after it was read.
     Changed,
@@ -105,7 +105,7 @@ mod tests {
     fn dir(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("agent-screen-fs-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

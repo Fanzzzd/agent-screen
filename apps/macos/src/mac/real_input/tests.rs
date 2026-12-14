@@ -87,7 +87,11 @@ fn observer_lifecycle_preserves_early_events_and_invalidates_tokens_across_outag
     assert_eq!(obs.tapped_idle_at(10.0, 5_000_000), Some(10.0));
     let tok2 = obs.token().expect("recovered has token");
     assert_ne!(tok1, tok2);
+}
 
+#[test]
+fn a_disable_between_begin_enable_and_publish_is_never_clobbered() {
+    let obs = ObserverState::new();
     // Concurrent disable between `begin_enable` and `publish_enabled`:
     // `publish_enabled` must fail and never clobber the disable.
     let prep3 = obs.begin_enable();
@@ -95,7 +99,11 @@ fn observer_lifecycle_preserves_early_events_and_invalidates_tokens_across_outag
     assert!(!obs.publish_enabled(prep3, true, 5_100_000));
     assert!(!obs.watching());
     assert_eq!(obs.token(), None);
+}
 
+#[test]
+fn debug_down_and_live_tap_health_invalidate_the_token() {
+    let obs = ObserverState::new();
     // `debug_down` cycle also invalidates the token and clears `last_us`.
     let prep4 = obs.begin_enable();
     obs.record_input(3_000_000);

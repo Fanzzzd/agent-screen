@@ -1,6 +1,6 @@
 //! Agent Screen's domain rules, shared by the app on every platform: Agent
 //! Displays and their lifecycle, window records and fates, key chords, and
-//! the DevTools pipe's drags.
+//! the `DevTools` pipe's drags.
 //! Nothing here touches the OS.
 
 #![forbid(unsafe_code)]
@@ -65,6 +65,22 @@ pub mod report;
 pub mod request;
 pub mod retry;
 pub mod returns;
+#[cfg_attr(
+    test,
+    expect(
+        clippy::decimal_bitwise_operands,
+        clippy::unreadable_literal,
+        reason = "scrcpy.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+    )
+)]
+#[expect(
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::doc_markdown,
+    reason = "scrcpy.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 pub mod scrcpy;
 pub mod screen_edge;
 pub mod scroll;
@@ -75,6 +91,7 @@ pub mod shared_app;
 pub mod spaces;
 pub mod spares;
 pub mod substitute;
+pub mod sync;
 pub mod takeover_end;
 pub mod tap_health;
 pub mod tcc_reset;
@@ -96,19 +113,49 @@ pub mod peek;
 #[cfg_attr(
     test,
     expect(
+        clippy::cognitive_complexity,
+        clippy::float_cmp,
+        clippy::needless_raw_string_hashes,
         clippy::redundant_clone,
+        clippy::too_many_lines,
         reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
     )
 )]
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::doc_markdown,
+    clippy::fn_params_excessive_bools,
+    clippy::nonminimal_bool,
+    clippy::redundant_closure_for_method_calls,
+    clippy::use_self,
+    unused_qualifications,
     reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
 )]
 pub mod phone;
+#[cfg_attr(
+    test,
+    expect(
+        clippy::float_cmp,
+        reason = "phone_tree.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
+    )
+)]
 #[expect(
     clippy::allow_attributes,
     clippy::allow_attributes_without_reason,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::cognitive_complexity,
+    clippy::doc_markdown,
+    clippy::format_push_string,
+    clippy::items_after_statements,
+    clippy::struct_excessive_bools,
+    clippy::too_many_lines,
+    clippy::unnecessary_wraps,
+    clippy::unwrap_used,
+    clippy::use_self,
     reason = "phone_tree.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
 )]
 pub mod phone_tree;

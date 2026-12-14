@@ -18,55 +18,31 @@
 //! instance's `transit` record, and puts it back.
 
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
 
 use agent_screen_store::records::Transit;
 use agent_screen_tests::{
-    Control, McpClient, Value, check, field_app, hid, instance, json, open_user_stage, probe,
-    put_back_record, run, sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app,
-    swap_record, windows_of,
+    Control, McpClient, Value, check, dock_icon, e2e_only_main, field_app, hid, json,
+    open_user_stage, put_back_record, run, sh_lenient, sign_step, sleep_ms, start_test_app,
+    stop_test_app, swap_record, window_on_display as on, windows_of, within,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let tag = format!("--transitdock-{}", std::process::id());
-    run(|| {
-        stop_test_app();
-        let had = swap_record(Some(&Transit { on: false }))?;
-        let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&tag));
-        if let Ok(control) = Control::connect() {
-            let _ = control.call("debugTransit", json!({ "on": false }));
-        }
-        sh_lenient("/usr/bin/pkill", &["-TERM", "-f", "--", &tag]);
-        sleep_ms(500);
-        stop_test_app();
-        put_back_record(had);
-        result
-    })
-}
-
-/// A display's bounds in global points.
-fn bounds_of(display: u64) -> Result<[f64; 4]> {
-    let b: Vec<f64> = probe(&["bounds", &display.to_string()])?
-        .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    anyhow::ensure!(b.len() == 4, "no bounds for display {display}");
-    Ok([b[0], b[1], b[2], b[3]])
-}
-
-/// Whether window `window` of `pid` has its center on display `display`.
-fn on(pid: u32, window: u64, display: u64) -> bool {
-    let Ok([x, y, w, h]) = bounds_of(display) else {
-        return false;
-    };
-    windows_of(pid).into_iter().any(|f| {
-        let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
-        f.id == window && cx >= x && cy >= y && cx < x + w && cy < y + h
+    e2e_only_main(|| {
+        let tag = format!("--transitdock-{}", std::process::id());
+        run(|| {
+            stop_test_app();
+            let had = swap_record(Some(&Transit { on: false }))?;
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&tag));
+            if let Ok(control) = Control::connect() {
+                control.call("debugTransit", json!({ "on": false })).ok();
+            }
+            sh_lenient("/usr/bin/pkill", &["-TERM", "-f", "--", &tag]);
+            sleep_ms(500);
+            stop_test_app();
+            put_back_record(had);
+            result
+        })
     })
 }
 
@@ -84,48 +60,10 @@ fn same_frame(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> bool {
     }
 }
 
-fn within(seconds: u64, mut test: impl FnMut() -> bool) -> bool {
-    let until = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        if test() {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        sleep_ms(250);
-    }
-}
-
 fn transit(control: &Control) -> Value {
     control
         .call("debugTransit", json!({}))
         .unwrap_or(Value::Null)
-}
-
-/// The middle of the Dock icon named `name`, in global points, as the
-/// Dock's accessibility tree says.
-fn dock_icon(name: &str) -> Option<(f64, f64)> {
-    let script = format!(
-        r#"import AppKit
-let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first!
-let app = AXUIElementCreateApplication(dock.processIdentifier)
-func get(_ e: AXUIElement, _ a: String) -> AnyObject? {{ var v: AnyObject?; AXUIElementCopyAttributeValue(e, a as CFString, &v); return v }}
-for list in (get(app, "AXChildren") as? [AXUIElement]) ?? [] {{
-  for item in (get(list, "AXChildren") as? [AXUIElement]) ?? [] where (get(item, "AXTitle") as? String) == "{name}" {{
-    var p = CGPoint.zero; var s = CGSize.zero
-    AXValueGetValue(get(item, "AXPosition") as! AXValue, .cgPoint, &p)
-    AXValueGetValue(get(item, "AXSize") as! AXValue, .cgSize, &s)
-    print(p.x + s.width / 2, p.y + s.height / 2); exit(0)
-  }}
-}}"#
-    );
-    let out = sh_lenient("/usr/bin/swift", &["-e", &script]);
-    let v: Vec<f64> = out
-        .split_whitespace()
-        .filter_map(|p| p.parse().ok())
-        .collect();
-    (v.len() == 2).then(|| (v[0], v[1]))
 }
 
 fn test(tag: &str) -> Result<()> {
@@ -140,7 +78,7 @@ fn test(tag: &str) -> Result<()> {
             "environment": { "FIELD_DISPLAY": stage_id.to_string(), "FIELD_LIFETIME_MS": "120000" }
         }),
     )?;
-    let pid = field["pid"].as_u64().context("Field's pid")? as u32;
+    let pid = u32::try_from(field["pid"].as_u64().context("Field's pid")?)?;
     let window = field["window"]["windowId"]
         .as_u64()
         .context("Field's window")?;
@@ -210,6 +148,8 @@ fn test(tag: &str) -> Result<()> {
         closed,
         transit(&stage).to_string(),
     );
-    let _ = stage.call("endDisplay", json!({ "displayId": stage_id }));
+    stage
+        .call("endDisplay", json!({ "displayId": stage_id }))
+        .ok();
     Ok(())
 }

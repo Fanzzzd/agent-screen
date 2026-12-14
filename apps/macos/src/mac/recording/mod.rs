@@ -24,25 +24,25 @@ mod state;
 mod tests;
 
 use lifecycle::{Recording, finish};
-pub use lifecycle::{note, pointer, start_reserved};
+pub(crate) use lifecycle::{note, pointer, start_reserved};
 use state::{Finishing, Shared, Ticket};
 
 /// A recording stops by itself after this long, so a forgotten one doesn't
 /// fill the disk.
-pub const LONGEST: Duration = Duration::from_mins(30);
+pub(crate) const LONGEST: Duration = Duration::from_mins(30);
 
 /// Main-thread reservation for `start_reserved`, ensuring `end_display`
 /// running before the background worker starts always cancels this start.
-pub struct StartTicket(Ticket<'static, Recording>);
+pub(crate) struct StartTicket(Ticket<'static, Recording>);
 
 /// Owned active recording taken synchronously on the main thread when a
 /// display ends, so a delayed background worker finishes only this recording
 /// and can never stop a successor on a reused display ID.
-pub struct PendingStop(Finishing<'static, Recording>);
+pub(crate) struct PendingStop(Finishing<'static, Recording>);
 
 impl PendingStop {
     /// Finalize this recording off the main thread. Blocking.
-    pub fn finish(self) -> Done {
+    pub(crate) fn finish(self) -> Done {
         finish(self.0)
     }
 }
@@ -59,15 +59,23 @@ impl PartialFiles {
 impl Drop for PartialFiles {
     fn drop(&mut self) {
         for path in self.0.drain(..) {
-            let _ = std::fs::remove_file(path);
+            discard(&path);
         }
+    }
+}
+
+fn discard(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("recording: removing {} failed: {error}", path.display());
     }
 }
 
 static RECORDINGS: Shared<Recording> = Shared::new();
 
 /// What a finished recording left.
-pub struct Done {
+pub(crate) struct Done {
     pub codec: &'static str,
     pub video: PathBuf,
     pub timeline: PathBuf,
@@ -84,31 +92,31 @@ pub struct Done {
 }
 
 /// The folder recordings go to: ~/Movies/Agent Screen.
-pub fn folder() -> PathBuf {
+pub(crate) fn folder() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     Path::new(&home).join("Movies").join("Agent Screen")
 }
 
 /// True while display `id` is starting or being recorded.
-pub fn is_recording(id: DisplayId) -> bool {
+pub(crate) fn is_recording(id: DisplayId) -> bool {
     RECORDINGS.is_recording(id)
 }
 
 /// True while any display is starting, being recorded, or finalizing.
-pub fn any_active() -> bool {
+pub(crate) fn any_active() -> bool {
     RECORDINGS.any_active()
 }
 
 /// Reserve display `id` synchronously on the main thread before spawning
 /// `start_reserved`, so `end_display` running before the worker starts always
 /// cancels it.
-pub fn reserve(id: DisplayId) -> Result<StartTicket, String> {
+pub(crate) fn reserve(id: DisplayId) -> Result<StartTicket, String> {
     RECORDINGS.reserve(id).map(StartTicket)
 }
 
 /// Cancel a start of display `id` in flight, or take its active recording
 /// synchronously so a background worker finishes only this recording.
-pub fn take_for_stop(id: DisplayId) -> Option<PendingStop> {
+pub(crate) fn take_for_stop(id: DisplayId) -> Option<PendingStop> {
     RECORDINGS.take(id).map(PendingStop)
 }
 
@@ -121,7 +129,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(180);
 /// those still starting, finalize active ones in parallel on detached threads,
 /// and wait up to `SHUTDOWN_WAIT` for all in-flight starts and finalizers to
 /// settle. Blocking, and safe to call again.
-pub fn stop_all() {
+pub(crate) fn stop_all() {
     let (active, deadline) = RECORDINGS.begin_shutdown_with(SHUTDOWN_WAIT);
     for rec in active {
         std::thread::spawn(move || {

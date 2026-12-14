@@ -118,7 +118,7 @@ impl Press {
     pub fn is_gesture(self) -> bool {
         matches!(
             self,
-            Press::Key { launcher: true } | Press::Click { opener: true }
+            Self::Key { launcher: true } | Self::Click { opener: true }
         )
     }
 }

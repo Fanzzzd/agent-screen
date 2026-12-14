@@ -5,17 +5,25 @@
 use agent_screen_model::spaces::Facts;
 
 unsafe extern "C" {
-    fn SSSpaceManagementMode() -> i32;
+    safe fn SSSpaceManagementMode() -> i32;
     fn SSManagedDisplayIdentifiers(out: *mut std::ffi::c_char, size: i32) -> i32;
-    fn SSSpansDisplaysSetting() -> i32;
+    safe fn SSSpansDisplaysSetting() -> i32;
 }
 
 /// What macOS says of its Spaces now. Blocking, briefly.
-pub fn facts() -> Facts {
-    let mode = unsafe { SSSpaceManagementMode() };
+pub(crate) fn facts() -> Facts {
+    let mode = SSSpaceManagementMode();
     let mut buffer = vec![0 as std::ffi::c_char; 4096];
-    let count = unsafe { SSManagedDisplayIdentifiers(buffer.as_mut_ptr(), buffer.len() as i32) };
+    // SAFETY: `buffer` is writable for the `size` bytes passed, and the shim writes at most that many.
+    let count = unsafe {
+        SSManagedDisplayIdentifiers(
+            buffer.as_mut_ptr(),
+            crate::num::buffer_len_i32(buffer.len()),
+        )
+    };
     let entries = (count >= 0).then(|| {
+        // SAFETY: `buffer` was zero-filled and the shim writes a NUL-terminated string within it (a count of 0 or more
+        // means it wrote), so the pointer starts a valid C string inside `buffer`, which outlives `text`.
         let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
         if count == 0 {
             Vec::new()
@@ -23,7 +31,7 @@ pub fn facts() -> Facts {
             text.split('\n').map(String::from).collect()
         }
     });
-    let spans = unsafe { SSSpansDisplaysSetting() };
+    let spans = SSSpansDisplaysSetting();
     Facts {
         mode: (mode >= 0).then_some(mode),
         entries,
@@ -32,7 +40,7 @@ pub fn facts() -> Facts {
 }
 
 /// Whether every display shares one Space now. Blocking, briefly.
-pub fn shared() -> bool {
+pub(crate) fn shared() -> bool {
     let facts = facts();
     let shared = facts.shared();
     if shared {

@@ -4,7 +4,7 @@
 //! clicks Field's text with a real click and types digits with real keys:
 //! Field gets them. Keys an input method commits reach Field too, which
 //! they never did on an ended display: the input method's part is played
-//! by the script, through the view's own NSTextInputClient calls, as
+//! by the script, through the view's own `NSTextInputClient` calls, as
 //! `viewerime` does. Nothing takes the display over, as it has no session
 //! to refuse.
 //!
@@ -18,7 +18,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Rect, check, field_app, hid, instance, json, kill_ours, locked, on_screen,
+    Control, Rect, check, e2e_main, field_app, hid, json, kill_ours, locked, on_screen,
     open_user_stage, our_binary, out, run, sign_step, skip, sleep_ms, start_test_app,
     stop_test_app, window_titled,
 };
@@ -28,32 +28,30 @@ use serde_json::Value;
 const KEY: &str = "reviewtyping";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if locked() {
-        skip(
-            "the screen is locked, and this test clicks and types with the real pointer and keyboard",
-        );
-    }
-    run(|| {
-        let field = field_app()?;
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
-        ])?;
-        let result = test(&field);
-        kill_ours(our_binary("Field"));
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if locked() {
+            skip(
+                "the screen is locked, and this test clicks and types with the real pointer and keyboard",
+            );
+        }
+        run(|| {
+            let field = field_app()?;
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
+            ])?;
+            let result = test(&field);
+            kill_ours(our_binary("Field"));
+            stop_test_app();
+            result
+        })
     })
 }
 
 fn test(field: &std::path::Path) -> Result<()> {
     kill_ours(our_binary("Field"));
     let saved = out().join("reviewtyping-field.txt");
-    let _ = std::fs::remove_file(&saved);
+    std::fs::remove_file(&saved).ok();
     // Field writes its text, first on its line, ten times a second.
     let text = || {
         std::fs::read_to_string(&saved)

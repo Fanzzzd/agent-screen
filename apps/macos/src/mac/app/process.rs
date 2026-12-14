@@ -1,12 +1,13 @@
 use super::main_executable;
+use agent_screen_model::sync::LockExt as _;
 use objc2_app_kit::NSRunningApplication;
 use std::path::{Path, PathBuf};
 
 /// Every running instance of the app at `bundle`. Reads the process table
 /// rather than asking AppKit for every running app and its bundle, which
-/// takes tens of milliseconds on a busy Mac; launch_app asks every 20 ms
+/// takes tens of milliseconds on a busy Mac; `launch_app` asks every 20 ms
 /// while an app starts, so this is safe to call off the main thread too.
-pub fn running_pids(bundle: &Path) -> Vec<i32> {
+pub(crate) fn running_pids(bundle: &Path) -> Vec<i32> {
     processes_of(bundle)
         .into_iter()
         // A command-line run of the same binary isn't the app.
@@ -16,7 +17,7 @@ pub fn running_pids(bundle: &Path) -> Vec<i32> {
 
 /// Every process running the bundle's main executable, also one that
 /// hasn't registered as an app yet, as in its first moments.
-pub fn processes_of(bundle: &Path) -> Vec<i32> {
+pub(crate) fn processes_of(bundle: &Path) -> Vec<i32> {
     let Some(executable) = cached_main_executable(bundle) else {
         return Vec::new();
     };
@@ -30,7 +31,7 @@ pub fn processes_of(bundle: &Path) -> Vec<i32> {
 
 /// Whether one known `pid` is still a running app instance of `bundle`,
 /// without scanning every process on the Mac.
-pub fn is_bundle_pid_running(pid: i32, bundle: &Path) -> bool {
+pub(crate) fn is_bundle_pid_running(pid: i32, bundle: &Path) -> bool {
     let Some(executable) = cached_main_executable(bundle) else {
         return false;
     };
@@ -70,13 +71,24 @@ pub(super) fn classify_pid_path(path: &[u8], wanted: &[u8]) -> PidPathCheck {
     }
 }
 
+/// Fill `buffer` with the executable path of `pid`: its length, None when
+/// the process is gone or not ours to read.
+pub(super) fn pid_path_into(pid: i32, buffer: &mut [u8]) -> Option<usize> {
+    // SAFETY: `buffer` is writable for the `buffersize` bytes passed; the call writes at most that many and returns how many, or 0 or less on failure.
+    let length = unsafe {
+        libc::proc_pidpath(
+            pid,
+            buffer.as_mut_ptr().cast(),
+            crate::num::buffer_len_u32(buffer.len()),
+        )
+    };
+    crate::num::nonneg(length).filter(|&n| n > 0)
+}
+
 fn check_pid_executable(pid: i32, wanted: &[u8], buffer: &mut [u8]) -> PidPathCheck {
-    let length =
-        unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if length <= 0 {
-        PidPathCheck::Failed
-    } else {
-        classify_pid_path(&buffer[..length as usize], wanted)
+    match pid_path_into(pid, buffer) {
+        None => PidPathCheck::Failed,
+        Some(length) => classify_pid_path(&buffer[..length], wanted),
     }
 }
 
@@ -87,7 +99,7 @@ fn check_pid_executable(pid: i32, wanted: &[u8], buffer: &mut [u8]) -> PidPathCh
 /// scan), every PID whose `proc_pidpath` failed, and every PID that appears
 /// after the first scan is re-checked on every 20 ms tick so cold launches are
 /// never delayed.
-pub struct ProcessWatch {
+pub(crate) struct ProcessWatch {
     wanted: Option<Vec<u8>>,
     only: Option<i32>,
     seeded: bool,
@@ -95,7 +107,7 @@ pub struct ProcessWatch {
 }
 
 impl ProcessWatch {
-    pub fn new(bundle: &Path, only: Option<i32>) -> Self {
+    pub(crate) fn new(bundle: &Path, only: Option<i32>) -> Self {
         let wanted =
             cached_main_executable(bundle).map(|p| p.as_os_str().as_encoded_bytes().to_vec());
         Self::with_wanted(wanted, only)
@@ -112,7 +124,7 @@ impl ProcessWatch {
 
     /// Running app PIDs matching the bundle (and `only` if set), matching
     /// `running_pids(bundle)` without re-probing pre-existing unrelated PIDs.
-    pub fn poll_running_pids(&mut self) -> Vec<i32> {
+    pub(crate) fn poll_running_pids(&mut self) -> Vec<i32> {
         let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         self.poll_with(
             process_ids,
@@ -180,7 +192,7 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     let mtime = std::fs::metadata(&plist_path)
         .ok()
         .and_then(|m| m.modified().ok());
-    if let Some((cached_mtime, exe)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(bundle)
+    if let Some((cached_mtime, exe)) = CACHE.locked().get(bundle)
         && *cached_mtime == mtime
     {
         return exe.clone();
@@ -189,7 +201,7 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     // app reports where it really is.
     let canonical = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
     let exe = main_executable(&canonical);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = CACHE.locked();
     if cache.len() > 256 {
         cache.clear();
     }
@@ -197,53 +209,49 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     exe
 }
 
-pub fn running_pid(bundle: &Path) -> Option<i32> {
+pub(crate) fn running_pid(bundle: &Path) -> Option<i32> {
     running_pids(bundle).into_iter().next()
 }
 
 /// Every process id on the Mac.
 fn process_ids() -> Vec<i32> {
     let mut pids = vec![0i32; 4096];
+    // SAFETY: `pids` is writable for the byte size passed (its length times four); the call writes at most that many
+    // bytes of pids and returns how many, or 0 or less on failure.
     let bytes = unsafe {
         libc::proc_listallpids(
             pids.as_mut_ptr().cast(),
-            (pids.len() * std::mem::size_of::<i32>()) as i32,
+            crate::num::buffer_len_i32(pids.len() * size_of::<i32>()),
         )
     };
-    if bytes <= 0 {
+    let Some(bytes) = crate::num::nonneg(bytes).filter(|&n| n > 0) else {
         return Vec::new();
-    }
-    pids.truncate(bytes as usize);
+    };
+    pids.truncate(bytes);
     pids.retain(|&pid| pid > 0);
     pids
 }
 
 /// The executable a process runs.
-pub fn process_path(pid: i32) -> Option<PathBuf> {
+pub(crate) fn process_path(pid: i32) -> Option<PathBuf> {
     let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let length =
-        unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-    if length <= 0 {
-        return None;
-    }
-    buffer.truncate(length as usize);
+    let length = pid_path_into(pid, &mut buffer)?;
+    buffer.truncate(length);
     Some(PathBuf::from(String::from_utf8(buffer).ok()?))
 }
 
 /// The pid of a process's parent.
-pub fn parent_pid(pid: i32) -> Option<i32> {
+pub(crate) fn parent_pid(pid: i32) -> Option<i32> {
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays, for which all-zero bytes is a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
-            size,
-        )
-    };
-    (read == size).then_some(info.pbi_ppid as i32)
+    let size = crate::num::buffer_len_i32(size_of::<libc::proc_bsdinfo>());
+    // SAFETY: `info` is writable for the `size` bytes passed, and the call fills it with a `proc_bsdinfo` or returns a different size on failure.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if read != size {
+        return None;
+    }
+    i32::try_from(info.pbi_ppid).ok()
 }
 
 /// An audit token's eight words; word 7 is the pid version, which macOS
@@ -270,58 +278,63 @@ const TASK_AUDIT_TOKEN: libc::task_flavor_t = 15;
     deprecated,
     reason = "libc marks mach_task_self/task_for_pid deprecated in favour of mach2"
 )]
-pub fn pid_version(pid: i32) -> Option<u32> {
+pub(crate) fn pid_version(pid: i32) -> Option<u32> {
     let mut name: libc::mach_port_t = 0;
-    // SAFETY: task_name_for_pid writes one port name; it is released below.
-    let found = unsafe { task_name_for_pid(libc::mach_task_self(), pid, &mut name) };
+    // SAFETY: `name` is a live port slot the call writes one port name into; `mach_task_self()` is this process's own task port. The name is released below.
+    let found = unsafe { task_name_for_pid(libc::mach_task_self(), pid, &raw mut name) };
     if found != libc::KERN_SUCCESS {
         return None;
     }
     let mut token: AuditToken = [0; 8];
     let mut count = 8 as libc::mach_msg_type_number_t;
-    // SAFETY: task_info writes at most `count` words into `token`.
+    // SAFETY: `token` has room for the 8 words `count` says, and `task_info` writes at most that many; `name` is the
+    // port name obtained above and not yet released.
     let read = unsafe {
         libc::task_info(
             name,
             TASK_AUDIT_TOKEN,
             token.as_mut_ptr().cast(),
-            &mut count,
+            &raw mut count,
         )
     };
+    // SAFETY: `name` is the send right `task_name_for_pid` gave this process and is released exactly once, here.
     unsafe {
         mach_port_deallocate(libc::mach_task_self(), name);
     }
-    (read == libc::KERN_SUCCESS && token[5] as i32 == pid).then_some(token[7])
+    // Word 5 of the token is the pid, stored unsigned.
+    (read == libc::KERN_SUCCESS && i32::try_from(token[5]) == Ok(pid)).then_some(token[7])
 }
 
 /// The pid version of the process that opened Unix socket `fd`'s other
 /// end, from its audit token when it connected.
-pub fn peer_pid_version(fd: std::os::fd::RawFd) -> Option<u32> {
+pub(crate) fn peer_pid_version(fd: std::os::fd::RawFd) -> Option<u32> {
     let mut token: AuditToken = [0; 8];
-    let mut size = std::mem::size_of::<AuditToken>() as libc::socklen_t;
-    // SAFETY: getsockopt writes at most `size` bytes into `token`.
+    let token_size = size_of::<AuditToken>();
+    let mut size = libc::socklen_t::try_from(token_size).ok()?;
+    // SAFETY: `token` is writable for the `size` bytes passed (its own size), and `getsockopt` writes at most that many and updates `size`.
     let read = unsafe {
         libc::getsockopt(
             fd,
             libc::SOL_LOCAL,
             libc::LOCAL_PEERTOKEN,
             token.as_mut_ptr().cast(),
-            &mut size,
+            &raw mut size,
         )
     };
-    (read == 0 && size as usize == std::mem::size_of::<AuditToken>()).then_some(token[7])
+    (read == 0 && usize::try_from(size) == Ok(token_size)).then_some(token[7])
 }
 
 /// A process's arguments, its own path first.
-pub fn arguments(pid: i32) -> Option<Vec<String>> {
+pub(crate) fn arguments(pid: i32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
+    // SAFETY: `mib` is a 3-entry MIB array, as the count says; a null output buffer asks only for the needed size, which the call writes to `size`.
     let probe = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
             3,
             std::ptr::null_mut(),
-            &mut size,
+            &raw mut size,
             std::ptr::null_mut(),
             0,
         )
@@ -330,12 +343,14 @@ pub fn arguments(pid: i32) -> Option<Vec<String>> {
         return None;
     }
     let mut buffer = vec![0u8; size];
+    // SAFETY: `buffer` is writable for the `size` bytes it was allocated with and `size` holds that count; the call
+    // writes at most that many and updates `size` to the bytes written.
     let read = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
             3,
             buffer.as_mut_ptr().cast(),
-            &mut size,
+            &raw mut size,
             std::ptr::null_mut(),
             0,
         )
@@ -345,7 +360,7 @@ pub fn arguments(pid: i32) -> Option<Vec<String>> {
     }
     buffer.truncate(size);
     // argc, the executable's path, padding, then argc strings.
-    let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?) as usize;
+    let argc = usize::try_from(i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?)).ok()?;
     let rest = &buffer[4..];
     let path_end = rest.iter().position(|&b| b == 0)?;
     let rest = &rest[path_end..];
@@ -360,7 +375,7 @@ pub fn arguments(pid: i32) -> Option<Vec<String>> {
 }
 
 /// Whether the app started less than `span` ago.
-pub fn launched_within(pid: i32, span: std::time::Duration) -> bool {
+pub(crate) fn launched_within(pid: i32, span: std::time::Duration) -> bool {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .and_then(|app| app.launchDate())
         .is_some_and(|date| -date.timeIntervalSinceNow() < span.as_secs_f64())

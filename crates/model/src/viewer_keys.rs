@@ -85,11 +85,11 @@ pub fn look_again_unanswered(since_ms: u64) -> bool {
 pub struct Element<'a> {
     pub role: Option<&'a str>,
     pub subrole: Option<&'a str>,
-    /// AXEditable, which web pages set on editable elements.
+    /// `AXEditable`, which web pages set on editable elements.
     pub editable: bool,
-    /// AXValue can be set.
+    /// `AXValue` can be set.
     pub value_settable: bool,
-    /// The element reports AXSelectedTextRange.
+    /// The element reports `AXSelectedTextRange`.
     pub selection: bool,
 }
 
@@ -112,7 +112,7 @@ pub fn focus_of(element: Element) -> Focus {
 /// The caret of a text element in its `frame`, from the bounds the element
 /// reports. `before` is the bounds of the character before an empty
 /// selection at `location`; `selection` the bounds of the selection itself.
-/// An NSTextView reports an empty selection as a rect one line high,
+/// An `NSTextView` reports an empty selection as a rect one line high,
 /// placed anywhere: the character before it ends where the caret is, and an
 /// empty selection at the start is at the frame's top-left corner. The
 /// caret stays inside the frame.
@@ -277,10 +277,10 @@ impl Outcome {
     /// The name the debug protocol reports.
     pub fn name(&self) -> &'static str {
         match self {
-            Outcome::Key => "raw",
-            Outcome::Text(_) => "text",
-            Outcome::TextThenKey(_) => "textThenKey",
-            Outcome::Nothing => "inputMethod",
+            Self::Key => "raw",
+            Self::Text(_) => "text",
+            Self::TextThenKey(_) => "textThenKey",
+            Self::Nothing => "inputMethod",
         }
     }
 }

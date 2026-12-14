@@ -9,6 +9,7 @@ use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
+use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::viewer_keys::Secrecy;
 use futures::channel::oneshot;
 use objc2_core_graphics::CGEventFlags;
@@ -20,7 +21,7 @@ type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
 /// One display's input queue. Cheap to clone.
 #[derive(Clone)]
-pub struct Forwarder {
+pub(crate) struct Forwarder {
     jobs: mpsc::Sender<Job>,
     /// Set while the user has taken the display over: an agent's typing or
     /// drag still running stops at its next step.
@@ -40,16 +41,16 @@ impl Default for Forwarder {
 
 impl Forwarder {
     /// Display `id`'s input queue: its input takes App Turns as `id`'s.
-    pub fn for_display(id: crate::model::DisplayId) -> Self {
+    pub(crate) fn for_display(id: crate::model::DisplayId) -> Self {
         Self::spawn(Some(id))
     }
 
     pub(super) fn spawn(display: Option<crate::model::DisplayId>) -> Self {
         let (jobs, rx) = mpsc::channel::<Job>();
-        let stopped: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let stopped = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let worker_stopped = stopped.clone();
-        let busy: std::sync::Arc<std::sync::Mutex<Option<crate::mac::app_turn::Busy>>> =
-            Default::default();
+        let busy =
+            std::sync::Arc::<std::sync::Mutex<Option<crate::mac::app_turn::Busy>>>::default();
         thread::Builder::new()
             .name("agent-screen-input".into())
             .spawn(move || {
@@ -84,14 +85,13 @@ impl Forwarder {
                 }
             })
             .expect("input thread");
-        let probe: std::sync::Arc<(std::sync::Mutex<Probe>, std::sync::Condvar)> =
-            Default::default();
+        let probe = std::sync::Arc::<(std::sync::Mutex<Probe>, std::sync::Condvar)>::default();
         let weak = std::sync::Arc::downgrade(&probe);
         thread::Builder::new()
             .name("agent-screen-focus".into())
-            .spawn(move || inspect_loop(weak))
+            .spawn(move || inspect_loop(&weak))
             .expect("focus thread");
-        Forwarder {
+        Self {
             jobs,
             stopped,
             probe,
@@ -119,24 +119,26 @@ pub(super) fn keys_target_now(focused: Option<WindowTarget>, within: Rect) -> Op
 
 impl Forwarder {
     /// Whether the user is in control and the agent's input stops.
-    pub fn agent_stopped(&self) -> bool {
+    pub(crate) fn agent_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stop the agent's long input at its next step, while the user is in
     /// control.
-    pub fn stop_agent(&self, stop: bool) {
+    pub(crate) fn stop_agent(&self, stop: bool) {
         self.stopped
             .store(stop, std::sync::atomic::Ordering::Relaxed);
         // A takeover lets go of the agent's held button at once, so the
         // user's pointer reaches apps again.
         if stop {
-            self.send(|w| w.release_agent_button());
+            self.send(Worker::release_agent_button);
         }
     }
 
     pub(super) fn send(&self, job: impl FnOnce(&mut Worker) + Send + 'static) {
-        let _ = self.jobs.send(Box::new(job));
+        if self.jobs.send(Box::new(job)).is_err() {
+            log::debug!("input: the display's input thread is gone; dropped a job");
+        }
     }
 
     /// Run `job` on the worker and wait for it to finish. Its App Turns
@@ -149,19 +151,20 @@ impl Forwarder {
         let (tx, rx) = oneshot::channel();
         let busy = self.busy.clone();
         self.send(move |worker| {
-            *busy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *busy.locked() = None;
             let out = job(worker);
             if let Some(refused) = crate::mac::app_turn::job_done() {
-                *busy.lock().unwrap_or_else(|e| e.into_inner()) = Some(refused);
+                *busy.locked() = Some(refused);
             }
-            let _ = tx.send(out);
+            // The caller may have stopped waiting; the result is then unwanted.
+            tx.send(out).ok();
         });
         rx.await.ok()
     }
 
     /// Run `job` on the input thread once the events sent before it are
     /// delivered.
-    pub fn after(&self, job: impl FnOnce() + Send + 'static) {
+    pub(crate) fn after(&self, job: impl FnOnce() + Send + 'static) {
         self.send(move |_| job());
     }
 
@@ -169,7 +172,7 @@ impl Forwarder {
     // NSEvent's own modifier flags, whose bits match CGEventFlags, so Caps
     // Lock and the left/right device bits survive.
 
-    pub fn mouse_down(
+    pub(crate) fn mouse_down(
         &self,
         at: (f64, f64),
         button: Button,
@@ -177,11 +180,7 @@ impl Forwarder {
         flags: CGEventFlags,
         trace: Option<Click>,
     ) {
-        self.probe
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .press(at);
+        self.probe.0.locked().press(at);
         self.send(move |w| {
             diagnostics::within(trace, Phase::Down, || {
                 w.drag_guard = None;
@@ -196,19 +195,18 @@ impl Forwarder {
                     w.last_escape_check = None;
                     w.pressed = target.and_then(|t| held(t, at));
                 }
-            })
+            });
         });
     }
 
-    pub fn mouse_dragged(&self, to: (f64, f64), button: Button, flags: CGEventFlags) {
-        self.send(move |w| match &w.grab {
-            Some(grab) => {
+    pub(crate) fn mouse_dragged(&self, to: (f64, f64), button: Button, flags: CGEventFlags) {
+        self.send(move |w| {
+            if let Some(grab) = &w.grab {
                 if grab.moved(to) || w.grab_moved {
                     w.grab_moved = true;
                     grab.drag_to(to);
                 }
-            }
-            None => {
+            } else {
                 if let Some(press) = w.pressed {
                     w.pressed_moved |= press.moved(to);
                     if w.pressed_moved && w.drag_guard.is_none() {
@@ -237,7 +235,7 @@ impl Forwarder {
         });
     }
 
-    pub fn mouse_up(
+    pub(crate) fn mouse_up(
         &self,
         at: (f64, f64),
         button: Button,
@@ -272,18 +270,18 @@ impl Forwarder {
                         }
                     }
                 }
-            })
+            });
         });
     }
 
-    pub fn mouse_moved(&self, to: (f64, f64), flags: CGEventFlags) {
+    pub(crate) fn mouse_moved(&self, to: (f64, f64), flags: CGEventFlags) {
         self.send(move |w| {
             w.drag_guard = None;
             w.mouse_moved(to, flags, PointerSource::Viewer);
         });
     }
 
-    pub fn scroll(
+    pub(crate) fn scroll(
         &self,
         at: (f64, f64),
         delta: (f64, f64),
@@ -304,17 +302,17 @@ impl Forwarder {
         });
     }
 
-    pub fn key(&self, code: u16, down: bool, flags: CGEventFlags, within: Rect) {
+    pub(crate) fn key(&self, code: u16, down: bool, flags: CGEventFlags, within: Rect) {
         self.send(move |w| w.viewer_key(code, down, flags, within));
     }
 
-    pub fn flags_changed(&self, code: u16, flags: CGEventFlags) {
+    pub(crate) fn flags_changed(&self, code: u16, flags: CGEventFlags) {
         self.send(move |w| w.flags_changed(code, flags));
     }
 
     /// Text the user's input method finished in the Viewer: to the window
     /// the user's keys go to, as Unicode text.
-    pub fn text(&self, text: String, within: Rect) {
+    pub(crate) fn text(&self, text: String, within: Rect) {
         self.send(move |w| w.viewer_text(&text, within));
     }
 
@@ -323,10 +321,10 @@ impl Forwarder {
     /// to, or the display's topmost one. Nobody waits for it: keys go by
     /// what was last looked up. With `moved`, the focus may have moved, and
     /// whether it is a password field is unknown until this answers.
-    pub fn inspect(&self, within: Rect, moved: bool) {
+    pub(crate) fn inspect(&self, within: Rect, moved: bool) {
         let probe = self.probe.clone();
         let ticket = {
-            let mut p = probe.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = probe.0.locked();
             if moved {
                 p.moved();
             }
@@ -336,11 +334,11 @@ impl Forwarder {
         // the focus thread.
         self.send(move |w| {
             let (lock, changed) = &*probe;
-            let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = lock.locked();
             // The key or click before went out just now: the app gets it
             // from here.
             if moved {
-                p.moved_at = Some(std::time::Instant::now());
+                p.moved_at = Some(Instant::now());
             }
             p.waiting = Some((w.focused, within, ticket));
             changed.notify_all();
@@ -350,47 +348,34 @@ impl Forwarder {
     /// Look up the focus unless a lookup is already on its way: keys
     /// typed faster than lookups answer would otherwise keep the latest
     /// one ahead of every answer.
-    pub fn inspect_unless_pending(&self, within: Rect) {
-        let pending = self
-            .probe
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending();
+    pub(crate) fn inspect_unless_pending(&self, within: Rect) {
+        let pending = self.probe.0.locked().pending();
         if !pending {
             self.inspect(within, false);
         }
     }
 
     /// Whether the target's focus is a password field, as last looked up.
-    pub fn secrecy(&self) -> Secrecy {
-        self.probe
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .secrecy()
+    pub(crate) fn secrecy(&self) -> Secrecy {
+        self.probe.0.locked().secrecy()
     }
 
     /// How many lookups the Viewer has asked for, for tests.
-    pub fn inspections(&self) -> u64 {
-        self.probe.0.lock().unwrap_or_else(|e| e.into_inner()).asked
+    pub(crate) fn inspections(&self) -> u64 {
+        self.probe.0.locked().asked
     }
 
     /// Where the user's text goes on the display, in global points: the
     /// caret the target last reported, else the point last pressed.
-    pub fn caret(&self) -> Option<Rect> {
-        self.probe
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .rect()
+    pub(crate) fn caret(&self) -> Option<Rect> {
+        self.probe.0.locked().rect()
     }
 
     /// Focus the display's window of app `pid` for a menu command: the one
     /// last clicked if it is that app's, else its topmost window there.
     /// False when the app has no window there: then a menu command would
     /// act on its key window elsewhere, maybe the user's.
-    pub async fn focus_app(&self, pid: i32, within: Rect) -> bool {
+    pub(crate) async fn focus_app(&self, pid: i32, within: Rect) -> bool {
         self.run(move |w| {
             let there: Vec<_> = hits()
                 .into_iter()
@@ -401,7 +386,7 @@ impl Forwarder {
             let target = w
                 .focused
                 .filter(|t| there.contains(t))
-                .or(there.first().copied());
+                .or_else(|| there.first().copied());
             let Some(target) = target else {
                 return false;
             };
@@ -418,7 +403,7 @@ impl Forwarder {
     /// Why the last call sent nothing, if another display's App Turn
     /// refused it (ADR 0030); cleared by reading it. Read right after a
     /// call that sent nothing.
-    pub fn take_busy(&self) -> Option<crate::mac::app_turn::Busy> {
-        self.busy.lock().unwrap_or_else(|e| e.into_inner()).take()
+    pub(crate) fn take_busy(&self) -> Option<crate::mac::app_turn::Busy> {
+        self.busy.locked().take()
     }
 }

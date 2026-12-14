@@ -4,7 +4,7 @@
 //! Each display keeps its open requests in [`Requests`], at most one of
 //! each kind. A request ends only through [`Requests::resolve`], with a
 //! [`Resolution`] that carries what the user gave: their words, a window.
-//! The request's own waiter hears it (a Window Request's place_window), and
+//! The request's own waiter hears it (a Window Request's `place_window`), and
 //! the agent's waits for the user ([`crate::model::Displays::wait_for_control`]) wake with
 //! a [`Woken`]. The transitions below are `Displays` methods, since a Help
 //! or Control Request hangs on the display's Takeover; those that need the
@@ -33,9 +33,9 @@ pub enum Kind {
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Kind::Help => "help",
-            Kind::Control => "control",
-            Kind::Window => "window",
+            Self::Help => "help",
+            Self::Control => "control",
+            Self::Window => "window",
         }
     }
 }
@@ -75,9 +75,9 @@ pub enum Ask {
 impl Ask {
     pub fn kind(&self) -> Kind {
         match self {
-            Ask::Help { .. } => Kind::Help,
-            Ask::Control { .. } => Kind::Control,
-            Ask::Window { .. } => Kind::Window,
+            Self::Help { .. } => Kind::Help,
+            Self::Control { .. } => Kind::Control,
+            Self::Window { .. } => Kind::Window,
         }
     }
 }
@@ -90,7 +90,7 @@ pub struct Request {
     /// menu bar icon and the notification still show it. A new request
     /// has a new id and is not put off, even with the same reason.
     pub put_off: bool,
-    /// A Window Request's place_window call, waiting for the answer.
+    /// A Window Request's `place_window` call, waiting for the answer.
     answer: Option<oneshot::Sender<Resolution>>,
 }
 
@@ -136,18 +136,18 @@ pub enum Resolution {
 impl Resolution {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Resolution::TookOver => "tookOver",
-            Resolution::HandedBack => "handedBack",
-            Resolution::Continue => "continue",
-            Resolution::HandedOver(_) => "handedOver",
-            Resolution::Instructions(_) => "instructions",
-            Resolution::Kept => "kept",
-            Resolution::Declined => "declined",
-            Resolution::Claimed => "claimed",
-            Resolution::Withdrawn => "withdrawn",
-            Resolution::Replaced => "replaced",
-            Resolution::TimedOut => "timedOut",
-            Resolution::Ended => "ended",
+            Self::TookOver => "tookOver",
+            Self::HandedBack => "handedBack",
+            Self::Continue => "continue",
+            Self::HandedOver(_) => "handedOver",
+            Self::Instructions(_) => "instructions",
+            Self::Kept => "kept",
+            Self::Declined => "declined",
+            Self::Claimed => "claimed",
+            Self::Withdrawn => "withdrawn",
+            Self::Replaced => "replaced",
+            Self::TimedOut => "timedOut",
+            Self::Ended => "ended",
         }
     }
 }
@@ -158,7 +158,7 @@ impl Resolution {
 pub struct Woken {
     pub request: Option<Kind>,
     pub resolution: Resolution,
-    /// TookOver only: the user's Reply or Give that the agent hadn't heard
+    /// `TookOver` only: the user's Reply or Give that the agent hadn't heard
     /// when the Takeover superseded it. Their words or window still reach
     /// the agent with the hand-back.
     pub superseded: Option<Resolution>,
@@ -176,7 +176,7 @@ impl Woken {
     /// The hand-back after a Takeover that superseded an answer nobody
     /// heard: a Reply's words or a Give's window go along, as the agent
     /// would otherwise never get them. A Continue carries nothing.
-    fn took_over(unheard: Option<Woken>) -> Self {
+    fn took_over(unheard: Option<Self>) -> Self {
         let superseded = unheard
             .map(|w| w.resolution)
             .filter(|r| matches!(r, Resolution::Instructions(_) | Resolution::HandedOver(_)));
@@ -219,7 +219,7 @@ impl Woken {
                     "windowId": window.target.window_id,
                     "app": window.app,
                     "title": window.title,
-                })
+                });
             }
             _ => {}
         }
@@ -272,9 +272,9 @@ pub enum Unanswered {
 impl Unanswered {
     pub fn message(self) -> &'static str {
         match self {
-            Unanswered::NotOpen => "no such request is open on this display",
-            Unanswered::Unfit => "that answer doesn't fit the request",
-            Unanswered::InTakeover => {
+            Self::NotOpen => "no such request is open on this display",
+            Self::Unfit => "that answer doesn't fit the request",
+            Self::InTakeover => {
                 "the user is in control of the display; the hand-back answers its Help Request"
             }
         }
@@ -315,7 +315,7 @@ pub struct Requests {
     open: Vec<Request>,
     waiters: Vec<oneshot::Sender<Woken>>,
     /// A Help Request's answer no wait was there to hear: the agent's
-    /// request_help had timed out, or the user answered between its two
+    /// `request_help` had timed out, or the user answered between its two
     /// socket calls. The next wait or Help Request outside a Takeover gets
     /// it.
     unheard: Option<Woken>,
@@ -424,7 +424,8 @@ impl Requests {
         let index = self.open.iter().position(|r| r.kind() == kind)?;
         let mut request = self.open.remove(index);
         if let Some(answer) = request.answer.take() {
-            let _ = answer.send(resolution);
+            // An error means the caller stopped waiting, so nobody needs the answer.
+            answer.send(resolution).ok();
         }
         Some(request)
     }

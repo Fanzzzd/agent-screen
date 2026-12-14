@@ -19,10 +19,94 @@ fn own_ui_at(at: (f64, f64)) -> bool {
     cg::own_ui_at(at)
 }
 
+fn approved_pid(click: &Click, user_allowed: bool, pid: i32) -> bool {
+    user_allowed
+        && (pid == click.target.pid
+            || (click.ax_pid > 0 && pid == click.ax_pid)
+            || click.menu.is_some_and(|(mt, _)| pid == mt.pid))
+}
+
+fn unapproved_protected(click: &Click, user_allowed: bool, pid: i32) -> bool {
+    pid > 0 && !approved_pid(click, user_allowed, pid) && crate::autonomy::protected_pid(pid)
+}
+
+fn hosted_veto(click: &Click, user_allowed: bool, live_pid: i32) -> Option<&'static str> {
+    let menu_pid = click.menu.map(|(mt, _)| mt.pid);
+    let expected_pid = menu_pid.map_or(click.ax_pid, |pid| {
+        if click.ax_pid > 0 { click.ax_pid } else { pid }
+    });
+    if expected_pid > 0 && live_pid != expected_pid && live_pid != click.target.pid {
+        return Some("the hosted view under the click changed");
+    }
+    let protected = |pid: i32| unapproved_protected(click, user_allowed, pid);
+    if protected(live_pid)
+        || (live_pid != click.target.pid && protected(click.target.pid))
+        || menu_pid.is_some_and(|pid| pid != live_pid && pid != click.target.pid && protected(pid))
+    {
+        return Some("a protected app is under the click");
+    }
+    None
+}
+
+fn click_veto(click: &Click, user_allowed: bool, at: (f64, f64)) -> Option<&'static str> {
+    if !click.area.contains(at) {
+        return Some("the display geometry changed");
+    }
+    if cg::window_bounds(click.target.window_id) != Some(click.frame) {
+        return Some("the window geometry changed");
+    }
+    if let Some((menu, menu_frame)) = click.menu
+        && cg::window_bounds(menu.window_id) != Some(menu_frame)
+    {
+        return Some("the menu closed or moved");
+    }
+    if !input::aimed_press_reaches(click.aim, at) {
+        return Some(AIM_GONE);
+    }
+    if own_ui_at(at) {
+        return Some(OWN_UI);
+    }
+    let menu_target = click.menu.map(|(m, _)| m);
+    match input::real_click_hit_pid(at, click.target, menu_target) {
+        None => Some("the window was covered or left the screen"),
+        Some(live_pid) => hosted_veto(click, user_allowed, live_pid),
+    }
+}
+
+/// The refusal when the region at the click no longer looks as it did when
+/// the agent aimed.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "sample counts are small, and the percentage is only logged"
+)]
+fn look_changed(display: DisplayId, click: &Click) -> Option<Outcome> {
+    match screenshot::samples(display, click.region) {
+        Ok(now) if real_click::looks_same(&click.look, &now) => None,
+        Ok(now) => {
+            // Diagnostics tell a false refusal from a real change by how much
+            // changed.
+            let (changed, all) = real_click::changed_samples(&click.look, &now).unwrap_or((0, 0));
+            log::info!(
+                "input queue: the region {:?} at the click changed: {changed} of {all} samples ({:.1}%, the limit is {}%)",
+                click.region,
+                changed as f64 * 100.0 / all.max(1) as f64,
+                real_click::LOOK_PERCENT
+            );
+            Some(Outcome::Refused(real_click::CONTENT_CHANGED))
+        }
+        Err(why) => {
+            log::info!("input queue: no picture before the click: {why}");
+            Some(Outcome::Refused(
+                "what is under the point could not be captured before the click",
+            ))
+        }
+    }
+}
+
 pub(super) fn execute_click(
     display: DisplayId,
     area: Rect,
-    click: Click,
+    click: &Click,
     ok: &AtomicBool,
     user_allowed: bool,
 ) -> Outcome {
@@ -71,37 +155,12 @@ pub(super) fn execute_click(
     if !element_kept("while the request waited") {
         return Outcome::Refused(real_click::CONTENT_CHANGED);
     }
-    match screenshot::samples(display, click.region) {
-        Ok(now) if real_click::looks_same(&click.look, &now) => {}
-        Ok(now) => {
-            // Diagnostics tell a false refusal from a real change by how much
-            // changed.
-            let (changed, all) = real_click::changed_samples(&click.look, &now).unwrap_or((0, 0));
-            log::info!(
-                "input queue: the region {:?} at the click changed: {changed} of {all} samples ({:.1}%, the limit is {}%)",
-                click.region,
-                changed as f64 * 100.0 / all.max(1) as f64,
-                real_click::LOOK_PERCENT
-            );
-            return Outcome::Refused(real_click::CONTENT_CHANGED);
-        }
-        Err(why) => {
-            log::info!("input queue: no picture before the click: {why}");
-            return Outcome::Refused(
-                "what is under the point could not be captured before the click",
-            );
-        }
+    if let Some(refused) = look_changed(display, click) {
+        return refused;
     }
     let menu_target = click.menu.map(|(m, _)| m);
-    let menu_frame = click.menu.map(|(_, mf)| mf);
     // A press the user allowed reaches only the apps of the request.
-    let click_protected = move |pid: i32| {
-        let approved = user_allowed
-            && (pid == click.target.pid
-                || (click.ax_pid > 0 && pid == click.ax_pid)
-                || menu_target.is_some_and(|mt| pid == mt.pid));
-        pid > 0 && !approved && crate::autonomy::protected_pid(pid)
-    };
+    let click_protected = |pid: i32| unapproved_protected(click, user_allowed, pid);
     real_input::click_at(
         click.target,
         click.at,
@@ -109,63 +168,7 @@ pub(super) fn execute_click(
         objc2_core_graphics::CGEventFlags(click.flags),
         |at| {
             // As for a drag: a moved or covered window must not get the click.
-            containment_ok(display, area, ok, || {
-                if !area.contains(at) {
-                    Some("the display geometry changed")
-                } else if cg::window_bounds(click.target.window_id) != Some(frame) {
-                    Some("the window geometry changed")
-                } else if let Some((mt, mf)) = menu_target.zip(menu_frame)
-                    && cg::window_bounds(mt.window_id) != Some(mf)
-                {
-                    Some("the menu closed or moved")
-                } else if !input::aimed_press_reaches(click.aim, at) {
-                    Some(AIM_GONE)
-                } else if own_ui_at(at) {
-                    Some(OWN_UI)
-                } else {
-                    match input::real_click_hit_pid(at, click.target, menu_target) {
-                        None => Some("the window was covered or left the screen"),
-                        Some(live_pid) => {
-                            let expected_pid = menu_target.map_or(click.ax_pid, |mt| {
-                                if click.ax_pid > 0 {
-                                    click.ax_pid
-                                } else {
-                                    mt.pid
-                                }
-                            });
-                            let approved_click_pid = |pid: i32| {
-                                user_allowed
-                                    && (pid == click.target.pid
-                                        || (click.ax_pid > 0 && pid == click.ax_pid)
-                                        || menu_target.is_some_and(|mt| pid == mt.pid))
-                            };
-                            let unapproved_protected = |pid: i32| {
-                                pid > 0
-                                    && !approved_click_pid(pid)
-                                    && crate::autonomy::protected_pid(pid)
-                            };
-                            if expected_pid > 0
-                                && live_pid != expected_pid
-                                && live_pid != click.target.pid
-                            {
-                                Some("the hosted view under the click changed")
-                            } else if unapproved_protected(live_pid)
-                                || (live_pid != click.target.pid
-                                    && unapproved_protected(click.target.pid))
-                                || menu_target.is_some_and(|mt| {
-                                    mt.pid != live_pid
-                                        && mt.pid != click.target.pid
-                                        && unapproved_protected(mt.pid)
-                                })
-                            {
-                                Some("a protected app is under the click")
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                }
-            })
+            containment_ok(display, area, ok, || click_veto(click, user_allowed, at))
         },
         || element_kept("as its window came forward"),
         |current_at| {
@@ -185,7 +188,7 @@ pub(super) fn execute_click(
 pub(super) fn execute_menu_item(
     display: DisplayId,
     area: Rect,
-    item: MenuItem,
+    item: &MenuItem,
     ok: &AtomicBool,
     user_allowed: bool,
 ) -> Outcome {
@@ -426,8 +429,8 @@ fn find_safe_release(
         let mut fallback = None;
         for row in 0..5 {
             for col in 0..5 {
-                let fx = (col as f64 + 0.5) / 5.0;
-                let fy = (row as f64 + 0.5) / 5.0;
+                let fx = (f64::from(col) + 0.5) / 5.0;
+                let fy = (f64::from(row) + 0.5) / 5.0;
                 let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
                 if !safe_non_drop(sc, rect, p) {
                     continue;

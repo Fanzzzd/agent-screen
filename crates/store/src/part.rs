@@ -1,3 +1,4 @@
+use agent_screen_model::sync::LockExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
@@ -68,7 +69,7 @@ struct Opened {
 pub(super) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 impl Part {
@@ -97,7 +98,7 @@ impl Part {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Opened>> {
-        self.open.lock().unwrap_or_else(|e| e.into_inner())
+        self.open.locked()
     }
 
     /// Run `job` on the open database, opening it first. None, logged,
@@ -134,10 +135,13 @@ impl Part {
         job: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
     ) -> Option<T> {
         let opened = open.get_or_insert_with(|| self.open());
-        let _ = self.reads.set(match (&self.place, opened.health) {
-            (Place::Disk { path, .. }, Health::Ok | Health::Recovered) => Some(path.clone()),
-            _ => None,
-        });
+        // Only the first call decides; a later one finds it set and keeps it.
+        self.reads
+            .set(match (&self.place, opened.health) {
+                (Place::Disk { path, .. }, Health::Ok | Health::Recovered) => Some(path.clone()),
+                _ => None,
+            })
+            .ok();
         match job(&mut opened.conn) {
             Ok(out) => Some(out),
             Err(error) => {
@@ -170,12 +174,12 @@ impl Part {
         query: impl Fn(&Connection) -> rusqlite::Result<Option<T>>,
     ) -> Found<T> {
         if let Some(Some(path)) = self.reads.get() {
-            let mut reader = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+            let mut reader = self.reader.locked();
             if reader.is_none() {
                 match open_reader(path) {
                     Ok(conn) => *reader = Some(conn),
                     Err(error) => {
-                        log::warn!("store: {} reader: {error:?}", self.scope.as_str())
+                        log::warn!("store: {} reader: {error:?}", self.scope.as_str());
                     }
                 }
             }
@@ -320,9 +324,9 @@ impl From<rusqlite::Error> for Failure {
     fn from(error: rusqlite::Error) -> Self {
         match error.sqlite_error_code() {
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
-                Failure::Corrupt(error.to_string())
+                Self::Corrupt(error.to_string())
             }
-            _ => Failure::Other(error.to_string()),
+            _ => Self::Other(error.to_string()),
         }
     }
 }
@@ -406,8 +410,10 @@ fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut name = path.file_name().ok_or(LockError::Open)?.to_os_string();
     name.push(".recover.lock");
-    if let Some(dir) = path.parent() {
-        let _ = make_private_dir(dir);
+    if let Some(dir) = path.parent()
+        && let Err(error) = make_private_dir(dir)
+    {
+        log::warn!("store: make {} private: {error}", dir.display());
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -558,7 +564,8 @@ fn tighten(path: &Path) {
     let Ok(meta) = std::fs::metadata(path) else {
         return;
     };
-    if !meta.is_file() || meta.permissions().mode() & 0o077 == 0 {
+    let group_and_other = meta.permissions().mode() & 0o077;
+    if !meta.is_file() || group_and_other == 0 {
         return;
     }
     if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
@@ -682,7 +689,7 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
             let to = dir.join(format!("{stem}.corrupt-{unix}"));
             if let Err(error) = std::fs::rename(&from, &to) {
                 log::warn!("store: set aside {}: {error}", from.display());
-                let _ = std::fs::remove_file(&from);
+                remove_file_logged(&from);
                 if stem == &stems[2] {
                     moved = false;
                 }
@@ -691,7 +698,7 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
     }
     // The database set aside is the mark now.
     if moved && dir.join(format!("{}.corrupt-{unix}", stems[2])).exists() {
-        let _ = std::fs::remove_file(&marker);
+        remove_file_logged(&marker);
     }
     true
 }
@@ -711,7 +718,15 @@ pub(super) fn prune_set_aside(path: &Path, unix: i64) {
                 .is_some_and(|rest| rest.split('.').next() != Some(keep.as_str()))
         });
         if earlier {
-            let _ = std::fs::remove_file(entry.path());
+            remove_file_logged(&entry.path());
         }
+    }
+}
+
+fn remove_file_logged(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("store: remove {}: {error}", path.display());
     }
 }

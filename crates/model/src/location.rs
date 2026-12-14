@@ -32,14 +32,14 @@ pub enum Location {
 impl Location {
     pub fn temporary(self) -> Option<Temporary> {
         match self {
-            Location::Temporary(why) => Some(why),
+            Self::Temporary(why) => Some(why),
             _ => None,
         }
     }
 }
 
 /// Where `bundle`, the running `.app`, is, for a user whose home is
-/// `home`. `instance` is whether AGENTSCREEN_INSTANCE names one.
+/// `home`. `instance` is whether `AGENTSCREEN_INSTANCE` names one.
 pub fn classify(bundle: &Path, home: &Path, instance: bool) -> Location {
     let parts: Vec<&std::ffi::OsStr> = bundle
         .components()

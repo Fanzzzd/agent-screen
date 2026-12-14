@@ -1,5 +1,5 @@
 //! Every online display, sorted into what the user owns and what is
-//! hidden from them: Agent Displays of any instance, AeroSpace's closet and
+//! hidden from them: Agent Displays of any instance, `AeroSpace`'s closet and
 //! mirror secondaries. The Displays window draws only `ui_tiles`; Universal
 //! Control counts `uc_set`. Pure: the app classifies each display from its
 //! hardware ids and hands the list over.
@@ -16,40 +16,40 @@ pub enum Class {
     Ours,
     /// An Agent Display of another Agent Screen instance.
     OtherInstance,
-    /// AeroSpace's closet (vendor 0x4145, model 1).
+    /// `AeroSpace`'s closet (vendor 0x4145, model 1).
     Closet,
     /// A user display that shows another display's content.
     MirrorSecondary,
 }
 
 impl Class {
-    pub const ALL: [Class; 5] = [
-        Class::User,
-        Class::Ours,
-        Class::OtherInstance,
-        Class::Closet,
-        Class::MirrorSecondary,
+    pub const ALL: [Self; 5] = [
+        Self::User,
+        Self::Ours,
+        Self::OtherInstance,
+        Self::Closet,
+        Self::MirrorSecondary,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Class::User => "user",
-            Class::Ours => "ours",
-            Class::OtherInstance => "other-instance",
-            Class::Closet => "closet",
-            Class::MirrorSecondary => "mirror-secondary",
+            Self::User => "user",
+            Self::Ours => "ours",
+            Self::OtherInstance => "other-instance",
+            Self::Closet => "closet",
+            Self::MirrorSecondary => "mirror-secondary",
         }
     }
 
     /// Whether the user never sees it as a screen of theirs.
     pub fn hidden(self) -> bool {
-        matches!(self, Class::Ours | Class::OtherInstance | Class::Closet)
+        matches!(self, Self::Ours | Self::OtherInstance | Self::Closet)
     }
 }
 
 /// Agent Screen's vendor number, every instance's.
 pub const AGENT_VENDOR: u32 = 0x5353;
-/// AeroSpace's closet: this vendor with model 1.
+/// `AeroSpace`'s closet: this vendor with model 1.
 pub const CLOSET_VENDOR: u32 = 0x4145;
 
 /// The class of a display from its hardware ids. `ours` says it is one of
@@ -223,6 +223,10 @@ impl Inventory {
             Side::Right => d.bounds.max_x(),
         };
         let extreme = set.iter().map(|d| edge(d)).fold(f64::MIN, f64::max);
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+        )]
         let mut at = set.iter().filter(|d| edge(d) == extreme);
         match (at.next(), at.next()) {
             (Some(d), None) => Holder::Display {
@@ -238,7 +242,7 @@ impl Inventory {
 pub(crate) mod tests {
     use super::*;
 
-    pub fn display(id: DisplayId, class: Class, x: f64, y: f64, w: f64, h: f64) -> Online {
+    pub(crate) fn display(id: DisplayId, class: Class, x: f64, y: f64, w: f64, h: f64) -> Online {
         Online {
             id,
             uuid: format!("00000000-0000-0000-0000-{id:012X}"),
@@ -255,7 +259,7 @@ pub(crate) mod tests {
     /// The developer's shape: built-in, closet bottom right, five of ours
     /// right of the built-in, another instance's display, and a mirror
     /// secondary of the built-in.
-    pub fn developer() -> Inventory {
+    pub(crate) fn developer() -> Inventory {
         let mut builtin = display(1, Class::User, 0., 0., 1728., 1117.);
         builtin.main = true;
         builtin.builtin = true;
@@ -265,7 +269,7 @@ pub(crate) mod tests {
             displays.push(display(
                 10 + i,
                 Class::Ours,
-                1728. + 1280. * i as f64,
+                1728. + 1280. * f64::from(i),
                 -800.,
                 1280.,
                 800.,

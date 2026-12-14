@@ -3,7 +3,7 @@
 //! reply carries, and the moves `window_turn` decides.
 //!
 //! The model decides; this side counts calls, moves windows one at a time
-//! with `agent::transfer_window`, and answers place_window for a window
+//! with `agent::transfer_window`, and answers `place_window` for a window
 //! another live session has.
 
 use super::off;
@@ -165,8 +165,8 @@ pub(super) fn promise_arg(
 }
 
 /// The call on display `id` names window `window`, which is away from it
-/// on a visit: it fails at once with the entry (place_window and
-/// wait_for_change excepted, which the caller leaves out).
+/// on a visit: it fails at once with the entry (`place_window` and
+/// `wait_for_change` excepted, which the caller leaves out).
 pub(super) fn away_error(
     core: &Entity<Core>,
     id: DisplayId,
@@ -243,7 +243,7 @@ impl Drop for CallTurn {
         if !self.ended {
             ENDED.with(|e| {
                 e.borrow_mut()
-                    .push((self.id, self.window, self.call, Instant::now()))
+                    .push((self.id, self.window, self.call, Instant::now()));
             });
         }
     }
@@ -258,7 +258,7 @@ pub(crate) fn settle(c: &mut Core) {
     }
     let now = c.elapsed_ms();
     for (id, window, call, at) in ended {
-        let at = now.saturating_sub(at.elapsed().as_millis() as u64);
+        let at = now.saturating_sub(crate::num::millis(at.elapsed()));
         c.displays.turns.call_end(id, window, call, at);
     }
 }
@@ -319,7 +319,7 @@ pub(super) async fn apply_turn(
             log::info!(
                 "display {id}: turn {} for {}",
                 turn.map_or("purpose", Turn::as_str),
-                window.map_or("every window".to_string(), |w| format!("window {w}"))
+                window.map_or_else(|| "every window".to_string(), |w| format!("window {w}"))
             );
             cx.notify();
         }
@@ -372,7 +372,7 @@ pub(super) fn attach(
 /// the windows away from it go; a window it took on a visit, or one a
 /// session waits for, is moved on by the mover instead of going home.
 /// Returns those windows, which stay out of the Handovers it sends home.
-pub fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
+pub(crate) fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
     settle(core);
     core.displays.turns.display_ended(id);
     let due = core.displays.turn_leaving(id);
@@ -389,6 +389,6 @@ pub(crate) fn reconcile_ended_handovers(c: &mut Core, cx: &mut gpui::Context<Cor
 }
 
 /// Kick the mover from a model change outside a call.
-pub fn kick(core: &Entity<Core>, cx: &mut AsyncApp) {
+pub(crate) fn kick(core: &Entity<Core>, cx: &mut AsyncApp) {
     ensure_mover(core, cx);
 }

@@ -1,4 +1,5 @@
 use crate::{lifecycle, mac};
+use agent_screen_model::sync::LockExt as _;
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,10 +58,10 @@ impl AsyncWriter {
         let worker_queue = Arc::clone(&queue);
         if std::thread::Builder::new()
             .name("agent-screen-log".into())
-            .spawn(move || Self::run(worker_queue, sink))
+            .spawn(move || Self::run(&worker_queue, sink))
             .is_err()
         {
-            queue.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+            queue.state.locked().closed = true;
         }
         Self {
             queue,
@@ -68,17 +69,17 @@ impl AsyncWriter {
         }
     }
 
-    fn run<W: Write>(queue: Arc<AsyncQueue>, sink: W) {
+    fn run<W: Write>(queue: &AsyncQueue, sink: W) {
         let mut out = BufWriter::new(sink);
         let mut batch = Vec::new();
         loop {
             let (dropped, batch_end_seq) = {
-                let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = queue.state.locked();
                 while state.lines.is_empty() && state.dropped == 0 && !state.closed {
                     state = queue
                         .has_work
                         .wait(state)
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
                 if state.lines.is_empty() && state.dropped == 0 && state.closed {
                     break;
@@ -89,22 +90,23 @@ impl AsyncWriter {
                 (dropped, end_seq)
             };
             if dropped > 0 {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "Agent Screen WARN: dropped {dropped} log lines while stderr was stalled"
-                );
+                )
+                .ok();
             }
             for line in batch.drain(..) {
-                let _ = out.write_all(line.as_bytes());
+                out.write_all(line.as_bytes()).ok();
             }
-            let _ = out.flush();
-            let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            out.flush().ok();
+            let mut state = queue.state.locked();
             if batch_end_seq > state.flushed_seq {
                 state.flushed_seq = batch_end_seq;
             }
             queue.flushed.notify_all();
         }
-        let _ = out.flush();
+        out.flush().ok();
     }
 
     fn write_line(&self, line: String) {
@@ -112,7 +114,7 @@ impl AsyncWriter {
             write_direct(&line);
             return;
         }
-        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.queue.state.locked();
         if state.closed {
             drop(state);
             write_direct(&line);
@@ -130,7 +132,7 @@ impl AsyncWriter {
 
     fn flush(&self) {
         let deadline = Instant::now() + FLUSH_TIMEOUT;
-        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.queue.state.locked();
         let target = state.enqueued_seq;
         while state.flushed_seq < target && !state.closed {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -143,7 +145,7 @@ impl AsyncWriter {
                 .queue
                 .flushed
                 .wait_timeout(state, remaining)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
             if timed_out.timed_out() {
                 break;
@@ -162,7 +164,7 @@ impl AsyncWriter {
 
 impl Drop for AsyncWriter {
     fn drop(&mut self) {
-        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.queue.state.locked();
         state.closed = true;
         self.queue.has_work.notify_all();
         self.queue.flushed.notify_all();
@@ -176,8 +178,8 @@ static LOG_WRITER: OnceLock<AsyncWriter> = OnceLock::new();
 /// debug log is for.
 fn write_direct(line: &str) {
     let mut stderr = std::io::stderr().lock();
-    let _ = stderr.write_all(line.as_bytes());
-    let _ = stderr.flush();
+    stderr.write_all(line.as_bytes()).ok();
+    stderr.flush().ok();
     if debug_switch()
         && let Some(path) = debug_file_path()
     {
@@ -196,6 +198,7 @@ fn log_writer() -> &'static AsyncWriter {
         extern "C" fn flush_at_exit() {
             enter_direct_mode();
         }
+        // SAFETY: `flush_at_exit` is a plain `extern "C"` function with no arguments, and it stays valid for the life of the process.
         unsafe {
             libc::atexit(flush_at_exit);
         }

@@ -13,14 +13,14 @@ use gpui::{
 use std::ops::Range;
 
 /// What the field asks of the card.
-pub enum ReplyEvent {
+pub(crate) enum ReplyEvent {
     Send(String),
     Cancel,
     /// The user clicked the field: the card takes the keyboard for it.
     Focus,
 }
 
-pub struct ReplyField {
+pub(crate) struct ReplyField {
     pub focus: FocusHandle,
     pub content: String,
     /// The caret, as a byte offset into `content`.
@@ -39,7 +39,7 @@ impl EventEmitter<ReplyEvent> for ReplyField {}
 
 impl ReplyField {
     /// `colors`: the text, the placeholder and the caret.
-    pub fn new(
+    pub(crate) fn new(
         placeholder: SharedString,
         colors: (Hsla, Hsla, Hsla),
         cx: &mut Context<Self>,
@@ -58,7 +58,7 @@ impl ReplyField {
     }
 
     /// Type `text` as if the user had, for the debug hook.
-    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.content = text.to_string();
         self.caret = self.content.len();
         self.marked = None;
@@ -66,7 +66,7 @@ impl ReplyField {
     }
 
     /// Whether the input method is composing: it owns the keys meanwhile.
-    pub fn composing(&self) -> bool {
+    pub(crate) fn composing(&self) -> bool {
         self.marked.is_some()
     }
 
@@ -162,7 +162,7 @@ impl ReplyField {
     fn replace(&mut self, range: Option<Range<usize>>, text: &str) -> Range<usize> {
         let range = range
             .map(|r| self.range_from_utf16(&r))
-            .or(self.marked.clone())
+            .or_else(|| self.marked.clone())
             .unwrap_or(self.caret..self.caret);
         self.content.replace_range(range.clone(), text);
         range.start..range.start + text.len()
@@ -344,7 +344,7 @@ impl Element for Line {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        (): &mut (),
         window: &mut Window,
         cx: &mut App,
     ) -> Painted {
@@ -422,7 +422,7 @@ impl Element for Line {
         _: Option<&GlobalElementId>,
         _: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        (): &mut (),
         painted: &mut Painted,
         window: &mut Window,
         cx: &mut App,
@@ -434,14 +434,17 @@ impl Element for Line {
             cx,
         );
         let origin = point(bounds.origin.x - painted.scroll, bounds.origin.y);
-        let _ = painted.line.paint(
-            origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+        painted
+            .line
+            .paint(
+                origin,
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
         if focus.is_focused(window)
             && let Some(caret) = painted.caret.take()
         {

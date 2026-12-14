@@ -15,16 +15,12 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, instance, json, run, sh, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, check, e2e_println, json, run_e2e, sh, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test();
         // Quitting releases the spare, wherever it is.
@@ -74,7 +70,7 @@ fn test() -> Result<()> {
         tool("origin")?,
         &[&id, &edge.0.to_string(), &edge.1.to_string()],
     )?;
-    println!("  moved the spare to {edge:?}: {}", moved.trim());
+    e2e_println!("  moved the spare to {edge:?}: {}", moved.trim());
     let beside = |b: [i64; 4]| b[0] == edge.0 && b[1] < main[1] + main[3] && b[1] + b[3] > main[1];
     let until = Instant::now() + Duration::from_secs(5);
     let mut now = bounds(&id)?;

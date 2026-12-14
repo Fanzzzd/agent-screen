@@ -1,5 +1,5 @@
 //! A click with the user's real pointer (ADR 0013, "Clicks"). Some apps
-//! take a click sent in the background only partway: WeCom selects a
+//! take a click sent in the background only partway: `WeCom` selects a
 //! sidebar row and never opens the conversation (issue #134). Agent Screen
 //! can't tell that a click had no effect; the agent sees it in a
 //! screenshot and asks again with `real_input: true`. That click goes
@@ -14,7 +14,7 @@ pub const GAP_MS: u64 = 40;
 // double-click speed setting goes down to about 0.15 s between presses.
 const _: () = assert!(HOLD_MS + GAP_MS < 150);
 
-/// How long a loan waits for its app to take AXFrontmost before it
+/// How long a loan waits for its app to take `AXFrontmost` before it
 /// activates the app, and how long it then waits for the activation.
 pub const FRONT_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 pub const FRONT_ACTIVATE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -23,13 +23,13 @@ pub const FRONT_ACTIVATE_WAIT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwardStep {
     Wait,
-    /// The app took the AXFrontmost write and stayed behind, as Dia does
-    /// (issue #255): bring it through NSRunningApplication.
+    /// The app took the `AXFrontmost` write and stayed behind, as Dia does
+    /// (issue #255): bring it through `NSRunningApplication`.
     Activate,
     GiveUp,
 }
 
-/// The loan's step `elapsed` after its AXFrontmost write, with the app still
+/// The loan's step `elapsed` after its `AXFrontmost` write, with the app still
 /// behind; `activated` says whether it activated the app already.
 pub fn forward_step(elapsed: std::time::Duration, activated: bool) -> ForwardStep {
     if !activated {
@@ -297,6 +297,10 @@ pub fn same_element(before: Option<&Identity>, now: Option<&Identity>) -> bool {
 }
 
 /// What the success reply says of the wait, in tenths of a second.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "tenths of a second since the ask"
+)]
 pub fn waited_seconds(asked_ms: u64, now_ms: u64) -> f64 {
     (now_ms.saturating_sub(asked_ms) / 100) as f64 / 10.0
 }
@@ -309,20 +313,20 @@ pub enum Button {
 }
 
 impl Button {
-    pub fn parse(name: &str) -> Option<Button> {
+    pub fn parse(name: &str) -> Option<Self> {
         match name {
-            "left" => Some(Button::Left),
-            "right" => Some(Button::Right),
-            "middle" => Some(Button::Middle),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "middle" => Some(Self::Middle),
             _ => None,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Button::Left => "left",
-            Button::Right => "right",
-            Button::Middle => "middle",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
         }
     }
 }
@@ -358,13 +362,13 @@ pub struct Click {
 
 impl Click {
     /// A click the queue can run: one to three presses of one button.
-    pub fn new(button: Button, count: i64) -> Option<Click> {
+    pub fn new(button: Button, count: i64) -> Option<Self> {
         let count = u8::try_from(count).ok().filter(|c| (1..=3).contains(c))?;
-        Some(Click { button, count })
+        Some(Self { button, count })
     }
 
     /// The click a `computer` action makes.
-    pub fn of_action(action: &str) -> Option<Click> {
+    pub fn of_action(action: &str) -> Option<Self> {
         let (button, count) = match action {
             "left_click" => (Button::Left, 1),
             "right_click" => (Button::Right, 1),
@@ -373,7 +377,7 @@ impl Click {
             "triple_click" => (Button::Left, 3),
             _ => return None,
         };
-        Click::new(button, count)
+        Self::new(button, count)
     }
 
     /// The pointer moves to the point first. Then each press is released
@@ -401,6 +405,10 @@ impl Click {
 
 /// The queue's token for a click: the same click on the same window, at
 /// the same whole point with the same modifiers, finds its request again.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a rounded screen point fits i64"
+)]
 pub fn operation(window: u32, at: (f64, f64), click: Click, modifiers: i64) -> String {
     format!(
         "click:{window}:{},{}:{}:{}:{modifiers}",
@@ -419,6 +427,10 @@ pub fn contained(at: (f64, f64), display: Rect, window: Rect) -> bool {
 
 /// The point as the card shows it, in whole points from the display's
 /// top-left corner.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a rounded screen point fits i64"
+)]
 pub fn display_point(at: (f64, f64), display: Rect) -> (i64, i64) {
     (
         (at.0 - display.x).round() as i64,

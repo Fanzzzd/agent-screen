@@ -17,6 +17,17 @@ mod input_queue;
 mod menus;
 mod peek;
 mod peek_state;
+#[expect(
+    clippy::let_underscore_must_use,
+    clippy::needless_pass_by_value,
+    clippy::redundant_closure_for_method_calls,
+    clippy::semicolon_if_nothing_returned,
+    clippy::unused_self,
+    clippy::use_self,
+    unreachable_pub,
+    unused_qualifications,
+    reason = "ui/shell/phone/ is deferred for parallel branch feat/simplify-usb-phone-setup"
+)]
 mod phone;
 mod regather;
 mod requests;
@@ -65,37 +76,48 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-pub use bootstrap::{DEBUG_TICK_OFF, start};
+pub(crate) use bootstrap::{DEBUG_TICK_OFF, start};
 use glow::GlowState;
 use peek_state::PeekState;
 
+/// Runs `/usr/bin/open` with `args`. A failure to start it is logged, since
+/// the user can open the page or file by hand.
+pub(crate) fn open_with(args: &[&std::ffi::OsStr]) {
+    if let Err(error) = std::process::Command::new("/usr/bin/open")
+        .args(args)
+        .spawn()
+    {
+        log::warn!("could not run open: {error}");
+    }
+}
+
 /// Run `f` on the shell once the current update is done. Views call this
 /// from their listeners, since the shell in turn updates the views.
-pub fn tell(
+pub(crate) fn tell(
     shell: &WeakEntity<Shell>,
     cx: &mut App,
     f: impl FnOnce(&mut Shell, &mut Context<Shell>) + 'static,
 ) {
     let shell = shell.clone();
     cx.defer(move |cx| {
-        let _ = shell.update(cx, f);
+        shell.update(cx, f).ok();
     });
 }
 
 /// The user pressed "Let the agent continue" for display `display` in
 /// `window`: it becomes key, as Agent Screen takes the front with it, and
 /// the actions waiting there for the user to leave an app run now.
-pub fn let_continue(
+pub(crate) fn let_continue(
     shell: &WeakEntity<Shell>,
     display: DisplayId,
     window: &gpui::Window,
     cx: &mut App,
 ) {
-    let Some(ns) = crate::mac::native::ns_window(window) else {
+    let Some(ns) = native::ns_window(window) else {
         return;
     };
-    crate::mac::native::make_key(&ns);
-    let number = ns.windowNumber() as u32;
+    native::make_key(&ns);
+    let number = u32::try_from(ns.windowNumber()).unwrap_or_default();
     tell(shell, cx, move |shell, cx| {
         crate::control::front_hold::press(shell.core.clone(), display, number, cx);
     });
@@ -109,10 +131,10 @@ thread_local! {
 /// The running shell, for debug control methods.
 /// The name kept for a client that didn't say its name. It is stored and
 /// logged as is; the UI shows it through `shown_client`.
-pub const UNNAMED_CLIENT: &str = "An agent";
+pub(crate) const UNNAMED_CLIENT: &str = crate::control::ui_bridge::UNNAMED_CLIENT;
 
 /// A client's name as the UI shows it, in the UI's language.
-pub fn shown_client(name: &str) -> String {
+pub(crate) fn shown_client(name: &str) -> String {
     if name == UNNAMED_CLIENT {
         t("An agent", "Agent").to_string()
     } else {
@@ -120,7 +142,7 @@ pub fn shown_client(name: &str) -> String {
     }
 }
 
-pub fn current() -> Option<WeakEntity<Shell>> {
+pub(crate) fn current() -> Option<WeakEntity<Shell>> {
     CURRENT.with(|c| c.borrow().as_ref().map(Entity::downgrade))
 }
 
@@ -128,7 +150,7 @@ pub fn current() -> Option<WeakEntity<Shell>> {
 pub(crate) use crate::ui::kit::{HINT_DELAY, hint};
 
 /// Hints over thumbnails wait longer, so scanning the tiles shows none.
-pub const TILE_HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
+pub(crate) const TILE_HINT_DELAY: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// A window being dragged by its title bar, from the user's desktop.
 struct Drag {
@@ -137,7 +159,11 @@ struct Drag {
     last_check: Instant,
 }
 
-pub struct Shell {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of separate machines (queue, mode, picker), each read on its own"
+)]
+pub(crate) struct Shell {
     core: Entity<Core>,
     /// Where the next Give or Take Back menu opens, in global top-left
     /// points, for `debugShow`: the pointer's place otherwise.
@@ -228,7 +254,6 @@ pub struct Shell {
     crash_card: Option<(WindowHandle<CrashCard>, Retained<NSWindow>)>,
     crash: Option<agent_screen_model::crash::Record>,
     crash_card_shown: bool,
-    crash_preview: bool,
     /// The Update card (ADR 0012), what it shows, and whether it shows.
     update_card: Option<(WindowHandle<UpdateCard>, Retained<NSWindow>)>,
     update_notice: agent_screen_model::update::Notice,
@@ -236,8 +261,6 @@ pub struct Shell {
     /// Bug reports: the user's setting and consent, what waits for it and
     /// what was opened.
     pub reports: Reports,
-    /// Reports `debugShow` queued: Open on GitHub drops them unopened.
-    report_previews: HashSet<u64>,
     /// The Input Bar, and whether it shows.
     bar: Option<(WindowHandle<InputBar>, Retained<NSWindow>)>,
     bar_shown: bool,
@@ -258,7 +281,7 @@ pub struct Shell {
     phone_ticks: u64,
     /// The display new windows go to after the user typed in a launcher
     /// while working in the Viewer, and until when.
-    launch_here: Option<(DisplayId, std::time::Instant)>,
+    launch_here: Option<(DisplayId, Instant)>,
     /// When the Viewer's open animation lands.
     viewer_settled_at: Instant,
     /// Displays known to have ended, to notice one ending.
@@ -314,8 +337,6 @@ pub struct Shell {
     /// Setting it up is running.
     colorsync_busy: bool,
     colorsync_error: Option<String>,
-    /// Test hook: the setup window shows both permissions missing.
-    setup_preview: bool,
     setup: Option<WindowHandle<Setup>>,
     recordings: Option<WindowHandle<Recordings>>,
     /// The Displays window, while it is open.
@@ -336,10 +357,10 @@ pub struct Shell {
     /// Active permission-grant wait state (which permission, stuck watch,
     /// deferred focus return across sheets, and throttled AX list scans).
     perm_wait: PermissionWait,
+    /// `debugShow` previews of the setup window and its panes.
+    previews: Previews,
     /// Permissions previously observed granted on this instance (`crates/store`).
     permissions_seen: agent_screen_store::records::PermissionsSeen,
-    /// `debugShow setup-still-off` / `setup-duplicate`: the preview shows that note.
-    preview_stuck: Option<agent_screen_model::assist::StuckReason>,
     /// Screen Recording came on while running and capture still fails.
     restart: bool,
     /// Every agent client found on this Mac, or with Agent Screen in its
@@ -356,15 +377,9 @@ pub struct Shell {
     agent_errors: Vec<(&'static str, String)>,
     /// The menu's Connect Agents waits for the probe.
     connect_after_probe: bool,
-    /// `debugShow setup-agents-…`: rows made up for the surface named.
-    agents_preview: Option<&'static str>,
-    /// `debugShow setup-update-pending`: an update as if downloaded, which
-    /// Restart never installs; `setup-attention`: notifications as denied.
-    update_preview: bool,
-    notifications_preview: bool,
     /// The last window counts per display, for Settings' Overview, and the
     /// Agent Displays it last showed.
-    window_counts: std::collections::HashMap<DisplayId, usize>,
+    window_counts: HashMap<DisplayId, usize>,
     settings_displays: Vec<setup_ui::LiveDisplay>,
     snippet_copied: Option<agent_screen_mcp::install::Snippet>,
     prompt_copied: bool,
@@ -384,24 +399,34 @@ pub struct Shell {
     /// Where the bundle runs from, read at launch: a temporary place shows
     /// the Move to Applications banner.
     location: agent_screen_model::location::Location,
-    /// `debugShow setup-temp-location…`: the banner as from the disk
-    /// image, without moving anything.
-    location_preview: bool,
     moving: setup_ui::MoveStep,
     reset: setup_ui::ResetStep,
-    /// `debugShow setup-reset-…`: Reset & Reopen does nothing.
-    reset_preview: bool,
+}
+
+/// True when two screen measures differ at all.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+)]
+pub(crate) fn differs(a: f64, b: f64) -> bool {
+    a != b
 }
 
 /// Pixel size a thumbnail needs: twice its width in points, for Retina.
 fn thumbnail_pixels(display: (f64, f64)) -> (u32, u32) {
-    let width = peek_ui::TILE_WIDTH as f64 * 2.0;
-    (width as u32, (width * display.1 / display.0) as u32)
+    let width = f64::from(peek_ui::TILE_WIDTH) * 2.0;
+    (
+        crate::num::trunc_u32(width),
+        crate::num::trunc_u32(width * display.1 / display.0),
+    )
 }
 
 /// Pixel size a display is captured at.
 fn pixels(display: (f64, f64)) -> (u32, u32) {
-    ((display.0 * 2.0) as u32, (display.1 * 2.0) as u32)
+    (
+        crate::num::trunc_u32(display.0 * 2.0),
+        crate::num::trunc_u32(display.1 * 2.0),
+    )
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
@@ -455,7 +480,7 @@ fn offset(r: NSRect, dy: f64) -> NSRect {
 /// asks to save. Only the user's move away from a Takeover is a Done
 /// Signal (ADR 0027).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum By {
+pub(crate) enum By {
     User,
     App,
 }
@@ -498,7 +523,7 @@ fn picker_frame(at: (f64, f64), height: f32, screens: &[(NSRect, NSRect)]) -> NS
         .map_or(menu, |&(_, visible)| keep_inside(menu, visible))
 }
 
-pub fn beep() {
+pub(crate) fn beep() {
     objc2_app_kit::NSBeep();
 }
 
@@ -507,13 +532,44 @@ pub fn beep() {
 /// displays). The guard runs on its own thread plus an active HID motion/drag
 /// tap once Accessibility is granted, so main-thread stalls never trap the
 /// pointer.
-fn cursor_guard(core: Entity<Core>, cx: &mut App) {
+fn cursor_guard(core: &Entity<Core>, cx: &mut App) {
     crate::mac::cursor_guard::set_owned_virtual_ids(core.read(cx).virtual_ids());
     crate::mac::cursor_guard::start();
-    cx.observe(&core, |core, cx| {
+    cx.observe(core, |core, cx| {
         crate::mac::cursor_guard::set_owned_virtual_ids(core.read(cx).virtual_ids());
     })
     .detach();
+}
+
+/// `debugShow` previews: of the setup window and its panes, of the crash
+/// card and of Bug Report cards.
+#[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent test hooks, each set by its own surface"
+)]
+struct Previews {
+    /// A crash card that is not on disk: Report… and Dismiss leave the real
+    /// one alone.
+    crash: bool,
+    /// Reports `debugShow` queued, by id: Open on GitHub drops them unopened.
+    reports: HashSet<u64>,
+    /// The setup window shows both permissions missing.
+    setup: bool,
+    /// `setup-still-off` / `setup-duplicate`: the preview shows that note.
+    stuck: Option<agent_screen_model::assist::StuckReason>,
+    /// `setup-agents-…`: rows made up for the surface named.
+    agents: Option<&'static str>,
+    /// `setup-update-pending`: an update as if downloaded, which Restart
+    /// never installs.
+    update: bool,
+    /// `setup-attention`: notifications as denied.
+    notifications: bool,
+    /// `setup-temp-location…`: the banner as from the disk image, without
+    /// moving anything.
+    location: bool,
+    /// `setup-reset-…`: Reset & Reopen does nothing.
+    reset: bool,
 }
 
 /// State for an in-progress permission grant flow: which permission we sent
@@ -553,7 +609,7 @@ impl PermissionWait {
 type AutonomySeen = (agent_screen_model::autonomy::Mode, bool, bool);
 
 /// The menu's Autonomy items (ADR 0025).
-pub struct AutonomyItems {
+pub(crate) struct AutonomyItems {
     /// Stop and Switch to Ask, while the mode is Auto or YOLO.
     pub stop: Option<String>,
     /// The submenu's title, which names the mode.

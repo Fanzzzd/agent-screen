@@ -18,9 +18,9 @@ pub fn tool(name: &str) -> Result<PathBuf> {
             "/usr/bin/swiftc",
             &[
                 "-O",
-                source.to_str().unwrap(),
+                source.to_str().expect("e2e paths are valid UTF-8"),
                 "-o",
-                binary.to_str().unwrap(),
+                binary.to_str().expect("e2e paths are valid UTF-8"),
             ],
         )?;
     }
@@ -38,7 +38,10 @@ pub fn prebuild_tools() {
     let stale: Vec<String> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "swift"))
-        .filter(|p| modified(&out().join(p.file_stem().unwrap())) < modified(p))
+        .filter(|p| {
+            p.file_stem()
+                .is_some_and(|stem| modified(&out().join(stem)) < modified(p))
+        })
         .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
         .collect();
     if stale.is_empty() {
@@ -46,11 +49,11 @@ pub fn prebuild_tools() {
     }
     sign_step("building test helpers, you can keep working / 正在编译测试工具，可以继续操作");
     for name in stale {
-        let _ = tool(&name);
+        tool(&name).ok();
     }
 }
 
-/// tools/field.swift as an app, so launch_app takes it.
+/// tools/field.swift as an app, so `launch_app` takes it.
 pub fn field_app() -> Result<PathBuf> {
     swift_app("field", "Field")
 }
@@ -99,8 +102,8 @@ pub fn dropdown_app() -> Result<PathBuf> {
 }
 
 /// tools/qtlist.py as an app: a real Qt search box with a list of results,
-/// run by PySide6 from a venv in target/e2e/qtenv. The first call
-/// makes the venv with uv and downloads PySide6 (about 350 MB). None when
+/// run by `PySide6` from a venv in target/e2e/qtenv. The first call
+/// makes the venv with uv and downloads `PySide6` (about 350 MB). None when
 /// uv is missing or the download fails, with the reason printed.
 pub fn qt_list_app() -> Result<Option<PathBuf>> {
     let env = out().join("qtenv");
@@ -115,11 +118,11 @@ pub fn qt_list_app() -> Result<Option<PathBuf>> {
     };
     if !has_qt(&python) {
         let Ok(uv) = sh("/usr/bin/which", &["uv"]) else {
-            println!("no uv to make the Qt venv; install it with `brew install uv`");
+            crate::e2e_println!("no uv to make the Qt venv; install it with `brew install uv`");
             return Ok(None);
         };
         let uv = uv.trim().to_string();
-        println!("making target/e2e/qtenv with PySide6, once");
+        crate::e2e_println!("making target/e2e/qtenv with PySide6, once");
         let made = sh(
             &uv,
             &[
@@ -132,7 +135,7 @@ pub fn qt_list_app() -> Result<Option<PathBuf>> {
                 "only-system",
                 "-p",
                 "3.13",
-                env.to_str().unwrap(),
+                env.to_str().expect("e2e paths are valid UTF-8"),
             ],
         )
         .and_then(|_| {
@@ -143,24 +146,24 @@ pub fn qt_list_app() -> Result<Option<PathBuf>> {
                     "install",
                     "-q",
                     "-p",
-                    python.to_str().unwrap(),
+                    python.to_str().expect("e2e paths are valid UTF-8"),
                     "PySide6-Essentials",
                 ],
             )
         });
         if let Err(error) = made {
-            println!("could not install PySide6: {error}");
+            crate::e2e_println!("could not install PySide6: {error}");
             return Ok(None);
         }
         if !has_qt(&python) {
-            println!("PySide6 installed but doesn't import");
+            crate::e2e_println!("PySide6 installed but doesn't import");
             return Ok(None);
         }
     }
     let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
     let script = tools.join("qtlist.py");
     let app = out().join("QtList.app");
-    let _ = std::fs::remove_dir_all(&app);
+    std::fs::remove_dir_all(&app).ok();
     let macos = app.join("Contents/MacOS");
     std::fs::create_dir_all(&macos)?;
     // The bundle's executable is tools/qtlaunch.c, which runs the script
@@ -182,7 +185,7 @@ pub fn qt_list_app() -> Result<Option<PathBuf>> {
         paths.next().context("no site-packages")?,
     );
     if !Path::new(library).exists() {
-        println!(
+        crate::e2e_println!(
             "the venv's Python is no framework build ({library} is missing); make target/e2e/qtenv with Homebrew's or python.org's 3.13"
         );
         return Ok(None);
@@ -194,9 +197,15 @@ pub fn qt_list_app() -> Result<Option<PathBuf>> {
             &format!("-DPYLIB={}", quoted(library)),
             &format!("-DPYPATH={}", quoted(packages)),
             &format!("-DSCRIPT={}", quoted(&script.display().to_string())),
-            tools.join("qtlaunch.c").to_str().unwrap(),
+            tools
+                .join("qtlaunch.c")
+                .to_str()
+                .expect("e2e paths are valid UTF-8"),
             "-o",
-            macos.join("QtList").to_str().unwrap(),
+            macos
+                .join("QtList")
+                .to_str()
+                .expect("e2e paths are valid UTF-8"),
         ],
     )?;
     std::fs::write(
@@ -211,27 +220,32 @@ pub fn qt_list_app() -> Result<Option<PathBuf>> {
     )?;
     sh(
         "/usr/bin/codesign",
-        &["--force", "--sign", "-", app.to_str().unwrap()],
+        &[
+            "--force",
+            "--sign",
+            "-",
+            app.to_str().expect("e2e paths are valid UTF-8"),
+        ],
     )?;
     Ok(Some(app))
 }
 
 /// tools/watch.swift as an app: buttons that change its window seconds
-/// after a press, for wait_for_change.
+/// after a press, for `wait_for_change`.
 pub fn watch_app() -> Result<PathBuf> {
     swift_app("watch", "Watch")
 }
 
 /// tools/websession.swift as an app: a window whose left-half click, or
-/// WEB_SESSION_AUTO_MS after launch, starts an ASWebAuthenticationSession,
+/// `WEB_SESSION_AUTO_MS` after launch, starts an `ASWebAuthenticationSession`,
 /// for which macOS asks the user first (#356).
 pub fn web_session_app() -> Result<PathBuf> {
     swift_app("websession", "WebSession")
 }
 
-/// tools/filedrag.swift as two apps, FileSource and FileDrop: a file icon
+/// tools/filedrag.swift as two apps, `FileSource` and `FileDrop`: a file icon
 /// that starts a system drag session, and a view that takes a dropped
-/// file. Separate bundle ids, so launch_app starts each in its own process.
+/// file. Separate bundle ids, so `launch_app` starts each in its own process.
 pub fn file_drag_apps() -> Result<(PathBuf, PathBuf)> {
     Ok((
         swift_app_as("filedrag", "FileSource", "filesource")?,
@@ -239,7 +253,6 @@ pub fn file_drag_apps() -> Result<(PathBuf, PathBuf)> {
     ))
 }
 
-/// A tool as an app named `name`, so launch_app takes it.
 fn swift_app(tool_name: &str, name: &str) -> Result<PathBuf> {
     swift_app_as(tool_name, name, tool_name)
 }
@@ -285,9 +298,14 @@ fn swift_app_as(tool_name: &str, name: &str, id: &str) -> Result<PathBuf> {
     std::fs::write(&plist_path, plist)?;
     if let Err(err) = sh(
         "/usr/bin/codesign",
-        &["--force", "--sign", "-", app.to_str().unwrap()],
+        &[
+            "--force",
+            "--sign",
+            "-",
+            app.to_str().expect("e2e paths are valid UTF-8"),
+        ],
     ) {
-        let _ = std::fs::remove_dir_all(&sig_dir);
+        std::fs::remove_dir_all(&sig_dir).ok();
         return Err(err);
     }
     Ok(app)

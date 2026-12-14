@@ -4,7 +4,7 @@
 use crate::model::DisplayId;
 
 /// Metadata for one active physical screen (excluding virtual Agent Displays
-/// and AeroSpace's closet).
+/// and `AeroSpace`'s closet).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhysicalScreen {
     pub id: DisplayId,

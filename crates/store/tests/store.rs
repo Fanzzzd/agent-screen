@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 /// A fresh, empty folder for one test.
 fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("as-store-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).expect("the scratch folder is created under the temp dir");
     dir
 }
 
@@ -36,7 +36,7 @@ impl Record for Shared {
     const KEY: &'static str = "shared";
     const SCOPE: Scope = Scope::Machine;
     fn decode(text: &str) -> Option<Self> {
-        Some(Shared(text.into()))
+        Some(Self(text.into()))
     }
     fn encode(&self) -> String {
         self.0.clone()
@@ -91,7 +91,7 @@ fn records_round_trip_on_both_scopes() {
     let other = Store::open(&dir, Some("u"));
     assert_eq!(other.get::<Count>(), None);
     assert_eq!(other.get::<Shared>(), Some(Shared("ab".into())));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn databases_are_private_to_the_user() {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "{name}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn two_handles_never_lose_an_update() {
         Store::open(&dir, Some("t")).get::<Count>(),
         Some(Count(400))
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Every file earlier versions kept, for `instance`, with the text each
@@ -220,7 +220,7 @@ fn legacy(instance: Option<&str>) -> Vec<(&'static str, Scope, String, &'static 
 
 fn write_legacy(dir: &Path, instance: Option<&str>) {
     for (_, _, name, text) in legacy(instance) {
-        std::fs::write(dir.join(name), text).unwrap();
+        std::fs::write(dir.join(name), text).expect("the legacy file is written");
     }
 }
 
@@ -231,7 +231,7 @@ fn rows(store: &Store, scope: Scope) -> Vec<(String, String)> {
         .scopes
         .into_iter()
         .find(|s| s.scope == scope)
-        .unwrap()
+        .expect("the dump lists every scope")
         .rows
         .into_iter()
         .map(|r| (r.key, r.value))
@@ -282,7 +282,7 @@ fn every_legacy_file_is_imported_verbatim() {
         for (_, _, name, _) in legacy(instance) {
             assert!(dir.join(&name).exists(), "{name}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
@@ -296,7 +296,7 @@ fn another_instances_legacy_files_are_not_imported() {
     assert!(rows(&store, Scope::Instance).is_empty());
     // The machine's are everyone's.
     assert_eq!(rows(&store, Scope::Machine), expected(None, Scope::Machine));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -319,7 +319,7 @@ fn legacy_files_are_imported_once_and_never_read_again() {
         Some(DesktopPicture("indigo".into()))
     );
     assert_eq!(again.get::<Identities>().unwrap().0.get("1"), None);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -355,7 +355,7 @@ fn a_corrupt_database_is_set_aside_and_imported_again() {
         Store::open(&dir, Some("t")).get::<Transit>(),
         Some(Transit { on: false })
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn a_database_it_cannot_make_lives_in_memory() {
     assert_eq!(store.get::<Setting>(), None);
     // The folder was left alone.
     assert!(dir.join("state-t.sqlite3").is_dir());
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -401,7 +401,7 @@ fn a_newer_schema_is_used_as_it_is() {
     let dump = store.dump();
     assert_eq!(dump.scopes[0].version, Some(99));
     assert_eq!(dump.scopes[0].health, Health::Ok);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -433,7 +433,7 @@ fn a_row_no_record_reads_any_more_leaves_the_store_healthy() {
             .iter()
             .any(|(k, _)| k == "spaces-noticed")
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -459,7 +459,7 @@ fn dump_never_makes_a_database() {
     );
     let json = dump.to_json();
     assert_eq!(json["scopes"][0]["scope"], "instance");
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -474,7 +474,7 @@ fn a_state_folder_that_is_a_file_lives_in_memory() {
     assert!(!store.put(&Count(2)));
     assert_eq!(store.update(|c: Count| (c.0, None)), 2);
     assert_eq!(store.dump().health(), Health::Volatile);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -513,7 +513,7 @@ fn a_revoked_autonomy_mode_is_not_brought_back_after_corruption() {
         b"garbage, not a database at all, no",
     )
     .unwrap();
-    let _ = std::fs::remove_file(dir.join("state-t.sqlite3-wal"));
+    std::fs::remove_file(dir.join("state-t.sqlite3-wal")).ok();
     let store = Store::open(&dir, Some("t"));
     assert_eq!(store.get::<Transit>(), Some(Transit { on: true }));
     assert_eq!(store.dump().scopes[0].health, Health::Recovered);
@@ -527,18 +527,18 @@ fn a_revoked_autonomy_mode_is_not_brought_back_after_corruption() {
     // Nor on the next launch: the set-aside copy says a database was here.
     let again = Store::open(&dir, Some("t"));
     assert_eq!(again.get::<Setting>(), None);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn a_database_made_again_while_open_elsewhere_is_never_rebuilt_twice() {
+    const HANDLES: usize = 8;
     let dir = folder("recover-race");
     std::fs::write(dir.join("autonomy-t.json"), GRANTING).unwrap();
     let path = dir.join("state-t.sqlite3");
     let garbage = b"garbage, not a database at all, not one bit of it";
     std::fs::write(&path, garbage).unwrap();
 
-    const HANDLES: usize = 8;
     let barrier = std::sync::Barrier::new(HANDLES);
     std::thread::scope(|s| {
         for _ in 0..HANDLES {
@@ -563,7 +563,7 @@ fn a_database_made_again_while_open_elsewhere_is_never_rebuilt_twice() {
         .collect();
     assert_eq!(set_aside.len(), 1, "{set_aside:?}");
     assert_eq!(std::fs::read(dir.join(&set_aside[0])).unwrap(), garbage);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -604,7 +604,7 @@ fn the_users_app_and_an_instance_named_default_never_share_a_database() {
         Some(r#"{"savedMs":1,"displays":[]}"#)
     );
     assert!(ledger(&user).unwrap().contains("\"displays\":[]"));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn an_existing_readable_database_is_made_private_on_open() {
         let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -666,7 +666,7 @@ fn a_read_never_waits_behind_a_write_waiting_for_another_process() {
         assert!(writer.join().unwrap());
     });
     assert_eq!(store.get::<Count>(), Some(Count(2)));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -681,7 +681,7 @@ fn an_instance_named_default_in_another_case_never_imports_the_users_grant() {
         Store::open(&dir, None).get::<Setting>().unwrap().mode(),
         Mode::Auto
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A file that fell back to memory keeps the write for this launch, yet
@@ -695,7 +695,7 @@ fn volatile_put_is_not_durable() {
     assert!(!store.put(&Count(5)));
     assert_eq!(store.get::<Count>(), Some(Count(5)));
     assert!(Store::open_in_memory().put(&Count(5)));
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

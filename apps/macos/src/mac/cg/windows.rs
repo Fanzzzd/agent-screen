@@ -1,5 +1,7 @@
 use super::{active_displays, cf, display_bounds, rect, window_display_role};
 use crate::model::{Rect, WindowTarget};
+use crate::num::{buffer_len_u32, nonneg, own_pid};
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
     CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreate,
@@ -8,30 +10,39 @@ use objc2_core_graphics::{
 
 /// Ids of every window, hidden, minimized and on other Spaces included,
 /// so one that only comes back into view isn't taken for new.
-pub fn all_ids() -> std::collections::HashSet<u32> {
+pub(crate) fn all_ids() -> std::collections::HashSet<u32> {
     window_ids(CGWindowListOption::OptionAll)
 }
 
 /// Ids of the on-screen windows, without their descriptions: a fraction of
 /// the cost of `on_screen_windows`, for telling new windows from old.
-pub fn on_screen_ids() -> std::collections::HashSet<u32> {
+pub(crate) fn on_screen_ids() -> std::collections::HashSet<u32> {
     window_ids(CGWindowListOption::OptionOnScreenOnly)
 }
 
 fn window_ids(option: CGWindowListOption) -> std::collections::HashSet<u32> {
+    ordered_ids(option).into_iter().collect()
+}
+
+fn ordered_ids(option: CGWindowListOption) -> Vec<u32> {
     let Some(list) = CGWindowListCreate(option, 0) else {
-        return Default::default();
+        return Vec::new();
     };
-    // The array holds the CGWindowIDs themselves, not CFNumbers.
+    // SAFETY: `list` is a live CFArray that this function holds.
     let count = unsafe { cf::CFArrayGetCount(&list) };
     (0..count)
-        .map(|i| unsafe { cf::CFArrayGetValueAtIndex(&list, i) } as usize as u32)
+        .filter_map(|i| {
+            // SAFETY: `i` is below the array's count, so it is in range. The array holds the CGWindowIDs themselves as
+            // pointer-sized values, not CFNumber objects, so the value is read as an integer and never dereferenced.
+            let raw = unsafe { cf::CFArrayGetValueAtIndex(&list, i) } as usize;
+            u32::try_from(raw).ok()
+        })
         .collect()
 }
 
 /// One entry of WindowServer's on-screen window list.
 #[derive(Clone, Debug)]
-pub struct WindowInfo {
+pub(crate) struct WindowInfo {
     pub target: WindowTarget,
     pub owner_name: String,
     pub title: String,
@@ -42,14 +53,14 @@ pub struct WindowInfo {
 }
 
 /// On-screen windows of other processes, front to back, desktop elements left out.
-pub fn on_screen_windows() -> Vec<WindowInfo> {
+pub(crate) fn on_screen_windows() -> Vec<WindowInfo> {
     window_list(CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements)
 }
 
 /// On-screen windows of other processes that `keep` takes by pid, layer
 /// and bounds, front to back, desktop elements left out. Nothing else of
 /// the others is read.
-pub fn on_screen_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<WindowInfo> {
+pub(crate) fn on_screen_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<WindowInfo> {
     window_list_where(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
@@ -59,8 +70,8 @@ pub fn on_screen_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<WindowInfo>
 
 /// Ids of on-screen windows of other processes that `keep` takes by pid,
 /// layer and bounds, desktop elements left out. Reads no strings or alpha.
-pub fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<u32> {
-    let me = std::process::id() as i32;
+pub(crate) fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<u32> {
+    let me = own_pid();
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -77,15 +88,15 @@ pub fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<u32> {
 /// On-screen windows of other processes, front to back, with their owner,
 /// level, alpha and bounds, desktop elements left out: what
 /// `agent_screen_model::open_menu` and `popup_hold` tell pop-ups from.
-pub fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
-    let me = std::process::id() as i32;
+pub(crate) fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
+    let me = own_pid();
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
         |pid, window, layer, bounds, info| {
             if pid != me {
-                let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
+                let alpha = alpha_of(info);
                 out.push(agent_screen_model::open_menu::Listed {
                     window,
                     pid,
@@ -102,30 +113,21 @@ pub fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
 /// Ids of the windows `on_screen_listed` reads, front to back, and those of
 /// Agent Screen's own among them, without their descriptions: a fraction
 /// of its cost, for looking often (`popups`).
-pub fn on_screen_ids_ordered() -> Vec<u32> {
-    let options =
-        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let Some(list) = CGWindowListCreate(options, 0) else {
-        return Vec::new();
-    };
-    // The array holds the CGWindowIDs themselves, not CFNumbers.
-    let count = unsafe { cf::CFArrayGetCount(&list) };
-    (0..count)
-        .map(|i| unsafe { cf::CFArrayGetValueAtIndex(&list, i) } as usize as u32)
-        .collect()
+pub(crate) fn on_screen_ids_ordered() -> Vec<u32> {
+    ordered_ids(CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements)
 }
 
 /// Window `window` alone, as `on_screen_listed` reads one, on screen or
 /// not, Agent Screen's own included. None when WindowServer's lookup by
 /// id has no such window, as a closed one.
-pub fn listed(window: u32) -> Option<agent_screen_model::open_menu::Listed> {
+pub(crate) fn listed(window: u32) -> Option<agent_screen_model::open_menu::Listed> {
     let mut out = None;
     list_raw(
         CGWindowListOption::OptionIncludingWindow,
         window,
         |pid, id, layer, bounds, info| {
             if id == window {
-                let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
+                let alpha = alpha_of(info);
                 out = Some(agent_screen_model::open_menu::Listed {
                     window,
                     pid,
@@ -141,7 +143,7 @@ pub fn listed(window: u32) -> Option<agent_screen_model::open_menu::Listed> {
 
 /// On-screen windows input can reach, front to back, without reading window
 /// titles. Filters by layer, alpha and owner before allocating anything.
-pub fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {
+pub(crate) fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {
     on_screen_hit_listed(menu, status)
         .into_iter()
         .map(|w| {
@@ -157,8 +159,11 @@ pub fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i6
 /// The same windows, the ones a press can reach, front to back, with their
 /// alpha: what a screenshot shows at a point, for
 /// `agent_screen_model::open_menu::aimed_popup`.
-pub fn on_screen_hit_listed(menu: i64, status: i64) -> Vec<agent_screen_model::open_menu::Listed> {
-    let me = std::process::id() as i32;
+pub(crate) fn on_screen_hit_listed(
+    menu: i64,
+    status: i64,
+) -> Vec<agent_screen_model::open_menu::Listed> {
+    let me = own_pid();
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -167,11 +172,11 @@ pub fn on_screen_hit_listed(menu: i64, status: i64) -> Vec<agent_screen_model::o
             if pid == me || !(0..1000).contains(&layer) || layer == menu || layer == status {
                 return;
             }
-            let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
+            let alpha = alpha_of(info);
             if alpha <= 0.0 {
                 return;
             }
-            let owner = unsafe { cf::string(info, cf::kCGWindowOwnerName) };
+            let owner = owner_of(info);
             if owner == "Window Server" || owner == "Dock" {
                 return;
             }
@@ -192,12 +197,12 @@ pub fn on_screen_hit_listed(menu: i64, status: i64) -> Vec<agent_screen_model::o
 /// Dock, and Window Server's menu bar strip so direct input can never click
 /// through protected items or Agent Screen's own authorization UI.
 #[derive(Clone, Copy, Debug)]
-pub struct UserDisplayHit {
+pub(crate) struct UserDisplayHit {
     pub target: WindowTarget,
     pub is_self_ui: bool,
     /// `false` when the topmost hit is system chrome (such as Window Server's
     /// layer 24/25 menu bar strip) whose receiving app cannot be verified from
-    /// CGWindowList alone.
+    /// `CGWindowList` alone.
     pub owner_known: bool,
 }
 
@@ -206,7 +211,7 @@ pub struct UserDisplayHit {
 /// items (`0..1000`) as well as Agent Screen's own interactive windows
 /// (excluding the click-through Red Glow at `BORDER_LEVEL` and the 1×1
 /// transparent anchor).
-pub fn user_display_hit_at(at: (f64, f64)) -> Option<super::UserDisplayHit> {
+pub(crate) fn user_display_hit_at(at: (f64, f64)) -> Option<UserDisplayHit> {
     hit_at(at, false)
 }
 
@@ -215,14 +220,16 @@ pub fn user_display_hit_at(at: (f64, f64)) -> Option<super::UserDisplayHit> {
 /// window at the dragging level doesn't hide it: a drag image passes
 /// clicks through, as `DragSight` reads it, so one floating over Settings
 /// or a Help Card mustn't make the point look like the app's own.
-pub fn own_ui_at(at: (f64, f64)) -> bool {
+pub(crate) fn own_ui_at(at: (f64, f64)) -> bool {
     hit_at(at, true).is_some_and(|hit| hit.is_self_ui)
 }
 
 fn hit_at(at: (f64, f64), skip_drag_images: bool) -> Option<UserDisplayHit> {
-    let me = std::process::id() as i32;
+    let me = own_pid();
     let border = crate::mac::native::BORDER_LEVEL as i64;
-    let dragging = CGWindowLevelForKey(CGWindowLevelKey::DraggingWindowLevelKey) as i64;
+    let dragging = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::DraggingWindowLevelKey,
+    ));
     let mut hit = None;
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -231,7 +238,7 @@ fn hit_at(at: (f64, f64), skip_drag_images: bool) -> Option<UserDisplayHit> {
             if hit.is_some() || !bounds.contains(at) {
                 return;
             }
-            let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
+            let alpha = alpha_of(info);
             if alpha <= 0.0 {
                 return;
             }
@@ -255,7 +262,7 @@ fn hit_at(at: (f64, f64), skip_drag_images: bool) -> Option<UserDisplayHit> {
             if !(0..1000).contains(&layer) {
                 return;
             }
-            let owner = unsafe { cf::string(info, cf::kCGWindowOwnerName) };
+            let owner = owner_of(info);
             if owner == "Window Server" {
                 // Window Server owns the interactive menu bar strip (layer 24+)
                 // whose actual receiving app cannot be inferred from the window
@@ -288,7 +295,7 @@ fn hit_at(at: (f64, f64), skip_drag_images: bool) -> Option<UserDisplayHit> {
 
 /// Every normal window of other processes, hidden, minimized and on other
 /// Spaces included.
-pub fn all_windows() -> Vec<WindowInfo> {
+pub(crate) fn all_windows() -> Vec<WindowInfo> {
     // Each app also owns a 30-point menu bar strip on every display.
     window_list_where(ALL_BUT_DESKTOP, 0, |_, layer, b| {
         layer == 0 && b.width > 40.0 && b.height > 40.0
@@ -296,7 +303,7 @@ pub fn all_windows() -> Vec<WindowInfo> {
 }
 
 /// Every window of `pid`, at any level and any size, on screen or not.
-pub fn windows_of(pid: i32) -> Vec<WindowInfo> {
+pub(crate) fn windows_of(pid: i32) -> Vec<WindowInfo> {
     window_list_where(CGWindowListOption::OptionAll, 0, |p, _, _| p == pid)
 }
 
@@ -313,8 +320,8 @@ pub(in crate::mac) const ALL_BUT_DESKTOP: CGWindowListOption = CGWindowListOptio
 /// and Save panels do. The app owns an empty window in front; WindowServer
 /// sends input to this one, which it lists as off screen, at the same
 /// place.
-pub fn remote_panels() -> Vec<WindowInfo> {
-    super::remote_panels_in(super::ALL_BUT_DESKTOP)
+pub(crate) fn remote_panels() -> Vec<WindowInfo> {
+    remote_panels_in(ALL_BUT_DESKTOP)
 }
 
 /// `remote_panels` from the list `options` asks for.
@@ -334,7 +341,7 @@ fn is_remote_service_path(path: &str) -> bool {
     path.contains(".xpc/Contents/MacOS/") || path.contains(".appex/Contents/MacOS/")
 }
 
-/// Whether a process runs from an XPC or ExtensionKit (`.appex`) remote view
+/// Whether a process runs from an XPC or `ExtensionKit` (`.appex`) remote view
 /// bundle, such as `openAndSavePanelService.xpc` or System Settings panes like
 /// `TimeMachineSettings.appex` (#205, #207). A process's path stays for its
 /// life, so each answer is kept while the pid lives on.
@@ -342,18 +349,20 @@ pub(crate) fn is_remote_view_service(pid: i32) -> bool {
     use std::collections::HashMap;
     use std::sync::Mutex;
     static KNOWN: Mutex<Option<HashMap<i32, bool>>> = Mutex::new(None);
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = KNOWN.locked();
     let known = known.get_or_insert_with(HashMap::new);
     if let Some(&remote) = known.get(&pid) {
         return remote;
     }
     let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    if n <= 0 {
+    // SAFETY: `path` is writable for the `buffersize` bytes passed; the call writes at most that many and returns how many, or 0 or less on failure.
+    let n =
+        unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), buffer_len_u32(path.len())) };
+    let Some(n) = nonneg(n).filter(|&n| n > 0) else {
         // Gone, or not ours to read: ask again next time.
         return false;
-    }
-    let remote = is_remote_service_path(&String::from_utf8_lossy(&path[..n as usize]));
+    };
+    let remote = is_remote_service_path(&String::from_utf8_lossy(&path[..n]));
     // A reused pid is a new process: forget the lot now and then.
     if known.len() > 4096 {
         known.clear();
@@ -363,8 +372,8 @@ pub(crate) fn is_remote_view_service(pid: i32) -> bool {
 }
 
 /// A window's global bounds, while it exists.
-pub fn window_bounds(window_id: u32) -> Option<Rect> {
-    super::window_bounds_using(window_id, None, |options, relative| {
+pub(crate) fn window_bounds(window_id: u32) -> Option<Rect> {
+    window_bounds_using(window_id, None, |options, relative| {
         window_list_where(options, relative, |_, _, _| true)
     })
 }
@@ -372,7 +381,7 @@ pub fn window_bounds(window_id: u32) -> Option<Rect> {
 /// Bounds for stamping input. A remote panel may be absent from a targeted
 /// lookup while the full window list still has its current frame. Check
 /// both owner and id; never substitute the host's frame or a cached frame.
-pub fn routing_window_bounds(target: WindowTarget) -> Option<Rect> {
+pub(crate) fn routing_window_bounds(target: WindowTarget) -> Option<Rect> {
     window_bounds_using(target.window_id, Some(target.pid), |options, relative| {
         window_list_where(options, relative, |pid, _, _| pid == target.pid)
     })
@@ -415,8 +424,8 @@ pub(in crate::mac) fn window_bounds_using(
 /// visible window above it covers the point, and whether a menu is open
 /// above it on the user's screens. A menu on an Agent Display, which the
 /// window may show, doesn't count. Any thread; one window list call.
-pub fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
-    let me = std::process::id() as i32;
+pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
+    let me = own_pid();
     let agent_screens: Vec<Rect> = active_displays()
         .into_iter()
         .filter(|&id| window_display_role(id) == crate::model::DisplayRole::Agent)
@@ -437,7 +446,7 @@ pub fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
             if pid == me && layer >= crate::mac::native::BORDER_LEVEL as i64 {
                 return;
             }
-            let alpha = unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0);
+            let alpha = alpha_of(info);
             if alpha <= 0.0 {
                 return;
             }
@@ -454,7 +463,7 @@ fn window_list(options: CGWindowListOption) -> Vec<WindowInfo> {
 }
 
 /// Id, layer and bounds of every on-screen window, this app's included.
-pub fn on_screen_frames() -> Vec<(u32, i64, Rect)> {
+pub(crate) fn on_screen_frames() -> Vec<(u32, i64, Rect)> {
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -467,7 +476,7 @@ pub fn on_screen_frames() -> Vec<(u32, i64, Rect)> {
 /// Id, layer and bounds of every on-screen window, including desktop elements
 /// (wallpaper) and this app's windows. Matches `on_screen_ids()`'s window set
 /// in a single WindowServer call.
-pub fn on_screen_frames_with_desktop() -> Vec<(u32, i64, Rect)> {
+pub(crate) fn on_screen_frames_with_desktop() -> Vec<(u32, i64, Rect)> {
     let mut out = Vec::new();
     list_raw(
         CGWindowListOption::OptionOnScreenOnly,
@@ -479,7 +488,7 @@ pub fn on_screen_frames_with_desktop() -> Vec<(u32, i64, Rect)> {
 
 /// Pid, layer and bounds of a single on-screen window (`OptionOnScreenOnly`),
 /// without allocating a vector or reading owner/title strings.
-pub fn on_screen_window_frame(target_id: u32) -> Option<(i32, i64, Rect)> {
+pub(crate) fn on_screen_window_frame(target_id: u32) -> Option<(i32, i64, Rect)> {
     let mut found = None;
     list_raw(
         CGWindowListOption::OptionOnScreenOnly,
@@ -501,7 +510,7 @@ fn window_list_where(
     relative: u32,
     keep: impl Fn(i32, i64, Rect) -> bool,
 ) -> Vec<WindowInfo> {
-    let me = std::process::id() as i32;
+    let me = own_pid();
     let mut out = Vec::new();
     list_raw(options, relative, |pid, window_id, layer, bounds, info| {
         if pid == me || !keep(pid, layer, bounds) {
@@ -509,11 +518,11 @@ fn window_list_where(
         }
         out.push(WindowInfo {
             target: WindowTarget { pid, window_id },
-            owner_name: unsafe { cf::string(info, cf::kCGWindowOwnerName) },
-            title: unsafe { cf::string(info, cf::kCGWindowName) },
+            owner_name: owner_of(info),
+            title: title_of(info),
             bounds,
             layer,
-            alpha: unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0),
+            alpha: alpha_of(info),
         });
     });
     out
@@ -528,25 +537,52 @@ fn list_raw(
     let Some(list) = CGWindowListCopyWindowInfo(options, relative) else {
         return;
     };
+    // SAFETY: `list` is a live CFArray that this function holds.
     let count = unsafe { cf::CFArrayGetCount(&list) };
     for i in 0..count {
-        unsafe {
-            let info = cf::CFArrayGetValueAtIndex(&list, i);
-            let Some(pid) = cf::int(info, cf::kCGWindowOwnerPID).map(|p| p as i32) else {
-                continue;
-            };
-            let Some(window_id) = cf::int(info, cf::kCGWindowNumber).map(|n| n as u32) else {
-                continue;
-            };
-            let layer = cf::int(info, cf::kCGWindowLayer).unwrap_or(0);
-            let mut r = CGRect::default();
-            let dict = cf::CFDictionaryGetValue(info, cf::kCGWindowBounds);
-            if !dict.is_null() {
-                cf::CGRectMakeWithDictionaryRepresentation(dict, &mut r);
-            }
-            each(pid, window_id, layer, rect(r), info);
-        }
+        // SAFETY: `i` is below the array's count, so it is in range. Each entry is a CFDictionary borrowed from `list`,
+        // which this function keeps alive past every use of `info` in the iteration.
+        let info = unsafe { cf::CFArrayGetValueAtIndex(&list, i) };
+        let Some((pid, window_id, layer, bounds)) = entry(info) else {
+            continue;
+        };
+        each(pid, window_id, layer, bounds, info);
     }
+}
+
+fn entry(info: cf::Ref) -> Option<(i32, u32, i64, Rect)> {
+    // SAFETY: `info` is a live window-info CFDictionary, as `list_raw` lends it, and the keys are CoreGraphics constants.
+    let (pid, window_id, layer, dict) = unsafe {
+        (
+            cf::int(info, cf::kCGWindowOwnerPID),
+            cf::int(info, cf::kCGWindowNumber),
+            cf::int(info, cf::kCGWindowLayer).unwrap_or(0),
+            cf::CFDictionaryGetValue(info, cf::kCGWindowBounds),
+        )
+    };
+    let pid = i32::try_from(pid?).ok()?;
+    let window_id = u32::try_from(window_id?).ok()?;
+    let mut r = CGRect::default();
+    if !dict.is_null() {
+        // SAFETY: `dict` is non-null and borrowed from `info`; `r` is a live `CGRect` the call fills in, and stays zeroed if `dict` is no rect.
+        unsafe { cf::CGRectMakeWithDictionaryRepresentation(dict, &raw mut r) };
+    }
+    Some((pid, window_id, layer, rect(r)))
+}
+
+fn alpha_of(info: cf::Ref) -> f64 {
+    // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
+    unsafe { cf::float(info, cf::kCGWindowAlpha) }.unwrap_or(1.0)
+}
+
+fn owner_of(info: cf::Ref) -> String {
+    // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
+    unsafe { cf::string(info, cf::kCGWindowOwnerName) }
+}
+
+fn title_of(info: cf::Ref) -> String {
+    // SAFETY: only called with a window-info dictionary `list_raw` lends its callback, which stays alive for the call; the key is a CG constant.
+    unsafe { cf::string(info, cf::kCGWindowName) }
 }
 
 #[cfg(all(test, debug_assertions))]

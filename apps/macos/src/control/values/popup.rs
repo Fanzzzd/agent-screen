@@ -1,4 +1,6 @@
-use super::{ControlError, Duration, Engine, PageChoice, Typed, ValueAccess, check, shown_text};
+use super::{
+    ControlError, Duration, Engine, PageChoice, PopupFacts, Typed, ValueAccess, check, shown_text,
+};
 use agent_screen_model::selection::{
     PopupKind, PopupMiss, Refusal, WebSelect, keys_for, popup_kind, popup_miss,
     popup_title_is_safe, web_select,
@@ -49,6 +51,55 @@ fn passed_note(keys: &str, kind: PopupKind) -> String {
     }
 }
 
+fn unpiped_kind(facts: &PopupFacts) -> Result<PopupKind, ControlError> {
+    match web_select(
+        facts.engine,
+        false,
+        facts.holds_menu,
+        facts.posts,
+        facts.shared,
+    ) {
+        WebSelect::TypeAhead => Ok(PopupKind::ChromiumSelect),
+        WebSelect::WaitForFront => Err(ControlError::failed(WEB_WAIT)),
+        WebSelect::NotSelect => Err(ControlError::failed(format!(
+            "the pop-up button lists no options, so it is a page's button that opens a menu or a custom control, not a select, and keys typed into it could reach the page's shortcuts. Nothing was sent and no menu was opened. Press or click it, then choose from what it shows, or {}",
+            INSTEAD.to_lowercase()
+        ))),
+        WebSelect::Pipe | WebSelect::Refuse => Err(ControlError::failed(WEB_FOCUS_UNKNOWN)),
+    }
+}
+
+fn page_choice_error(choice: PageChoice, title: &str, display: u32) -> ControlError {
+    match choice {
+        PageChoice::NotSelect => ControlError::failed(format!(
+            "the page has no select at this element, so it is a button that opens a menu or a custom control, and typing into it could open the menu. Nothing was sent and no menu was opened. {INSTEAD}"
+        )),
+        PageChoice::Elsewhere => ControlError::failed(
+            "the select at the element's point shows something else than accessibility reported for the element, so nothing was chosen. Refresh get_window_state and retry",
+        ),
+        PageChoice::Missing { shown, near } => {
+            let near = near
+                .map(|n| format!("; its option {n:?} differs in case only"))
+                .unwrap_or_default();
+            ControlError::failed(format!(
+                "the select has no option titled {title:?}{near}, so nothing was chosen; it shows {shown:?}. Pass an option's exact title"
+            ))
+        }
+        PageChoice::Disabled => ControlError::failed(format!(
+            "the select or its option {title:?} is disabled, so nothing was chosen"
+        )),
+        PageChoice::Unknown(why) => ControlError::failed(format!(
+            "the page didn't answer the choice of {title:?} ({why}), so it may or may not have run. Inspect the select before retrying"
+        )),
+        PageChoice::Stopped => ControlError::takeover(format!(
+            "the user took over display {display} during set_value, and nothing was sent. Call wait_for_control to wait until they hand it back."
+        )),
+        PageChoice::Unpiped | PageChoice::Already | PageChoice::Chosen => {
+            unreachable!("chosen or handled before an error is asked for")
+        }
+    }
+}
+
 pub(super) async fn popup(
     access: &mut impl ValueAccess,
     display: u32,
@@ -75,68 +126,14 @@ pub(super) async fn popup(
         match access.choose_in_page(title, &before).await {
             // No pipe, or a frame from another site: Chromium searches a
             // closed select by its typed letters without opening it (#219).
-            PageChoice::Unpiped => {
-                match web_select(
-                    facts.engine,
-                    false,
-                    facts.holds_menu,
-                    facts.posts,
-                    facts.shared,
-                ) {
-                    WebSelect::TypeAhead => PopupKind::ChromiumSelect,
-                    WebSelect::WaitForFront => {
-                        return Err(ControlError::failed(WEB_WAIT));
-                    }
-                    WebSelect::NotSelect => {
-                        return Err(ControlError::failed(format!(
-                            "the pop-up button lists no options, so it is a page's button that opens a menu or a custom control, not a select, and keys typed into it could reach the page's shortcuts. Nothing was sent and no menu was opened. Press or click it, then choose from what it shows, or {}",
-                            INSTEAD.to_lowercase()
-                        )));
-                    }
-                    WebSelect::Pipe | WebSelect::Refuse => {
-                        return Err(ControlError::failed(WEB_FOCUS_UNKNOWN));
-                    }
-                }
-            }
-            PageChoice::NotSelect => {
-                return Err(ControlError::failed(format!(
-                    "the page has no select at this element, so it is a button that opens a menu or a custom control, and typing into it could open the menu. Nothing was sent and no menu was opened. {INSTEAD}"
-                )));
-            }
+            PageChoice::Unpiped => unpiped_kind(&facts)?,
             PageChoice::Already => return Ok(None),
             PageChoice::Chosen => {
                 return settle(access, display, title, &before, None)
                     .await
-                    .map(|_| None);
+                    .map(|()| None);
             }
-            PageChoice::Elsewhere => {
-                return Err(ControlError::failed(
-                    "the select at the element's point shows something else than accessibility reported for the element, so nothing was chosen. Refresh get_window_state and retry",
-                ));
-            }
-            PageChoice::Missing { shown, near } => {
-                let near = near
-                    .map(|n| format!("; its option {n:?} differs in case only"))
-                    .unwrap_or_default();
-                return Err(ControlError::failed(format!(
-                    "the select has no option titled {title:?}{near}, so nothing was chosen; it shows {shown:?}. Pass an option's exact title"
-                )));
-            }
-            PageChoice::Disabled => {
-                return Err(ControlError::failed(format!(
-                    "the select or its option {title:?} is disabled, so nothing was chosen"
-                )));
-            }
-            PageChoice::Unknown(why) => {
-                return Err(ControlError::failed(format!(
-                    "the page didn't answer the choice of {title:?} ({why}), so it may or may not have run. Inspect the select before retrying"
-                )));
-            }
-            PageChoice::Stopped => {
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {display} during set_value, and nothing was sent. Call wait_for_control to wait until they hand it back."
-                )));
-            }
+            refused => return Err(page_choice_error(refused, title, display)),
         }
     } else {
         popup_kind(facts.in_web_page, facts.engine, facts.cocoa)
@@ -175,7 +172,7 @@ pub(super) async fn popup(
         let sent: String = keys.chars().take(done).collect();
         format!(
             " It now shows {}.{}",
-            shown_text(&shown),
+            shown_text(shown.as_deref()),
             passed_note(&sent, kind)
         )
     } else {

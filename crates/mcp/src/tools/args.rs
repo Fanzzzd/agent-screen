@@ -13,10 +13,20 @@ impl Args<'_> {
             Some(value) => value
                 .as_i64()
                 .or_else(|| {
+                    // Integers a double holds exactly, which is what a client
+                    // that sends 3.0 for 3 means.
+                    const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
                     value
                         .as_f64()
-                        .filter(|f| f.fract() == 0.0)
-                        .map(|f| f as i64)
+                        .filter(|f| f.fract() == 0.0 && f.abs() <= EXACT)
+                        .map(|f| {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "a whole number within 2^53 fits an i64"
+                            )]
+                            let whole = f as i64;
+                            whole
+                        })
                 })
                 .map(Some)
                 .ok_or_else(|| ControlError::invalid(format!("{key} must be an integer"))),
@@ -138,13 +148,17 @@ pub(super) fn parse_expect_seconds(a: &Args<'_>) -> Result<Option<u64>, ControlE
     let Some(v) = a.int("expect_seconds")? else {
         return Ok(None);
     };
-    let max = agent_screen_model::window_turn::MAX_NEGOTIATION_SECS as i64;
-    if !(1..=max).contains(&v) {
-        return Err(ControlError::invalid(format!(
-            "expect_seconds must be between 1 and {max}"
-        )));
+    negotiation_seconds("expect_seconds", v).map(Some)
+}
+
+fn negotiation_seconds(key: &str, value: i64) -> Result<u64, ControlError> {
+    let max = agent_screen_model::window_turn::MAX_NEGOTIATION_SECS;
+    match u64::try_from(value) {
+        Ok(seconds) if (1..=max).contains(&seconds) => Ok(seconds),
+        _ => Err(ControlError::invalid(format!(
+            "{key} must be between 1 and {max}"
+        ))),
     }
-    Ok(Some(v as u64))
 }
 
 pub(super) fn parse_turn_promise(
@@ -153,15 +167,7 @@ pub(super) fn parse_turn_promise(
 ) -> Result<(Option<u64>, bool), ControlError> {
     let in_seconds = match a.int("in_seconds")? {
         None => None,
-        Some(v) => {
-            let max = agent_screen_model::window_turn::MAX_NEGOTIATION_SECS as i64;
-            if !(1..=max).contains(&v) {
-                return Err(ControlError::invalid(format!(
-                    "in_seconds must be between 1 and {max}"
-                )));
-            }
-            Some(v as u64)
-        }
+        Some(v) => Some(negotiation_seconds("in_seconds", v)?),
     };
     let at_step_end = a.bool("at_step_end")?.unwrap_or(false);
     if (in_seconds.is_some() || at_step_end) && turn != Some("free") {
@@ -175,7 +181,7 @@ pub(super) fn parse_turn_promise(
 fn max_depth_arg(a: &Args<'_>) -> Result<Option<usize>, ControlError> {
     match a.int("max_depth")? {
         Some(d) if d < 0 => Err(ControlError::invalid("max_depth must be 0 or more")),
-        d => Ok(d.map(|d| d as usize)),
+        d => Ok(d.map(|d| usize::try_from(d).unwrap_or(usize::MAX))),
     }
 }
 

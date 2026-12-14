@@ -94,11 +94,12 @@ Connection: close\r\n\
 /// second for a reader that stopped reading.
 async fn send_ended(writer: &mut OwnedWriteHalf) {
     let part = format_mjpeg_part(ended_frame());
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(1), async {
         writer.write_all(&part).await?;
         writer.flush().await
     })
-    .await;
+    .await
+    .ok();
 }
 
 /// The last picture a live preview's stream sends when its display's token
@@ -205,7 +206,7 @@ pub(super) async fn write_stream_chunk_timeout(
             return false;
         }
         tokio::select! {
-            _ = &mut stop => {
+            () = &mut stop => {
                 if feed.expired.load(Ordering::Acquire) {
                     return false;
                 }
@@ -233,7 +234,7 @@ async fn wait_first_frame(
             return Some(frame);
         }
         tokio::select! {
-            _ = &mut stop => {
+            () = &mut stop => {
                 if feed.expired.load(Ordering::Acquire) {
                     return None;
                 }
@@ -241,7 +242,7 @@ async fn wait_first_frame(
             res = rx.changed() => {
                 res.ok()?;
             }
-            _ = tokio::time::sleep_until(deadline) => return None,
+            () = tokio::time::sleep_until(deadline) => return None,
         }
     }
 }
@@ -250,7 +251,7 @@ pub(super) async fn serve_connection(
     state: Arc<ServerState>,
     mut stream: TcpStream,
 ) -> std::io::Result<()> {
-    let _ = stream.set_nodelay(true);
+    stream.set_nodelay(true).ok();
     let Some(raw) = read_request_head(&mut stream).await? else {
         return Ok(());
     };
@@ -325,7 +326,7 @@ Connection: close\r\n\
                     break;
                 }
                 tokio::select! {
-                    _ = &mut stop => {
+                    () = &mut stop => {
                         if lease.feed.expired.load(Ordering::Acquire) {
                             send_ended(&mut writer).await;
                             break;

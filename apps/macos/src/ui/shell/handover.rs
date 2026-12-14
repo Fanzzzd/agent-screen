@@ -32,7 +32,7 @@ impl Shell {
     /// `docked`: the user clicked the app's Dock icon, which says they want
     /// it even when it was already the front app and nothing activated
     /// (#51): each explicit click reminds again, without a cooldown.
-    pub fn remind_where(
+    pub(crate) fn remind_where(
         &mut self,
         pid: i32,
         docked: bool,
@@ -54,10 +54,10 @@ impl Shell {
         let recent = !peek_intent::reminder_due(
             self.reminded
                 .get(&pid)
-                .map(|at| at.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
             docked,
         );
-        if places.is_empty() || recent || pid == std::process::id() as i32 {
+        if places.is_empty() || recent || pid == crate::num::own_pid() {
             return gpui::Task::ready(Vec::new());
         }
         cx.spawn(async move |this, cx| {
@@ -159,22 +159,23 @@ impl Shell {
             windows,
             seq: self.peek.next_reminder(),
         };
-        let _ = peek.update(cx, |peek, _, cx| {
+        peek.update(cx, |peek, _, cx| {
             peek.remind = Some(remind);
             cx.notify();
-        });
+        })
+        .ok();
         let effect = self.peek.remind();
         self.apply_peek_effect(effect, cx);
         self.schedule_peek_timer(cx);
         if !self.peek.shown() {
-            let _ = peek.update(cx, |peek, _, _| peek.remind = None);
+            peek.update(cx, |peek, _, _| peek.remind = None).ok();
         }
         self.peek.shown()
     }
 
     /// What Peek shows of a reminder now, for scripts: the display, the
     /// app and how many of its windows are outlined.
-    pub fn reminder(&self, cx: &App) -> Option<serde_json::Value> {
+    pub(crate) fn reminder(&self, cx: &App) -> Option<serde_json::Value> {
         if !self.peek.shown() {
             return None;
         }
@@ -190,7 +191,7 @@ impl Shell {
 
     /// Take Back on a reminder: the app's windows come to the user's
     /// screen, and Peek goes.
-    pub fn take_back_reminded(
+    pub(crate) fn take_back_reminded(
         &mut self,
         id: DisplayId,
         targets: Vec<WindowTarget>,
@@ -203,7 +204,7 @@ impl Shell {
     /// A left click of the user's outside Agent Screen: on an app's Dock
     /// icon, where its windows are. The app may already be the front app,
     /// so no activation says so.
-    pub fn user_clicked(
+    pub(crate) fn user_clicked(
         &mut self,
         at: (f64, f64),
         cx: &mut Context<Self>,
@@ -222,9 +223,9 @@ impl Shell {
             let pids = cx
                 .background_executor()
                 .spawn(async move {
-                    let dock = crate::mac::app::dock_pid()?;
+                    let dock = app::dock_pid()?;
                     let name = crate::mac::ax::dock_app_at(dock, at)?;
-                    Some(crate::mac::app::pids_named(&name))
+                    Some(app::pids_named(&name))
                 })
                 .await
                 .unwrap_or_default();
@@ -245,19 +246,17 @@ impl Shell {
     /// Give, in the Viewer or on the Help Card, which also answers the
     /// display's Help Request (ADR 0015). A Window Request's Hand Over, a
     /// drag and the launcher rule don't.
-    pub fn hand_over(
-        &mut self,
+    pub(crate) fn hand_over(
         target: WindowTarget,
         frame: Option<Rect>,
         id: DisplayId,
         gave: bool,
         cx: &mut Context<Self>,
     ) {
-        self.hand_over_with_seq(target, frame, id, gave, None, cx);
+        Self::hand_over_with_seq(target, frame, id, gave, None, cx);
     }
 
-    pub fn hand_over_with_seq(
-        &mut self,
+    pub(crate) fn hand_over_with_seq(
         target: WindowTarget,
         frame: Option<Rect>,
         id: DisplayId,
@@ -286,24 +285,7 @@ impl Shell {
             let claimed = this
                 .update(cx, |shell, cx| {
                     shell.core.update(cx, |core, cx| {
-                        if request_seq.is_some_and(|s| !core.is_current_window_request(id, s)) {
-                            return None;
-                        }
-                        // A deferred Window Request card asked for a user window;
-                        // if another display took it while `home_of` ran, refuse
-                        // to steal it with `Authority::User` without a card naming
-                        // the new holder (#414).
-                        if request_seq.is_some()
-                            && (core.displays.list.iter().any(|d| {
-                                d.id != id
-                                    && core.displays.transit.display != Some(d.id)
-                                    && d.holds(target)
-                            }) || core
-                                .displays
-                                .turns
-                                .slot(target.window_id)
-                                .is_some_and(|s| s.holder != id))
-                        {
+                        if claim_refused(core, id, target, request_seq) {
                             return None;
                         }
                         let lt = core.displays.get(id)?.lifetime;
@@ -360,7 +342,7 @@ impl Shell {
                 false
             };
             let recovered = placed.as_ref().ok().copied().unwrap_or_default();
-            let _ = this.update(cx, |shell, cx| {
+            this.update(cx, |shell, cx| {
                 let landed = shell.core.update(cx, |core, cx| {
                     cx.notify();
                     let same_lt = core.displays.get(id).is_some_and(|d| d.lifetime == lt);
@@ -402,7 +384,8 @@ impl Shell {
                         beep();
                     }
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -412,13 +395,15 @@ impl Shell {
         let Some((viewer, _)) = self.viewer.clone() else {
             return;
         };
-        let _ = viewer.update(cx, |viewer, _, cx| {
-            viewer.flash_until = Some(Instant::now() + Duration::from_millis(450));
-            cx.notify();
-        });
+        viewer
+            .update(cx, |viewer, _, cx| {
+                viewer.flash_until = Some(Instant::now() + Duration::from_millis(450));
+                cx.notify();
+            })
+            .ok();
         self.after(Duration::from_millis(470), cx, move |shell, cx| {
             if let Some((viewer, _)) = &shell.viewer {
-                let _ = viewer.update(cx, |_, _, cx| cx.notify());
+                viewer.update(cx, |_, _, cx| cx.notify()).ok();
             }
             shell.refresh_counts(cx);
         });
@@ -458,7 +443,7 @@ impl Shell {
         if agent.iter().any(|r| r.contains(point)) {
             return;
         }
-        let own = std::process::id() as i32;
+        let own = crate::num::own_pid();
         cx.spawn(async move |shell, cx| {
             let hit = cx
                 .background_spawn(async move {
@@ -467,13 +452,15 @@ impl Shell {
                         .find(|w| w.bounds.contains(point) && w.target.pid != own)
                 })
                 .await;
-            let _ = shell.update(cx, |shell, _| {
-                shell.drag = hit.map(|hit| Drag {
-                    target: hit.target,
-                    frame: hit.bounds,
-                    last_check: Instant::now(),
-                });
-            });
+            shell
+                .update(cx, |shell, _| {
+                    shell.drag = hit.map(|hit| Drag {
+                        target: hit.target,
+                        frame: hit.bounds,
+                        last_check: Instant::now(),
+                    });
+                })
+                .ok();
         })
         .detach();
     }
@@ -509,12 +496,14 @@ impl Shell {
             let moved = cx
                 .background_spawn(async move { Self::dragged(target, frame) })
                 .await;
-            let _ = shell.update(cx, |shell, cx| {
-                // Unless the drag ended meanwhile.
-                if shell.drag.as_ref().is_some_and(|d| d.target == target) {
-                    shell.set_drop_hover(moved, cx);
-                }
-            });
+            shell
+                .update(cx, |shell, cx| {
+                    // Unless the drag ended meanwhile.
+                    if shell.drag.as_ref().is_some_and(|d| d.target == target) {
+                        shell.set_drop_hover(moved, cx);
+                    }
+                })
+                .ok();
         })
         .detach();
     }
@@ -540,9 +529,11 @@ impl Shell {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
-            let _ = shell.update(cx, |shell, cx| {
-                shell.hand_over(drag.target, Some(drag.frame), id, false, cx)
-            });
+            shell
+                .update(cx, |_, cx| {
+                    Self::hand_over(drag.target, Some(drag.frame), id, false, cx);
+                })
+                .ok();
         })
         .detach();
     }
@@ -553,10 +544,38 @@ impl Shell {
         }
         self.drop_hover = on;
         if let Some((viewer, _)) = &self.viewer {
-            let _ = viewer.update(cx, |viewer, _, cx| {
-                viewer.drop_target = on;
-                cx.notify();
-            });
+            viewer
+                .update(cx, |viewer, _, cx| {
+                    viewer.drop_target = on;
+                    cx.notify();
+                })
+                .ok();
         }
     }
+}
+
+/// A deferred Window Request card asked for a user window: it is no longer
+/// the current request, or another display took the window while `home_of`
+/// ran. Refuse to steal it with `Authority::User` without a card naming the
+/// new holder (#414).
+fn claim_refused(
+    core: &crate::core::Core,
+    id: DisplayId,
+    target: WindowTarget,
+    request_seq: Option<u64>,
+) -> bool {
+    let Some(seq) = request_seq else {
+        return false;
+    };
+    !core.is_current_window_request(id, seq)
+        || core
+            .displays
+            .list
+            .iter()
+            .any(|d| d.id != id && core.displays.transit.display != Some(d.id) && d.holds(target))
+        || core
+            .displays
+            .turns
+            .slot(target.window_id)
+            .is_some_and(|s| s.holder != id)
 }

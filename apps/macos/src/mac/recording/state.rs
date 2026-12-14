@@ -1,6 +1,7 @@
 #[cfg(test)]
 use super::SHUTDOWN_WAIT;
 use agent_screen_model::model::DisplayId;
+use agent_screen_model::sync::LockExt as _;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -69,7 +70,7 @@ pub(super) struct InFlightGuard<'a, R> {
     armed: bool,
 }
 
-impl<'a, R> InFlightGuard<'a, R> {
+impl<R> InFlightGuard<'_, R> {
     /// Atomically release this guard ONLY when no active (unexpired) shutdown
     /// is running. If Quit (`begin_shutdown_with`) published an unexpired
     /// `shutdown_deadline` under the registry lock, keeps `in_flight` held and
@@ -105,7 +106,7 @@ impl<R> Drop for InFlightGuard<'_, R> {
 
 impl<R> Shared<R> {
     pub(super) const fn new() -> Self {
-        Shared {
+        Self {
             state: Mutex::new(Registry {
                 slots: BTreeMap::new(),
                 shutting_down: false,
@@ -131,7 +132,7 @@ impl<R> Shared<R> {
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry<R>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.locked()
     }
 
     /// Reserve display `id` for a start, atomically with the check.
@@ -174,7 +175,7 @@ impl<R> Shared<R> {
             Some(Slot::Active { recording, .. }) => recording.clone(),
             _ => return None,
         };
-        let mut guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = handle.locked();
         guard.as_mut().map(f)
     }
 
@@ -279,7 +280,7 @@ impl<R> Shared<R> {
             let (next, _) = self
                 .idle
                 .wait_timeout(all, remaining)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             all = next;
         }
         true
@@ -345,8 +346,7 @@ impl<R> Finishing<'_, R> {
         self.recording
             .take()
             .expect("Finishing consumed once")
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .take()
             .expect("Active recording consumed once")
     }

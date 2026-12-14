@@ -2,7 +2,7 @@
 //! display, and a handed-over app's late child window follows its click
 //! (issue #342). On v0.1.46 a WeChat image viewer opened behind the main
 //! window, and `place_window` answered placed while leaving it there,
-//! readable only through get_window_state.
+//! readable only through `get_window_state`.
 //!
 //! - Login, launched on the agent's display, has two windows, "login" and
 //!   "other", which overlap there. `placeWindow` on the one behind, with a
@@ -10,9 +10,9 @@
 //!   (`probe windows`) says; on the other, already on the display and with
 //!   no frame, puts that one back in front. The user's front app stays the
 //!   same throughout and Login never comes to the front.
-//! - ChildWindow starts on a stand-in for the user's screen, the user's
+//! - `ChildWindow` starts on a stand-in for the user's screen, the user's
 //!   "Main" window is handed over with their words, and the agent clicks
-//!   it. ChildWindow opens "Child 1" 2 s later, on the main screen: inside
+//!   it. `ChildWindow` opens "Child 1" 2 s later, on the main screen: inside
 //!   ADR 0007's 3 s, with only the agent acting, it is the agent's and
 //!   comes to the display. Placed, it goes in front of "Main".
 //! - Another session asks for a display 2.3 s after that click, as the
@@ -31,13 +31,13 @@
 //! Every move goes through the control methods agents use (`placeWindow`,
 //! `click`, `settle`, `createDisplay`), no debug hook; `debugStreams` only
 //! times the main thread. The app never counts you idle here
-//! (AGENTSCREEN_IDLE_SECS), so the idle tidy makes no spare and the other
+//! (`AGENTSCREEN_IDLE_SECS`), so the idle tidy makes no spare and the other
 //! session's display is the only display change.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e placefront
 //!
 //! Makes 3 displays: the agent's, the stage and the other session's.
-//! ChildWindow's child shows on your main screen for up to 3 s. No real
+//! `ChildWindow`'s child shows on your main screen for up to 3 s. No real
 //! pointer or keyboard input.
 
 use std::path::PathBuf;
@@ -45,8 +45,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, child_window_app, instance, json, kill_ours, login_app,
-    open_user_stage, our_binary, out, probe, run, sleep_ms, start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, child_window_app, e2e_only_main, json, kill_ours,
+    login_app, open_user_stage, our_binary, out, probe, run, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -65,37 +66,35 @@ const ACTION_WINDOW: Duration = Duration::from_millis(3000);
 const OLD_READING: Duration = Duration::from_millis(2900);
 
 /// The test app's own log, where each look that finds a new window says
-/// when it came. E2E_LOG names another file for it.
+/// when it came. `E2E_LOG` names another file for it.
 fn app_log() -> PathBuf {
     std::env::var_os("E2E_LOG").map_or_else(|| out().join("placefront-app.log"), PathBuf::from)
 }
 
 fn main() -> ExitCode {
-    if instance().as_deref() != Some("e2e") {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    // SAFETY: set before any thread starts.
-    unsafe { std::env::set_var("E2E_LOG", app_log()) };
-    run(|| {
-        allow_on_your_screen(
-            "ChildWindow",
-            4000,
-            "its child window opens on the main screen, as an app that centers a new window does, before Agent Screen brings it to the display",
-        );
-        // A fresh instance: one left running would be used as it is, with
-        // neither this log nor this idle time.
-        stop_test_app();
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_IDLE_SECS", "1000000"),
-        ])?;
-        let result = test();
-        kill_ours(our_binary("Login"));
-        kill_ours(our_binary("ChildWindow"));
-        sleep_ms(500);
-        stop_test_app();
-        result
+    e2e_only_main(|| {
+        // SAFETY: set before any thread starts.
+        unsafe { std::env::set_var("E2E_LOG", app_log()) };
+        run(|| {
+            allow_on_your_screen(
+                "ChildWindow",
+                4000,
+                "its child window opens on the main screen, as an app that centers a new window does, before Agent Screen brings it to the display",
+            );
+            // A fresh instance: one left running would be used as it is, with
+            // neither this log nor this idle time.
+            stop_test_app();
+            start_test_app(&[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_IDLE_SECS", "1000000"),
+            ])?;
+            let result = test();
+            kill_ours(our_binary("Login"));
+            kill_ours(our_binary("ChildWindow"));
+            sleep_ms(500);
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -139,7 +138,9 @@ fn test() -> Result<()> {
     )?;
     let id = made["displayId"].as_u64().context("displayId")?;
     let result = stacking(&control, id, &front).and_then(|()| child(&control, id, &front));
-    let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+    control
+        .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
     result
 }
 
@@ -299,7 +300,9 @@ fn looks(log: &str, id: u64) -> Vec<Look> {
 fn child(control: &Control, id: u64, front: &str) -> Result<()> {
     let stage_id = open_user_stage(control)?;
     let result = child_on(control, id, stage_id, front);
-    let _ = control.call("endDisplay", json!({ "displayId": stage_id }));
+    control
+        .call("endDisplay", json!({ "displayId": stage_id }))
+        .ok();
     result
 }
 
@@ -370,10 +373,12 @@ fn child_on(control: &Control, id: u64, stage_id: u64, front: &str) -> Result<()
         .context("timing the app's main thread")?;
     let late = Late { answered, turns };
     let result = child_shown(control, id, pid, front, &settled, &change, &late);
-    let _ = control.call(
-        "endDisplay",
-        json!({ "sessionKey": OTHER, "displayId": change.id }),
-    );
+    control
+        .call(
+            "endDisplay",
+            json!({ "sessionKey": OTHER, "displayId": change.id }),
+        )
+        .ok();
     result
 }
 
@@ -430,8 +435,8 @@ fn late_for_the_3_s(id: u64, child_id: u64, late: &Late) {
         stall.is_some_and(|(_, answered)| *answered > late.answered + ACTION_WINDOW),
         format!(
             "{}; the click was answered in {} ms; {} requests",
-            stall.map_or(
-                "no request sent before 2.9 s".to_string(),
+            stall.map_or_else(
+                || "no request sent before 2.9 s".to_string(),
                 |(sent, answered)| {
                     format!(
                         "a request sent {} ms after the click was answered at {} ms",

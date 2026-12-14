@@ -16,7 +16,7 @@ pub struct Found {
     pub number: u64,
     pub state: State,
     /// Why a closed issue closed: "completed" when it was fixed, or
-    /// "not_planned" or "duplicate".
+    /// "`not_planned`" or "duplicate".
     pub reason: Option<String>,
     pub title: String,
     pub url: String,

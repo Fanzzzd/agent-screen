@@ -74,12 +74,16 @@ pub enum Holder {
 
 impl Holder {
     pub fn operable(self) -> bool {
-        !matches!(self, Holder::Blocked)
+        !matches!(self, Self::Blocked)
     }
 }
 
 /// What the macOS side knows when the pointer moves onto the picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the pointer's surroundings"
+)]
 pub struct Conditions {
     pub display: DisplayId,
     pub holder: Holder,
@@ -225,14 +229,14 @@ fn clamp_into(p: Point, r: Rect, inset: f64) -> Point {
 
 impl State {
     pub fn is_on(&self) -> bool {
-        matches!(self, State::On { .. })
+        matches!(self, Self::On { .. })
     }
 
     /// The display Passthrough is on, for the cursor guard to skip.
     pub fn display(&self) -> Option<DisplayId> {
         match self {
-            State::On { display, .. } => Some(*display),
-            State::Off => None,
+            Self::On { display, .. } => Some(*display),
+            Self::Off => None,
         }
     }
 
@@ -308,7 +312,7 @@ impl State {
     /// The start both entries share. The caller adds the warp to the
     /// display point: the system cursor hides before it warps away.
     fn turn_on(&mut self, pointer: Point, c: &Conditions) -> Vec<Effect> {
-        *self = State::On {
+        *self = Self::On {
             display: c.display,
             drawn: pointer,
         };
@@ -328,7 +332,7 @@ impl State {
     /// a button held `drawn` stays on the picture; without one, leaving
     /// the picture ends Passthrough. Off, it does nothing.
     pub fn motion(&mut self, delta: Point, button_held: bool, g: &Geometry) -> Vec<Effect> {
-        let State::On { drawn, .. } = self else {
+        let Self::On { drawn, .. } = self else {
             return Vec::new();
         };
         let mut next = Point::new(drawn.x + delta.x, drawn.y + delta.y);
@@ -374,10 +378,10 @@ impl State {
     /// is, since the picture may have collapsed or moved under it. Off, it
     /// does nothing.
     pub fn end(&mut self, why: Leave, g: &Geometry) -> Vec<Effect> {
-        let State::On { drawn, .. } = *self else {
+        let Self::On { drawn, .. } = *self else {
             return Vec::new();
         };
-        *self = State::Off;
+        *self = Self::Off;
         let back = match why {
             Leave::Exited => warp_back(drawn, g.picture),
             _ => drawn,

@@ -4,18 +4,18 @@
 
 use agent_screen_model::report::Reports;
 
-pub fn load() -> Reports {
+pub(crate) fn load() -> Reports {
     crate::state::store().get::<Reports>().unwrap_or_default()
 }
 
-pub fn save(reports: &Reports) {
+pub(crate) fn save(reports: &Reports) {
     if !crate::state::store().put(reports) {
         log::warn!("bug reports: couldn't save them");
     }
 }
 
 /// The macOS version, as About This Mac shows it: "26.1".
-pub fn macos_version() -> String {
+pub(crate) fn macos_version() -> String {
     let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
     if v.patchVersion > 0 {
         format!("{}.{}.{}", v.majorVersion, v.minorVersion, v.patchVersion)
@@ -27,7 +27,7 @@ pub fn macos_version() -> String {
 /// What could name the user in a report, for redaction: their full name,
 /// and the Mac's names and the home folder. Runs `id` and `scutil`, so call
 /// it off the main thread.
-pub fn who() -> (Option<String>, Vec<String>) {
+pub(crate) fn who() -> (Option<String>, Vec<String>) {
     fn run(program: &str, args: &[&str]) -> Option<String> {
         let out = std::process::Command::new(program)
             .args(args)
@@ -59,7 +59,7 @@ pub fn who() -> (Option<String>, Vec<String>) {
 /// ever on the user's click on the Bug Report Card or the menu. A debug
 /// build on the e2e instance with `AGENTSCREEN_REPORT_OPENS` set writes the
 /// URL to that file instead, so a test opens no browser.
-pub fn open(url: &str) {
+pub(crate) fn open(url: &str) {
     let test =
         cfg!(debug_assertions) && agent_screen_mcp::endpoint::instance().as_deref() == Some("e2e");
     if let Some(file) = std::env::var_os("AGENTSCREEN_REPORT_OPENS").filter(|_| test) {
@@ -79,9 +79,8 @@ pub fn open(url: &str) {
     }
 }
 
-pub fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, crate::num::millis)
 }

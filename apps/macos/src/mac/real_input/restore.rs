@@ -1,6 +1,7 @@
 use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::CGEvent;
 use std::sync::atomic::Ordering;
@@ -10,7 +11,7 @@ use std::time::Duration;
 /// The pointer, front app and its focused window at grant start, to put
 /// back when it ends normally.
 #[derive(Clone, Copy, Debug)]
-pub struct Saved {
+pub(crate) struct Saved {
     pub pointer: (f64, f64),
     pub front: Option<i32>,
     /// The front app's focused window. A loan in the same app, as the
@@ -22,15 +23,16 @@ pub struct Saved {
     pub main: Option<u32>,
 }
 
-pub fn save() -> Saved {
+pub(crate) fn save() -> Saved {
     let pointer = CGEvent::new(None)
         .map(|e| CGEvent::location(Some(&e)))
         .map_or((0.0, 0.0), |p| (p.x, p.y));
     let front = crate::mac::app::frontmost_pid();
-    let theirs = front.filter(|&p| p != std::process::id() as i32);
+    let theirs = front.filter(|&p| p != crate::num::own_pid());
     let window = theirs.and_then(crate::mac::ax::focused_window_id);
     let main = theirs.and_then(|pid| {
         let app = crate::mac::ax::application(pid);
+        // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain float; the call only configures this element's messaging timeout.
         unsafe { app.set_messaging_timeout(0.1) };
         crate::mac::ax::window_id(&*crate::mac::ax::element_attribute(&app, "AXMainWindow")?)
     });
@@ -47,7 +49,7 @@ const REPLAY_SETTLE: Duration = Duration::from_millis(200);
 
 /// Put the pointer and front app back. Not after the user took control:
 /// that would undo what they just did.
-pub fn restore(saved: Saved) {
+pub(crate) fn restore(saved: Saved) {
     restore_with(saved, touched);
 }
 
@@ -56,7 +58,7 @@ pub fn restore(saved: Saved) {
 /// pointer, front app and window are back (ADR 0025). Whether their
 /// focused window is key again: their app in front, and that window
 /// focused in it. Without both, the held key downs are dropped.
-pub fn restore_by_mode(saved: Saved) -> bool {
+pub(crate) fn restore_by_mode(saved: Saved) -> bool {
     let before = crate::mac::app::frontmost_pid();
     restore_with(saved, || false);
     let Some(front) = saved.front else {
@@ -64,27 +66,29 @@ pub fn restore_by_mode(saved: Saved) -> bool {
     };
     // Agent Screen's own window, as its Settings, was in front: the loan
     // left its app there, so Agent Screen comes back itself.
-    if front == std::process::id() as i32 {
+    if front == crate::num::own_pid() {
         crate::mac::ime::return_front_unless(front, || false);
     }
     // macOS names the app front before its window is key again; a text
     // field that becomes key then puts its caret back, and the first held
     // keys would land out of order.
     if before != Some(front) {
-        std::thread::sleep(REPLAY_SETTLE);
+        thread::sleep(REPLAY_SETTLE);
     }
     agent_screen_model::autonomy::replay_confirmed(
         front,
         saved.window,
         crate::mac::app::frontmost_pid(),
-        saved.window.and(crate::mac::ax::focused_window_id(front)),
+        saved
+            .window
+            .and_then(|_| crate::mac::ax::focused_window_id(front)),
     )
 }
 
 /// Whether `saved`'s front app and focused window are still in front, so
 /// what an armed hold kept may go out with nothing put back: the grant
 /// ended before any loan moved them (#342).
-pub fn still_front(saved: Saved) -> bool {
+pub(crate) fn still_front(saved: Saved) -> bool {
     let Some(front) = saved.front else {
         return false;
     };
@@ -92,12 +96,14 @@ pub fn still_front(saved: Saved) -> bool {
         front,
         saved.window,
         crate::mac::app::frontmost_pid(),
-        saved.window.and(crate::mac::ax::focused_window_id(front)),
+        saved
+            .window
+            .and_then(|_| crate::mac::ax::focused_window_id(front)),
     )
 }
 
 /// The current global cursor position in top-left display points.
-pub fn cursor_location() -> Option<(f64, f64)> {
+pub(crate) fn cursor_location() -> Option<(f64, f64)> {
     CGEvent::new(None).map(|e| {
         let p = CGEvent::location(Some(&e));
         (p.x, p.y)
@@ -113,12 +119,13 @@ fn restore_with(saved: Saved, touched: fn() -> bool) {
     if touched() {
         return;
     }
+    // SAFETY: both calls take plain values and only move and reattach the cursor, as the loan's end must (ADR 0025).
     unsafe {
         CGWarpMouseCursorPosition(CGPoint::new(saved.pointer.0, saved.pointer.1));
         CGAssociateMouseAndMouseCursorPosition(true);
     }
     if !touched()
-        && let Some(front) = saved.front.filter(|&p| p != std::process::id() as i32)
+        && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())
     {
         // Their windows first, so the app comes forward with them main
         // and focused, and their keys go back there. The main window, then
@@ -172,6 +179,7 @@ fn already_forward(target: WindowTarget) -> bool {
         return false;
     }
     let app = crate::mac::ax::application(target.pid);
+    // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain float; the call only configures this element's messaging timeout.
     unsafe { app.set_messaging_timeout(0.1) };
     let Some(main_id) = crate::mac::ax::element_attribute(&app, "AXMainWindow")
         .and_then(|w| crate::mac::ax::window_id(&w))
@@ -188,6 +196,7 @@ fn write_main(target: WindowTarget) {
     let key = objc2_core_foundation::CFString::from_static_str("AXMain");
     let yes = objc2_core_foundation::CFBoolean::new(true);
     if let Some(window) = crate::mac::ax::host_window_element(target) {
+        // SAFETY: `window` is a live AXUIElement, and the key and value are live CoreFoundation objects borrowed for the call.
         unsafe { window.set_attribute_value(&key, yes) };
     }
 }
@@ -196,6 +205,7 @@ fn write_front(pid: i32) {
     crate::mac::catch::note_ours(pid);
     let key = objc2_core_foundation::CFString::from_static_str("AXFrontmost");
     let yes = objc2_core_foundation::CFBoolean::new(true);
+    // SAFETY: the application element lives for the statement, and the key and value are live CoreFoundation objects borrowed for the call.
     unsafe { crate::mac::ax::application(pid).set_attribute_value(&key, yes) };
 }
 
@@ -203,7 +213,7 @@ fn write_front(pid: i32) {
 /// where it was. The caller holds the process's input gate, so the writes
 /// here skip it. `go` says the loan may go on.
 ///
-/// The AX writes focus this window only: NSRunningApplication activation
+/// The AX writes focus this window only: `NSRunningApplication` activation
 /// can make a window manager bring the app onto the user's workspace. Even
 /// so, AeroSpace refreshes when an app activates, and that refresh lays
 /// out the user's workspaces before it reads the claim file. An app it has
@@ -215,15 +225,18 @@ fn write_front(pid: i32) {
 /// the same, it goes back to where it was before anything is pressed;
 /// claimed, AeroSpace leaves it alone from then on.
 ///
-/// Some apps take the AXFrontmost write and stay behind, as Dia does
+/// Some apps take the `AXFrontmost` write and stay behind, as Dia does
 /// (issue #255). After 200 ms the loan activates such an app through
-/// NSRunningApplication, with the loan's window already main, and touches
+/// `NSRunningApplication`, with the loan's window already main, and touches
 /// the claim file again for that activation.
 ///
 /// A window already main in the app in front, as after an earlier loan of
 /// the same grant, needs none of this: nothing activates, so no window
 /// manager lays anything out.
-pub fn come_forward(target: WindowTarget, go: impl Fn() -> bool) -> Result<(), &'static str> {
+pub(crate) fn come_forward(
+    target: WindowTarget,
+    go: impl Fn() -> bool,
+) -> Result<(), &'static str> {
     use agent_screen_model::real_click::{ForwardStep, forward_step};
     if already_forward(target) {
         return if go() {
@@ -302,7 +315,7 @@ pub fn come_forward(target: WindowTarget, go: impl Fn() -> bool) -> Result<(), &
 /// returned and stayed for `watch`, and whether other windows moved. The
 /// app that was in front comes back afterwards. Refused, with nothing
 /// sent, when another display kept its App Turn.
-pub fn debug_forward(
+pub(crate) fn debug_forward(
     target: WindowTarget,
     watch: Duration,
 ) -> Result<serde_json::Value, &'static str> {
@@ -322,14 +335,14 @@ pub fn debug_forward(
     let start = std::time::Instant::now();
     let moved = std::sync::Mutex::new((None::<u64>, 0_u32));
     let watcher = std::sync::atomic::AtomicBool::new(true);
-    let (came, ready_at, moved_after) = std::thread::scope(|scope| {
+    let (came, ready_at, moved_after) = thread::scope(|scope| {
         scope.spawn(|| {
             let mut away = false;
             while watcher.load(Ordering::Relaxed) {
                 let off = crate::mac::cg::window_bounds(target.window_id) != before;
                 if off && !away {
-                    let mut m = moved.lock().unwrap();
-                    m.0.get_or_insert(start.elapsed().as_millis() as u64);
+                    let mut m = moved.locked();
+                    m.0.get_or_insert_with(|| crate::num::elapsed_ms(start));
                     m.1 += 1;
                 }
                 away = off;
@@ -337,11 +350,11 @@ pub fn debug_forward(
             }
         });
         let came = come_forward(target, || true);
-        let ready_at = start.elapsed().as_millis() as u64;
+        let ready_at = crate::num::elapsed_ms(start);
         let mut moved_after = None;
         while start.elapsed() < watch {
             if moved_after.is_none() && crate::mac::cg::window_bounds(target.window_id) != before {
-                moved_after = Some(start.elapsed().as_millis() as u64);
+                moved_after = Some(crate::num::elapsed_ms(start));
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -358,7 +371,7 @@ pub fn debug_forward(
     if let Some(front) = front.filter(|&p| p != target.pid) {
         write_front(front);
     }
-    let (moved_at, trips) = *moved.lock().unwrap();
+    let (moved_at, trips) = *moved.locked();
     Ok(serde_json::json!({
         "before": before.map(|r| [r.x, r.y, r.width, r.height]),
         "after": after.map(|r| [r.x, r.y, r.width, r.height]),

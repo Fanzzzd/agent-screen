@@ -2,7 +2,7 @@
 //! intent, so nothing is dragged and no real input is sent: the card drops
 //! from the menu bar icon asking for approval, shows the grant once
 //! approved, and goes away when the grant idles out after 30 seconds. The
-//! agent then sees approval_lapsed, and a wait or a retry of the same
+//! agent then sees `approval_lapsed`, and a wait or a retry of the same
 //! operation returns at once instead of waiting a minute for a card that
 //! won't come. The card fits its content, and during the grant the Input
 //! Bar sits at the bottom of the screen, clear of the card; its Stop ends
@@ -27,17 +27,13 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Frame, Value, capture, card_of, check, click_card_button, debug_pid, hid, instance,
-    json, probe, run, sh_lenient, sleep_ms, start_test_app, tool, windows_of,
+    Control, Frame, Value, capture, card_of, check, click_card_button, debug_pid, e2e_println, hid,
+    json, probe, run_e2e, same_pt, sh_lenient, sleep_ms, start_test_app, tool, windows_of,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let pid = debug_pid().context("no test app")?;
         let control = Control::connect()?;
@@ -58,15 +54,19 @@ fn main() -> ExitCode {
         } else {
             test(&control, key, &id, pid)
         };
-        let _ = control.call(
-            "inputQueue",
-            json!({ "sessionKey": key, "displayId": id, "action": "done" }),
-        );
-        let _ = control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }));
+        control
+            .call(
+                "inputQueue",
+                json!({ "sessionKey": key, "displayId": id, "action": "done" }),
+            )
+            .ok();
+        control
+            .call("endDisplay", json!({ "sessionKey": key, "displayId": id }))
+            .ok();
         if let Some((pointer, front)) = saved {
             let at: Vec<&str> = pointer.split_whitespace().collect();
             if let [x, y] = at[..] {
-                let _ = hid(&["warp", x, y]);
+                hid(&["warp", x, y]).ok();
             }
             if probe(&["frontpid"])? != front {
                 probe(&["activate", front.trim()])?;
@@ -128,6 +128,7 @@ fn test_buttons(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()
     Ok(())
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     let show = |surface: &str| {
         control.call(
@@ -142,7 +143,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     let bar = || -> Option<Frame> {
         windows_of(pid)
             .into_iter()
-            .find(|w| w.layer == 1001 && w.card().width != 320.0 && w.card().height < 120.0)
+            .find(|w| w.layer == 1001 && !same_pt(w.card().width, 320.0) && w.card().height < 120.0)
             .map(|w| w.card())
     };
     let edges = || windows_of(pid).iter().filter(|w| w.layer == 1000).count();
@@ -220,9 +221,10 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
             && bar().is_none(),
         format!("{asking:?} bar {:?}", bar()),
     );
-    let (ok, why) = asking.as_ref().map_or((false, "no card".into()), |c| {
-        fits(c, &["input-request", "input-decline", "input-allow"])
-    });
+    let (ok, why) = asking.as_ref().map_or_else(
+        || (false, "no card".into()),
+        |c| fits(c, &["input-request", "input-decline", "input-allow"]),
+    );
     check(
         "the asking card draws its request row and both buttons inside a window as tall as its content",
         ok,
@@ -230,7 +232,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &asking {
         let file = capture("inputqueue-ask", [c.x, c.y, c.width, c.height])?;
-        println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
 
     // An action waiting for you to leave an app, as well: the card gets a
@@ -239,9 +241,10 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     show("waiting-line")?;
     sleep_ms(800);
     let with_line = card();
-    let (ok, why) = with_line.as_ref().map_or((false, "no card".into()), |c| {
-        fits(c, &["input-let-continue", "input-decline", "input-allow"])
-    });
+    let (ok, why) = with_line.as_ref().map_or_else(
+        || (false, "no card".into()),
+        |c| fits(c, &["input-let-continue", "input-decline", "input-allow"]),
+    );
     check(
         "with an action waiting for you to leave an app, the card adds a row with Let the agent continue",
         ok,
@@ -249,7 +252,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &with_line {
         let file = capture("inputqueue-waiting", [c.x, c.y, c.width, c.height])?;
-        println!("     card with a waiting line: {}", file.display());
+        e2e_println!("     card with a waiting line: {}", file.display());
     }
     let all = control.call(
         "inputQueue",
@@ -307,7 +310,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     let (ok, why) = granted
         .as_ref()
-        .map_or((false, "no card".into()), |c| fits(c, &["input-revoke"]));
+        .map_or_else(|| (false, "no card".into()), |c| fits(c, &["input-revoke"]));
     check(
         "the granted card draws Stop inside a window as tall as its content",
         ok,
@@ -315,11 +318,11 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &granted {
         let file = capture("inputqueue-granted", [c.x, c.y, c.width, c.height])?;
-        println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     if let Some(b) = &shown {
         let file = capture("inputqueue-bar", [b.x, b.y, b.width, b.height])?;
-        println!("     bar: {}", file.display());
+        e2e_println!("     bar: {}", file.display());
     }
     // The Red Glow at the main screen's top-left corner and top middle,
     // where a built-in display has its rounded corner and its notch.
@@ -330,7 +333,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     if let [w, _] = main[..] {
         let corner = capture("inputqueue-edge-corner", [0.0, 0.0, 80.0, 60.0])?;
         let notch = capture("inputqueue-edge-notch", [w / 2.0 - 150.0, 0.0, 300.0, 60.0])?;
-        println!("     edge: {} {}", corner.display(), notch.display());
+        e2e_println!("     edge: {} {}", corner.display(), notch.display());
     }
 
     // Nothing runs, so the grant idles out after 30 seconds.
@@ -394,9 +397,10 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     sleep_ms(800);
     let request = status()?;
     let asks = card();
-    let (ok, why) = asks.as_ref().map_or((false, "no card".into()), |c| {
-        fits(c, &["input-request", "input-allow"])
-    });
+    let (ok, why) = asks.as_ref().map_or_else(
+        || (false, "no card".into()),
+        |c| fits(c, &["input-request", "input-allow"]),
+    );
     check(
         "after Stop the card asks again at its full size, its request row and Allow inside it",
         ok && asks.as_ref().is_some_and(|c| c.height > 200.0),
@@ -431,9 +435,10 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     show("input-queue-menu")?;
     sleep_ms(800);
     let menu = card();
-    let (ok, why) = menu.as_ref().map_or((false, "no card".into()), |c| {
-        fits(c, &["input-request", "input-allow"])
-    });
+    let (ok, why) = menu.as_ref().map_or_else(
+        || (false, "no card".into()),
+        |c| fits(c, &["input-request", "input-allow"]),
+    );
     let painted = control.call("debugCard", json!({})).unwrap_or_default();
     check(
         "a menu item's request asks on the same card, its row and Allow inside it",
@@ -442,7 +447,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &menu {
         let file = capture("inputqueue-menu", [c.x, c.y, c.width, c.height])?;
-        println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     show("input-queue-decline")?;
 
@@ -457,9 +462,10 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     )?;
     sleep_ms(800);
     let click = card();
-    let (ok, why) = click.as_ref().map_or((false, "no card".into()), |c| {
-        fits(c, &["input-request", "input-decline", "input-allow"])
-    });
+    let (ok, why) = click.as_ref().map_or_else(
+        || (false, "no card".into()),
+        |c| fits(c, &["input-request", "input-decline", "input-allow"]),
+    );
     check(
         "a double click's request asks on the same card, its reason and both buttons inside it",
         ok && status()?["state"] == "queued",
@@ -467,7 +473,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &click {
         let file = capture("inputqueue-click", [c.x, c.y, c.width, c.height])?;
-        println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     show("input-queue-decline")?;
 
@@ -481,17 +487,20 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     show("input-queue-drags")?;
     sleep_ms(800);
     let many = card();
-    let (ok, why) = many.as_ref().map_or((false, "no card".into()), |c| {
-        fits(
-            c,
-            &[
-                "input-request",
-                "input-request-last",
-                "input-decline",
-                "input-allow",
-            ],
-        )
-    });
+    let (ok, why) = many.as_ref().map_or_else(
+        || (false, "no card".into()),
+        |c| {
+            fits(
+                c,
+                &[
+                    "input-request",
+                    "input-request-last",
+                    "input-decline",
+                    "input-allow",
+                ],
+            )
+        },
+    );
     // The list's first and last rows, three rows apart: the last row's
     // top is at least two rows below the first's.
     let painted = control.call("debugCard", json!({})).unwrap_or_default();
@@ -514,7 +523,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &many {
         let file = capture("inputqueue-many", [c.x, c.y, c.width, c.height])?;
-        println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     show("input-queue-decline")?;
     control.call(
@@ -526,7 +535,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     let running = card();
     let (ok, why) = running
         .as_ref()
-        .map_or((false, "no card".into()), |c| fits(c, &["input-revoke"]));
+        .map_or_else(|| (false, "no card".into()), |c| fits(c, &["input-revoke"]));
     check(
         "the running step's card draws Stop inside a window as tall as its content, the bar shows",
         ok && bar().is_some(),
@@ -534,7 +543,7 @@ fn test(control: &Control, key: &str, id: &Value, pid: u32) -> Result<()> {
     );
     if let Some(c) = &running {
         let file = capture("inputqueue-running", [c.x, c.y, c.width, c.height])?;
-        println!("     card: {}", file.display());
+        e2e_println!("     card: {}", file.display());
     }
     show("input-bar-stop")?;
     Ok(())

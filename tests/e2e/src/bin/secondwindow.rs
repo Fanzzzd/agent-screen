@@ -2,11 +2,11 @@
 //! app in front (issue #67). The Electron fixture starts on the display,
 //! then a click there runs the page's `window.open`, whose window Electron
 //! shows by activating the app. `probe fronts` lists every app that comes
-//! to the front meanwhile, as NSWorkspace reports it. macOS reports the
+//! to the front meanwhile, as `NSWorkspace` reports it. macOS reports the
 //! activation only once it happened, so the app may hold the front for a
 //! few ms; the checks allow 300.
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON. The
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`. The
 //! app may show in front of yours for a moment while the bug is there.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e secondwindow
@@ -14,33 +14,23 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, fixture, instance, json, now_ms, out, run, skip,
-    sleep_ms, start_test_app, stop_test_app, tool,
+    Control, allow_on_your_screen, check, e2e_main, e2e_println, fixture, json, now_ms,
+    parse_fronts as fronts, require_electron, run, sleep_ms, tool, with_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            800,
-            "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
-        );
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(&electron);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        let electron = require_electron();
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                800,
+                "Electron brings itself to the front as its first window shows, which shows the app Agent Screen started hidden, and answers no accessibility call for about 0.5 s after (AXRole on it took 508 ms), so nothing can move the window sooner",
+            );
+            with_test_app(&[("AGENTSCREEN_LANG", "en")], || test(&electron))
+        })
     })
 }
 
@@ -57,21 +47,13 @@ fn harness_windows(control: &Control, id: &Value) -> Result<Vec<Value>> {
         .unwrap_or_default())
 }
 
-/// The apps that came to the front: (epoch ms, pid, name).
-fn fronts(output: &str) -> Vec<(u128, i64, String)> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, ' ');
-            Some((
-                parts.next()?.parse().ok()?,
-                parts.next()?.parse().ok()?,
-                parts.next().unwrap_or_default().to_string(),
-            ))
-        })
-        .collect()
-}
+const LONGEST_MS: u128 = 300;
 
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "window sizes in points are far inside f64's exact range and i64"
+)]
 fn test(electron: &std::path::Path) -> Result<()> {
     let control = Control::connect()?;
     let display = control.call(
@@ -129,15 +111,17 @@ fn test(electron: &std::path::Path) -> Result<()> {
     }
     sleep_ms(4000);
     let ended_at = now_ms();
-    let _ = std::process::Command::new("/bin/kill")
+    std::process::Command::new("/bin/kill")
         .arg(watch.id().to_string())
-        .status();
+        .status()
+        .ok();
     let output = String::from_utf8_lossy(&watch.wait_with_output()?.stdout).to_string();
     let seen = fronts(&output);
     for (at, pid, name) in &seen {
-        println!(
+        e2e_println!(
             "  front at {:+} ms after the click: {name} ({pid})",
-            *at as i128 - clicked_at as i128
+            i128::try_from(*at).unwrap_or(i128::MAX)
+                - i128::try_from(clicked_at).unwrap_or(i128::MAX)
         );
     }
     let user = seen.first().map(|f| f.2.clone()).unwrap_or_default();
@@ -151,9 +135,6 @@ fn test(electron: &std::path::Path) -> Result<()> {
             .max()
             .unwrap_or(0)
     };
-    // macOS reports the activation after the app made it, so the user's app
-    // comes back a moment later: allow that, not seconds.
-    const LONGEST_MS: u128 = 300;
     check(
         "the second window opens on the display",
         count >= 2,
@@ -178,9 +159,10 @@ fn test(electron: &std::path::Path) -> Result<()> {
 /// Quit this run's harness only: another checkout's may be running.
 fn quit_harness(pid: Option<i64>) {
     if let Some(pid) = pid {
-        let _ = std::process::Command::new("/bin/kill")
+        std::process::Command::new("/bin/kill")
             .arg(pid.to_string())
-            .status();
+            .status()
+            .ok();
         sleep_ms(1000);
     }
 }

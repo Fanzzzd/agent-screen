@@ -3,6 +3,7 @@
 //! table at the end.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use crate::budget::{BUDGET, CAP, Limits};
@@ -26,6 +27,10 @@ options:
   --display-cap N      new displays one run may make (60, or fewer)";
 
 #[derive(Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per command-line switch"
+)]
 pub struct Options {
     pub list: bool,
     pub dry_run: bool,
@@ -90,10 +95,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     "core" => Tier::Core,
                     "full" => Tier::Full,
                     other => return Err(format!("no tier {other}; the tiers are core and full")),
-                })
+                });
             }
             "--display-budget" => {
-                options.limits.budget = lower(count(value()?)?, BUDGET, "--display-budget")?
+                options.limits.budget = lower(count(value()?)?, BUDGET, "--display-budget")?;
             }
             "--display-cap" => options.limits.cap = lower(count(value()?)?, CAP, "--display-cap")?,
             other => return Err(format!("unknown argument {other}")),
@@ -149,10 +154,10 @@ pub enum Outcome {
 impl Outcome {
     pub fn name(self) -> &'static str {
         match self {
-            Outcome::Pass => "pass",
-            Outcome::Fail => "FAIL",
-            Outcome::Skip => "skip",
-            Outcome::NotRun => "not run",
+            Self::Pass => "pass",
+            Self::Fail => "FAIL",
+            Self::Skip => "skip",
+            Self::NotRun => "not run",
         }
     }
 }
@@ -210,10 +215,10 @@ pub fn table(rows: &[Row]) -> String {
         count(Outcome::Skip)
     );
     if count(Outcome::NotRun) > 0 {
-        totals.push_str(&format!(", {} not run", count(Outcome::NotRun)));
+        write!(totals, ", {} not run", count(Outcome::NotRun)).ok();
     }
     let secs = rows.iter().map(|r| r.secs).sum();
-    text.push_str(&format!("{totals}, in {}\n", span(secs)));
+    writeln!(text, "{totals}, in {}", span(secs)).ok();
     text
 }
 
@@ -253,7 +258,7 @@ pub fn verified(rows: &[Row]) -> String {
         }
     }
     if !left.is_empty() {
-        line.push_str(&format!(" ({})", left.join("; ")));
+        write!(line, " ({})", left.join("; ")).ok();
     }
     line
 }

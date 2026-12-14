@@ -44,7 +44,7 @@ impl<H> Displays<H> {
     /// (`expect_seconds <= 30`) unless the earliest waiter has already waited
     /// past [`SHORT_VISIT_STARVATION_MS`] (#412).
     fn pick_waiter(&self, slot: &Slot, now_ms: u64) -> Option<DisplayId> {
-        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
         let eligible: Vec<&Waiter> = slot
             .waiters
             .iter()
@@ -67,7 +67,7 @@ impl<H> Displays<H> {
     /// in-flight waiters (matching [`Self::pick_waiter`]) and falls back to
     /// queued live waiters when none is currently in flight.
     pub fn next_waiter<'a>(&self, slot: &'a Slot, now_ms: u64) -> Option<&'a Waiter> {
-        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
         let in_flight: Vec<&'a Waiter> = slot
             .waiters
             .iter()
@@ -87,7 +87,7 @@ impl<H> Displays<H> {
     /// The first live waiter with a call in flight, and the live session
     /// the window goes back to.
     fn turn_parties(&self, slot: &Slot, now_ms: u64) -> (Option<DisplayId>, Option<DisplayId>) {
-        let live = |id: DisplayId| self.get(id).is_some_and(|d| d.is_live());
+        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
         let first = self.pick_waiter(slot, now_ms);
         let from = slot.away.as_ref().map(|a| a.from).filter(|&f| live(f));
         (first, from)
@@ -119,7 +119,10 @@ impl<H> Displays<H> {
         if slot.moving {
             return Next::Stay;
         }
-        if !self.get(slot.holder).is_some_and(|d| d.is_live()) {
+        if !self
+            .get(slot.holder)
+            .is_some_and(crate::model::Display::is_live)
+        {
             return self.turn_on_end(window, slot, now_ms);
         }
         let (first, from) = self.turn_parties(slot, now_ms);
@@ -319,14 +322,12 @@ impl<H> Displays<H> {
             // A running call of another display loses its place here: it
             // hears it was replaced instead of waiting for a window that
             // now goes to `waiter` (#500).
-            let replaced: Vec<u64> = slot
-                .waiters
-                .iter()
-                .filter(|w| w.in_flight && w.display != waiter && ours.contains(&w.display))
-                .map(|w| w.call_token)
-                .collect();
-            slot.replaced
-                .extend(replaced.into_iter().map(|token| (token, waiter)));
+            slot.replaced.extend(
+                slot.waiters
+                    .iter()
+                    .filter(|w| w.in_flight && w.display != waiter && ours.contains(&w.display))
+                    .map(|w| (w.call_token, waiter)),
+            );
             let mut first = true;
             slot.waiters.retain_mut(|w| {
                 if !ours.contains(&w.display) {
@@ -397,11 +398,11 @@ impl<H> Displays<H> {
             slot.holder = holder;
             slot.pid = s.pid;
             if slot.app.is_empty() {
-                slot.app = s.app.clone();
+                slot.app.clone_from(&s.app);
             }
             slot.turn = s.turn;
             slot.released = false;
-            slot.purpose = s.purpose.clone();
+            slot.purpose.clone_from(&s.purpose);
             slot.yield_at_ms = None;
             slot.at_step_end = false;
             slot.away = None;

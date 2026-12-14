@@ -64,7 +64,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits {
+        Self {
             budget: BUDGET,
             cap: CAP,
         }
@@ -114,7 +114,7 @@ pub fn decide(made: &[i64], now: i64, began: i64, need: usize, limits: Limits) -
     recent.sort_unstable();
     let leaving = recent[recent.len() + need - limits.budget - 1];
     Verdict::Wait {
-        secs: (leaving + WINDOW - now).max(1) as u64,
+        secs: u64::try_from((leaving + WINDOW - now).max(1)).unwrap_or(1),
         recent: recent.len(),
     }
 }

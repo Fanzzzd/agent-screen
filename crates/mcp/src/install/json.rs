@@ -7,7 +7,7 @@ use super::{State, server_name};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-pub struct Shape {
+pub(super) struct Shape {
     /// Where the client reads entries, as keys from the top. An entry found
     /// in any is ours to repoint or remove.
     pub roots: &'static [&'static [&'static str]],
@@ -17,7 +17,7 @@ pub struct Shape {
     pub entry: fn(&str, usize) -> Vec<Field>,
 }
 
-pub struct Field {
+pub(super) struct Field {
     pub key: &'static str,
     pub value: Value,
     /// Ours: set to this value every time. Otherwise the user's: added when
@@ -25,7 +25,7 @@ pub struct Field {
     pub ours: bool,
 }
 
-pub fn ours(key: &'static str, value: Value) -> Field {
+pub(super) fn ours(key: &'static str, value: Value) -> Field {
     Field {
         key,
         value,
@@ -33,7 +33,7 @@ pub fn ours(key: &'static str, value: Value) -> Field {
     }
 }
 
-pub fn default(key: &'static str, value: Value) -> Field {
+pub(super) fn default(key: &'static str, value: Value) -> Field {
     Field {
         key,
         value,
@@ -46,7 +46,7 @@ fn first(_: &Value) -> usize {
 }
 
 /// Claude Code's ~/.claude.json, as `claude mcp add --scope user` writes it.
-pub const CLAUDE_CODE: Shape = Shape {
+pub(super) const CLAUDE_CODE: Shape = Shape {
     roots: &[&["mcpServers"]],
     preferred: first,
     entry: |exe, _| {
@@ -60,14 +60,14 @@ pub const CLAUDE_CODE: Shape = Shape {
 
 /// `mcpServers` with command and args: Cursor, Claude Desktop, Antigravity,
 /// Windsurf, Devin.
-pub const MCP_SERVERS: Shape = Shape {
+pub(super) const MCP_SERVERS: Shape = Shape {
     roots: &[&["mcpServers"]],
     preferred: first,
     entry: |exe, _| vec![ours("command", json!(exe)), ours("args", json!(["mcp"]))],
 };
 
 /// Gemini CLI stops a call after 600,000 ms by default, the longest wait.
-pub const GEMINI: Shape = Shape {
+pub(super) const GEMINI: Shape = Shape {
     roots: &[&["mcpServers"]],
     preferred: first,
     entry: |exe, _| {
@@ -81,7 +81,7 @@ pub const GEMINI: Shape = Shape {
 
 /// Cline and Roo Code stop a call after 60 s by default; timeout is in
 /// seconds.
-pub const SECONDS_TIMEOUT: Shape = Shape {
+pub(super) const SECONDS_TIMEOUT: Shape = Shape {
     roots: &[&["mcpServers"]],
     preferred: first,
     entry: |exe, _| {
@@ -94,7 +94,7 @@ pub const SECONDS_TIMEOUT: Shape = Shape {
 };
 
 /// GitHub Copilot's own file, which VS Code and Copilot CLI read.
-pub const COPILOT: Shape = Shape {
+pub(super) const COPILOT: Shape = Shape {
     roots: &[&["mcpServers"]],
     preferred: first,
     entry: |exe, _| {
@@ -108,7 +108,7 @@ pub const COPILOT: Shape = Shape {
 };
 
 /// Zed's settings.json: `context_servers`, command and args side by side.
-pub const ZED: Shape = Shape {
+pub(super) const ZED: Shape = Shape {
     roots: &[&["context_servers"]],
     preferred: first,
     entry: |exe, _| {
@@ -120,21 +120,17 @@ pub const ZED: Shape = Shape {
     },
 };
 
-/// OpenCode 2 reads `mcp.servers`; earlier versions read servers straight
-/// under `mcp`, which OpenCode 2 still accepts. A file already written the
+/// `OpenCode` 2 reads `mcp.servers`; earlier versions read servers straight
+/// under `mcp`, which `OpenCode` 2 still accepts. A file already written the
 /// earlier way gets the entry that way too.
-pub const OPENCODE: Shape = Shape {
+pub(super) const OPENCODE: Shape = Shape {
     roots: &[&["mcp", "servers"], &["mcp"]],
     preferred: |doc| {
         let mcp = &doc["mcp"];
         let legacy = mcp
             .as_object()
             .is_some_and(|m| m.keys().any(|k| k != "servers" && k != "timeout"));
-        if mcp["servers"].is_object() || !legacy {
-            0
-        } else {
-            1
-        }
+        usize::from(!mcp["servers"].is_object() && legacy)
     },
     entry: |exe, root| {
         let mut fields = vec![
@@ -149,7 +145,7 @@ pub const OPENCODE: Shape = Shape {
 };
 
 /// The command an entry runs, written as a string, the first item of an
-/// array (OpenCode), or `path` in an object (Zed before 2025).
+/// array (`OpenCode`), or `path` in an object (Zed before 2025).
 fn command(entry: &Value) -> Option<&str> {
     let command = &entry["command"];
     command
@@ -163,7 +159,7 @@ fn at<'a>(node: &'a Node, path: &[&str]) -> Option<&'a Node> {
         .try_fold(node, |node, key| Some(&node.get(key)?.value))
 }
 
-pub fn state(shape: &Shape, text: &str, exe: &str) -> State {
+pub(super) fn state(shape: &Shape, text: &str, exe: &str) -> State {
     let doc = match jsonc::read(text) {
         Ok(doc) => doc,
         Err(e) => return State::InvalidConfig(format!("it isn't valid JSON: {e}")),
@@ -192,7 +188,7 @@ fn parsed(text: &str) -> Result<Option<Node>, String> {
 }
 
 /// `text` with the entry running `exe`; the same text when it already does.
-pub fn with_entry(shape: &Shape, text: &str, exe: &str) -> Result<String, String> {
+pub(super) fn with_entry(shape: &Shape, text: &str, exe: &str) -> Result<String, String> {
     let name = server_name(exe);
     let Some(doc) = parsed(text)? else {
         let root = (shape.preferred)(&Value::Null);
@@ -250,7 +246,7 @@ pub fn with_entry(shape: &Shape, text: &str, exe: &str) -> Result<String, String
             .filter(|e| e.as_object().is_some_and(|e| !e.is_empty()))
             && existing
                 .get("env")
-                .is_none_or(|e| e.as_object().is_some_and(|e| e.is_empty()))
+                .is_none_or(|e| e.as_object().is_some_and(serde_json::Map::is_empty))
         {
             for field in fields.iter_mut().filter(|f| f.key == "env") {
                 *field = ours("env", env.clone());
@@ -278,7 +274,7 @@ fn set_fields(text: &str, target: &[&str], fields: &[Field]) -> Result<String, S
 }
 
 /// `text` without the entry `exe` would have, wherever the client reads it.
-pub fn without_entry(shape: &Shape, text: &str, exe: &str) -> Result<String, String> {
+pub(super) fn without_entry(shape: &Shape, text: &str, exe: &str) -> Result<String, String> {
     let name = server_name(exe);
     let mut text = text.to_string();
     for root in shape.roots {
@@ -343,7 +339,7 @@ mod tests {
         let text = with_entry(&GEMINI, before, EXE).unwrap();
         assert_eq!(
             value(&text),
-            json!({"theme": "dark", "mcpServers": {"other": {"command": "x"}, "agent-screen": {"command": EXE, "args": ["mcp"], "timeout": 700000}}})
+            json!({"theme": "dark", "mcpServers": {"other": {"command": "x"}, "agent-screen": {"command": EXE, "args": ["mcp"], "timeout": 700_000}}})
         );
         assert!(text.starts_with("{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"other\": { \"command\": \"x\" },\n    \"agent-screen\": {\n      \"command\""), "{text}");
         assert_eq!(

@@ -48,7 +48,7 @@ pub(super) fn wait_pills(
                                 crate::autonomy::WaitAnswer::HandOver,
                                 cx,
                             );
-                        })
+                        });
                     }
                 },
             ))
@@ -67,7 +67,7 @@ pub(super) fn wait_pills(
                                 crate::autonomy::WaitAnswer::Keep,
                                 cx,
                             );
-                        })
+                        });
                     }
                 },
             )),
@@ -231,7 +231,7 @@ pub(super) fn mode_pill(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                tell(&shell, cx, |shell, cx| shell.open_setup(cx));
+                tell(&shell, cx, Shell::open_setup);
             })
             .child(
                 div()

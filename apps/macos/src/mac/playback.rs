@@ -1,4 +1,4 @@
-//! Local file library and AVPlayer bridge. No display or input dependencies.
+//! Local file library and `AVPlayer` bridge. No display or input dependencies.
 
 use agent_screen_model::recording_playback::{
     MAX_BYTES, Support, Timeline, recording_name, seek_time, sidecar_name,
@@ -26,16 +26,16 @@ unsafe extern "C" {
     ) -> CVPixelBufferRef;
 }
 
-pub struct Player(NonNull<c_void>);
+pub(crate) struct Player(NonNull<c_void>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Status {
+pub(crate) enum Status {
     Loading,
     Ready,
     Failed,
 }
 
-pub struct Snapshot {
+pub(crate) struct Snapshot {
     pub seconds: f64,
     pub duration: f64,
     pub status: Status,
@@ -45,7 +45,7 @@ pub struct Snapshot {
 }
 
 impl Player {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
         if sidecar_name(
             path.file_name()
                 .and_then(|s| s.to_str())
@@ -56,32 +56,37 @@ impl Player {
             return Err("only local MP4 files can be played".into());
         }
         let path = CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: `path` is a NUL-terminated string that outlives the call; `ASPlaybackCreate` copies it and returns an owned player or null.
         NonNull::new(unsafe { ASPlaybackCreate(path.as_ptr()) })
             .map(Self)
-            .ok_or("AVPlayer could not open the file".into())
+            .ok_or_else(|| "AVPlayer could not open the file".into())
     }
 
-    pub fn set_playing(&self, playing: bool) {
+    pub(crate) fn set_playing(&self, playing: bool) {
+        // SAFETY: `self.0` is the live player from `ASPlaybackCreate`; it is destroyed only in `Drop`.
         unsafe { ASPlaybackSetPlaying(self.0.as_ptr(), playing) }
     }
 
-    pub fn seek(&self, seconds: f64, duration: f64) {
+    pub(crate) fn seek(&self, seconds: f64, duration: f64) {
+        // SAFETY: `self.0` is the live player from `ASPlaybackCreate`; it is destroyed only in `Drop`.
         unsafe { ASPlaybackSeek(self.0.as_ptr(), seek_time(seconds, duration)) }
     }
 
-    pub fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Snapshot {
         let (mut seconds, mut duration, mut status, mut playing, mut seeking) =
             (0.0, 0.0, 0, false, false);
+        // SAFETY: `self.0` is the live player, and the five out-pointers are valid locals of the types the bridge writes (f64, f64, i32, bool, bool).
         let raw = unsafe {
             ASPlaybackSnapshot(
                 self.0.as_ptr(),
-                &mut seconds,
-                &mut duration,
-                &mut status,
-                &mut playing,
-                &mut seeking,
+                &raw mut seconds,
+                &raw mut duration,
+                &raw mut status,
+                &raw mut playing,
+                &raw mut seeking,
             )
         };
+        // SAFETY: a non-null buffer from `ASPlaybackSnapshot` is +1 owned by the caller, as the create rule takes it.
         let frame = (!raw.is_null()).then(|| unsafe { CVPixelBuffer::wrap_under_create_rule(raw) });
         Snapshot {
             seconds,
@@ -100,19 +105,20 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is the live player, and `Drop` runs once, so it is destroyed exactly once and never used afterwards.
         unsafe { ASPlaybackDestroy(self.0.as_ptr()) }
     }
 }
 
 #[derive(Clone)]
-pub struct Video {
+pub(crate) struct Video {
     pub path: PathBuf,
     pub name: String,
     pub label: String,
     pub started: Option<String>,
 }
 
-pub fn library(folder: &Path) -> std::io::Result<Vec<Video>> {
+pub(crate) fn library(folder: &Path) -> std::io::Result<Vec<Video>> {
     if !folder.exists() {
         return Ok(Vec::new());
     }
@@ -147,7 +153,7 @@ fn sort_newest_first(files: &mut [Video]) {
     });
 }
 
-pub fn timeline(video: &Path) -> Timeline {
+pub(crate) fn timeline(video: &Path) -> Timeline {
     let Some(name) = video
         .file_name()
         .and_then(|s| s.to_str())
@@ -248,6 +254,7 @@ mod tests {
         assert_eq!(timeline(&video).support, Support::Invalid);
         std::fs::remove_file(&companion).unwrap();
         let fifo = CString::new(companion.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert_eq!(timeline(&video).support, Support::Invalid);
         std::fs::remove_file(&companion).unwrap();

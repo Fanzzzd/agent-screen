@@ -112,8 +112,8 @@ pub struct Lift {
 
 impl Lift {
     /// Only the No restrictions setting, with no Allow of the user's.
-    pub const fn setting(unrestricted: bool) -> Lift {
-        Lift {
+    pub const fn setting(unrestricted: bool) -> Self {
+        Self {
             unrestricted,
             user_allowed: false,
         }
@@ -224,6 +224,10 @@ pub enum TargetExpectation {
 /// Live macOS state sampled by the loan adapter right before firing a direct
 /// User Display action.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reports, each read on its own"
+)]
 pub struct LiveObservation {
     pub area: Rect,
     /// Host + optional hosted process IDs currently under the pointer /

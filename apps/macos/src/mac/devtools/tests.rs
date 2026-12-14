@@ -2,10 +2,17 @@ mod refusal_tests {
     #[test]
     fn an_unpiped_page_has_no_promise_of_existing_login_or_a_new_drag_capability() {
         let message = super::super::refused_message("Dia");
-        assert!(message.contains("does not keep the user's existing login session"));
-        assert!(message.contains("keep this window and call request_help"));
-        assert!(message.contains("will not add a pipe to this window"));
-        assert!(message.contains("won't press the user's own mouse button"));
+        for expected in [
+            "does not keep the user's existing login session",
+            "keep this window and call request_help",
+            "will not add a pipe to this window",
+            "won't press the user's own mouse button",
+        ] {
+            assert!(
+                message.contains(expected),
+                "{expected} missing in {message}"
+            );
+        }
     }
 }
 
@@ -76,80 +83,98 @@ mod drag_tests {
         (drag, log)
     }
 
+    fn assert_begin(fail: &'static str, want: &[&str]) {
+        let (w, log) = wire(&[fail], false);
+        assert_eq!(Drag::begin(w, AT, 0).err(), Some(format!("{fail} failed")));
+        assert_eq!(steps(&log), want);
+    }
+
+    fn assert_release(fail: Option<&'static str>, started: bool, want: &[&str]) {
+        let fails = match &fail {
+            Some(step) => std::slice::from_ref(step),
+            None => &[],
+        };
+        let (drag, log) = pressed(fails, started);
+        assert_eq!(drag.release(AT).err(), fail.map(|s| format!("{s} failed")));
+        assert_eq!(steps(&log), want);
+    }
+
+    #[derive(Clone, Copy)]
+    enum End {
+        Cancel,
+        Drop,
+    }
+
+    fn assert_move(fail: Option<&'static str>, started: bool, end: End, want: &[&str]) {
+        let fails = match &fail {
+            Some(step) => std::slice::from_ref(step),
+            None => &[],
+        };
+        let (mut drag, log) = pressed(fails, started);
+        assert_eq!(drag.move_to(AT).err(), fail.map(|s| format!("{s} failed")));
+        match end {
+            End::Cancel => drag.cancel(),
+            End::Drop => drop(drag),
+        }
+        assert_eq!(steps(&log), want);
+    }
+
     #[test]
     fn a_press_that_fails_lets_go_and_stops_intercepting() {
-        let (w, log) = wire(&["mousePressed"], false);
-        let err = Drag::begin(w, AT, 0).err();
-        assert_eq!(err.as_deref(), Some("mousePressed failed"));
-        assert_eq!(
-            steps(&log),
-            [
+        assert_begin(
+            "mousePressed",
+            &[
                 "interceptOn",
                 "mousePressed",
                 "mouseReleased",
-                "interceptOff"
-            ]
+                "interceptOff",
+            ],
         );
     }
 
     #[test]
     fn a_press_whose_interception_fails_turns_it_off_and_sends_no_press() {
-        let (w, log) = wire(&["interceptOn"], false);
-        assert!(Drag::begin(w, AT, 0).is_err());
-        assert_eq!(steps(&log), ["interceptOn", "interceptOff"]);
+        assert_begin("interceptOn", &["interceptOn", "interceptOff"]);
     }
 
     #[test]
     fn a_drag_event_failing_on_the_last_move_is_cancelled_and_released() {
-        let (drag, log) = pressed(&["dragEnter"], true);
-        assert_eq!(drag.release(AT).err().as_deref(), Some("dragEnter failed"));
-        assert_eq!(
-            steps(&log),
-            ["dragEnter", "dragCancel", "mouseReleased", "interceptOff"]
-        );
+        let want = &["dragEnter", "dragCancel", "mouseReleased", "interceptOff"];
+        assert_release(Some("dragEnter"), true, want);
     }
 
     #[test]
     fn a_failed_drag_over_still_cancels_releases_and_stops_intercepting() {
-        let (drag, log) = pressed(&["dragOver"], true);
-        assert_eq!(drag.release(AT).err().as_deref(), Some("dragOver failed"));
-        assert_eq!(
-            steps(&log),
-            [
-                "dragEnter",
-                "dragOver",
-                "dragCancel",
-                "mouseReleased",
-                "interceptOff"
-            ]
-        );
+        let want = &[
+            "dragEnter",
+            "dragOver",
+            "dragCancel",
+            "mouseReleased",
+            "interceptOff",
+        ];
+        assert_release(Some("dragOver"), true, want);
     }
 
     #[test]
     fn a_failed_drop_still_cancels_releases_and_stops_intercepting() {
-        let (drag, log) = pressed(&["drop"], true);
-        assert_eq!(drag.release(AT).err().as_deref(), Some("drop failed"));
-        assert_eq!(
-            steps(&log),
-            [
-                "dragEnter",
-                "dragOver",
-                "drop",
-                "dragCancel",
-                "mouseReleased",
-                "interceptOff"
-            ]
-        );
+        let want = &[
+            "dragEnter",
+            "dragOver",
+            "drop",
+            "dragCancel",
+            "mouseReleased",
+            "interceptOff",
+        ];
+        assert_release(Some("drop"), true, want);
     }
 
     #[test]
     fn a_failed_release_reports_it_and_still_stops_intercepting() {
-        let (drag, log) = pressed(&["mouseReleased"], false);
-        assert_eq!(
-            drag.release(AT).err().as_deref(),
-            Some("mouseReleased failed")
+        assert_release(
+            Some("mouseReleased"),
+            false,
+            &["mouseReleased", "interceptOff"],
         );
-        assert_eq!(steps(&log), ["mouseReleased", "interceptOff"]);
     }
 
     #[test]
@@ -161,84 +186,65 @@ mod drag_tests {
 
     #[test]
     fn a_normal_release_drops_once_and_the_drop_of_the_drag_adds_nothing() {
-        let (drag, log) = pressed(&[], true);
-        assert!(drag.release(AT).is_ok());
-        assert_eq!(
-            steps(&log),
-            [
-                "dragEnter",
-                "dragOver",
-                "drop",
-                "mouseReleased",
-                "interceptOff"
-            ]
-        );
+        let want = &[
+            "dragEnter",
+            "dragOver",
+            "drop",
+            "mouseReleased",
+            "interceptOff",
+        ];
+        assert_release(None, true, want);
     }
 
     #[test]
     fn a_release_without_an_html5_drag_is_one_release() {
-        let (drag, log) = pressed(&[], false);
-        assert!(drag.release(AT).is_ok());
-        assert_eq!(steps(&log), ["mouseReleased", "interceptOff"]);
+        assert_release(None, false, &["mouseReleased", "interceptOff"]);
     }
 
     #[test]
     fn a_failed_drag_enter_on_a_move_is_still_cancelled() {
-        let (mut drag, log) = pressed(&["dragEnter"], true);
-        assert_eq!(drag.move_to(AT).err().as_deref(), Some("dragEnter failed"));
-        drag.cancel();
-        assert_eq!(
-            steps(&log),
-            [
-                "mouseMoved",
-                "dragEnter",
-                "dragCancel",
-                "mouseReleased",
-                "interceptOff"
-            ]
-        );
+        let want = &[
+            "mouseMoved",
+            "dragEnter",
+            "dragCancel",
+            "mouseReleased",
+            "interceptOff",
+        ];
+        assert_move(Some("dragEnter"), true, End::Cancel, want);
     }
 
     #[test]
     fn a_failed_drag_enter_on_a_move_is_cancelled_when_the_drag_is_dropped() {
-        let (mut drag, log) = pressed(&["dragEnter"], true);
-        assert!(drag.move_to(AT).is_err());
-        drop(drag);
-        assert_eq!(
-            steps(&log),
-            [
-                "mouseMoved",
-                "dragEnter",
-                "dragCancel",
-                "mouseReleased",
-                "interceptOff"
-            ]
-        );
+        let want = &[
+            "mouseMoved",
+            "dragEnter",
+            "dragCancel",
+            "mouseReleased",
+            "interceptOff",
+        ];
+        assert_move(Some("dragEnter"), true, End::Drop, want);
     }
 
     #[test]
     fn a_failed_move_then_a_drop_lets_go_once() {
-        let (mut drag, log) = pressed(&["mouseMoved"], false);
-        assert!(drag.move_to(AT).is_err());
-        drop(drag);
-        assert_eq!(steps(&log), ["mouseMoved", "mouseReleased", "interceptOff"]);
+        assert_move(
+            Some("mouseMoved"),
+            false,
+            End::Drop,
+            &["mouseMoved", "mouseReleased", "interceptOff"],
+        );
     }
 
     #[test]
     fn a_cancel_cancels_the_page_drag_and_the_drop_after_it_adds_nothing() {
-        let (mut drag, log) = pressed(&[], true);
-        drag.move_to(AT).expect("the move");
-        drag.cancel();
-        assert_eq!(
-            steps(&log),
-            [
-                "mouseMoved",
-                "dragEnter",
-                "dragCancel",
-                "mouseReleased",
-                "interceptOff"
-            ]
-        );
+        let want = &[
+            "mouseMoved",
+            "dragEnter",
+            "dragCancel",
+            "mouseReleased",
+            "interceptOff",
+        ];
+        assert_move(None, true, End::Cancel, want);
     }
 
     #[test]
@@ -252,30 +258,26 @@ mod drag_tests {
 
     #[test]
     fn a_drag_dropped_mid_flight_lets_go() {
-        let (mut drag, log) = pressed(&[], false);
-        drag.move_to(AT).expect("the move");
-        drop(drag);
-        assert_eq!(steps(&log), ["mouseMoved", "mouseReleased", "interceptOff"]);
+        assert_move(
+            None,
+            false,
+            End::Drop,
+            &["mouseMoved", "mouseReleased", "interceptOff"],
+        );
     }
 
     #[test]
     fn a_failed_move_with_queued_interception_cancels_the_drag_on_cleanup() {
-        let (mut drag, log) = pressed(&["mouseMoved"], true);
-        assert_eq!(drag.move_to(AT).err().as_deref(), Some("mouseMoved failed"));
-        drop(drag);
-        assert_eq!(
-            steps(&log),
-            ["mouseMoved", "dragCancel", "mouseReleased", "interceptOff"]
-        );
+        let want = &["mouseMoved", "dragCancel", "mouseReleased", "interceptOff"];
+        assert_move(Some("mouseMoved"), true, End::Drop, want);
     }
 
     #[test]
     fn release_surfaces_error_when_disabling_drag_interception_fails() {
-        let (drag, log) = pressed(&["interceptOff"], false);
-        assert_eq!(
-            drag.release(AT).err().as_deref(),
-            Some("interceptOff failed")
+        assert_release(
+            Some("interceptOff"),
+            false,
+            &["mouseReleased", "interceptOff"],
         );
-        assert_eq!(steps(&log), ["mouseReleased", "interceptOff"]);
     }
 }

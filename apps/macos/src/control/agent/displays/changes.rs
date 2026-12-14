@@ -5,6 +5,7 @@ use super::super::windows::opened::{adopt_opened, last_look, latest_action, same
 use crate::core::Core;
 use crate::mac::windows;
 use crate::model::{DEFAULT_SIZE, DisplayId};
+use agent_screen_model::sync::LockExt as _;
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
@@ -80,7 +81,7 @@ pub(in crate::control::agent) async fn settle_display(
 /// ScreenCaptureKit only delivers a frame when something changed.
 /// The small stream that counts a display's changes, at the size it runs.
 fn change_pixels(size: (f64, f64)) -> (u32, u32) {
-    (416, (416.0 * size.1 / size.0) as u32)
+    (416, crate::num::round_u32(416.0 * size.1 / size.0))
 }
 
 /// Before an action: have the display's changes counted, so the stream is
@@ -93,49 +94,32 @@ pub(in crate::control::agent) fn watch_for_changes(
     id: DisplayId,
     cx: &mut AsyncApp,
 ) {
-    let Some(streams) = crate::ui::stream::global() else {
+    if !crate::control::ui_bridge::stream_available() {
         return;
-    };
+    }
     let size = core
         .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
         .unwrap_or(DEFAULT_SIZE);
     let px = change_pixels(size);
-    streams.update(cx, |s, cx| {
-        s.want(id, "agent-warm", 30, px, cx);
-        s.want(id, "agent", 30, px, cx);
-    });
+    crate::control::ui_bridge::stream_want(id, "agent-warm", 30, px, cx);
+    crate::control::ui_bridge::stream_want(id, "agent", 30, px, cx);
     let at = Instant::now();
-    ACTION_BASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, at);
-    AGENT_COUNT_AT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, at);
+    ACTION_BASE.locked().insert(id, at);
+    AGENT_COUNT_AT.locked().insert(id, at);
     // Safety valve if an action is sent without a follow-up `wait_until_still`
     // (for example, direct control-socket `click`): stop CPU luma scanning
     // after 2 s once no settle wait or in-flight press check holds counting,
     // while keeping `"agent-warm"` alive for 30 s.
-    let streams_weak = streams.downgrade();
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let still_same = AGENT_COUNT_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&id)
-                .copied()
-                == Some(at);
+            let still_same = AGENT_COUNT_AT.locked().get(&id).copied() == Some(at);
             match safety_timer_step(still_same, count_holds(id)) {
                 SafetyTimerStep::Superseded => break,
-                SafetyTimerStep::KeepWaiting => continue,
+                SafetyTimerStep::KeepWaiting => {}
                 SafetyTimerStep::StopCounting => {
-                    AGENT_COUNT_AT
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id);
-                    let _ = streams_weak.update(cx, |s, cx| s.want(id, "agent", 0, (0, 0), cx));
+                    AGENT_COUNT_AT.locked().remove(&id);
+                    crate::control::ui_bridge::stream_want(id, "agent", 0, (0, 0), cx);
                     break;
                 }
             }
@@ -156,7 +140,7 @@ pub(in crate::control) struct ChangeCountHold {
 
 impl Drop for ChangeCountHold {
     fn drop(&mut self) {
-        let mut map = AGENT_COUNT_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = AGENT_COUNT_HOLDS.locked();
         let next = map.get(&self.id).copied().unwrap_or(1).saturating_sub(1);
         if next == 0 {
             map.remove(&self.id);
@@ -167,18 +151,13 @@ impl Drop for ChangeCountHold {
 }
 
 pub(in crate::control) fn hold_change_counting(id: DisplayId) -> ChangeCountHold {
-    let mut map = AGENT_COUNT_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = AGENT_COUNT_HOLDS.locked();
     *map.entry(id).or_default() += 1;
     ChangeCountHold { id }
 }
 
 pub(in crate::control::agent) fn count_holds(id: DisplayId) -> usize {
-    AGENT_COUNT_HOLDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-        .copied()
-        .unwrap_or(0)
+    AGENT_COUNT_HOLDS.locked().get(&id).copied().unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,42 +183,36 @@ pub(in crate::control::agent) fn safety_timer_step(
 /// Keep the display's capture stream warm for 30 s without holding `"agent"`
 /// CPU luma counting active between settles.
 fn keep_counting(id: DisplayId, cx: &mut AsyncApp) {
-    let Some(streams) = crate::ui::stream::global() else {
+    if !crate::control::ui_bridge::stream_available() {
         return;
-    };
+    }
     let wanted = Instant::now();
-    AGENT_ACTIVE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id, wanted);
-    let streams = streams.downgrade();
+    AGENT_ACTIVE.locked().insert(id, wanted);
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor()
             .timer(Duration::from_secs(30))
             .await;
-        let mut active = AGENT_ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = AGENT_ACTIVE.locked();
         if active.get(&id).copied() == Some(wanted) {
             active.remove(&id);
             drop(active);
-            let _ = streams.update(cx, |s, cx| s.want(id, "agent-warm", 0, (0, 0), cx));
+            crate::control::ui_bridge::stream_want(id, "agent-warm", 0, (0, 0), cx);
         }
     })
     .detach();
 }
 
 async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
-    let Some(streams) = crate::ui::stream::global() else {
+    if !crate::control::ui_bridge::stream_available() {
         cx.background_executor()
             .timer(Duration::from_millis(350))
             .await;
         return;
-    };
+    }
     let px = change_pixels(size);
-    let latest = streams.update(cx, |s, cx| {
-        s.want(id, "agent-warm", 30, px, cx);
-        s.want(id, "agent", 30, px, cx);
-        s.latest(id)
-    });
+    crate::control::ui_bridge::stream_want(id, "agent-warm", 30, px, cx);
+    crate::control::ui_bridge::stream_want(id, "agent", 30, px, cx);
+    let latest = crate::control::ui_bridge::stream_latest(id, cx);
     let hold = hold_change_counting(id);
     let start = Instant::now();
     // The stream has been counting since the action, so no change after it
@@ -249,8 +222,7 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
     // changed, the wait lasts half a second from the action, then until
     // the display has been still for 120 ms.
     let since = ACTION_BASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .locked()
         .remove(&id)
         .filter(|at| at.elapsed() < Duration::from_secs(5))
         .unwrap_or(start);
@@ -282,11 +254,8 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
         .await;
     drop(hold);
     if count_holds(id) == 0 {
-        AGENT_COUNT_AT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        streams.update(cx, |s, cx| s.want(id, "agent", 0, (0, 0), cx));
+        AGENT_COUNT_AT.locked().remove(&id);
+        crate::control::ui_bridge::stream_want(id, "agent", 0, (0, 0), cx);
     }
     keep_counting(id, cx);
 }

@@ -1,6 +1,7 @@
 //! The app's control socket: one JSON object per line each way, replies
 //! matched to requests by id (ADR 0005).
 
+use crate::LockExt as _;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -39,11 +40,11 @@ pub struct Control {
 }
 
 impl Control {
-    pub fn connect() -> Result<Control> {
-        Control::connect_to(&socket_path())
+    pub fn connect() -> Result<Self> {
+        Self::connect_to(&socket_path())
     }
 
-    pub fn connect_to(path: &std::path::Path) -> Result<Control> {
+    pub fn connect_to(path: &std::path::Path) -> Result<Self> {
         let socket = UnixStream::connect(path)
             .with_context(|| format!("connecting to {}", path.display()))?;
         let pending: Pending = Arc::default();
@@ -55,14 +56,14 @@ impl Control {
                 let Ok(reply) = serde_json::from_str::<Reply>(&line) else {
                     continue;
                 };
-                if let Some(to) = replies.lock().unwrap().remove(&reply.id) {
-                    let _ = to.send(reply);
+                if let Some(to) = replies.locked().remove(&reply.id) {
+                    to.send(reply).ok();
                 }
             }
             // Closed: callers still waiting get an error.
-            replies.lock().unwrap().clear();
+            replies.locked().clear();
         });
-        Ok(Control {
+        Ok(Self {
             socket: Mutex::new(socket),
             pending,
             next_id: AtomicU64::new(1),
@@ -70,6 +71,10 @@ impl Control {
     }
 
     /// Write a request and go on; its reply comes with [`ControlCall::wait`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers build the params inline with `json!`; the signature is shared by every script"
+    )]
     pub fn begin(&self, method: &str, params: Value) -> Result<ControlCall> {
         crate::countdown_before(method);
         if method == "createDisplay" {
@@ -78,9 +83,9 @@ impl Control {
         crate::stop_if_you_acted(method)?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
-        self.pending.lock().unwrap().insert(id, to);
+        self.pending.locked().insert(id, to);
         let line = json!({ "id": id, "method": method, "params": params });
-        writeln!(self.socket.lock().unwrap(), "{line}")?;
+        writeln!(self.socket.locked(), "{line}")?;
         Ok(ControlCall {
             method: method.into(),
             reply: from,
@@ -131,10 +136,6 @@ impl ControlCall {
 
 impl Drop for Control {
     fn drop(&mut self) {
-        let _ = self
-            .socket
-            .lock()
-            .unwrap()
-            .shutdown(std::net::Shutdown::Both);
+        self.socket.locked().shutdown(std::net::Shutdown::Both).ok();
     }
 }

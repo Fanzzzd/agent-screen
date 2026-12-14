@@ -1,9 +1,9 @@
 use super::come_forward;
 use super::gestures::{Abort, click};
-use super::{Holding, Outcome, Poster, SESSION_INPUT, inputs_busy, secure_blocked, touched};
+use super::{Holding, Outcome, Poster, begin_poster, secure_blocked, touched};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press;
-use objc2_core_graphics::{CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType};
+use objc2_core_graphics::{CGEventFlags, CGEventType};
 use std::thread;
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ fn close_menu(title: &crate::mac::ax::Element) {
     }
     let cancel = objc2_core_foundation::CFString::from_static_str("AXCancel");
     // The loan holds the process's input gate, so this skips it.
+    // SAFETY: `menu` is a live AXUIElement, and `cancel` is a live CFString borrowed for the call.
     let error = unsafe { menu.perform_action(&cancel) };
     log::info!("input queue: closed the menu with AXCancel ({error:?})");
 }
@@ -78,6 +79,61 @@ fn title_there(pid: i32, name: &str, at: (f64, f64)) -> bool {
     ok
 }
 
+fn wait_for_title(
+    pid: i32,
+    name: &str,
+    at: (f64, f64),
+    allowed: &impl Fn((f64, f64)) -> bool,
+    front: &impl Fn() -> bool,
+    why_not: &impl Fn((f64, f64)) -> &'static str,
+) -> Result<(), &'static str> {
+    let asked = std::time::Instant::now();
+    loop {
+        if !allowed(at) || !front() {
+            return Err(why_not(at));
+        }
+        if title_there(pid, name, at) {
+            return Ok(());
+        }
+        if asked.elapsed() > MENU_OPENS {
+            return Err(
+                "the Agent Display's menu bar didn't show the app's menus, as when Displays have separate Spaces is off",
+            );
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn wait_for_menu(
+    menu: &crate::mac::ax::Element,
+    area: Rect,
+    depth: usize,
+    pointer: (f64, f64),
+    allowed: &impl Fn((f64, f64)) -> bool,
+    front: &impl Fn() -> bool,
+    why_not: &impl Fn((f64, f64)) -> &'static str,
+) -> Result<Rect, &'static str> {
+    let opened = std::time::Instant::now();
+    loop {
+        if !allowed(pointer) || !front() {
+            return Err(why_not(pointer));
+        }
+        if let Some(frame) = open_on(menu, area) {
+            return Ok(frame);
+        }
+        if opened.elapsed() > MENU_OPENS {
+            let seen = open_frame(menu);
+            log::info!("input queue: menu {depth} not open on {area:?}; it reports {seen:?}");
+            return Err(if seen.is_some() {
+                "the menu opened outside the Agent Display"
+            } else {
+                "the menu didn't open"
+            });
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Choose an item of `target`'s app's menu bar with the user's pointer
 /// (ADR 0013, "Menu items of Electron apps"): a real click on the title on
 /// the Agent Display's own menu bar, then on the item in the menu that
@@ -85,13 +141,13 @@ fn title_there(pid: i32, name: &str, at: (f64, f64)) -> bool {
 /// `path` runs from the menu bar title down to the item, as
 /// `ax::menu_bar_path` gives it. `go` is checked before every event, with
 /// the user's touch, the app still in front and the menu still open. No
-/// key is ever sent; a menu left open on any stop closes with AXCancel.
+/// key is ever sent; a menu left open on any stop closes with `AXCancel`.
 /// A press that has to stop while its button is down closes the menu
 /// first, so the release picks nothing, then goes up where
 /// `find_safe_release` says, never over Agent Screen's own windows or a
 /// Protected App; with no such point it goes to the app alone, when
 /// `can_post_to_target` allows.
-pub fn pick_menu_item(
+pub(crate) fn pick_menu_item(
     target: WindowTarget,
     area: Rect,
     path: &[(usize, String)],
@@ -99,22 +155,13 @@ pub fn pick_menu_item(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
-    let Ok(_session) = SESSION_INPUT.try_lock() else {
-        return Outcome::Refused("another operation holds the session's keyboard or pointer");
+    let (_session, poster) = match begin_poster(CGEventFlags(0)) {
+        Ok(v) => v,
+        Err(out) => return out,
     };
-    if let Some(why) = inputs_busy() {
-        return Outcome::Refused(why);
-    }
     if path.len() < 2 {
         return Outcome::Refused("the item is not in a menu of the app's menu bar");
     }
-    let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return Outcome::Refused("the input event source could not be created");
-    };
-    let poster = Poster {
-        source: Some(source),
-        flags: CGEventFlags(0),
-    };
     let pid = target.pid;
     let front = || crate::mac::app::frontmost_pid() == Some(pid);
     let allowed = |at| go(at) && !touched() && !secure_blocked();
@@ -148,20 +195,8 @@ pub fn pick_menu_item(
     if !poster.post(CGEventType::MouseMoved, at) {
         return Outcome::Refused("the mouse event could not be created");
     }
-    let asked = std::time::Instant::now();
-    loop {
-        if !allowed(at) || !front() {
-            return Outcome::Refused(why_not(at));
-        }
-        if title_there(pid, &path[0].1, at) {
-            break;
-        }
-        if asked.elapsed() > MENU_OPENS {
-            return Outcome::Refused(
-                "the Agent Display's menu bar didn't show the app's menus, as when Displays have separate Spaces is off",
-            );
-        }
-        thread::sleep(Duration::from_millis(30));
+    if let Err(why) = wait_for_title(pid, &path[0].1, at, &allowed, &front, &why_not) {
+        return Outcome::Refused(why);
     }
     let mut pointer = at;
     let stop = |why: &'static str| {
@@ -185,24 +220,9 @@ pub fn pick_menu_item(
         let Some(menu) = crate::mac::ax::submenu(&menu_of) else {
             return stop("the menu has no items");
         };
-        let opened = std::time::Instant::now();
-        let frame = loop {
-            if !allowed(pointer) || !front() {
-                return stop(why_not(pointer));
-            }
-            if let Some(frame) = open_on(&menu, area) {
-                break frame;
-            }
-            if opened.elapsed() > MENU_OPENS {
-                let seen = open_frame(&menu);
-                log::info!("input queue: menu {depth} not open on {area:?}; it reports {seen:?}");
-                return stop(if seen.is_some() {
-                    "the menu opened outside the Agent Display"
-                } else {
-                    "the menu didn't open"
-                });
-            }
-            thread::sleep(Duration::from_millis(20));
+        let frame = match wait_for_menu(&menu, area, depth, pointer, &allowed, &front, &why_not) {
+            Ok(frame) => frame,
+            Err(why) => return stop(why),
         };
         log::info!("input queue: menu {depth} open at {frame:?}, display {area:?}");
         let Some(spot) = crate::mac::ax::frame(item).filter(|f| menu_press::on_display(*f, area))
@@ -259,9 +279,9 @@ fn glide(
     ok: impl Fn((f64, f64)) -> bool,
 ) -> Result<(), bool> {
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-    let steps = ((dx.hypot(dy) / (STEP * 2.0)).ceil() as usize).clamp(1, 200);
+    let steps = super::step_count(dx.hypot(dy), STEP * 2.0, 1, 200);
     for i in 1..=steps {
-        let t = i as f64 / steps as f64;
+        let t = f64::from(i) / f64::from(steps);
         let at = (from.0 + dx * t, from.1 + dy * t);
         if !ok(at) {
             return Err(true);

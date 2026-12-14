@@ -1,7 +1,7 @@
 use super::status::peer_label;
 use super::{
     Direct, DirectAction, Front, InputQueue, OPERATION_CHARS, Outcome, Plan, REASON_CHARS,
-    WAITING_LINE_MS, compact_front_operation,
+    WAITING_LINE_MS, compact_front_operation, compact_front_operation_owned,
 };
 use crate::front_hold;
 use crate::input_queue::{EnqueueError, Owner, RequestId, Status};
@@ -9,9 +9,16 @@ use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
 use serde_json::json;
 use std::collections::BTreeSet;
 
+fn trim_owned(mut text: String) -> String {
+    text.truncate(text.trim_end().len());
+    let lead = text.len() - text.trim_start().len();
+    text.drain(..lead);
+    text
+}
+
 impl InputQueue {
     pub fn now(&self) -> u64 {
-        self.clock.elapsed().as_millis().min(u64::MAX as u128) as u64
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Called by display adoption, not by a tool that happens to name a
@@ -66,7 +73,7 @@ impl InputQueue {
         reason: String,
         plan: Option<Plan>,
     ) -> Result<RequestId, String> {
-        let reason = reason.trim();
+        let reason = trim_owned(reason);
         if reason.is_empty() || reason.chars().count() > REASON_CHARS {
             return Err(format!(
                 "reason must contain 1 to {REASON_CHARS} characters"
@@ -94,11 +101,9 @@ impl InputQueue {
                 .and_then(|rid| self.queue.request(rid))
                 .is_some_and(|r| !r.each);
         let enqueued = if each {
-            self.queue
-                .enqueue_each(owner, operation, reason.into(), now)
+            self.queue.enqueue_each(owner, operation, reason, now)
         } else {
-            self.queue
-                .enqueue_for(owner, operation, reason.into(), false, now)
+            self.queue.enqueue_for(owner, operation, reason, false, now)
         };
         let id = enqueued.map_err(|why| {
             match why {
@@ -144,8 +149,11 @@ impl InputQueue {
         reason: String,
         front: Front,
     ) -> Result<RequestId, String> {
-        let reason: String = reason.trim().chars().take(REASON_CHARS).collect();
-        let operation = compact_front_operation(&operation);
+        let mut reason = trim_owned(reason);
+        if let Some((end, _)) = reason.char_indices().nth(REASON_CHARS) {
+            reason.truncate(end);
+        }
+        let operation = compact_front_operation_owned(operation);
         let now = self.now();
         let id = self
             .queue

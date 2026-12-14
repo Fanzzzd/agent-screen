@@ -22,25 +22,25 @@ use gpui::{
 const NOTE: f32 = 16.;
 
 /// The card's height: fixed, so the panel can be placed before it paints.
-pub fn height() -> f32 {
+pub(crate) fn height() -> f32 {
     PADDING * 2. + TITLE + REASON + NOTE + BUTTONS + GAP * 3.
 }
 
 /// What the card shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shown {
+pub(crate) struct Shown {
     pub display: DisplayId,
     pub agent: String,
     pub reason: String,
 }
 
-pub struct ResumedCard {
+pub(crate) struct ResumedCard {
     shell: WeakEntity<Shell>,
     pub shown: Option<Shown>,
 }
 
 impl ResumedCard {
-    pub fn new(shell: WeakEntity<Shell>) -> Self {
+    pub(crate) fn new(shell: WeakEntity<Shell>) -> Self {
         Self { shell, shown: None }
     }
 }
@@ -109,15 +109,15 @@ impl ResumedCard {
                         .flex_1()
                         .on_click(move |_, _, cx| {
                             tell(&take, cx, move |shell, cx| {
-                                shell.resumed_take_over(display, cx)
-                            })
+                                shell.resumed_take_over(display, cx);
+                            });
                         }),
                     )
                     .child(
                         card_button("resumed-ok", t("OK", "好"), Tone::Plain, &theme)
                             .px(px(14.))
                             .on_click(move |_, _, cx| {
-                                tell(&ok, cx, move |shell, cx| shell.dismiss_resumed(display, cx))
+                                tell(&ok, cx, move |shell, cx| shell.dismiss_resumed(display, cx));
                             }),
                     ),
             )

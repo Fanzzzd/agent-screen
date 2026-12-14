@@ -20,8 +20,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, Value, check, debug_pid, instance, json, out, run, sh, sleep_ms,
-    start_test_app, stop_test_app, windows_of,
+    Control, Frame, Value, check, debug_pid, e2e_println, json, out, run_e2e, same_pt, sh,
+    sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -67,11 +67,7 @@ const SURFACES: &[(&str, &str, &[&str])] = &[
 ];
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let mut result = Ok(());
         for lang in ["en", "zh-Hans"] {
             stop_test_app();
@@ -79,11 +75,15 @@ fn main() -> ExitCode {
             let pid = debug_pid().context("no test app")?;
             let control = Control::connect()?;
             if lang == "en" {
-                result = result.and(snapshot(&control));
+                let snap = snapshot(&control);
+                result = result.and(snap);
             }
             agent_screen_tests::countdown();
-            result = result.and(surfaces(&control, pid, lang));
-            let _ = control.call("debugShow", json!({ "surface": "displays-close" }));
+            let surf = surfaces(&control, pid, lang);
+            result = result.and(surf);
+            control
+                .call("debugShow", json!({ "surface": "displays-close" }))
+                .ok();
             drop(control);
         }
         stop_test_app();
@@ -150,11 +150,11 @@ fn snapshot(control: &Control) -> Result<()> {
         })
         .unwrap_or_default();
     for line in &diagnosis {
-        println!("  {line}");
+        e2e_println!("  {line}");
     }
     let unreadable = diagnosis.iter().find(|l| l.contains("unreadable"));
     match unreadable {
-        Some(line) => println!("SKIP the real config decodes: {line}"),
+        Some(line) => e2e_println!("SKIP the real config decodes: {line}"),
         None => {
             check(
                 "the real config decodes",
@@ -177,7 +177,7 @@ fn has_cjk(s: &str) -> bool {
 fn window(pid: u32) -> Option<Frame> {
     windows_of(pid)
         .into_iter()
-        .find(|w| w.width == 640.0 && w.layer == 0)
+        .find(|w| same_pt(w.width, 640.0) && w.layer == 0)
 }
 
 fn surfaces(control: &Control, pid: u32, lang: &str) -> Result<()> {
@@ -418,7 +418,7 @@ fn arrange(control: &Control, pid: u32, lang: &str) -> Result<()> {
 /// The window's own picture, whatever covers it.
 fn capture(pid: u32, name: &str) -> Result<()> {
     let Some(w) = window(pid) else {
-        println!("  no window to capture for {name}");
+        e2e_println!("  no window to capture for {name}");
         return Ok(());
     };
     std::fs::create_dir_all(out())?;
@@ -433,6 +433,6 @@ fn capture(pid: u32, name: &str) -> Result<()> {
             file.to_str().unwrap_or_default(),
         ],
     )?;
-    println!("  captured {}", file.display());
+    e2e_println!("  captured {}", file.display());
     Ok(())
 }

@@ -6,6 +6,7 @@
 //! a slow app holds up only its own catches.
 
 use agent_screen_model::catch_workers::{Assigned, Workers};
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::CFString;
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, Sender};
@@ -58,8 +59,7 @@ struct Worker {
 /// Runs the jobs sent so far, on the worker's thread. `info` is its
 /// receiver.
 extern "C" fn perform(info: *mut c_void) {
-    // SAFETY: `info` is the worker's receiver, boxed by `Worker::start`
-    // and freed only after its run loop, which calls this, has stopped.
+    // SAFETY: `info` is the worker's receiver, boxed by `Worker::start` and freed only after its run loop, which calls this, has stopped.
     let jobs = unsafe { &*info.cast::<Receiver<Job>>() };
     while let Ok(job) = jobs.try_recv() {
         job();
@@ -72,9 +72,8 @@ impl Worker {
         let (ready, started) = std::sync::mpsc::channel::<(usize, usize)>();
         std::thread::Builder::new()
             .name(format!("agent-screen-catch-{id}"))
-            // SAFETY: the run loop source and its context live on this
-            // thread until the loop stops; `perform` reads `jobs` only
-            // while the loop runs, and it is freed after.
+            // SAFETY: the run loop source and its context live on this thread until the loop stops; `perform` reads
+            // `jobs` only while the loop runs, and it is freed after.
             .spawn(move || unsafe {
                 let jobs = Box::into_raw(Box::new(rx));
                 let mut context = SourceContext {
@@ -114,17 +113,12 @@ impl Worker {
     }
 
     fn send(&self, job: Job) {
-        let sent = self
-            .jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send(job);
+        let sent = self.jobs.locked().send(job);
         if sent.is_err() {
             log::warn!("catch: worker {} has ended", self.id);
             return;
         }
-        // SAFETY: the source and run loop live until the loop stops, which
-        // only `end`'s job, sent after every other, does.
+        // SAFETY: the source and run loop live until the loop stops, which only `end`'s job, sent after every other, does.
         unsafe {
             CFRunLoopSourceSignal(self.source as *mut c_void);
             CFRunLoopWakeUp(self.run_loop as *mut c_void);
@@ -149,9 +143,7 @@ pub(super) struct Lease {
 
 /// A place for a catch of `pid` on its app's worker, started if none runs.
 pub(super) fn lease(pid: i32) -> Option<Lease> {
-    let mut dispatch = DISPATCH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut dispatch = DISPATCH.locked();
     let worker = match dispatch.0.assign(pid) {
         Assigned::Existing(id) => dispatch.1.iter().find(|w| w.id == id).cloned(),
         Assigned::New(id) => {
@@ -197,9 +189,7 @@ impl Drop for Lease {
     /// among them, when this was its last catch.
     fn drop(&mut self) {
         let ended = {
-            let mut dispatch = DISPATCH
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut dispatch = DISPATCH.locked();
             dispatch.0.release(self.pid).and_then(|id| {
                 let at = dispatch.1.iter().position(|w| w.id == id)?;
                 Some(dispatch.1.remove(at))

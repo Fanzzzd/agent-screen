@@ -1,7 +1,7 @@
 //! App Notes (ADR 0037) on the real path: one session records a note for
 //! Calculator with `app_notes`, a credential is refused, and another
-//! session gets the note with its launch_app and not again with its
-//! get_window_state; its next session after a change sees it once more.
+//! session gets the note with its `launch_app` and not again with its
+//! `get_window_state`; its next session after a change sees it once more.
 //! The e2e instance keeps its own notes, so the user's never change.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e appnotes
@@ -12,7 +12,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, check, instance, json, quit_app, run, running, skip, sleep_ms, start_test_app,
+    McpClient, check, e2e_main, json, quit_app, run, running, skip, sleep_ms, start_test_app,
     stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -21,26 +21,26 @@ const CALCULATOR: &str = "com.apple.calculator";
 const NOTE: &str = "- Press digits with act_on_element press; the display is a static text.";
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running("Calculator") {
-        skip("Calculator is running and may be yours");
-    }
-    run(|| {
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test();
-        quit_app("Calculator");
-        if let Ok(client) = McpClient::start(&[]) {
-            let _ = client.call(
-                "app_notes",
-                json!({ "action": "reset", "bundle_id": CALCULATOR }),
-            );
-            client.close();
+    e2e_main(|| {
+        if running("Calculator") {
+            skip("Calculator is running and may be yours");
         }
-        stop_test_app();
-        result
+        run(|| {
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test();
+            quit_app("Calculator");
+            if let Ok(client) = McpClient::start(&[]) {
+                client
+                    .call(
+                        "app_notes",
+                        json!({ "action": "reset", "bundle_id": CALCULATOR }),
+                    )
+                    .ok();
+                client.close();
+            }
+            stop_test_app();
+            result
+        })
     })
 }
 

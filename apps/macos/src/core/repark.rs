@@ -9,7 +9,7 @@ impl Core {
     /// The displays changed. Park any display of ours that left its verified
     /// arrangement immediately without waiting for in-flight Accessibility
     /// window writes (`M3`), then run a serialized window-shift pass (`H1`, `L2`).
-    pub fn repark(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn repark(&mut self, cx: &mut Context<Self>) {
         let virtual_ids = self.virtual_ids();
         // After a change of side, the old side stays frozen while a display
         // there has a session or windows (`arrangement::OldSide`).
@@ -76,7 +76,7 @@ impl Core {
                 // `repark` once the screen is back (#423).
                 return;
             };
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 for id in tucked_ok {
                     core.reparks.succeeded(&id);
                 }
@@ -91,7 +91,7 @@ impl Core {
                 }
                 core.retry_later(true, cx);
                 core.run_repark_shifts(cx);
-            });
+            }).ok();
         })
         .detach();
     }
@@ -121,7 +121,7 @@ impl Core {
             cx.background_executor()
                 .timer(Duration::from_millis(wait.max(50)))
                 .await;
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 if parking {
                     core.retry_set.0 = false;
                     core.repark(cx);
@@ -129,7 +129,8 @@ impl Core {
                     core.retry_set.1 = false;
                     core.hold_modes(cx);
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -148,120 +149,11 @@ impl Core {
         cx.spawn(async move |this, cx| {
             let (settled_rects, stationary, raw_windows) = cx
                 .background_executor()
-                .spawn(async move {
-                    let (settled_rects, stationary, any_moved) = display::configure(move || {
-                        let online = crate::mac::cg::active_displays();
-                        let mut settled_rects = Vec::new();
-                        let mut any_moved = false;
-                        for &(id, old) in &recorded {
-                            if display::is_tucked(id, &virtual_ids) {
-                                let now = crate::mac::cg::display_bounds(id);
-                                if now.width > 0.0
-                                    && ((now.x - old.x).abs() > 0.5 || (now.y - old.y).abs() > 0.5)
-                                {
-                                    any_moved = true;
-                                }
-                                settled_rects.push((id, now));
-                            }
-                        }
-                        let stationary: Vec<crate::model::Rect> = online
-                            .into_iter()
-                            .filter(|d| !recorded.iter().any(|(rid, _)| rid == d))
-                            .map(crate::mac::cg::display_bounds)
-                            .collect();
-                        (settled_rects, stationary, any_moved)
-                    })
-                    .await;
-                    let raw_windows = if any_moved || has_retries {
-                        windows::all()
-                    } else {
-                        Vec::new()
-                    };
-                    (settled_rects, stationary, raw_windows)
-                })
+                .spawn(sample_for_shifts(recorded, virtual_ids, has_retries))
                 .await;
-            #[derive(Clone, Copy)]
-            struct ShiftGuard {
-                owner: Option<(DisplayId, u64, u64, Option<u64>)>,
-                reopen_token: Option<u64>,
-                /// Where the window was when this pass sampled it.
-                from: Option<crate::model::Rect>,
-            }
             let user_areas = stationary.clone();
             let Ok((shifts, shift_guards)) = this.update(cx, |core, _| {
-                let live_adopted = core.displays.parkable_ids();
-                let owners = core.displays.recorded_owners();
-                // `raw_windows` was sampled before `owners`: a Take Back or
-                // Keep in between cleared the record but left stale
-                // geometry. A window that is the user's never shifts, and a
-                // pending retry for it drops (its window is missing below).
-                // An unrecorded window already on a User Display stays
-                // there (#413).
-                let annotated: Vec<_> = raw_windows
-                    .iter()
-                    .filter(|w| !windows::is_users(w.target.window_id))
-                    .filter(|w| {
-                        owners.contains_key(&w.target.window_id)
-                            || !stationary.iter().any(|r| r.contains(w.bounds.mid()))
-                    })
-                    .map(|w| {
-                        (
-                            w.target,
-                            w.bounds,
-                            owners.get(&w.target.window_id).copied(),
-                        )
-                    })
-                    .collect();
-                let (shifts, active_moves) = core.repark_state.plan_shifts(
-                    generation,
-                    &live_adopted,
-                    &settled_rects,
-                    &stationary,
-                    &annotated,
-                );
-                let shift_guards: std::collections::HashMap<u32, ShiftGuard> = shifts
-                    .iter()
-                    .map(|(target, _)| {
-                        let wid = target.window_id;
-                        let owner = owners.get(&wid).copied().and_then(|owner_id| {
-                            let d = core.displays.get(owner_id)?;
-                            let ser = d.record_serial(wid)?;
-                            Some((owner_id, d.lifetime, ser, d.handing_over_serial(wid)))
-                        });
-                        let reopen_token = crate::control::agent::reopened_token(*target);
-                        let from = raw_windows
-                            .iter()
-                            .find(|w| w.target == *target)
-                            .map(|w| w.bounds);
-                        (
-                            wid,
-                            ShiftGuard {
-                                owner,
-                                reopen_token,
-                                from,
-                            },
-                        )
-                    })
-                    .collect();
-                for (id, old, now) in active_moves {
-                    let on_old = raw_windows
-                        .iter()
-                        .filter(|w| old.contains(w.bounds.mid()))
-                        .count();
-                    let on_now = raw_windows
-                        .iter()
-                        .filter(|w| now.contains(w.bounds.mid()))
-                        .count();
-                    log::info!(
-                        "display {id}: parked origin moved ({:.0},{:.0}) -> ({:.0},{:.0}); windows centered on old={on_old}, new={on_now}, planned shifts={}",
-                        old.x,
-                        old.y,
-                        now.x,
-                        now.y,
-                        shifts.len()
-                    );
-                }
-                (shifts, shift_guards)
+                core.plan_shift_pass(generation, &settled_rects, &stationary, &raw_windows)
             }) else {
                 return;
             };
@@ -280,60 +172,13 @@ impl Core {
                                 else {
                                     return Ok(());
                                 };
-                                // Serialize repark writes in the per-window
-                                // move lane and revalidate before every AX
-                                // write, retries included, so a Keep commit
-                                // or Take Back is never undone (#413). A
-                                // skipped write counts as done: its pending
-                                // retry drops.
-                                windows::in_window_lane(target.window_id, || {
-                                    let still_valid = || {
-                                        !windows::is_users(target.window_id)
-                                            && guard.owner.is_none_or(|(owner_id, lt, ser, ho)| {
-                                                windows::has_record_serial(
-                                                    owner_id,
-                                                    lt,
-                                                    target.window_id,
-                                                    ser,
-                                                    ho,
-                                                )
-                                            })
-                                            && guard.reopen_token.is_none_or(|t| {
-                                                crate::control::agent::reopened_can_return(
-                                                    target, t,
-                                                )
-                                            })
-                                    };
-                                    if !still_valid() {
-                                        return Ok(());
-                                    }
-                                    // The window must still be where this pass
-                                    // saw it: one that left meanwhile, such as
-                                    // going home, isn't brought back. An
-                                    // unrecorded one now on a User Display
-                                    // stays there.
-                                    let Some(live) = windows::find(target.window_id) else {
-                                        return Ok(());
-                                    };
-                                    let moved_since = guard.from.is_none_or(|from| {
-                                        !agent_screen_model::arrangement::same_frame(
-                                            &live.bounds,
-                                            &from,
-                                        )
-                                    });
-                                    let on_users = guard.owner.is_none()
-                                        && user_areas.iter().any(|r| r.contains(live.bounds.mid()));
-                                    if moved_since || on_users || !still_valid() {
-                                        return Ok(());
-                                    }
-                                    ax::set_frame_repark_if(target, next, 0.25, still_valid)
-                                })
+                                shift_window(target, next, guard, &user_areas)
                             },
                         )
                     })
                     .await
             };
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 let (rerun, first_failures) =
                     core.repark_state.finish_with_failures(generation, &failed);
                 for target in first_failures {
@@ -354,30 +199,117 @@ impl Core {
                             cx.background_executor()
                                 .timer(Duration::from_secs(secs))
                                 .await;
-                            let _ = this.update(cx, |core, cx| core.run_repark_shifts(cx));
+                            this.update(cx, Self::run_repark_shifts).ok();
                         })
                         .detach();
                     }
                 }
-            });
+            }).ok();
         })
         .detach();
+    }
+
+    fn plan_shift_pass(
+        &mut self,
+        generation: u64,
+        settled_rects: &[(DisplayId, crate::model::Rect)],
+        stationary: &[crate::model::Rect],
+        raw_windows: &[windows::Window],
+    ) -> (
+        Vec<agent_screen_model::arrangement::WindowShift>,
+        std::collections::HashMap<u32, ShiftGuard>,
+    ) {
+        let live_adopted = self.displays.parkable_ids();
+        let owners = self.displays.recorded_owners();
+        // `raw_windows` was sampled before `owners`: a Take Back or
+        // Keep in between cleared the record but left stale
+        // geometry. A window that is the user's never shifts, and a
+        // pending retry for it drops (its window is missing below).
+        // An unrecorded window already on a User Display stays
+        // there (#413).
+        let annotated: Vec<_> = raw_windows
+            .iter()
+            .filter(|w| !windows::is_users(w.target.window_id))
+            .filter(|w| {
+                owners.contains_key(&w.target.window_id)
+                    || !stationary.iter().any(|r| r.contains(w.bounds.mid()))
+            })
+            .map(|w| (w.target, w.bounds, owners.get(&w.target.window_id).copied()))
+            .collect();
+        let (shifts, active_moves) = self.repark_state.plan_shifts(
+            generation,
+            &live_adopted,
+            settled_rects,
+            stationary,
+            &annotated,
+        );
+        let shift_guards: std::collections::HashMap<u32, ShiftGuard> = shifts
+            .iter()
+            .map(|(target, _)| {
+                let wid = target.window_id;
+                let owner = owners.get(&wid).copied().and_then(|owner_id| {
+                    let d = self.displays.get(owner_id)?;
+                    let ser = d.record_serial(wid)?;
+                    Some((owner_id, d.lifetime, ser, d.handing_over_serial(wid)))
+                });
+                let reopen_token = super::hooks::reopened_token(*target);
+                let from = raw_windows
+                    .iter()
+                    .find(|w| w.target == *target)
+                    .map(|w| w.bounds);
+                (
+                    wid,
+                    ShiftGuard {
+                        owner,
+                        reopen_token,
+                        from,
+                    },
+                )
+            })
+            .collect();
+        for (id, old, now) in active_moves {
+            let on_old = raw_windows
+                .iter()
+                .filter(|w| old.contains(w.bounds.mid()))
+                .count();
+            let on_now = raw_windows
+                .iter()
+                .filter(|w| now.contains(w.bounds.mid()))
+                .count();
+            log::info!(
+                "display {id}: parked origin moved ({:.0},{:.0}) -> ({:.0},{:.0}); windows centered on old={on_old}, new={on_now}, planned shifts={}",
+                old.x,
+                old.y,
+                now.x,
+                now.y,
+                shifts.len()
+            );
+        }
+        (shifts, shift_guards)
     }
 
     /// Give each display and spare its size back if it runs at another (issue
     /// #33). WindowServer can switch a virtual display to another of the modes
     /// macOS lists for it, or recall an old mode stored for its serial, such
     /// as 800×500; screenshots and windows on it then no longer fit.
-    pub fn hold_modes(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn hold_modes(&mut self, cx: &mut Context<Self>) {
         let candidates: Vec<(DisplayId, u32, u32)> = self
             .displays
             .virtual_displays()
-            .map(|d| (d.id, d.width as u32, d.height as u32))
-            .chain(
-                self.spares
-                    .iter()
-                    .map(|s| (s.handle.id, s.size.0 as u32, s.size.1 as u32)),
-            )
+            .map(|d| {
+                (
+                    d.id,
+                    crate::num::trunc_u32(d.width),
+                    crate::num::trunc_u32(d.height),
+                )
+            })
+            .chain(self.spares.iter().map(|s| {
+                (
+                    s.handle.id,
+                    crate::num::trunc_u32(s.size.0),
+                    crate::num::trunc_u32(s.size.1),
+                )
+            }))
             .collect();
         let live: Vec<DisplayId> = candidates.iter().map(|c| c.0).collect();
         self.remodes.retain(|id| live.contains(id));
@@ -392,7 +324,11 @@ impl Core {
                     let mut wrong = Vec::new();
                     for (id, width, height) in candidates {
                         let now = crate::mac::cg::display_bounds(id);
-                        if (now.width as u32, now.height as u32) == (width, height) {
+                        if (
+                            crate::num::trunc_u32(now.width),
+                            crate::num::trunc_u32(now.height),
+                        ) == (width, height)
+                        {
                             matched.push(id);
                         } else {
                             wrong.push((id, width, height));
@@ -450,7 +386,7 @@ impl Core {
     /// the Displays window, this instance's displays parked off the new
     /// arrangement in the same change (`display::arrange`). Windows on a
     /// display of ours that moved follow it, as after any display change.
-    pub fn arrange(
+    pub(crate) fn arrange(
         &mut self,
         tiles: Vec<agent_screen_model::display_drag::Tile>,
         cx: &mut Context<Self>,
@@ -459,13 +395,13 @@ impl Core {
         self.note_in_use();
         cx.spawn(async move |this, cx| {
             let result = display::configure(move || display::arrange(&tiles, &virtual_ids)).await;
-            let _ = this.update(cx, |core, cx| core.repark(cx));
+            this.update(cx, Self::repark).ok();
             result
         })
     }
 
     /// The side setting as Settings and the Displays window show it.
-    pub fn park_setting(&self) -> agent_screen_model::arrangement::ParkSetting {
+    pub(crate) fn park_setting(&self) -> agent_screen_model::arrangement::ParkSetting {
         self.park
     }
 
@@ -473,7 +409,7 @@ impl Core {
     /// kept as the user's pick; Auto takes the side away from Universal
     /// Control's peer, or keeps the side in effect when no link gives
     /// one. True when the setting changed.
-    pub fn choose_park(
+    pub(crate) fn choose_park(
         &mut self,
         choice: agent_screen_model::arrangement::ParkChoice,
         cx: &mut Context<Self>,
@@ -518,7 +454,7 @@ impl Core {
     /// Auto, follow them: at launch, after a display change, and every
     /// `UC_EVERY`, since a link is stored with no display change. Reads
     /// asked for during one merge into one after it.
-    pub fn read_uc(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn read_uc(&mut self, cx: &mut Context<Self>) {
         if self.uc_reading.0 {
             self.uc_reading.1 = true;
             return;
@@ -529,14 +465,15 @@ impl Core {
                 .background_executor()
                 .spawn(async move { crate::park_side::recommended() })
                 .await;
-            let _ = this.update(cx, |core, cx| {
+            this.update(cx, |core, cx| {
                 let again = core.uc_reading.1;
                 core.uc_reading = (false, false);
                 core.follow_uc(recommended, cx);
                 if again {
                     core.read_uc(cx);
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -545,7 +482,7 @@ impl Core {
     /// moves away from the peer, and the file is written the first time a
     /// peer side is known, so AeroSpace's closet follows. Manual stays;
     /// the Displays window and Settings offer the other side instead.
-    pub fn follow_uc(
+    pub(crate) fn follow_uc(
         &mut self,
         recommended: Option<agent_screen_model::arrangement::Side>,
         cx: &mut Context<Self>,
@@ -579,10 +516,10 @@ impl Core {
 const UC_EVERY: Duration = Duration::from_secs(30);
 
 /// Read Universal Control's links now and every `UC_EVERY` (`read_uc`).
-pub fn watch_uc(core: Entity<Core>, cx: &mut App) {
+pub(crate) fn watch_uc(core: Entity<Core>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
-            core.update(cx, |core, cx| core.read_uc(cx));
+            core.update(cx, Core::read_uc);
             cx.background_executor().timer(UC_EVERY).await;
         }
     })
@@ -592,11 +529,99 @@ pub fn watch_uc(core: Entity<Core>, cx: &mut App) {
 /// Milliseconds on a clock that only goes forward, for retry waits.
 fn mono_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Clone, Copy)]
+struct ShiftGuard {
+    owner: Option<(DisplayId, u64, u64, Option<u64>)>,
+    reopen_token: Option<u64>,
+    /// Where the window was when this pass sampled it.
+    from: Option<crate::model::Rect>,
+}
+
+async fn sample_for_shifts(
+    recorded: Vec<(DisplayId, crate::model::Rect)>,
+    virtual_ids: Vec<DisplayId>,
+    has_retries: bool,
+) -> (
+    Vec<(DisplayId, crate::model::Rect)>,
+    Vec<crate::model::Rect>,
+    Vec<windows::Window>,
+) {
+    let (settled_rects, stationary, any_moved) = display::configure(move || {
+        let online = crate::mac::cg::active_displays();
+        let mut settled_rects = Vec::new();
+        let mut any_moved = false;
+        for &(id, old) in &recorded {
+            if display::is_tucked(id, &virtual_ids) {
+                let now = crate::mac::cg::display_bounds(id);
+                if now.width > 0.0 && ((now.x - old.x).abs() > 0.5 || (now.y - old.y).abs() > 0.5) {
+                    any_moved = true;
+                }
+                settled_rects.push((id, now));
+            }
+        }
+        let stationary: Vec<crate::model::Rect> = online
+            .into_iter()
+            .filter(|d| !recorded.iter().any(|(rid, _)| rid == d))
+            .map(crate::mac::cg::display_bounds)
+            .collect();
+        (settled_rects, stationary, any_moved)
+    })
+    .await;
+    let raw_windows = if any_moved || has_retries {
+        windows::all()
+    } else {
+        Vec::new()
+    };
+    (settled_rects, stationary, raw_windows)
+}
+
+/// Move one window to `next` in its move lane, after rechecking that the
+/// move still stands: a Keep commit or Take Back is never undone (#413). A
+/// skipped write counts as done, and its pending retry drops.
+fn shift_window(
+    target: crate::model::WindowTarget,
+    next: crate::model::Rect,
+    guard: ShiftGuard,
+    user_areas: &[crate::model::Rect],
+) -> Result<(), ax::ReparkMoveError> {
+    // Serialize repark writes in the per-window move lane and revalidate
+    // before every AX write, retries included.
+    windows::in_window_lane(target.window_id, || {
+        let still_valid = || {
+            !windows::is_users(target.window_id)
+                && guard.owner.is_none_or(|(owner_id, lt, ser, ho)| {
+                    windows::has_record_serial(owner_id, lt, target.window_id, ser, ho)
+                })
+                && guard
+                    .reopen_token
+                    .is_none_or(|t| super::hooks::reopened_can_return(target, t))
+        };
+        if !still_valid() {
+            return Ok(());
+        }
+        // The window must still be where this pass saw it: one that left
+        // meanwhile, such as going home, isn't brought back. An unrecorded
+        // one now on a User Display stays there.
+        let Some(live) = windows::find(target.window_id) else {
+            return Ok(());
+        };
+        let moved_since = guard
+            .from
+            .is_none_or(|from| !agent_screen_model::arrangement::same_frame(&live.bounds, &from));
+        let on_users =
+            guard.owner.is_none() && user_areas.iter().any(|r| r.contains(live.bounds.mid()));
+        if moved_since || on_users || !still_valid() {
+            return Ok(());
+        }
+        ax::set_frame_repark_if(target, next, 0.25, still_valid)
+    })
 }
 
 /// Park the kept twins out of the way like any display of Agent Screen's.
-pub fn park_fillers(virtual_ids: &[DisplayId]) {
+pub(crate) fn park_fillers(virtual_ids: &[DisplayId]) {
     display::release_fillers_twinning_ours(virtual_ids);
     for id in display::filler_ids() {
         if !display::is_tucked(id, virtual_ids) {

@@ -6,6 +6,7 @@ use crate::control::{Control, ControlError, Object};
 use crate::session::Session;
 use agent_screen_model::tree::Scope;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 pub(super) async fn get_window_state(
     a: &Args<'_>,
@@ -29,6 +30,8 @@ pub(super) async fn get_window_state(
     Ok(Output::Content(content))
 }
 
+static NEXT_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(super) async fn wait_for_change(
     a: &Args<'_>,
     control: &Control,
@@ -46,7 +49,6 @@ pub(super) async fn wait_for_change(
     agent_screen_model::watch::Conditions::from_json(&conditions).map_err(ControlError::invalid)?;
     let timeout = agent_screen_model::watch::timeout(a.number("timeout_seconds")?)
         .map_err(ControlError::invalid)?;
-    static NEXT_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let wait = NEXT_WAIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let baseline = control.last_tree(display, window, scope);
     let call = control.call(
@@ -68,7 +70,7 @@ pub(super) async fn wait_for_change(
     let reply = tokio::select! {
         reply = call => reply,
         () = cancelled => {
-            let _ = control.call_open("cancelWaitForChange", json!({ "waitId": wait })).await;
+            control.call_open("cancelWaitForChange", json!({ "waitId": wait })).await.ok();
             return Err(ControlError::new("failed", "the call was cancelled"));
         }
     };
@@ -98,6 +100,21 @@ pub(super) async fn wait_for_change(
     ))]))
 }
 
+const ELEMENT_ACTIONS: &[&str] = &[
+    "press",
+    "click",
+    "double_click",
+    "right_click",
+    "show_menu",
+    "focus",
+    "set_value",
+    "insert_text",
+    "read_text",
+    "scroll_into_view",
+    "increment",
+    "decrement",
+];
+
 pub(super) async fn act_on_element(
     a: &Args<'_>,
     control: &Control,
@@ -108,25 +125,8 @@ pub(super) async fn act_on_element(
         .one_of("result", &["state", "changes", "none"])?
         .unwrap_or_else(|| "state".into());
     let scope = scope_arg(a)?;
-    let depth = scope.max_depth;
     let action = a
-        .one_of(
-            "action",
-            &[
-                "press",
-                "click",
-                "double_click",
-                "right_click",
-                "show_menu",
-                "focus",
-                "set_value",
-                "insert_text",
-                "read_text",
-                "scroll_into_view",
-                "increment",
-                "decrement",
-            ],
-        )?
+        .one_of("action", ELEMENT_ACTIONS)?
         .ok_or_else(|| ControlError::invalid("action is required"))?;
     let real_input = a.bool("real_input")?;
     if real_input.is_some() && action != "press" {
@@ -162,10 +162,10 @@ pub(super) async fn act_on_element(
         let field = |key: &str| reply.get(key).and_then(Value::as_str).map(String::from);
         let mut out = String::new();
         if let Some(selected) = field("selected") {
-            out.push_str(&format!("Selected:\n{selected}\n\n"));
+            write!(out, "Selected:\n{selected}\n\n").ok();
         }
         if let Some(value) = field("text") {
-            out.push_str(&format!("Value:\n{value}"));
+            write!(out, "Value:\n{value}").ok();
         }
         return Ok(Output::Content(vec![text(out.trim_end().to_string())]));
     }
@@ -195,76 +195,85 @@ pub(super) async fn act_on_element(
         ))])));
     }
     let need_image = result != "none";
-    noted(
-        match window_state(control, display, window, scope, need_image).await {
-            // The action ran: a stale or busy root afterward must not
-            // read as a failure the agent would retry.
-            Err(error) if scope.root.is_some() && error.code != "not_found" && result == "none" => {
-                Ok(Output::Content(vec![text("Done.")]))
-            }
-            Err(error) if scope.root.is_some() && error.code != "not_found" => {
-                Ok(Output::Content(vec![text(format!(
-                    "Done. The action ran, but its requested subtree could not be read afterward: {}. Call get_window_state without root to find the current tree.",
-                    error.message
-                ))]))
-            }
-            // The action took its own window out of sight, as Minimize
-            // does: it ran, and the window is still open.
-            Err(error) if error.code == "off_screen" => Ok(Output::Content(vec![text(format!(
-                "Done. Afterwards {}.",
-                error.message
-            ))])),
-            // OK, Save or Close took its own window away: that is the
-            // action working, so show what is on the display now. A
-            // window the user gave to another session says so itself.
-            Err(error)
-                if error.code == "not_found"
-                    && !error.message.contains("to another agent session") =>
-            {
-                match control
-                    .call("listWindows", json!({ "displayId": display }))
-                    .await
-                {
-                    Ok(list) => match control
-                        .call("screenshot", json!({ "displayId": display }))
-                        .await
-                    {
-                        Ok(shot) => {
-                            let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
-                            Ok(Output::Content(vec![
-                                text(closed_window_text(window, &list, &shot)),
-                                image(&get("data"), &get("mimeType")),
-                            ]))
-                        }
-                        Err(err) => Ok(Output::Content(vec![text(format!(
-                            "Done; the action closed window {window}. Windows on the display now: {}{} Taking a follow-up screenshot failed: {}. Do not repeat the action; check with computer(screenshot).",
-                            list.get("windows").cloned().unwrap_or(Value::Null),
-                            strayed_note(&list),
-                            err.message
-                        ))])),
-                    },
-                    Err(err) => Ok(Output::Content(vec![text(format!(
-                        "Done; the action closed window {window}, but listing the remaining windows failed: {}. Do not repeat the action; check with list_windows.",
-                        err.message
-                    ))])),
-                }
-            }
-            // Any other failed read: the action ran, so do not report it
-            // as a failure the agent would retry.
-            Err(error) => Ok(Output::Content(vec![text(format!(
-                "Done. The action ran, but reading the window state afterward failed: {}. Do not repeat the action; check with get_window_state.",
-                error.message
-            ))])),
-            Ok(state) => Ok(Output::Content(match result.as_str() {
-                "none" => vec![text(format!("Done.{}", state.strayed))],
-                "changes" => state.changes(depth),
-                _ => state.content(depth),
-            })),
-        },
-    )
+    noted(read_after_action(control, display, window, scope, &result, need_image).await)
 }
 
-/// act_on_element's answer when the action took its own window away: the
+async fn read_after_action(
+    control: &Control,
+    display: i64,
+    window: i64,
+    scope: Scope,
+    result: &str,
+    need_image: bool,
+) -> Result<Output, ControlError> {
+    let depth = scope.max_depth;
+    match window_state(control, display, window, scope, need_image).await {
+        // The action ran: a stale or busy root afterward must not
+        // read as a failure the agent would retry.
+        Err(error) if scope.root.is_some() && error.code != "not_found" && result == "none" => {
+            Ok(Output::Content(vec![text("Done.")]))
+        }
+        Err(error) if scope.root.is_some() && error.code != "not_found" => {
+            Ok(Output::Content(vec![text(format!(
+                "Done. The action ran, but its requested subtree could not be read afterward: {}. Call get_window_state without root to find the current tree.",
+                error.message
+            ))]))
+        }
+        // The action took its own window out of sight, as Minimize
+        // does: it ran, and the window is still open.
+        Err(error) if error.code == "off_screen" => Ok(Output::Content(vec![text(format!(
+            "Done. Afterwards {}.",
+            error.message
+        ))])),
+        // OK, Save or Close took its own window away: that is the
+        // action working, so show what is on the display now. A
+        // window the user gave to another session says so itself.
+        Err(error)
+            if error.code == "not_found" && !error.message.contains("to another agent session") =>
+        {
+            match control
+                .call("listWindows", json!({ "displayId": display }))
+                .await
+            {
+                Ok(list) => match control
+                    .call("screenshot", json!({ "displayId": display }))
+                    .await
+                {
+                    Ok(shot) => {
+                        let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
+                        Ok(Output::Content(vec![
+                            text(closed_window_text(window, &list, &shot)),
+                            image(&get("data"), &get("mimeType")),
+                        ]))
+                    }
+                    Err(err) => Ok(Output::Content(vec![text(format!(
+                        "Done; the action closed window {window}. Windows on the display now: {}{} Taking a follow-up screenshot failed: {}. Do not repeat the action; check with computer(screenshot).",
+                        list.get("windows").cloned().unwrap_or(Value::Null),
+                        strayed_note(&list),
+                        err.message
+                    ))])),
+                },
+                Err(err) => Ok(Output::Content(vec![text(format!(
+                    "Done; the action closed window {window}, but listing the remaining windows failed: {}. Do not repeat the action; check with list_windows.",
+                    err.message
+                ))])),
+            }
+        }
+        // Any other failed read: the action ran, so do not report it
+        // as a failure the agent would retry.
+        Err(error) => Ok(Output::Content(vec![text(format!(
+            "Done. The action ran, but reading the window state afterward failed: {}. Do not repeat the action; check with get_window_state.",
+            error.message
+        ))])),
+        Ok(state) => Ok(Output::Content(match result {
+            "none" => vec![text(format!("Done.{}", state.strayed))],
+            "changes" => state.changes(depth),
+            _ => state.content(depth),
+        })),
+    }
+}
+
+/// `act_on_element`'s answer when the action took its own window away: the
 /// windows left, and the notes of both replies. The list reply carries a
 /// window the user gave to another session (ADR 0017), and only once.
 pub(super) fn closed_window_text(window: i64, list: &Object, shot: &Object) -> String {
@@ -281,7 +290,7 @@ pub(super) struct WindowState {
     pub(super) window: i64,
     pub(super) root: Option<usize>,
     pub(super) depth_limited: bool,
-    /// The app applied max_depth itself and marked its cuts; an older app
+    /// The app applied `max_depth` itself and marked its cuts; an older app
     /// read past it, so the MCP cuts the tree.
     pub(super) app_cut: bool,
     /// The window and its element count.
@@ -362,8 +371,8 @@ impl WindowState {
     }
 }
 
-/// What wait_for_change came to, for the agent: the outcome's name first,
-/// then the elements, in act_on_element's changes form.
+/// What `wait_for_change` came to, for the agent: the outcome's name first,
+/// then the elements, in `act_on_element`'s changes form.
 pub(super) fn wait_output(
     display: i64,
     window: i64,
@@ -387,77 +396,29 @@ pub(super) fn wait_output(
     } else {
         ""
     };
-    let changes = reply.get("changes").and_then(Value::as_str);
-    let mut cut = String::new();
-    if reply.get("truncated") == Some(&Value::Bool(true)) {
-        cut.push_str(&format!(
+    let mut cut = if reply.get("truncated") == Some(&Value::Bool(true)) {
+        format!(
             " A read stopped at its budget of {} elements, so elements past it are not watched and none counts as gone; pass root to watch the part you need.",
             agent_screen_model::tree::MAX_ELEMENTS
-        ));
-    }
+        )
+    } else {
+        String::new()
+    };
     if reply.get("depthLimited") == Some(&Value::Bool(true)) {
         cut.push_str(" Elements deeper than max_depth are not watched.");
     }
+    let wait = Wait {
+        reply,
+        window,
+        waited,
+        scope,
+        since,
+        takeover,
+        cut,
+    };
     match reply.get("outcome").and_then(Value::as_str) {
-        Some("fired") => {
-            let fired: Vec<&str> = reply
-                .get("fired")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            let matched: Vec<&str> = reply
-                .get("matched")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            let matched = if matched.is_empty() {
-                String::new()
-            } else {
-                format!(" Matching: {}.", matched.join("; "))
-            };
-            format!(
-                "{} after {waited} s in window {window}{scope}.{matched}{takeover}{cut} Changes {since} (+ new, ~ changed, - gone):\n\n{}",
-                fired.join(" and "),
-                changes.unwrap_or_default()
-            )
-        }
-        Some("timedOut") => {
-            let elements = match reply.get("elements").and_then(Value::as_u64) {
-                Some(n) => format!(" The window has {n} elements."),
-                None => " The app answered no read of the window's accessibility tree: it may be busy, or Accessibility is off.".into(),
-            };
-            let unanswered = match reply.get("unanswered").and_then(Value::as_u64) {
-                Some(n) if n > 0 && reply.get("elements").is_some_and(|e| !e.is_null()) => {
-                    format!(" {n} reads got no answer from the app.")
-                }
-                _ => String::new(),
-            };
-            let absent = if reply.get("disappearsAbsent") == Some(&Value::Bool(true)) {
-                " No element matched disappears in the tree it compared with, so nothing could disappear."
-            } else {
-                ""
-            };
-            let rest = match changes {
-                Some(changes) => format!(
-                    " These changes {since} matched no condition (+ new, ~ changed, - gone):\n\n{}",
-                    agent_screen_model::watch::first_lines(
-                        changes,
-                        agent_screen_model::watch::SUMMARY_LINES
-                    )
-                ),
-                None if reply.get("elements").is_some_and(|e| !e.is_null()) => {
-                    format!(" Nothing changed {since}.")
-                }
-                None => String::new(),
-            };
-            format!(
-                "timed_out after {waited} s in window {window}{scope}: no condition fired.{elements}{unanswered}{absent}{takeover}{cut}{rest}"
-            )
-        }
+        Some("fired") => wait.fired(),
+        Some("timedOut") => wait.timed_out(),
         Some("windowClosed") => format!(
             "window_closed after {waited} s: window {window} closed during the wait. See list_windows."
         ),
@@ -469,7 +430,8 @@ pub(super) fn wait_output(
                 _ => "window_hidden",
             };
             let advice = agent_screen_model::presence::Presence::of_outcome(outcome)
-                .and_then(|p| p.advice(window, display as u32))
+                .zip(u32::try_from(display).ok())
+                .and_then(|(p, display)| p.advice(window, display))
                 .unwrap_or_default();
             format!("{word} after {waited} s: {advice}.")
         }
@@ -503,6 +465,98 @@ pub(super) fn wait_output(
             "display_ended after {waited} s: display {display} has ended. Call create_display for a new one."
         ),
         other => format!("The app answered an unknown outcome {other:?}; update Agent Screen."),
+    }
+}
+
+struct Wait<'a> {
+    reply: &'a Object,
+    window: i64,
+    waited: f64,
+    /// ", subtree [n]" when the wait watched a subtree.
+    scope: String,
+    /// Which tree the changes are measured from.
+    since: &'static str,
+    takeover: &'static str,
+    /// How the read was cut short, if it was.
+    cut: String,
+}
+
+impl Wait<'_> {
+    fn changes(&self) -> Option<&str> {
+        self.reply.get("changes").and_then(Value::as_str)
+    }
+
+    fn fired(&self) -> String {
+        let Self {
+            reply,
+            window,
+            waited,
+            scope,
+            since,
+            takeover,
+            cut,
+        } = self;
+        let strings = |key: &str| -> Vec<&str> {
+            reply
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect()
+        };
+        let fired = strings("fired");
+        let matched = strings("matched");
+        let matched = if matched.is_empty() {
+            String::new()
+        } else {
+            format!(" Matching: {}.", matched.join("; "))
+        };
+        format!(
+            "{} after {waited} s in window {window}{scope}.{matched}{takeover}{cut} Changes {since} (+ new, ~ changed, - gone):\n\n{}",
+            fired.join(" and "),
+            self.changes().unwrap_or_default()
+        )
+    }
+
+    fn timed_out(&self) -> String {
+        let Self {
+            reply,
+            window,
+            waited,
+            scope,
+            since,
+            takeover,
+            cut,
+        } = self;
+        let elements = match reply.get("elements").and_then(Value::as_u64) {
+            Some(n) => format!(" The window has {n} elements."),
+            None => " The app answered no read of the window's accessibility tree: it may be busy, or Accessibility is off.".into(),
+        };
+        let read_ok = reply.get("elements").is_some_and(|e| !e.is_null());
+        let unanswered = match reply.get("unanswered").and_then(Value::as_u64) {
+            Some(n) if n > 0 && read_ok => format!(" {n} reads got no answer from the app."),
+            _ => String::new(),
+        };
+        let absent = if reply.get("disappearsAbsent") == Some(&Value::Bool(true)) {
+            " No element matched disappears in the tree it compared with, so nothing could disappear."
+        } else {
+            ""
+        };
+        let rest = match self.changes() {
+            Some(changes) => format!(
+                " These changes {since} matched no condition (+ new, ~ changed, - gone):\n\n{}",
+                agent_screen_model::watch::first_lines(
+                    changes,
+                    agent_screen_model::watch::SUMMARY_LINES
+                )
+            ),
+            None if read_ok => format!(" Nothing changed {since}."),
+            None => String::new(),
+        };
+        format!(
+            "timed_out after {waited} s in window {window}{scope}: no condition fired.{elements}{unanswered}{absent}{takeover}{cut}{rest}"
+        )
     }
 }
 

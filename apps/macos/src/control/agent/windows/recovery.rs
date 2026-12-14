@@ -17,7 +17,7 @@ use agent_screen_model::{access, placement};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
 
-/// The user's document windows that match and that place_window brings
+/// The user's document windows that match and that `place_window` brings
 /// onto a display itself, since the user can't see them where they are
 /// (#221, #413): minimized, hidden with their app, or on another Space,
 /// best first. Those `bring_out::plan` refuses, as the front app's minimized
@@ -210,7 +210,7 @@ pub(in crate::control::agent) fn probe_windowless(
     )
 }
 
-/// The running app place_window reopens onto the display (#413): the one
+/// The running app `place_window` reopens onto the display (#413): the one
 /// window `wanted` belongs to, or the app the agent named, when it runs as
 /// one process with no window on screen anywhere. Its pid, bundle and
 /// name. Blocking.
@@ -218,11 +218,11 @@ pub(in crate::control::agent) fn closed_app(
     wanted: Option<i64>,
     named: Option<&(NamedApp, Option<access::AppId>)>,
 ) -> Option<(i32, std::path::PathBuf, String)> {
-    let own = std::process::id() as i32;
+    let own = crate::num::own_pid();
     let mut pids: Vec<i32> = match (wanted, named) {
         (Some(window), _) => cg::all_windows()
             .into_iter()
-            .filter(|w| w.target.window_id as i64 == window)
+            .filter(|w| i64::from(w.target.window_id) == window)
             .map(|w| w.target.pid)
             .collect(),
         (None, Some((named, found))) => {
@@ -260,8 +260,8 @@ pub(in crate::control::agent) fn closed_app(
 }
 
 /// Reopen a running app whose window is closed onto display `id`, as
-/// launch_app does for it, and give the window the frame the agent asked
-/// for (#413): place_window never sends the agent to ask the user for a
+/// `launch_app` does for it, and give the window the frame the agent asked
+/// for (#413): `place_window` never sends the agent to ask the user for a
 /// Dock click. For a `wanted` window id, only that window answers, and the
 /// app is never asked for a new window in its place.
 #[expect(
@@ -339,13 +339,13 @@ fn why_off_screen(away: &[(windows::Window, PutAway)]) -> Option<PutAway> {
         .min_by_key(|why| why.rank())
 }
 
-/// place_window's `not_found` for a window id that is no stray and no
+/// `place_window`'s `not_found` for a window id that is no stray and no
 /// window of the user's on screen: where the window is. It names the app
 /// only for a window on the user's screen. Blocking.
 pub(in crate::control::agent) fn no_such_window(id: i64, holders: &Holders) -> String {
     let on_screen = windows::all()
         .into_iter()
-        .find(|w| w.target.window_id as i64 == id);
+        .find(|w| i64::from(w.target.window_id) == id);
     let mut label = None;
     let sighting = match on_screen {
         Some(w) if w.layer != 0 && windows::display_role(&w).accepts_window_request() => {
@@ -360,7 +360,7 @@ pub(in crate::control::agent) fn no_such_window(id: i64, holders: &Holders) -> S
         Some(_) => WindowSighting::OffScreen(PutAway::Unknown),
         None => match cg::on_screen_windows()
             .into_iter()
-            .find(|w| w.target.window_id as i64 == id)
+            .find(|w| i64::from(w.target.window_id) == id)
         {
             // On screen, but a window place_window never offers: a menu,
             // a floating window above the panel levels, a small one, or
@@ -383,7 +383,7 @@ pub(in crate::control::agent) fn no_such_window(id: i64, holders: &Holders) -> S
                 }
             }
             None if u32::try_from(id).is_ok_and(|i| cg::all_ids().contains(&i)) => {
-                let away = windows::put_away(|w| w.target.window_id as i64 == id);
+                let away = windows::put_away(|w| i64::from(w.target.window_id) == id);
                 WindowSighting::OffScreen(why_off_screen(&away).unwrap_or(PutAway::Unknown))
             }
             None => WindowSighting::Gone,
@@ -392,7 +392,7 @@ pub(in crate::control::agent) fn no_such_window(id: i64, holders: &Holders) -> S
     placement::no_window_named(id, &sighting, label.as_deref())
 }
 
-/// place_window's `not_found` for an app no stray and no window of the
+/// `place_window`'s `not_found` for an app no stray and no window of the
 /// user's on screen matched: why its windows on screen weren't offered,
 /// or what was searched. Blocking.
 pub(in crate::control::agent) fn no_app_window(

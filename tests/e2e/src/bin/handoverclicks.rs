@@ -4,7 +4,7 @@
 //! focus and Return worked; text typed after a missed click reached the
 //! page's shortcuts, and a native select couldn't be chosen by click.
 //! The select's menu does open in the background (#276): it is a window
-//! at the pop-up menu level, which list_windows leaves out, and its items
+//! at the pop-up menu level, which `list_windows` leaves out, and its items
 //! are in the window's state while it is open.
 //!
 //! A Chrome on a throwaway profile plays the user's browser. Agent Screen
@@ -31,7 +31,7 @@
 //!
 //! The script clicks each control through the agent's `click`, presses and
 //! clicks them through `elementAction`, clicks the field and types, opens
-//! the select by click and picks an item by click, then by set_value,
+//! the select by click and picks an item by click, then by `set_value`,
 //! which types the title into the closed select with no pipe and no menu,
 //! then by focus and type-ahead, then opens it and types, which only moves the menu's
 //! highlight and says so, and picks with Return. A click right after each
@@ -47,15 +47,18 @@
 //! Needs Chrome not running: it starts Chrome on its own profile in /tmp,
 //! never yours. Makes 1 display.
 
+use agent_screen_model::sync::LockExt as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, instance, json, out, probe, profile_pids,
-    quit_profile, run, running_headed, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, json,
+    mark_log as mark, out, percent_decode as decode, probe, profile_pids, quit_profile, run,
+    running_headed, said_reply as said, sh_lenient, since_events as since, skip, sleep_ms,
+    start_test_app, stop_test_app, trunc_i64,
 };
 use anyhow::{Context, Result};
 
@@ -144,53 +147,25 @@ fn serve(log: Log) -> Result<u16> {
                 let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let body = if let Some(e) = path.strip_prefix("/log?e=") {
                     let decoded = decode(e);
-                    log.lock().unwrap_or_else(|p| p.into_inner()).push(decoded);
+                    held(&log).push(decoded);
                     String::new()
                 } else {
                     PAGE.to_string()
                 };
-                let _ = write!(
+                write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
-                );
-                let _ = stream.read(&mut [0; 1]);
+                ).ok();
+                stream.read_exact(&mut [0; 1]).ok();
             });
         }
     });
     Ok(port)
 }
 
-fn decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("20");
-                out.push(u8::from_str_radix(hex, 16).unwrap_or(b' '));
-                i += 3;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn mark(log: &Log) -> usize {
-    log.lock().unwrap_or_else(|e| e.into_inner()).len()
-}
-
-fn since(log: &Log, from: usize) -> Vec<String> {
-    log.lock().unwrap_or_else(|e| e.into_inner())[from..].to_vec()
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.locked()
 }
 
 /// The page's events since `from` once `done` says they're all in, or
@@ -212,21 +187,21 @@ fn profile() -> PathBuf {
 }
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running_headed("Google Chrome") {
-        skip("Chrome is running; quit it so a Chrome on a throwaway profile can play your browser");
-    }
-    let log: Log = Arc::default();
-    run(|| {
-        let port = serve(log.clone())?;
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let result = test(port, &log);
-        quit_profile(&profile());
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running_headed("Google Chrome") {
+            skip(
+                "Chrome is running; quit it so a Chrome on a throwaway profile can play your browser",
+            );
+        }
+        let log: Log = Arc::default();
+        run(|| {
+            let port = serve(log.clone())?;
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let result = test(port, &log);
+            quit_profile(&profile());
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -266,23 +241,20 @@ fn find(tree: &str, needle: &str) -> Result<(u64, (f64, f64))> {
 /// The test's own DevTools pipe to the stand-in: Agent Screen has none to
 /// it, as to a browser the user started.
 struct Pipe {
-    to: std::sync::Mutex<std::fs::File>,
-    from: std::sync::Mutex<BufReader<std::fs::File>>,
+    to: Mutex<std::fs::File>,
+    from: Mutex<BufReader<std::fs::File>>,
     next: std::sync::atomic::AtomicU64,
 }
 
 impl Pipe {
-    fn call(&self, method: &str, params: Value) -> Result<Value> {
+    fn call(&self, method: &str, params: &Value) -> Result<Value> {
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut message = json!({ "id": id, "method": method, "params": params })
             .to_string()
             .into_bytes();
         message.push(0);
-        self.to
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_all(&message)?;
-        let mut from = self.from.lock().unwrap_or_else(|e| e.into_inner());
+        held(&self.to).write_all(&message)?;
+        let mut from = held(&self.from);
         loop {
             let mut buf = Vec::new();
             if from.read_until(0, &mut buf)? == 0 {
@@ -306,9 +278,11 @@ fn start_stand_in(dir: &std::path::Path) -> Result<(std::process::Child, Pipe)> 
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
     let (mut to_app, mut from_app) = ([0; 2], [0; 2]);
-    if unsafe { libc::pipe(to_app.as_mut_ptr()) } != 0
-        || unsafe { libc::pipe(from_app.as_mut_ptr()) } != 0
-    {
+    // SAFETY: each array holds the two `c_int`s `pipe(2)` fills in.
+    let piped = unsafe { libc::pipe(to_app.as_mut_ptr()) } == 0
+        // SAFETY: as above, for the second pipe.
+        && unsafe { libc::pipe(from_app.as_mut_ptr()) } == 0;
+    if !piped {
         anyhow::bail!("no pipe: {}", std::io::Error::last_os_error());
     }
     let (child_in, child_out) = (to_app[0], from_app[1]);
@@ -325,6 +299,7 @@ fn start_stand_in(dir: &std::path::Path) -> Result<(std::process::Child, Pipe)> 
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // SAFETY: the hook runs between fork and exec and calls only `dup2`, which is async-signal-safe, on fds this function made and still holds open.
     unsafe {
         command.pre_exec(move || {
             if libc::dup2(child_in, 3) < 0 || libc::dup2(child_out, 4) < 0 {
@@ -334,15 +309,19 @@ fn start_stand_in(dir: &std::path::Path) -> Result<(std::process::Child, Pipe)> 
         });
     }
     let child = command.spawn()?;
-    unsafe {
+    // SAFETY: all four fds come from `pipe` above with no other owner; the two child-side
+    // ones are closed once here, and each File takes over one parent-side fd.
+    let (to, from) = unsafe {
         libc::close(child_in);
         libc::close(child_out);
-    }
+        (
+            std::fs::File::from_raw_fd(to_app[1]),
+            std::fs::File::from_raw_fd(from_app[0]),
+        )
+    };
     let pipe = Pipe {
-        to: std::sync::Mutex::new(unsafe { std::fs::File::from_raw_fd(to_app[1]) }),
-        from: std::sync::Mutex::new(BufReader::new(unsafe {
-            std::fs::File::from_raw_fd(from_app[0])
-        })),
+        to: Mutex::new(to),
+        from: Mutex::new(BufReader::new(from)),
         next: std::sync::atomic::AtomicU64::new(1),
     };
     Ok((child, pipe))
@@ -355,17 +334,11 @@ fn hidden_window(pid: i32) -> Option<u64> {
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|w| w["layer"].as_i64() == Some(0) && w["width"].as_f64().unwrap_or(0.0) > 400.0)
-        .max_by_key(|w| w["width"].as_f64().unwrap_or(0.0) as i64)
+        .max_by_key(|w| trunc_i64(w["width"].as_f64().unwrap_or(0.0)))
         .and_then(|w| w["id"].as_u64())
 }
 
-fn said(reply: &Result<Value>) -> String {
-    match reply {
-        Ok(v) => cut(&v.to_string(), 300),
-        Err(e) => format!("error: {}", cut(&e.to_string(), 300)),
-    }
-}
-
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(port: u16, log: &Log) -> Result<()> {
     let control = Control::connect()?;
     let made = control.call(
@@ -385,14 +358,14 @@ fn test(port: u16, log: &Log) -> Result<()> {
         let stdout = fronts.stdout.take().context("probe stdout")?;
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                seen.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+                held(&seen).push(line);
             }
         });
     }
     // How long the user's front app, the first one seen, was away, in ms,
     // counting a change still going on.
     let away = || -> u128 {
-        let lines = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let lines = held(&seen).clone();
         let parsed: Vec<(u128, String)> = lines
             .iter()
             .filter_map(|l| {
@@ -423,7 +396,7 @@ fn test(port: u16, log: &Log) -> Result<()> {
         // LaunchServices with `open -j`, it came to the front as it
         // started, whatever `-g` asked.
         let dir = profile();
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         let url = format!("http://127.0.0.1:{port}/");
         let (chrome, pipe) = start_stand_in(&dir)?;
         let mut hider = std::process::Command::new(agent_screen_tests::tool("probe")?)
@@ -433,19 +406,19 @@ fn test(port: u16, log: &Log) -> Result<()> {
         // launch handling once its main thread wakes: an accessibility
         // request wakes it, and a window that shows before the handling
         // comes to the front (#241).
-        pipe.call("Browser.getVersion", json!({}))?;
-        let _ = probe(&["focused", &chrome.id().to_string()]);
+        pipe.call("Browser.getVersion", &json!({}))?;
+        probe(&["focused", &chrome.id().to_string()]).ok();
         sleep_ms(300);
         pipe.call(
             "Target.createTarget",
-            json!({ "url": url, "newWindow": true, "background": true, "width": 1100, "height": 680 }),
+            &json!({ "url": url, "newWindow": true, "background": true, "width": 1100, "height": 680 }),
         )?;
         let mut window = None;
         for _ in 0..100 {
             sleep_ms(100);
             let gone = away();
             if gone > 100 {
-                let _ = hider.kill();
+                hider.kill().ok();
                 quit_profile(&profile());
                 anyhow::bail!(
                     "the user's front app was away for {gone} ms while the stand-in started; stopped"
@@ -466,8 +439,8 @@ fn test(port: u16, log: &Log) -> Result<()> {
         // Once its window exists, hidden, stop hiding it; it shows again
         // just before the handover.
         sleep_ms(500);
-        let _ = hider.kill();
-        let _ = hider.wait();
+        hider.kill().ok();
+        hider.wait().ok();
         let _ = &pipe;
         // The user's front app must not have changed while the stand-in
         // started; if it did, stop before anything else happens.
@@ -528,7 +501,7 @@ fn test(port: u16, log: &Log) -> Result<()> {
             r
         };
         let report = |what: &str, reply: &Result<Value>, events: &[String]| {
-            println!("{what}: {} | page {events:?}", said(reply));
+            e2e_println!("{what}: {} | page {events:?}", said(reply));
         };
 
         // Posted clicks.
@@ -661,7 +634,7 @@ fn test(port: u16, log: &Log) -> Result<()> {
             .lines()
             .filter(|l| l.contains("\"layer\":101"))
             .count();
-        println!("menus {menus}, tree after the click: {}", cut(&menu, 1500));
+        e2e_println!("menus {menus}, tree after the click: {}", cut(&menu, 1500));
         check(
             "a click opens the native select's menu on the display, its items in the window state",
             menus > 0 && menu_item(&menu, "Preview").is_ok(),
@@ -763,16 +736,18 @@ fn test(port: u16, log: &Log) -> Result<()> {
             ),
         );
         let state = tree().unwrap_or_default();
-        println!("final tree excerpt: {}", cut(&state, 1500));
+        e2e_println!("final tree excerpt: {}", cut(&state, 1500));
         Ok(())
     })();
     quit_profile(&profile());
-    let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
-    let _ = fronts.kill();
-    let _ = fronts.wait();
+    control
+        .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
+    fronts.kill().ok();
+    fronts.wait().ok();
     sleep_ms(100);
-    let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).join("\n");
-    println!("front changes: {:?}", seen.lines().collect::<Vec<_>>());
+    let seen = held(&seen).join("\n");
+    e2e_println!("front changes: {:?}", seen.lines().collect::<Vec<_>>());
     let theirs: Vec<&str> = seen
         .lines()
         .filter(|l| l.split_whitespace().nth(1) == Some(&stand_in.get().to_string()))

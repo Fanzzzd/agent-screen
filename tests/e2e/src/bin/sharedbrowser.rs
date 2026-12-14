@@ -4,7 +4,7 @@
 //! window, the user's, and a posted click would make the agent's window
 //! key and take the user's typing.
 //!
-//! The Electron harness in HARNESS_PAIR mode stands in for the browser. It
+//! The Electron harness in `HARNESS_PAIR` mode stands in for the browser. It
 //! starts with `open`, as an app the user started, so it has no DevTools
 //! pipe. Its agent window opens on the display; its user window opens on
 //! your main screen, and the script brings the app to the front, where it
@@ -15,13 +15,13 @@
 //! the agent's button, and Tab. Each either reaches the agent's page or
 //! fails and names the user's window, and the user's window never loses
 //! key focus or sees an event. The agent's select gets a click, a press,
-//! set_value and Return: none opens its menu, which would take the user's
+//! `set_value` and Return: none opens its menu, which would take the user's
 //! keyboard, and each answer says nothing was chosen. A click on a link
 //! whose page cancels it succeeds with changed false; the button and the
 //! submit, which change the page, say changed true. A click on the page's
 //! own expander, a span with role button, presses it open. A plain key,
 //! which has no accessibility route there, waits in the Input Queue
-//! (#219): the call answers input_pending, the same call again or
+//! (#219): the call answers `input_pending`, the same call again or
 //! `input_queue wait` runs it in the agent's page once your front app
 //! comes back, with your app staying in front (sampled every 10 ms), and
 //! a withdrawn key never runs. Switching back to the harness then lands in
@@ -32,7 +32,7 @@
 //! front with its user window key. Then, with your front app back, the
 //! same harness takes posted keys as before.
 //!
-//! Needs an Electron.app: `target/e2e/Electron.app`, or E2E_ELECTRON.
+//! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //! Puts a window and the front on your main screen for about two
 //! minutes, and clicks the Viewer once with the real pointer; keep your
 //! hands off the keyboard and mouse.
@@ -49,58 +49,48 @@ use agent_screen_tests::sharedbrowser_cases::{
     rect, request_number, said, select_and_link, tree, user_input, user_touched,
 };
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, fixture, fronts_during, hid, instance, json,
-    out, restore, run, sh_lenient, skip, sleep_ms, snapshot, start_test_app, stop_test_app, tool,
-    wait_for_idle,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, fixture,
+    fronts_during, hid, json, out, quit_electron_harness, require_electron, restore, run,
+    sh_lenient, sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let electron = std::env::var("E2E_ELECTRON")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| out().join("Electron.app"));
-    if !electron.exists() {
-        skip("no Electron.app; copy one to target/e2e or set E2E_ELECTRON");
-    }
-    if !wait_for_idle() {
-        return ExitCode::FAILURE;
-    }
-    run(|| {
-        allow_on_your_screen(
-            "Electron",
-            180_000,
-            "the harness's user window stands in for your own browser window, on your screen on purpose",
-        );
-        let before = snapshot();
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let made = control.call(
+    e2e_main(|| {
+        let electron = require_electron();
+        if !wait_for_idle() {
+            return ExitCode::FAILURE;
+        }
+        run(|| {
+            allow_on_your_screen(
+                "Electron",
+                180_000,
+                "the harness's user window stands in for your own browser window, on your screen on purpose",
+            );
+            let before = snapshot();
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let made = control.call(
             "createDisplay",
             json!({ "sessionKey": KEY, "title": "Shared browser", "width": 1280, "height": 800 }),
         )?;
-        let id = made["displayId"].clone();
-        let log = out().join("sharedbrowser-keys.log");
-        let _ = std::fs::remove_file(&log);
-        let result = test(&control, &id, &electron, &log, &before.front);
-        quit_harness();
-        let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
-        restore(&before);
-        stop_test_app();
-        result
+            let id = made["displayId"].clone();
+            let log = out().join("sharedbrowser-keys.log");
+            std::fs::remove_file(&log).ok();
+            let result = test(&control, &id, &electron, &log, &before.front);
+            quit_electron_harness(1000);
+            control
+                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+                .ok();
+            restore(&before);
+            stop_test_app();
+            result
+        })
     })
 }
 
-/// This checkout's harness only: another worktree may run its own.
-fn quit_harness() {
-    let _ = sh_lenient(
-        "/usr/bin/pkill",
-        &["-f", fixture("electron").to_str().unwrap_or_default()],
-    );
-    sleep_ms(1000);
+fn at(id: &Value, (x, y): (i64, i64)) -> Value {
+    json!({ "sessionKey": KEY, "displayId": id, "x": x, "y": y })
 }
 
 fn test(
@@ -110,6 +100,77 @@ fn test(
     log: &std::path::Path,
     your_front: &str,
 ) -> Result<()> {
+    let window = open_harness(control, id, electron, log)?;
+    let window_id = window["windowId"].as_u64().context("windowId")?;
+    // Given to the display as the user would hand over a window of theirs,
+    // so Agent Screen claims it and AeroSpace leaves it there once the app
+    // comes to the front. The agent's windows of a running browser come
+    // this way, or by launch_app.
+    control.call(
+        "debugHandOver",
+        json!({ "displayId": id, "windowId": window_id }),
+    )?;
+    sleep_ms(800);
+    let (pid, from) = bring_harness_to_front(control, id, log)?;
+    let pid = pid.as_str();
+    // Actions the harness's front blocks wait in the Input Queue; a short
+    // wait keeps their checks fast.
+    control.call("debugFrontWait", json!({ "ms": 1500 }))?;
+    let tree0 = tree(control, id, window_id)?;
+    let (_, field) = element(&tree0, "agent field")?;
+    let (_, press) = element(&tree0, "agent press")?;
+
+    // The user's app is in front with their window key.
+    agent_field_and_button(control, id, window_id, log, from, (field, press))?;
+    form(control, id, window_id, log, pid)?;
+    select_and_link(control, id, window_id, log, pid)?;
+    expander(control, id, window_id, log, pid)?;
+    large_page(control, id, window_id, log)?;
+    focus_unknown(control, id, window_id, log, pid)?;
+    menu_bar(control, id, window_id, log, pid)?;
+
+    let seen = lines(log, from);
+    let touched = user_touched(&seen);
+    check(
+        "the user's window kept key focus and saw no event",
+        touched.is_empty(),
+        format!("{touched:?}"),
+    );
+    check(
+        "the harness is still the front app",
+        front_app() == "Electron",
+        front_app(),
+    );
+    e2e_println!("     log meanwhile: {seen:?}");
+
+    // Your front app back: the harness is in the background, and posted
+    // keys reach the agent's window as before.
+    if your_front.is_empty() || your_front == "Electron" {
+        e2e_println!(
+            "     no front app of yours to bring back; the queued and background cases are left out"
+        );
+        return Ok(());
+    }
+    queued(control, id, window_id, log, pid, your_front)?;
+    held(control, id, log, pid)?;
+    sh_lenient(
+        "/usr/bin/osascript",
+        &[
+            "-e",
+            &format!("tell application \"{your_front}\" to activate"),
+        ],
+    );
+    sleep_ms(800);
+    background_takes_posted_keys(control, id, log, field);
+    Ok(())
+}
+
+fn open_harness(
+    control: &Control,
+    id: &Value,
+    electron: &std::path::Path,
+    log: &std::path::Path,
+) -> Result<Value> {
     sh_lenient(
         "/usr/bin/open",
         &[
@@ -137,29 +198,23 @@ fn test(
         }
         sleep_ms(250);
     }
-    let window = window.with_context(|| {
+    window.with_context(|| {
         format!(
             "the harness's agent window didn't show on the display; log: {:?}",
             lines(log, 0)
         )
-    })?;
-    let window_id = window["windowId"].as_u64().context("windowId")?;
-    // Given to the display as the user would hand over a window of theirs,
-    // so Agent Screen claims it and AeroSpace leaves it there once the app
-    // comes to the front. The agent's windows of a running browser come
-    // this way, or by launch_app.
-    control.call(
-        "debugHandOver",
-        json!({ "displayId": id, "windowId": window_id }),
-    )?;
-    sleep_ms(800);
-    // The user working in the harness: it comes to the front, and its
-    // user window becomes key.
+    })
+}
+
+fn bring_harness_to_front(
+    control: &Control,
+    id: &Value,
+    log: &std::path::Path,
+) -> Result<(String, usize)> {
     let pid = lines(log, 0)
         .iter()
         .find_map(|l| l.strip_prefix("ready ").map(str::to_string))
         .context("the harness's log names no pid")?;
-    let pid = pid.as_str();
     // Another app may take the front back right away, as Orca has once a
     // notice arrived: then bring the harness forward once more.
     for _ in 0..2 {
@@ -181,7 +236,7 @@ fn test(
         if key && front_app() == "Electron" {
             break;
         }
-        println!("     the harness didn't stay in front with its user window key; once more");
+        e2e_println!("     the harness didn't stay in front with its user window key; once more");
     }
     if agent_window(control, id)?.is_none() {
         let electron_on_main: Vec<String> = sh_lenient(tool("onscreen")?, &["main"])
@@ -219,19 +274,20 @@ fn test(
             front_app()
         );
     }
-    let from = start.len();
-    // Actions the harness's front blocks wait in the Input Queue; a short
-    // wait keeps their checks fast.
-    control.call("debugFrontWait", json!({ "ms": 1500 }))?;
-    let tree0 = tree(control, id, window_id)?;
-    let (_, field) = element(&tree0, "agent field")?;
-    let (_, press) = element(&tree0, "agent press")?;
-    let at = |(x, y): (i64, i64)| json!({ "sessionKey": KEY, "displayId": id, "x": x, "y": y });
+    Ok((pid, start.len()))
+}
 
-    // The user's app is in front with their window key.
-    let clicked = control.call("click", at(field));
+fn agent_field_and_button(
+    control: &Control,
+    id: &Value,
+    window_id: u64,
+    log: &std::path::Path,
+    from: usize,
+    (field, press): ((i64, i64), (i64, i64)),
+) -> Result<()> {
+    let clicked = control.call("click", at(id, field));
     sleep_ms(300);
-    println!(
+    e2e_println!(
         "     click on the agent's field: {}",
         cut(&said(&clicked), 400)
     );
@@ -268,7 +324,7 @@ fn test(
         cut(&said(&returned), 400),
     );
 
-    let pressed = control.call("click", at(press));
+    let pressed = control.call("click", at(id, press));
     sleep_ms(500);
     let seen = lines(log, from);
     check(
@@ -276,48 +332,17 @@ fn test(
         pressed.as_ref().is_ok_and(|v| v["changed"] == true) && has(&seen, "pair agent click 1"),
         format!("{} | log {seen:?}", cut(&said(&pressed), 600)),
     );
+    Ok(())
+}
 
-    form(control, id, window_id, log, pid)?;
-    select_and_link(control, id, window_id, log, pid)?;
-    expander(control, id, window_id, log, pid)?;
-    large_page(control, id, window_id, log)?;
-    focus_unknown(control, id, window_id, log, pid)?;
-    menu_bar(control, id, window_id, log, pid)?;
-
-    let seen = lines(log, from);
-    let touched = user_touched(&seen);
-    check(
-        "the user's window kept key focus and saw no event",
-        touched.is_empty(),
-        format!("{touched:?}"),
-    );
-    check(
-        "the harness is still the front app",
-        front_app() == "Electron",
-        front_app(),
-    );
-    println!("     log meanwhile: {seen:?}");
-
-    // Your front app back: the harness is in the background, and posted
-    // keys reach the agent's window as before.
-    if your_front.is_empty() || your_front == "Electron" {
-        println!(
-            "     no front app of yours to bring back; the queued and background cases are left out"
-        );
-        return Ok(());
-    }
-    queued(control, id, window_id, log, pid, your_front)?;
-    held(control, id, log, pid)?;
-    sh_lenient(
-        "/usr/bin/osascript",
-        &[
-            "-e",
-            &format!("tell application \"{your_front}\" to activate"),
-        ],
-    );
-    sleep_ms(800);
+fn background_takes_posted_keys(
+    control: &Control,
+    id: &Value,
+    log: &std::path::Path,
+    field: (i64, i64),
+) {
     let from = lines(log, 0).len();
-    let clicked = control.call("click", at(field));
+    let clicked = control.call("click", at(id, field));
     sleep_ms(300);
     let typed = control.call(
         "type",
@@ -348,7 +373,6 @@ fn test(
         touched.is_empty(),
         format!("{touched:?}"),
     );
-    Ok(())
 }
 
 /// "Let the agent continue" (ADR 0013, the front hold): with the harness
@@ -389,14 +413,14 @@ fn held(control: &Control, id: &Value, log: &std::path::Path, pid: &str) -> Resu
     };
     let x = frame[0] + button[0] + button[2] / 2.0;
     let y = frame[1] + button[1] + button[3] / 2.0;
-    println!("     actual HID click Let the agent continue at ({x}, {y})");
+    e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
     let (_, fronts) = fronts_during(4, None, || {
         let clicked = hid(&["click", &x.to_string(), &y.to_string()]);
         sleep_ms(2500);
         clicked
     })?;
     let seen = lines(log, from);
-    println!("     fronts: {fronts:?}");
+    e2e_println!("     fronts: {fronts:?}");
     check(
         "the press runs the queued key in the agent's page, and the user's page sees nothing",
         agent_key(&seen, "v") && user_input(&seen).is_empty(),
@@ -426,6 +450,6 @@ fn held(control: &Control, id: &Value, log: &std::path::Path, pid: &str) -> Resu
         cut(&said(&waited), 600),
     );
     let hold = control.call("debugKeyHold", json!({}))?;
-    println!("     key hold: {hold}");
+    e2e_println!("     key hold: {hold}");
     Ok(())
 }

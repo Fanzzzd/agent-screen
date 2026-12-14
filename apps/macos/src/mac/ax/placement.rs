@@ -12,7 +12,7 @@ use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFRetained, CFString, CGPoint, CGSize};
 
 #[derive(Debug)]
-pub enum MoveError {
+pub(crate) enum MoveError {
     NoWindow,
     Rejected,
     /// macOS reports the screen as locked, so Accessibility refuses window
@@ -33,14 +33,14 @@ pub enum MoveError {
 impl std::fmt::Display for MoveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            MoveError::NoWindow => "no such window",
-            MoveError::Rejected => "the app rejected the change",
-            MoveError::ScreenLocked => "the screen is locked; unlock the Mac and retry",
-            MoveError::LockShieldStuck => {
+            Self::NoWindow => "no such window",
+            Self::Rejected => "the app rejected the change",
+            Self::ScreenLocked => "the screen is locked; unlock the Mac and retry",
+            Self::LockShieldStuck => {
                 "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility"
             }
-            MoveError::Cancelled => "the display ended",
-            MoveError::StillOnAgentDisplay => "the window is still on an Agent Display",
+            Self::Cancelled => "the display ended",
+            Self::StillOnAgentDisplay => "the window is still on an Agent Display",
         })
     }
 }
@@ -48,8 +48,8 @@ impl std::fmt::Display for MoveError {
 impl MoveError {
     fn lock_message(self) -> Option<&'static str> {
         match self {
-            MoveError::ScreenLocked => Some("the screen is locked; unlock the Mac and retry"),
-            MoveError::LockShieldStuck => Some(
+            Self::ScreenLocked => Some("the screen is locked; unlock the Mac and retry"),
+            Self::LockShieldStuck => Some(
                 "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility",
             ),
             _ => None,
@@ -63,7 +63,7 @@ impl MoveError {
 /// never call it, since the Viewer input worker and background tidies call
 /// them and discard their errors; only agent-facing callers ask it once a
 /// move or lookup has failed.
-pub fn lock_shield_error_message() -> Option<&'static str> {
+pub(crate) fn lock_shield_error_message() -> Option<&'static str> {
     lock_shield_move_error().and_then(MoveError::lock_message)
 }
 
@@ -79,14 +79,14 @@ fn lock_shield_move_error() -> Option<MoveError> {
     }
 }
 
-pub fn move_into(target: WindowTarget, bounds: Rect) -> Result<(), MoveError> {
+pub(crate) fn move_into(target: WindowTarget, bounds: Rect) -> Result<(), MoveError> {
     move_into_if(target, bounds, || true)
 }
 
 /// Like `move_into`, re-checking `still_valid()` after AX window lookup and
 /// after App Turn acquisition immediately before each `AXPosition`/`AXSize`
 /// mutation so an ended display or Takeover never moves a window.
-pub fn move_into_if(
+pub(crate) fn move_into_if(
     target: WindowTarget,
     bounds: Rect,
     still_valid: impl Fn() -> bool,
@@ -107,7 +107,7 @@ pub fn move_into_if(
 }
 
 /// Move every window of `pid` into `bounds`; how many there were.
-pub fn move_all_into(pid: i32, bounds: Rect) -> usize {
+pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> usize {
     elements_attribute(&application(pid), "AXWindows")
         .iter()
         .filter(|w| string_attribute(w, "AXRole").as_deref() == Some("AXWindow"))
@@ -119,11 +119,11 @@ pub fn move_all_into(pid: i32, bounds: Rect) -> usize {
 /// onto a claimed display is claimed first. A claimed window going anywhere
 /// else keeps its claim until it is off every claimed display, and keeps it
 /// when it doesn't get off. Blocking.
-pub fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
+pub(crate) fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
     move_element_into_if(window, bounds, &|| true)
 }
 
-pub fn move_element_into_if(
+pub(crate) fn move_element_into_if(
     window: &AXUIElement,
     bounds: Rect,
     still_valid: &dyn Fn() -> bool,
@@ -188,7 +188,7 @@ fn fit_into_if(
 /// Move a window's top-left origin without writing `AXSize`, as a title-bar
 /// drag does. Called on every Viewer drag tick, which discards the error,
 /// so it never waits on the lock-shield check (#423).
-pub fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), MoveError> {
+pub(crate) fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), MoveError> {
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, x, y) {
@@ -201,7 +201,7 @@ pub fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), M
 /// Put a window back at an exact global frame. Its callers (hand-back,
 /// keep-inside tidy) only log or discard the error, so it never waits on
 /// the lock-shield check (#423).
-pub fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
+pub(crate) fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, frame.x, frame.y) {
@@ -214,7 +214,7 @@ pub fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
 
 /// Restore a window's exact origin and size, returning true only when
 /// Accessibility accepts both `AXPosition` and `AXSize`.
-pub fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
+pub(crate) fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
     with_moves_direct(window, None, || {
         let pos_ok = set_position(window, frame.x, frame.y);
         let size_ok = set_size(window, frame.width, frame.height);
@@ -229,8 +229,9 @@ pub fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
 
 /// Put a window back at an exact frame for a caller that holds its
 /// process's input gate itself, as a real-input loan does.
-pub fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
+pub(crate) fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
     let write = |name: &str, value: Option<CFRetained<AXValue>>| {
+        // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app only makes the request return an error.
         value.is_some_and(|v| unsafe {
             window.set_attribute_value(&CFString::from_str(name), &v) == AXError::Success
         })
@@ -256,7 +257,7 @@ pub fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
 /// Like `set_frame_asked`, re-checking `still_valid()` after AX window lookup
 /// and after App Turn acquisition immediately before each `AXPosition` and
 /// `AXSize` write so an ended display or Takeover never mutates the frame.
-pub fn set_frame_asked_if(
+pub(crate) fn set_frame_asked_if(
     target: WindowTarget,
     frame: Rect,
     still_valid: impl Fn() -> bool,
@@ -299,7 +300,7 @@ pub fn set_frame_asked_if(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReparkMoveError {
+pub(crate) enum ReparkMoveError {
     TimedOut,
     Failed,
 }
@@ -308,7 +309,7 @@ pub enum ReparkMoveError {
 /// re-checking `still_valid()` before lookup, after App Turn acquisition, and
 /// before each `AXPosition`/`AXSize` write so a Take Back, Hand Over, or
 /// `keep_reopened_with_user` commit cancels the shift cleanly (#413).
-pub fn set_frame_repark_if(
+pub(crate) fn set_frame_repark_if(
     target: WindowTarget,
     frame: Rect,
     timeout_secs: f32,
@@ -318,6 +319,7 @@ pub fn set_frame_repark_if(
         return Ok(());
     }
     let app = application(target.pid);
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(timeout_secs) };
     let list = try_elements_attribute(&app, "AXWindows").map_err(|err| {
         if err == AXError::CannotComplete {
@@ -328,6 +330,7 @@ pub fn set_frame_repark_if(
     })?;
     let mut found = None;
     for w in list {
+        // SAFETY: `w` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { w.set_messaging_timeout(timeout_secs) };
         if window_id(&w) == Some(target.window_id) {
             found = Some(w);

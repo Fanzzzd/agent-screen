@@ -1,4 +1,4 @@
-use crate::{check, osa, out, probe, sh_lenient, sleep_ms};
+use crate::{check, osa, out, probe, same_pt, sh_lenient, sleep_ms};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,9 +23,10 @@ pub const CARD_MARGIN: [f64; 4] = [8., 28., 40., 28.];
 
 impl Frame {
     /// The card in this window: the window less `CARD_MARGIN`.
-    pub fn card(&self) -> Frame {
+    #[must_use]
+    pub fn card(&self) -> Self {
         let [top, left, bottom, right] = CARD_MARGIN;
-        Frame {
+        Self {
             id: self.id,
             layer: self.layer,
             x: self.x + left,
@@ -42,7 +43,7 @@ impl Frame {
 pub fn card_of(pid: u32, width: f64) -> Option<Frame> {
     windows_of(pid)
         .into_iter()
-        .find(|w| w.layer > 0 && w.card().width == width)
+        .find(|w| w.layer > 0 && same_pt(w.card().width, width))
         .map(|w| w.card())
 }
 
@@ -77,7 +78,7 @@ pub fn wait_gone(name: &str, ms: u64) -> bool {
     !running(name)
 }
 
-/// The front app is a system alert, a prompt UserNotificationCenter
+/// The front app is a system alert, a prompt `UserNotificationCenter`
 /// draws. macOS then gives an app that starts the front, so the app shows
 /// its first window on the main display for a moment however it was
 /// started (#358).
@@ -97,10 +98,11 @@ pub fn running_headed(name: &str) -> bool {
 /// checkout: a run of the same script in another worktree has its own path,
 /// so its fixtures live on.
 pub fn kill_ours(path: impl AsRef<Path>) {
-    let _ = Command::new("/usr/bin/pkill")
+    Command::new("/usr/bin/pkill")
         .arg("-f")
         .arg(path.as_ref())
-        .status();
+        .status()
+        .ok();
 }
 
 /// The executable of the app `name`.app this checkout builds in `out()`,
@@ -119,6 +121,7 @@ pub fn our_binary(name: &str) -> PathBuf {
 pub fn quit_profile(dir: &Path) {
     let gone = |signal: libc::c_int| {
         for pid in profile_pids(dir) {
+            // SAFETY: `kill` takes plain integers and touches no memory; the pid names a process on this profile.
             unsafe { libc::kill(pid, signal) };
         }
         for _ in 0..50 {
@@ -151,7 +154,7 @@ pub fn profile_pids(dir: &Path) -> Vec<i32> {
                 .then(|| pid.parse().ok())
                 .flatten()
         })
-        .filter(|&pid: &i32| pid != std::process::id() as i32)
+        .filter(|&pid: &i32| u32::try_from(pid) != Ok(std::process::id()))
         .collect()
 }
 

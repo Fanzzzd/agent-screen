@@ -1,6 +1,6 @@
 //! The agents' own Chrome instance never takes the user's front app while
-//! it starts (#241, ADR 0022). launch_app starts the instance cold
-//! E2E_LAUNCHES times (20 by default) on one display, quitting it between
+//! it starts (#241, ADR 0022). `launch_app` starts the instance cold
+//! `E2E_LAUNCHES` times (20 by default) on one display, quitting it between
 //! launches. Every front app change is recorded twice: by `probe fronts`,
 //! notified and polled every 10 ms, and by the SETFRONT lines
 //! launchservicesd writes to the unified log. No change may go to the
@@ -11,38 +11,21 @@
 //! Needs Chrome not running: the instance is started on the test
 //! instance's agents' profile, never yours. Makes 1 display.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use agent_screen_model::sync::LockExt as _;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, check, instance, json, profile_pids, quit_profile, run, running_headed, sh_lenient,
-    skip, sleep_ms, start_test_app, stop_test_app, tool,
+    Control, agents_profile_dir, check, e2e_main, e2e_println, json, profile_pids, quit_profile,
+    read_http_path, run, running_headed, serve_loopback, sh_lenient, skip, sleep_ms,
+    start_test_app, stop_test_app, tool, write_html_ok,
 };
 use anyhow::{Context, Result};
 
 const KEY: &str = "agentfront";
-
-fn agents_profile() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    Path::new(&home)
-        .join("Library/Application Support/Agent Screen")
-        .join(format!(
-            "Browser Profiles ({})",
-            instance().unwrap_or_default()
-        ))
-        .join("com.google.Chrome")
-}
-
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
 
 /// The instance's browser process: the one Agent Screen started with the
 /// pipe, not its helpers.
@@ -57,6 +40,7 @@ fn main_pid(profile: &Path) -> Option<i32> {
 /// process on the profile has ended.
 fn quit_instance(profile: &Path) {
     if let Some(pid) = main_pid(profile) {
+        // SAFETY: `kill` takes plain integers and touches no memory; the pid is the instance on this profile.
         unsafe { libc::kill(pid, libc::SIGTERM) };
     }
     for _ in 0..50 {
@@ -69,51 +53,41 @@ fn quit_instance(profile: &Path) {
 }
 
 fn serve() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("bind")?;
-    let port = listener.local_addr()?.port();
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let mut line = String::new();
-            let _ = BufReader::new(&stream).read_line(&mut line);
-            let body = "<!doctype html><title>agentfront</title><h1>agentfront</h1>";
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    Ok(port)
+    serve_loopback(|mut stream| {
+        let _ = read_http_path(&stream)?;
+        write_html_ok(
+            &mut stream,
+            "<!doctype html><title>agentfront</title><h1>agentfront</h1>",
+        )
+    })
 }
 
 /// Front app changes from `probe fronts`: epoch ms and pid.
 type Fronts = Arc<Mutex<Vec<(u128, i32, String)>>>;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    if running_headed("Google Chrome") {
-        skip("Chrome is running; quit it to start the agents' instance alone");
-    }
-    let launches: usize = std::env::var("E2E_LAUNCHES")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(20);
-    let profile = agents_profile();
-    run(|| {
-        let port = serve()?;
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        quit_instance(&profile);
-        let result = test(launches, port, &profile);
-        quit_instance(&profile);
-        stop_test_app();
-        result
+    e2e_main(|| {
+        if running_headed("Google Chrome") {
+            skip("Chrome is running; quit it to start the agents' instance alone");
+        }
+        let launches: usize = std::env::var("E2E_LAUNCHES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(20);
+        let profile = agents_profile_dir("com.google.Chrome");
+        run(|| {
+            let port = serve()?;
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            quit_instance(&profile);
+            let result = test(launches, port, &profile);
+            quit_instance(&profile);
+            stop_test_app();
+            result
+        })
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
     let control = Control::connect()?;
     let made = control.call(
@@ -142,27 +116,20 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
                     continue;
                 };
                 let name = parts.next().unwrap_or("").to_string();
-                fronts
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((at, pid, name));
+                fronts.locked().push((at, pid, name));
             }
         });
     }
     sleep_ms(500);
-    let began = now_ms();
+    let began = agent_screen_tests::now_ms();
     let log_start = sh_lenient("/bin/date", &["+%Y-%m-%d %H:%M:%S"]);
-    let user_front = fronts
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .first()
-        .map(|f| f.1);
-    println!("front before: {user_front:?}");
+    let user_front = fronts.locked().first().map(|f| f.1);
+    e2e_println!("front before: {user_front:?}");
     // Each launch: its index, the instance's pid, and when it ran.
     let mut runs: Vec<(usize, i32, u128, u128)> = Vec::new();
     let mut failures = Vec::new();
     for n in 0..launches {
-        let from = now_ms();
+        let from = agent_screen_tests::now_ms();
         let started = Instant::now();
         let launched = control.call(
             "launchApp",
@@ -176,23 +143,25 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
         let pid = main_pid(profile).unwrap_or(0);
         match &launched {
             Ok(v) if v["window"]["windowId"].as_u64().is_some() && v.get("shared").is_none() => {
-                println!("launch {n}: pid {pid}, answered in {answered} ms");
+                e2e_println!("launch {n}: pid {pid}, answered in {answered} ms");
             }
             other => {
-                println!("launch {n}: no agents' window: {other:?}");
+                e2e_println!("launch {n}: no agents' window: {other:?}");
                 failures.push(n);
             }
         }
         quit_instance(profile);
-        runs.push((n, pid, from, now_ms()));
+        runs.push((n, pid, from, agent_screen_tests::now_ms()));
         sleep_ms(500);
     }
     sleep_ms(500);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+    child.kill().ok();
+    child.wait().ok();
+    control
+        .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
     let pids: Vec<i32> = runs.iter().map(|r| r.1).filter(|&p| p > 0).collect();
-    let fronts = fronts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let fronts = fronts.locked().clone();
     let theirs: Vec<String> = fronts
         .iter()
         .filter(|f| f.0 >= began && pids.contains(&f.1))
@@ -212,7 +181,7 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
         .map(|f| format!("{} {} at {}", f.1, f.2, f.0 - began))
         .collect();
     if !others.is_empty() {
-        println!("other front changes, not counted: {others:?}");
+        e2e_println!("other front changes, not counted: {others:?}");
     }
     // launchservicesd logs each front change with the pid it went to.
     let setfront = sh_lenient(
@@ -237,7 +206,7 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
         })
         .map(|l| l.chars().take(140).collect())
         .collect();
-    println!("{} launches, instance pids {pids:?}", runs.len());
+    e2e_println!("{} launches, instance pids {pids:?}", runs.len());
     check(
         "every launch answered with a window of the agents' instance",
         failures.is_empty(),

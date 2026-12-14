@@ -1,4 +1,4 @@
-//! place_window for a window the user put away (#221, #413). A window
+//! `place_window` for a window the user put away (#221, #413). A window
 //! minimized to the Dock comes to the display as a Handover with no frame
 //! of it on the user's screens, where the Dock's restore animation would
 //! draw it though the window list doesn't place it there, and the front
@@ -12,7 +12,7 @@
 //! that won't move is put back in the Dock. A ScreenCaptureKit capture of
 //! Field's pixels alone checks every frame.
 //!
-//! Field starts hidden through `open -g -j`, outside launch_app, so its
+//! Field starts hidden through `open -g -j`, outside `launch_app`, so its
 //! window is the user's and never shows: "minimize" minimizes it while the
 //! app is hidden, then shows the app.
 //!
@@ -20,23 +20,22 @@
 //!
 //! Makes 1 display. Sets the e2e instance to Ask and puts its Autonomy
 //! Mode back after. Field sits minimized in your Dock for a few seconds at
-//! a time. E2E_AWAY_CASES=hidden,pinned runs only those cases, for a run on
+//! a time. `E2E_AWAY_CASES=hidden,pinned` runs only those cases, for a run on
 //! code that would show the window on your screen in the others.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    McpClient, Shown, check, field_app, instance, json, out, put_back_autonomy, run,
-    set_autonomy_file, sh, sh_lenient, sign_step, sleep_ms, snapshot, start_test_app,
-    stop_test_app, watch_shown,
+    McpClient, Shown, check, e2e_println, field_app, json, open_field_bg, out, put_back_autonomy,
+    read_field_file as read, run_e2e, set_autonomy_file, sh_lenient, sign_step, sleep_ms, snapshot,
+    start_test_app, stop_test_app, watch_shown,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
-/// One way Field starts, and what place_window should do with it.
 struct Case {
     name: &'static str,
-    /// FIELD_AWAY: "minimize" or "hide".
+    /// `FIELD_AWAY`: "minimize" or "hide".
     away: &'static str,
     /// Extra FIELD_ variables.
     env: &'static [&'static str],
@@ -46,7 +45,7 @@ struct Case {
     refused: Option<&'static str>,
     /// Whether it comes out of the Dock, when it comes.
     from_dock: bool,
-    /// Whether place_window carries the user's words.
+    /// Whether `place_window` carries the user's words.
     words: bool,
 }
 
@@ -99,11 +98,7 @@ const CASES: &[Case] = &[
 ];
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         // Ask mode: a put-away window comes with no card. A fresh instance
         // reads the mode at launch.
         stop_test_app();
@@ -120,6 +115,7 @@ fn main() -> ExitCode {
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(pids: &mut Vec<u64>) -> Result<()> {
     let only = std::env::var("E2E_AWAY_CASES").unwrap_or_default();
     let cases: Vec<&Case> = CASES
@@ -156,7 +152,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
             }
             client.tool("place_window", args)
         })?;
-        println!("     {name}: {}", describe(&shown));
+        e2e_println!("     {name}: {}", describe(&shown));
         check(
             &format!("{name}: the front app stays {front:?}"),
             snapshot().front == front,
@@ -169,53 +165,50 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
             describe(&shown),
         );
         let listed = client.call("list_windows", json!({ "display_id": id }))?;
-        match case.refused {
-            Some(why) => {
-                check(
-                    &format!("{name}: place_window refuses, saying why"),
-                    placed.is_error && placed.text().contains(why),
-                    placed.text(),
-                );
-                check(
-                    &format!("{name}: Field isn't on the display"),
-                    !listed.text().contains("\"Field\""),
-                    listed.text(),
-                );
-                // Undone steps settle within a moment.
-                sleep_ms(500);
-                let after = read(&state.with_extension("txt.away"))?;
-                let frame_after = read(&state.with_extension("txt.awayframe"))?;
-                check(
-                    &format!("{name}: Field stays as the user left it"),
-                    after == case.state && frame_after == frame,
-                    format!("minimized, hidden: {after:?}, frame {frame_after:?} (was {frame:?})"),
-                );
-                sh_lenient("/bin/kill", &["-TERM", &field.to_string()]);
-                sleep_ms(800);
-            }
-            None => {
-                let dock = format!("\"fromDock\":{}", case.from_dock);
-                check(
-                    &format!("{name}: place_window brings it, naming it, {dock}"),
-                    !placed.is_error
-                        && (placed.text().contains(&dock)
-                            || !case.from_dock && !placed.text().contains("fromDock"))
-                        && placed.text().contains("\"windowId\"")
-                        && placed.text().contains("\"title\":\"Field\""),
-                    placed.text(),
-                );
-                check(
-                    &format!("{name}: the window is on the display, handed over"),
-                    listed.text().contains("\"Field\"") && listed.text().contains("\"handedOver\""),
-                    listed.text(),
-                );
-                check(
-                    &format!("{name}: the capture sees it on the display"),
-                    shown.iter().any(|s| s.display == id && s.shown > 0),
-                    describe(&shown),
-                );
-                came = Some((field, state, frame, front, case.away == "minimize"));
-            }
+        if let Some(why) = case.refused {
+            check(
+                &format!("{name}: place_window refuses, saying why"),
+                placed.is_error && placed.text().contains(why),
+                placed.text(),
+            );
+            check(
+                &format!("{name}: Field isn't on the display"),
+                !listed.text().contains("\"Field\""),
+                listed.text(),
+            );
+            // Undone steps settle within a moment.
+            sleep_ms(500);
+            let after = read(&state.with_extension("txt.away"))?;
+            let frame_after = read(&state.with_extension("txt.awayframe"))?;
+            check(
+                &format!("{name}: Field stays as the user left it"),
+                after == case.state && frame_after == frame,
+                format!("minimized, hidden: {after:?}, frame {frame_after:?} (was {frame:?})"),
+            );
+            sh_lenient("/bin/kill", &["-TERM", &field.to_string()]);
+            sleep_ms(800);
+        } else {
+            let dock = format!("\"fromDock\":{}", case.from_dock);
+            check(
+                &format!("{name}: place_window brings it, naming it, {dock}"),
+                !placed.is_error
+                    && (placed.text().contains(&dock)
+                        || !case.from_dock && !placed.text().contains("fromDock"))
+                    && placed.text().contains("\"windowId\"")
+                    && placed.text().contains("\"title\":\"Field\""),
+                placed.text(),
+            );
+            check(
+                &format!("{name}: the window is on the display, handed over"),
+                listed.text().contains("\"Field\"") && listed.text().contains("\"handedOver\""),
+                listed.text(),
+            );
+            check(
+                &format!("{name}: the capture sees it on the display"),
+                shown.iter().any(|s| s.display == id && s.shown > 0),
+                describe(&shown),
+            );
+            came = Some((field, state, frame, front, case.away == "minimize"));
         }
     }
     // The display ends: the window goes back into the Dock where it was.
@@ -235,7 +228,7 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
                 }
                 sleep_ms(100);
             }
-            println!("     home: {}", describe(&shown));
+            e2e_println!("     home: {}", describe(&shown));
             check(
                 "home: the window is back in the Dock at its old frame",
                 after == "1 0" && frame_after == frame,
@@ -260,58 +253,23 @@ fn test(pids: &mut Vec<u64>) -> Result<()> {
     Ok(())
 }
 
-/// Start Field put away as `case` says, outside launch_app: its pid and
+/// Start Field put away as `case` says, outside `launch_app`: its pid and
 /// the file its state goes to.
 fn start_field(case: &Case) -> Result<(u64, PathBuf)> {
     let marker = format!("--awaywindow-{}-{}", std::process::id(), case.name);
     let state = out().join(format!("awaywindow-{}.txt", case.name));
     for ext in ["txt.away", "txt.awayframe"] {
-        let _ = std::fs::remove_file(state.with_extension(ext));
+        std::fs::remove_file(state.with_extension(ext)).ok();
     }
-    let mut args: Vec<String> = ["-n", "-g", "-j"].map(String::from).to_vec();
     let mut env = vec![
         format!("FIELD_AWAY={}", case.away),
         format!("FIELD_OUT={}", state.display()),
         "FIELD_LIFETIME_MS=60000".into(),
     ];
-    env.extend(case.env.iter().map(|e| e.to_string()));
-    for e in env {
-        args.push("--env".into());
-        args.push(e);
-    }
-    args.push(out().join("Field.app").display().to_string());
-    args.push("--args".into());
-    args.push(marker.clone());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    sh("/usr/bin/open", &refs)?;
-    let pid = pid_of(&marker)?;
+    env.extend(case.env.iter().map(ToString::to_string));
+    let pid = open_field_bg(&env, &marker)?;
     read(&state.with_extension("txt.away"))?;
     Ok((pid, state))
-}
-
-/// The pid of the Field started with `marker` among its arguments.
-fn pid_of(marker: &str) -> Result<u64> {
-    for _ in 0..50 {
-        let found = sh_lenient("/usr/bin/pgrep", &["-f", "--", marker]);
-        if let Some(pid) = found.lines().next().and_then(|l| l.trim().parse().ok()) {
-            return Ok(pid);
-        }
-        sleep_ms(100);
-    }
-    bail!("Field with {marker} didn't start")
-}
-
-/// What Field wrote to `file`, once it has, trimmed.
-fn read(file: &Path) -> Result<String> {
-    for _ in 0..50 {
-        if let Ok(text) = std::fs::read_to_string(file)
-            && !text.trim().is_empty()
-        {
-            return Ok(text.trim().to_string());
-        }
-        sleep_ms(100);
-    }
-    bail!("Field wrote no {}", file.display())
 }
 
 fn describe(shown: &[Shown]) -> String {

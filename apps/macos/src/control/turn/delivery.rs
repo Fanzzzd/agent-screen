@@ -53,17 +53,6 @@ pub(in crate::control) async fn take_turn(
     let target = window.target;
     let w = target.window_id;
     let app = window.app.clone();
-    let replaced_err = || {
-        ControlError::failed(format!(
-            "your request for the {app} window was withdrawn: you asked for another window"
-        ))
-    };
-    // Another display of this session took the call's place (#500).
-    let replaced_by_err = |to: DisplayId| {
-        ControlError::failed(format!(
-            "your session asked for the {app} window (window_id {w}) again from display {to}, which took this call's place in line. The window goes to display {to}, not here, when that call gets it. To have it here instead, call place_window on this display again"
-        ))
-    };
     let seconds = timeout.unwrap_or(120.0).clamp(0.0, 600.0);
     let until = Instant::now() + Duration::from_secs_f64(seconds);
     let initial = initial
@@ -76,7 +65,7 @@ pub(in crate::control) async fn take_turn(
             ));
         }
         if request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)) {
-            return Err(replaced_err());
+            return Err(withdrawn_error(&app));
         }
         if c.autonomy.protected(bundle.as_deref()) {
             return Err(ControlError::with_code(
@@ -114,31 +103,25 @@ pub(in crate::control) async fn take_turn(
     );
     ensure_mover(core, cx);
     let mut looked = Instant::now();
-    let same_live = |cx: &AsyncApp| {
-        core.read_with(cx, |c, _| {
-            initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-        })
-    };
     let outcome = loop {
-        let (arrived, live, known, protected, moving_to_us, superseded, moved_to) =
-            core.read_with(cx, |c, _| {
-                let slot = c.displays.turns.slot(w);
-                let live = initial
-                    .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
-                let protected = c.autonomy.protected(bundle.as_deref());
-                let moving_to_us = c.displays.turns.moving_to(w, id);
-                let superseded =
-                    request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq));
-                (
-                    slot.is_some_and(|s| s.holder == id && !s.moving),
-                    live,
-                    slot.is_some(),
-                    protected,
-                    moving_to_us,
-                    superseded,
-                    c.displays.turns.replaced_by(w, wait_token),
-                )
-            });
+        let Standing {
+            arrived,
+            live,
+            known,
+            protected,
+            moving_to_us,
+            superseded,
+            moved_to,
+        } = core.read_with(cx, |c, _| {
+            Standing::read(
+                c,
+                id,
+                (w, wait_token),
+                initial,
+                bundle.as_deref(),
+                request_seq,
+            )
+        });
         if !live {
             break Err(crate::control::agent::ended_during_lifetime(
                 core, id, initial, cx,
@@ -156,14 +139,14 @@ pub(in crate::control) async fn take_turn(
             });
         }
         if superseded && !moving_to_us {
-            break Err(replaced_err());
+            break Err(withdrawn_error(&app));
         }
         // Another display of this session asked for the window: the place
         // in line is that display's now, and the window goes there (#500).
         if let Some(to) = moved_to
             && !moving_to_us
         {
-            break Err(replaced_by_err(to));
+            break Err(replaced_by_error(&app, w, to));
         }
         if protected && !moving_to_us {
             break Err(ControlError::with_code(
@@ -178,46 +161,153 @@ pub(in crate::control) async fn take_turn(
         }
         if looked.elapsed() >= Duration::from_secs(2) {
             looked = Instant::now();
-            // A window that moves may be off screen for a moment: look only
-            // while its turn stays put, and count a miss only if it still
-            // does (#501, #502).
-            if let Some(look) = core.read_with(cx, |c, _| c.displays.turns.look_start(w)) {
-                let gone = off(cx, move || windows::find(w).is_none()).await;
-                if !same_live(cx) {
-                    break Err(crate::control::agent::ended_during_lifetime(
-                        core, id, initial, cx,
-                    ));
-                }
-                if gone && core.update(cx, |c, _| c.displays.turns.forget_unseen(w, look)) {
-                    break Err(ControlError::not_found(format!(
-                        "the {app} window closed while you waited for it"
-                    )));
-                }
+            if let Some(error) = lost_window(core, id, initial, w, &app, cx).await {
+                break Err(error);
             }
         }
         if Instant::now() >= until {
-            if !same_live(cx) {
-                break Err(crate::control::agent::ended_during_lifetime(
-                    core, id, initial, cx,
-                ));
-            }
-            // A replacement during the window check above still answers
-            // as one (#500), not as a timeout.
-            if let Some(to) = core.read_with(cx, |c, _| {
-                (!c.displays.turns.moving_to(w, id))
-                    .then(|| c.displays.turns.replaced_by(w, wait_token))
-                    .flatten()
-            }) {
-                break Err(replaced_by_err(to));
-            }
-            let message = core.update(cx, |c, _| {
-                let now = c.elapsed_ms();
-                timeout_message(&mut c.displays, &app, w, id, now)
-            });
-            break Err(ControlError::with_code("window_pending", message));
+            break Err(timeout_error(core, id, initial, (w, wait_token), &app, cx));
         }
         cx.background_executor().timer(TICK).await;
     };
+    leave_line(core, id, initial, (w, wait_token), cx);
+    outcome
+}
+
+async fn lost_window(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    w: u32,
+    app: &str,
+    cx: &mut AsyncApp,
+) -> Option<ControlError> {
+    // A window that moves may be off screen for a moment: look only while
+    // its turn stays put, and count a miss only if it still does (#501,
+    // #502).
+    let look = core.read_with(cx, |c, _| c.displays.turns.look_start(w))?;
+    let gone = off(cx, move || windows::find(w).is_none()).await;
+    let live = core.read_with(cx, |c, _| {
+        initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+    });
+    if !live {
+        return Some(crate::control::agent::ended_during_lifetime(
+            core, id, initial, cx,
+        ));
+    }
+    if !gone || !core.update(cx, |c, _| c.displays.turns.forget_unseen(w, look)) {
+        return None;
+    }
+    Some(ControlError::not_found(format!(
+        "the {app} window closed while you waited for it"
+    )))
+}
+
+/// Where a waiting display stands in line for window `w`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one fact the wait loop reads about the window in one step"
+)]
+struct Standing {
+    /// The display holds the window and none is moving it.
+    arrived: bool,
+    /// The display is the one that started the wait, and still live.
+    live: bool,
+    /// Some session still has the window.
+    known: bool,
+    protected: bool,
+    moving_to_us: bool,
+    /// The agent asked for another window since.
+    superseded: bool,
+    /// Another display of this session took the call's place in line (#500).
+    moved_to: Option<DisplayId>,
+}
+
+impl Standing {
+    fn read(
+        c: &Core,
+        id: DisplayId,
+        (w, wait_token): (u32, u64),
+        initial: Option<(crate::model::DisplayKind, u64)>,
+        bundle: Option<&str>,
+        request_seq: Option<u64>,
+    ) -> Self {
+        let slot = c.displays.turns.slot(w);
+        Self {
+            arrived: slot.is_some_and(|s| s.holder == id && !s.moving),
+            live: initial
+                .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)),
+            known: slot.is_some(),
+            protected: c.autonomy.protected(bundle),
+            moving_to_us: c.displays.turns.moving_to(w, id),
+            superseded: request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)),
+            moved_to: c.displays.turns.replaced_by(w, wait_token),
+        }
+    }
+}
+
+fn withdrawn_error(app: &str) -> ControlError {
+    ControlError::failed(format!(
+        "your request for the {app} window was withdrawn: you asked for another window"
+    ))
+}
+
+/// Another display of this session took the call's place (#500).
+fn replaced_by_error(app: &str, w: u32, to: DisplayId) -> ControlError {
+    ControlError::failed(format!(
+        "your session asked for the {app} window (window_id {w}) again from display {to}, which took this call's place in line. The window goes to display {to}, not here, when that call gets it. To have it here instead, call place_window on this display again"
+    ))
+}
+
+/// The answer at the call's queue timeout: the display ended, another
+/// display of the session took its place, or the window is still pending.
+fn timeout_error(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    (w, wait_token): (u32, u64),
+    app: &str,
+    cx: &mut AsyncApp,
+) -> ControlError {
+    let live = core.read_with(cx, |c, _| {
+        initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
+    });
+    if !live {
+        return crate::control::agent::ended_during_lifetime(core, id, initial, cx);
+    }
+    // A replacement during the last window check still answers as one
+    // (#500), not as a timeout.
+    if let Some(to) = core.read_with(cx, |c, _| {
+        (!c.displays.turns.moving_to(w, id))
+            .then(|| c.displays.turns.replaced_by(w, wait_token))
+            .flatten()
+    }) {
+        return replaced_by_error(app, w, to);
+    }
+    pending_error(core, id, w, app, cx)
+}
+
+fn pending_error(
+    core: &Entity<Core>,
+    id: DisplayId,
+    w: u32,
+    app: &str,
+    cx: &mut AsyncApp,
+) -> ControlError {
+    let message = core.update(cx, |c, _| {
+        let now = c.elapsed_ms();
+        timeout_message(&mut c.displays, app, w, id, now)
+    });
+    ControlError::with_code("window_pending", message)
+}
+
+fn leave_line(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    (w, wait_token): (u32, u64),
+    cx: &mut AsyncApp,
+) {
     core.update(cx, |c, cx| {
         if initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt)) {
             let now = c.elapsed_ms();
@@ -232,7 +322,6 @@ pub(in crate::control) async fn take_turn(
         FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)));
         WAIT_SEQ.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
     }
-    outcome
 }
 
 /// The `window_pending` text display `id`'s call for window `w` answers at
@@ -499,7 +588,10 @@ async fn move_window(
     let (target, app, label) = core
         .read_with(cx, |c, _| {
             let slot = c.displays.turns.slot(window)?;
-            let label = c.displays.get(from).map(|d| d.label())?;
+            let label = c
+                .displays
+                .get(from)
+                .map(agent_screen_model::model::Display::label)?;
             Some((
                 WindowTarget {
                     pid: slot.pid,

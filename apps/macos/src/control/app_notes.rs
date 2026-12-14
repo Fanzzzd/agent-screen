@@ -8,7 +8,7 @@ use agent_screen_model::app_notes::{self, MAX_APPS, NOTE_MAX_BYTES};
 use serde_json::{Value, json};
 
 /// Whether `method` is one of them.
-pub fn handles(method: &str) -> bool {
+pub(super) fn handles(method: &str) -> bool {
     matches!(method, "appNotesGet" | "appNotesSet" | "appNotesDelete")
 }
 
@@ -19,26 +19,27 @@ fn bundle_id(p: &Args<'_>) -> Result<Option<String>, ControlError> {
 }
 
 /// Answer one; `changed` says whether the notes changed, for Settings.
-pub fn handle(method: &str, p: &Args<'_>) -> Result<(Value, bool), ControlError> {
+pub(super) fn handle(method: &str, p: &Args<'_>) -> Result<(Value, bool), ControlError> {
     let before = crate::app_notes::revision();
     let reply = match method {
         // `{bundleId}` gives that app's note, null when it has none;
         // without it every note.
-        "appNotesGet" => match bundle_id(p)? {
-            Some(id) => match crate::app_notes::get(&id) {
-                Some(note) => note.to_json(),
-                None => json!({ "bundleId": id, "note": null, "source": null }),
-            },
-            None => {
+        "appNotesGet" => {
+            if let Some(id) = bundle_id(p)? {
+                match crate::app_notes::get(&id) {
+                    Some(note) => note.to_json(),
+                    None => json!({ "bundleId": id, "note": null, "source": null }),
+                }
+            } else {
                 let notes = crate::app_notes::all();
                 json!({
-                    "notes": notes.list().iter().map(|n| n.to_json()).collect::<Vec<_>>(),
+                    "notes": notes.list().iter().map(app_notes::AppNote::to_json).collect::<Vec<_>>(),
                     "maxBytes": NOTE_MAX_BYTES,
                     "maxApps": MAX_APPS,
                     "learnedApps": notes.learned_count(),
                 })
             }
-        },
+        }
         // `{bundleId, note, append?}`: replace the note, or add its new
         // lines.
         "appNotesSet" => {
@@ -65,33 +66,30 @@ pub fn handle(method: &str, p: &Args<'_>) -> Result<(Value, bool), ControlError>
         // every learned note, or with `resetDefaults` every note.
         "appNotesDelete" => {
             let reset = p.bool("resetDefaults").unwrap_or(false);
-            match bundle_id(p)? {
-                Some(id) => {
-                    let removed = crate::app_notes::change(|notes| {
-                        Ok(if reset {
-                            notes.reset(&id)
-                        } else {
-                            notes.delete(&id)
-                        })
+            if let Some(id) = bundle_id(p)? {
+                let removed = crate::app_notes::change(|notes| {
+                    Ok(if reset {
+                        notes.reset(&id)
+                    } else {
+                        notes.delete(&id)
                     })
-                    .unwrap_or(false);
-                    let mut reply = json!({ "bundleId": id, "removed": removed });
-                    if let Some(note) = crate::app_notes::get(&id) {
-                        reply["now"] = note.to_json();
+                })
+                .unwrap_or(false);
+                let mut reply = json!({ "bundleId": id, "removed": removed });
+                if let Some(note) = crate::app_notes::get(&id) {
+                    reply["now"] = note.to_json();
+                }
+                reply
+            } else {
+                let cleared = crate::app_notes::change(|notes| {
+                    let count = notes.clear_learned();
+                    if reset {
+                        notes.reset_all();
                     }
-                    reply
-                }
-                None => {
-                    let cleared = crate::app_notes::change(|notes| {
-                        let count = notes.clear_learned();
-                        if reset {
-                            notes.reset_all();
-                        }
-                        Ok(count)
-                    })
-                    .unwrap_or(0);
-                    json!({ "cleared": cleared, "resetDefaults": reset })
-                }
+                    Ok(count)
+                })
+                .unwrap_or(0);
+                json!({ "cleared": cleared, "resetDefaults": reset })
             }
         }
         other => return Err(ControlError::invalid(format!("unknown method {other}"))),

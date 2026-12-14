@@ -1,9 +1,9 @@
-//! Drags in Chromium pages over a private DevTools pipe (ADR 0010).
+//! Drags in Chromium pages over a private `DevTools` pipe (ADR 0010).
 //!
-//! Chromium and WebKit read a mouse event's `buttons` from WindowServer's
+//! Chromium and `WebKit` read a mouse event's `buttons` from `WindowServer`'s
 //! button state for the whole session, which events posted to one process
 //! don't set (#37). A page the agent drags in therefore gets its events
-//! from the browser itself, through the DevTools protocol on the pipe that
+//! from the browser itself, through the `DevTools` protocol on the pipe that
 //! `launch_app` gave the app. These are the rules that need no OS: how the
 //! pipe frames its messages, which page under a point the drag goes to,
 //! where in that page the point is, and when a drag has no way through.
@@ -133,7 +133,7 @@ pub fn choose(
 pub enum Engine {
     /// Chrome, Edge, Brave, Arc, and every Electron app.
     Chromium,
-    /// Safari and every app with a WKWebView.
+    /// Safari and every app with a `WKWebView`.
     WebKit,
     /// Firefox.
     Gecko,
@@ -142,7 +142,7 @@ pub enum Engine {
 /// How a drag that starts at a point goes out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragRoute {
-    /// Through the app's DevTools pipe, inside the browser.
+    /// Through the app's `DevTools` pipe, inside the browser.
     Pipe,
     /// As events posted to the app, as for every other click.
     Posted,
@@ -150,7 +150,7 @@ pub enum DragRoute {
     Refused,
 }
 
-/// A drag in a Chromium or WebKit web area reads the session's button
+/// A drag in a Chromium or `WebKit` web area reads the session's button
 /// state, which posted events don't set, so it needs the pipe; without
 /// one it fails rather than borrow the user's button. Every drag elsewhere,
 /// as on a native control, a window edge or Firefox's pages, which
@@ -164,8 +164,12 @@ pub fn drag_route(in_web_area: bool, engine: Option<Engine>, piped: bool) -> Dra
 }
 
 /// The modifier bits `Input.dispatchMouseEvent` takes.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "one flag per modifier key, in the order the protocol lists them"
+)]
 pub fn modifier_bits(option: bool, control: bool, command: bool, shift: bool) -> i64 {
-    (option as i64) | (control as i64) << 1 | (command as i64) << 2 | (shift as i64) << 3
+    i64::from(option) | i64::from(control) << 1 | i64::from(command) << 2 | i64::from(shift) << 3
 }
 
 /// The points a drag passes, from just after `from` to `to`, in `steps`
@@ -173,13 +177,14 @@ pub fn modifier_bits(option: bool, control: bool, command: bool, shift: bool) ->
 pub fn path(from: (f64, f64), to: (f64, f64), steps: u32) -> Vec<(f64, f64)> {
     (1..=steps.max(1))
         .map(|step| {
-            let t = step as f64 / steps.max(1) as f64;
+            let t = f64::from(step) / f64::from(steps.max(1));
             (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
         })
         .collect()
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in viewport tests")]
 mod tests {
     use super::*;
 

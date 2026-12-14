@@ -9,6 +9,10 @@
 pub const WHEEL_LINES: i32 = 5;
 
 /// Whole wheel steps, at least one for any movement.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a rounded scroll delta saturates into i32"
+)]
 pub fn wheel_steps(delta: f64) -> i32 {
     if delta == 0.0 {
         0
@@ -26,12 +30,13 @@ pub fn wheel_chunks(delta: (f64, f64)) -> Vec<(f64, f64)> {
     let count = (x.abs().max(y.abs()) + WHEEL_LINES - 1) / WHEEL_LINES;
     let share = |total: i32, i: i32| total * (i + 1) / count.max(1) - total * i / count.max(1);
     (0..count.max(1))
-        .map(|i| (share(x, i) as f64, share(y, i) as f64))
+        .map(|i| (f64::from(share(x, i)), f64::from(share(y, i))))
         .filter(|&(x, y)| x != 0.0 || y != 0.0)
         .collect()
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in scroll sum tests")]
 mod tests {
     use super::*;
 

@@ -39,7 +39,7 @@ pub struct Focused {
     /// Whether it is on the Agent Display the target window is on, the
     /// Agent Session's own: a Handover there, or another window of the
     /// agent's. Such a window isn't the user's, even when the app is their
-    /// front app, as WeCom was with its only window handed over (#162).
+    /// front app, as `WeCom` was with its only window handed over (#162).
     pub on_target_display: bool,
     /// Whether the app also has a window on the user's screens. The user
     /// may click it during a long `type`, and the keys still going out
@@ -53,22 +53,22 @@ impl Front {
     /// its focused window, if accessibility answered. A focused window
     /// anywhere off the target's display, on the user's screen, is the
     /// user's (#110).
-    pub fn of(target_is_front: bool, focused: Option<Focused>, target_window: u32) -> Front {
+    pub fn of(target_is_front: bool, focused: Option<Focused>, target_window: u32) -> Self {
         match (target_is_front, focused) {
-            (false, _) => Front::No,
+            (false, _) => Self::No,
             (true, Some(f))
                 if f.window == target_window || (f.on_target_display && !f.user_window) =>
             {
-                Front::TargetFocused
+                Self::TargetFocused
             }
-            (true, Some(_)) => Front::OtherFocused,
-            (true, None) => Front::FocusUnknown,
+            (true, Some(_)) => Self::OtherFocused,
+            (true, None) => Self::FocusUnknown,
         }
     }
 
     /// Whether posted events reach the target window and nothing else.
     pub fn posts(self) -> bool {
-        matches!(self, Front::No | Front::TargetFocused)
+        matches!(self, Self::No | Self::TargetFocused)
     }
 
     /// Whether the user may be working in another window of the target's
@@ -79,9 +79,9 @@ impl Front {
     /// focus, such as a Java app or a game, has no window of the user's.
     pub fn shared(self, user_window: bool) -> bool {
         match self {
-            Front::OtherFocused => true,
-            Front::FocusUnknown => user_window,
-            Front::No | Front::TargetFocused => false,
+            Self::OtherFocused => true,
+            Self::FocusUnknown => user_window,
+            Self::No | Self::TargetFocused => false,
         }
     }
 }
@@ -197,7 +197,7 @@ pub enum ElementUse {
 
 const TEXT_ROLES: [&str; 4] = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"];
 
-/// Roles whose press can open a menu: a pop-up button, as AppKit's and a
+/// Roles whose press can open a menu: a pop-up button, as `AppKit`'s and a
 /// web page's select, and a pull-down menu button.
 const MENU_ROLES: [&str; 2] = ["AXPopUpButton", "AXMenuButton"];
 
@@ -217,9 +217,9 @@ pub fn opens_menu(role: &str, in_web_page: Option<bool>, holds_menu: bool) -> bo
 }
 
 /// Roles drawn as something to press. A click on one is pressed through
-/// accessibility even when it lists no AXPress, as act_on_element's press
+/// accessibility even when it lists no `AXPress`, as `act_on_element`'s press
 /// already does: a click on a GitHub expander in Dia was refused, its
-/// element an AXButton where neither it nor its parents listed AXPress.
+/// element an `AXButton` where neither it nor its parents listed `AXPress`.
 const PRESS_ROLES: [&str; 5] = [
     "AXButton",
     "AXLink",
@@ -305,9 +305,9 @@ pub fn effect(before: Watch, after: Watch) -> Effect {
 }
 
 /// Whether a click beside the user's window goes in as a press on the
-/// element under it: only when the element lists AXPress. An element
+/// element under it: only when the element lists `AXPress`. An element
 /// found only by its role (`press_anyway`) may ignore the press: Dia lists
-/// no AXPress on a page's elements and ignored every press, 0 of 14
+/// no `AXPress` on a page's elements and ignored every press, 0 of 14
 /// (#219). Pressing it anyway left the agent unable to tell whether it
 /// acted, and a retry could submit twice. Such a click waits in the
 /// Input Queue for the app to leave the front instead, and then goes in
@@ -316,13 +316,13 @@ pub fn press_goes_in(listed: bool) -> bool {
     listed
 }
 
-/// How act_on_element's press reaches an element.
+/// How `act_on_element`'s press reaches an element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementPress {
-    /// The element lists AXPress: press it through accessibility.
+    /// The element lists `AXPress`: press it through accessibility.
     Ax,
     /// It lists none and the app takes posted input: a posted click at its
-    /// center, as press already does when AXPress is refused.
+    /// center, as press already does when `AXPress` is refused.
     PostedClick,
     /// It lists none and the user's window of the app may have focus: wait
     /// in the Input Queue as a click at its center.
@@ -349,12 +349,12 @@ impl Center {
     /// there, by the window its panels belong to, and the element's own
     /// windows: the one the agent asked for and the one accessibility puts
     /// the element in, as a sheet of it.
-    pub fn of(on_display: bool, at_center: Option<u32>, own: &[u32]) -> Center {
+    pub fn of(on_display: bool, at_center: Option<u32>, own: &[u32]) -> Self {
         match (on_display, at_center) {
-            (false, _) => Center::OffDisplay,
-            (true, None) => Center::NoWindow,
-            (true, Some(w)) if own.contains(&w) => Center::Window,
-            (true, Some(_)) => Center::Covered,
+            (false, _) => Self::OffDisplay,
+            (true, None) => Self::NoWindow,
+            (true, Some(w)) if own.contains(&w) => Self::Window,
+            (true, Some(_)) => Self::Covered,
         }
     }
 }
@@ -408,8 +408,8 @@ pub fn click_end(delivered: bool, front_took: bool, moved: bool) -> ClickEnd {
     }
 }
 
-/// How act_on_element's press goes in. `listed`: the element lists
-/// AXPress. Dia answers AXPress with success on an element that lists
+/// How `act_on_element`'s press goes in. `listed`: the element lists
+/// `AXPress`. Dia answers `AXPress` with success on an element that lists
 /// none and does nothing, 0 of 14 (#219), so an unlisted press is a click
 /// at the element's center instead, which waits while a posted click
 /// could take the user's focus (`Front::shared`). The click, now or from
@@ -456,7 +456,7 @@ pub fn next_stop(count: usize, from: Option<usize>, forward: bool) -> Option<usi
 }
 
 /// Whether an element is a web form as Chromium shows it: a group whose
-/// subrole is AXLandmarkForm when the form has a name, else whose role
+/// subrole is `AXLandmarkForm` when the form has a name, else whose role
 /// description is "form". Chromium translates role descriptions, so in
 /// another language an unnamed form isn't recognised.
 pub fn is_form(role: &str, subrole: &str, role_description: &str) -> bool {
@@ -517,9 +517,9 @@ pub fn user_window_to_remember(focused: Option<u32>, on_agent_display: bool) -> 
 /// Whether a focus record may go to a window of an app in the background
 /// whose key window, as Accessibility names it, is `key`.
 ///
-/// The record is AppKit's "application activated" event. AppKit in the
+/// The record is `AppKit`'s "application activated" event. `AppKit` in the
 /// app takes it for its app becoming active, posts that to the app, and
-/// Electron apps report it as `did-become-active`, though WindowServer
+/// Electron apps report it as `did-become-active`, though `WindowServer`
 /// keeps the user's app in front (#273). When another window of the app
 /// is key, it moves nothing: a click or accessibility moves key status.
 /// When the target is key already, keys reach it without the record, and

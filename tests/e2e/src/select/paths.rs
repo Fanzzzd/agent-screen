@@ -1,6 +1,10 @@
 //! Source path to e2e test area mapping table.
 
-use crate::manifest::Area::{self, *};
+use crate::manifest::Area::{
+    self, AgentInput, Autonomy, Browser, Displays, Elements, InputMethod, InputQueue, Peek,
+    Performance, Phones, Recording, Release, Screenshots, Settings, Takeover, Viewer, ViewerInput,
+    WindowAccess, Windows,
+};
 
 /// Source paths and the areas they belong to, as globs from the repository
 /// root: `*` stays inside one folder, `**` crosses folders. A file takes
@@ -12,6 +16,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     // The app.
     ("apps/macos/src/main.rs", &[]),
     ("apps/macos/src/logger.rs", &[]),
+    ("apps/macos/src/num.rs", &[]),
     ("apps/macos/src/state.rs", &[Settings, Autonomy, Displays]),
     ("apps/macos/src/app_notes.rs", &[Settings, Elements]),
     ("apps/macos/src/control/app_notes.rs", &[Settings, Elements]),
@@ -44,6 +49,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/control/server/**", &[]),
     ("apps/macos/src/control/shared_app/**", &[AgentInput]),
     ("apps/macos/src/control/turn/**", &[WindowAccess, Windows]),
+    ("apps/macos/src/control/ui_bridge.rs", &[]),
     ("apps/macos/src/control/values/**", &[Elements]),
     ("apps/macos/src/mac/mod.rs", &[]),
     ("apps/macos/src/mac/activity.rs", &[Autonomy]),
@@ -236,6 +242,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/spaces.rs", &[Displays, Windows, Settings]),
     ("crates/model/src/spares.rs", &[Displays]),
     ("crates/model/src/substitute.rs", &[Elements, Browser]),
+    ("crates/model/src/sync.rs", &[]),
     ("crates/model/src/takeover_end/**", &[Takeover]),
     ("crates/model/src/tap_health.rs", &[Displays, InputQueue]),
     ("crates/model/src/tcc_reset.rs", &[Settings]),

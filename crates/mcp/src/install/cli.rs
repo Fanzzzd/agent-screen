@@ -6,6 +6,7 @@ use super::{
     skills, status, uninstall,
 };
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::path::Path;
 
 pub const USAGE: &str = "  AgentScreen mcp status [--json]
@@ -77,9 +78,8 @@ pub fn run(command: &str, args: &[String], exe: &Path, env: &Env) -> Option<Outp
         "status" => parse(args, &["--json"]).map(|a| status_output(exe, env, a.json)),
         "install" => parse(args, &["--client", "--no-skill", "--dry-run", "--json"])
             .map(|a| install_output(exe, env, a)),
-        "uninstall" => {
-            parse(args, &["--client", "--dry-run", "--json"]).map(|a| uninstall_output(exe, env, a))
-        }
+        "uninstall" => parse(args, &["--client", "--dry-run", "--json"])
+            .map(|a| uninstall_output(exe, env, &a)),
         _ => return None,
     };
     Some(result.unwrap_or_else(|e| Output {
@@ -88,16 +88,16 @@ pub fn run(command: &str, args: &[String], exe: &Path, env: &Env) -> Option<Outp
     }))
 }
 
-/// A path as JSON text. serde_json can't write a path that isn't UTF-8,
+/// A path as JSON text. `serde_json` can't write a path that isn't UTF-8,
 /// and `json!` would panic on one.
 fn lossy(path: &Path) -> Value {
     Value::String(path.to_string_lossy().into_owned())
 }
 
-fn pretty(value: Value) -> String {
+fn pretty(value: &Value) -> String {
     format!(
         "{}\n",
-        serde_json::to_string_pretty(&value).unwrap_or_default()
+        serde_json::to_string_pretty(value).unwrap_or_default()
     )
 }
 
@@ -153,7 +153,7 @@ fn status_output(exe: &Path, env: &Env, as_json: bool) -> Output {
             .map(|(who, path, copy)| json!({"for": who, "path": lossy(path), "state": skill_key(copy)}))
             .collect();
         return Output {
-            text: pretty(json!({
+            text: pretty(&json!({
                 "server": server_name(&exe_text),
                 "command": lossy(exe),
                 "args": ["mcp"],
@@ -176,23 +176,27 @@ fn status_output(exe: &Path, env: &Env, as_json: bool) -> Output {
             State::NotConnected => "not connected".to_string(),
             State::InvalidConfig(e) => format!("invalid config, left alone: {e}"),
         };
-        text.push_str(&format!(
-            "{} ({}): {state}, {}\n",
+        writeln!(
+            text,
+            "{} ({}): {state}, {}",
             s.client.name,
             s.client.id,
             s.config.display()
-        ));
+        )
+        .ok();
     }
     if !missing.is_empty() {
-        text.push_str(&format!("Not found on this Mac: {}\n", missing.join(", ")));
+        writeln!(text, "Not found on this Mac: {}", missing.join(", ")).ok();
     }
     for (who, path, copy) in &copies {
         if *copy != skills::Copy::Missing || *who == "shared" {
-            text.push_str(&format!(
-                "Skill ({who}): {}, {}\n",
+            writeln!(
+                text,
+                "Skill ({who}): {}, {}",
                 skill_key(copy),
                 path.display()
-            ));
+            )
+            .ok();
         }
     }
     Output { text, code: 0 }
@@ -241,7 +245,7 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
     };
     let report = install(exe, env, &options);
     let failed = report.outcomes.iter().any(|o| o.result.is_err())
-        || report.shared_skill.as_ref().is_some_and(|s| s.is_err());
+        || report.shared_skill.as_ref().is_some_and(Result::is_err);
     let code = i32::from(failed);
     if args.json {
         let clients: Vec<Value> = report
@@ -264,7 +268,7 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
             .collect();
         let missing: Vec<&str> = report.missing.iter().map(|c| c.id).collect();
         return Output {
-            text: pretty(json!({
+            text: pretty(&json!({
                 "dry_run": options.dry_run,
                 "server": server_name(&exe.to_string_lossy()),
                 "clients": clients,
@@ -279,10 +283,12 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
         text.push_str("Dry run: nothing is written.\n");
     }
     if report.outcomes.is_empty() {
-        text.push_str(&format!(
-            "No agent client found. For another MCP client, add a stdio server with command\n{}\nand arguments [\"mcp\"]. See docs/clients.md.\n",
+        writeln!(
+            text,
+            "No agent client found. For another MCP client, add a stdio server with command\n{}\nand arguments [\"mcp\"]. See docs/clients.md.",
             exe.display()
-        ));
+        )
+        .ok();
     }
     for o in &report.outcomes {
         let line = match &o.result {
@@ -293,22 +299,22 @@ fn install_output(exe: &Path, env: &Env, args: Args) -> Output {
             Ok(done) => done.to_string(),
             Err(error) => format!("failed: {error}"),
         };
-        text.push_str(&format!("{}: {line}\n", o.client.name));
+        writeln!(text, "{}: {line}", o.client.name).ok();
         if let Some(skill) = &o.skill {
-            text.push_str(&format!("{}\n", skill_line(o.client.name, skill)));
+            writeln!(text, "{}", skill_line(o.client.name, skill)).ok();
         }
     }
     if let Some(skill) = &report.shared_skill {
-        text.push_str(&format!("{}\n", skill_line("Shared", skill)));
+        writeln!(text, "{}", skill_line("Shared", skill)).ok();
     }
     if !report.missing.is_empty() {
         let names: Vec<&str> = report.missing.iter().map(|c| c.name).collect();
-        text.push_str(&format!("Not found on this Mac: {}\n", names.join(", ")));
+        writeln!(text, "Not found on this Mac: {}", names.join(", ")).ok();
     }
     Output { text, code }
 }
 
-fn uninstall_output(exe: &Path, env: &Env, args: Args) -> Output {
+fn uninstall_output(exe: &Path, env: &Env, args: &Args) -> Output {
     let removals = uninstall(exe, env, args.clients.as_deref(), args.dry_run);
     let code = i32::from(removals.iter().any(|r| r.result.is_err()));
     if args.json {
@@ -327,7 +333,7 @@ fn uninstall_output(exe: &Path, env: &Env, args: Args) -> Output {
             })
             .collect();
         return Output {
-            text: pretty(json!({
+            text: pretty(&json!({
                 "dry_run": args.dry_run,
                 "server": server_name(&exe.to_string_lossy()),
                 "clients": clients,
@@ -351,7 +357,7 @@ fn uninstall_output(exe: &Path, env: &Env, args: Args) -> Output {
             Ok(Removed::NotThere) => "not connected".to_string(),
             Err(error) => format!("failed: {error}"),
         };
-        text.push_str(&format!("{}: {line}\n", r.client.name));
+        writeln!(text, "{}: {line}", r.client.name).ok();
     }
     Output { text, code }
 }

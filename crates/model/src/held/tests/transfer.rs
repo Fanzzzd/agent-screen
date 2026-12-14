@@ -365,7 +365,7 @@ fn stranded_window_on_review_display_transfers_and_undoes_cleanly() {
     );
     let w = WindowTarget {
         pid: 42,
-        window_id: 469635,
+        window_id: 469_635,
     };
     let saved_home = home();
     d.claim_on(7, w, Origin::HandedOver, Some(saved_home.clone()));
@@ -421,7 +421,7 @@ fn stranded_window_on_review_display_transfers_and_undoes_cleanly() {
     {
         let sw = WindowTarget {
             pid: 42,
-            window_id: 469636 + idx as u32,
+            window_id: 469_636 + u32::try_from(idx).unwrap(),
         };
         d.claim_on(10, sw, Origin::HandedOver, Some(saved_home.clone()));
         let _ = d.end(10, EndReason::Finished);

@@ -27,12 +27,13 @@
 //! it, at the end of the line above, and the candidates show there; the
 //! script checks them against the caret the Viewer reports, not the line.
 
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, check, command, debug_pid, field_app, hid, instance, json, kill_ours, locked, now_ms,
-    our_binary, out, own_input_now, probe, run, sign_step, skip, sleep_ms, start_test_app,
-    stop_test_app, tool, wait_for_idle,
+    Control, check, command, debug_pid, e2e_main, e2e_println, field_app, hid, json, kill_ours,
+    locked, now_ms, our_binary, out, own_input_now, probe, run, sign_step, skip, sleep_ms,
+    start_test_app, stop_test_app, tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -46,52 +47,53 @@ const RETURN: u16 = 36;
 const ESCAPE: u16 = 53;
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    let source = probe(&["source"]).unwrap_or_default();
-    let pinyin = source.to_lowercase().contains("pinyin")
-        || source.starts_with("com.apple.inputmethod.SCIM");
-    if !pinyin {
-        skip(&format!(
-            "select a pinyin input method (WeType or Pinyin - Simplified) first; the input source is {source}"
-        ));
-    }
-    if locked() {
-        skip("the screen is locked, and this test types with the real keyboard");
-    }
-    run(|| {
-        let field = field_app()?;
-        // A fresh app, so its log is this run's.
-        stop_test_app();
-        let log = std::env::var("E2E_LOG")
-            .unwrap_or_else(|_| out().join("viewerwetype-app.log").display().to_string());
-        unsafe { std::env::set_var("E2E_LOG", &log) };
-        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-        let control = Control::connect()?;
-        let pointer = hid(&["where"])?;
-        let front = probe(&["frontpid"])?;
-        let mut typed = false;
-        let result = test(&control, &field, &source, &mut typed);
-        // A composition left in the Viewer, or anywhere the keys went, is
-        // cancelled, so no letter stays typed.
-        let left = control.call("debugViewer", json!({})).ok();
-        let composing = left.as_ref().is_none_or(|v| v["marked"].is_string());
-        if typed && (result.is_err() || composing) {
-            let _ = hid(&["key", &ESCAPE.to_string()]);
+    e2e_main(|| {
+        let source = probe(&["source"]).unwrap_or_default();
+        let pinyin = source.to_lowercase().contains("pinyin")
+            || source.starts_with("com.apple.inputmethod.SCIM");
+        if !pinyin {
+            skip(&format!(
+                "select a pinyin input method (WeType or Pinyin - Simplified) first; the input source is {source}"
+            ));
         }
-        let _ = control.call("debugShow", json!({ "surface": "collapse" }));
-        kill_ours(our_binary("Field"));
-        if let Some((x, y)) = pointer.split_once(' ') {
-            let _ = hid(&["warp", x, y]);
+        if locked() {
+            skip("the screen is locked, and this test types with the real keyboard");
         }
-        if probe(&["frontpid"])? != front {
-            probe(&["activate", front.trim()])?;
-        }
-        println!("     the app's log: {log}");
-        stop_test_app();
-        result
+        run(|| {
+            let field = field_app()?;
+            // A fresh app, so its log is this run's.
+            stop_test_app();
+            let log = std::env::var("E2E_LOG")
+                .unwrap_or_else(|_| out().join("viewerwetype-app.log").display().to_string());
+            // SAFETY: the script is still single-threaded here: no thread that reads the environment has started yet.
+            unsafe { std::env::set_var("E2E_LOG", &log) };
+            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            let control = Control::connect()?;
+            let pointer = hid(&["where"])?;
+            let front = probe(&["frontpid"])?;
+            let mut typed = false;
+            let result = test(&control, &field, &source, &mut typed);
+            // A composition left in the Viewer, or anywhere the keys went, is
+            // cancelled, so no letter stays typed.
+            let left = control.call("debugViewer", json!({})).ok();
+            let composing = left.as_ref().is_none_or(|v| v["marked"].is_string());
+            if typed && (result.is_err() || composing) {
+                hid(&["key", &ESCAPE.to_string()]).ok();
+            }
+            control
+                .call("debugShow", json!({ "surface": "collapse" }))
+                .ok();
+            kill_ours(our_binary("Field"));
+            if let Some((x, y)) = pointer.split_once(' ') {
+                hid(&["warp", x, y]).ok();
+            }
+            if probe(&["frontpid"])? != front {
+                probe(&["activate", front.trim()])?;
+            }
+            e2e_println!("     the app's log: {log}");
+            stop_test_app();
+            result
+        })
     })
 }
 
@@ -141,14 +143,14 @@ struct Typed {
     tap: bool,
 }
 
-fn parse(file: &std::path::Path) -> Typed {
+fn parse(file: &Path) -> Typed {
     let mut typed = Typed::default();
     let (mut letters, mut picking) = (false, false);
     for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let t = v["t"].as_u64().unwrap_or(0) as u128;
+        let t = u128::from(v["t"].as_u64().unwrap_or(0));
         if v["tap"].as_bool() == Some(true) {
             typed.tap = true;
         }
@@ -188,65 +190,48 @@ fn parse(file: &std::path::Path) -> Typed {
     typed
 }
 
-fn test(control: &Control, field: &std::path::Path, source: &str, typed: &mut bool) -> Result<()> {
-    let saved = out().join("viewerwetype-field.txt");
-    let _ = std::fs::remove_file(&saved);
-    kill_ours(our_binary("Field"));
-    let (width, height) = (900.0, 600.0);
-    let display = control.call(
-        "createDisplay",
-        json!({ "sessionKey": KEY, "title": "Viewer WeType", "width": width, "height": height }),
-    )?;
-    let id = display["displayId"].as_u64().context("display id")?;
-    control.call(
-        "launchApp",
-        json!({ "sessionKey": KEY, "displayId": id, "app": field.to_str().unwrap(),
-                "environment": { "FIELD_OUT": saved.to_str().unwrap() } }),
-    )?;
-    sleep_ms(800);
-    let windows = control.call("listWindows", json!({ "sessionKey": KEY, "displayId": id }))?;
-    let window = windows["windows"]
-        .as_array()
-        .and_then(|w| w.iter().find(|w| w["title"] == "Field"))
-        .context(format!("no Field window: {windows}"))?;
-    let number = |name: &str| window[name].as_f64().unwrap_or(0.0);
-    let agent_display: Vec<f64> = probe(&["bounds", &id.to_string()])?
-        .split_whitespace()
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    let agent_display: [f64; 4] = agent_display
-        .try_into()
-        .ok()
-        .context("the display's bounds")?;
-    control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
-    sleep_ms(1200);
-    let viewer = || control.call("debugViewer", json!({})).unwrap_or_default();
-    let shown = viewer();
-    let frame = rect(&shown["frame"]).context("no Viewer frame")?;
-    let image = rect(&shown["image"]).context("no Viewer image")?;
-    // Field's text view fills its content, 300 points high under the title
-    // bar: a point 100 points down it, in the Viewer's picture on the
-    // user's screen.
-    let content_top = number("y") + number("height") - 300.0;
-    let at = (
-        image[0] + (number("x") + number("width") / 2.0) / width * image[2],
-        image[1] + (content_top + 100.0) / height * image[3],
-    );
-    // Field's line: its text, and the text its own text view has marked.
-    let read = || {
-        let line = std::fs::read_to_string(&saved).unwrap_or_default();
+fn viewer(control: &Control) -> Value {
+    control.call("debugViewer", json!({})).unwrap_or_default()
+}
+
+struct Bench<'a> {
+    control: &'a Control,
+    saved: PathBuf,
+    at: (f64, f64),
+    imetype: PathBuf,
+    agent_display: [f64; 4],
+    frame: [f64; 4],
+    source: &'a str,
+}
+
+impl Bench<'_> {
+    fn viewer(&self) -> Value {
+        viewer(self.control)
+    }
+
+    fn read(&self) -> (String, String) {
+        let line = std::fs::read_to_string(&self.saved).unwrap_or_default();
         let mut parts = line.split('\t').map(str::to_string);
         (
             parts.next().unwrap_or_default(),
             parts.next().unwrap_or_default().trim().to_string(),
         )
-    };
-    let imetype = tool("imetype")?;
-    sign_step("typing with your keyboard / 正在使用你的键盘，请勿操作");
-    if !wait_for_idle() {
-        bail!("the screen is locked");
     }
-    let cases = [
+}
+
+struct Run {
+    before: Value,
+    after: Value,
+    routes_before: usize,
+    text_before: String,
+    text: String,
+    held: Vec<(u128, String, String)>,
+    caret: Option<[f64; 4]>,
+    typed: Typed,
+}
+
+fn cases() -> [Case; 4] {
+    [
         Case {
             name: "1 after a click",
             click: true,
@@ -271,296 +256,402 @@ fn test(control: &Control, field: &std::path::Path, source: &str, typed: &mut bo
             after_return: true,
             pick: ONE,
         },
-    ];
-    for (index, case) in cases.iter().enumerate() {
-        let name = case.name;
-        if case.click {
-            hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
-            // The click's focus lookup, so the letters go straight on.
-            for _ in 0..15 {
-                if viewer()["secrecy"] == "open" {
-                    break;
-                }
-                sleep_ms(100);
+    ]
+}
+
+fn prepare_case(b: &Bench, case: &Case) -> Result<(Value, usize, String)> {
+    let name = case.name;
+    if case.click {
+        hid(&["click", &b.at.0.to_string(), &b.at.1.to_string()])?;
+        // The click's focus lookup, so the letters go straight on.
+        for _ in 0..15 {
+            if b.viewer()["secrecy"] == "open" {
+                break;
             }
+            sleep_ms(100);
         }
-        let before = viewer();
-        // Never type unless the keyboard is the test app's: the keys would
-        // go to the user's own window.
-        let front = probe(&["frontpid"])?;
-        if debug_pid().map(|pid| pid.to_string()) != Some(front.clone()) {
-            check(
-                &format!("{name}: the test app has the keyboard"),
-                false,
-                format!("the front app is {front}"),
-            );
-            bail!("the test app is not in front; nothing typed");
-        }
+    }
+    let before = b.viewer();
+    // Never type unless the keyboard is the test app's: the keys would
+    // go to the user's own window.
+    let front = probe(&["frontpid"])?;
+    if debug_pid().map(|pid| pid.to_string()) != Some(front.clone()) {
         check(
-            &format!("{name}: the Viewer is the key window"),
-            before["key"] == true,
-            format!("key {}", before["key"]),
+            &format!("{name}: the test app has the keyboard"),
+            false,
+            format!("the front app is {front}"),
         );
-        check(
-            &format!("{name}: the Viewer's input context is the current one"),
-            before["inputContext"] == true,
-            format!("inputContext {}", before["inputContext"]),
-        );
-        // The user may have switched since the script began.
-        if before["source"] != "inputMethod" {
-            bail!(
-                "{name}: the input source is now a keyboard layout ({}); nothing typed",
-                probe(&["source"]).unwrap_or_default()
-            );
-        }
-        let routes_before = before["routes"].as_array().map_or(0, Vec::len);
-        let (text_before, _) = {
-            sleep_ms(150);
-            read()
-        };
-        let mut steps: Vec<String> = Vec::new();
-        if case.after_return {
-            steps.extend([format!("k:{RETURN}"), "w:30".into()]);
-        }
-        steps.push("m:letters".into());
-        for code in LETTERS {
-            steps.extend([format!("k:{code}"), "w:90".into()]);
-        }
-        steps.extend([
-            "w:400".into(),
-            "m:pick".into(),
-            format!("k:{}", case.pick),
-            "w:400".into(),
-        ]);
-        let events = out().join(format!("viewerwetype-{index}.jsonl"));
-        *typed = true;
-        let mut child = command(&imetype)
-            .arg(&events)
-            .args(&steps)
-            .stdout(Stdio::null())
-            .spawn()?;
-        // Field meanwhile: every text it held, and any text it marked. And
-        // the caret the Viewer gives the input method, once it composes.
-        let mut held: Vec<(u128, String, String)> = Vec::new();
-        let mut caret = None;
-        let status = loop {
-            own_input_now();
-            let now = read();
-            if held
-                .last()
-                .is_none_or(|(_, t, m)| (t, m) != (&now.0, &now.1))
-            {
-                held.push((now_ms(), now.0, now.1));
-            }
-            if caret.is_none() {
-                let now = viewer();
-                if now["marked"].is_string() {
-                    caret = rect(&now["caret"]);
-                }
-            }
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            sleep_ms(40);
-        };
-        own_input_now();
-        sleep_ms(400);
-        let (text, _) = read();
-        let after = viewer();
-        let typed = parse(&events);
-        if let Some(why) = &typed.abort {
-            bail!("{name}: stopped, {why}; Escape pressed");
-        }
-        check(
-            &format!("{name}: the keys were typed"),
-            status.success(),
-            format!("imetype {status}"),
-        );
-        let routes: Vec<(u64, String)> = after["routes"]
-            .as_array()
-            .map(|r| {
-                r.iter()
-                    .skip(routes_before)
-                    .map(|r| {
-                        (
-                            r[0].as_u64().unwrap_or(0),
-                            r[1].as_str().unwrap_or_default().to_string(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        println!("     {name}: routes {routes:?}");
-        let keys = LETTERS.len() + 1 + usize::from(case.after_return);
-        check(
-            &format!("{name}: every key reached the Viewer"),
-            routes.len() == keys,
-            format!("{} of {keys}: {routes:?}", routes.len()),
-        );
-        let letters: Vec<_> = routes
-            .iter()
-            .filter(|(code, _)| LETTERS.contains(&(*code as u16)))
-            .collect();
-        check(
-            &format!("{name}: every letter went to the input method, none to Field as a key"),
-            letters.len() == LETTERS.len()
-                && letters.iter().all(|(_, route)| route == "inputMethod"),
-            format!("{letters:?}"),
-        );
-        // Through the current context, the input method gave every letter
-        // back to type as it is: WeType does that in its English mode.
-        if before["inputContext"] == true
-            && !letters.is_empty()
-            && letters.iter().all(|(_, route)| route == "raw")
-        {
-            println!(
-                "     {name}: the input method passed every letter through, as in its English mode (Shift switches it)"
-            );
-        }
-        let picked = routes
-            .iter()
-            .rev()
-            .find(|(code, _)| *code == u64::from(case.pick));
-        check(
-            &format!("{name}: the pick sent the input method's text"),
-            picked.is_some_and(|(_, route)| route == "text"),
-            format!("{picked:?}"),
-        );
-        let prefix = if case.after_return {
-            format!("{text_before}\n")
-        } else {
-            text_before.clone()
-        };
-        let got = text.strip_prefix(&prefix).map(str::to_string);
-        println!("     {name}: Field {text_before:?} → {text:?}");
-        let chinese =
-            |t: &str| !t.is_empty() && t.chars().all(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
-        check(
-            &format!("{name}: Field got the candidate's Chinese text, and no letter"),
-            got.as_deref().is_some_and(chinese),
-            format!("{text_before:?} → {text:?}"),
-        );
-        let stray: Vec<_> = held
-            .iter()
-            .filter(|(_, t, m)| {
-                !m.is_empty()
-                    || t.strip_prefix(&text_before)
-                        .is_none_or(|t| t.chars().any(|c| c.is_ascii_alphanumeric()))
-            })
-            .map(|(_, t, m)| format!("{t:?} marked {m:?}"))
-            .collect();
-        check(
-            &format!("{name}: Field never held a letter nor composed by itself"),
-            stray.is_empty(),
-            stray.join(", "),
-        );
-        check(
-            &format!("{name}: no composition was dropped for a password field"),
-            after["secureFound"] == before["secureFound"],
-            format!("{} → {}", before["secureFound"], after["secureFound"]),
-        );
-        check(
-            &format!("{name}: the composition ended"),
-            after["marked"].is_null(),
-            format!("marked {}", after["marked"]),
-        );
-        // The candidate window: a window of the input method that was not
-        // up before the first letter, which leaves out its mode badge or
-        // toolbar. From 250 ms after the first letter, by when the input
-        // method has drawn it, to the pick.
-        let standing: Vec<u64> = typed
-            .listings
-            .iter()
-            .filter(|(t, _)| *t < typed.first_key)
-            .flat_map(|(_, shown)| shown.iter().map(|(id, _)| *id))
-            .collect();
-        let candidates = |shown: &[Shown]| -> Vec<[f64; 4]> {
-            shown
-                .iter()
-                .filter(|(id, frame)| {
-                    !standing.contains(id) && frame[2] >= 40.0 && frame[3] >= 20.0
-                })
-                .map(|(_, frame)| *frame)
-                .collect()
-        };
-        let composing: Vec<Vec<[f64; 4]>> = typed
-            .listings
-            .iter()
-            .filter(|(t, _)| *t >= typed.first_key + 250 && *t < typed.pick)
-            .map(|(_, shown)| candidates(shown))
-            .collect();
-        let up: Vec<[f64; 4]> = composing.iter().flatten().copied().collect();
-        let gone = composing.iter().filter(|shown| shown.is_empty()).count();
-        let span = |i: usize| {
-            let values = up.iter().map(|r| r[i]);
-            values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min)
-        };
-        let moved = if up.is_empty() {
-            (0.0, 0.0)
-        } else {
-            (span(0), span(1))
-        };
-        println!(
-            "     {name}: candidates up in {} of {} listings, first at {:?}, moved {:.0} x {:.0} pt{}",
-            composing.len() - gone,
-            composing.len(),
-            up.first(),
-            moved.0,
-            moved.1,
-            if typed.tap {
-                ""
-            } else {
-                "; imetype could not watch for your input"
-            },
-        );
-        // Apple's Pinyin draws its candidates in another process: nothing
-        // to watch then.
-        if up.is_empty() && !source.contains("wetype") {
-            println!("     {name}: no candidate window of {source} seen; its place is not checked");
-            continue;
-        }
-        check(
-            &format!("{name}: the candidates stayed up while the letters were typed"),
-            !up.is_empty() && gone <= 1,
-            format!("gone in {gone} of {} listings", composing.len()),
-        );
-        let on_display: Vec<[f64; 4]> = typed
-            .listings
-            .iter()
-            .flat_map(|(_, shown)| candidates(shown))
-            .filter(|r| intersects(*r, agent_display))
-            .collect();
-        check(
-            &format!("{name}: the candidates never showed on the Agent Display"),
-            on_display.is_empty(),
-            format!("{:?} on {agent_display:?}", on_display.first()),
-        );
-        // The caret the Viewer gave the input method, on the user's screen.
-        let caret = caret
-            .or_else(|| rect(&before["caret"]))
-            .map(|c| [frame[0] + c[0], frame[1] + c[1], c[2], c[3]]);
-        let far = up
-            .iter()
-            .map(|r| caret.map_or(f64::MAX, |c| gap(*r, c)))
-            .fold(0.0, f64::max);
-        check(
-            &format!("{name}: the candidates sat at the target's caret in the Viewer"),
-            !up.is_empty() && far <= 80.0,
-            format!(
-                "{far:.0} pt from the caret {caret:?}, candidates {:?}",
-                up.first()
-            ),
-        );
-        check(
-            &format!("{name}: the candidates did not jump"),
-            !up.is_empty() && moved.0 <= 12.0 && moved.1 <= 12.0,
-            format!("moved {:.0} x {:.0} pt", moved.0, moved.1),
+        bail!("the test app is not in front; nothing typed");
+    }
+    check(
+        &format!("{name}: the Viewer is the key window"),
+        before["key"] == true,
+        format!("key {}", before["key"]),
+    );
+    check(
+        &format!("{name}: the Viewer's input context is the current one"),
+        before["inputContext"] == true,
+        format!("inputContext {}", before["inputContext"]),
+    );
+    // The user may have switched since the script began.
+    if before["source"] != "inputMethod" {
+        bail!(
+            "{name}: the input source is now a keyboard layout ({}); nothing typed",
+            probe(&["source"]).unwrap_or_default()
         );
     }
-    let last = viewer();
-    println!(
+    let routes_before = before["routes"].as_array().map_or(0, Vec::len);
+    let (text_before, _) = {
+        sleep_ms(150);
+        b.read()
+    };
+    Ok((before, routes_before, text_before))
+}
+
+fn type_case(
+    b: &Bench,
+    index: usize,
+    case: &Case,
+    prepared: (Value, usize, String),
+    any_typed: &mut bool,
+) -> Result<Run> {
+    let name = case.name;
+    let (before, routes_before, text_before) = prepared;
+    let mut steps: Vec<String> = Vec::new();
+    if case.after_return {
+        steps.extend([format!("k:{RETURN}"), "w:30".into()]);
+    }
+    steps.push("m:letters".into());
+    for code in LETTERS {
+        steps.extend([format!("k:{code}"), "w:90".into()]);
+    }
+    steps.extend([
+        "w:400".into(),
+        "m:pick".into(),
+        format!("k:{}", case.pick),
+        "w:400".into(),
+    ]);
+    let events = out().join(format!("viewerwetype-{index}.jsonl"));
+    *any_typed = true;
+    let mut child = command(&b.imetype)
+        .arg(&events)
+        .args(&steps)
+        .stdout(Stdio::null())
+        .spawn()?;
+    // Field meanwhile: every text it held, and any text it marked. And
+    // the caret the Viewer gives the input method, once it composes.
+    let mut held: Vec<(u128, String, String)> = Vec::new();
+    let mut caret = None;
+    let status = loop {
+        own_input_now();
+        let now = b.read();
+        if held
+            .last()
+            .is_none_or(|(_, t, m)| (t, m) != (&now.0, &now.1))
+        {
+            held.push((now_ms(), now.0, now.1));
+        }
+        if caret.is_none() {
+            let now = b.viewer();
+            if now["marked"].is_string() {
+                caret = rect(&now["caret"]);
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        sleep_ms(40);
+    };
+    own_input_now();
+    sleep_ms(400);
+    let (text, _) = b.read();
+    let after = b.viewer();
+    let typed = parse(&events);
+    if let Some(why) = &typed.abort {
+        bail!("{name}: stopped, {why}; Escape pressed");
+    }
+    check(
+        &format!("{name}: the keys were typed"),
+        status.success(),
+        format!("imetype {status}"),
+    );
+    Ok(Run {
+        before,
+        after,
+        routes_before,
+        text_before,
+        text,
+        held,
+        caret,
+        typed,
+    })
+}
+
+fn check_routes(case: &Case, run: &Run) {
+    let name = case.name;
+    let (before, after, routes_before) = (&run.before, &run.after, run.routes_before);
+    let routes: Vec<(u64, String)> = after["routes"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .skip(routes_before)
+                .map(|r| {
+                    (
+                        r[0].as_u64().unwrap_or(0),
+                        r[1].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    e2e_println!("     {name}: routes {routes:?}");
+    let keys = LETTERS.len() + 1 + usize::from(case.after_return);
+    check(
+        &format!("{name}: every key reached the Viewer"),
+        routes.len() == keys,
+        format!("{} of {keys}: {routes:?}", routes.len()),
+    );
+    let letters: Vec<_> = routes
+        .iter()
+        .filter(|(code, _)| u16::try_from(*code).is_ok_and(|code| LETTERS.contains(&code)))
+        .collect();
+    check(
+        &format!("{name}: every letter went to the input method, none to Field as a key"),
+        letters.len() == LETTERS.len() && letters.iter().all(|(_, route)| route == "inputMethod"),
+        format!("{letters:?}"),
+    );
+    // Through the current context, the input method gave every letter
+    // back to type as it is: WeType does that in its English mode.
+    if before["inputContext"] == true
+        && !letters.is_empty()
+        && letters.iter().all(|(_, route)| route == "raw")
+    {
+        e2e_println!(
+            "     {name}: the input method passed every letter through, as in its English mode (Shift switches it)"
+        );
+    }
+    let picked = routes
+        .iter()
+        .rev()
+        .find(|(code, _)| *code == u64::from(case.pick));
+    check(
+        &format!("{name}: the pick sent the input method's text"),
+        picked.is_some_and(|(_, route)| route == "text"),
+        format!("{picked:?}"),
+    );
+}
+
+fn check_field_text(case: &Case, run: &Run) {
+    let name = case.name;
+    let (before, after) = (&run.before, &run.after);
+    let (text_before, text) = (run.text_before.as_str(), run.text.as_str());
+    let held = &run.held;
+    let prefix = if case.after_return {
+        format!("{text_before}\n")
+    } else {
+        text_before.to_string()
+    };
+    let got = text.strip_prefix(&prefix).map(str::to_string);
+    e2e_println!("     {name}: Field {text_before:?} → {text:?}");
+    let chinese =
+        |t: &str| !t.is_empty() && t.chars().all(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
+    check(
+        &format!("{name}: Field got the candidate's Chinese text, and no letter"),
+        got.as_deref().is_some_and(chinese),
+        format!("{text_before:?} → {text:?}"),
+    );
+    let stray: Vec<_> = held
+        .iter()
+        .filter(|(_, t, m)| {
+            !m.is_empty()
+                || t.strip_prefix(text_before)
+                    .is_none_or(|t| t.chars().any(|c| c.is_ascii_alphanumeric()))
+        })
+        .map(|(_, t, m)| format!("{t:?} marked {m:?}"))
+        .collect();
+    check(
+        &format!("{name}: Field never held a letter nor composed by itself"),
+        stray.is_empty(),
+        stray.join(", "),
+    );
+    check(
+        &format!("{name}: no composition was dropped for a password field"),
+        after["secureFound"] == before["secureFound"],
+        format!("{} → {}", before["secureFound"], after["secureFound"]),
+    );
+    check(
+        &format!("{name}: the composition ended"),
+        after["marked"].is_null(),
+        format!("marked {}", after["marked"]),
+    );
+}
+
+fn check_candidates(b: &Bench, case: &Case, run: &Run) {
+    let name = case.name;
+    let (before, typed, caret) = (&run.before, &run.typed, run.caret);
+    // The candidate window: a window of the input method that was not
+    // up before the first letter, which leaves out its mode badge or
+    // toolbar. From 250 ms after the first letter, by when the input
+    // method has drawn it, to the pick.
+    let standing: Vec<u64> = typed
+        .listings
+        .iter()
+        .filter(|(t, _)| *t < typed.first_key)
+        .flat_map(|(_, shown)| shown.iter().map(|(id, _)| *id))
+        .collect();
+    let candidates = |shown: &[Shown]| -> Vec<[f64; 4]> {
+        shown
+            .iter()
+            .filter(|(id, frame)| !standing.contains(id) && frame[2] >= 40.0 && frame[3] >= 20.0)
+            .map(|(_, frame)| *frame)
+            .collect()
+    };
+    let composing: Vec<Vec<[f64; 4]>> = typed
+        .listings
+        .iter()
+        .filter(|(t, _)| *t >= typed.first_key + 250 && *t < typed.pick)
+        .map(|(_, shown)| candidates(shown))
+        .collect();
+    let up: Vec<[f64; 4]> = composing.iter().flatten().copied().collect();
+    let gone = composing.iter().filter(|shown| shown.is_empty()).count();
+    let span = |i: usize| {
+        let values = up.iter().map(|r| r[i]);
+        values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min)
+    };
+    let moved = if up.is_empty() {
+        (0.0, 0.0)
+    } else {
+        (span(0), span(1))
+    };
+    e2e_println!(
+        "     {name}: candidates up in {} of {} listings, first at {:?}, moved {:.0} x {:.0} pt{}",
+        composing.len() - gone,
+        composing.len(),
+        up.first(),
+        moved.0,
+        moved.1,
+        if typed.tap {
+            ""
+        } else {
+            "; imetype could not watch for your input"
+        },
+    );
+    // Apple's Pinyin draws its candidates in another process: nothing
+    // to watch then.
+    if up.is_empty() && !b.source.contains("wetype") {
+        e2e_println!(
+            "     {name}: no candidate window of {} seen; its place is not checked",
+            b.source
+        );
+        return;
+    }
+    check(
+        &format!("{name}: the candidates stayed up while the letters were typed"),
+        !up.is_empty() && gone <= 1,
+        format!("gone in {gone} of {} listings", composing.len()),
+    );
+    let on_display: Vec<[f64; 4]> = typed
+        .listings
+        .iter()
+        .flat_map(|(_, shown)| candidates(shown))
+        .filter(|r| intersects(*r, b.agent_display))
+        .collect();
+    check(
+        &format!("{name}: the candidates never showed on the Agent Display"),
+        on_display.is_empty(),
+        format!("{:?} on {:?}", on_display.first(), b.agent_display),
+    );
+    // The caret the Viewer gave the input method, on the user's screen.
+    let caret = caret
+        .or_else(|| rect(&before["caret"]))
+        .map(|c| [b.frame[0] + c[0], b.frame[1] + c[1], c[2], c[3]]);
+    let far = up
+        .iter()
+        .map(|r| caret.map_or(f64::MAX, |c| gap(*r, c)))
+        .fold(0.0, f64::max);
+    check(
+        &format!("{name}: the candidates sat at the target's caret in the Viewer"),
+        !up.is_empty() && far <= 80.0,
+        format!(
+            "{far:.0} pt from the caret {caret:?}, candidates {:?}",
+            up.first()
+        ),
+    );
+    check(
+        &format!("{name}: the candidates did not jump"),
+        !up.is_empty() && moved.0 <= 12.0 && moved.1 <= 12.0,
+        format!("moved {:.0} x {:.0} pt", moved.0, moved.1),
+    );
+}
+
+fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> Result<()> {
+    let saved = out().join("viewerwetype-field.txt");
+    std::fs::remove_file(&saved).ok();
+    kill_ours(our_binary("Field"));
+    let (width, height) = (900.0, 600.0);
+    let display = control.call(
+        "createDisplay",
+        json!({ "sessionKey": KEY, "title": "Viewer WeType", "width": width, "height": height }),
+    )?;
+    let id = display["displayId"].as_u64().context("display id")?;
+    control.call(
+        "launchApp",
+        json!({ "sessionKey": KEY, "displayId": id, "app": &field.to_string_lossy(),
+                "environment": { "FIELD_OUT": &saved.to_string_lossy() } }),
+    )?;
+    sleep_ms(800);
+    let windows = control.call("listWindows", json!({ "sessionKey": KEY, "displayId": id }))?;
+    let window = windows["windows"]
+        .as_array()
+        .and_then(|w| w.iter().find(|w| w["title"] == "Field"))
+        .context(format!("no Field window: {windows}"))?;
+    let number = |name: &str| window[name].as_f64().unwrap_or(0.0);
+    let agent_display: Vec<f64> = probe(&["bounds", &id.to_string()])?
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let agent_display: [f64; 4] = agent_display
+        .try_into()
+        .ok()
+        .context("the display's bounds")?;
+    control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
+    sleep_ms(1200);
+    let shown = viewer(control);
+    let frame = rect(&shown["frame"]).context("no Viewer frame")?;
+    let image = rect(&shown["image"]).context("no Viewer image")?;
+    // Field's text view fills its content, 300 points high under the title
+    // bar: a point 100 points down it, in the Viewer's picture on the
+    // user's screen.
+    let content_top = number("y") + number("height") - 300.0;
+    let at = (
+        image[0] + (number("x") + number("width") / 2.0) / width * image[2],
+        image[1] + (content_top + 100.0) / height * image[3],
+    );
+    let bench = Bench {
+        control,
+        saved,
+        at,
+        imetype: tool("imetype")?,
+        agent_display,
+        frame,
+        source,
+    };
+    sign_step("typing with your keyboard / 正在使用你的键盘，请勿操作");
+    if !wait_for_idle() {
+        bail!("the screen is locked");
+    }
+    for (index, case) in cases().iter().enumerate() {
+        let prepared = prepare_case(&bench, case)?;
+        let run = type_case(&bench, index, case, prepared, any_typed)?;
+        check_routes(case, &run);
+        check_field_text(case, &run);
+        check_candidates(&bench, case, &run);
+    }
+    let last = bench.viewer();
+    e2e_println!(
         "     held keys waited {} ms; lookups took {} ms",
-        last["heldMs"], last["lookupMs"]
+        last["heldMs"],
+        last["lookupMs"]
     );
     control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))?;
     Ok(())

@@ -11,17 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, instance, json, kill_ours, our_binary, out, pid_of, probe, run, sh, sleep_ms,
-    start_test_app, stop_test_app, tool, try_osa,
+    Control, check, e2e_println, json, kill_ours, our_binary, out, pid_of, probe, run_e2e, sh,
+    sleep_ms, start_test_app, stop_test_app, tool, try_osa,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         let app = ask_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test(&app, "Don't Save").and_then(|()| test(&app, "Cancel"));
@@ -31,7 +27,6 @@ fn main() -> ExitCode {
     })
 }
 
-/// tools/asksave.swift as an app, so launch_app takes it.
 fn ask_app() -> Result<PathBuf> {
     let app = out().join("AskSave.app");
     let macos = app.join("Contents/MacOS");
@@ -49,7 +44,12 @@ fn ask_app() -> Result<PathBuf> {
     )?;
     sh(
         "/usr/bin/codesign",
-        &["--force", "--sign", "-", app.to_str().unwrap()],
+        &[
+            "--force",
+            "--sign",
+            "-",
+            app.to_str().expect("e2e paths are valid UTF-8"),
+        ],
     )?;
     Ok(app)
 }
@@ -69,11 +69,11 @@ fn display_gone(id: u64, from: usize) -> bool {
 }
 
 fn test(app: &Path, answer: &str) -> Result<()> {
-    println!("-- answering {answer}");
+    e2e_println!("-- answering {answer}");
     let control = Control::connect()?;
     let key = format!("asksave-{}", answer.len());
     let said = out().join("asksave.txt");
-    let _ = std::fs::remove_file(&said);
+    std::fs::remove_file(&said).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": key, "title": "AskSave", "width": 1200, "height": 760 }),
@@ -81,13 +81,14 @@ fn test(app: &Path, answer: &str) -> Result<()> {
     let id = display["displayId"].as_u64().context("display id")?;
     control.call(
         "launchApp",
-        json!({ "sessionKey": key, "displayId": id, "app": app.to_str().unwrap(),
-                "environment": { "ASK_OUT": said.to_str().unwrap() } }),
+        json!({ "sessionKey": key, "displayId": id, "app": app.to_str().expect("e2e paths are valid UTF-8"),
+                "environment": { "ASK_OUT": said.to_str().expect("e2e paths are valid UTF-8") } }),
     )?;
     sleep_ms(1000);
     let pid = pid_of(&our_binary("AskSave").to_string_lossy()).context("AskSave running")?;
     let from = std::fs::metadata(log_path())
-        .map(|m| m.len() as usize)
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
         .unwrap_or(0);
     // The user closes the display, keeping the plan: the agent's window closes.
     control.call(
@@ -140,10 +141,12 @@ fn test(app: &Path, answer: &str) -> Result<()> {
         );
         kill_ours(our_binary("AskSave"));
         sleep_ms(1000);
-        let _ = control.call(
-            "debugShow",
-            json!({ "surface": "dismiss-confirm", "displayId": id }),
-        );
+        control
+            .call(
+                "debugShow",
+                json!({ "surface": "dismiss-confirm", "displayId": id }),
+            )
+            .ok();
         sleep_ms(1500);
     } else {
         check(

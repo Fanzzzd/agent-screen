@@ -48,6 +48,6 @@ pub fn run_v1() -> anyhow::Result<()> {
         tokio::io::stdout(),
         host::Client::this_process(),
         AppLink::Socket,
-        Default::default(),
+        std::sync::Arc::default(),
     ))
 }

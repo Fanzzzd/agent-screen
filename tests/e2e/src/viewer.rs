@@ -125,8 +125,8 @@ pub fn cut_stage(
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr));
     }
-    let _ = std::fs::remove_file(video);
-    let _ = std::fs::remove_file(video.with_extension("timeline.jsonl"));
+    std::fs::remove_file(video).ok();
+    std::fs::remove_file(video.with_extension("timeline.jsonl")).ok();
     Ok(())
 }
 
@@ -182,15 +182,15 @@ pub fn type_in_viewer(control: &Control, text: &str, gap_ms: u64) -> Result<()> 
     Ok(())
 }
 
-fn support() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+fn support() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join("Library/Application Support/Agent Screen")
 }
 
 /// For recordings: the user's chosen agent display wallpaper, if any,
 /// moved aside, and `picture` put in its place, as the app's wallpaper
 /// setting keeps it. Give the result to `put_back_wallpaper`.
-pub fn wear_wallpaper(picture: &Path) -> Option<(std::path::PathBuf, Vec<u8>)> {
+pub fn wear_wallpaper(picture: &Path) -> Option<(PathBuf, Vec<u8>)> {
     let saved = std::fs::read_dir(support()).ok().and_then(|entries| {
         entries.flatten().map(|e| e.path()).find(|p| {
             p.file_name()
@@ -203,13 +203,13 @@ pub fn wear_wallpaper(picture: &Path) -> Option<(std::path::PathBuf, Vec<u8>)> {
         std::fs::remove_file(&path).ok()?;
         Some((path, bytes))
     });
-    let _ = std::fs::copy(picture, support().join("wallpaper-recording.png"));
+    std::fs::copy(picture, support().join("wallpaper-recording.png")).ok();
     saved
 }
 
-pub fn put_back_wallpaper(saved: Option<(std::path::PathBuf, Vec<u8>)>) {
-    let _ = std::fs::remove_file(support().join("wallpaper-recording.png"));
+pub fn put_back_wallpaper(saved: Option<(PathBuf, Vec<u8>)>) {
+    std::fs::remove_file(support().join("wallpaper-recording.png")).ok();
     if let Some((path, bytes)) = saved {
-        let _ = std::fs::write(path, bytes);
+        std::fs::write(path, bytes).ok();
     }
 }

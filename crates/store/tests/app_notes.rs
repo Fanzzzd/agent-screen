@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("as-app-notes-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).expect("the scratch folder is created under the temp dir");
     dir
 }
 
@@ -55,5 +55,5 @@ fn app_notes_round_trip_unsealed_per_instance() {
 
     // Another instance, as the e2e one, has its own.
     assert_eq!(Store::open(&dir, Some("e2e")).get::<AppNotes>(), None);
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }

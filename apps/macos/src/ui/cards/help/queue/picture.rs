@@ -4,6 +4,7 @@ use super::view::{Item, QueueView, Step};
 use crate::core::Core;
 use crate::i18n::t;
 use crate::model::DisplayId;
+use crate::num::to_f32;
 use crate::ui::cards::help::picture;
 use crate::ui::kit::{Tone, card_button, tabular};
 use crate::ui::peek;
@@ -164,9 +165,9 @@ pub(super) fn queue_picture(
             if area.width <= 0. || area.height <= 0. {
                 return None;
             }
-            let sx = fit.0 / area.width as f32;
-            let sy = fit.1 / area.height as f32;
-            let at = |p: (f64, f64)| ((p.0 - area.x) as f32 * sx, (p.1 - area.y) as f32 * sy);
+            let sx = fit.0 / to_f32(area.width);
+            let sy = fit.1 / to_f32(area.height);
+            let at = |p: (f64, f64)| (to_f32(p.0 - area.x) * sx, to_f32(p.1 - area.y) * sy);
             Some(Mark {
                 from: at(from),
                 to: to.map(at),
@@ -240,8 +241,11 @@ pub(super) fn queue_picture(
                 .child(
                     canvas(
                         |_, _, _| {},
-                        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut gpui::App| {
-                            paint_marks(bounds, &marks, &colors, window)
+                        move |bounds: Bounds<Pixels>,
+                              (),
+                              window: &mut Window,
+                              _: &mut gpui::App| {
+                            paint_marks(bounds, &marks, &colors, window);
                         },
                     )
                     .absolute()
@@ -259,9 +263,9 @@ fn paint_marks(bounds: Bounds<Pixels>, marks: &[Mark], colors: &[gpui::Hsla], wi
     let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
     let p = |(x, y): (f32, f32)| point(px(ox + x), px(oy + y));
     let circle = |c: (f32, f32), r: f32| -> Vec<gpui::Point<Pixels>> {
-        (0..32)
+        (0..32_u8)
             .map(|i| {
-                let a = i as f32 / 32. * std::f32::consts::TAU;
+                let a = f32::from(i) / 32. * std::f32::consts::TAU;
                 p((c.0 + r * a.cos(), c.1 + r * a.sin()))
             })
             .collect()

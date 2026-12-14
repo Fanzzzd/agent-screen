@@ -92,7 +92,11 @@ impl InputQueue {
                 self.ran
                     .last()
                     .map(|(_, display, _)| *display)
-                    .filter(|id| displays.get(*id).is_some_and(|d| d.is_live()))
+                    .filter(|id| {
+                        displays
+                            .get(*id)
+                            .is_some_and(crate::model::Display::is_live)
+                    })
             })
             .or_else(|| displays.list.iter().find(|d| d.is_live()).map(|d| d.id))
             .filter(|id| displays.get(*id).is_some())
@@ -120,7 +124,7 @@ impl InputQueue {
     }
 
     /// How long the grant has had nothing to run, which ends it at
-    /// IDLE_MS. None while a request runs or waits to run.
+    /// `IDLE_MS`. None while a request runs or waits to run.
     pub fn idle_seconds(&self) -> Option<u64> {
         self.queue
             .grant()
@@ -238,6 +242,10 @@ impl InputQueue {
 }
 
 /// Milliseconds as seconds with one decimal.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "tenths of a second stay far below 2^52"
+)]
 pub(super) fn seconds(ms: u64) -> f64 {
     (ms / 100) as f64 / 10.0
 }

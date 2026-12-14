@@ -8,6 +8,7 @@ use agent_screen_model::direct_input::{
     EndpointPids, Lift, LiveObservation, TargetExpectation, verify_execution,
 };
 use agent_screen_model::input_queue::{Direct, DirectAction};
+use agent_screen_model::real_click;
 use element::execute_direct_element;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,7 +20,7 @@ fn observe_direct(
     target_window: Option<WindowTarget>,
     need_focus: bool,
 ) -> LiveObservation {
-    let me = std::process::id() as i32;
+    let me = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
     let (screen_locked, system_prompt, mut secure_input) = crate::mac::activity::live_guards();
     let front_pid = crate::mac::app::frontmost_pid();
     // A focused password field counts as Secure Input for keyboard steps:
@@ -191,6 +192,367 @@ fn pointer_step_ok(
     })
 }
 
+#[derive(Clone, Copy)]
+struct Destination {
+    at: (f64, f64),
+    window: Option<u32>,
+    desktop: bool,
+}
+
+impl Destination {
+    fn new(at: (f64, f64)) -> Self {
+        let hit = cg::user_display_hit_at(at);
+        Self {
+            at,
+            window: hit
+                .as_ref()
+                .filter(|h| h.owner_known && !h.is_self_ui)
+                .map(|h| h.target.window_id),
+            desktop: hit.is_none(),
+        }
+    }
+
+    fn is_safe_abort_point(&self, p: (f64, f64)) -> bool {
+        // Re-sample the live destination window on every check so a
+        // window moving onto `p` during the scan can never pass.
+        let live_hit = cg::user_display_hit_at(self.at);
+        let live_window = live_hit
+            .as_ref()
+            .filter(|h| h.owner_known && !h.is_self_ui)
+            .map(|h| h.target.window_id);
+        let to_desktop = self.desktop || live_hit.is_none();
+        let is_destination_window = |wid: u32| self.window == Some(wid) || live_window == Some(wid);
+        match cg::user_display_hit_at(p) {
+            Some(hit) => {
+                if hit.is_self_ui || !hit.owner_known || is_destination_window(hit.target.window_id)
+                {
+                    return false;
+                }
+                let (_, protected) = resolve_user_display_target(p, hit.target);
+                !protected
+            }
+            None => !to_desktop,
+        }
+    }
+
+    fn scan_rect(&self, rect: Rect) -> Option<(f64, f64)> {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return None;
+        }
+        let grid = || {
+            (0..25).map(move |i| {
+                let fx = (f64::from(i % 5) + 0.5) / 5.0;
+                let fy = (f64::from(i / 5) + 0.5) / 5.0;
+                (rect.x + rect.width * fx, rect.y + rect.height * fy)
+            })
+        };
+        if !self.desktop && cg::user_display_hit_at(self.at).is_some() {
+            let empty = grid().find(|&p| {
+                p != self.at && cg::user_display_hit_at(p).is_none() && self.is_safe_abort_point(p)
+            });
+            if empty.is_some() {
+                return empty;
+            }
+        }
+        grid().find(|&p| p != self.at && self.is_safe_abort_point(p))
+    }
+
+    fn find_abort_point(
+        &self,
+        display: DisplayId,
+        area: Rect,
+        from: (f64, f64),
+        current_at: (f64, f64),
+    ) -> Option<(f64, f64)> {
+        let live_area = cg::display_bounds(display);
+        let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
+            live_area
+        } else {
+            area
+        };
+        if search_area.contains(from) && self.is_safe_abort_point(from) {
+            return Some(from);
+        }
+        if current_at != self.at
+            && search_area.contains(current_at)
+            && self.is_safe_abort_point(current_at)
+        {
+            return Some(current_at);
+        }
+        if let Some(p) = self.scan_rect(search_area) {
+            return Some(p);
+        }
+        cg::active_displays()
+            .into_iter()
+            .filter(|&d| d != display)
+            .find_map(|other| self.scan_rect(cg::display_bounds(other)))
+    }
+}
+
+struct Run<'a> {
+    display: DisplayId,
+    area: Rect,
+    direct_area: Rect,
+    target_pids: Option<EndpointPids>,
+    to_pids: Option<EndpointPids>,
+    ok: &'a AtomicBool,
+    user_allowed: bool,
+}
+
+impl Run<'_> {
+    fn contained(&self, check: impl FnOnce() -> Option<&'static str>) -> bool {
+        direct_containment_ok(self.display, self.area, self.user_allowed, self.ok, check)
+    }
+
+    fn observe(
+        &self,
+        point: Option<(f64, f64)>,
+        to_point: Option<(f64, f64)>,
+        target_window: Option<WindowTarget>,
+        need_focus: bool,
+    ) -> LiveObservation {
+        observe_direct(
+            self.display,
+            self.area,
+            point,
+            to_point,
+            target_window,
+            need_focus,
+        )
+    }
+
+    fn refusal(&self, expectation: TargetExpectation, live: &LiveObservation) -> Option<Outcome> {
+        verify_execution(self.direct_area, expectation, live, lift(self.user_allowed))
+            .err()
+            .map(Outcome::Refused)
+    }
+
+    fn pointer_step_ok(&self, at: (f64, f64)) -> bool {
+        pointer_step_ok(
+            self.display,
+            self.area,
+            self.direct_area,
+            at,
+            self.target_pids,
+            None,
+            self.user_allowed,
+            self.ok,
+        )
+    }
+
+    fn pointer(&self, at: (f64, f64), act: impl FnOnce(&dyn Fn() -> bool) -> Outcome) -> Outcome {
+        let live = self.observe(Some(at), None, None, false);
+        let expectation = TargetExpectation::Pointer {
+            point: at,
+            expect_pids: self.target_pids,
+        };
+        if let Some(refused) = self.refusal(expectation, &live) {
+            return refused;
+        }
+        act(&|| self.pointer_step_ok(at))
+    }
+
+    fn keyboard_step_ok(&self, expected_front: Option<i32>) -> bool {
+        self.contained(|| {
+            let live = self.observe(None, None, None, true);
+            verify_execution(
+                self.direct_area,
+                TargetExpectation::Keyboard {
+                    expect_pid: expected_front,
+                },
+                &live,
+                lift(self.user_allowed),
+            )
+            .err()
+        }) && !real_input::touched()
+    }
+
+    fn keyboard(&self, act: impl FnOnce(&dyn Fn() -> bool) -> Outcome) -> Outcome {
+        let target_pid = self.target_pids.map(|p| p.host);
+        let live = self.observe(None, None, None, true);
+        let expectation = TargetExpectation::Keyboard {
+            expect_pid: target_pid,
+        };
+        if let Some(refused) = self.refusal(expectation, &live) {
+            return refused;
+        }
+        let verified_front = target_pid.or(live.front_pid);
+        act(&|| self.keyboard_step_ok(verified_front))
+    }
+
+    fn drag_step_ok(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        pt: (f64, f64),
+        phase: real_input::DragPhase,
+    ) -> bool {
+        self.contained(|| match phase {
+            real_input::DragPhase::Start => {
+                let live = self.observe(Some(from), Some(to), None, false);
+                let expectation = TargetExpectation::Drag {
+                    from,
+                    to,
+                    expect_pids: self.target_pids,
+                    expect_to_pids: self.to_pids,
+                };
+                verify_execution(
+                    self.direct_area,
+                    expectation,
+                    &live,
+                    lift(self.user_allowed),
+                )
+                .err()
+            }
+            real_input::DragPhase::Step => {
+                let live = self.observe(Some(pt), None, None, false);
+                let pid_allowed = live.hit_pids.is_some()
+                    && (live.hit_pids == self.target_pids || live.hit_pids == self.to_pids);
+                let step_lift = Lift {
+                    unrestricted: crate::autonomy::unrestricted(),
+                    user_allowed: self.user_allowed && pid_allowed,
+                };
+                let expect_pids = if pid_allowed { live.hit_pids } else { None };
+                verify_execution(
+                    self.direct_area,
+                    TargetExpectation::Pointer {
+                        point: pt,
+                        expect_pids,
+                    },
+                    &live,
+                    step_lift,
+                )
+                .err()
+            }
+            real_input::DragPhase::Release => {
+                let live = self.observe(Some(pt), None, None, false);
+                // At the destination release point, require the exact
+                // approved destination host + hosted pair (`to_pids`),
+                // never accepting a swapped host sharing the same hosted
+                // PID or `target_pids`.
+                let pid_allowed = self.to_pids.is_some() && live.hit_pids == self.to_pids;
+                let step_lift = Lift {
+                    unrestricted: crate::autonomy::unrestricted(),
+                    user_allowed: self.user_allowed && pid_allowed,
+                };
+                verify_execution(
+                    self.direct_area,
+                    TargetExpectation::Pointer {
+                        point: pt,
+                        expect_pids: self.to_pids,
+                    },
+                    &live,
+                    step_lift,
+                )
+                .err()
+            }
+        })
+    }
+
+    fn source_allowed(&self, source_pid: Option<i32>, source_pids: Option<EndpointPids>) -> bool {
+        let Some(src_pid) = source_pid else {
+            return false;
+        };
+        if crate::autonomy::unrestricted() {
+            return true;
+        }
+        let approved_src = self.user_allowed && source_pids.is_some_and(|p| p.host == src_pid);
+        let src_protected = source_pids.map_or_else(
+            || crate::autonomy::is_protected_pid_raw(src_pid),
+            |p| p.involves(crate::autonomy::is_protected_pid_raw),
+        );
+        approved_src || !src_protected
+    }
+
+    fn drag(
+        &self,
+        from: (f64, f64),
+        to: (f64, f64),
+        button: real_click::Button,
+        flags: u64,
+    ) -> Outcome {
+        let live = self.observe(Some(from), Some(to), None, false);
+        let expectation = TargetExpectation::Drag {
+            from,
+            to,
+            expect_pids: self.target_pids,
+            expect_to_pids: self.to_pids,
+        };
+        if let Some(refused) = self.refusal(expectation, &live) {
+            return refused;
+        }
+        let source_pid = self
+            .target_pids
+            .map(|p| p.host)
+            .or_else(|| live.hit_pids.map(|p| p.host));
+        let source_pids = self.target_pids.or(live.hit_pids);
+        let destination = Destination::new(to);
+        real_input::direct_drag(
+            from,
+            to,
+            button,
+            objc2_core_graphics::CGEventFlags(flags),
+            source_pid,
+            |pt, phase| self.drag_step_ok(from, to, pt, phase),
+            || self.source_allowed(source_pid, source_pids),
+            |current_at| destination.find_abort_point(self.display, self.area, from, current_at),
+            |p| destination.is_safe_abort_point(p),
+        )
+    }
+
+    fn element(
+        &self,
+        token: u64,
+        window: WindowTarget,
+        action: &str,
+        value: Option<&str>,
+    ) -> Outcome {
+        let Some(elem) = take_direct_element(token) else {
+            return Outcome::Refused(
+                "the element reference expired while waiting; call get_window_state again",
+            );
+        };
+        let secure_field = ax::is_secure_field(elem.get());
+        let expectation = || TargetExpectation::Element {
+            expect_pid: window.pid,
+            secure_field,
+        };
+        let live = self.observe(None, None, Some(window), false);
+        if let Some(refused) = self.refusal(expectation(), &live) {
+            return refused;
+        }
+        if !self.contained(|| None) || real_input::touched() {
+            return Outcome::Stopped("the user took the mouse or keyboard back");
+        }
+        if ax::belongs(elem.get(), window, true) != Some(true) {
+            return Outcome::Refused(
+                "the element is no longer in this window; call get_window_state again",
+            );
+        }
+        // Re-verify live guards and cancellation right after blocking AX
+        // verification and immediately before mutating UI state.
+        let live_now = self.observe(None, None, Some(window), false);
+        if let Some(refused) = self.refusal(expectation(), &live_now) {
+            return refused;
+        }
+        if !self.contained(|| None) || real_input::touched() {
+            return Outcome::Stopped("the user took the mouse or keyboard back");
+        }
+        execute_direct_element(
+            self.display,
+            self.area,
+            self.direct_area,
+            window,
+            elem.get(),
+            action,
+            value,
+            secure_field,
+            self.user_allowed,
+            self.ok,
+        )
+    }
+}
+
 pub(super) fn execute_direct(
     display: DisplayId,
     area: Rect,
@@ -198,426 +560,44 @@ pub(super) fn execute_direct(
     ok: &AtomicBool,
     user_allowed: bool,
 ) -> Outcome {
-    let check = |point: Option<(f64, f64)>| {
-        direct_containment_ok(display, area, user_allowed, ok, || {
-            point
-                .is_some_and(|p| !area.contains(p))
-                .then_some("the point is outside its authorized display")
-        })
-    };
-    let keyboard_step_ok = |expected_front: Option<i32>| {
-        direct_containment_ok(display, area, user_allowed, ok, || {
-            let live = observe_direct(display, area, None, None, None, true);
-            verify_execution(
-                direct.area,
-                TargetExpectation::Keyboard {
-                    expect_pid: expected_front,
-                },
-                &live,
-                lift(user_allowed),
-            )
-            .err()
-        }) && !real_input::touched()
+    let run = Run {
+        display,
+        area,
+        direct_area: direct.area,
+        target_pids: direct.target_pids,
+        to_pids: direct.to_pids,
+        ok,
+        user_allowed,
     };
     match direct.action {
-        DirectAction::Click { at, click, flags } => {
-            let live = observe_direct(display, area, Some(at), None, None, false);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Pointer {
-                    point: at,
-                    expect_pids: direct.target_pids,
-                },
-                &live,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(flags), || {
-                pointer_step_ok(
-                    display,
-                    area,
-                    direct.area,
-                    at,
-                    direct.target_pids,
-                    None,
-                    user_allowed,
-                    ok,
-                )
-            })
-        }
-        DirectAction::Move { at, flags } => {
-            let live = observe_direct(display, area, Some(at), None, None, false);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Pointer {
-                    point: at,
-                    expect_pids: direct.target_pids,
-                },
-                &live,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            real_input::direct_move(at, objc2_core_graphics::CGEventFlags(flags), || {
-                pointer_step_ok(
-                    display,
-                    area,
-                    direct.area,
-                    at,
-                    direct.target_pids,
-                    None,
-                    user_allowed,
-                    ok,
-                )
-            })
-        }
+        DirectAction::Click { at, click, flags } => run.pointer(at, |step| {
+            real_input::direct_click(at, click, objc2_core_graphics::CGEventFlags(flags), step)
+        }),
+        DirectAction::Move { at, flags } => run.pointer(at, |step| {
+            real_input::direct_move(at, objc2_core_graphics::CGEventFlags(flags), step)
+        }),
         DirectAction::Drag {
             from,
             to,
             button,
             flags,
-        } => {
-            let live = observe_direct(display, area, Some(from), Some(to), None, false);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Drag {
-                    from,
-                    to,
-                    expect_pids: direct.target_pids,
-                    expect_to_pids: direct.to_pids,
-                },
-                &live,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            let source_pid = direct
-                .target_pids
-                .map(|p| p.host)
-                .or_else(|| live.hit_pids.map(|p| p.host));
-            let initial_to_hit = cg::user_display_hit_at(to);
-            let initial_to_wid = initial_to_hit
-                .as_ref()
-                .filter(|h| h.owner_known && !h.is_self_ui)
-                .map(|h| h.target.window_id);
-            let initial_to_desktop = initial_to_hit.is_none();
-            let source_pids = direct.target_pids.or(live.hit_pids);
-            let is_safe_abort_point = move |p: (f64, f64)| -> bool {
-                // Re-sample the live destination window on every check so a
-                // window moving onto `p` during the scan can never pass.
-                let live_to_hit = cg::user_display_hit_at(to);
-                let live_to_wid = live_to_hit
-                    .as_ref()
-                    .filter(|h| h.owner_known && !h.is_self_ui)
-                    .map(|h| h.target.window_id);
-                let to_desktop = initial_to_desktop || live_to_hit.is_none();
-                let is_destination_window =
-                    |wid: u32| initial_to_wid == Some(wid) || live_to_wid == Some(wid);
-                match cg::user_display_hit_at(p) {
-                    Some(hit) => {
-                        if hit.is_self_ui
-                            || !hit.owner_known
-                            || is_destination_window(hit.target.window_id)
-                        {
-                            return false;
-                        }
-                        let (_, protected) = resolve_user_display_target(p, hit.target);
-                        !protected
-                    }
-                    None => !to_desktop,
-                }
-            };
-            real_input::direct_drag(
-                from,
-                to,
-                button,
-                objc2_core_graphics::CGEventFlags(flags),
-                source_pid,
-                |pt, phase| match phase {
-                    real_input::DragPhase::Start => {
-                        direct_containment_ok(display, area, user_allowed, ok, || {
-                            let live =
-                                observe_direct(display, area, Some(from), Some(to), None, false);
-                            verify_execution(
-                                direct.area,
-                                TargetExpectation::Drag {
-                                    from,
-                                    to,
-                                    expect_pids: direct.target_pids,
-                                    expect_to_pids: direct.to_pids,
-                                },
-                                &live,
-                                lift(user_allowed),
-                            )
-                            .err()
-                        })
-                    }
-                    real_input::DragPhase::Step => {
-                        direct_containment_ok(display, area, user_allowed, ok, || {
-                            let live = observe_direct(display, area, Some(pt), None, None, false);
-                            let pid_allowed = live.hit_pids.is_some()
-                                && (live.hit_pids == direct.target_pids
-                                    || live.hit_pids == direct.to_pids);
-                            let step_lift = Lift {
-                                unrestricted: crate::autonomy::unrestricted(),
-                                user_allowed: user_allowed && pid_allowed,
-                            };
-                            verify_execution(
-                                direct.area,
-                                TargetExpectation::Pointer {
-                                    point: pt,
-                                    expect_pids: if pid_allowed { live.hit_pids } else { None },
-                                },
-                                &live,
-                                step_lift,
-                            )
-                            .err()
-                        })
-                    }
-                    real_input::DragPhase::Release => {
-                        direct_containment_ok(display, area, user_allowed, ok, || {
-                            let live = observe_direct(display, area, Some(pt), None, None, false);
-                            // At the destination release point, require the
-                            // exact approved destination host + hosted pair
-                            // (`direct.to_pids`), never accepting a swapped
-                            // host sharing the same hosted PID or `target_pids`.
-                            let pid_allowed =
-                                direct.to_pids.is_some() && live.hit_pids == direct.to_pids;
-                            let step_lift = Lift {
-                                unrestricted: crate::autonomy::unrestricted(),
-                                user_allowed: user_allowed && pid_allowed,
-                            };
-                            verify_execution(
-                                direct.area,
-                                TargetExpectation::Pointer {
-                                    point: pt,
-                                    expect_pids: direct.to_pids,
-                                },
-                                &live,
-                                step_lift,
-                            )
-                            .err()
-                        })
-                    }
-                },
-                || {
-                    let Some(src_pid) = source_pid else {
-                        return false;
-                    };
-                    if crate::autonomy::unrestricted() {
-                        return true;
-                    }
-                    let approved_src =
-                        user_allowed && source_pids.is_some_and(|p| p.host == src_pid);
-                    let src_protected = source_pids.map_or_else(
-                        || crate::autonomy::is_protected_pid_raw(src_pid),
-                        |p| p.involves(crate::autonomy::is_protected_pid_raw),
-                    );
-                    approved_src || !src_protected
-                },
-                |current_at| {
-                    let live_area = cg::display_bounds(display);
-                    let search_area = if live_area.width > 0.0 && live_area.height > 0.0 {
-                        live_area
-                    } else {
-                        area
-                    };
-                    if search_area.contains(from) && is_safe_abort_point(from) {
-                        return Some(from);
-                    }
-                    if current_at != to
-                        && search_area.contains(current_at)
-                        && is_safe_abort_point(current_at)
-                    {
-                        return Some(current_at);
-                    }
-                    // Two-pass scan: first look for an empty desktop point (fast
-                    // CG-only check), then fall back to the first verified
-                    // non-destination unprotected point immediately without
-                    // caching a stale candidate across subsequent hit tests.
-                    let scan_rect = |rect: Rect| -> Option<(f64, f64)> {
-                        if rect.width <= 0.0 || rect.height <= 0.0 {
-                            return None;
-                        }
-                        if !initial_to_desktop && cg::user_display_hit_at(to).is_some() {
-                            for row in 0..5 {
-                                for col in 0..5 {
-                                    let fx = (col as f64 + 0.5) / 5.0;
-                                    let fy = (row as f64 + 0.5) / 5.0;
-                                    let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
-                                    if p != to
-                                        && cg::user_display_hit_at(p).is_none()
-                                        && is_safe_abort_point(p)
-                                    {
-                                        return Some(p);
-                                    }
-                                }
-                            }
-                        }
-                        for row in 0..5 {
-                            for col in 0..5 {
-                                let fx = (col as f64 + 0.5) / 5.0;
-                                let fy = (row as f64 + 0.5) / 5.0;
-                                let p = (rect.x + rect.width * fx, rect.y + rect.height * fy);
-                                if p != to && is_safe_abort_point(p) {
-                                    return Some(p);
-                                }
-                            }
-                        }
-                        None
-                    };
-                    if let Some(p) = scan_rect(search_area) {
-                        return Some(p);
-                    }
-                    for other in cg::active_displays().into_iter().filter(|&d| d != display) {
-                        if let Some(p) = scan_rect(cg::display_bounds(other)) {
-                            return Some(p);
-                        }
-                    }
-                    None
-                },
-                is_safe_abort_point,
-            )
-        }
-        DirectAction::Scroll { at, delta, flags } => {
-            let live = observe_direct(display, area, Some(at), None, None, false);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Pointer {
-                    point: at,
-                    expect_pids: direct.target_pids,
-                },
-                &live,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            real_input::direct_scroll(at, delta, objc2_core_graphics::CGEventFlags(flags), || {
-                pointer_step_ok(
-                    display,
-                    area,
-                    direct.area,
-                    at,
-                    direct.target_pids,
-                    None,
-                    user_allowed,
-                    ok,
-                )
-            })
-        }
-        DirectAction::Type { text } => {
-            let target_pid = direct.target_pids.map(|p| p.host);
-            let live = observe_direct(display, area, None, None, None, true);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Keyboard {
-                    expect_pid: target_pid,
-                },
-                &live,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            let verified_front = target_pid.or(live.front_pid);
-            real_input::direct_type(&text, || keyboard_step_ok(verified_front))
-        }
+        } => run.drag(from, to, button, flags),
+        DirectAction::Scroll { at, delta, flags } => run.pointer(at, |step| {
+            real_input::direct_scroll(at, delta, objc2_core_graphics::CGEventFlags(flags), step)
+        }),
+        DirectAction::Type { text } => run.keyboard(|step| real_input::direct_type(&text, step)),
         DirectAction::Key { chords, .. } => {
-            let target_pid = direct.target_pids.map(|p| p.host);
-            let live = observe_direct(display, area, None, None, None, true);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Keyboard {
-                    expect_pid: target_pid,
-                },
-                &live,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            let verified_front = target_pid.or(live.front_pid);
-            real_input::direct_key(&chords, || keyboard_step_ok(verified_front))
+            run.keyboard(|step| real_input::direct_key(&chords, step))
         }
         DirectAction::HoldKey {
             chord, duration_ms, ..
-        } => {
-            let target_pid = direct.target_pids.map(|p| p.host);
-            let live = observe_direct(display, area, None, None, None, true);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Keyboard {
-                    expect_pid: target_pid,
-                },
-                &live,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            let verified_front = target_pid.or(live.front_pid);
-            real_input::direct_hold_key(chord, duration_ms, || keyboard_step_ok(verified_front))
-        }
+        } => run.keyboard(|step| real_input::direct_hold_key(chord, duration_ms, step)),
         DirectAction::Element {
             token,
             window,
             action,
             value,
             ..
-        } => {
-            let Some(elem) = take_direct_element(token) else {
-                return Outcome::Refused(
-                    "the element reference expired while waiting; call get_window_state again",
-                );
-            };
-            let secure_field = ax::is_secure_field(elem.get());
-            let live = observe_direct(display, area, None, None, Some(window), false);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Element {
-                    expect_pid: window.pid,
-                    secure_field,
-                },
-                &live,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            if !check(None) || real_input::touched() {
-                return Outcome::Stopped("the user took the mouse or keyboard back");
-            }
-            if ax::belongs(elem.get(), window, true) != Some(true) {
-                return Outcome::Refused(
-                    "the element is no longer in this window; call get_window_state again",
-                );
-            }
-            // Re-verify live guards and cancellation right after blocking AX
-            // verification and immediately before mutating UI state.
-            let live_now = observe_direct(display, area, None, None, Some(window), false);
-            if let Err(why) = verify_execution(
-                direct.area,
-                TargetExpectation::Element {
-                    expect_pid: window.pid,
-                    secure_field,
-                },
-                &live_now,
-                lift(user_allowed),
-            ) {
-                return Outcome::Refused(why);
-            }
-            if !check(None) || real_input::touched() {
-                return Outcome::Stopped("the user took the mouse or keyboard back");
-            }
-            execute_direct_element(
-                display,
-                area,
-                direct.area,
-                window,
-                elem.get(),
-                &action,
-                value.as_deref(),
-                secure_field,
-                user_allowed,
-                ok,
-            )
-        }
+        } => run.element(token, window, &action, value.as_deref()),
     }
 }

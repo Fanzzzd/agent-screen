@@ -1,5 +1,6 @@
 //! Input Queue requests, waits, and intent.
 
+pub(super) mod front_drive;
 pub(super) mod gestures;
 
 use super::Args;
@@ -38,8 +39,78 @@ pub(super) async fn input_queue_action(
     input_queue_action_as(core, connection, p, false, cx).await
 }
 
+fn apply_action(
+    core: &Entity<Core>,
+    id: DisplayId,
+    owner: &agent_screen_model::input_queue::Owner,
+    action: Action,
+    p: &Args<'_>,
+    (purpose, expect_secs): (Option<&str>, Option<u64>),
+    cx: &mut AsyncApp,
+) -> Result<Option<u64>, ControlError> {
+    Ok(match action {
+        Action::Request => {
+            let operation = p
+                .string("operation")
+                .ok_or_else(|| ControlError::invalid("operation is required"))?;
+            let reason = p
+                .string("reason")
+                .ok_or_else(|| ControlError::invalid("reason is required"))?;
+            Some(
+                core.update(cx, |c, cx| {
+                    let req = c
+                        .input_queue
+                        .submit(owner.clone(), operation, reason, None)?;
+                    let (eff_purpose, eff_expect) =
+                        resolve_queue_intent(c, id, purpose, expect_secs);
+                    if eff_purpose.is_some() || eff_expect.is_some() {
+                        c.input_queue
+                            .set_intent(owner, req, eff_purpose.as_deref(), eff_expect);
+                    }
+                    cx.notify();
+                    Ok::<_, String>(req)
+                })
+                .map_err(ControlError::invalid)?,
+            )
+        }
+        Action::Withdraw(request) => {
+            core.update(cx, |c, cx| {
+                let result = c.input_queue.withdraw(owner, request);
+                cx.notify();
+                result
+            })
+            .map_err(ControlError::invalid)?;
+            Some(request)
+        }
+        Action::Defer(request) => {
+            let after = p
+                .string("after")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ControlError::invalid("after peer label is required for defer"))?;
+            core.update(cx, |c, cx| {
+                let result = c
+                    .input_queue
+                    .defer_after(&c.displays, owner, request, &after);
+                cx.notify();
+                result
+            })
+            .map_err(ControlError::invalid)?;
+            Some(request)
+        }
+        Action::Done => {
+            core.update(cx, |c, cx| {
+                c.input_queue.done(owner);
+                cx.notify();
+            });
+            None
+        }
+        Action::Wait(request) => Some(request),
+        Action::Status(request) => request,
+    })
+}
+
 /// `input_queue_action` for a call that already counts as one of its
-/// request's waiters (`counted`): the real_input call that submitted it.
+/// request's waiters (`counted`): the `real_input` call that submitted it.
 /// An agent's `input_queue wait` adds a waiter, and its timeout takes only
 /// that one away (#342).
 pub(super) async fn input_queue_action_as(
@@ -71,65 +142,15 @@ pub(super) async fn input_queue_action_as(
     .map_err(ControlError::invalid)?;
     let purpose = crate::control::turn::purpose_arg(p.0)?;
     let expect_secs = crate::control::turn::expect_seconds_arg(p.0)?;
-    let wait_for = match action {
-        Action::Request => {
-            let operation = p
-                .string("operation")
-                .ok_or_else(|| ControlError::invalid("operation is required"))?;
-            let reason = p
-                .string("reason")
-                .ok_or_else(|| ControlError::invalid("reason is required"))?;
-            Some(
-                core.update(cx, |c, cx| {
-                    let req = c
-                        .input_queue
-                        .submit(owner.clone(), operation, reason, None)?;
-                    let (eff_purpose, eff_expect) =
-                        resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
-                    if eff_purpose.is_some() || eff_expect.is_some() {
-                        c.input_queue
-                            .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
-                    }
-                    cx.notify();
-                    Ok::<_, String>(req)
-                })
-                .map_err(ControlError::invalid)?,
-            )
-        }
-        Action::Withdraw(request) => {
-            core.update(cx, |c, cx| {
-                let result = c.input_queue.withdraw(&owner, request);
-                cx.notify();
-                result
-            })
-            .map_err(ControlError::invalid)?;
-            Some(request)
-        }
-        Action::Defer(request) => {
-            let after = p
-                .string("after")
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| ControlError::invalid("after peer label is required for defer"))?;
-            core.update(cx, |c, cx| {
-                let result = c
-                    .input_queue
-                    .defer_after(&c.displays, &owner, request, &after);
-                cx.notify();
-                result
-            })
-            .map_err(ControlError::invalid)?;
-            Some(request)
-        }
-        Action::Done => {
-            core.update(cx, |c, cx| {
-                c.input_queue.done(&owner);
-                cx.notify();
-            });
-            None
-        }
-        Action::Wait(request) => Some(request),
-        Action::Status(request) => request,
-    };
+    let wait_for = apply_action(
+        core,
+        id,
+        &owner,
+        action,
+        p,
+        (purpose.as_deref(), expect_secs),
+        cx,
+    )?;
     if let Some(request) = wait_for {
         core.read_with(cx, |c, _| c.input_queue.request_for(&owner, request))
             .map_err(ControlError::invalid)?;
@@ -239,10 +260,12 @@ impl Drop for Waiter {
         let core = self.core.clone();
         self.cx
             .spawn(async move |cx| {
-                let _ = core.update(cx, |c, cx| {
+                // The app is shutting down when the context is gone.
+                core.update(cx, |c, cx| {
                     c.input_queue.detach(request);
                     cx.notify();
-                });
+                })
+                .ok();
             })
             .detach();
     }

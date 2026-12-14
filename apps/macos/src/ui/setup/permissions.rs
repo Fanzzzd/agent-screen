@@ -51,7 +51,7 @@ impl Setup {
             "setup-reset",
             t("Reset Permissions…", "重置权限…"),
             theme,
-            move |cx| tell(&shell, cx, |shell, cx| shell.ask_reset(cx)),
+            move |cx| tell(&shell, cx, super::super::shell::Shell::ask_reset),
         )
     }
 
@@ -94,7 +94,7 @@ impl Setup {
                 t("Reset & Reopen…", "重置并重启…"),
                 blue,
                 theme,
-                move |cx| tell(&shell, cx, |shell, cx| shell.ask_reset(cx)),
+                move |cx| tell(&shell, cx, super::super::shell::Shell::ask_reset),
             )
             .into_any_element()
         } else if restart_here {
@@ -103,7 +103,7 @@ impl Setup {
                 t("Reopen Agent Screen", "重新打开 Agent Screen"),
                 blue,
                 theme,
-                move |cx| tell(&shell, cx, |shell, cx| shell.relaunch(cx)),
+                move |cx| tell(&shell, cx, super::super::shell::Shell::relaunch),
             )
             .into_any_element()
         } else if granted {
@@ -212,14 +212,14 @@ impl Setup {
                 t("Cancel", "取消"),
                 None,
                 theme,
-                move |cx| tell(&cancel, cx, |shell, cx| shell.cancel_reset(cx)),
+                move |cx| tell(&cancel, cx, super::super::shell::Shell::cancel_reset),
             ))
             .child(key_button(
                 "setup-reset-go",
                 t("Reset & Reopen", "重置并重启"),
                 Some(theme.orange),
                 theme,
-                move |cx| tell(&go, cx, |shell, cx| shell.reset_permissions(cx)),
+                move |cx| tell(&go, cx, super::super::shell::Shell::reset_permissions),
             ));
         let mut row = widgets::row()
             .top()

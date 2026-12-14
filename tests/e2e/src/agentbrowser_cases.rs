@@ -1,3 +1,4 @@
+use crate::LockExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ const KEY: &str = "agentbrowser";
 const TOKEN: &str = "abq3m";
 
 pub struct Browser {
-    /// The name launch_app takes.
+    /// The name `launch_app` takes.
     pub app: &'static str,
     /// The main process's name, for pgrep.
     pub process: &'static str,
@@ -82,13 +83,13 @@ struct Watcher {
 }
 
 impl Watcher {
-    fn start(process: &'static str, before: Vec<u32>, display: [f64; 4]) -> Watcher {
+    fn start(process: &'static str, before: Vec<u32>, display: [f64; 4]) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (s, v) = (stop.clone(), seen.clone());
+        let (stopped, found) = (stop.clone(), seen.clone());
         let thread = std::thread::spawn(move || {
             let [x, y, w, h] = display;
-            while !s.load(Ordering::SeqCst) {
+            while !stopped.load(Ordering::SeqCst) {
                 for pid in pids(process).into_iter().filter(|p| !before.contains(p)) {
                     for f in windows_of(pid) {
                         let inside = f.x >= x - 1.0
@@ -96,7 +97,7 @@ impl Watcher {
                             && f.x + f.width <= x + w + 1.0
                             && f.y + f.height <= y + h + 1.0;
                         if f.layer == 0 && !inside {
-                            v.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
+                            found.locked().push(format!(
                                 "pid {pid} window {} at {},{} {}x{}",
                                 f.id, f.x, f.y, f.width, f.height
                             ));
@@ -106,7 +107,7 @@ impl Watcher {
                 sleep_ms(20);
             }
         });
-        Watcher {
+        Self {
             stop,
             seen,
             thread: Some(thread),
@@ -116,9 +117,9 @@ impl Watcher {
     fn finish(mut self) -> Vec<String> {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            t.join().ok();
         }
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut seen = self.seen.locked().clone();
         seen.dedup();
         seen
     }
@@ -196,17 +197,17 @@ struct FrontWatch {
 }
 
 impl FrontWatch {
-    fn start(front: Option<u32>) -> FrontWatch {
+    fn start(front: Option<u32>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let seen: Fronts = Arc::default();
-        let (s, v) = (stop.clone(), seen.clone());
+        let (stopped, found) = (stop.clone(), seen.clone());
         let thread = std::thread::spawn(move || {
             let began = Instant::now();
             let mut last = front;
-            while !s.load(Ordering::SeqCst) {
+            while !stopped.load(Ordering::SeqCst) {
                 let now = front_pid();
                 let at = began.elapsed().as_millis();
-                let mut v = v.lock().unwrap_or_else(|e| e.into_inner());
+                let mut v = found.locked();
                 if now != front {
                     match v.last_mut() {
                         Some((pid, _, until)) if *pid == now && last == now => *until = at,
@@ -218,7 +219,7 @@ impl FrontWatch {
                 sleep_ms(50);
             }
         });
-        FrontWatch {
+        Self {
             stop,
             seen,
             thread: Some(thread),
@@ -229,11 +230,10 @@ impl FrontWatch {
     fn finish(mut self) -> Vec<String> {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            t.join().ok();
         }
         self.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .iter()
             .map(|(pid, from, until)| format!("{pid:?} from {from} to {until} ms"))
             .collect()
@@ -267,7 +267,7 @@ fn activated(control: &Control, pid: u32, stand_in: bool) {
         check("the Dock runs", false, "no Dock pid");
         return;
     };
-    let _ = control.call("debugUserKey", json!({ "pid": dock }));
+    control.call("debugUserKey", json!({ "pid": dock })).ok();
     let opened = decision(control);
     // With the user's own browser running, theirs already has the launch.
     let expected = if stand_in {
@@ -353,7 +353,7 @@ fn forwarded(control: &Control, b: &Browser, port: u16, log: &Log, pid: u32) {
         .next()
         .and_then(|p| p.trim().parse().ok());
     let from = mark(log);
-    let _ = control.call("debugUserKey", json!({ "pid": dock }));
+    control.call("debugUserKey", json!({ "pid": dock })).ok();
     open(3);
     let reached = reached(from, 3, "link 3 user");
     let pages = pages();
@@ -365,6 +365,7 @@ fn forwarded(control: &Control, b: &Browser, port: u16, log: &Log, pid: u32) {
     );
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 pub fn test(
     b: &Browser,
     stand_in: bool,
@@ -384,7 +385,7 @@ pub fn test(
         let display = bounds(id)?;
         if stand_in {
             // Stands in for the user's own Chrome.
-            let _ = std::fs::remove_dir_all(user_profile);
+            std::fs::remove_dir_all(user_profile).ok();
             control.call(
                 "launchApp",
                 json!({ "sessionKey": KEY, "displayId": id, "app": b.app, "arguments": [
@@ -396,7 +397,7 @@ pub fn test(
         }
         let before = pids(b.process);
         let front = front_pid();
-        println!("{} before: {before:?}, front pid {front:?}", b.process);
+        crate::e2e_println!("{} before: {before:?}, front pid {front:?}", b.process);
         if stand_in {
             // LaunchServices hands a link to the running instance whatever
             // its profile: the reason the agents' instance must not outlive
@@ -501,7 +502,7 @@ pub fn test(
         );
         // For a look at what a fresh profile shows first, such as onboarding.
         if let Ok(file) = capture("agentbrowser-first", display) {
-            println!("the display after the first launch: {}", file.display());
+            crate::e2e_println!("the display after the first launch: {}", file.display());
         }
 
         let state = control.call(
@@ -586,7 +587,7 @@ pub fn test(
             format!("front {front:?}, then {others:?}"),
         );
         if let Ok(file) = capture("agentbrowser-second", display) {
-            println!("the display after the second launch: {}", file.display());
+            crate::e2e_println!("the display after the second launch: {}", file.display());
         }
         if stand_in {
             let reached = link(b, port, log, 2);
@@ -612,7 +613,9 @@ pub fn test(
             quit_profile(user_profile);
         }
     }
-    let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+    control
+        .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
     // Agent Screen closes the agents' windows through the pipe as it quits,
     // then quits the instance, so it never takes the user's Dock click or
     // links. The sighting watch fails the script if a window reached your

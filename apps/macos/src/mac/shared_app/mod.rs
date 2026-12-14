@@ -13,19 +13,19 @@ mod edits;
 #[cfg(test)]
 mod poll_tests;
 
-pub use edits::{cancel, confirm, delete_backward, insert, select_all, tab};
+pub(crate) use edits::{cancel, confirm, delete_backward, insert, select_all, tab};
 
 /// What a field holds after the agent's last edit there, and its
 /// selection then. An unfocused field's own selection means nothing, as
 /// no click placed a caret in it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Selection {
+pub(crate) struct Selection {
     pub value: String,
     pub range: (usize, usize),
 }
 
 /// What is under a click in the agent's window.
-pub enum Hit {
+pub(crate) enum Hit {
     Text(Element),
     Press(Element),
     /// A control whose press opens a menu, as a page's select.
@@ -39,7 +39,7 @@ pub enum Hit {
 
 /// What an element is called, for a message: its title, description or
 /// placeholder, else its role.
-pub fn label(element: &ax::Element) -> String {
+pub(crate) fn label(element: &Element) -> String {
     ["AXTitle", "AXDescription", "AXPlaceholderValue"]
         .into_iter()
         .find_map(|name| ax::string_attribute(element, name).filter(|s| !s.trim().is_empty()))
@@ -47,13 +47,13 @@ pub fn label(element: &ax::Element) -> String {
         .unwrap_or_else(|| "element".into())
 }
 
-fn role(element: &ax::Element) -> String {
+fn role(element: &Element) -> String {
     ax::string_attribute(element, "AXRole").unwrap_or_default()
 }
 
 /// Whether pressing `element` opens a menu, which takes the user's
 /// keyboard while it is open (`rules::opens_menu`).
-pub fn opens_menu(element: &ax::Element) -> bool {
+pub(crate) fn opens_menu(element: &Element) -> bool {
     let role = role(element);
     if !rules::may_open_menu(&role) {
         return false;
@@ -64,23 +64,22 @@ pub fn opens_menu(element: &ax::Element) -> bool {
 /// Whether `element` holds a menu among its children: Chromium lists a
 /// select's options as menu items right under it, and a page's button with
 /// aria-haspopup, also a pop-up button, holds none.
-pub fn holds_menu(element: &ax::Element) -> bool {
+pub(crate) fn holds_menu(element: &Element) -> bool {
     ax::elements_attribute(element, "AXChildren")
         .iter()
-        .any(|c| matches!(self::role(c).as_str(), "AXMenu" | "AXMenuItem"))
+        .any(|c| matches!(role(c).as_str(), "AXMenu" | "AXMenuItem"))
 }
 
 /// Where a press's effect is read: the agent's window, its page, or the
 /// window itself where it shows none, and the element pressed.
 #[derive(Clone)]
-pub struct Page {
+pub(crate) struct Page {
     window: Element,
     root: Element,
     pressed: Element,
 }
 
-// SAFETY: accessibility elements are CF objects that may be used from
-// any thread, as `ax::Sendable` does.
+// SAFETY: accessibility elements are CF objects that may be used from any thread, as `ax::Sendable` does.
 unsafe impl Send for Page {}
 
 /// Elements of the page a digest reads, and of the pressed element: a
@@ -88,7 +87,7 @@ unsafe impl Send for Page {}
 const PAGE_ELEMENTS: usize = 1000;
 const PRESSED_ELEMENTS: usize = 200;
 
-pub fn page(target: WindowTarget, pressed: &Element) -> Option<Page> {
+pub(crate) fn page(target: WindowTarget, pressed: &Element) -> Option<Page> {
     let window = ax::window_element(target)?;
     let root = ax::web_area(&window).unwrap_or_else(|| window.clone());
     Some(Page {
@@ -100,14 +99,14 @@ pub fn page(target: WindowTarget, pressed: &Element) -> Option<Page> {
 
 /// A digest of the page's first `PAGE_ELEMENTS`: read before a press and
 /// once at the end, as it keeps the app busy for tens of milliseconds.
-pub fn page_digest(page: &Page) -> u64 {
+pub(crate) fn page_digest(page: &Page) -> u64 {
     ax::page_digest(&page.root, PAGE_ELEMENTS).0
 }
 
 /// A digest of what changes cheaply read while waiting for a press's
 /// effect: the page's address, the window's title and the pressed
 /// element's own tree.
-pub fn quick_digest(page: &Page) -> u64 {
+pub(crate) fn quick_digest(page: &Page) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (element, name) in [(&page.root, "AXURL"), (&page.window, "AXTitle")] {
@@ -123,9 +122,10 @@ pub fn quick_digest(page: &Page) -> u64 {
 /// the pressed element, which a press focuses, reads as one value. None
 /// when the read timed out or focus is elsewhere, as in the user's
 /// window, where they may move it while the press is watched.
-pub fn focus_digest(page: &Page, pid: i32, window: u32) -> Option<u64> {
+pub(crate) fn focus_digest(page: &Page, pid: i32, window: u32) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let app = ax::application(pid);
+    // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { app.set_messaging_timeout(0.2) };
     let focused = ax::element_attribute(&app, "AXFocusedUIElement")?;
     if ax::same(&focused, &page.pressed) {
@@ -142,7 +142,7 @@ pub fn focus_digest(page: &Page, pid: i32, window: u32) -> Option<u64> {
 
 /// How many windows of `pid` are on Agent Displays: the user opening or
 /// closing a window of their own doesn't count as a press's effect.
-pub fn agent_windows(pid: i32) -> usize {
+pub(crate) fn agent_windows(pid: i32) -> usize {
     super::windows::all()
         .iter()
         .filter(|w| w.target.pid == pid && super::input::on_agent_display_at(w.bounds))
@@ -153,7 +153,7 @@ pub fn agent_windows(pid: i32) -> usize {
 /// is on, the Agent Session's own: a Handover or the agent's window
 /// (#162), or a stray of the user's under ADR 0007. False when either isn't
 /// on screen, or `target` isn't on an Agent Display.
-pub fn on_display_of(target: u32, focused: u32) -> bool {
+pub(crate) fn on_display_of(target: u32, focused: u32) -> bool {
     let all = super::windows::all();
     let mid = |id: u32| {
         all.iter()
@@ -172,7 +172,7 @@ pub fn on_display_of(target: u32, focused: u32) -> bool {
 
 /// Whether `pid` has a window on the user's screens, off the Agent
 /// Displays, where the user may be working.
-pub fn user_window(pid: i32) -> bool {
+pub(crate) fn user_window(pid: i32) -> bool {
     super::windows::all()
         .iter()
         .any(|w| w.target.pid == pid && !super::input::on_agent_display_at(w.bounds))
@@ -182,11 +182,11 @@ pub fn user_window(pid: i32) -> bool {
 /// as unknown, as when the app doesn't answer in time.
 static FOCUS_UNKNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn force_focus_unknown(on: bool) {
+pub(crate) fn force_focus_unknown(on: bool) {
     FOCUS_UNKNOWN.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn focus_forced_unknown() -> bool {
+pub(crate) fn focus_forced_unknown() -> bool {
     FOCUS_UNKNOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -195,7 +195,7 @@ pub fn focus_forced_unknown() -> bool {
 /// another of the agent's on the same display, or focus is unknown and the
 /// app has no window on the user's screens (`Front::shared`), as
 /// `control::shared_app::posted_press_allowed` decides before a click.
-pub fn posts_to(target: WindowTarget) -> bool {
+pub(crate) fn posts_to(target: WindowTarget) -> bool {
     let pid = target.pid;
     let in_front = super::input::front() == Some(pid);
     let focused = (in_front && !focus_forced_unknown())
@@ -212,7 +212,7 @@ pub fn posts_to(target: WindowTarget) -> bool {
 }
 
 /// A string or URL attribute as text; empty when it is neither.
-fn text(element: &ax::Element, name: &str) -> String {
+fn text(element: &Element, name: &str) -> String {
     let Some(value) = ax::attribute(element, name) else {
         return String::new();
     };
@@ -227,7 +227,7 @@ fn text(element: &ax::Element, name: &str) -> String {
 
 /// Whether Return on `element` would press or confirm it, as `confirm`
 /// does, rather than fail.
-pub fn confirm_acts(element: &ax::Element) -> bool {
+pub(crate) fn confirm_acts(element: &Element) -> bool {
     if opens_menu(element) {
         return false;
     }
@@ -238,7 +238,7 @@ pub fn confirm_acts(element: &ax::Element) -> bool {
 
 /// Why a control that opens a menu isn't pressed beside the user's
 /// window, for the agent.
-pub fn menu_refusal(element: &ax::Element) -> String {
+pub(crate) fn menu_refusal(element: &Element) -> String {
     format!(
         "\"{}\" opens a menu when pressed, as a web page's select does, and an open menu takes the user's keyboard, so it was not pressed and no menu was opened. To choose one of its items, call act_on_element with action set_value and the item's exact title, which chooses it without opening the menu where Agent Screen can, and otherwise says why not and what to do instead",
         label(element)
@@ -246,11 +246,11 @@ pub fn menu_refusal(element: &ax::Element) -> String {
 }
 
 fn flag(element: &AXUIElement, name: &str) -> Option<bool> {
-    ax::attribute(element, name).and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.as_bool()))
+    ax::attribute(element, name).and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
 }
 
 /// The elements up from `element` to its window, nearest first.
-fn ancestors(element: &ax::Element) -> Vec<ax::Element> {
+fn ancestors(element: &Element) -> Vec<Element> {
     let mut out = Vec::new();
     let mut at = element.clone();
     while out.len() < 64 {
@@ -268,10 +268,10 @@ fn ancestors(element: &ax::Element) -> Vec<ax::Element> {
 
 /// The elements under `scope` in tree order, as far as `MAX` visits go,
 /// that `keep` takes.
-fn descendants(scope: &ax::Element, keep: impl Fn(&ax::Element) -> bool) -> Vec<ax::Element> {
+fn descendants(scope: &Element, keep: impl Fn(&Element) -> bool) -> Vec<Element> {
     const MAX: usize = 5000;
     let mut out = Vec::new();
-    let mut stack: Vec<ax::Element> = ax::elements_attribute(scope, "AXChildren")
+    let mut stack: Vec<Element> = ax::elements_attribute(scope, "AXChildren")
         .into_iter()
         .rev()
         .collect();
@@ -295,7 +295,7 @@ fn descendants(scope: &ax::Element, keep: impl Fn(&ax::Element) -> bool) -> Vec<
 
 /// The element at `at` in `target`'s window: a field, or the nearest
 /// element up from there that takes a press, as a link around its text.
-pub fn hit(target: WindowTarget, at: (f64, f64)) -> Hit {
+pub(crate) fn hit(target: WindowTarget, at: (f64, f64)) -> Hit {
     ax::ensure_web_tree(target);
     let Some(mut element) = ax::element_at(target.pid, at) else {
         return Hit::Unknown;
@@ -342,7 +342,7 @@ pub fn hit(target: WindowTarget, at: (f64, f64)) -> Hit {
 
 /// Whether `field` is a text field of `target`'s window that takes text
 /// and says what it holds.
-pub fn takes_text(field: &ax::Element, target: WindowTarget) -> bool {
+pub(crate) fn takes_text(field: &Element, target: WindowTarget) -> bool {
     ax::window_of(field) == Some(target.window_id)
         && rules::takes_text(
             &role(field),
@@ -357,7 +357,7 @@ pub fn takes_text(field: &ax::Element, target: WindowTarget) -> bool {
 /// `Unverified` means the app accepted the write or returned an error after
 /// attempting it, so the caller must check focus and must not retry blindly.
 #[derive(Debug, PartialEq, Eq)]
-pub enum WriteError {
+pub(crate) enum WriteError {
     Stopped,
     Refused(String),
     Unverified(String),

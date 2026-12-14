@@ -16,7 +16,7 @@ use crate::model::DisplayId;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The most live Agent Displays one session may use at once. Every new
-/// display makes WindowServer reconfigure each screen, and dozens in a few
+/// display makes `WindowServer` reconfigure each screen, and dozens in a few
 /// hours once froze a Mac. Review Displays don't count.
 pub const MAX_LIVE: usize = 4;
 pub const MAX_CLOSED_CONNECTIONS: usize = 1024;
@@ -77,7 +77,7 @@ pub struct AtCap {
 impl AtCap {
     /// What the agent reads.
     pub fn message(&self) -> String {
-        let handles: Vec<String> = self.live.iter().map(|id| id.to_string()).collect();
+        let handles: Vec<String> = self.live.iter().map(ToString::to_string).collect();
         format!(
             "this session already uses {} displays ({}), the most one session may have at once. Keep working on one of them, or call end_display on one you no longer need, then call create_display with new: true again",
             self.live.len(),
@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn a_session_has_at_most_four_live_displays() {
         let mut s = Sessions::default();
-        for id in 1..=MAX_LIVE as DisplayId {
+        for id in 1..=DisplayId::try_from(MAX_LIVE).unwrap() {
             assert!(s.may_add("a").is_ok());
             s.join("a", id);
         }

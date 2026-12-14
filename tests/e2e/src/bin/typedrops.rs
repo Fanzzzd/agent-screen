@@ -52,7 +52,7 @@ fn center(line: &str) -> Result<(f64, f64)> {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("typedrops-profile");
-    let _ = std::fs::remove_dir_all(&profile);
+    std::fs::remove_dir_all(&profile).ok();
     let page = format!("file://{}", fixture("web/autocomplete.html").display());
     let display = control.call(
         "createDisplay",
@@ -141,6 +141,8 @@ fn test() -> Result<()> {
         field.contains(&format!(r#"value="{STREET}""#)),
         field,
     );
-    let _ = control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }));
+    control
+        .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
     Ok(())
 }

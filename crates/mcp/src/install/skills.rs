@@ -194,7 +194,7 @@ mod tests {
     fn home(name: &str) -> Env {
         let dir =
             std::env::temp_dir().join(format!("agent-screen-skills-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         Env::for_home(dir)
     }

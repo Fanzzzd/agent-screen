@@ -27,17 +27,19 @@ impl Rect {
     pub fn contains(&self, (x, y): (f64, f64)) -> bool {
         x >= self.x && x < self.max_x() && y >= self.y && y < self.max_y()
     }
-    pub fn intersects(&self, other: &Rect) -> bool {
+    pub fn intersects(&self, other: &Self) -> bool {
         self.x < other.max_x()
             && other.x < self.max_x()
             && self.y < other.max_y()
             && other.y < self.max_y()
     }
-    pub fn offset(&self, dx: f64, dy: f64) -> Rect {
-        Rect::new(self.x + dx, self.y + dy, self.width, self.height)
+    #[must_use]
+    pub fn offset(&self, dx: f64, dy: f64) -> Self {
+        Self::new(self.x + dx, self.y + dy, self.width, self.height)
     }
-    pub fn inset(&self, dx: f64, dy: f64) -> Rect {
-        Rect::new(
+    #[must_use]
+    pub fn inset(&self, dx: f64, dy: f64) -> Self {
+        Self::new(
             self.x + dx,
             self.y + dy,
             self.width - 2.0 * dx,
@@ -46,20 +48,22 @@ impl Rect {
     }
     /// The nearest frame inside `area`: shifted back over the edges it
     /// crosses, and shrunk only where it is larger than `area`.
-    pub fn kept_inside(&self, area: &Rect) -> Rect {
+    #[must_use]
+    pub fn kept_inside(&self, area: &Self) -> Self {
         let width = self.width.min(area.width);
         let height = self.height.min(area.height);
-        Rect::new(
+        Self::new(
             self.x.min(area.max_x() - width).max(area.x),
             self.y.min(area.max_y() - height).max(area.y),
             width,
             height,
         )
     }
-    pub fn union(&self, other: &Rect) -> Rect {
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
-        Rect::new(
+        Self::new(
             x,
             y,
             self.max_x().max(other.max_x()) - x,
@@ -68,7 +72,7 @@ impl Rect {
     }
 }
 
-/// A window frame place_window asked for, in screenshot pixels from the
+/// A window frame `place_window` asked for, in screenshot pixels from the
 /// display's top-left corner. A part left out keeps the window's own.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct FrameRequest {
@@ -121,7 +125,7 @@ pub fn usable_area(area: Rect, reserved_top: f64) -> Rect {
 }
 
 /// A global frame in points as screenshot pixels from the top-left corner
-/// of the display at `area`: the space list_windows reports.
+/// of the display at `area`: the space `list_windows` reports.
 pub fn frame_in_shot(frame: Rect, area: Rect, scale: f64) -> Rect {
     let px = |v: f64| (v * scale).round();
     Rect::new(

@@ -212,6 +212,10 @@ fn launch_output_says_why_and_whether_it_ran() {
             assert!(note.contains("place_window"), "{reason}");
         }
     }
+}
+
+#[test]
+fn launch_output_carries_the_turns_the_app_reports() {
     for reason in ["no_new_window", "app_busy", "menus_unreadable"] {
         let turns = json!([{ "w": 5, "app": "Field", "st": "held", "peer": "Codex · Two screens", "pst": "use", "s": 3 }]);
         let held = launch_output(&json!({ "wasRunning": true, "reason": reason, "turns": turns }));
@@ -232,6 +236,10 @@ fn launch_output_says_why_and_whether_it_ran() {
     assert!(!note.to_lowercase().contains("ask the user"), "{note}");
     let alone = launch_output(&json!({ "wasRunning": true, "reason": "no_new_window" }));
     assert!(alone.get("turns").is_none());
+}
+
+#[test]
+fn launch_output_says_where_the_window_is_and_never_sends_the_agent_to_the_user() {
     // 2026-12-11: WeChat's window sat on a display the user made, and
     // the note said it was on the user's screen and that place_window
     // asks them. The note says where it is and that place_window takes
@@ -264,6 +272,11 @@ fn launch_output_says_why_and_whether_it_ran() {
             .to_string();
         assert!(!note.contains("Agent Screen asks the user for"), "{note}");
     }
+}
+
+#[test]
+fn launch_output_marks_a_shared_browser() {
+    let placed = launch_output(&json!({ "window": { "windowId": 7 }, "wasRunning": true }));
     let shared = launch_output(&json!({
         "window": { "windowId": 9 }, "wasRunning": true, "shared": true,
     }));

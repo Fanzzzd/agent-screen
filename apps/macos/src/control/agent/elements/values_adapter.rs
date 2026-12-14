@@ -11,7 +11,7 @@ use agent_screen_model::shared_app::Front;
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
-/// set_value's AX and input calls on one element, each off the main
+/// `set_value`'s AX and input calls on one element, each off the main
 /// thread, as an app may take up to the 1 s timeout to answer.
 pub(in crate::control::agent) struct AxValues<'a> {
     /// Whether the element is a password field (by role or subrole), known once
@@ -267,7 +267,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                     }
                     return value;
                 }
-                futures::future::Either::Right((_, _)) => continue,
+                futures::future::Either::Right(((), _)) => {}
             }
         }
     }
@@ -309,8 +309,12 @@ async fn gcd_timer(delay: Duration) {
     let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::High,
     ));
-    let _ = queue.after(when, move || {
-        let _ = tx.send(());
-    });
-    let _ = rx.await;
+    if let Err(e) = queue.after(when, move || {
+        // The waiter already left when this send fails.
+        tx.send(()).ok();
+    }) {
+        log::warn!("control: couldn't schedule the GCD timer: {e:?}");
+    }
+    // A dropped sender means the timer never ran; either way the wait is over.
+    rx.await.ok();
 }

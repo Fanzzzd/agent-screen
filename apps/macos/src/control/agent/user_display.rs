@@ -4,6 +4,7 @@ use super::displays::lifetime::ended_error;
 use super::queue::{input_queue_action_as, mode_note, resolve_queue_intent};
 use super::{Args, reply};
 use crate::control::off;
+use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
@@ -15,7 +16,9 @@ use serde_json::{Value, json};
 /// Whether `id` is an attached physical User Display (ADR 0032).
 pub(super) fn is_user_display(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> bool {
     core.read_with(cx, |c, _| {
-        c.displays.get(id).is_some_and(|d| d.is_user_display())
+        c.displays
+            .get(id)
+            .is_some_and(agent_screen_model::model::Display::is_user_display)
     })
 }
 
@@ -163,7 +166,7 @@ pub(super) async fn hit_user_display_at(
     cx: &AsyncApp,
 ) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
     let (hit, front_self) = off(cx, move || {
-        let me = std::process::id() as i32;
+        let me = crate::num::own_pid();
         let hit = cg::user_display_hit_at(at).map(|h| {
             let pids = if h.owner_known {
                 Some(crate::loan::resolve_user_display_target(at, h.target).0)
@@ -212,7 +215,7 @@ pub(super) async fn direct_keyboard_target_pid(
     cx: &AsyncApp,
 ) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
     let pid = off(cx, app::frontmost_pid).await;
-    if pid == Some(std::process::id() as i32) {
+    if pid == Some(crate::num::own_pid()) {
         return Err(ControlError::with_code(
             "blocked",
             "cannot send direct keyboard input to Agent Screen's own window",
@@ -269,8 +272,8 @@ fn screens_json(screens: &[agent_screen_model::physical_display::PhysicalScreen]
                 "screenId": s.id,
                 "name": s.name,
                 "isMain": s.is_main,
-                "width": s.width.round() as i64,
-                "height": s.height.round() as i64,
+                "width": crate::num::round_i64(s.width),
+                "height": crate::num::round_i64(s.height),
                 "attached": s.attached,
             })
         })
@@ -310,7 +313,7 @@ pub(super) async fn use_display(
         screen_id: p
             .int("screenId")
             .or_else(|| p.int("displayId"))
-            .map(|id| id as DisplayId),
+            .map(cast::display_id),
     };
     let chosen = agent_screen_model::physical_display::select(&screens, &selector)
         .map_err(|err| {
@@ -346,14 +349,52 @@ pub(super) async fn use_display(
         "displayKind": "user",
         "name": name,
         "isMain": chosen.is_main,
-        "width": chosen.width.round() as i64,
-        "height": chosen.height.round() as i64,
+        "width": crate::num::round_i64(chosen.width),
+        "height": crate::num::round_i64(chosen.height),
         "scale": scale,
         "reused": reused,
         "autonomyMode": mode.as_str(),
         "screens": screens_json(&updated_screens),
         "note": "Attached to the user's physical screen. Coordinates cover the full screen including the menu bar and system dialogs. All pointer, keyboard, and mutating act_on_element actions use real input through the Input Queue under Autonomy Mode (Ask prompts the user; Auto runs when hands are at rest; YOLO runs immediately; user movement, key press, or Control-Option-Command-Period stops input). Keyboard input goes to the focused window on this screen; clipboard shortcuts work normally. Input on a macOS prompt or a Protected App waits for the user's Allow on its card in every mode, and that Allow covers that one action; password fields are refused. While the user's No restrictions is on, none of these blocks apply. launch_app, place_window, set_disposition, window_access, request_control, record_display, and left_mouse_down/left_mouse_up are not supported here. Call end_display to detach without closing or moving any window.",
     }))
+}
+
+fn checked_intent(
+    core: &Entity<Core>,
+    binding: &DisplayBinding,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<(Option<String>, Option<u64>), ControlError> {
+    let purpose = crate::control::turn::purpose_arg(p.0)?;
+    let expect_secs = crate::control::turn::expect_seconds_arg(p.0)?;
+    live_user_display_guard(core, binding, cx)?;
+    Ok((purpose, expect_secs))
+}
+
+async fn direct_endpoints(
+    drag_to: Option<(f64, f64)>,
+    target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
+    cx: &mut AsyncApp,
+) -> (Option<agent_screen_model::direct_input::EndpointPids>, bool) {
+    off(cx, move || {
+        let protected = |pids: Option<agent_screen_model::direct_input::EndpointPids>| {
+            pids.is_some_and(|p| p.involves(crate::autonomy::is_protected_pid_raw))
+        };
+        let to_resolved = drag_to
+            .and_then(|pt| cg::user_display_hit_at(pt).map(|h| (pt, h)))
+            .filter(|(_, h)| h.owner_known)
+            .map(|(pt, h)| crate::loan::resolve_user_display_target(pt, h.target));
+        let to_pids = to_resolved.map(|(pids, _)| pids);
+        let to_protected = to_resolved.is_some_and(|(_, prot)| prot);
+        let (_, prompt, _) = crate::mac::activity::live_guards();
+        let needs_allow = agent_screen_model::direct_input::needs_user_allow(
+            protected(target_pids) || to_protected,
+            prompt,
+            crate::autonomy::unrestricted(),
+        );
+        (to_pids, needs_allow)
+    })
+    .await
 }
 
 #[expect(
@@ -381,24 +422,13 @@ pub(super) async fn queued_direct_input(
             crate::loan::release_direct_element(token);
         }
     };
-    let purpose = match crate::control::turn::purpose_arg(p.0) {
-        Ok(v) => v,
+    let (purpose, expect_secs) = match checked_intent(core, binding, p, cx) {
+        Ok(intent) => intent,
         Err(err) => {
             release_on_err(element_token);
             return Err(err);
         }
     };
-    let expect_secs = match crate::control::turn::expect_seconds_arg(p.0) {
-        Ok(v) => v,
-        Err(err) => {
-            release_on_err(element_token);
-            return Err(err);
-        }
-    };
-    if let Err(err) = live_user_display_guard(core, binding, cx) {
-        release_on_err(element_token);
-        return Err(err);
-    }
     let area = cg::display_bounds(id);
     let display_name = core.read_with(cx, |c, _| {
         c.displays
@@ -412,25 +442,7 @@ pub(super) async fn queued_direct_input(
         agent_screen_model::input_queue::DirectAction::Drag { to, .. } => Some(*to),
         _ => None,
     };
-    let (to_pids, needs_allow) = off(cx, move || {
-        let protected = |pids: Option<agent_screen_model::direct_input::EndpointPids>| {
-            pids.is_some_and(|p| p.involves(crate::autonomy::is_protected_pid_raw))
-        };
-        let to_resolved = drag_to
-            .and_then(|pt| cg::user_display_hit_at(pt).map(|h| (pt, h)))
-            .filter(|(_, h)| h.owner_known)
-            .map(|(pt, h)| crate::loan::resolve_user_display_target(pt, h.target));
-        let to_pids = to_resolved.map(|(pids, _)| pids);
-        let to_protected = to_resolved.is_some_and(|(_, prot)| prot);
-        let (_, prompt, _) = crate::mac::activity::live_guards();
-        let needs_allow = agent_screen_model::direct_input::needs_user_allow(
-            protected(target_pids) || to_protected,
-            prompt,
-            crate::autonomy::unrestricted(),
-        );
-        (to_pids, needs_allow)
-    })
-    .await;
+    let (to_pids, needs_allow) = direct_endpoints(drag_to, target_pids, cx).await;
     let plan =
         agent_screen_model::input_queue::Plan::Direct(agent_screen_model::input_queue::Direct {
             area,

@@ -11,36 +11,43 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e E2E_NOW=1 cargo e2e onboarding
 
+#![expect(
+    clippy::float_cmp,
+    reason = "window frames are whole points read back from the system, so exact equality is the check"
+)]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, capture, check, debug_app, debug_pid, instance, json, out, run, sh_lenient,
-    sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, Frame, capture, check, debug_app, debug_pid, e2e_eprintln, e2e_println, instance,
+    json, out, run, sh_lenient, sleep_ms, stop_test_app, windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() || std::env::var_os("E2E_NOW").is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e E2E_NOW=1: the window shows on your screen");
+        e2e_eprintln!(
+            "run with AGENTSCREEN_INSTANCE=e2e E2E_NOW=1: the window shows on your screen"
+        );
         return ExitCode::FAILURE;
     }
     run(|| {
         let dir = out().join("onboarding");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir)?;
         // A test app started earlier has another environment.
         stop_test_app();
         let (tccutil, open) = stand_ins(&dir)?;
         let home = agents_home(&dir)?;
-        start_test_app(&[
-            ("AGENTSCREEN_TCCUTIL", path(&tccutil)),
-            ("AGENTSCREEN_OPEN", path(&open)),
-            ("AGENTSCREEN_AGENTS_HOME", path(&home)),
-        ])?;
-        let result = test(&dir);
-        stop_test_app();
-        result
+        with_test_app(
+            &[
+                ("AGENTSCREEN_TCCUTIL", path(&tccutil)),
+                ("AGENTSCREEN_OPEN", path(&open)),
+                ("AGENTSCREEN_AGENTS_HOME", path(&home)),
+            ],
+            || test(&dir),
+        )
     })
 }
 
@@ -58,11 +65,12 @@ fn test(dir: &Path) -> Result<()> {
                     format!("{} pt high", w.height),
                 );
                 if let Ok(file) = capture(name, [w.x, w.y, w.width, w.height]) {
-                    let _ = std::process::Command::new("/usr/bin/sips")
+                    std::process::Command::new("/usr/bin/sips")
                         .args(["-Z", "1200"])
                         .arg(&file)
-                        .output();
-                    println!("     {}", file.display());
+                        .output()
+                        .ok();
+                    e2e_println!("     {}", file.display());
                 }
             }
             None => {
@@ -287,7 +295,11 @@ fn reset_helper(control: &Control, dir: &Path) -> Result<()> {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()?;
-        child.stdin.take().unwrap().write_all(input.as_bytes())?;
+        child
+            .stdin
+            .take()
+            .context("the child's stdin is piped")?
+            .write_all(input.as_bytes())?;
         Ok(child.wait_with_output()?)
     };
     std::fs::write(dir.join("tccutil.log"), "")?;
@@ -323,10 +335,10 @@ fn reset_helper(control: &Control, dir: &Path) -> Result<()> {
     // This script started the test app, so its exit leaves a zombie the
     // helper's `kill -0` still sees until reaped; launchd reaps the real
     // app at once.
-    if let Some(pid) = pid {
+    if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
         for _ in 0..150 {
             // SAFETY: waitpid on our own child, without blocking.
-            let reaped = unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+            let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
             if reaped != 0 {
                 break;
             }
@@ -359,7 +371,7 @@ fn reset_helper(control: &Control, dir: &Path) -> Result<()> {
 /// The copy Move to Applications makes, into `dir/Applications`.
 fn move_app(control: &Control, dir: &Path) -> Result<()> {
     let source = dir.join("Download/Agent Screen.app");
-    std::fs::create_dir_all(source.parent().unwrap())?;
+    std::fs::create_dir_all(source.parent().expect("the path has a parent directory"))?;
     sh_lenient("/usr/bin/ditto", &[path(&debug_app()), path(&source)]);
     sh_lenient(
         "/usr/bin/xattr",

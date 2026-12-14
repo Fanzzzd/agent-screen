@@ -9,25 +9,21 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, capture, check, debug_pid, instance, json, open_stage, pixel, run, sleep_ms,
-    start_test_app, stop_test_app, windows_of,
+    Control, capture, check, debug_pid, json, open_stage, pixel, run_e2e, sleep_ms, windows_of,
+    with_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
-    if instance().is_none() {
-        eprintln!("run with AGENTSCREEN_INSTANCE=e2e");
-        return ExitCode::FAILURE;
-    }
-    run(|| {
+    run_e2e(|| {
         // No spares made meanwhile: every "+" makes a display.
-        start_test_app(&[
-            ("AGENTSCREEN_LANG", "en"),
-            ("AGENTSCREEN_IDLE_SECS", "1000000"),
-        ])?;
-        let result = test();
-        stop_test_app();
-        result
+        with_test_app(
+            &[
+                ("AGENTSCREEN_LANG", "en"),
+                ("AGENTSCREEN_IDLE_SECS", "1000000"),
+            ],
+            test,
+        )
     })
 }
 

@@ -8,6 +8,9 @@ use agent_screen_model::viewer_press::dragged_window_origin;
 
 #[test]
 fn r4_overhanging_and_covered_spares_cause_zero_tidy_churn_while_pick_spare_skips_covered() {
+    const READY: usize = 2;
+    const MAX_SPARES: usize = 3;
+
     let live_area = Rect::new(2560.0, -800.0, 1280.0, 800.0);
     let spare_s1 = Rect::new(3840.0, -800.0, 1280.0, 800.0);
 
@@ -30,8 +33,6 @@ fn r4_overhanging_and_covered_spares_cause_zero_tidy_churn_while_pick_spare_skip
     // Simulate 8 consecutive warm idle `tidy` ticks (both unexpired and expired) for:
     // (a) neighbor overhang (`physically_covered = false`)
     // (b) foreign recorded window stranded on S1 (`physically_covered = true`)
-    const READY: usize = 2;
-    const MAX_SPARES: usize = 3;
     let mut releases = 0usize;
     let mut creations = 0usize;
 
@@ -188,6 +189,7 @@ fn r4_retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
 }
 
 #[test]
+#[expect(clippy::float_cmp, reason = "exact float equality in drag clamp test")]
 fn r4_very_tall_window_follows_drag_direction() {
     let area = Rect::new(0.0, 0.0, 900.0, 600.0);
     let frame = Rect::new(340.0, -100.0, 220.0, 1300.0);

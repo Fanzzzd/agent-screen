@@ -86,8 +86,8 @@ impl Displays {
             Grip::Tile(_) => {
                 if let Some(drag) = self.draft.drag() {
                     let to = (
-                        drag.from.x + dx as f64 / fit.scale,
-                        drag.from.y + dy as f64 / fit.scale,
+                        drag.from.x + f64::from(dx) / fit.scale,
+                        drag.from.y + f64::from(dy) / fit.scale,
                     );
                     self.draft.drag_to(to);
                     self.applied = None;
@@ -187,11 +187,12 @@ impl Displays {
                 Ok(task) => task.await,
                 Err(_) => Err(ArrangeError::Changed),
             };
-            let _ = this.update(cx, |d, cx| {
+            this.update(cx, |d, cx| {
                 d.applying = false;
                 d.finish(result, cx);
                 d.refresh(cx);
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -262,7 +263,7 @@ impl Displays {
     /// until `drop`.
     /// Apply moves real screens only from a click: a script applies only
     /// a preview's made-up ones.
-    pub fn debug_arrange(
+    pub(crate) fn debug_arrange(
         &mut self,
         action: &str,
         id: Option<DisplayId>,

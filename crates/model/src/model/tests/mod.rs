@@ -8,6 +8,10 @@ mod lifecycle;
 mod placement;
 mod records;
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "call sites pass the Option the API takes"
+)]
 fn owner(connection: u64) -> Option<Owner> {
     Some(Owner {
         session_key: "s".into(),
@@ -23,7 +27,6 @@ fn displays() -> Displays<()> {
     d
 }
 
-/// Claim and confirm, as place_window does around the move.
 fn over(
     d: &mut Displays<()>,
     id: DisplayId,
@@ -56,6 +59,10 @@ fn grant_safari(d: &mut Displays<()>) {
     }]);
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "call sites pass the Option the API takes"
+)]
 fn session_owner(key: &str, connection: u64, title: &str) -> Option<Owner> {
     Some(Owner {
         session_key: key.into(),

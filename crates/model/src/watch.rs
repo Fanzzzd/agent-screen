@@ -1,6 +1,6 @@
-//! wait_for_change's rules: what an agent waits for in a window's element
+//! `wait_for_change`'s rules: what an agent waits for in a window's element
 //! tree, when a wait fires, how long it may last and how often the app
-//! reads the tree. Trees are get_window_state's text form; `tree::changes`
+//! reads the tree. Trees are `get_window_state`'s text form; `tree::changes`
 //! makes the + / ~ / - list.
 
 use serde_json::Value;
@@ -55,7 +55,7 @@ pub struct Match {
 }
 
 impl Match {
-    fn from_json(name: &str, value: &Value) -> Result<Option<Match>, String> {
+    fn from_json(name: &str, value: &Value) -> Result<Option<Self>, String> {
         let object = match value {
             Value::Null => return Ok(None),
             Value::Object(object) => object,
@@ -80,7 +80,7 @@ impl Match {
         if role.is_none() && text.is_none() {
             return Err(format!("{name} needs role, text or both"));
         }
-        Ok(Some(Match { role, text }))
+        Ok(Some(Self { role, text }))
     }
 
     /// Whether a tree line's element matches. Text is looked for in the
@@ -118,7 +118,7 @@ impl Conditions {
     /// From `{ changed, appears: { role, text }, disappears: { role, text } }`,
     /// every key optional. With neither appears nor disappears, any change
     /// fires.
-    pub fn from_json(value: &Value) -> Result<Conditions, String> {
+    pub fn from_json(value: &Value) -> Result<Self, String> {
         let empty = serde_json::Map::new();
         let object = match value {
             Value::Null => &empty,
@@ -144,7 +144,7 @@ impl Conditions {
                 "nothing to wait for: leave changed out, or give appears or disappears".into(),
             );
         }
-        Ok(Conditions {
+        Ok(Self {
             changed,
             appears,
             disappears,
@@ -165,16 +165,16 @@ impl Fired {
     /// Its name on the control socket and in the agent's result.
     pub fn name(&self) -> &'static str {
         match self {
-            Fired::Appeared(_) => "appeared",
-            Fired::Disappeared(_) => "disappeared",
-            Fired::Changed => "changed",
+            Self::Appeared(_) => "appeared",
+            Self::Disappeared(_) => "disappeared",
+            Self::Changed => "changed",
         }
     }
 
     pub fn elements(&self) -> &[String] {
         match self {
-            Fired::Appeared(lines) | Fired::Disappeared(lines) => lines,
-            Fired::Changed => &[],
+            Self::Appeared(lines) | Self::Disappeared(lines) => lines,
+            Self::Changed => &[],
         }
     }
 }
@@ -234,9 +234,9 @@ pub struct Watch {
 impl Watch {
     /// A wait from the agent's last tree, or from its first read when
     /// `baseline` is None.
-    pub fn new(conditions: Conditions, baseline: Option<Read>) -> Watch {
+    pub fn new(conditions: Conditions, baseline: Option<Read>) -> Self {
         let any_cut = baseline.as_ref().is_some_and(|b| b.truncated);
-        Watch {
+        Self {
             conditions,
             baseline,
             last: None,
@@ -388,7 +388,7 @@ struct Element<'a> {
 }
 
 impl<'a> Element<'a> {
-    fn parse(line: &'a str) -> Option<Element<'a>> {
+    fn parse(line: &'a str) -> Option<Self> {
         let rest = line.trim_start().strip_prefix('[')?;
         let (number, rest) = rest.split_once("] ")?;
         let number = number.parse().ok();
@@ -466,13 +466,13 @@ mod tests {
 [3] button \"Send\" disabled at (600,20) 80×24
 [4] statictext value=\"Status: idle\" at (600,60) 200×20";
 
-    fn conditions(v: Value) -> Conditions {
-        Conditions::from_json(&v).unwrap()
+    fn conditions(v: &Value) -> Conditions {
+        Conditions::from_json(v).unwrap()
     }
 
     #[test]
     fn no_condition_means_any_change() {
-        let c = conditions(Value::Null);
+        let c = conditions(&Value::Null);
         assert_eq!(
             c,
             Conditions {
@@ -488,11 +488,11 @@ mod tests {
 
     #[test]
     fn appears_or_disappears_alone_ignores_other_changes() {
-        let c = conditions(json!({ "appears": { "text": "Delivered" } }));
+        let c = conditions(&json!({ "appears": { "text": "Delivered" } }));
         assert!(!c.changed);
         let status = BEFORE.replace("Status: idle", "Status: sending");
         assert!(check(&c, BEFORE, &status, false).is_empty());
-        let both = conditions(json!({ "changed": true, "appears": { "text": "Delivered" } }));
+        let both = conditions(&json!({ "changed": true, "appears": { "text": "Delivered" } }));
         assert_eq!(check(&both, BEFORE, &status, false), vec![Fired::Changed]);
     }
 
@@ -506,7 +506,7 @@ mod tests {
         assert!(bad(json!({ "appear": { "text": "x" } })).contains("unknown condition"));
         assert!(bad(json!({ "appears": "Delivered" })).contains("object"));
         assert!(bad(json!({ "changed": "yes" })).contains("true or false"));
-        let c = conditions(json!({ "disappears": { "role": "AXProgressIndicator" } }));
+        let c = conditions(&json!({ "disappears": { "role": "AXProgressIndicator" } }));
         assert_eq!(
             c.disappears.unwrap().role.as_deref(),
             Some("progressindicator")
@@ -521,7 +521,7 @@ mod tests {
   [5] statictext value=\"Delivered\" at (40,40) 300×20
 [3] button \"Send\" at (600,20) 80×24
 [4] statictext value=\"Status: sent\" at (600,60) 200×20";
-        let c = conditions(json!({
+        let c = conditions(&json!({
             "appears": { "role": "statictext", "text": "delivered" },
             "disappears": { "text": "sending" }
         }));
@@ -537,7 +537,7 @@ mod tests {
             ]
         );
         // The role must match too, as role or subrole.
-        let button = conditions(json!({ "appears": { "role": "button", "text": "Delivered" } }));
+        let button = conditions(&json!({ "appears": { "role": "button", "text": "Delivered" } }));
         assert!(check(&button, BEFORE, after, false).is_empty());
         let sub = "[7] button(switch) \"Wi-Fi\" at (1,1) 2×2";
         assert!(
@@ -550,7 +550,7 @@ mod tests {
 
     #[test]
     fn a_rebuilt_list_is_no_appearance_but_a_second_equal_row_is() {
-        let c = conditions(json!({ "appears": { "text": "Delivered" } }));
+        let c = conditions(&json!({ "appears": { "text": "Delivered" } }));
         let one = "[1] row\n  [2] statictext value=\"Delivered\" at (1,1) 2×2";
         let rebuilt = "[8] row\n  [9] statictext value=\"Delivered\" at (1,5) 2×2";
         assert!(check(&c, one, rebuilt, false).is_empty());
@@ -565,7 +565,7 @@ mod tests {
 
     #[test]
     fn focus_enabled_state_and_position_are_not_appearances() {
-        let c = conditions(json!({ "appears": { "role": "button", "text": "Send" } }));
+        let c = conditions(&json!({ "appears": { "role": "button", "text": "Send" } }));
         let enabled = BEFORE.replace(
             "\"Send\" disabled at (600,20)",
             "\"Send\" focused at (610,20)",
@@ -627,7 +627,7 @@ mod tests {
     #[test]
     fn nothing_disappears_past_the_element_budget() {
         let c = conditions(
-            json!({ "disappears": { "text": "sending" }, "appears": { "text": "Delivered" } }),
+            &json!({ "disappears": { "text": "sending" }, "appears": { "text": "Delivered" } }),
         );
         let pushed = BEFORE.replace(
             "  [2] statictext value=\"Sending…\" at (40,40) 300×20\n",
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn a_cut_read_turns_disappears_off_for_that_read_only() {
-        let c = conditions(json!({ "disappears": { "text": "sending" } }));
+        let c = conditions(&json!({ "disappears": { "text": "sending" } }));
         let read = |tree: &str, truncated| Read {
             tree: tree.into(),
             truncated,

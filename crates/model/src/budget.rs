@@ -1,16 +1,17 @@
 //! Limits on adding virtual displays. Each display added is a
 //! reconfiguration every app on the Mac handles, and while it is connected
-//! ColorSync answers more requests (ADR 0009). Two rules keep that in
+//! `ColorSync` answers more requests (ADR 0009). Two rules keep that in
 //! bounds: agents get `limit` new displays per `window`, and no display is
-//! added once WindowServer's color request would take longer than
+//! added once `WindowServer`'s color request would take longer than
 //! `BUDGET_MS`.
 
 use crate::arrangement::OldSide;
+use crate::sync::LockExt as _;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The longest an answer to WindowServer's color request may take, against
+/// The longest an answer to `WindowServer`'s color request may take, against
 /// its 50 ms limit (ADR 0009).
 pub const BUDGET_MS: f64 = 40.0;
 
@@ -24,7 +25,7 @@ pub struct MadeLimit {
 
 impl MadeLimit {
     pub fn new(limit: usize, window: Duration) -> Self {
-        MadeLimit {
+        Self {
             made: VecDeque::new(),
             limit,
             window,
@@ -56,22 +57,23 @@ impl MadeLimit {
     }
 }
 
-/// What ColorSync keeps, as the last helper run or count found it.
+/// What `ColorSync` keeps, as the last helper run or count found it.
 #[derive(Clone, Copy, Debug)]
 pub struct ColorState {
-    /// Display records ColorSync keeps; `None` till first counted.
+    /// Display records `ColorSync` keeps; `None` till first counted.
     pub records: Option<usize>,
     /// The helper is set up, which makes each record cheaper to look up.
     pub helper_ready: bool,
 }
 
 impl ColorState {
-    /// How long WindowServer's color request takes with `online` displays,
+    /// How long `WindowServer`'s color request takes with `online` displays,
     /// in ms.
     pub fn request_ms(&self, online: usize) -> f64 {
         let per_record = if self.helper_ready { 0.05 } else { 0.2 };
-        let records = self.records.unwrap_or(0) as f64;
-        online as f64 * (1.0 + records * per_record)
+        let count = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+        let records = count(self.records.unwrap_or(0));
+        count(online) * (1.0 + records * per_record)
     }
 
     /// The most displays online this state allows, or None till counted.
@@ -376,9 +378,7 @@ impl Making {
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.locked()
     }
 }
 
@@ -411,4 +411,5 @@ pub enum Budget {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in budget tests")]
 mod tests;

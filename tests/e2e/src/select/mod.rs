@@ -9,6 +9,8 @@ mod tests;
 
 pub(crate) use paths::PATHS;
 
+use std::fmt::Write as _;
+
 use crate::manifest::{Area, SCRIPTS, Script, Tier, find};
 
 /// Folders and files whose changes can break the app or the scripts.
@@ -108,7 +110,7 @@ fn list(names: &[String]) -> String {
     const SHOWN: usize = 4;
     let mut text = names[..names.len().min(SHOWN)].join(", ");
     if names.len() > SHOWN {
-        text.push_str(&format!(" and {} more", names.len() - SHOWN));
+        write!(text, " and {} more", names.len() - SHOWN).ok();
     }
     text
 }
@@ -189,14 +191,12 @@ pub fn select(wanted: &Wanted) -> Selection {
         .changed
         .as_ref()
         .map(|files| changed(files, &mut notes));
-    let picked: Vec<&'static Script> = SCRIPTS
+    let (by_hand, mut scripts): (Vec<&'static Script>, Vec<&'static Script>) = SCRIPTS
         .iter()
         .filter(|s| named.as_ref().is_none_or(|names| names.contains(&s.name)))
         .filter(|s| wanted.areas.is_empty() || wanted.areas.iter().any(|&a| s.covers(a)))
         .filter(|s| wanted.tier != Some(Tier::Core) || s.tier == Tier::Core)
-        .collect();
-    let (by_hand, mut scripts): (Vec<&'static Script>, Vec<&'static Script>) =
-        picked.into_iter().partition(|s| s.tier == Tier::Manual);
+        .partition(|s| s.tier == Tier::Manual);
     let mut skipped_hands_off = Vec::new();
     if wanted.while_you_work {
         let (hands_off, quiet): (Vec<&'static Script>, Vec<&'static Script>) =

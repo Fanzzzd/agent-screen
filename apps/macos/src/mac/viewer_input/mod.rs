@@ -1,7 +1,7 @@
 //! The user's input on the Viewer's display image, forwarded to the Agent
 //! Display.
 //!
-//! A local event monitor takes the NSEvents themselves rather than GPUI's
+//! A local event monitor takes the `NSEvents` themselves rather than GPUI's
 //! versions of them: those drop scroll and momentum phases, turn a
 //! Control-click into a right click, and keep only five modifier flags.
 //! Events outside the image, and every event while the Dismissal sheet is
@@ -21,18 +21,21 @@
 //! The answer routes them; when the wait runs out they go as keys. Held
 //! keys belong to a generation too, and a drop discards them.
 
+use agent_screen_model::sync::LockExt as _;
 mod events;
 mod ime_bridge;
 mod inject;
 mod private_tap;
 mod release;
-pub use ime_bridge::{
+pub(crate) use ime_bridge::{
     caret_in_window, commit, commit_composition, drop_composition, held_ms, ignored,
     input_context_current, inspections, lookup_answered, marked, secrecy, secure, secure_found,
     set_marked,
 };
-pub use inject::{inject_click, inject_key, inject_mouse, inject_shift, inject_text_input};
-pub use private_tap::{install_private_press, key_before_press, private_press, set_menu_open};
+pub(crate) use inject::{inject_click, inject_key, inject_mouse, inject_shift, inject_text_input};
+pub(crate) use private_tap::{
+    install_private_press, key_before_press, private_press, set_menu_open,
+};
 
 #[cfg(test)]
 mod tests;
@@ -86,7 +89,7 @@ impl PressedButton {
 }
 
 struct State<F = Forwarder> {
-    /// The Viewer's NSWindow.
+    /// The Viewer's `NSWindow`.
     window: usize,
     display: Option<(u32, F)>,
     /// The display image in window points, top-left origin.
@@ -188,7 +191,7 @@ fn set_pressed(s: &mut State, pressed: Option<PressedButton>) {
     s.pressed_epoch = pressed.map(|_| {
         TAKEN_EPOCH
             .with(Cell::get)
-            .unwrap_or_else(|| PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch)
+            .unwrap_or_else(|| PRIVATE_GATE.locked().epoch)
     });
     report_input(s);
 }
@@ -226,7 +229,7 @@ struct Through {
 
 /// Tests: what the input method does with a key, in place of the user's.
 #[derive(Clone, Debug)]
-pub enum Script {
+pub(crate) enum Script {
     /// Marks this text.
     Mark(String),
     /// Inserts this text.
@@ -241,14 +244,14 @@ pub enum Script {
 }
 
 impl Script {
-    pub fn parse(text: &str) -> Option<Script> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         Some(match text {
-            "pass" => Script::Pass,
-            "nothing" => Script::Nothing,
+            "pass" => Self::Pass,
+            "nothing" => Self::Nothing,
             _ => match text.split_once(':')? {
-                ("mark", t) => Script::Mark(t.into()),
-                ("insert", t) => Script::Insert(t.into()),
-                ("insertcommand", t) => Script::InsertCommand(t.into()),
+                ("mark", t) => Self::Mark(t.into()),
+                ("insert", t) => Self::Insert(t.into()),
+                ("insertcommand", t) => Self::InsertCommand(t.into()),
                 _ => return None,
             },
         })
@@ -303,14 +306,14 @@ fn note_route(code: u16, route: &'static str) {
 }
 
 /// Each key press's final route, by key code, for tests.
-pub fn routes() -> Vec<(u16, &'static str)> {
+pub(crate) fn routes() -> Vec<(u16, &'static str)> {
     ROUTES.with(|r| r.borrow().clone())
 }
 
 /// How many compositions were dropped as a password field turned out to
 /// have the keyboard, for tests: none should be, when the lookup came
 /// first.
-pub fn secure_found_count() -> u64 {
+pub(crate) fn secure_found_count() -> u64 {
     SECURE_FOUND.with(Cell::get)
 }
 
@@ -323,7 +326,7 @@ fn given_up(s: &State) -> bool {
 /// The Takeover of `display` started or ended. An end drops a composition,
 /// now, before the card or anything else can take the keyboard and commit
 /// it. A start keeps the one the key that started it began.
-pub fn takeover_changed(display: u32, active: bool) {
+pub(crate) fn takeover_changed(display: u32, active: bool) {
     let shown = STATE.with(|s| match s.try_borrow() {
         Ok(s) => Ok(s.display.as_ref().map(|(d, _)| *d)),
         Err(_) => Err(()),
@@ -356,7 +359,8 @@ pub fn takeover_changed(display: u32, active: bool) {
 /// for the key itself, "text" for composed text, "inputMethod" for
 /// nothing yet, "held" for waiting on the focus lookup.
 /// A key a test types in the Viewer.
-pub struct TestKey<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct TestKey<'a> {
     pub code: u16,
     pub shift: bool,
     pub command: bool,
@@ -365,16 +369,33 @@ pub struct TestKey<'a> {
     pub repeat: bool,
 }
 
-pub fn attach(window: &NSWindow) {
+/// The Viewer window `attach` recorded at `address`, or None before it.
+pub(super) fn window_at<'a>(address: usize) -> Option<&'a NSWindow> {
+    if address == 0 {
+        return None;
+    }
+    // SAFETY: a non-zero `address` is the one `attach` stored from a live `&NSWindow` on the main thread. The Viewer
+    // window lives as long as the app and every caller runs on the main thread, so the pointer stays valid and is only
+    // used for AppKit calls there.
+    Some(unsafe { &*(address as *const NSWindow) })
+}
+
+/// The window's number as the u32 the taps and the press log use. A window
+/// off screen has a negative number: 0, which no window has.
+pub(super) fn window_number(window: &NSWindow) -> u32 {
+    u32::try_from(window.windowNumber()).unwrap_or(0)
+}
+
+pub(crate) fn attach(window: &NSWindow) {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        s.window = window as *const NSWindow as usize;
+        s.window = std::ptr::from_ref::<NSWindow>(window) as usize;
         publish_picture_and_bump(&s, false);
     });
 }
 
 /// The display the Viewer shows, or None once it is closed.
-pub fn show(display: Option<(u32, Forwarder)>) {
+pub(crate) fn show(display: Option<(u32, Forwarder)>) {
     let (plan, inspect) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let changing = s.display.as_ref().map(|(id, _)| *id) != display.as_ref().map(|(id, _)| *id);
@@ -403,7 +424,7 @@ pub fn show(display: Option<(u32, Forwarder)>) {
 /// key. When that is the input handler, which holds the state, the report
 /// waits for the event to finish: a second borrow would panic inside an
 /// AppKit callback and abort the app (issue #40).
-pub fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Option<[usize; 2]>) {
+pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Option<[usize; 2]>) {
     let result = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
             let newly_blocked = !s.blocked && blocked;
@@ -432,12 +453,12 @@ pub fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Option<[us
 
 /// The Viewer's frame and its display image, in global top-left points,
 /// for tests. None while the Viewer shows no display.
-pub fn debug_layout() -> Option<([f64; 4], [f64; 4], bool)> {
+pub(crate) fn debug_layout() -> Option<([f64; 4], [f64; 4], bool)> {
     STATE.with(|s| {
         let s = s.borrow();
         s.display.as_ref()?;
         let [cx, cy, cw, ch] = s.content?;
-        let window = unsafe { &*(s.window as *const NSWindow) };
+        let window = window_at(s.window)?;
         let f = window.frame();
         let top = native::primary_height() - (f.origin.y + f.size.height);
         Some((
@@ -452,7 +473,7 @@ thread_local! {
     /// The Viewer's Give menu, a panel of its own, and the press on the
     /// picture that closes it (`viewer_press::MenuPress`).
     static MENU: Cell<agent_screen_model::viewer_press::MenuPress> =
-        Cell::new(Default::default());
+        Cell::new(agent_screen_model::viewer_press::MenuPress::default());
     /// Epoch of the `Taken` event currently being dispatched by `private_taken`.
     static TAKEN_EPOCH: Cell<Option<u64>> = const { Cell::new(None) };
     /// Whether the Viewer was key right before the latest press on it,
@@ -471,7 +492,7 @@ fn drop_list_hold() {
     drop(after);
 }
 
-pub fn install() {
+pub(crate) fn install() {
     let mask = NSEventMask::LeftMouseDown
         | NSEventMask::LeftMouseDragged
         | NSEventMask::LeftMouseUp
@@ -488,15 +509,16 @@ pub fn install() {
         | NSEventMask::FlagsChanged;
     let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         let mtm = MainThreadMarker::new().expect("main thread");
+        // SAFETY: AppKit passes a non-null `NSEvent` that outlives this block call.
         if handle(unsafe { event.as_ref() }, mtm) {
             std::ptr::null_mut()
         } else {
             event.as_ptr()
         }
     });
-    if let Some(monitor) =
-        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }
-    {
+    // SAFETY: the block takes and returns what AppKit's local-monitor handler signature requires, and runs on the main thread; AppKit copies the block.
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
+    if let Some(monitor) = monitor {
         native::keep_monitor(monitor);
     }
     // Fallback when the private press tap is unavailable (or for auxiliary
@@ -505,6 +527,7 @@ pub fn install() {
     // mouse-up, so release only when the matching button came up.
     let up_mask = NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp | NSEventMask::OtherMouseUp;
     let global_up = RcBlock::new(move |event: NonNull<NSEvent>| {
+        // SAFETY: AppKit passes a non-null `NSEvent` that outlives this block call.
         let ev = unsafe { event.as_ref() };
         if super::real_input::is_ours(ev) {
             return;
@@ -515,7 +538,7 @@ pub fn install() {
         if private_press() && button.number <= 2 {
             return;
         }
-        let epoch = PRIVATE_GATE.lock().unwrap_or_else(|e| e.into_inner()).epoch;
+        let epoch = PRIVATE_GATE.locked().epoch;
         release_lost_press_matching(epoch, Some(button));
     });
     if let Some(monitor) =

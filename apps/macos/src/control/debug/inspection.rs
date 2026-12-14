@@ -1,5 +1,7 @@
 use super::{Args, AsyncApp, ControlError, Core, Entity, Value, json, off};
+use crate::mac::armed_hold;
 use crate::mac::cg;
+use objc2_app_kit::NSEventType;
 use serde_json::Map;
 use std::time::Duration;
 
@@ -15,9 +17,12 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
     });
     let state = shown.and_then(|id| {
         core.read_with(cx, |c, _| {
-            c.displays
-                .get(id)
-                .map(|d| (d.takeover, d.ended.map(|r| r.tag())))
+            c.displays.get(id).map(|d| {
+                (
+                    d.takeover,
+                    d.ended.map(agent_screen_model::model::EndReason::tag),
+                )
+            })
         })
     });
     // Whether the shown display's stream showed another display.
@@ -120,7 +125,7 @@ pub(super) async fn debug_viewer_input(
     // A frame from the display's stream leaves the Viewer to draw,
     // as it nearly always is while the user works in it.
     if p.int("key") == Some(1) {
-        cx.update(|cx| cx.refresh_windows());
+        cx.update(gpui::App::refresh_windows);
     }
     let mut routed = None;
     let mut secrecy = None;
@@ -159,7 +164,6 @@ pub(super) async fn debug_viewer_input(
             };
             // `phase`: "down" or "up" alone, else both; `repeat`:
             // the press is a held key's repeat.
-            use objc2_app_kit::NSEventType;
             let kinds: &[NSEventType] = match p.string("phase").as_deref() {
                 None => &[NSEventType::KeyDown, NSEventType::KeyUp],
                 Some("down") => &[NSEventType::KeyDown],
@@ -169,13 +173,14 @@ pub(super) async fn debug_viewer_input(
             secrecy = Some(secrecy_name(viewer_input::secrecy()));
             let characters = p.string("characters").unwrap_or_default();
             let key = viewer_input::TestKey {
-                code: p.int("code").unwrap_or(0) as u16,
+                code: u16::try_from(p.int("code").unwrap_or(0)).unwrap_or_default(),
                 shift: p.int("shift").unwrap_or(0) == 1,
                 command: p.int("command").unwrap_or(0) == 1,
                 characters: &characters,
                 repeat: p.int("repeat").unwrap_or(0) == 1,
             };
-            viewer_input::inject_key(key, source, script, kinds).map(|route| routed = Some(route))
+            viewer_input::inject_key(key, source, script.as_ref(), kinds)
+                .map(|route| routed = Some(route))
         }
         // Shift pressed (`down`: 1) or released.
         Some("shift") => {
@@ -185,7 +190,6 @@ pub(super) async fn debug_viewer_input(
         // A press, a drag in steps and a release, as a hand on
         // the trackpad makes them.
         Some("drag") => {
-            use objc2_app_kit::NSEventType;
             let from = (p.number("x").unwrap_or(0.5), p.number("y").unwrap_or(0.5));
             let to = (
                 p.number("toX").unwrap_or(0.5),
@@ -197,7 +201,7 @@ pub(super) async fn debug_viewer_input(
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
-                let t = step as f64 / 20.0;
+                let t = f64::from(step) / 20.0;
                 viewer_input::inject_mouse(
                     NSEventType::LeftMouseDragged,
                     from.0 + (to.0 - from.0) * t,
@@ -211,7 +215,7 @@ pub(super) async fn debug_viewer_input(
         // user composes: text marked, or the composition ended.
         Some(kind @ ("mark" | "commit")) => {
             // A frame paints the Viewer's input handler first.
-            cx.update(|cx| cx.refresh_windows());
+            cx.update(gpui::App::refresh_windows);
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
@@ -244,7 +248,7 @@ pub(super) fn debug_input_observer(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Va
     }))
 }
 
-pub(super) fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
+pub(super) fn debug_card(cx: &mut AsyncApp) -> Value {
     let (width, buttons) = crate::ui::cards::help::painted_buttons();
     let buttons: Map<String, Value> = buttons
         .into_iter()
@@ -272,7 +276,7 @@ pub(super) fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let update = crate::ui::shell::current()
         .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_update()).ok())
         .unwrap_or(Value::Null);
-    Ok(json!({
+    json!({
         "report": report,
         "crash": crash,
         "resumed": resumed,
@@ -284,7 +288,7 @@ pub(super) fn debug_card(cx: &mut AsyncApp) -> Result<Value, ControlError> {
         "cardKeys": state.get("cardKeys"),
         "highlighted": state.get("highlighted"),
         "reply": state.get("reply"),
-    }))
+    })
 }
 
 /// The Autonomy Mode as it is: the setting, whether the Stop chord is
@@ -295,7 +299,7 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
     // `holdFails` makes the armed hold fail to start, `observerDown` makes
     // the input observer read as not running. None of these sends input.
     if let Some(on) = p.bool("holdFails") {
-        crate::mac::armed_hold::debug_fail(on);
+        armed_hold::debug_fail(on);
     }
     if let Some(on) = p.bool("observerDown") {
         crate::mac::real_input::debug_down(on);
@@ -336,17 +340,16 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             if running.is_none() {
                 return Some("the expected request isn't running");
             }
-            if !crate::mac::armed_hold::armed() {
+            if !armed_hold::armed() {
                 return Some("no armed hold");
             }
             None
         });
-        match refused {
-            Some(why) => json!({ "kept": false, "refused": why }),
-            None => {
-                let kept = u16::try_from(keycode).is_ok_and(crate::mac::armed_hold::debug_key);
-                json!({ "kept": kept, "refused": (!kept).then_some("the hold didn't keep it") })
-            }
+        if let Some(why) = refused {
+            json!({ "kept": false, "refused": why })
+        } else {
+            let kept = u16::try_from(keycode).is_ok_and(armed_hold::debug_key);
+            json!({ "kept": kept, "refused": (!kept).then_some("the hold didn't keep it") })
         }
     });
     // Nothing drives the queue here: a grant must open by the shell's own
@@ -359,13 +362,13 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
         reply["seal"] = json!(crate::autonomy::seal_status().as_str());
         reply["sealer"] = json!(crate::state::sealer_kind().as_str());
         reply["keychainCalls"] = json!(crate::mac::keychain::keychain_calls());
-        reply["notice"] = json!(crate::autonomy::seal_notice().map(|n| n.line()));
+        reply["notice"] =
+            json!(crate::autonomy::seal_notice().map(crate::autonomy::SealNotice::line));
         reply["hotkey"] = json!(crate::mac::hotkey::registered());
         reply["kept"] = json!(a.kept.ids().collect::<Vec<_>>());
         reply["protected"] = json!(a.protected_list());
         reply["clients"] = json!(crate::autonomy::clients());
         reply["tracker"] = crate::mac::activity::debug_json();
-        use crate::mac::armed_hold;
         reply["armedHold"] = json!({
             "armed": armed_hold::armed(),
             "held": armed_hold::held(),
@@ -377,8 +380,17 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
                 "discarded": s.discarded,
             })),
         });
-        reply["grant"] = json!(c.input_queue.queue.mode_grant().map(|m| m.as_str()));
-        reply["waitingOn"] = json!(c.input_queue.waiting_on.map(|w| w.waiting_on()));
+        reply["grant"] = json!(
+            c.input_queue
+                .queue
+                .mode_grant()
+                .map(agent_screen_model::autonomy::Mode::as_str)
+        );
+        reply["waitingOn"] = json!(
+            c.input_queue
+                .waiting_on
+                .map(agent_screen_model::autonomy::ModeWait::waiting_on)
+        );
         if let Some(injected) = &injected {
             reply["injected"] = injected.clone();
         }
@@ -461,8 +473,8 @@ pub(super) async fn debug_glow(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value,
         .map(|g| {
             (
                 g.window,
-                (g.frame.width * g.backing).round() as usize,
-                (g.frame.height * g.backing).round() as usize,
+                crate::num::round_usize(g.frame.width * g.backing),
+                crate::num::round_usize(g.frame.height * g.backing),
             )
         })
         .collect();
@@ -504,8 +516,8 @@ pub(super) async fn debug_glow(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value,
                 .map(|(_, shot)| match shot {
                     Ok((w, h, a)) => {
                         let read = |(x, y): (f64, f64)| {
-                            let px = ((x * g.backing) as usize).min(w - 1);
-                            let py = ((y * g.backing) as usize).min(h - 1);
+                            let px = crate::num::round_usize((x * g.backing).floor()).min(w - 1);
+                            let py = crate::num::round_usize((y * g.backing).floor()).min(h - 1);
                             (f64::from(a[py * w + px]) / 255.0 * 1000.0).round() / 1000.0
                         };
                         let mut places = Map::new();
@@ -538,7 +550,7 @@ pub(super) async fn debug_glow(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value,
         .collect();
     Ok(json!({
         "state": state.name(),
-        "preview": preview.map(|g| g.name()),
+        "preview": preview.map(Glow::name),
         "screens": screens,
         "onAgentDisplays": on_agent_displays,
         "rasterized": !probes.is_empty() && probes.iter().all(|g| g.rasterized),

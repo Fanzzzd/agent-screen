@@ -19,7 +19,7 @@
 //! one at most at a single corner point, never along an edge, so the real
 //! cursor can't slide onto it (#132). It must also sit beyond every user
 //! display on its side and no lower than the top of the outermost one: never
-//! between them, and not in a bottom corner, where AeroSpace hides the
+//! between them, and not in a bottom corner, where `AeroSpace` hides the
 //! windows of other workspaces and a display would show them to agents.
 //!
 //! The side matters to Universal Control: it attaches a linked Mac to the
@@ -48,7 +48,7 @@ pub enum Role {
     /// One of the user's displays.
     User,
     /// A display Agent Screen doesn't place but must keep clear of: another
-    /// instance's, or AeroSpace's closet.
+    /// instance's, or `AeroSpace`'s closet.
     Fixed,
     /// Agent Screen's own, placed in this order.
     Ours { order: u64 },
@@ -83,30 +83,31 @@ pub enum Side {
 }
 
 impl Side {
-    pub const ALL: [Side; 2] = [Side::Left, Side::Right];
+    pub const ALL: [Self; 2] = [Self::Left, Self::Right];
 
     /// The name the setting's file and the control socket use.
     pub fn as_str(self) -> &'static str {
         match self {
-            Side::Left => "left",
-            Side::Right => "right",
+            Self::Left => "left",
+            Self::Right => "right",
         }
     }
 
     /// A side from `as_str`'s names. None for anything else, such as a
     /// value a later version writes.
-    pub fn parse(text: &str) -> Option<Side> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text.trim() {
-            "left" => Some(Side::Left),
-            "right" => Some(Side::Right),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
             _ => None,
         }
     }
 
-    pub fn other(self) -> Side {
+    #[must_use]
+    pub fn other(self) -> Self {
         match self {
-            Side::Left => Side::Right,
-            Side::Right => Side::Left,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
         }
     }
 }
@@ -124,8 +125,8 @@ pub enum ParkMode {
 impl ParkMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            ParkMode::Auto => "auto",
-            ParkMode::Manual => "manual",
+            Self::Auto => "auto",
+            Self::Manual => "manual",
         }
     }
 }
@@ -138,23 +139,19 @@ pub enum ParkChoice {
 }
 
 impl ParkChoice {
-    pub const ALL: [ParkChoice; 3] = [
-        ParkChoice::Auto,
-        ParkChoice::Side(Side::Left),
-        ParkChoice::Side(Side::Right),
-    ];
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Side(Side::Left), Self::Side(Side::Right)];
 
     /// The name the control socket uses: `auto`, `left` or `right`.
     pub fn as_str(self) -> &'static str {
         match self {
-            ParkChoice::Auto => "auto",
-            ParkChoice::Side(side) => side.as_str(),
+            Self::Auto => "auto",
+            Self::Side(side) => side.as_str(),
         }
     }
 
-    pub fn parse(text: &str) -> Option<ParkChoice> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text.trim() {
-            "auto" => Some(ParkChoice::Auto),
+            "auto" => Some(Self::Auto),
             other => Side::parse(other).map(ParkChoice::Side),
         }
     }
@@ -162,7 +159,7 @@ impl ParkChoice {
 
 /// The setting as `park-side-<instance>.json` keeps it:
 /// `{"side": "left" | "right", "mode": "auto" | "manual"}`. `side` is
-/// always the side in effect, so AeroSpace's closet, which reads only
+/// always the side in effect, so `AeroSpace`'s closet, which reads only
 /// `side` (`"left"`, anything else is right), follows it in Auto too.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub struct ParkSetting {
@@ -174,7 +171,7 @@ impl ParkSetting {
     /// The setting in the file's text. No file, or a file without
     /// `mode`, as an earlier version wrote, is Auto; a side this version
     /// doesn't know is right.
-    pub fn parse(text: Option<&str>) -> ParkSetting {
+    pub fn parse(text: Option<&str>) -> Self {
         let value = text.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
         let field = |name: &str| {
             value
@@ -183,7 +180,7 @@ impl ParkSetting {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         };
-        ParkSetting {
+        Self {
             mode: match field("mode").as_deref().map(str::trim) {
                 Some("manual") => ParkMode::Manual,
                 _ => ParkMode::Auto,
@@ -210,13 +207,14 @@ impl ParkSetting {
     /// The setting after the user picks `choice`. Auto takes the side
     /// Universal Control asks for, `recommended`, or keeps the one in
     /// effect.
-    pub fn chosen(self, choice: ParkChoice, recommended: Option<Side>) -> ParkSetting {
+    #[must_use]
+    pub fn chosen(self, choice: ParkChoice, recommended: Option<Side>) -> Self {
         match choice {
-            ParkChoice::Auto => ParkSetting {
+            ParkChoice::Auto => Self {
                 mode: ParkMode::Auto,
                 side: recommended.unwrap_or(self.side),
             },
-            ParkChoice::Side(side) => ParkSetting {
+            ParkChoice::Side(side) => Self {
                 mode: ParkMode::Manual,
                 side,
             },
@@ -272,7 +270,7 @@ impl OldSide {
     /// The old side as `screens` show it. `in_use` are the displays with a
     /// session; `with_windows` the others that still have windows on them,
     /// spares or ended displays holding a stray window.
-    pub fn new(screens: &[Screen], side: Side, in_use: &[u32], with_windows: &[u32]) -> OldSide {
+    pub fn new(screens: &[Screen], side: Side, in_use: &[u32], with_windows: &[u32]) -> Self {
         let other = side.other();
         let parked: Vec<u32> = screens
             .iter()
@@ -292,7 +290,7 @@ impl OldSide {
             .into_iter()
             .filter(|id| !in_use.contains(id))
             .collect();
-        OldSide {
+        Self {
             parked,
             in_use,
             with_windows,
@@ -304,10 +302,10 @@ impl OldSide {
     /// counted since the user last changed the side: a probe from before
     /// the change says nothing about them. Every display there stays, and
     /// none is released or crosses, until a probe has counted them.
-    pub fn unprobed(screens: &[Screen], side: Side, in_use: &[u32]) -> OldSide {
-        OldSide {
+    pub fn unprobed(screens: &[Screen], side: Side, in_use: &[u32]) -> Self {
+        Self {
             unprobed: true,
-            ..OldSide::new(screens, side, in_use, &[])
+            ..Self::new(screens, side, in_use, &[])
         }
     }
 
@@ -315,11 +313,12 @@ impl OldSide {
     /// displays in `ids` are no part of it, wherever macOS put them. A new
     /// display that macOS restores to a spot on the old side parks on the
     /// current side like any other; it is never frozen where it landed.
-    pub fn arriving(&self, ids: &[u32]) -> OldSide {
+    #[must_use]
+    pub fn arriving(&self, ids: &[u32]) -> Self {
         let rest = |of: &[u32]| -> Vec<u32> {
             of.iter().copied().filter(|id| !ids.contains(id)).collect()
         };
-        OldSide {
+        Self {
             parked: rest(&self.parked),
             in_use: rest(&self.in_use),
             with_windows: rest(&self.with_windows),
@@ -358,7 +357,8 @@ impl OldSide {
 
     /// The old side once display `id`'s session ends, `windows` left on
     /// it: frozen still if anything else there is busy, or if windows stay.
-    pub fn ending(&self, id: u32, windows: bool) -> OldSide {
+    #[must_use]
+    pub fn ending(&self, id: u32, windows: bool) -> Self {
         let mut next = self.clone();
         next.in_use.retain(|&d| d != id);
         if windows && self.parked.contains(&id) && !next.with_windows.contains(&id) {

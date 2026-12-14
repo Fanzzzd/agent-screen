@@ -32,11 +32,11 @@ pub enum Listing {
 impl Listing {
     /// Whether a pick may hand it over.
     pub fn pickable(self) -> bool {
-        !matches!(self, Listing::Minimized(Err(_)))
+        !matches!(self, Self::Minimized(Err(_)))
     }
 
     pub fn minimized(self) -> bool {
-        matches!(self, Listing::Minimized(_))
+        matches!(self, Self::Minimized(_))
     }
 }
 
@@ -109,14 +109,19 @@ pub fn step(
             first
         };
     };
-    let mut at = from as isize;
+    let mut at = from;
     loop {
-        at += step.signum();
-        if at < 0 || at >= count as isize {
-            return Some(from);
+        let next = match step.signum() {
+            -1 => at.checked_sub(1),
+            1 => Some(at + 1),
+            _ => Some(at),
+        };
+        match next {
+            Some(n) if n < count => at = n,
+            _ => return Some(from),
         }
-        if pickable(at as usize) {
-            return Some(at as usize);
+        if pickable(at) {
+            return Some(at);
         }
     }
 }
@@ -145,16 +150,12 @@ mod tests {
         assert_eq!(jump(true, 0, |_| true), None);
     }
 
-    fn ok() -> Result<(), Refusal> {
-        Ok(())
-    }
-
     #[test]
     fn the_users_windows_on_their_screens_are_listed() {
         let shown = Whereabouts::OnScreen {
             on_agent_display: false,
         };
-        assert_eq!(listing(shown, ok), Some(Listing::Shown));
+        assert_eq!(listing(shown, || Ok(())), Some(Listing::Shown));
     }
 
     #[test]
@@ -162,13 +163,13 @@ mod tests {
         let there = Whereabouts::OnScreen {
             on_agent_display: true,
         };
-        assert_eq!(listing(there, ok), None);
+        assert_eq!(listing(there, || Ok(())), None);
     }
 
     #[test]
     fn a_minimized_window_is_listed_as_minimized() {
         let away = Whereabouts::Away(PutAway::Minimized);
-        assert_eq!(listing(away, ok), Some(Listing::Minimized(Ok(()))));
+        assert_eq!(listing(away, || Ok(())), Some(Listing::Minimized(Ok(()))));
         let front = listing(away, || Err(Refusal::AppInFront)).unwrap();
         assert_eq!(front, Listing::Minimized(Err(Refusal::AppInFront)));
         assert!(front.minimized() && !front.pickable());
@@ -185,7 +186,7 @@ mod tests {
             let asked = std::cell::Cell::new(false);
             let listed = listing(Whereabouts::Away(why), || {
                 asked.set(true);
-                ok()
+                Ok(())
             });
             assert_eq!(listed, None, "{why:?}");
             assert!(!asked.get(), "{why:?}: no need to ask the app");

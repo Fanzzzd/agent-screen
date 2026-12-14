@@ -4,6 +4,7 @@
 //! re-checking display bounds, window geometry, and containment before every
 //! real input event.
 
+use agent_screen_model::sync::LockExt as _;
 mod actions;
 mod direct;
 
@@ -24,27 +25,21 @@ static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
 
 /// Stash an AX element so an OS-free `DirectAction::Element` plan can carry
 /// its numeric token through `InputQueue` without linking macOS AX types.
-pub fn stash_direct_element(element: ax::Element) -> u64 {
+pub(crate) fn stash_direct_element(element: ax::Element) -> u64 {
     let token = NEXT_DIRECT_ELEMENT.fetch_add(1, Ordering::Relaxed);
-    let mut map = DIRECT_ELEMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = DIRECT_ELEMENTS.locked();
     map.insert(token, ax::Sendable(element));
     token
 }
 
 /// Drop a stashed AX element when its queued request is retired or fails to
 /// enqueue.
-pub fn release_direct_element(token: u64) {
-    DIRECT_ELEMENTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&token);
+pub(crate) fn release_direct_element(token: u64) {
+    DIRECT_ELEMENTS.locked().remove(&token);
 }
 
 fn take_direct_element(token: u64) -> Option<ax::Sendable> {
-    DIRECT_ELEMENTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&token)
+    DIRECT_ELEMENTS.locked().remove(&token)
 }
 
 /// Resolve both process IDs (window host + optional hosted remote view panel)
@@ -93,7 +88,7 @@ fn containment_ok(
 /// The wait ends at once when the user touches their mouse or keyboard
 /// (in YOLO, when the armed hold holds their press), or the grant ends,
 /// and lasts `WAIT_MS` in all for both processes.
-pub fn take_turns(
+pub(crate) fn take_turns(
     display: DisplayId,
     plan: &Plan,
     ok: &AtomicBool,
@@ -135,7 +130,12 @@ const DROP_BUSY: &str =
 /// request on its card (`Request::approved` of an `each` request), which
 /// lifts the Protected App and macOS prompt blocks for a direct action on
 /// a User Display (ADR 0032).
-pub fn execute(display: DisplayId, plan: Plan, ok: &AtomicBool, user_allowed: bool) -> Outcome {
+pub(crate) fn execute(
+    display: DisplayId,
+    plan: Plan,
+    ok: &AtomicBool,
+    user_allowed: bool,
+) -> Outcome {
     if !user_allowed
         && !matches!(plan, Plan::Direct(_))
         && plan.involves_pid(crate::autonomy::protected_pid)
@@ -144,8 +144,8 @@ pub fn execute(display: DisplayId, plan: Plan, ok: &AtomicBool, user_allowed: bo
     }
     let area = cg::display_bounds(display);
     match plan {
-        Plan::Click(click) => execute_click(display, area, click, ok, user_allowed),
-        Plan::MenuItem(item) => execute_menu_item(display, area, item, ok, user_allowed),
+        Plan::Click(click) => execute_click(display, area, &click, ok, user_allowed),
+        Plan::MenuItem(item) => execute_menu_item(display, area, &item, ok, user_allowed),
         Plan::Drag(drag) => execute_drag(display, area, drag, ok, user_allowed),
         Plan::Direct(direct) => execute_direct(display, area, direct, ok, user_allowed),
     }

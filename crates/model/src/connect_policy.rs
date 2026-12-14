@@ -1,4 +1,4 @@
-//! WindowServer's default for a set of displays that has no stored
+//! `WindowServer`'s default for a set of displays that has no stored
 //! arrangement: its "TV connect" policy, the `TVConnectPolicy` preference
 //! of `com.apple.windowserver.displays` for the current user and host. 1
 //! mirrors every display onto the new one, which is what flashed the user's
@@ -40,9 +40,7 @@ pub struct PolicyHold {
 /// What the app and the OS do for `extend` and `release`: the seam tests
 /// replace.
 pub trait PolicySystem {
-    /// The policy now; None when SkyLight doesn't say.
     fn read(&mut self) -> Option<i32>;
-    /// Ask SkyLight to set the policy; whether it said it did.
     fn set(&mut self, policy: i32) -> bool;
     /// Store the record: written beside its file and renamed in, or the
     /// file removed for an empty record. Whether that worked.
@@ -56,7 +54,7 @@ pub trait PolicySystem {
 pub enum Extend {
     /// Set to `EXTEND` from `was`.
     Set { was: i32 },
-    /// SkyLight didn't confirm `EXTEND`; held anyway, so `release` puts
+    /// `SkyLight` didn't confirm `EXTEND`; held anyway, so `release` puts
     /// `was` back if it took.
     Unconfirmed { was: i32 },
     /// Another process holds it; held by this one too.
@@ -90,7 +88,7 @@ pub enum Release {
     Nothing,
     /// The policy couldn't be read: the record stays for a later try.
     Unread,
-    /// SkyLight didn't take this value back: the record keeps it for a
+    /// `SkyLight` didn't take this value back: the record keeps it for a
     /// later try.
     RestoreFailed(i32),
     /// The record couldn't be stored.
@@ -260,11 +258,11 @@ mod tests {
         }
     }
 
-    /// WindowServer's policy and the record's file, with every call
+    /// `WindowServer`'s policy and the record's file, with every call
     /// logged in order.
     struct Fake {
         policy: Option<i32>,
-        /// What `set` does to `policy`: false for a set SkyLight ignores.
+        /// What `set` does to `policy`: false for a set `SkyLight` ignores.
         sets_take: bool,
         /// What `set` answers.
         sets_answer: bool,

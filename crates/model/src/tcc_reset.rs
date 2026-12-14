@@ -42,17 +42,17 @@ pub enum Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refused::NoBundleId => write!(f, "this copy has no bundle id; nothing was reset"),
-            Refused::NotOurs(id) => write!(
+            Self::NoBundleId => write!(f, "this copy has no bundle id; nothing was reset"),
+            Self::NotOurs(id) => write!(
                 f,
                 "{id:?} is not Agent Screen's bundle id; nothing was reset"
             ),
-            Refused::BadBundle(path) => write!(
+            Self::BadBundle(path) => write!(
                 f,
                 "{} is not an app bundle; nothing was reset",
                 path.display()
             ),
-            Refused::BadPid(pid) => write!(f, "no process {pid} to wait for"),
+            Self::BadPid(pid) => write!(f, "no process {pid} to wait for"),
         }
     }
 }
@@ -80,7 +80,7 @@ pub struct Tools {
 
 impl Default for Tools {
     fn default() -> Self {
-        Tools {
+        Self {
             tccutil: TCCUTIL.into(),
             open: OPEN.into(),
         }
@@ -121,7 +121,7 @@ pub fn reset_commands(
     }
     let bundle_text = bundle.to_str().unwrap_or_default();
     let sane = |path: &str| {
-        path.starts_with('/') && !path.chars().any(|c| c.is_control()) && !path.contains("/../")
+        path.starts_with('/') && !path.chars().any(char::is_control) && !path.contains("/../")
     };
     if !sane(bundle_text) || bundle.extension().is_none_or(|e| e != "app") {
         return Err(Refused::BadBundle(bundle.to_path_buf()));
@@ -166,7 +166,7 @@ pub fn reset_commands(
 }
 
 /// The programs a reset uses. Stand-ins (`tccutil`, `open`, from
-/// AGENTSCREEN_TCCUTIL and AGENTSCREEN_OPEN) count only in a build with
+/// `AGENTSCREEN_TCCUTIL` and `AGENTSCREEN_OPEN`) count only in a build with
 /// test hooks; a release build always runs macOS's own. A named instance
 /// with test hooks, a test's, must name a tccutil stand-in, so a test
 /// never reaches the real privacy database.

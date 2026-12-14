@@ -7,10 +7,10 @@
     "check:lines": ".github/scripts/check-file-lines.py",
     "check:lint-ratchet": ".github/scripts/check-lint-ratchet.py",
     "check:architecture": ".github/scripts/check-architecture.py",
-    "check:tools": "cargo deny --config .cargo/deny.toml check licenses sources bans && cargo shear --locked --deny-warnings && typos --config .config/typos.toml && shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh && actionlint && zizmor --offline .github/workflows",
+    "check:tools": "cargo deny --config .cargo/deny.toml check licenses sources bans && cargo shear --locked --deny-warnings && typos --config .config/typos.toml && shellcheck --shell bash --severity=warning .github/scripts/*.sh apps/macos/scripts/*.sh && .github/scripts/test-file-lines.sh && .github/scripts/test-lint-ratchet.sh && .github/scripts/test-architecture.sh && .github/scripts/test-ratchets-shrink.sh && actionlint && zizmor --offline .github/workflows",
     "dev": "turbo run dev",
     "deploy": "turbo run deploy",
-    "check:rust": ".github/scripts/check-file-lines.py && .github/scripts/check-architecture.py && cargo fmt --all --check && CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings && .github/scripts/check-lint-ratchet.py && cargo test --workspace --locked"
+    "check:rust": ".github/scripts/check-file-lines.py && .github/scripts/check-architecture.py && cargo fmt --all --check && CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings && .github/scripts/check-lint-ratchet.py && (if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run --workspace --locked; else cargo test --workspace --locked; fi) && cargo test --doc --workspace --locked"
   },
   "devDependencies": {
     "turbo": "^2.11.10"

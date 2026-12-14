@@ -289,12 +289,11 @@ fn menus(pid: &str) -> usize {
     for w in &open {
         let n = |k: &str| w[k].as_f64().unwrap_or_default();
         let (x, y) = (n("x") + n("width") / 2.0, n("y") + n("height") / 2.0);
-        let _ = probe(&["cancelmenu", &x.to_string(), &y.to_string()]);
+        probe(&["cancelmenu", &x.to_string(), &y.to_string()]).ok();
     }
     open.len()
 }
 
-/// The number get_window_state gives the element labelled `label`.
 fn number(tree: &str, label: &str) -> Result<u64> {
     let (line, _) = element(tree, label)?;
     line.trim_start()
@@ -340,7 +339,7 @@ pub fn select_and_link(
         .skip_while(|l| !l.contains("\"agent pick\""))
         .take(6)
         .collect();
-    println!("     the select: {pick_line}; then {near:?}");
+    crate::e2e_println!("     the select: {pick_line}; then {near:?}");
     let from = lines(log, 0).len();
     let refused_choice = |reply: &Result<Value>| {
         reply.as_ref().is_err_and(|e| {
@@ -446,9 +445,9 @@ pub fn select_and_link(
 
 /// A page's own expander, a span with role button: a click on it beside
 /// the user's window is pressed through accessibility and opens it. The
-/// user's window keeps key focus. Chromium lists AXPress for this span,
+/// user's window keeps key focus. Chromium lists `AXPress` for this span,
 /// so the case passes without the press for button roles that list none;
-/// a GitHub expander in Dia, an AXButton where no AXPress was found, has
+/// a GitHub expander in Dia, an `AXButton` where no `AXPress` was found, has
 /// no fixture here yet.
 pub fn expander(
     control: &Control,
@@ -595,10 +594,12 @@ pub fn menu_bar(
     // item goes through the Input Queue instead; a press on the button
     // moves focus off the fields.
     let (_, press) = element(&tree(control, id, window_id)?, "agent press")?;
-    let _ = control.call(
-        "click",
-        json!({ "sessionKey": KEY, "displayId": id, "x": press.0, "y": press.1 }),
-    );
+    control
+        .call(
+            "click",
+            json!({ "sessionKey": KEY, "displayId": id, "x": press.0, "y": press.1 }),
+        )
+        .ok();
     sleep_ms(500);
     let file = listed(&tree(control, id, window_id)?, "menubaritem \"File\"")?;
     let menu = call(file)?;
@@ -669,7 +670,7 @@ pub fn large_page(
                 });
                 sleep_ms(300);
             }
-            println!(
+            crate::e2e_println!(
                 "     large page, check {}: {name} median {} ms of {ms:?}, changed {changed:?}",
                 if on { "on" } else { "off" },
                 median(ms.clone())

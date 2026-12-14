@@ -19,9 +19,9 @@ mod updates;
 mod widgets;
 mod wizard;
 
-pub use autonomy::mode_name;
-pub use displays::{park_detail, park_segments};
-pub use state::{
+pub(crate) use autonomy::mode_name;
+pub(crate) use displays::{park_detail, park_segments};
+pub(crate) use state::{
     AgentRow, Agents, LiveDisplay, MoveStep, Prompt, ResetStep, StatusTone, TEST_PROMPT,
     UpdateState, aerospace_unset, pill_of, preview_rows, row_error,
 };
@@ -34,7 +34,7 @@ use crate::mac::permissions::{Permission, Status};
 use agent_screen_model::arrangement::{ParkSetting, Side};
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::location::Temporary;
-pub use agent_screen_model::settings::Pill;
+pub(crate) use agent_screen_model::settings::Pill;
 use agent_screen_model::settings::{self as rules, ClientOrder, Confirm, Facts, Pane, Wizard};
 use agent_screen_model::update::Channel;
 use agent_screen_model::wallpaper::Choice;
@@ -47,15 +47,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const WIDTH: f32 = 760.;
-pub const HEIGHT: f32 = 660.;
+pub(crate) const WIDTH: f32 = 760.;
+pub(crate) const HEIGHT: f32 = 660.;
 const SIDEBAR: f32 = 200.;
 /// How long a row a click in Needs You led to stays highlighted.
 const FLASH: Duration = Duration::from_millis(1500);
 
-pub struct Setup {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent window flags, each set by a different event"
+)]
+pub(crate) struct Setup {
     shell: WeakEntity<Shell>,
-    this: WeakEntity<Setup>,
+    this: WeakEntity<Self>,
     /// The window's keys: Tab moves between controls, Escape closes a
     /// confirmation, then the window.
     focus: FocusHandle,
@@ -157,7 +161,7 @@ fn local(
 ) {
     let this = this.clone();
     cx.defer(move |cx| {
-        let _ = this.update(cx, f);
+        this.update(cx, f).ok();
     });
 }
 
@@ -186,12 +190,12 @@ impl Blocks {
 }
 
 impl Setup {
-    pub fn new(
+    pub(crate) fn new(
         shell: WeakEntity<Shell>,
         status: Status,
         window: &mut Window,
-        cx: &mut Context<Setup>,
-    ) -> Setup {
+        cx: &mut Context<Self>,
+    ) -> Self {
         let icon = Arc::new(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
             ICON.to_vec(),
@@ -208,11 +212,11 @@ impl Setup {
         let key = shell.clone();
         cx.observe_window_activation(window, move |_, window, cx| {
             if window.is_window_active() {
-                tell(&key, cx, |shell, cx| shell.settings_became_key(cx));
+                tell(&key, cx, Shell::settings_became_key);
             }
         })
         .detach();
-        Setup {
+        Self {
             shell,
             this: cx.entity().downgrade(),
             focus: cx.focus_handle(),
@@ -271,7 +275,7 @@ impl Setup {
     }
 
     /// True while the first-launch wizard is on Step 1 (Turn On Permissions).
-    pub fn on_wizard_step_one(&self) -> bool {
+    pub(crate) fn on_wizard_step_one(&self) -> bool {
         self.wizard.is_some_and(|w| w.current(self.ready()) == 1)
     }
 
@@ -316,7 +320,7 @@ impl Setup {
     /// After the shell pushed new state: the wizard opens while permissions
     /// miss, learns of clients set up before, and the client list places
     /// clients it hasn't seen.
-    pub fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         let ready = self.ready();
         let connected = self.connected();
         if !ready && self.wizard.is_none() && !self.panes_forced {
@@ -335,15 +339,15 @@ impl Setup {
     }
 
     /// Show `pane` with its scroll at the top.
-    pub fn go(&mut self, pane: Pane, cx: &mut Context<Self>) {
+    pub(crate) fn go(&mut self, pane: Pane, cx: &mut Context<Self>) {
         if self.pane != pane {
             self.pane = pane;
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
             if self.confirm.is_some_and(|c| c.pane() != pane) {
-                tell(&self.shell, cx, |shell, cx| shell.close_confirm(cx));
+                tell(&self.shell, cx, Shell::close_confirm);
             }
             if pane != Pane::Permissions && self.reset != ResetStep::Idle {
-                tell(&self.shell, cx, |shell, cx| shell.cancel_reset(cx));
+                tell(&self.shell, cx, Shell::cancel_reset);
             }
         }
         cx.notify();
@@ -351,7 +355,7 @@ impl Setup {
 
     /// From outside the window (the menu, a script): show `pane`, ending
     /// the wizard if permissions allow.
-    pub fn show_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
+    pub(crate) fn show_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
         if self.ready() {
             self.wizard = None;
         }
@@ -360,13 +364,13 @@ impl Setup {
 
     /// A click in Needs You: to the pane a fault belongs to, its row
     /// scrolled into view and highlighted for 1.5 s.
-    pub fn jump(&mut self, pane: Pane, row: String, cx: &mut Context<Self>) {
+    pub(crate) fn jump(&mut self, pane: Pane, row: String, cx: &mut Context<Self>) {
         self.go(pane, cx);
         self.flash = Some((row.clone(), Instant::now()));
         self.scroll_to = Some(row);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(FLASH).await;
-            let _ = this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| {
                 if this
                     .flash
                     .as_ref()
@@ -375,7 +379,8 @@ impl Setup {
                     this.flash = None;
                     cx.notify();
                 }
-            });
+            })
+            .ok();
         })
         .detach();
     }
@@ -387,12 +392,12 @@ impl Setup {
     }
 
     /// Skip, Done or Open Settings: the sidebar, at Overview.
-    pub fn finish_wizard(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn finish_wizard(&mut self, cx: &mut Context<Self>) {
         self.wizard = None;
         self.pane = Pane::Overview;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         if self.reset != ResetStep::Idle {
-            tell(&self.shell, cx, |shell, cx| shell.cancel_reset(cx));
+            tell(&self.shell, cx, Shell::cancel_reset);
         }
         cx.notify();
     }
@@ -407,7 +412,7 @@ impl Setup {
             if after != before {
                 self.scroll.set_offset(gpui::point(px(0.), px(0.)));
                 if after != 1 && self.reset != ResetStep::Idle {
-                    tell(&self.shell, cx, |shell, cx| shell.cancel_reset(cx));
+                    tell(&self.shell, cx, Shell::cancel_reset);
                 }
             }
         }
@@ -415,7 +420,7 @@ impl Setup {
     }
 
     /// `debugShow setup-wizard-n`: the wizard at step `n`.
-    pub fn show_wizard(&mut self, step: u8, cx: &mut Context<Self>) {
+    pub(crate) fn show_wizard(&mut self, step: u8, cx: &mut Context<Self>) {
         self.panes_forced = false;
         self.wizard = Some(Wizard {
             step,
@@ -504,7 +509,7 @@ impl Render for Setup {
                 let m = e.keystroke.modifiers;
                 if m.platform && !m.shift && !m.alt && !m.control {
                     if key == "w" {
-                        tell(&shell, cx, |shell, cx| shell.close_setup(cx));
+                        tell(&shell, cx, Shell::close_setup);
                         cx.stop_propagation();
                         return;
                     }
@@ -521,7 +526,7 @@ impl Render for Setup {
                 match key {
                     "tab" if m.shift => window.focus_prev(cx),
                     "tab" => window.focus_next(cx),
-                    "escape" => tell(&shell, cx, |shell, cx| shell.setup_escape(cx)),
+                    "escape" => tell(&shell, cx, Shell::setup_escape),
                     _ => return,
                 }
                 cx.stop_propagation();

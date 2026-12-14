@@ -15,6 +15,8 @@ pub(crate) struct Interrupted {
     pub(crate) sent: bool,
 }
 
+const DRAG_STEPS: i32 = 20;
+
 impl Forwarder {
     // MARK: Whole gestures for Agent Sessions. Each returns once every event
     // is posted, so a tool call can take a screenshot straight after.
@@ -34,7 +36,7 @@ impl Forwarder {
         clippy::too_many_arguments,
         reason = "click_in forwards target, coordinates, button, click count, and modifier flags"
     )]
-    pub async fn click_in(
+    pub(crate) async fn click_in(
         &self,
         at: (f64, f64),
         button: Button,
@@ -103,7 +105,7 @@ impl Forwarder {
     /// A drag aimed at a pop-up (`aim`, as for `click_in`) presses only
     /// that pop-up: `Err` when it was no longer at `from`, and nothing was
     /// sent.
-    pub async fn drag(
+    pub(crate) async fn drag(
         &self,
         from: (f64, f64),
         to: (f64, f64),
@@ -134,9 +136,8 @@ impl Forwarder {
                 return Ok(Sent::Nowhere);
             }
             thread::sleep(Duration::from_millis(100));
-            const STEPS: i32 = 20;
-            for step in 1..=STEPS {
-                let t = step as f64 / STEPS as f64;
+            for step in 1..=DRAG_STEPS {
+                let t = f64::from(step) / f64::from(DRAG_STEPS);
                 let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
                 w.mouse_dragged(at, Button::Left, flags(m));
                 // The user took over: let go where the pointer is, short of
@@ -163,7 +164,7 @@ impl Forwarder {
     /// A press aimed at a pop-up (`aim`, as for `click_in`) goes out only
     /// onto that pop-up: `Err` when it was no longer at the point, and
     /// nothing was sent.
-    pub async fn button(
+    pub(crate) async fn button(
         &self,
         at: (f64, f64),
         down: bool,

@@ -1,8 +1,8 @@
 //! Whether every display shares one macOS Space: "Displays have separate
 //! Spaces" off in System Settings > Desktop & Dock > Mission Control, as
-//! many AeroSpace users run it. Then a desktop switch on the user's screen
+//! many `AeroSpace` users run it. Then a desktop switch on the user's screen
 //! switches every Agent Display too, and the agents' windows would leave
-//! their displays. Agent Screen says so, to the agent at create_display
+//! their displays. Agent Screen says so, to the agent at `create_display`
 //! and to the user once, on a card, and moves the windows to the desktop
 //! now shown (`stray_moves`). It never changes the setting, which takes a
 //! logout, and never switches a Space.
@@ -135,7 +135,7 @@ mod tests {
     fn facts(mode: Option<i32>, entries: Option<&[&str]>, spans: Option<bool>) -> Facts {
         Facts {
             mode,
-            entries: entries.map(|e| e.iter().map(|s| s.to_string()).collect()),
+            entries: entries.map(|e| e.iter().map(ToString::to_string).collect()),
             spans_displays: spans,
         }
     }

@@ -1,6 +1,6 @@
 //! MCP host tests for a connected phone through the one display API
 //! (ADR 0033): `use_display` with `phone` attaches, and `computer`,
-//! `get_window_state` and `end_display` take the phone's display_id,
+//! `get_window_state` and `end_display` take the phone's `display_id`,
 //! against an in-process fake app.
 #![cfg(unix)]
 
@@ -21,9 +21,13 @@ fn fake_phone_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
         tokio::spawn(async move {
             let mut lines = BufReader::new(app_reads).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let method = request["method"].as_str().unwrap();
-                requests.lock().unwrap().push(request.clone());
+                let request: Value =
+                    serde_json::from_str(&line).expect("the host writes JSON lines");
+                let method = request["method"].as_str().expect("a request has a method");
+                requests
+                    .lock()
+                    .expect("the request log lock is not poisoned")
+                    .push(request.clone());
                 let result = match method {
                     "useDisplay" => json!({
                         "displayId": PHONE,
@@ -72,7 +76,7 @@ fn fake_phone_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
                 app_writes
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
-                    .unwrap();
+                    .expect("write the reply");
             }
         });
         (
@@ -90,9 +94,45 @@ async fn send(
     writer
         .write_all(format!("{request}\n").as_bytes())
         .await
-        .unwrap();
-    let line = lines.next_line().await.unwrap().unwrap();
-    serde_json::from_str(&line).unwrap()
+        .expect("write the request");
+    let line = lines
+        .next_line()
+        .await
+        .expect("read the reply")
+        .expect("the host answered before closing");
+    serde_json::from_str(&line).expect("the host writes JSON lines")
+}
+
+async fn handshake(
+    writer: &mut tokio::io::DuplexStream,
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+) {
+    let init = send(
+        writer,
+        lines,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "phone-test", "version": "1" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "agent-screen");
+    writer
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write the initialized notification");
 }
 
 #[tokio::test]
@@ -107,38 +147,13 @@ async fn a_phone_goes_through_use_display_and_the_display_tools() {
             host_writes,
             Client::this_process(),
             app_link,
-            Default::default(),
+            Arc::default(),
         )
         .await
-        .unwrap();
+        .expect("the host served until the client closed");
     });
     let mut lines = BufReader::new(client_reads).lines();
-    let init = send(
-        &mut client_writes,
-        &mut lines,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": { "name": "phone-test", "version": "1" }
-            }
-        }),
-    )
-    .await;
-    assert_eq!(init["result"]["serverInfo"]["name"], "agent-screen");
-    client_writes
-        .write_all(
-            format!(
-                "{}\n",
-                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
+    handshake(&mut client_writes, &mut lines).await;
     let mut id = 1;
     let mut call = async |name: &str, arguments: Value| {
         id += 1;
@@ -209,7 +224,9 @@ async fn a_phone_goes_through_use_display_and_the_display_tools() {
     drop(client_writes);
     server.await.unwrap();
 
-    let requests = requests.lock().unwrap();
+    let requests = requests
+        .lock()
+        .expect("the request log lock is not poisoned");
     let used = requests
         .iter()
         .find(|r| r["method"] == "useDisplay")

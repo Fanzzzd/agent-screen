@@ -182,8 +182,15 @@ fn without_a_usable_frame_a_band_surrounds_the_point() {
     );
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a whole, positive pixel side"
+)]
+const LOOK_SIDE_PX: usize = LOOK_SIDE as usize;
+
 fn band(width: usize, rgb: [u8; 3]) -> Vec<u8> {
-    rgb.repeat(width * LOOK_SIDE as usize)
+    rgb.repeat(width * LOOK_SIDE_PX)
 }
 
 fn paint(
@@ -229,7 +236,7 @@ fn a_caret_blink_looks_the_same_and_another_row_does_not() {
         Some(width * 64)
     );
     // Just past the limit, and at it.
-    let limit = width * LOOK_SIDE as usize * LOOK_PERCENT / 100;
+    let limit = width * LOOK_SIDE_PX * LOOK_PERCENT / 100;
     let mut edge = before.clone();
     for v in edge.iter_mut().take((limit + 1) * 3) {
         *v = 0;
@@ -313,7 +320,7 @@ fn a_web_row_s_link_compares_its_name_not_its_badge() {
 
 #[test]
 fn a_row_s_name_skips_times_days_and_counts() {
-    let texts = |t: &[&str]| t.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let texts = |t: &[&str]| t.iter().map(ToString::to_string).collect::<Vec<_>>();
     // A name with a digit, before a preview without one.
     assert_eq!(
         item_name(&texts(&["项目组2024", "收到"])),
@@ -398,6 +405,10 @@ fn control_and_other_buttons_open_menus() {
 }
 
 #[test]
+#[expect(
+    clippy::float_cmp,
+    reason = "exact float equality in wait rounding test"
+)]
 fn the_wait_is_reported_in_tenths_of_a_second() {
     assert_eq!(waited_seconds(1_000, 13_470), 12.4);
     assert_eq!(waited_seconds(5_000, 4_000), 0.0);

@@ -10,6 +10,10 @@ use crate::model::DisplayKind;
 
 /// Lifecycle and UI capabilities derived from [`DisplayKind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one independent capability per flag, read on its own"
+)]
 pub struct Capabilities {
     /// Owns and adopts windows via Placement/Handover/Launch records.
     pub tracks_windows: bool,
@@ -30,7 +34,7 @@ pub struct Capabilities {
 impl DisplayKind {
     pub const fn capabilities(self) -> Capabilities {
         match self {
-            DisplayKind::Virtual => Capabilities {
+            Self::Virtual => Capabilities {
                 tracks_windows: true,
                 enters_review: true,
                 participates_in_parking: true,
@@ -39,7 +43,7 @@ impl DisplayKind {
                 help_card_takeover: true,
                 help_card_give_window: true,
             },
-            DisplayKind::User => Capabilities {
+            Self::User => Capabilities {
                 tracks_windows: false,
                 enters_review: false,
                 participates_in_parking: false,
@@ -50,7 +54,7 @@ impl DisplayKind {
             },
             // A phone has its own registry, tile and Viewer (ADR 0033):
             // the user takes it over there, and nothing on it is a window.
-            DisplayKind::Phone => Capabilities {
+            Self::Phone => Capabilities {
                 tracks_windows: false,
                 enters_review: false,
                 participates_in_parking: false,
@@ -101,7 +105,7 @@ pub enum ControlOp {
 }
 
 impl ControlOp {
-    pub const ALL: [ControlOp; 30] = [
+    pub const ALL: [Self; 30] = [
         Self::EndDisplay,
         Self::Settle,
         Self::RecordStart,

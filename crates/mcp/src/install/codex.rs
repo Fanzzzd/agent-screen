@@ -1,11 +1,11 @@
-//! Codex's config.toml, edited with toml_edit so comments and the user's
+//! Codex's config.toml, edited with `toml_edit` so comments and the user's
 //! own keys stay.
 
 use super::{State, server_name};
 use std::path::PathBuf;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
-/// Codex waits 60 s for a tool call by default, and wait_for_control can
+/// Codex waits 60 s for a tool call by default, and `wait_for_control` can
 /// wait 10 minutes for the user.
 const TOOL_TIMEOUT: i64 = 700;
 /// Codex waits 10 s for a server to start by default, and the pipe waits
@@ -17,7 +17,7 @@ fn parse(text: &str) -> Result<DocumentMut, String> {
         .map_err(|e| format!("it isn't valid TOML: {e}"))
 }
 
-pub fn state(text: &str, exe: &str) -> State {
+pub(super) fn state(text: &str, exe: &str) -> State {
     let doc = match parse(text) {
         Ok(doc) => doc,
         Err(e) => return State::InvalidConfig(e),
@@ -52,7 +52,7 @@ fn set_keeping_decor(entry: &mut dyn toml_edit::TableLike, key: &str, mut new: I
 /// subtables in it (env, approvals, enabled, a timeout they chose), other
 /// entries and comments stay as they are. A config that isn't valid TOML is
 /// left alone.
-pub fn with_entry(text: &str, exe: &str) -> Result<String, String> {
+pub(super) fn with_entry(text: &str, exe: &str) -> Result<String, String> {
     let mut doc = parse(text)?;
     let name = server_name(exe);
     let servers = doc.entry("mcp_servers").or_insert_with(|| {
@@ -103,7 +103,7 @@ pub fn with_entry(text: &str, exe: &str) -> Result<String, String> {
 }
 
 /// The config without Agent Screen's entry, its subtables included.
-pub fn without_entry(text: &str, exe: &str) -> Result<String, String> {
+pub(super) fn without_entry(text: &str, exe: &str) -> Result<String, String> {
     let mut doc = parse(text)?;
     let name = server_name(exe);
     let Some(servers) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) else {

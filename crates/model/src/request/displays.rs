@@ -188,9 +188,12 @@ impl<H> Displays<H> {
     /// the user left the Viewer (ADR 0027).
     pub fn request_control(&mut self, id: DisplayId, reason: String) -> ControlAsk {
         match self.live_mut(id) {
-            Some(d) if d.takeover => match d.requests.get(Kind::Control).map(|r| &r.ask) {
-                Some(Ask::Control { left: false, .. }) => ControlAsk::AlreadyAsked,
-                _ => {
+            Some(d) if d.takeover => {
+                if let Some(Ask::Control { left: false, .. }) =
+                    d.requests.get(Kind::Control).map(|r| &r.ask)
+                {
+                    ControlAsk::AlreadyAsked
+                } else {
                     let ask = Ask::Control {
                         reason,
                         left: false,
@@ -198,7 +201,7 @@ impl<H> Displays<H> {
                     d.requests.open(ask, None);
                     ControlAsk::Asked
                 }
-            },
+            }
             _ => ControlAsk::NotNeeded,
         }
     }
@@ -238,10 +241,10 @@ impl<H> Displays<H> {
 
     /// The user hands the display back, through the interface or their
     /// words in the conversation (ADR 0004). This answers a Control
-    /// Request with HandedBack and a Help Request with TookOver, and the
+    /// Request with `HandedBack` and a Help Request with `TookOver`, and the
     /// agent's waits hear the Help Request's end first: the user stepped in
     /// for it. With no Help Request open, an answer the agent hasn't heard
-    /// comes as TookOver too, as the Takeover came after it; else the plain
+    /// comes as `TookOver` too, as the Takeover came after it; else the plain
     /// hand-back. Empty when the user wasn't in control.
     pub fn end_takeover(&mut self, id: DisplayId) -> Vec<Effect> {
         let Some(d) = self.get_mut(id).filter(|d| d.takeover) else {

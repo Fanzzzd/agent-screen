@@ -29,7 +29,8 @@ pub(super) fn answer_row(
             card_button("help-reply", t("Reply", "回复"), Tone::Plain, theme)
                 .flex_1()
                 .on_click(move |_, window, cx| {
-                    let _ = card.update(cx, |card, cx| card.open_reply(id, None, true, window, cx));
+                    card.update(cx, |card, cx| card.open_reply(id, None, true, window, cx))
+                        .ok();
                 }),
         )
         .when(give_window, |row| {
@@ -43,7 +44,7 @@ pub(super) fn answer_row(
                 .flex_1()
                 .on_click(move |_, _, cx| {
                     let button = painted_button("help-give");
-                    tell(&give, cx, move |shell, cx| shell.card_give(id, button, cx))
+                    tell(&give, cx, move |shell, cx| shell.card_give(id, button, cx));
                 }),
             )
         })
@@ -51,7 +52,7 @@ pub(super) fn answer_row(
             card_button("help-later", t("Later", "稍后"), Tone::Plain, theme)
                 .px(px(16.))
                 .on_click(move |_, _, cx| {
-                    tell(&later, cx, move |shell, cx| shell.card_later(id, cx))
+                    tell(&later, cx, move |shell, cx| shell.card_later(id, cx));
                 }),
         )
         .into_any_element()
@@ -101,14 +102,16 @@ pub(super) fn reply_row(
                 .px(px(14.))
                 .on_click(move |_, window, cx| {
                     let text = typed.read(cx).content.clone();
-                    let _ = send.update(cx, |card, cx| card.send(text, window, cx));
+                    send.update(cx, |card, cx| card.send(text, window, cx)).ok();
                 }),
         )
         .child(
             card_button("reply-cancel", t("Cancel", "取消"), Tone::Plain, theme)
                 .px(px(14.))
                 .on_click(move |_, window, cx| {
-                    let _ = cancel.update(cx, |card, cx| card.close_reply(window, cx));
+                    cancel
+                        .update(cx, |card, cx| card.close_reply(window, cx))
+                        .ok();
                 }),
         )
         .into_any_element()

@@ -8,6 +8,7 @@
 //! watches.
 
 use agent_screen_model::app_notes::{AppNote, AppNotes, NoteError};
+use agent_screen_model::sync::LockExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -15,29 +16,28 @@ fn cache() -> MutexGuard<'static, AppNotes> {
     static CACHE: OnceLock<Mutex<AppNotes>> = OnceLock::new();
     CACHE
         .get_or_init(|| Mutex::new(crate::state::store().get().unwrap_or_default()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .locked()
 }
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
 /// Counts changes since launch.
-pub fn revision() -> u64 {
+pub(crate) fn revision() -> u64 {
     REVISION.load(Ordering::Relaxed)
 }
 
 /// The note app `bundle_id` shows.
-pub fn get(bundle_id: &str) -> Option<AppNote> {
+pub(crate) fn get(bundle_id: &str) -> Option<AppNote> {
     cache().get(bundle_id)
 }
 
 /// Every app's note, and the notes themselves for counts.
-pub fn all() -> AppNotes {
+pub(crate) fn all() -> AppNotes {
     cache().clone()
 }
 
 /// Run `change` on the notes and save them when it succeeds.
-pub fn change<T>(
+pub(crate) fn change<T>(
     change: impl FnOnce(&mut AppNotes) -> Result<T, NoteError>,
 ) -> Result<T, NoteError> {
     let mut cache = cache();
@@ -55,6 +55,6 @@ pub fn change<T>(
 
 /// The note to send with a window of app `bundle_id`, as a reply's
 /// `appNote`.
-pub fn reply_value(bundle_id: Option<&str>) -> Option<serde_json::Value> {
+pub(crate) fn reply_value(bundle_id: Option<&str>) -> Option<serde_json::Value> {
     get(bundle_id?).map(|note| note.to_json())
 }

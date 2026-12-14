@@ -7,6 +7,7 @@
 //! Also here: the e2e instance's override of the sample (`debugActivity`),
 //! and the lock, sleep and session observers that end a grant or a
 //! Keyboard Borrow. They leave the Autonomy Mode alone.
+use agent_screen_model::sync::LockExt as _;
 // The crossings that read it arrive in the next commits.
 
 use agent_screen_model::user_activity::{Hands, SAMPLE_MS, Sample, Tracker, WAITING_SAMPLE_MS};
@@ -19,8 +20,12 @@ use std::time::{Duration, Instant};
 /// The monitor's clock: ms since the app started.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-pub fn now_ms() -> u64 {
-    EPOCH.elapsed().as_millis() as u64
+pub(crate) fn now_ms() -> u64 {
+    crate::num::elapsed_ms(*EPOCH)
+}
+
+fn user_idle_ms() -> u64 {
+    crate::num::trunc_u64(super::ime::user_idle() * 1000.0)
 }
 
 struct State {
@@ -58,13 +63,13 @@ static WAKE: LazyLock<(Mutex<()>, std::sync::Condvar)> =
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    STATE.locked()
 }
 
 /// Start the monitor: Auto was chosen, or the app launched in Auto. It
 /// marks the active window and the window under the pointer as used now,
 /// and takes the presses the catch still holds.
-pub fn start() {
+pub(crate) fn start() {
     let generation = {
         let mut s = state();
         if s.running {
@@ -74,7 +79,7 @@ pub fn start() {
         s.generation += 1;
         s.generation
     };
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("agent-screen-activity".into())
         .spawn(move || {
             let (first, _) = sample();
@@ -91,8 +96,9 @@ pub fn start() {
                 };
                 {
                     let (lock, wake) = &*WAKE;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = wake.wait_timeout(guard, Duration::from_millis(period));
+                    let guard = lock.locked();
+                    // Woken early or timed out: either way the loop samples.
+                    drop(wake.wait_timeout(guard, Duration::from_millis(period)));
                 }
                 if state().generation != generation {
                     break;
@@ -108,10 +114,14 @@ pub fn start() {
             }
             log::info!("autonomy: the activity monitor stopped");
         });
+    if let Err(error) = spawned {
+        log::warn!("autonomy: the activity monitor did not start: {error}");
+        state().running = false;
+    }
 }
 
 /// Stop it: the mode left Auto. What it learned is kept for diagnostics.
-pub fn stop() {
+pub(crate) fn stop() {
     let mut s = state();
     if s.running {
         s.running = false;
@@ -121,19 +131,19 @@ pub fn stop() {
     WAKE.1.notify_all();
 }
 
-pub fn running() -> bool {
+pub(crate) fn running() -> bool {
     state().running
 }
 
 /// A crossing waits on the monitor until the guard drops: it samples every
 /// 250 ms meanwhile.
-pub struct Waiting(());
+pub(crate) struct Waiting(());
 
 impl Waiting {
-    pub fn start() -> Self {
+    pub(crate) fn start() -> Self {
         WAITING.fetch_add(1, Ordering::AcqRel);
         WAKE.1.notify_all();
-        Waiting(())
+        Self(())
     }
 }
 
@@ -144,7 +154,7 @@ impl Drop for Waiting {
 }
 
 /// A press of the user's on `window`, from the global monitor.
-pub fn pressed(window: u32) {
+pub(crate) fn pressed(window: u32) {
     let mut s = state();
     if s.running {
         s.tracker.pressed(window, now_ms());
@@ -152,17 +162,17 @@ pub fn pressed(window: u32) {
 }
 
 /// The user interrupted a grant or hold the mode opened.
-pub fn interrupted() {
+pub(crate) fn interrupted() {
     state().tracker.interrupted(now_ms());
 }
 
 /// One completed untouched.
-pub fn completed_untouched() {
+pub(crate) fn completed_untouched() {
     state().tracker.completed_untouched();
 }
 
 /// An armed hold ended.
-pub fn hold_ended() {
+pub(crate) fn hold_ended() {
     state().tracker.hold_ended(now_ms());
 }
 
@@ -194,7 +204,7 @@ fn refresh_if_needed() {
 /// one fresh sample, as Ask and YOLO read at decision time. Screen lock
 /// is always read live (honoring any `debugActivity` override) so Auto
 /// never acts on a stale lock state (#414).
-pub fn hands() -> Hands {
+pub(crate) fn hands() -> Hands {
     refresh_if_needed();
     let mut h = state().tracker.hands(now_ms());
     h.locked = locked_now();
@@ -205,26 +215,26 @@ pub fn hands() -> Hands {
 /// Whether `window` is In Use. Only the running monitor knows; without it
 /// no window is. The override's active and pointer windows count as used
 /// now.
-pub fn in_use(window: u32) -> bool {
+pub(crate) fn in_use(window: u32) -> bool {
     refresh_if_needed();
     let s = state();
     s.tracker.in_use(window, now_ms())
 }
 
 /// Whether the user holds a button with the pointer on `window`.
-pub fn pressed_on(window: u32) -> bool {
+pub(crate) fn pressed_on(window: u32) -> bool {
     refresh_if_needed();
     state().tracker.pressed_on(window)
 }
 
 /// Since `window` was last used, as far as the monitor knows.
-pub fn unused_ms(window: u32) -> Option<u64> {
+pub(crate) fn unused_ms(window: u32) -> Option<u64> {
     state().tracker.unused_ms(window, now_ms())
 }
 
 /// `debugActivity`: set fields of the sample, or clear the override with
 /// `clear`. Decisions read it instead of the OS. It sends no input.
-pub fn set_override(params: &serde_json::Map<String, Value>) {
+pub(crate) fn set_override(params: &serde_json::Map<String, Value>) {
     let mut s = state();
     let before = named(s.over.as_ref());
     s.over_serial += 1;
@@ -278,16 +288,16 @@ fn named(over: Option<&serde_json::Map<String, Value>>) -> BTreeSet<u32> {
         .into_iter()
         .flatten()
         .chain(media)
-        .map(|n| n as u32)
+        .filter_map(|n| u32::try_from(n).ok())
         .collect()
 }
 
-pub fn overridden() -> bool {
+pub(crate) fn overridden() -> bool {
     state().over.is_some()
 }
 
 /// `debugAutonomy`'s `tracker`: each known window, and the hands.
-pub fn debug_json() -> Value {
+pub(crate) fn debug_json() -> Value {
     let hands = hands();
     let now = now_ms();
     let s = state();
@@ -319,18 +329,18 @@ pub fn debug_json() -> Value {
 
 /// Since the user's last input, read now rather than from the monitor's
 /// last sample; the override's `idleMs` stands in for it.
-pub fn idle_ms_now() -> u64 {
+pub(crate) fn idle_ms_now() -> u64 {
     let over = state()
         .over
         .as_ref()
         .and_then(|o| o.get("idleMs"))
         .and_then(Value::as_u64);
-    over.unwrap_or_else(|| (super::ime::user_idle() * 1000.0) as u64)
+    over.unwrap_or_else(user_idle_ms)
 }
 
 /// Live screen-lock state read directly from the OS, honoring any
 /// `debugActivity` override set in tests (#414).
-pub fn locked_now() -> bool {
+pub(crate) fn locked_now() -> bool {
     let locked_override = state()
         .over
         .as_ref()
@@ -341,7 +351,7 @@ pub fn locked_now() -> bool {
 
 /// Live `(locked, system_prompt, secure_input)` read directly from the OS,
 /// honoring any `debugActivity` override set in tests.
-pub fn live_guards() -> (bool, bool, bool) {
+pub(crate) fn live_guards() -> (bool, bool, bool) {
     let over = state().over.clone();
     let flag = |key: &str| {
         over.as_ref()
@@ -359,7 +369,7 @@ pub fn live_guards() -> (bool, bool, bool) {
 /// when it may. Honors `debugActivity`'s `locked`, `awake` and `onConsole`
 /// overrides in tests. Every grant step and borrowed key checks it, so
 /// input never lands behind the lock screen or in another session.
-pub fn session_pause() -> Option<&'static str> {
+pub(crate) fn session_pause() -> Option<&'static str> {
     let over = state().over.clone();
     let flag = |key: &str| {
         over.as_ref()
@@ -387,11 +397,10 @@ fn sample() -> (Sample, u64) {
     let now = now_ms();
     let get = |key: &str| over.as_ref().and_then(|o| o.get(key)).cloned();
     let flag = |key: &str| get(key).and_then(|v| v.as_bool());
-    let window = |key: &str| get(key).map(|v| v.as_u64().map(|n| n as u32));
-    let idle_ms = match get("idleMs").and_then(|v| v.as_u64()) {
-        Some(ms) => ms,
-        None => (super::ime::user_idle() * 1000.0) as u64,
-    };
+    let window = |key: &str| get(key).map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()));
+    let idle_ms = get("idleMs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(user_idle_ms);
     let locked = flag("locked").unwrap_or_else(super::cg::screen_locked);
     // An idle tick reads nothing else of the windows.
     let active = idle_ms < SAMPLE_MS + 200;
@@ -413,7 +422,7 @@ fn sample() -> (Sample, u64) {
     let media_windows = match get("mediaWindows").and_then(|v| v.as_array().cloned()) {
         Some(list) => list
             .iter()
-            .filter_map(|v| v.as_u64().map(|n| n as u32))
+            .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
             .collect(),
         None => media_windows(),
     };
@@ -442,6 +451,7 @@ unsafe extern "C" {
 fn modifier_held() -> bool {
     use agent_screen_model::autonomy::{FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT};
     // kCGEventSourceStateHIDSystemState.
+    // SAFETY: `CGEventSourceFlagsState` takes a state ID by value and returns the current modifier flags; it has no pointer arguments.
     let flags = unsafe { CGEventSourceFlagsState(1) };
     flags & (FLAG_SHIFT | FLAG_CONTROL | FLAG_OPTION | FLAG_COMMAND) != 0
 }
@@ -522,11 +532,11 @@ fn display_sleep_pids() -> BTreeSet<i32> {
     use objc2::rc::Retained;
     use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
     let mut raw: *const std::ffi::c_void = std::ptr::null();
-    if unsafe { IOPMCopyAssertionsByProcess(&mut raw) } != 0 || raw.is_null() {
+    // SAFETY: `raw` is a valid out-pointer; on success IOKit stores a +1 CFDictionary there, and `raw` is only used when the call succeeded.
+    if unsafe { IOPMCopyAssertionsByProcess(&raw mut raw) } != 0 || raw.is_null() {
         return BTreeSet::new();
     }
-    // SAFETY: a +1 CFDictionary of pid (CFNumber) to an array of assertion
-    // dictionaries, toll-free bridged.
+    // SAFETY: a +1 CFDictionary of pid (CFNumber) to an array of assertion dictionaries, toll-free bridged.
     let Some(dict) = (unsafe { Retained::from_raw(raw as *mut NSDictionary<NSNumber, NSArray>) })
     else {
         return BTreeSet::new();
@@ -558,7 +568,7 @@ fn display_sleep_pids() -> BTreeSet<i32> {
 /// switched out: each sends `Native::SessionPaused`, which ends a grant and
 /// a Keyboard Borrow. The Autonomy Mode stays as it is. Runs whatever the
 /// mode, so a grant the user approved in Ask ends too.
-pub fn watch_session() {
+pub(crate) fn watch_session() {
     use super::native::{Native, send};
     use block2::RcBlock;
     use objc2::rc::Retained;
@@ -568,16 +578,19 @@ pub fn watch_session() {
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
     for (name, why) in [
         (
+            // SAFETY: an AppKit constant that is initialised when the framework loads and never mutated.
             unsafe { objc2_app_kit::NSWorkspaceWillSleepNotification },
             "the Mac is going to sleep",
         ),
         (
+            // SAFETY: an AppKit constant that is initialised when the framework loads and never mutated.
             unsafe { objc2_app_kit::NSWorkspaceSessionDidResignActiveNotification },
             "the session was switched out",
         ),
     ] {
         let block =
             RcBlock::new(move |_: NonNull<NSNotification>| send(Native::SessionPaused(why)));
+        // SAFETY: the block takes the notification pointer AppKit passes and captures only `why`, a `'static` str; AppKit copies the block.
         let observer = unsafe {
             workspace.addObserverForName_object_queue_usingBlock(
                 Some(name),
@@ -594,6 +607,7 @@ pub fn watch_session() {
     let block = RcBlock::new(|_: NonNull<NSNotification>| {
         send(Native::SessionPaused("the screen locked"));
     });
+    // SAFETY: the block takes the notification pointer the center passes and captures nothing; the center copies the block.
     let observer = unsafe {
         distributed.addObserverForName_object_queue_usingBlock(
             Some(&locked),

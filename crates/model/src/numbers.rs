@@ -17,7 +17,7 @@ pub struct Numbers<E> {
 
 impl<E> Default for Numbers<E> {
     fn default() -> Self {
-        Numbers {
+        Self {
             known: HashMap::new(),
             elements: HashMap::new(),
             next: 0,

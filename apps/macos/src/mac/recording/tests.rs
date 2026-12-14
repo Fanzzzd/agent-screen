@@ -57,7 +57,7 @@ fn partial_files_go_unless_kept() {
     assert!(!gone_tl.exists());
     assert!(!gone_mp4.exists());
     assert!(kept.exists());
-    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -219,8 +219,8 @@ fn shutdown_deadline_is_shared_and_never_blocked_by_active_io_or_deferred_cleanu
     std::thread::scope(|scope| {
         scope.spawn(move || {
             all_ref.with_active(1, |_| {
-                let _ = entered_tx.send(());
-                let _ = release_rx.recv();
+                entered_tx.send(()).ok();
+                release_rx.recv().ok();
             });
         });
         entered_rx.recv().unwrap();
@@ -237,7 +237,7 @@ fn shutdown_deadline_is_shared_and_never_blocked_by_active_io_or_deferred_cleanu
         assert!(!all.wait_idle_until(deadline2));
         assert!(second_start.elapsed() < Duration::from_millis(50));
 
-        let _ = release_tx.send(());
+        release_tx.send(()).ok();
         drop(taken);
     });
     assert!(all.wait_idle(Duration::from_millis(50)));
@@ -266,7 +266,7 @@ fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
     std::fs::write(&file, b"partial").unwrap();
 
     let (sink, handle, rx) = CallbackHandle::new();
-    assert!(!handle.arm_delete(file.clone()));
+    assert!(!handle.arm_delete(&file));
     assert!(file.exists(), "must not unlink before terminal callback");
 
     // Timeout releases our channel sender so `rx` immediately disconnects,
@@ -303,7 +303,7 @@ fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
     ));
     std::fs::write(&file2, b"partial2").unwrap();
     let (sink2, handle2, rx2) = CallbackHandle::new();
-    assert!(!handle2.arm_delete(file2.clone()));
+    assert!(!handle2.arm_delete(&file2));
     sink2.complete(Ok(()));
     assert!(rx2.try_recv().is_ok());
     assert!(
@@ -324,7 +324,7 @@ fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
     ));
     std::fs::write(&file3, b"partial3").unwrap();
     let (sink3, handle3, _rx3) = CallbackHandle::new();
-    assert!(!handle3.arm_delete(file3.clone()));
+    assert!(!handle3.arm_delete(&file3));
     handle3.release_sender();
     assert!(file3.exists());
     drop(sink3);

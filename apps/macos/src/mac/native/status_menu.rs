@@ -1,5 +1,6 @@
 use super::{MenuAction, Native, keep, main_async, send};
 use crate::i18n::t;
+use agent_screen_model::sync::LockExt as _;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -25,8 +26,8 @@ define_class!(
             let mtm = MainThreadMarker::from(self);
             let event = NSApplication::sharedApplication(mtm).currentEvent();
             let kind = event.as_ref().map(|e| e.r#type());
-            let gesture = event.as_ref().map_or(0, |e| e.eventNumber() as u64);
-            if let Some(event) = super::status_icon_event(kind, gesture) { send(event); }
+            let gesture = event.as_ref().map_or(0, |e| u64::try_from(e.eventNumber()).unwrap_or(0));
+            if let Some(event) = status_icon_event(kind, gesture) { send(event); }
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -41,7 +42,7 @@ define_class!(
     }
 );
 
-pub struct StatusIcon {
+pub(crate) struct StatusIcon {
     item: Retained<NSStatusItem>,
     asking_count: Cell<usize>,
     needs_setup: Cell<bool>,
@@ -102,15 +103,19 @@ pub(crate) fn status_icon_event(kind: Option<NSEventType>, gesture: u64) -> Opti
 }
 
 impl StatusIcon {
-    pub fn install(mtm: MainThreadMarker) -> StatusIcon {
+    pub(crate) fn install(mtm: MainThreadMarker) -> Self {
         // Back where the user last saw it, before AppKit places it.
         let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
         if let Some(shown) = defaults.objectForKey(&NSString::from_str(ICON_PLACE_SHOWN)) {
+            // SAFETY: `shown` was read from `NSUserDefaults`, so it is a property-list object it can store again, and the key is a live `NSString`.
             unsafe { defaults.setObject_forKey(Some(&shown), &NSString::from_str(ICON_PLACE)) };
         }
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(-2.0); // NSSquareStatusItemLength
+        // SAFETY: `alloc` returns a fresh uninitialised `IconTarget`, and `init` takes no arguments and hands back the initialised object.
         let target: Retained<IconTarget> = unsafe { msg_send![IconTarget::alloc(mtm), init] };
         if let Some(button) = item.button(mtm) {
+            // SAFETY: `target` is a live `IconTarget` that implements `clicked:`, and
+            // `sendActionOn:` takes an event mask and returns the previous one as an integer.
             unsafe {
                 button.setTarget(Some(&target));
                 button.setAction(Some(sel!(clicked:)));
@@ -119,6 +124,7 @@ impl StatusIcon {
             let options = NSTrackingAreaOptions::MouseEnteredAndExited
                 | NSTrackingAreaOptions::ActiveAlways
                 | NSTrackingAreaOptions::InVisibleRect;
+            // SAFETY: `alloc` gives a fresh uninitialised `NSTrackingArea`, `target` is a live owner, and the rect, options and nil `userInfo` are valid.
             let area = unsafe {
                 NSTrackingArea::initWithRect_options_owner_userInfo(
                     <NSTrackingArea as objc2::AnyThread>::alloc(),
@@ -131,7 +137,7 @@ impl StatusIcon {
             button.addTrackingArea(&area);
         }
         keep(Retained::into_super(Retained::into_super(target)));
-        let icon = StatusIcon {
+        let icon = Self {
             item,
             asking_count: Cell::new(0),
             needs_setup: Cell::new(false),
@@ -145,18 +151,18 @@ impl StatusIcon {
 
     /// A raised hand with the pending approval count while any request asks
     /// for the user (#206).
-    pub fn set_asking_count(&self, count: usize) {
+    pub(crate) fn set_asking_count(&self, count: usize) {
         self.asking_count.set(count);
         self.redraw();
     }
 
-    pub fn asking_count(&self) -> usize {
+    pub(crate) fn asking_count(&self) -> usize {
         self.asking_count.get()
     }
 
     /// The icon shows on the user's screen: keep AppKit's place for it, to
     /// restore at the next launch.
-    pub fn keep_place(&self) {
+    pub(crate) fn keep_place() {
         let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
         let (place, shown) = (
             NSString::from_str(ICON_PLACE),
@@ -166,13 +172,18 @@ impl StatusIcon {
             return;
         }
         let now = defaults.doubleForKey(&place);
-        if defaults.objectForKey(&shown).is_none() || defaults.doubleForKey(&shown) != now {
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+        )]
+        let changed = defaults.doubleForKey(&shown) != now;
+        if defaults.objectForKey(&shown).is_none() || changed {
             defaults.setDouble_forKey(now, &shown);
         }
     }
 
     /// Which picture shows: idle, working, asking or setup.
-    pub fn state(&self) -> &'static str {
+    pub(crate) fn state(&self) -> &'static str {
         if self.needs_setup.get() {
             "setup"
         } else if self.asking_count.get() > 0 {
@@ -186,7 +197,7 @@ impl StatusIcon {
 
     /// A downloaded update waits: the icon's tooltip says so until it
     /// installs, as the menu's Restart to Update does.
-    pub fn set_update(&self, version: Option<String>) {
+    pub(crate) fn set_update(&self, version: Option<String>) {
         if *self.update.borrow() == version {
             return;
         }
@@ -195,30 +206,30 @@ impl StatusIcon {
     }
 
     /// The update the icon's tooltip names, for `debugIcon`.
-    pub fn update(&self) -> Option<String> {
+    pub(crate) fn update(&self) -> Option<String> {
         self.update.borrow().clone()
     }
 
     /// Red while YOLO is on.
-    pub fn set_yolo(&self, yolo: bool) {
+    pub(crate) fn set_yolo(&self, yolo: bool) {
         self.yolo.set(yolo);
         self.redraw();
     }
 
     /// The icon's tint for `debugIcon`: "red" while YOLO is on.
-    pub fn tint(&self) -> Option<&'static str> {
+    pub(crate) fn tint(&self) -> Option<&'static str> {
         self.yolo.get().then_some("red")
     }
 
     /// The front screen filled while any display is in use.
-    pub fn set_working(&self, working: bool) {
+    pub(crate) fn set_working(&self, working: bool) {
         self.working.set(working);
         self.redraw();
     }
 
     /// A struck-through, orange icon while a permission is missing: nothing
     /// works until the user grants it.
-    pub fn set_needs_setup(&self, needs: bool) {
+    pub(crate) fn set_needs_setup(&self, needs: bool) {
         self.needs_setup.set(needs);
         self.redraw();
     }
@@ -290,12 +301,14 @@ impl StatusIcon {
         if badge_count > 0 {
             button.setTitle(&NSString::from_str(&format!(" {badge_count}")));
             // 7 is NSCellImagePosition::NSImageLeading.
+            // SAFETY: `setImagePosition:` takes an `NSCellImagePosition` integer and returns nothing; this value is one of its cases.
             unsafe {
                 let _: () = msg_send![&button, setImagePosition: 7usize];
             }
         } else {
             button.setTitle(&NSString::from_str(""));
             // 1 is NSCellImagePosition::NSImageOnly.
+            // SAFETY: `setImagePosition:` takes an `NSCellImagePosition` integer and returns nothing; this value is one of its cases.
             unsafe {
                 let _: () = msg_send![&button, setImagePosition: 1usize];
             }
@@ -313,7 +326,7 @@ impl StatusIcon {
     }
 
     /// The icon's frame in Cocoa screen coordinates.
-    pub fn frame(&self) -> Option<NSRect> {
+    pub(crate) fn frame(&self) -> Option<NSRect> {
         let mtm = MainThreadMarker::new()?;
         let button = self.item.button(mtm)?;
         let window = button.window()?;
@@ -322,13 +335,14 @@ impl StatusIcon {
     }
 
     /// Show a menu from the icon, the way a status item menu appears.
-    pub fn pop_up(&self, menu: Retained<NSMenu>) {
+    pub(crate) fn pop_up(&self, menu: Retained<NSMenu>) {
         let item = self.item.clone();
         main_async(move || {
             let mtm = MainThreadMarker::new().expect("main thread");
             item.setMenu(Some(&menu));
             if let Some(button) = item.button(mtm) {
                 let _menu = crate::mac::hang::Modal::open();
+                // SAFETY: `button` is the live status bar button, got on the main thread through `item.button(mtm)`; a nil sender is allowed.
                 unsafe { button.performClick(None) };
             }
             item.setMenu(None);
@@ -356,24 +370,26 @@ define_class!(
 impl MenuTarget {
     fn new(action: MenuAction, mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(action);
+        // SAFETY: `this` is freshly allocated with its ivars set, as `init` requires, and `init` takes no arguments.
         unsafe { msg_send![super(this), init] }
     }
 }
 
-pub struct Menu {
+pub(crate) struct Menu {
     menu: Retained<NSMenu>,
     mtm: MainThreadMarker,
 }
 
 impl Menu {
-    pub fn new(title: &str) -> Menu {
+    pub(crate) fn new(title: &str) -> Self {
         let mtm = MainThreadMarker::new().expect("main thread");
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
         menu.setAutoenablesItems(false);
-        Menu { menu, mtm }
+        Self { menu, mtm }
     }
 
     fn item(&self, title: &str) -> Retained<NSMenuItem> {
+        // SAFETY: `alloc` gives a fresh uninitialised `NSMenuItem`, the title and key equivalent are live `NSString`s, and a nil action is allowed.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(self.mtm),
@@ -387,9 +403,10 @@ impl Menu {
     }
 
     /// An item that sends `action` when chosen.
-    pub fn action(&self, title: &str, action: MenuAction) -> Retained<NSMenuItem> {
+    pub(crate) fn action(&self, title: &str, action: MenuAction) -> Retained<NSMenuItem> {
         let item = self.item(title);
         let target = MenuTarget::new(action, self.mtm);
+        // SAFETY: `target` is a live `MenuTarget` that implements `chosen:`, and the item's represented object keeps it alive as long as the item.
         unsafe {
             item.setTarget(Some(&target));
             item.setAction(Some(sel!(chosen:)));
@@ -400,32 +417,33 @@ impl Menu {
         item
     }
 
-    pub fn disabled(&self, title: &str) -> Retained<NSMenuItem> {
+    pub(crate) fn disabled(&self, title: &str) -> Retained<NSMenuItem> {
         let item = self.item(title);
         item.setEnabled(false);
         item
     }
 
-    pub fn submenu(&self, title: &str, submenu: Menu) -> Retained<NSMenuItem> {
+    pub(crate) fn submenu(&self, title: &str, submenu: Self) -> Retained<NSMenuItem> {
         let item = self.item(title);
-        item.setSubmenu(Some(&submenu.menu));
+        let Self { menu, .. } = submenu;
+        item.setSubmenu(Some(&menu));
         item
     }
 
-    pub fn separator(&self) {
+    pub(crate) fn separator(&self) {
         self.menu.addItem(&NSMenuItem::separatorItem(self.mtm));
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.menu.numberOfItems() == 0
     }
 
-    pub fn into_native(self) -> Retained<NSMenu> {
+    pub(crate) fn into_native(self) -> Retained<NSMenu> {
         self.menu
     }
 
     /// Pop the menu up with its top-left corner at a Cocoa screen point.
-    pub fn pop_up_at(self, x: f64, y: f64) {
+    pub(crate) fn pop_up_at(self, x: f64, y: f64) {
         let menu = self.menu;
         main_async(move || {
             let _menu = crate::mac::hang::Modal::open();
@@ -434,42 +452,23 @@ impl Menu {
     }
 }
 
-/// Set an item's key equivalent, as AX menus describe it.
-pub fn set_key_equivalent(
-    item: &NSMenuItem,
-    key: &str,
-    command: bool,
-    shift: bool,
-    option: bool,
-    control: bool,
-) {
+/// Set an item's key equivalent and modifier mask.
+pub(crate) fn set_key_equivalent(item: &NSMenuItem, key: &str, mask: NSEventModifierFlags) {
     item.setKeyEquivalent(&NSString::from_str(&key.to_lowercase()));
-    let mut mask = NSEventModifierFlags::empty();
-    if command {
-        mask |= NSEventModifierFlags::Command;
-    }
-    if shift {
-        mask |= NSEventModifierFlags::Shift;
-    }
-    if option {
-        mask |= NSEventModifierFlags::Option;
-    }
-    if control {
-        mask |= NSEventModifierFlags::Control;
-    }
     item.setKeyEquivalentModifierMask(mask);
 }
 
-pub fn set_checked(item: &NSMenuItem) {
+pub(crate) fn set_checked(item: &NSMenuItem) {
     item.setState(NSControlStateValueOn);
 }
 
 /// An app's icon at menu size.
-pub fn set_app_icon(item: &NSMenuItem, pid: i32) {
+pub(crate) fn set_app_icon(item: &NSMenuItem, pid: i32) {
     let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
         return;
     };
     let Some(icon) = app.icon() else { return };
+    // SAFETY: `copy` takes no arguments and returns an owned copy of the `NSImage`, which conforms to `NSCopying`.
     let icon: Retained<NSImage> = unsafe { msg_send![&icon, copy] };
     icon.setSize(NSSize::new(16.0, 16.0));
     item.setImage(Some(&icon));
@@ -477,7 +476,7 @@ pub fn set_app_icon(item: &NSMenuItem, pid: i32) {
 
 /// The icon of the app `pid` as PNG bytes, about `points` square at 2x,
 /// for a GPUI image.
-pub fn app_icon_png(pid: i32, points: f64) -> Option<Vec<u8>> {
+pub(crate) fn app_icon_png(pid: i32, points: f64) -> Option<Vec<u8>> {
     use objc2::AnyThread;
     use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
     use objc2_foundation::NSDictionary;
@@ -485,8 +484,10 @@ pub fn app_icon_png(pid: i32, points: f64) -> Option<Vec<u8>> {
     let icon = app.icon()?;
     let side = points * 2.0;
     let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side, side));
-    let image = unsafe { icon.CGImageForProposedRect_context_hints(&mut rect, None, None) }?;
+    // SAFETY: `rect` is a live local the call may update; the graphics context and hints are nil, which it accepts.
+    let image = unsafe { icon.CGImageForProposedRect_context_hints(&raw mut rect, None, None) }?;
     let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+    // SAFETY: `rep` is a live bitmap representation, `PNG` is a file type it supports, and the properties dictionary is empty and live.
     let png = unsafe {
         rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
     }?;
@@ -502,7 +503,7 @@ static MENU_BARS: std::sync::Mutex<Vec<(u32, f64)>> = std::sync::Mutex::new(Vec:
 /// Without a measurement (off the main thread, or no such screen) it's the
 /// standard 24 pt and nothing is kept.
 fn cached_menu_bar(display: u32, measure: impl FnOnce() -> Option<f64>) -> f64 {
-    let mut bars = MENU_BARS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut bars = MENU_BARS.locked();
     if let Some(&(_, height)) = bars.iter().find(|(id, _)| *id == display) {
         return height;
     }
@@ -516,12 +517,12 @@ fn cached_menu_bar(display: u32, measure: impl FnOnce() -> Option<f64>) -> f64 {
 }
 
 /// Measure again after the screens change.
-pub fn forget_menu_bars() {
-    MENU_BARS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+pub(crate) fn forget_menu_bars() {
+    MENU_BARS.locked().clear();
 }
 
 /// Height of the menu bar on a display, in points.
-pub fn menu_bar_height(display: u32) -> f64 {
+pub(crate) fn menu_bar_height(display: u32) -> f64 {
     cached_menu_bar(display, || {
         MainThreadMarker::new().and_then(|mtm| measure_menu_bar(mtm, display))
     })
@@ -592,6 +593,7 @@ mod peek_activation_tests {
 }
 
 #[cfg(test)]
+#[expect(clippy::float_cmp, reason = "exact float equality in cache tests")]
 mod menu_bar_cache_tests {
     use super::*;
     use std::cell::Cell;

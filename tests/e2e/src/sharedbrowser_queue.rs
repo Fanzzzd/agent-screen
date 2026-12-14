@@ -79,11 +79,12 @@ pub fn user_input(lines: &[String]) -> Vec<String> {
 
 /// Actions only the user's front app blocks wait in the Input Queue
 /// (#219). With the harness in front and its user window key, a plain
-/// key has no accessibility route: the call answers input_pending, with
+/// key has no accessibility route: the call answers `input_pending`, with
 /// the wait shortened by debugFrontWait. Withdrawn, it never runs. The
 /// same call again waits, and runs the key in the agent's page once your
 /// front app comes back; `input_queue wait` does the same. The user's
 /// page sees none of it.
+#[expect(clippy::too_many_lines, reason = "one linear scenario")]
 pub fn queued(
     control: &Control,
     id: &Value,
@@ -109,7 +110,7 @@ pub fn queued(
     let gone = n1.map(|n| queue("withdraw", n));
     check(
         "input_queue withdraw cancels it",
-        gone.as_ref().is_some_and(|r| r.is_ok()),
+        gone.as_ref().is_some_and(std::result::Result::is_ok),
         gone.map(|r| cut(&said(&r), 300)).unwrap_or_default(),
     );
 
@@ -141,7 +142,7 @@ pub fn queued(
     let (repeated, fronts) = fronts_during(6, Some(pid), || {
         let left = leave_after(your_front, 1000);
         let repeated = key(control, id, "x");
-        let _ = left.join();
+        left.join().ok();
         repeated
     })?;
     let seen = lines(log, from);
@@ -202,7 +203,7 @@ pub fn queued(
     let (waited, fronts) = fronts_during(6, Some(pid), || {
         let left = leave_after(your_front, 1000);
         let waited = queue("wait", n3);
-        let _ = left.join();
+        left.join().ok();
         waited
     })?;
     sleep_ms(300);
@@ -300,7 +301,7 @@ fn queued_clicks(
     let (ran, fronts) = fronts_during(6, Some(pid), || {
         let left = leave_after(your_front, 1000);
         let ran = double(press);
-        let _ = left.join();
+        left.join().ok();
         ran
     })?;
     let seen = lines(log, from);
@@ -350,7 +351,7 @@ fn queued_clicks(
     control.call("debugFrontWait", json!({ "ms": 0 }))?;
     let left = leave_after(your_front, 500);
     let refused = double(later);
-    let _ = left.join();
+    left.join().ok();
     let seen = lines(log, from);
     check(
         "once your app is in front, the double click isn't sent, since what was under it changed",

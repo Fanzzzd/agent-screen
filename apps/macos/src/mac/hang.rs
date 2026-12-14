@@ -7,6 +7,7 @@
 //! the functions the time went to. `/usr/bin/sample` starts too slowly to
 //! catch most stalls; this sees each one from its 30th millisecond.
 
+use agent_screen_model::sync::LockExt as _;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,14 +20,14 @@ static MODALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Held while a menu or alert tracks on the main thread.
-pub struct Modal(());
+pub(crate) struct Modal(());
 
 impl Modal {
-    pub fn open() -> Modal {
+    pub(crate) fn open() -> Self {
         use std::sync::atomic::Ordering::SeqCst;
         OPENED.fetch_add(1, SeqCst);
         MODALS.fetch_add(1, SeqCst);
-        Modal(())
+        Self(())
     }
 }
 
@@ -53,9 +54,9 @@ const DEPTH: usize = 48;
 const MAX_SAMPLES: usize = 200;
 const SAMPLES_KEPT: usize = 20;
 
-pub fn watch() {
+pub(crate) fn watch() {
     let Some(main) = Main::here() else { return };
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("agent-screen-hang-watch".into())
         .spawn(move || {
             let mut samples: Vec<[usize; DEPTH]> = Vec::with_capacity(MAX_SAMPLES);
@@ -73,20 +74,20 @@ pub fn watch() {
                 let ack_main = Arc::clone(&ack);
                 dispatch2::DispatchQueue::main().exec_async(move || {
                     let (lock, cv) = &*ack_main;
-                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = target;
+                    *lock.locked() = target;
                     cv.notify_one();
                 });
                 samples.clear();
                 let (lock, cv) = &*ack;
-                let mut seen = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut seen = lock.locked();
                 let (mut guard, _) = cv
                     .wait_timeout_while(seen, LATE, |s| *s != target)
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *guard != target {
                     while *guard != target {
                         let (next, _) = cv
                             .wait_timeout_while(guard, TICK, |s| *s != target)
-                            .unwrap_or_else(|e| e.into_inner());
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         guard = next;
                         if *guard == target {
                             break;
@@ -98,7 +99,7 @@ pub fn watch() {
                             if main.stack(&mut stack) {
                                 samples.push(stack);
                             }
-                            guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            guard = lock.locked();
                         }
                     }
                 }
@@ -116,6 +117,9 @@ pub fn watch() {
                 }
             }
         });
+    if let Err(error) = spawned {
+        log::warn!("hang watcher did not start: {error}");
+    }
 }
 
 /// The main thread, as the watcher stops and reads it.
@@ -136,7 +140,6 @@ unsafe extern "C" {
     fn thread_get_state(thread: u32, flavor: i32, state: *mut u32, count: *mut u32) -> i32;
 }
 
-/// ARM_THREAD_STATE64: x0 to x28, fp, lr, sp, pc, cpsr and padding.
 #[cfg(target_arch = "aarch64")]
 #[repr(C)]
 #[derive(Default)]
@@ -155,28 +158,41 @@ struct State {
 const ADDRESS: usize = (1 << 47) - 1;
 
 impl Main {
-    fn here() -> Option<Main> {
+    fn here() -> Option<Self> {
+        // SAFETY: `pthread_main_thread_np` takes no arguments and returns the process's main pthread, which lives for the whole process.
         let thread = unsafe { pthread_main_thread_np() };
+        // SAFETY: `thread` is the live main pthread returned just above.
         let port = unsafe { pthread_mach_thread_np(thread) };
         // The stack grows down from its address.
+        // SAFETY: `thread` is the live main pthread; the call only reads its recorded stack base.
         let high = unsafe { pthread_get_stackaddr_np(thread) } as usize;
-        let low = high.checked_sub(unsafe { pthread_get_stacksize_np(thread) })?;
-        (port != 0).then_some(Main { port, low, high })
+        // SAFETY: `thread` is the live main pthread; the call only reads its recorded stack size.
+        let stack_size = unsafe { pthread_get_stacksize_np(thread) };
+        let low = high.checked_sub(stack_size)?;
+        (port != 0).then_some(Self { port, low, high })
     }
 
     /// The main thread's return addresses, innermost first, into `out`.
     /// Nothing allocates or locks while it is stopped: it may hold the
     /// malloc or dyld lock itself.
     #[cfg(target_arch = "aarch64")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "arm64 registers are 64 bits wide, the same as usize"
+    )]
     fn stack(&self, out: &mut [usize; DEPTH]) -> bool {
         const FLAVOR: i32 = 6;
         let mut state = State::default();
-        let mut count = (std::mem::size_of::<State>() / 4) as u32;
+        let mut count =
+            u32::try_from(size_of::<State>() / 4).expect("the thread state is a few dozen words");
+        // SAFETY: `self.port` is the Mach port of the live main thread; the thread is resumed below on every path after this call succeeds.
         if unsafe { thread_suspend(self.port) } != 0 {
             return false;
         }
+        // SAFETY: the main thread is suspended, `state` is a `repr(C)` buffer of exactly `count` 32-bit words for
+        // flavor ARM_THREAD_STATE64, and `count` is a valid in/out pointer.
         let got =
-            unsafe { thread_get_state(self.port, FLAVOR, (&raw mut state).cast(), &mut count) }
+            unsafe { thread_get_state(self.port, FLAVOR, (&raw mut state).cast(), &raw mut count) }
                 == 0;
         if got {
             out[0] = state.pc as usize & ADDRESS;
@@ -185,6 +201,8 @@ impl Main {
             let mut n = 2;
             while n < DEPTH && fp.is_multiple_of(16) && fp >= self.low && fp + 16 <= self.high {
                 // A frame record: the caller's fp, then the return address.
+                // SAFETY: fp is 16-byte aligned and [fp, fp + 16) lies inside the main thread's stack bounds, checked
+                // by the loop condition; the thread is suspended, so the frame is not being written.
                 let (next, ret) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
                 if ret == 0 {
                     break;
@@ -197,6 +215,7 @@ impl Main {
                 fp = next;
             }
         }
+        // SAFETY: undoes the successful `thread_suspend` above on the same port.
         unsafe { thread_resume(self.port) };
         got
     }
@@ -210,10 +229,11 @@ impl Main {
 /// The few frames that best say where the time went, for the log line, and
 /// a full report: each sampled stack's frames, counted.
 fn profile(samples: &[[usize; DEPTH]]) -> (String, String) {
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
     if samples.is_empty() {
         return ("no samples".into(), String::new());
     }
-    use std::collections::HashMap;
     let mut names: HashMap<usize, String> = HashMap::new();
     let mut name = |address: usize| {
         names
@@ -270,27 +290,31 @@ fn profile(samples: &[[usize; DEPTH]]) -> (String, String) {
         samples.len()
     );
     for (n, f) in lines.iter().take(80) {
-        full.push_str(&format!("{n:5} {f}\n"));
+        // Writing to a String cannot fail.
+        writeln!(full, "{n:5} {f}").ok();
     }
     let mut common: Vec<(&Vec<String>, &usize)> = stacks.iter().collect();
     common.sort_by(|a, b| b.1.cmp(a.1));
     for (stack, n) in common.iter().take(5) {
-        full.push_str(&format!("\nstack seen {n} times:\n"));
+        writeln!(full, "\nstack seen {n} times:").ok();
         for f in *stack {
-            full.push_str(&format!("    {f}\n"));
+            writeln!(full, "    {f}").ok();
         }
     }
     (summary, full)
 }
 
 fn symbol(address: usize) -> String {
+    // SAFETY: `Dl_info` is a plain C struct of integers and pointers, for which all-zero bytes are a valid value.
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     // A return address points past its call; one back is inside it.
-    if unsafe { libc::dladdr((address - 1) as *const libc::c_void, &mut info) } == 0
+    // SAFETY: `dladdr` only looks the address up and never dereferences it; `info` is a valid out-pointer.
+    if unsafe { libc::dladdr((address - 1) as *const libc::c_void, &raw mut info) } == 0
         || info.dli_sname.is_null()
     {
         return format!("{address:#x}");
     }
+    // SAFETY: `dli_sname` is non-null (checked above) and points at a NUL-terminated symbol name that dyld keeps for the image's lifetime.
     let raw = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy();
     format!("{:#}", rustc_demangle::demangle(&raw))
 }
@@ -305,10 +329,12 @@ fn keep(waited: Duration, report: &str) {
     };
     let stamp = crate::lifecycle::stamp().replace([' ', ':'], "-");
     let file = folder.join(format!("hang {stamp}.txt"));
-    let _ = std::fs::write(
+    if let Err(error) = std::fs::write(
         &file,
         format!("main thread busy {} ms\n{report}", waited.as_millis()),
-    );
+    ) {
+        log::warn!("hang: writing {} failed: {error}", file.display());
+    }
     let mut old: Vec<_> = std::fs::read_dir(&folder)
         .into_iter()
         .flatten()
@@ -321,7 +347,10 @@ fn keep(waited: Duration, report: &str) {
         .collect();
     old.sort();
     while old.len() > SAMPLES_KEPT {
-        let _ = std::fs::remove_file(old.remove(0));
+        let stale = old.remove(0);
+        if let Err(error) = std::fs::remove_file(&stale) {
+            log::warn!("hang: removing {} failed: {error}", stale.display());
+        }
     }
 }
 

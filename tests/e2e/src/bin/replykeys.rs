@@ -19,15 +19,15 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, card_of, check, click_card_button, debug_pid, field_app, hid, instance, json,
-    kill_ours, open_user_stage, our_binary, out, probe, run, sh_lenient, sign_step, sleep_ms,
+    Control, card_of, check, click_card_button, debug_pid, e2e_eprintln, field_app, hid, instance,
+    json, kill_ours, open_user_stage, our_binary, out, probe, run, sh_lenient, sign_step, sleep_ms,
     start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     if instance().is_none() {
-        eprintln!("set AGENTSCREEN_INSTANCE");
+        e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
     let front = front_app();
@@ -85,14 +85,14 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
     let agent_id = agent["displayId"].as_u64().context("display id")?;
     let stage_id = open_user_stage(stage)?;
     let saved = out().join("replykeys-field.txt");
-    let _ = std::fs::remove_file(&saved);
+    std::fs::remove_file(&saved).ok();
     let field = stage.call(
         "launchApp",
         json!({
             "displayId": stage_id, "app": field_path,
             "arguments": [format!("--replykeys-{}", std::process::id())],
             "environment": {
-                "FIELD_OUT": saved.to_str().unwrap(),
+                "FIELD_OUT": &saved.to_string_lossy(),
                 "FIELD_DISPLAY": stage_id.to_string(),
                 "FIELD_LIFETIME_MS": "60000",
             }
@@ -100,8 +100,28 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
     )?;
     let field_pid = field["pid"].as_i64().context("Field's pid")?;
     let window = field["window"]["windowId"].clone();
+    let text_at = place_field_beside_viewer(stage, agent_id, stage_id, field_pid, &window)?;
+    sleep_ms(300);
+    type_before_card(&saved, field_pid, text_at)?;
+    reply_takes_keyboard(stage, pid, &saved, &agent_conn, agent_id, stage_id)
+}
 
-    // The Viewer on the agent's display, beside the user's app.
+fn read_field(saved: &std::path::Path) -> String {
+    std::fs::read_to_string(saved)
+        .unwrap_or_default()
+        .split('\t')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn place_field_beside_viewer(
+    stage: &Control,
+    agent_id: u64,
+    stage_id: u64,
+    field_pid: i64,
+    window: &serde_json::Value,
+) -> Result<(f64, f64)> {
     stage.call(
         "debugShow",
         json!({ "surface": "viewer", "displayId": agent_id }),
@@ -137,17 +157,11 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
         moved["moved"] == true,
         format!("{moved} at {at:?}, {fw}x{fh}, click {text_at:?}, Viewer {frame:?}"),
     );
-    sleep_ms(300);
-    let read = || {
-        std::fs::read_to_string(&saved)
-            .unwrap_or_default()
-            .split('\t')
-            .next()
-            .unwrap_or_default()
-            .to_string()
-    };
+    Ok(text_at)
+}
 
-    // The user's app in front, typing.
+fn type_before_card(saved: &std::path::Path, field_pid: i64, text_at: (f64, f64)) -> Result<()> {
+    let read = || read_field(saved);
     sign_step("click Field, type / 点按 Field 并输入");
     hid(&["click", &text_at.0.to_string(), &text_at.1.to_string()])?;
     sleep_ms(600);
@@ -167,8 +181,18 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
         read() == "x",
         read(),
     );
+    Ok(())
+}
 
-    // The stage asks for help, as a new MCP server does.
+fn reply_takes_keyboard(
+    stage: &Control,
+    pid: u32,
+    saved: &std::path::Path,
+    agent_conn: &Control,
+    agent_id: u64,
+    stage_id: u64,
+) -> Result<()> {
+    let read = || read_field(saved);
     stage.call(
         "requestHelp",
         json!({ "displayId": stage_id, "reason": "Sign in to United.", "answers": true }),
@@ -219,8 +243,14 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
         wait["resolution"] == "handedBack",
         wait.to_string(),
     );
-    let _ = stage.call("withdrawHelp", json!({ "displayId": stage_id }));
-    let _ = agent_conn.call("endDisplay", json!({ "displayId": agent_id }));
-    let _ = stage.call("endDisplay", json!({ "displayId": stage_id }));
+    stage
+        .call("withdrawHelp", json!({ "displayId": stage_id }))
+        .ok();
+    agent_conn
+        .call("endDisplay", json!({ "displayId": agent_id }))
+        .ok();
+    stage
+        .call("endDisplay", json!({ "displayId": stage_id }))
+        .ok();
     Ok(())
 }

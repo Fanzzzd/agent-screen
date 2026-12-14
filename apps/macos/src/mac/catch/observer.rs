@@ -1,8 +1,9 @@
 use super::workers::{self, Lease};
-use super::{acted_recently, end_cold_start, lock, seen, user_acted_recently};
+use super::{acted_recently, end_cold_start, seen, user_acted_recently};
 use crate::mac::{ax, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::new_window::{Owner, Seen};
+use agent_screen_model::sync::LockExt as _;
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::CFString;
 use std::ffi::c_void;
@@ -35,18 +36,36 @@ unsafe extern "C" {
 /// Moves each window `pid` creates onto a display while it lives. Its
 /// observer lives on its app's catch worker (`workers`), which gets the
 /// notifications.
-pub struct Catch {
+pub(crate) struct Catch {
     observer: Observer,
     target: *mut Target,
     /// Taken by `stop`, which tears the observer down itself.
     lease: Option<Lease>,
 }
 
-// The observer and target are used on the app's worker, apart from the
-// target's fields, which are atomics and mutexes.
+// SAFETY: the observer is created, used and torn down only on the app's worker (`Lease::ask` and `run`), and the
+// `target` pointer is read from other threads only through `Catch::target`, whose fields are atomics and mutexes.
 unsafe impl Send for Catch {}
 
-/// Where caught windows go.
+/// A window an app made without describing it yet.
+#[derive(Clone, Copy)]
+pub(crate) enum Undescribed {
+    /// The app gave the window's number.
+    Numbered(u32),
+    /// The app gave not even that.
+    Unnumbered,
+}
+
+impl Undescribed {
+    /// The window's number, if the app gave one.
+    pub(crate) fn window_id(self) -> Option<u32> {
+        match self {
+            Self::Numbered(id) => Some(id),
+            Self::Unnumbered => None,
+        }
+    }
+}
+
 struct Target {
     pid: i32,
     display: DisplayId,
@@ -60,7 +79,7 @@ struct Target {
     /// The first window the app made that it couldn't describe as it
     /// showed, as a busy app does (#270), by its number where the app
     /// gave even that: the launch's watch decides it.
-    undescribed: Mutex<Option<Option<u32>>>,
+    undescribed: Mutex<Option<Undescribed>>,
     /// Set while a launch of the same app runs its own catch, or before a
     /// running-app launch has confirmed a New Window menu item to press (#413).
     paused: Arc<AtomicBool>,
@@ -99,40 +118,40 @@ impl Catch {
     /// `limit` caps how many windows it takes: an app the user runs too
     /// makes windows of the user's in the meantime, so take only the one
     /// Agent Screen asks for.
-    pub async fn start(
+    pub(crate) async fn start(
         pid: i32,
         display: DisplayId,
         screen: Option<String>,
         limit: Option<usize>,
-    ) -> Option<Catch> {
+    ) -> Option<Self> {
         Self::start_with(pid, display, screen, limit, None, None, false).await
     }
 
     /// Like `start`, starting paused until the caller arms it right before
     /// pressing a New Window command (#413).
-    pub async fn start_paused(
+    pub(crate) async fn start_paused(
         pid: i32,
         display: DisplayId,
         screen: Option<String>,
         limit: Option<usize>,
-    ) -> Option<Catch> {
+    ) -> Option<Self> {
         Self::start_with(pid, display, screen, limit, None, None, true).await
     }
 
     /// A catch for an app the user took back: it returns to `home` each new
     /// window that opens on the display while the agent isn't acting there.
-    pub async fn returning(pid: i32, display: DisplayId, home: Rect) -> Option<Catch> {
+    pub(crate) async fn returning(pid: i32, display: DisplayId, home: Rect) -> Option<Self> {
         Self::start_with(pid, display, None, None, None, Some(home), false).await
     }
 
     /// A catch for the one window that shows `document`, for a running app
     /// still opening a file: no window of the user's can match it.
-    pub async fn for_document(
+    pub(crate) async fn for_document(
         pid: i32,
         display: DisplayId,
         screen: Option<String>,
         document: std::path::PathBuf,
-    ) -> Option<Catch> {
+    ) -> Option<Self> {
         Self::start_with(pid, display, screen, Some(1), Some(document), None, false).await
     }
 
@@ -144,13 +163,15 @@ impl Catch {
         document: Option<std::path::PathBuf>,
         home: Option<Rect>,
         initially_paused: bool,
-    ) -> Option<Catch> {
+    ) -> Option<Self> {
         let bounds = crate::mac::cg::display_bounds(display);
         let lease = workers::lease(pid)?;
         let (observer, target) = lease
             .ask(move || {
                 let mut observer: Observer = std::ptr::null_mut();
-                if unsafe { AXObserverCreate(pid, created, &mut observer) } != 0
+                // SAFETY: `created` is an `extern "C"` function with the callback signature AX expects, and `observer`
+                // is a live slot the call writes the new observer into.
+                if unsafe { AXObserverCreate(pid, created, &raw mut observer) } != 0
                     || observer.is_null()
                 {
                     return None;
@@ -174,15 +195,28 @@ impl Catch {
                 }));
                 let app = ax::application(pid);
                 let name = CFString::from_static_str("AXWindowCreated");
-                let added =
-                    unsafe { AXObserverAddNotification(observer, &*app, &*name, target.cast()) };
+                // SAFETY: `observer` was just created and is non-null; `app` and `name` are live CF objects for the
+                // call; `target` is the boxed `Target` the callback receives as its `refcon`, and it stays allocated
+                // until `tear_down`.
+                let added = unsafe {
+                    AXObserverAddNotification(
+                        observer,
+                        &raw const *app,
+                        &raw const *name,
+                        target.cast(),
+                    )
+                };
                 if added != 0 {
+                    // SAFETY: the observer was never put on the run loop, so releasing it ends its only reference;
+                    // `target` came from `Box::into_raw` above and nothing else holds it now.
                     unsafe {
                         CFRelease(observer);
                         drop(Box::from_raw(target));
                     }
                     return None;
                 }
+                // SAFETY: this runs on the app's worker thread, whose run loop is current; `observer` is live and its
+                // run-loop source and the default-mode constant are valid for the call.
                 unsafe {
                     CFRunLoopAddSource(
                         CFRunLoopGetCurrent(),
@@ -194,99 +228,105 @@ impl Catch {
             })
             .await
             .flatten()?;
-        Some(Catch {
+        Some(Self {
             observer: observer as Observer,
             target: target as *mut Target,
             lease: Some(lease),
         })
     }
 
+    fn target(&self) -> &Target {
+        // SAFETY: `target` comes from `Box::into_raw` in `start_with` and is freed only by `tear_down`, which `stop`
+        // and `drop` run after they end this `Catch`; so it is allocated for as long as `&self` lives. Its fields are
+        // atomics and mutexes, so sharing it is sound.
+        unsafe { &*self.target }
+    }
+
     /// From now on, take only windows the agent's actions make.
-    pub fn keep(&self) {
-        unsafe { (*self.target).kept.store(true, Ordering::Relaxed) }
+    pub(crate) fn keep(&self) {
+        self.target().kept.store(true, Ordering::Relaxed);
     }
 
     /// Windows the user made in the app.
-    pub fn skipped(&self) -> Vec<u32> {
-        lock(unsafe { &(*self.target).skipped }).clone()
+    pub(crate) fn skipped(&self) -> Vec<u32> {
+        self.target().skipped.locked().clone()
     }
 
     /// Windows left where they opened, nobody's for sure.
-    pub fn undecided(&self) -> Vec<u32> {
-        lock(unsafe { &(*self.target).undecided }).clone()
+    pub(crate) fn undecided(&self) -> Vec<u32> {
+        self.target().undecided.locked().clone()
     }
 
     /// Let a launch of the same app take its window alone.
-    pub fn pause(&self, paused: bool) {
-        unsafe { (*self.target).paused.store(paused, Ordering::Release) }
+    pub(crate) fn pause(&self, paused: bool) {
+        self.target().paused.store(paused, Ordering::Release);
     }
 
-    pub fn pid(&self) -> i32 {
-        unsafe { (*self.target).pid }
+    pub(crate) fn pid(&self) -> i32 {
+        self.target().pid
     }
 
     /// The first window the app made that it couldn't describe as it
-    /// showed, which a launch's catch would have taken: Some(None) when
-    /// the app didn't give its number either.
-    pub fn undescribed(&self) -> Option<Option<u32>> {
-        *lock(unsafe { &(*self.target).undescribed })
+    /// showed, which a launch's catch would have taken.
+    pub(crate) fn undescribed(&self) -> Option<Undescribed> {
+        *self.target().undescribed.locked()
     }
 
     /// The window id of the last window taken, if any.
-    pub fn taken(&self) -> Option<u32> {
-        *lock(unsafe { &(*self.target).taken })
+    pub(crate) fn taken(&self) -> Option<u32> {
+        *self.target().taken.locked()
     }
 
     /// Shared pause flag so an off-thread New Window press can unpause right
     /// before pressing (#413).
-    pub fn pause_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(unsafe { &(*self.target).paused })
+    pub(crate) fn pause_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.target().paused)
     }
 
     /// Pause and await AX observer teardown on the catch thread, wake and join
     /// any already-spawned AeroSpace follower threads so no in-flight move can
     /// finish after this returns (#413).
-    pub async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         let Some(lease) = self.lease.take() else {
             return;
         };
-        unsafe {
-            (*self.target).paused.store(true, Ordering::Release);
-            let (lock_flag, cvar) = &*(*self.target).stopped;
-            *lock(lock_flag) = true;
+        {
+            let target = self.target();
+            target.paused.store(true, Ordering::Release);
+            let (lock_flag, cvar) = &*target.stopped;
+            *lock_flag.locked() = true;
             cvar.notify_all();
         }
         let (observer, target) = (self.observer as usize, self.target as usize);
         std::mem::forget(self);
         let (tx, rx) = futures::channel::oneshot::channel();
-        lease.run(move || unsafe {
-            let observer = observer as Observer;
-            CFRunLoopRemoveSource(
-                CFRunLoopGetCurrent(),
-                AXObserverGetRunLoopSource(observer),
-                kCFRunLoopDefaultMode,
-            );
-            CFRelease(observer);
-            let boxed = Box::from_raw(target as *mut Target);
-            let followers = std::mem::take(&mut *lock(&boxed.followers));
+        lease.run(move || {
+            // SAFETY: this runs on the app's worker, `stop` took `self` so nothing else will tear this pair down or touch the target.
+            let boxed = unsafe { tear_down(observer, target) };
+            let followers = std::mem::take(&mut *boxed.followers.locked());
             drop(boxed);
+            // `stop` may have been dropped before the teardown ran, which
+            // leaves nobody to tell.
             if followers.is_empty() {
-                let _ = tx.send(());
+                tx.send(()).ok();
             } else {
                 // Join follower threads off the catch and main threads so
                 // `stop().await` only returns once every in-flight AeroSpace
                 // move has finished (#413).
                 std::thread::spawn(move || {
                     for handle in followers {
-                        let _ = handle.join();
+                        if handle.join().is_err() {
+                            log::warn!("catch: an AeroSpace follower panicked");
+                        }
                     }
-                    let _ = tx.send(());
+                    tx.send(()).ok();
                 });
             }
         });
         // Its worker ends after the teardown when this was its app's last.
         drop(lease);
-        let _ = rx.await;
+        // A teardown that never ran drops its sender; nothing more to wait for.
+        rx.await.ok();
     }
 }
 
@@ -297,16 +337,45 @@ impl Drop for Catch {
             return;
         };
         let (observer, target) = (self.observer as usize, self.target as usize);
-        lease.run(move || unsafe {
-            let observer = observer as Observer;
-            CFRunLoopRemoveSource(
-                CFRunLoopGetCurrent(),
-                AXObserverGetRunLoopSource(observer),
-                kCFRunLoopDefaultMode,
-            );
-            CFRelease(observer);
-            drop(Box::from_raw(target as *mut Target));
+        lease.run(move || {
+            // SAFETY: this runs on the app's worker, and a dropped `Catch` leaves nothing else to tear this pair down or touch the target.
+            drop(unsafe { tear_down(observer, target) });
         });
+    }
+}
+
+unsafe fn tear_down(observer: usize, target: usize) -> Box<Target> {
+    let observer = observer as Observer;
+    // SAFETY: per the contract, `observer` is the live observer whose source is on this thread's run loop in default
+    // mode, so removing the source and dropping the observer's only reference are both valid.
+    unsafe {
+        CFRunLoopRemoveSource(
+            CFRunLoopGetCurrent(),
+            AXObserverGetRunLoopSource(observer),
+            kCFRunLoopDefaultMode,
+        );
+        CFRelease(observer);
+    }
+    // SAFETY: per the contract, `target` is the address `Box::into_raw` gave in `start_with`, now unshared, and the
+    // observer that held it as its callback context was just released.
+    unsafe { Box::from_raw(target as *mut Target) }
+}
+
+fn note_undescribed(target: &Target, window: &AXUIElement) {
+    let mut undescribed = target.undescribed.locked();
+    let mut left = target.left.locked();
+    if undescribed.is_none() {
+        let (keeps, after) = agent_screen_model::launch::keep_undescribed(
+            target.kept.load(Ordering::Relaxed),
+            target.home.is_some(),
+            target.document.is_some(),
+            *left,
+        );
+        if keeps {
+            *undescribed =
+                Some(ax::window_id(window).map_or(Undescribed::Unnumbered, Undescribed::Numbered));
+            *left = after;
+        }
     }
 }
 
@@ -319,6 +388,9 @@ extern "C" fn created(
     if element.is_null() || refcon.is_null() {
         return;
     }
+    // SAFETY: AX delivers the window element it was notified about, non-null (checked above) and live for this
+    // callback. `refcon` is the `Target` that `start_with` registered, which stays allocated until `tear_down` runs on
+    // this same worker, after which no callback fires.
     let (window, target) = unsafe { (&*element, &*refcon.cast::<Target>()) };
     if target.paused.load(Ordering::Acquire) {
         return;
@@ -337,22 +409,7 @@ extern "C" fn created(
                 target.pid,
                 ax::window_id(window)
             );
-            // A launch's catch that would take it: the launch takes it
-            // once the app describes it, rather than give up waiting.
-            let mut undescribed = lock(&target.undescribed);
-            let mut left = lock(&target.left);
-            if undescribed.is_none() {
-                let (keeps, after) = agent_screen_model::launch::keep_undescribed(
-                    target.kept.load(Ordering::Relaxed),
-                    target.home.is_some(),
-                    target.document.is_some(),
-                    *left,
-                );
-                if keeps {
-                    *undescribed = Some(ax::window_id(window));
-                    *left = after;
-                }
-            }
+            note_undescribed(target, window);
         }
         return;
     }
@@ -390,7 +447,7 @@ extern "C" fn created(
                     ax::window_id(window)
                 );
                 if let Some(id) = ax::window_id(window) {
-                    lock(&target.skipped).push(id);
+                    target.skipped.locked().push(id);
                 }
                 return;
             }
@@ -401,7 +458,7 @@ extern "C" fn created(
                     ax::window_id(window)
                 );
                 if let Some(id) = ax::window_id(window) {
-                    lock(&target.undecided).push(id);
+                    target.undecided.locked().push(id);
                     if ax::frame(window).is_some_and(|f| target.bounds.contains(f.mid())) {
                         crate::mac::claims::claim(id, target.display);
                     }
@@ -413,7 +470,7 @@ extern "C" fn created(
     // A window that doesn't name its document yet may be the file's: look
     // again when its title changes, as it does once the file loads.
     if let Some(document) = &target.document {
-        if lock(&target.taken).is_some() {
+        if target.taken.locked().is_some() {
             return;
         }
         match ax::document_path(window) {
@@ -421,13 +478,15 @@ extern "C" fn created(
             Some(_) => return,
             None => {
                 let name = CFString::from_static_str("AXTitleChanged");
-                unsafe { AXObserverAddNotification(observer, window, &*name, refcon) };
+                // SAFETY: `observer` is the one delivering this callback, `window` is live for it, `name` outlives the
+                // call and `refcon` is the same `Target` as above.
+                unsafe { AXObserverAddNotification(observer, window, &raw const *name, refcon) };
                 return;
             }
         }
     }
-    let (taken, left) = take(*lock(&target.left));
-    *lock(&target.left) = left;
+    let (taken, left) = take(*target.left.locked());
+    *target.left.locked() = left;
     if !taken {
         log::info!(
             "catch: pid {} made another window, {:?}, after the one Agent Screen asked for; left where it is",
@@ -436,7 +495,7 @@ extern "C" fn created(
         );
         return;
     }
-    *lock(&target.taken) = ax::window_id(window);
+    *target.taken.locked() = ax::window_id(window);
     let moved = ax::move_element_into(window, target.bounds).is_ok();
     log::debug!("catch: a new window, moved onto the display: {moved}");
     // AeroSpace registers the window a moment later, in the user's focused
@@ -454,7 +513,7 @@ extern "C" fn created(
         screen,
         Arc::clone(&target.stopped),
     ) {
-        let mut followers = lock(&target.followers);
+        let mut followers = target.followers.locked();
         followers.retain(|h| !h.is_finished());
         followers.push(handle);
     }
@@ -470,7 +529,7 @@ fn follow_aerospace_unless(
     screen: String,
     stopped: Arc<(Mutex<bool>, Condvar)>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let is_stopped = |signal: &(Mutex<bool>, Condvar)| *lock(&signal.0);
+    let is_stopped = |signal: &(Mutex<bool>, Condvar)| *signal.0.locked();
     let id = target.window_id;
     // With ignored-monitors, AeroSpace leaves the window alone.
     if is_stopped(&stopped) || crate::mac::aerospace::ignores_now() {
@@ -485,19 +544,22 @@ fn follow_aerospace_unless(
             if let Ok(Some((monitor, _))) = aerospace.whereabouts(id) {
                 if monitor != screen && !is_stopped(&stopped) {
                     let check = Arc::clone(&stopped);
-                    let _ =
+                    if let Err(error) =
                         windows::place_for_agent_if(target, display, Some(&screen), move || {
-                            !*lock(&check.0)
-                        });
+                            !*check.0.locked()
+                        })
+                    {
+                        log::debug!("catch: moving window {id} after AeroSpace: {error}");
+                    }
                 }
                 log::debug!("catch: AeroSpace first had window {id} on {monitor}");
                 return;
             }
-            let guard = lock(&stopped.0);
+            let guard = stopped.0.locked();
             let (guard, _) = stopped
                 .1
                 .wait_timeout_while(guard, std::time::Duration::from_millis(wait), |s| !*s)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if *guard {
                 return;
             }

@@ -505,7 +505,7 @@ mod tests {
             Some(false),
             "never past FOCUS_ANSWER_LATE"
         );
-        assert!(FOCUS_SETTLES + FOCUS_ANSWER_LATE < crate::launch_front::RETURN_FRONT_WITHIN);
+        assert!(FOCUS_SETTLES + FOCUS_ANSWER_LATE < RETURN_FRONT_WITHIN);
     }
 
     #[test]

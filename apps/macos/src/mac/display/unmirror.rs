@@ -1,4 +1,5 @@
 use super::arrange::{listed, plan};
+use super::config::{Config, FOR_SESSION, Mode, ModeList, ModeRef, PERMANENTLY};
 use super::policy::wall;
 use super::{VirtualDisplay, landing_refused};
 use crate::mac::cg;
@@ -6,7 +7,7 @@ use agent_screen_model::arrangement;
 use agent_screen_model::landing::{
     self, Landing, OnLanding, RecentMirrors, StoredSets, UserBefore,
 };
-use std::ffi::c_void;
+use agent_screen_model::sync::LockExt as _;
 
 /// Once one display in `made` has landed on the user's screen, turn the
 /// mirror off and keep them all (`unmirror`). Where that isn't allowed or
@@ -43,26 +44,29 @@ fn arrangement_key(before: &[arrangement::Screen]) -> Option<String> {
         .map(|d| {
             let b = cg::display_bounds(d);
             let uuid = crate::mac::colorsync::uuid_of(d)?;
-            Some((d, uuid, (b.width as u32, b.height as u32)))
+            Some((
+                d,
+                uuid,
+                (
+                    crate::num::trunc_u32(b.width),
+                    crate::num::trunc_u32(b.height),
+                ),
+            ))
         })
         .collect::<Option<Vec<_>>>()?;
     let sizes: Vec<(u32, (u32, u32))> = before
         .iter()
-        .map(|s| (s.id, (s.rect.width as u32, s.rect.height as u32)))
+        .map(|s| {
+            (
+                s.id,
+                (
+                    crate::num::trunc_u32(s.rect.width),
+                    crate::num::trunc_u32(s.rect.height),
+                ),
+            )
+        })
         .collect();
     Some(landing::arrangement_key_before(&now, &sizes))
-}
-
-/// A display mode CoreGraphics gave, released with this.
-struct Mode(*const c_void);
-
-// Only the display worker touches it; CoreGraphics modes are immutable.
-unsafe impl Send for Mode {}
-
-impl Drop for Mode {
-    fn drop(&mut self) {
-        unsafe { CGDisplayModeRelease(self.0) };
-    }
 }
 
 /// The user's displays before the display worker's current creation or
@@ -77,16 +81,15 @@ pub(super) fn snapshot_users(before: &[arrangement::Screen]) {
         .iter()
         .filter(|s| s.role == arrangement::Role::User)
         .map(|s| {
-            let mode = unsafe { CGDisplayCopyDisplayMode(s.id) };
             let user = UserBefore {
                 id: s.id,
                 origin: (s.rect.x, s.rect.y),
                 mirrors: cg::mirrors(s.id),
             };
-            (user, (!mode.is_null()).then_some(Mode(mode)))
+            (user, Mode::current(s.id))
         })
         .collect();
-    *USERS_BEFORE.lock().unwrap_or_else(|e| e.into_inner()) = users;
+    *USERS_BEFORE.locked() = users;
 }
 
 /// New displays `new` of which one landed on the user's screen, with
@@ -109,36 +112,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         log::warn!("displays {new:?}: a display has no identity; releasing");
         return false;
     };
-    let now = wall();
-    // The machine's `arrangements`: the arrangements are WindowServer's, so
-    // every instance shares them.
-    let set =
-        crate::state::store().update(|stored: StoredSets| match stored.on_landing(&key, now) {
-            OnLanding::Release => {
-                let mut stored = stored;
-                stored.forget(&key);
-                (OnLanding::Release, Some(stored))
-            }
-            OnLanding::Unmirror => (OnLanding::Unmirror, None),
-        });
-    if set == OnLanding::Release {
-        crate::lifecycle::line(&format!(
-            "displays {new:?} landed on the user's screen although Agent Screen stored this arrangement less than 30 min ago, or unmirrored this set twice in 30 min; releasing"
-        ));
-    }
-    // Every landing counts, a released one too: each flashed the screen.
-    // The instance's `mirrors`: when its displays landed lately.
-    let decision = crate::state::store().update(|mut mirrors: RecentMirrors| {
-        let decision = mirrors.on_landing(set, now);
-        mirrors.landed(now);
-        (decision, Some(mirrors))
-    });
-    if decision == OnLanding::Release {
-        if set == OnLanding::Unmirror {
-            crate::lifecycle::line(&format!(
-                "displays {new:?} landed on the user's screen, the third of this instance's in 30 min; releasing"
-            ));
-        }
+    if must_release(new, &key) {
         return false;
     }
     let started = std::time::Instant::now();
@@ -165,7 +139,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         .iter()
         .filter_map(|&d| cg::mirrors(d).map(|m| (d, m)))
         .collect();
-    let users = USERS_BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    let users = USERS_BEFORE.locked();
     let plan = landing::unmirror_plan(
         &users.iter().map(|(u, _)| *u).collect::<Vec<_>>(),
         &mirrors_now,
@@ -180,27 +154,24 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
     // mirror for the set when it added the display; a change for the
     // session only would leave that. Split in two, the user's screen came
     // back no sooner (1.4 s for the session part alone).
-    let completed = unsafe {
-        let mut config = std::ptr::null_mut();
-        if CGBeginDisplayConfiguration(&mut config) != 0 {
-            return false;
-        }
-        for &d in &plan.unmirror {
-            CGConfigureDisplayMirrorOfDisplay(config, d, 0);
-        }
-        for &(d, master) in &plan.remirror {
-            CGConfigureDisplayMirrorOfDisplay(config, d, master);
-        }
-        for &d in &plan.modes {
-            if let Some((_, Some(mode))) = users.iter().find(|(u, _)| u.id == d) {
-                CGConfigureDisplayWithDisplayMode(config, d, mode.0, std::ptr::null());
-            }
-        }
-        for &(d, (x, y)) in plan.origins.iter().chain(&parked) {
-            CGConfigureDisplayOrigin(config, d, x as i32, y as i32);
-        }
-        CGCompleteDisplayConfiguration(config, PERMANENTLY)
+    let Ok(mut config) = Config::begin() else {
+        return false;
     };
+    for &d in &plan.unmirror {
+        config.mirror_of(d, 0);
+    }
+    for &(d, master) in &plan.remirror {
+        config.mirror_of(d, master);
+    }
+    for &d in &plan.modes {
+        if let Some((_, Some(mode))) = users.iter().find(|(u, _)| u.id == d) {
+            config.mode(d, mode.view());
+        }
+    }
+    for &(d, (x, y)) in plan.origins.iter().chain(&parked) {
+        config.origin(d, crate::num::trunc_i32(x), crate::num::trunc_i32(y));
+    }
+    let completed = config.complete(PERMANENTLY);
     drop(users);
     // A refused change leaves the mirror on: release at once, as 0.1.39.
     if completed != 0 {
@@ -239,6 +210,42 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         );
     }
     true
+}
+
+fn must_release(new: &[u32], key: &str) -> bool {
+    let now = wall();
+    // The machine's `arrangements`: the arrangements are WindowServer's, so
+    // every instance shares them.
+    let set =
+        crate::state::store().update(|stored: StoredSets| match stored.on_landing(key, now) {
+            OnLanding::Release => {
+                let mut stored = stored;
+                stored.forget(key);
+                (OnLanding::Release, Some(stored))
+            }
+            OnLanding::Unmirror => (OnLanding::Unmirror, None),
+        });
+    if set == OnLanding::Release {
+        crate::lifecycle::line(&format!(
+            "displays {new:?} landed on the user's screen although Agent Screen stored this arrangement less than 30 min ago, or unmirrored this set twice in 30 min; releasing"
+        ));
+    }
+    // Every landing counts, a released one too: each flashed the screen.
+    // The instance's `mirrors`: when its displays landed lately.
+    let decision = crate::state::store().update(|mut mirrors: RecentMirrors| {
+        let decision = mirrors.on_landing(set, now);
+        mirrors.landed(now);
+        (decision, Some(mirrors))
+    });
+    if decision == OnLanding::Release {
+        if set == OnLanding::Unmirror {
+            crate::lifecycle::line(&format!(
+                "displays {new:?} landed on the user's screen, the third of this instance's in 30 min; releasing"
+            ));
+        }
+        return true;
+    }
+    false
 }
 
 /// The online displays but the closet, as the arrangement sees them. A
@@ -343,19 +350,16 @@ pub(super) fn release_on_user(
 
 /// Move each display to its origin, in one change for this session.
 fn put_back(origins: &[(u32, (f64, f64))]) {
-    unsafe {
-        let mut config = std::ptr::null_mut();
-        if CGBeginDisplayConfiguration(&mut config) == 0 {
-            for &(d, (x, y)) in origins {
-                CGConfigureDisplayOrigin(config, d, x as i32, y as i32);
-            }
-            CGCompleteDisplayConfiguration(config, FOR_SESSION);
+    if let Ok(mut config) = Config::begin() {
+        for &(d, (x, y)) in origins {
+            config.origin(d, crate::num::trunc_i32(x), crate::num::trunc_i32(y));
         }
+        config.complete(FOR_SESSION);
     }
 }
 
 /// Refresh rate and backing scale of new displays. Test builds read them
-/// from AGENTSCREEN_DISPLAY_HZ and AGENTSCREEN_DISPLAY_SCALE, to measure
+/// from `AGENTSCREEN_DISPLAY_HZ` and `AGENTSCREEN_DISPLAY_SCALE`, to measure
 /// what each costs.
 pub(super) fn mode_settings() -> (f64, u32) {
     let read = |name: &str| {
@@ -375,7 +379,7 @@ pub(super) fn mode_settings() -> (f64, u32) {
 
 /// Switch display `id` back to `width` × `height`, after macOS picked
 /// another of its modes. True once it runs at that size.
-pub fn restore_mode(id: u32, width: u32, height: u32) -> bool {
+pub(crate) fn restore_mode(id: u32, width: u32, height: u32) -> bool {
     let (_, scale) = mode_settings();
     for _ in 0..25 {
         if use_mode(id, width, height, scale) {
@@ -384,69 +388,49 @@ pub fn restore_mode(id: u32, width: u32, height: u32) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let now = cg::display_bounds(id);
-    (now.width as u32, now.height as u32) == (width, height)
+    (
+        crate::num::trunc_u32(now.width),
+        crate::num::trunc_u32(now.height),
+    ) == (width, height)
 }
 
 /// Switch display `id` to `width` × `height` points at `scale`. True once
 /// it runs that way.
 pub(super) fn use_mode(id: u32, width: u32, height: u32, scale: u32) -> bool {
     let (width, height) = (width as usize, height as usize);
-    let is_wanted = |mode: *const c_void| unsafe {
-        CGDisplayModeGetWidth(mode) == width
-            && CGDisplayModeGetHeight(mode) == height
-            && CGDisplayModeGetPixelWidth(mode) == width * scale as usize
+    let is_wanted = |mode: ModeRef<'_>| {
+        mode.width() == width
+            && mode.height() == height
+            && mode.pixel_width() == width * scale as usize
     };
     // A display in a mirror set shares its mode with the display it
     // mirrors: setting it would resize that one (#220).
     if cg::in_mirror_set(id) {
         return false;
     }
-    unsafe {
-        let current = CGDisplayCopyDisplayMode(id);
-        if !current.is_null() {
-            let done = is_wanted(current);
-            CGDisplayModeRelease(current);
-            if done {
-                return true;
-            }
-        }
-        use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-        use core_foundation::base::CFRelease;
-        use core_foundation::base::TCFType;
-        // HiDPI modes only show among the "duplicate" ones.
-        let options = core_foundation::dictionary::CFDictionary::from_CFType_pairs(&[(
-            core_foundation::string::CFString::wrap_under_get_rule(
-                kCGDisplayShowDuplicateLowResolutionModes,
-            ),
-            core_foundation::boolean::CFBoolean::true_value(),
-        )]);
-        let modes = CGDisplayCopyAllDisplayModes(id, options.as_concrete_TypeRef() as *const c_void)
-            as CFArrayRef;
-        if modes.is_null() {
-            return false;
-        }
-        let wanted = (0..CFArrayGetCount(modes))
-            .map(|i| CFArrayGetValueAtIndex(modes, i))
-            .find(|&mode| is_wanted(mode));
-        log::debug!(
-            "display {id}: {} modes, {width}×{height} at {scale}x among them: {}",
-            CFArrayGetCount(modes),
-            wanted.is_some()
-        );
-        if let Some(mode) = wanted {
-            let mut config = std::ptr::null_mut();
-            if CGBeginDisplayConfiguration(&mut config) == 0 {
-                let set = CGConfigureDisplayWithDisplayMode(config, id, mode, std::ptr::null());
-                // kCGConfigureForSession. Made permanent, macOS would store
-                // the whole arrangement for this set of displays, a mirror
-                // that formed meanwhile included, and apply it again after
-                // logout and restart. Each new display asks for its mode
-                // anyway (`settle_mode`).
-                let done = CGCompleteDisplayConfiguration(config, FOR_SESSION);
-                log::debug!("display {id}: mode set {set}, completed {done}");
-            }
-        }
-        CFRelease(modes as *const c_void);
+    if Mode::current(id).is_some_and(|current| is_wanted(current.view())) {
+        return true;
+    }
+    let Some(modes) = ModeList::of(id) else {
+        return false;
+    };
+    let wanted = modes.iter().find(|&mode| is_wanted(mode));
+    log::debug!(
+        "display {id}: {} modes, {width}×{height} at {scale}x among them: {}",
+        modes.len(),
+        wanted.is_some()
+    );
+    if let Some(mode) = wanted
+        && let Ok(mut config) = Config::begin()
+    {
+        let set = config.mode(id, mode);
+        // kCGConfigureForSession. Made permanent, macOS would store
+        // the whole arrangement for this set of displays, a mirror
+        // that formed meanwhile included, and apply it again after
+        // logout and restart. Each new display asks for its mode
+        // anyway (`settle_mode`).
+        let done = config.complete(FOR_SESSION);
+        log::debug!("display {id}: mode set {set}, completed {done}");
     }
     false
 }
@@ -456,67 +440,16 @@ pub(super) fn use_mode(id: u32, width: u32, height: u32, scale: u32) -> bool {
 /// or smaller than the panel (4112 pixels wide for 2056 points on a
 /// 3456-pixel panel), so the current mode doesn't say. None when no mode
 /// is marked native.
-pub fn native_pixels(id: u32) -> Option<(u32, u32)> {
-    use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-    use core_foundation::base::{CFRelease, TCFType};
-    /// IOKit's kDisplayModeNativeFlag.
+pub(crate) fn native_pixels(id: u32) -> Option<(u32, u32)> {
     const NATIVE: u32 = 0x0200_0000;
-    unsafe {
-        let options = core_foundation::dictionary::CFDictionary::from_CFType_pairs(&[(
-            core_foundation::string::CFString::wrap_under_get_rule(
-                kCGDisplayShowDuplicateLowResolutionModes,
-            ),
-            core_foundation::boolean::CFBoolean::true_value(),
-        )]);
-        let modes = CGDisplayCopyAllDisplayModes(id, options.as_concrete_TypeRef() as *const c_void)
-            as CFArrayRef;
-        if modes.is_null() {
-            return None;
-        }
-        let native = (0..CFArrayGetCount(modes))
-            .map(|i| CFArrayGetValueAtIndex(modes, i))
-            .filter(|&mode| CGDisplayModeGetIOFlags(mode) & NATIVE != 0)
-            .map(|mode| {
-                (
-                    CGDisplayModeGetPixelWidth(mode) as u32,
-                    CGDisplayModeGetPixelHeight(mode) as u32,
-                )
-            })
-            .max();
-        CFRelease(modes as *const c_void);
-        native
-    }
+    ModeList::of(id)?
+        .iter()
+        .filter(|mode| mode.io_flags() & NATIVE != 0)
+        .filter_map(|mode| {
+            Some((
+                u32::try_from(mode.pixel_width()).ok()?,
+                u32::try_from(mode.pixel_height()).ok()?,
+            ))
+        })
+        .max()
 }
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGDisplayCopyAllDisplayModes(display: u32, options: *const c_void) -> *const c_void;
-    static kCGDisplayShowDuplicateLowResolutionModes: core_foundation::string::CFStringRef;
-    fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
-    fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
-    fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
-    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
-    fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
-    fn CGDisplayModeGetIOFlags(mode: *const c_void) -> u32;
-    fn CGDisplayModeRelease(mode: *const c_void);
-    fn CGConfigureDisplayWithDisplayMode(
-        config: *mut c_void,
-        display: u32,
-        mode: *const c_void,
-        options: *const c_void,
-    ) -> i32;
-    pub(super) fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
-    pub(super) fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
-    pub(super) fn CGConfigureDisplayOrigin(
-        config: *mut c_void,
-        display: u32,
-        x: i32,
-        y: i32,
-    ) -> i32;
-    pub(super) fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
-    fn CGConfigureDisplayMirrorOfDisplay(config: *mut c_void, display: u32, master: u32) -> i32;
-}
-
-/// `CGCompleteDisplayConfiguration` options.
-pub(super) const FOR_SESSION: u32 = 1;
-pub(super) const PERMANENTLY: u32 = 2;

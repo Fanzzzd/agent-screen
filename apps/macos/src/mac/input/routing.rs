@@ -2,6 +2,7 @@ use super::drag::{PanelKey, foreign_recorded_top_window_in};
 use crate::mac::{cg, click_diagnostics as diagnostics};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::open_menu::press_reaches;
+use agent_screen_model::sync::LockExt as _;
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 use std::time::{Duration, Instant};
 
@@ -30,9 +31,9 @@ impl Hit {
     /// Where a point on this window goes: a point of a popover outside
     /// the content another process draws, such as on its arrow, goes to
     /// the app's window.
-    pub(super) fn at(self, at: (f64, f64)) -> Hit {
+    pub(super) fn at(self, at: (f64, f64)) -> Self {
         match self.content {
-            Some(content) if !content.contains(at) => Hit {
+            Some(content) if !content.contains(at) => Self {
                 target: self.host,
                 content: None,
                 ..self
@@ -59,7 +60,7 @@ impl Hit {
     }
 }
 
-pub fn foreign_window_at(
+pub(crate) fn foreign_window_at(
     display: crate::model::DisplayId,
     at: (f64, f64),
 ) -> Option<(WindowTarget, crate::model::DisplayId)> {
@@ -72,7 +73,7 @@ pub fn foreign_window_at(
 /// Combined foreign-window guard and top-window lookup for an agent click
 /// at `at` on `display`, using a single hit list. Returns `Err((host, owner))`
 /// when a foreign recorded window is topmost at `at`, else `Ok(window_at)`.
-pub fn click_check_at(
+pub(crate) fn click_check_at(
     display: crate::model::DisplayId,
     at: (f64, f64),
 ) -> Result<Option<(WindowTarget, Rect)>, (WindowTarget, crate::model::DisplayId)> {
@@ -156,30 +157,34 @@ pub(super) fn resolve_menu_pids(
 /// window hosting it, for `open_menu::press_reaches`. The look every route
 /// of a press aimed at a pop-up takes just before it presses, by the hit
 /// test of the posted press itself (`Worker::still_goes`).
-pub fn press_hit_at(at: (f64, f64)) -> Option<(u32, u32)> {
+pub(crate) fn press_hit_at(at: (f64, f64)) -> Option<(u32, u32)> {
     topmost_hit_in(&hits(), at).map(|h| (h.target.window_id, h.host.window_id))
 }
 
 /// Whether a press at `at` may go out: it is aimed at no pop-up, or at
 /// pop-up `aim`, which it still hits (`press_hit_at`).
-pub fn aimed_press_reaches(aim: Option<u32>, at: (f64, f64)) -> bool {
+pub(crate) fn aimed_press_reaches(aim: Option<u32>, at: (f64, f64)) -> bool {
     aim.is_none_or(|aim| press_reaches(aim, press_hit_at(at)))
 }
 
 /// The windows a press can reach, front to back, as
 /// `agent_screen_model::open_menu` reads them: what a screenshot shows at a
 /// point, and what is there now (`aimed_popup`, `aim_holds`).
-pub fn reachable_listed() -> Vec<agent_screen_model::open_menu::Listed> {
-    let menu = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey) as i64;
-    let status = CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey) as i64;
+pub(crate) fn reachable_listed() -> Vec<agent_screen_model::open_menu::Listed> {
+    let menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::MainMenuWindowLevelKey,
+    ));
+    let status = i64::from(CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey));
     cg::on_screen_hit_listed(menu, status)
 }
 
 /// Windows input can reach, front to back, without scanning off-screen
 /// remote panels.
 fn hits_on_screen() -> Vec<Hit> {
-    let menu = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey) as i64;
-    let status = CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey) as i64;
+    let menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::MainMenuWindowLevelKey,
+    ));
+    let status = i64::from(CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey));
     cg::on_screen_hit_candidates(menu, status)
         .into_iter()
         .map(|(target, layer, bounds)| Hit {
@@ -212,17 +217,13 @@ pub(super) fn panel_cache_valid(entry: &PanelCacheEntry, key: &[PanelKey], now: 
 fn cached_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
     let key = panel_keys(list);
     let now = Instant::now();
-    if let Some(entry) = PANEL_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
+    if let Some(entry) = PANEL_CACHE.locked().as_ref()
         && panel_cache_valid(entry, &key, now)
     {
         return entry.2.clone();
     }
     let panels = cg::remote_panels();
-    *PANEL_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((key, Instant::now(), panels.clone()));
+    *PANEL_CACHE.locked() = Some((key, Instant::now(), panels.clone()));
     panels
 }
 
@@ -233,7 +234,9 @@ fn cached_remote_panels(list: &[Hit]) -> Vec<cg::WindowInfo> {
 pub(super) fn hits() -> Vec<Hit> {
     let mut list = hits_on_screen();
     let panels = cached_remote_panels(&list);
-    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    let popup_menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::PopUpMenuWindowLevelKey,
+    ));
     mark_panels(&mut list, &panels, popup_menu);
     list
 }
@@ -241,14 +244,14 @@ pub(super) fn hits() -> Vec<Hit> {
 #[cfg(test)]
 pub(super) fn hit_list(
     on_screen: Vec<cg::WindowInfo>,
-    panels: Vec<cg::WindowInfo>,
+    panels: &[cg::WindowInfo],
     menu: i64,
     status: i64,
     popup_menu: i64,
     is_remote: impl Fn(i32) -> bool,
 ) -> Vec<Hit> {
     let mut list = reachable(on_screen, menu, status);
-    mark_panels_using(&mut list, &panels, popup_menu, is_remote);
+    mark_panels_using(&mut list, panels, popup_menu, is_remote);
     list
 }
 
@@ -328,14 +331,16 @@ fn mark_panels_using(
 pub(super) fn hits_fresh() -> Vec<Hit> {
     let mut list = hits_on_screen();
     let panels = cg::remote_panels();
-    let popup_menu = CGWindowLevelForKey(CGWindowLevelKey::PopUpMenuWindowLevelKey) as i64;
+    let popup_menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::PopUpMenuWindowLevelKey,
+    ));
     mark_panels(&mut list, &panels, popup_menu);
     list
 }
 
 /// Whether a press at a global point hits a list or panel, so Agent Screen
 /// takes the front only after its release (`viewer_press`).
-pub fn on_list(at: (f64, f64)) -> bool {
+pub(crate) fn on_list(at: (f64, f64)) -> bool {
     // Pid and bounds are all the rule reads: no panel lookup, as this runs
     // on the main thread at every press.
     is_list(&hits_on_screen(), at)

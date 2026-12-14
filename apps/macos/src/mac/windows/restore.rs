@@ -7,7 +7,7 @@ use objc2_application_services::AXUIElement;
 
 /// Why putting a window back into the Dock did not fully succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PutBackError {
+pub(crate) enum PutBackError {
     /// Accessibility couldn't reach the window.
     Unavailable,
     /// The window did not minimize; it stays on the Agent Display.
@@ -19,11 +19,11 @@ pub enum PutBackError {
 impl std::fmt::Display for PutBackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PutBackError::Unavailable => {
+            Self::Unavailable => {
                 f.write_str("its window is gone, or on a Space Accessibility can't reach")
             }
-            PutBackError::NotMinimized => f.write_str("it didn't go back into the Dock"),
-            PutBackError::FrameNotRestored => {
+            Self::NotMinimized => f.write_str("it didn't go back into the Dock"),
+            Self::FrameNotRestored => {
                 f.write_str("it went back into the Dock, but its old frame couldn't be restored")
             }
         }
@@ -38,7 +38,7 @@ pub(super) struct UndoOutcome {
 /// Put a window `bring_out` took out of the Dock back there, at `home`,
 /// its frame there: hidden with its app when the app may hide
 /// (`bring_out::put_back`). Blocking.
-pub fn put_back(target: WindowTarget, home: Rect) -> Result<(), PutBackError> {
+pub(crate) fn put_back(target: WindowTarget, home: Rect) -> Result<(), PutBackError> {
     let window = ax::window_element(target).ok_or(PutBackError::Unavailable)?;
     let leaving = crate::mac::claims::display_of(target.window_id).map(cg::display_bounds);
     let state = app_state(target, leaving);

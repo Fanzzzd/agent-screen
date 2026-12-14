@@ -6,7 +6,7 @@ pub(super) mod lifetime;
 use super::Args;
 use super::displays::lifetime::{display, ended_error};
 use super::screenshot::display_scale;
-use super::user_display::display_binding;
+use super::user_display::{DisplayBinding, display_binding};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -57,8 +57,8 @@ pub(super) async fn create_display(
         .unwrap_or(DEFAULT_SIZE.1)
         .clamp(480.0, 1600.0)
         .round();
-    let clamped =
-        asked.0.is_some_and(|a| a.round() != width) || asked.1.is_some_and(|a| a.round() != height);
+    let clamped = asked.0.is_some_and(|a| (a.round() - width).abs() >= 0.5)
+        || asked.1.is_some_and(|a| (a.round() - height).abs() >= 0.5);
     // The model numbers a second display's title as it joins.
     let title = p.string("title").unwrap_or_else(|| "Untitled".into());
     let owner = Owner {
@@ -139,25 +139,15 @@ pub(super) async fn create_display(
         })?;
     // Answer once the display is where it stays, so a first screenshot
     // shows only the display.
-    let id = reply["displayId"].as_u64().unwrap_or_default() as DisplayId;
+    let id = reply["displayId"]
+        .as_u64()
+        .and_then(|v| DisplayId::try_from(v).ok())
+        .unwrap_or_default();
     let created = started.elapsed().as_millis();
     // Windows macOS put back on the display, of apps adopted above: claimed
     // before AeroSpace takes them for the user's, a second after they show.
     if !orphans.is_empty() {
-        let started = core.read_with(cx, |c, _| {
-            c.displays
-                .get(id)
-                .map(|d| d.started.clone())
-                .unwrap_or_default()
-        });
-        off(cx, move || {
-            for w in windows::on_display(id) {
-                if started.contains(&w.target.pid) {
-                    crate::mac::claims::claim(w.target.window_id, id);
-                }
-            }
-        })
-        .await;
+        claim_adopted_windows(core, id, cx).await;
     }
     // Adoption already verified the position; there is no timeout that
     // can turn a failed parking attempt into a successful reply.
@@ -165,6 +155,33 @@ pub(super) async fn create_display(
     // display until the shell's guard moves it back; their windows must
     // not reach the agent.
     let tucked = started.elapsed().as_millis();
+    wait_for_aerospace_to_leave(id, cx).await;
+    evacuate_unowned_windows(core, id, cx).await;
+    log::debug!(
+        "createDisplay {id}: created {created} ms, parked {tucked} ms, clear of the user's workspaces {} ms",
+        started.elapsed().as_millis()
+    );
+    Ok(reply)
+}
+
+async fn claim_adopted_windows(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
+    let started = core.read_with(cx, |c, _| {
+        c.displays
+            .get(id)
+            .map(|d| d.started.clone())
+            .unwrap_or_default()
+    });
+    off(cx, move || {
+        for w in windows::on_display(id) {
+            if started.contains(&w.target.pid) {
+                crate::mac::claims::claim(w.target.window_id, id);
+            }
+        }
+    })
+    .await;
+}
+
+async fn wait_for_aerospace_to_leave(id: DisplayId, cx: &mut AsyncApp) {
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     // Read AeroSpace's state now that the display exists: the user may have
     // started, quit or reconfigured it since Agent Screen last looked.
@@ -175,53 +192,54 @@ pub(super) async fn create_display(
             aerospace::ignoring_with_display().is_some_and(|i| i != aerospace::Ignoring::Yes)
         })
         .await;
-    if let Some(screen) = screen.filter(|_| aerospace_takes) {
-        for _ in 0..30 {
-            let clear = cx
-                .background_executor()
-                .spawn({
-                    let screen = screen.clone();
-                    async move {
-                        let Some(aerospace) = crate::mac::aerospace::AeroSpace::current() else {
-                            return true;
-                        };
-                        aerospace
-                            .visible_windows_on(&screen)
-                            .ok()
-                            .is_none_or(|windows| windows.is_empty())
-                    }
-                })
-                .await;
-            if clear {
-                break;
-            }
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-        }
-    }
-    let on_new = off(cx, move || windows::on_display(id)).await;
-    if !on_new.is_empty() {
-        let targets: Vec<WindowTarget> = on_new.iter().map(|w| w.target).collect();
-        let unowned = core.update(cx, |c, _| {
-            c.displays.reconcile_new_display_windows(id, &targets)
-        });
-        if !unowned.is_empty() {
-            off(cx, move || {
-                for w in on_new {
-                    if unowned.contains(&w.target) {
-                        crate::core::evacuate_window_to_user(w.target, &w.app, id, "new display");
-                    }
+    let Some(screen) = screen.filter(|_| aerospace_takes) else {
+        return;
+    };
+    for _ in 0..30 {
+        let clear = cx
+            .background_executor()
+            .spawn({
+                let screen = screen.clone();
+                async move {
+                    let Some(aerospace) = crate::mac::aerospace::AeroSpace::current() else {
+                        return true;
+                    };
+                    aerospace
+                        .visible_windows_on(&screen)
+                        .ok()
+                        .is_none_or(|windows| windows.is_empty())
                 }
             })
             .await;
+        if clear {
+            break;
         }
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
     }
-    log::debug!(
-        "createDisplay {id}: created {created} ms, parked {tucked} ms, clear of the user's workspaces {} ms",
-        started.elapsed().as_millis()
-    );
-    Ok(reply)
+}
+
+async fn evacuate_unowned_windows(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
+    let on_new = off(cx, move || windows::on_display(id)).await;
+    if on_new.is_empty() {
+        return;
+    }
+    let targets: Vec<WindowTarget> = on_new.iter().map(|w| w.target).collect();
+    let unowned = core.update(cx, |c, _| {
+        c.displays.reconcile_new_display_windows(id, &targets)
+    });
+    if unowned.is_empty() {
+        return;
+    }
+    off(cx, move || {
+        for w in on_new {
+            if unowned.contains(&w.target) {
+                crate::core::evacuate_window_to_user(w.target, &w.app, id, "new display");
+            }
+        }
+    })
+    .await;
 }
 
 /// createDisplay's `adoptGroups`: the apps the session started on displays
@@ -279,6 +297,7 @@ fn adopt_orphans(c: &mut Core, key: &str, id: DisplayId, orphans: &[Orphans]) {
         let displays = &c.displays;
         agent_screen_model::session::adoption(orphans, &live, id, |pid| {
             displays.list.iter().any(|d| d.started.contains(&pid))
+                // SAFETY: `kill` with signal 0 only checks that the pid exists; it sends no signal and touches no memory.
                 || unsafe { libc::kill(pid, 0) } != 0
         })
     };
@@ -354,12 +373,17 @@ pub(super) fn reuse(
         Some((describe(d, true), (d.width, d.height)))
     })?;
     let mut notes = Vec::new();
-    if asked.0.is_some_and(|a| a.round() != w) || asked.1.is_some_and(|a| a.round() != h) {
+    if asked.0.is_some_and(|a| (a.round() - w).abs() >= 0.5)
+        || asked.1.is_some_and(|a| (a.round() - h).abs() >= 0.5)
+    {
         notes.push(format!(
             "this session already has a {w}×{h} display, reused as is; end_display first for another size, or pass new: true for another display"
         ));
     }
-    let id = existing["displayId"].as_u64().unwrap_or_default() as DisplayId;
+    let id = existing["displayId"]
+        .as_u64()
+        .and_then(|v| DisplayId::try_from(v).ok())
+        .unwrap_or_default();
     if let Some(several) = core.read_with(cx, |c, _| session_displays(c, key, id)) {
         existing["displays"] = several.0;
         notes.push(several.1);
@@ -371,7 +395,7 @@ pub(super) fn reuse(
 }
 
 /// The session's live displays and a note naming them, when it has more
-/// than one: which one a create_display without `new` reused.
+/// than one: which one a `create_display` without `new` reused.
 fn session_displays(c: &Core, key: &str, reused: DisplayId) -> Option<(Value, String)> {
     let ids = c.displays.of_session(key);
     if ids.len() < 2 {
@@ -400,8 +424,8 @@ fn session_displays(c: &Core, key: &str, reused: DisplayId) -> Option<(Value, St
 pub(super) fn describe<H>(d: &crate::model::Display<H>, reused: bool) -> Value {
     let mut out = json!({
         "displayId": d.id,
-        "width": d.width as i64,
-        "height": d.height as i64,
+        "width": crate::num::round_i64(d.width),
+        "height": crate::num::round_i64(d.height),
         "scale": shot_scale((d.width, d.height)),
         "label": d.label(),
         "reused": reused,
@@ -437,7 +461,7 @@ pub(super) async fn create(
 ) -> Result<Value, ControlError> {
     let mut reply = create_display(core, connection, p, cx).await?;
     if let Some(id) = reply["displayId"].as_u64() {
-        restore_turns(core, id as DisplayId, p, cx);
+        restore_turns(core, DisplayId::try_from(id).unwrap_or_default(), p, cx);
     }
     reply["autonomyMode"] = json!(crate::autonomy::mode().as_str());
     Ok(reply)
@@ -451,48 +475,16 @@ pub(super) async fn end_display(
     let id = display(core, p, false, cx)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        core.update(cx, |core, cx| {
-            if core
-                .displays
-                .get(id)
-                .is_some_and(|d| d.lifetime == binding.lifetime && d.is_user_display())
-            {
-                core.end(id, EndReason::Finished, cx);
-            }
-        });
-        return Ok(json!({
-            "ended": true,
-            "displayKind": "user",
-            "note": "Detached from the user's screen. No window was closed or moved.",
-        }));
+        return Ok(end_user_display(core, id, &binding, cx));
     }
     let pre = core.read_with(cx, |core, _| {
         let d = core.displays.get(id)?;
-        if d.lifetime != binding.lifetime
-            || !d.is_virtual()
-            || d.is_ended()
-            || binding
-                .session
-                .as_deref()
-                .is_some_and(|s| d.session() != Some(s))
-        {
-            return None;
-        }
-        let not_its: std::collections::HashSet<u32> =
-            d.returned.iter().chain(d.given.iter()).copied().collect();
+        let not_its = ends_here(d, &binding)?;
         let recorded: Vec<_> = d.records.values().map(|r| r.target).collect();
         Some((recorded, not_its))
     });
     let Some((recorded, pre_not_its)) = pre else {
-        let reason = core
-            .read_with(cx, |c, _| c.displays.ended_reason(id))
-            .unwrap_or(EndReason::Finished);
-        return Err(ended_error(
-            id,
-            crate::model::DisplayKind::Virtual,
-            reason,
-            true,
-        ));
+        return Err(virtual_ended(core, id, cx));
     };
     let scale = display_scale(core, id, cx);
     let (shown, away) = off(cx, move || {
@@ -504,39 +496,16 @@ pub(super) async fn end_display(
     .await;
     let snapshot = core.update(cx, |core, cx| {
         let d = core.displays.get(id)?;
-        if d.lifetime != binding.lifetime
-            || !d.is_virtual()
-            || d.is_ended()
-            || binding
-                .session
-                .as_deref()
-                .is_some_and(|s| d.session() != Some(s))
-        {
-            return None;
-        }
-        let not_its: std::collections::HashSet<u32> =
-            d.returned.iter().chain(d.given.iter()).copied().collect();
+        let not_its = ends_here(d, &binding)?;
         let records = d.records.clone();
         let started = d.started.clone();
         core.end(id, EndReason::Finished, cx);
         Some((records, started, not_its))
     });
     let Some((records, started, not_its)) = snapshot else {
-        let reason = core
-            .read_with(cx, |c, _| c.displays.ended_reason(id))
-            .unwrap_or(EndReason::Finished);
-        return Err(ended_error(
-            id,
-            crate::model::DisplayKind::Virtual,
-            reason,
-            true,
-        ));
+        return Err(virtual_ended(core, id, cx));
     };
-    let away_json = away.iter().filter_map(|(w, p)| {
-        if not_its.contains(&w.target.window_id) {
-            return None;
-        }
-        let mut json = w.off_screen_json(p.off_screen()?);
+    let origin = |json: &mut Value, w: &windows::Window| {
         let record = records.get(&w.target.window_id);
         let unrecorded = if started.contains(&w.target.pid) {
             "launched"
@@ -545,6 +514,13 @@ pub(super) async fn end_display(
         };
         json["origin"] = json!(record.map_or(unrecorded, |r| r.origin.as_str()));
         json["disposition"] = json!(record.and_then(|r| r.disposition).map(Disposition::as_str));
+    };
+    let away_json = away.iter().filter_map(|(w, p)| {
+        if not_its.contains(&w.target.window_id) {
+            return None;
+        }
+        let mut json = w.off_screen_json(p.off_screen()?);
+        origin(&mut json, w);
         Some(json)
     });
     let list: Vec<Value> = shown
@@ -552,15 +528,7 @@ pub(super) async fn end_display(
         .filter(|w| !not_its.contains(&w.target.window_id))
         .map(|w| {
             let mut json = w.display_json(scale);
-            let record = records.get(&w.target.window_id);
-            let unrecorded = if started.contains(&w.target.pid) {
-                "launched"
-            } else {
-                "unknown"
-            };
-            json["origin"] = json!(record.map_or(unrecorded, |r| r.origin.as_str()));
-            json["disposition"] =
-                json!(record.and_then(|r| r.disposition).map(Disposition::as_str));
+            origin(&mut json, w);
             json
         })
         .chain(away_json)
@@ -570,4 +538,50 @@ pub(super) async fn end_display(
         "displayKind": "virtual",
         "windows": list,
     }))
+}
+
+fn end_user_display(
+    core: &Entity<Core>,
+    id: DisplayId,
+    binding: &DisplayBinding,
+    cx: &mut AsyncApp,
+) -> Value {
+    core.update(cx, |core, cx| {
+        if core
+            .displays
+            .get(id)
+            .is_some_and(|d| d.lifetime == binding.lifetime && d.is_user_display())
+        {
+            core.end(id, EndReason::Finished, cx);
+        }
+    });
+    json!({
+        "ended": true,
+        "displayKind": "user",
+        "note": "Detached from the user's screen. No window was closed or moved.",
+    })
+}
+
+fn ends_here<H>(
+    d: &crate::model::Display<H>,
+    binding: &DisplayBinding,
+) -> Option<std::collections::HashSet<u32>> {
+    if d.lifetime != binding.lifetime
+        || !d.is_virtual()
+        || d.is_ended()
+        || binding
+            .session
+            .as_deref()
+            .is_some_and(|s| d.session() != Some(s))
+    {
+        return None;
+    }
+    Some(d.returned.iter().chain(d.given.iter()).copied().collect())
+}
+
+fn virtual_ended(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> ControlError {
+    let reason = core
+        .read_with(cx, |c, _| c.displays.ended_reason(id))
+        .unwrap_or(EndReason::Finished);
+    ended_error(id, crate::model::DisplayKind::Virtual, reason, true)
 }

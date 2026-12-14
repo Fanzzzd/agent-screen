@@ -33,7 +33,7 @@ impl EncodedShot {
     }
 }
 
-pub(super) fn encode_shot(shot: capture::Shot) -> EncodedShot {
+pub(super) fn encode_shot(shot: &capture::Shot) -> EncodedShot {
     EncodedShot {
         data: base64::engine::general_purpose::STANDARD.encode(&shot.data),
         mime_type: shot.mime_type,
@@ -53,7 +53,7 @@ pub(super) fn display_scale(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncAp
 pub(super) fn in_shot(mut window: Value, scale: f64) -> Value {
     for key in ["x", "y", "width", "height"] {
         if let Some(n) = window[key].as_f64() {
-            window[key] = json!((n * scale).round() as i64);
+            window[key] = json!(crate::num::round_i64(n * scale));
         }
     }
     window
@@ -66,7 +66,10 @@ pub(super) async fn record_start(
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
     let label = core.read_with(cx, |c, _| {
-        c.displays.get(id).map(|d| d.label()).unwrap_or_default()
+        c.displays
+            .get(id)
+            .map(agent_screen_model::model::Display::label)
+            .unwrap_or_default()
     });
     // Reserve the recording slot synchronously on the main thread while
     // the display is verified live, so `end_display` running before the
@@ -140,6 +143,33 @@ pub(super) async fn settle_screenshot(
     Ok(result)
 }
 
+fn zoom_region(p: &Args<'_>, scale: f64, pixels: (f64, f64)) -> Result<Option<Rect>, ControlError> {
+    Ok(match p.0.get("region").and_then(Value::as_array) {
+        Some(r) => {
+            let [x0, y0, x1, y1] = r.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..]
+            else {
+                return Err(ControlError::invalid("region is [x0, y0, x1, y1]"));
+            };
+            // The screenshot's own size, rounded the same way.
+            let (w, h) = pixels;
+            if !(0.0 <= x0 && x0 < x1 && x1 <= w && 0.0 <= y0 && y0 < y1 && y1 <= h) {
+                return Err(ControlError::invalid(format!(
+                    "region must lie within the {}×{} screenshot, x0 < x1 and y0 < y1",
+                    crate::num::round_i64(w),
+                    crate::num::round_i64(h)
+                )));
+            }
+            Some(Rect::new(
+                x0 / scale,
+                y0 / scale,
+                (x1 - x0) / scale,
+                (y1 - y0) / scale,
+            ))
+        }
+        None => None,
+    })
+}
+
 pub(super) async fn screenshot(
     core: &Entity<Core>,
     p: &Args<'_>,
@@ -165,29 +195,7 @@ pub(super) async fn screenshot(
     let pixels = ((size.0 * scale).round(), (size.1 * scale).round());
     // A zoom: a region of the screenshot, in its pixels, captured
     // at up to twice the display's points for detail.
-    let region = match p.0.get("region").and_then(Value::as_array) {
-        Some(r) => {
-            let n: Vec<f64> = r.iter().filter_map(Value::as_f64).collect();
-            let [x0, y0, x1, y1] = n[..] else {
-                return Err(ControlError::invalid("region is [x0, y0, x1, y1]"));
-            };
-            // The screenshot's own size, rounded the same way.
-            let (w, h) = pixels;
-            if !(0.0 <= x0 && x0 < x1 && x1 <= w && 0.0 <= y0 && y0 < y1 && y1 <= h) {
-                return Err(ControlError::invalid(format!(
-                    "region must lie within the {}×{} screenshot, x0 < x1 and y0 < y1",
-                    w as i64, h as i64
-                )));
-            }
-            Some(Rect::new(
-                x0 / scale,
-                y0 / scale,
-                (x1 - x0) / scale,
-                (y1 - y0) / scale,
-            ))
-        }
-        None => None,
-    };
+    let region = zoom_region(p, scale, pixels)?;
     let pixels = match region {
         Some(r) => {
             let zoom = (2.0f64).min(1568.0 / r.width.max(r.height));
@@ -202,7 +210,7 @@ pub(super) async fn screenshot(
             // press can reach, read as it is taken.
             let listed = (windows::menus_on(id), crate::mac::input::reachable_listed());
             let shot = capture::display(id, pixels, format, region)?;
-            Ok::<_, String>((encode_shot(shot), listed))
+            Ok::<_, String>((encode_shot(&shot), listed))
         })
         .await
         .map_err(ControlError::failed)?;

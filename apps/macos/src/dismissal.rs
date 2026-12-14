@@ -13,7 +13,7 @@ use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget,
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
-pub struct Item {
+pub(crate) struct Item {
     pub target: WindowTarget,
     pub app: String,
     pub title: String,
@@ -27,7 +27,7 @@ pub struct Item {
 
 impl Item {
     /// "Safari · Flights", or just the app when the title adds nothing.
-    pub fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         if self.title.is_empty() || self.title == self.app {
             self.app.clone()
         } else {
@@ -36,7 +36,7 @@ impl Item {
     }
 }
 
-pub fn plan<H>(display: &Display<H>) -> Vec<Item> {
+pub(crate) fn plan<H>(display: &Display<H>) -> Vec<Item> {
     if !display.is_virtual() {
         return Vec::new();
     }
@@ -96,16 +96,16 @@ fn fate_reason(
 }
 
 /// Whether to ask before dismissing. An empty display nobody uses just goes.
-pub fn needs_confirmation<H>(items: &[Item], display: &Display<H>) -> bool {
+pub(crate) fn needs_confirmation<H>(items: &[Item], display: &Display<H>) -> bool {
     !items.is_empty() || display.is_live()
 }
 
 /// Windows still on the Agent Display after `execute` ran.
 #[derive(Clone, Debug, Default)]
-pub struct ExecuteOutcome {
+pub(crate) struct ExecuteOutcome {
     /// Closed windows still open a moment later (e.g. asking whether to save).
     pub asking: Vec<WindowTarget>,
-    /// GiveBack windows that couldn't leave the display and stayed claimed.
+    /// `GiveBack` windows that couldn't leave the display and stayed claimed.
     pub stayed: Vec<WindowTarget>,
 }
 
@@ -115,7 +115,7 @@ pub struct ExecuteOutcome {
 /// would make macOS move them onto the user's screen.
 ///
 /// `main_name` is the main screen's name, read on the main thread.
-pub fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome {
+pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome {
     let closing: Vec<WindowTarget> = items
         .iter()
         .filter(|i| i.fate == Fate::Close)
@@ -199,7 +199,11 @@ pub fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome {
 /// A window returns to where it came from when we know that, otherwise to
 /// the main display. True once it is off every Agent Display; a window that
 /// isn't stays claimed where it is. Blocking.
-pub fn give_back(target: WindowTarget, home: Option<&Home>, main_name: Option<&str>) -> bool {
+pub(crate) fn give_back(
+    target: WindowTarget,
+    home: Option<&Home>,
+    main_name: Option<&str>,
+) -> bool {
     if let Some((stage, home)) = user_stage_home(home) {
         // Debug builds: the claim stays the whole way, and a window that
         // can't go home claimed stays where it is rather than going
@@ -266,7 +270,7 @@ pub fn give_back(target: WindowTarget, home: Option<&Home>, main_name: Option<&s
                 }
             }
             Err(error) => {
-                log::warn!("could not put window {window} back in the Dock: {error}")
+                log::warn!("could not put window {window} back in the Dock: {error}");
             }
         }
         // Never on to the user's screen: un-minimized, it would draw
@@ -422,7 +426,7 @@ fn stage_home(
 /// workspace, and whether it is minimized. Without `frame`, the window
 /// list's, which keeps a minimized window's frame from before the Dock.
 /// Blocking.
-pub fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home> {
+pub(crate) fn home_of(target: WindowTarget, frame: Option<Rect>) -> Option<Home> {
     let frame = frame.or_else(|| windows::find_any(target.window_id).map(|w| w.bounds))?;
     let workspace =
         AeroSpace::current().and_then(|a| a.workspace_of(target.window_id).ok().flatten());

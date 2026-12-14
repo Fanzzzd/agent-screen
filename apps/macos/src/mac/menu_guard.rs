@@ -12,6 +12,7 @@ use agent_screen_model::menu_guard::{
     after_close, close_poll, closes, step, watch_after_timeout, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
+use agent_screen_model::sync::LockExt as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -41,9 +42,7 @@ static GUARDING: Mutex<Guarding> = Mutex::new(Guarding {
 });
 
 fn lock() -> std::sync::MutexGuard<'static, Guarding> {
-    GUARDING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    GUARDING.locked()
 }
 
 /// The guard's last list showed an agent's menu. A hold that ends by its
@@ -54,10 +53,6 @@ static MENUS_LISTED: AtomicBool = AtomicBool::new(false);
 /// Whether the guard's last list showed an agent's menu open.
 pub(crate) fn menu_listed() -> bool {
     MENUS_LISTED.load(Ordering::Relaxed)
-}
-
-fn own_pid() -> i32 {
-    i32::try_from(std::process::id()).unwrap_or(-1)
 }
 
 /// Wake a known menu's guard on the first held key or press. The
@@ -106,13 +101,13 @@ pub(crate) fn after_input(pid: i32) {
 /// A hold already in progress stays in charge. Never wait on the OS
 /// with the watch lock held.
 pub(crate) fn before_menu(pid: i32) {
-    if pid == own_pid() {
+    if pid == crate::num::own_pid() {
         return;
     }
     let prepared = Opening::new(
         pid,
         super::input::front(),
-        own_pid(),
+        crate::num::own_pid(),
         super::key_hold::user_input_seen(),
     )
     .map(|opening| Prepared {
@@ -124,7 +119,7 @@ pub(crate) fn before_menu(pid: i32) {
 }
 
 fn watch(pid: i32, prepared: Option<Prepared>) {
-    if pid == own_pid() {
+    if pid == crate::num::own_pid() {
         return;
     }
     let mut guarding = lock();
@@ -201,7 +196,7 @@ fn opening_waits(open: &[i32]) -> bool {
 
 fn run() {
     let mut guard = Guard {
-        own: own_pid(),
+        own: crate::num::own_pid(),
         hold: None,
         open: Vec::new(),
         listed: None,

@@ -11,14 +11,14 @@
 
 use super::cg;
 use crate::i18n::t;
-pub use agent_screen_model::tcc_reset::{Script, Tools, reset_commands};
+pub(crate) use agent_screen_model::tcc_reset::{Script, Tools, reset_commands};
 use objc2_core_graphics::CGPreflightScreenCaptureAccess;
 use std::ffi::{CString, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Permission {
+pub(crate) enum Permission {
     ScreenRecording,
     Accessibility,
 }
@@ -27,74 +27,74 @@ impl Permission {
     /// Accessibility first (takes effect immediately with no modal sheet),
     /// Screen Recording second (so macOS's "Quit & Reopen" sheet lands only
     /// once both permissions are in place and never blocks Accessibility).
-    pub const ALL: [Permission; 2] = [Permission::Accessibility, Permission::ScreenRecording];
+    pub(crate) const ALL: [Self; 2] = [Self::Accessibility, Self::ScreenRecording];
 
     /// The name System Settings uses.
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
-            Permission::ScreenRecording => t("Screen & System Audio Recording", "录屏与系统录音"),
-            Permission::Accessibility => t("Accessibility", "辅助功能"),
+            Self::ScreenRecording => t("Screen & System Audio Recording", "录屏与系统录音"),
+            Self::Accessibility => t("Accessibility", "辅助功能"),
         }
     }
 
     /// The name agents read in errors.
-    pub fn english(self) -> &'static str {
+    pub(crate) fn english(self) -> &'static str {
         match self {
-            Permission::ScreenRecording => "Screen Recording",
-            Permission::Accessibility => "Accessibility",
+            Self::ScreenRecording => "Screen Recording",
+            Self::Accessibility => "Accessibility",
         }
     }
 
     fn service(self) -> &'static str {
         match self {
-            Permission::ScreenRecording => "kTCCServiceScreenCapture",
-            Permission::Accessibility => "kTCCServiceAccessibility",
+            Self::ScreenRecording => "kTCCServiceScreenCapture",
+            Self::Accessibility => "kTCCServiceAccessibility",
         }
     }
 
     fn anchor(self) -> &'static str {
         match self {
-            Permission::ScreenRecording => "Privacy_ScreenCapture",
-            Permission::Accessibility => "Privacy_Accessibility",
+            Self::ScreenRecording => "Privacy_ScreenCapture",
+            Self::Accessibility => "Privacy_Accessibility",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Status {
+pub(crate) struct Status {
     pub screen: bool,
     pub accessibility: bool,
 }
 
 impl Status {
-    pub fn has(self, p: Permission) -> bool {
+    pub(crate) fn has(self, p: Permission) -> bool {
         match p {
             Permission::ScreenRecording => self.screen,
             Permission::Accessibility => self.accessibility,
         }
     }
 
-    pub fn missing(self) -> Vec<Permission> {
+    pub(crate) fn missing(self) -> Vec<Permission> {
         Permission::ALL
             .into_iter()
             .filter(|p| !self.has(*p))
             .collect()
     }
 
-    pub fn complete(self) -> bool {
+    pub(crate) fn complete(self) -> bool {
         self.screen && self.accessibility
     }
 }
 
 /// Check both now, and remember the answer for `last`.
-pub fn status() -> Status {
+pub(crate) fn status() -> Status {
     let pretend = PRETEND_OFF.load(Ordering::Relaxed);
     let status = Status {
         screen: screen_recording() && pretend & 1 == 0,
         accessibility: super::ax::is_trusted() && pretend & 2 == 0,
     };
     LAST.store(
-        status.screen as u8 | (status.accessibility as u8) << 1 | 4,
+        u8::from(status.screen) | u8::from(status.accessibility) << 1 | 4,
         Ordering::Relaxed,
     );
     status
@@ -105,10 +105,10 @@ static LAST: AtomicU8 = AtomicU8::new(0);
 /// `debugShow pretend-screen-off` and `pretend-ax-off`: the UI acts as if
 /// that permission were off (1 Screen Recording, 2 Accessibility), so
 /// scripts can see its states without the user turning one off.
-pub static PRETEND_OFF: AtomicU8 = AtomicU8::new(0);
+pub(crate) static PRETEND_OFF: AtomicU8 = AtomicU8::new(0);
 
 /// The last check's answer, for drawing: checking costs a window list.
-pub fn last() -> Status {
+pub(crate) fn last() -> Status {
     let bits = LAST.load(Ordering::Relaxed);
     if bits == 0 {
         return status();
@@ -121,15 +121,15 @@ pub fn last() -> Status {
 
 /// Whether Screen Recording is on now.
 ///
-/// CGPreflightScreenCaptureAccess answers for the whole life of the
+/// `CGPreflightScreenCaptureAccess` answers for the whole life of the
 /// process, so a grant made while Agent Screen runs only shows another way:
 /// WindowServer hands out other apps' window titles only to processes that
 /// may record the screen.
-pub fn screen_recording() -> bool {
+pub(crate) fn screen_recording() -> bool {
     if CGPreflightScreenCaptureAccess() {
         return true;
     }
-    let me = std::process::id() as i32;
+    let me = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
     cg::on_screen_windows()
         .iter()
         .any(|w| w.target.pid != me && w.layer == 0 && !w.title.is_empty())
@@ -137,20 +137,25 @@ pub fn screen_recording() -> bool {
 
 /// Set while Screen Recording is on but capture fails until Agent Screen
 /// reopens.
-pub static NEEDS_REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static NEEDS_REOPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether Screen Recording was on when Agent Screen started. Off then,
 /// capture may need a fresh process even after the user turns it on.
-pub fn screen_recording_at_launch() -> bool {
+pub(crate) fn screen_recording_at_launch() -> bool {
     static AT_LAUNCH: OnceLock<bool> = OnceLock::new();
     *AT_LAUNCH.get_or_init(|| CGPreflightScreenCaptureAccess())
 }
 
 /// Raw `TCCAccessPreflight` answer for `p`: 0 granted, 1 denied, 2 no entry
 /// yet. None when macOS doesn't expose the symbol.
-pub fn tcc_preflight_raw(p: Permission) -> Option<i32> {
+pub(crate) fn tcc_preflight_raw(p: Permission) -> Option<i32> {
     type Preflight = unsafe extern "C" fn(*const c_void, *const c_void) -> i32;
     static PREFLIGHT: OnceLock<Option<Preflight>> = OnceLock::new();
+    // SAFETY: the closure only calls `dlopen`, `dlsym` and a transmute of the symbol it found. `dlopen` and `dlsym` get
+    // NUL-terminated names that outlive the calls, and their results are null-checked. `TCCAccessPreflight` has the C
+    // signature `(CFStringRef service, CFDictionaryRef options) -> int` that `Preflight` declares, so calling the
+    // transmuted pointer is sound.
     let preflight = (*PREFLIGHT.get_or_init(|| unsafe {
         let path = CString::new("/System/Library/PrivateFrameworks/TCC.framework/TCC").ok()?;
         let lib = libc::dlopen(path.as_ptr(), libc::RTLD_LAZY);
@@ -162,12 +167,13 @@ pub fn tcc_preflight_raw(p: Permission) -> Option<i32> {
         (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, Preflight>(f))
     }))?;
     let service = objc2_core_foundation::CFString::from_str(p.service());
-    Some(unsafe { preflight(&*service as *const _ as *const c_void, std::ptr::null()) })
+    // SAFETY: `preflight` is `TCCAccessPreflight` (checked above); `service` is a live CFString for the call, and null options are accepted.
+    Some(unsafe { preflight((&raw const *service).cast::<c_void>(), std::ptr::null()) })
 }
 
 /// Open the System Settings pane for `p`, without showing macOS's separate
 /// permission request alert.
-pub fn open_pane(p: Permission) {
+pub(crate) fn open_pane(p: Permission) {
     open_settings_url(&format!(
         "x-apple.systempreferences:com.apple.preference.security?{}",
         p.anchor()
@@ -177,7 +183,7 @@ pub fn open_pane(p: Permission) {
 /// Open a System Settings deep-link URL via `NSWorkspace` (no subprocess)
 /// and bring an already-running, hidden or background System Settings
 /// instance forward.
-pub fn open_settings_url(url_str: &str) {
+pub(crate) fn open_settings_url(url_str: &str) {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
     use objc2_foundation::{NSString, NSURL};
     for app in NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
@@ -192,7 +198,7 @@ pub fn open_settings_url(url_str: &str) {
 }
 
 /// Start a fresh copy of the app once this one has quit, then quit.
-pub fn relaunch() {
+pub(crate) fn relaunch() {
     if let Some(bundle) = super::relocate::bundle() {
         relaunch_bundle(&bundle);
     }
@@ -200,20 +206,23 @@ pub fn relaunch() {
 
 /// Open `bundle` at Settings once this process has exited: the caller
 /// quits next.
-pub fn relaunch_bundle(bundle: &std::path::Path) {
+pub(crate) fn relaunch_bundle(bundle: &std::path::Path) {
     let pid = std::process::id();
     // --setup: the new process shows the setup window again, at the step
     // after the permissions.
     let script =
         format!("while kill -0 {pid} 2>/dev/null; do sleep 0.1; done; open \"$0\" --args --setup");
-    let _ = std::process::Command::new("/bin/sh")
+    if let Err(error) = std::process::Command::new("/bin/sh")
         .args(["-c", &script])
         .arg(bundle)
-        .spawn();
+        .spawn()
+    {
+        log::warn!("permissions: could not schedule the relaunch: {error}");
+    }
 }
 
 /// The running bundle's identifier, empty when macOS gives none.
-pub fn bundle_id() -> String {
+pub(crate) fn bundle_id() -> String {
     objc2_foundation::NSBundle::mainBundle()
         .bundleIdentifier()
         .map(|id| id.to_string())
@@ -221,10 +230,10 @@ pub fn bundle_id() -> String {
 }
 
 /// The programs Reset Permissions runs: macOS's own, or in a debug build
-/// on a named instance the stand-ins AGENTSCREEN_TCCUTIL (required) and
-/// AGENTSCREEN_OPEN name (`tcc_reset::tools_for`). A release build always
+/// on a named instance the stand-ins `AGENTSCREEN_TCCUTIL` (required) and
+/// `AGENTSCREEN_OPEN` name (`tcc_reset::tools_for`). A release build always
 /// runs macOS's own, even with `AGENTSCREEN_DEBUG=1`.
-pub fn reset_tools() -> Result<Tools, String> {
+pub(crate) fn reset_tools() -> Result<Tools, String> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     agent_screen_model::tcc_reset::tools_for(
         var("AGENTSCREEN_INSTANCE").is_some(),
@@ -240,7 +249,7 @@ pub fn reset_tools() -> Result<Tools, String> {
 /// The processes of this bundle that run as an app, other than the `mcp`
 /// pipes: what LaunchServices lists for `bundle_id`, and processes of the
 /// bundle's executable with no arguments or `--setup`.
-pub fn running_pids(bundle_id: &str) -> Vec<u32> {
+pub(crate) fn running_pids(bundle_id: &str) -> Vec<u32> {
     use objc2_app_kit::NSRunningApplication;
     let mut pids: Vec<u32> = if bundle_id.is_empty() {
         Vec::new()
@@ -249,7 +258,7 @@ pub fn running_pids(bundle_id: &str) -> Vec<u32> {
             &objc2_foundation::NSString::from_str(bundle_id),
         )
         .iter()
-        .map(|app| app.processIdentifier() as u32)
+        .filter_map(|app| u32::try_from(app.processIdentifier()).ok())
         .collect()
     };
     if let Ok(exe) = std::env::current_exe() {
@@ -275,14 +284,14 @@ pub fn running_pids(bundle_id: &str) -> Vec<u32> {
 /// The helper for this process: resets this bundle's Screen Recording,
 /// Accessibility and Input Monitoring entries once it has quit, then
 /// opens it at Settings.
-pub fn reset_script() -> Result<Script, String> {
+pub(crate) fn reset_script() -> Result<Script, String> {
     let bundle = super::relocate::bundle().unwrap_or_default();
     let tools = reset_tools()?;
     reset_commands(&bundle_id(), &bundle, std::process::id(), &tools).map_err(|e| e.to_string())
 }
 
 /// Start `script` apart from this process, which it outlives.
-pub fn spawn_reset(script: &Script) -> Result<(), String> {
+pub(crate) fn spawn_reset(script: &Script) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     log::info!("reset permissions after exit: {:?}", script.steps);
     std::process::Command::new(&script.program)
@@ -304,7 +313,7 @@ fn clear_permissions_seen() {
 }
 
 /// Start `script` and clear `PermissionsSeen` once it has been spawned.
-pub fn spawn_reset_and_clear(script: &Script) -> Result<(), String> {
+pub(crate) fn spawn_reset_and_clear(script: &Script) -> Result<(), String> {
     spawn_reset(script)?;
     clear_permissions_seen();
     Ok(())
@@ -312,6 +321,6 @@ pub fn spawn_reset_and_clear(script: &Script) -> Result<(), String> {
 
 /// Reset Permissions: start the helper; the caller then quits, which
 /// ends every Agent Display.
-pub fn reset_and_relaunch() -> Result<(), String> {
+pub(crate) fn reset_and_relaunch() -> Result<(), String> {
     spawn_reset_and_clear(&reset_script()?)
 }

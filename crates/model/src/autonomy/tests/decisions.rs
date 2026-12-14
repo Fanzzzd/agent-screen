@@ -1,5 +1,7 @@
 use super::super::*;
-use crate::user_activity::{HOLD_GAP_MS, REST_MS, Sample, Tracker};
+use crate::user_activity::{
+    BORROW_REST_MS, HOLD_GAP_MS, REST_MS, Sample, Tracker, WAITING_SAMPLE_MS,
+};
 
 #[test]
 fn held_keys_go_out_only_to_the_saved_front_even_with_no_loan() {
@@ -32,33 +34,54 @@ fn sample(idle_ms: u64) -> Sample {
     }
 }
 
-fn hands_of(sample: Sample) -> Hands {
+fn hands_of(sample: &Sample) -> Hands {
     let mut t = Tracker::default();
-    t.observe(&sample);
+    t.observe(sample);
     t.hands(sample.now_ms)
 }
 
+fn idle(ms: u64) -> Hands {
+    hands_of(&sample(ms))
+}
+
+fn hands_with(idle_ms: u64, edit: impl FnOnce(&mut Sample)) -> Hands {
+    let mut s = sample(idle_ms);
+    edit(&mut s);
+    hands_of(&s)
+}
+
 fn rested() -> Hands {
-    hands_of(sample(60_000))
+    idle(60_000)
 }
 
 fn free() -> Subject {
     Subject::default()
 }
 
+fn subject(edit: impl FnOnce(&mut Subject)) -> Subject {
+    let mut s = Subject::default();
+    edit(&mut s);
+    s
+}
+
 fn used() -> Subject {
-    Subject {
-        in_use: true,
-        ..Subject::default()
-    }
+    subject(|s| s.in_use = true)
+}
+
+fn wait(busy: Busy) -> Decision {
+    Decision::WaitHands(busy)
+}
+
+fn check(mode: Mode, crossing: Crossing, subject: Subject, hands: &Hands, expected: Decision) {
+    assert_eq!(decide(mode, crossing, subject, hands), expected);
 }
 
 #[test]
 fn ask_takes_todays_path_at_every_crossing() {
     for crossing in ALL {
         for subject in [free(), used()] {
-            for h in [rested(), hands_of(sample(0))] {
-                assert_eq!(decide(Mode::Ask, crossing, subject, &h), Decision::AskPath);
+            for h in [rested(), idle(0)] {
+                check(Mode::Ask, crossing, subject, &h, Decision::AskPath);
             }
         }
     }
@@ -66,305 +89,197 @@ fn ask_takes_todays_path_at_every_crossing() {
 
 #[test]
 fn auto_takes_a_window_not_in_use_and_waits_for_one_in_use() {
-    let busy = hands_of(sample(0));
-    assert_eq!(
-        decide(Mode::Auto, Crossing::UserWindow, free(), &busy),
-        Decision::Go
+    check(
+        Mode::Auto,
+        Crossing::UserWindow,
+        free(),
+        &idle(0),
+        Decision::Go,
     );
-    assert_eq!(
-        decide(Mode::Auto, Crossing::UserWindow, used(), &rested()),
-        Decision::WaitWindow
+    check(
+        Mode::Auto,
+        Crossing::UserWindow,
+        used(),
+        &rested(),
+        Decision::WaitWindow,
     );
 }
 
 #[test]
 fn no_mode_takes_a_window_while_the_screen_is_locked() {
-    let locked = hands_of(Sample {
-        locked: true,
-        ..sample(60_000)
-    });
+    let locked = hands_with(60_000, |s| s.locked = true);
     for mode in [Mode::Auto, Mode::Yolo] {
         for crossing in [Crossing::UserWindow, Crossing::ReviewWindow] {
             let d = decide(mode, crossing, free(), &locked);
             assert!(
-                d == Decision::WaitHands(Busy::Locked) || d == Decision::AskPath,
+                d == wait(Busy::Locked) || d == Decision::AskPath,
                 "{mode:?} {crossing:?}: {d:?}"
             );
         }
-        assert_eq!(
-            decide(mode, Crossing::UserWindow, free(), &locked),
-            Decision::WaitHands(Busy::Locked)
+        check(
+            mode,
+            Crossing::UserWindow,
+            free(),
+            &locked,
+            wait(Busy::Locked),
         );
     }
 }
 
 #[test]
 fn yolo_takes_a_window_in_use() {
-    assert_eq!(
-        decide(
-            Mode::Yolo,
-            Crossing::UserWindow,
-            used(),
-            &hands_of(sample(0))
-        ),
-        Decision::Go
+    check(
+        Mode::Yolo,
+        Crossing::UserWindow,
+        used(),
+        &idle(0),
+        Decision::Go,
     );
 }
 
 #[test]
 fn a_held_button_makes_yolo_wait_for_a_window() {
-    let pressed = Subject {
-        in_use: true,
-        pressed: true,
-        ..Subject::default()
-    };
+    let pressed = subject(|s| {
+        s.in_use = true;
+        s.pressed = true;
+    });
     for mode in [Mode::Auto, Mode::Yolo] {
-        assert_eq!(
-            decide(mode, Crossing::UserWindow, pressed, &rested()),
-            Decision::WaitWindow
+        check(
+            mode,
+            Crossing::UserWindow,
+            pressed,
+            &rested(),
+            Decision::WaitWindow,
         );
     }
 }
 
 #[test]
 fn no_mode_takes_a_kept_window() {
-    let kept = Subject {
-        kept: true,
-        ..Subject::default()
-    };
+    let kept = subject(|s| s.kept = true);
     for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
         for crossing in [Crossing::UserWindow, Crossing::ReviewWindow] {
-            assert_eq!(decide(mode, crossing, kept, &rested()), Decision::AskPath);
+            check(mode, crossing, kept, &rested(), Decision::AskPath);
         }
     }
 }
 
 #[test]
 fn no_mode_takes_a_protected_apps_window_or_sends_real_input_into_it() {
-    let protected = Subject {
-        protected: true,
-        ..Subject::default()
-    };
+    let protected = subject(|s| s.protected = true);
     for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
         for crossing in ALL {
-            assert_eq!(
-                decide(mode, crossing, protected, &rested()),
-                Decision::AskPath
-            );
+            check(mode, crossing, protected, &rested(), Decision::AskPath);
         }
     }
 }
 
 #[test]
 fn only_yolo_moves_a_review_displays_window() {
-    assert_eq!(
-        decide(Mode::Auto, Crossing::ReviewWindow, free(), &rested()),
-        Decision::AskPath
-    );
-    assert_eq!(
-        decide(Mode::Yolo, Crossing::ReviewWindow, free(), &rested()),
-        Decision::Go
-    );
-    assert_eq!(
-        ask_reason(Mode::Yolo, Crossing::ReviewWindow, free(), &rested()),
-        None
-    );
-    assert_eq!(
-        ask_reason(Mode::Auto, Crossing::ReviewWindow, free(), &rested()),
-        Some(AskReason::ReviewWindowInAuto)
-    );
-    assert_eq!(
-        ask_reason(Mode::Ask, Crossing::ReviewWindow, free(), &rested()),
-        Some(AskReason::AskMode)
-    );
-    let kept = Subject {
-        kept: true,
-        ..free()
-    };
-    assert_eq!(
-        ask_reason(Mode::Yolo, Crossing::ReviewWindow, kept, &rested()),
-        Some(AskReason::KeptWindow)
-    );
+    let kept = subject(|s| s.kept = true);
+    let r = rested();
     let unrestricted = Hands {
         unrestricted: true,
-        ..rested()
+        ..r
     };
-    assert_eq!(
-        decide(Mode::Yolo, Crossing::ReviewWindow, kept, &unrestricted),
-        Decision::Go
-    );
-    assert_eq!(
-        ask_reason(Mode::Yolo, Crossing::ReviewWindow, kept, &unrestricted),
-        None
-    );
     let locked = Hands {
         locked: true,
         ..unrestricted
     };
-    assert_eq!(
-        ask_reason(Mode::Yolo, Crossing::ReviewWindow, free(), &locked),
-        Some(AskReason::ScreenLocked)
-    );
+    let cases = [
+        (
+            Mode::Auto,
+            free(),
+            &r,
+            Some(Decision::AskPath),
+            Some(AskReason::ReviewWindowInAuto),
+        ),
+        (Mode::Yolo, free(), &r, Some(Decision::Go), None),
+        (Mode::Ask, free(), &r, None, Some(AskReason::AskMode)),
+        (Mode::Yolo, kept, &r, None, Some(AskReason::KeptWindow)),
+        (Mode::Yolo, kept, &unrestricted, Some(Decision::Go), None),
+        (
+            Mode::Yolo,
+            free(),
+            &locked,
+            None,
+            Some(AskReason::ScreenLocked),
+        ),
+    ];
+    for (mode, sub, h, dec, reason) in cases {
+        if let Some(expected) = dec {
+            check(mode, Crossing::ReviewWindow, sub, h, expected);
+        }
+        assert_eq!(ask_reason(mode, Crossing::ReviewWindow, sub, h), reason);
+    }
 }
 
 #[test]
 fn auto_opens_real_input_only_at_rest() {
-    assert_eq!(
-        decide(Mode::Auto, Crossing::RealInput, free(), &rested()),
-        Decision::Go
+    let c = Crossing::RealInput;
+    check(Mode::Auto, c, free(), &rested(), Decision::Go);
+    check(
+        Mode::Auto,
+        c,
+        free(),
+        &idle(REST_MS - 1),
+        wait(Busy::Active),
     );
-    assert_eq!(
-        decide(
-            Mode::Auto,
-            Crossing::RealInput,
-            free(),
-            &hands_of(sample(REST_MS - 1))
-        ),
-        Decision::WaitHands(Busy::Active)
-    );
-    let held = Sample {
-        button_down: true,
-        ..sample(60_000)
-    };
-    assert_eq!(
-        decide(Mode::Auto, Crossing::RealInput, free(), &hands_of(held)),
-        Decision::WaitHands(Busy::ButtonHeld)
-    );
+    let held = hands_with(60_000, |s| s.button_down = true);
+    check(Mode::Auto, c, free(), &held, wait(Busy::ButtonHeld));
 }
 
 #[test]
 fn yolo_opens_real_input_at_once_but_respects_secure_input_prompts_and_lock() {
-    assert_eq!(
-        decide(
-            Mode::Yolo,
-            Crossing::RealInput,
-            free(),
-            &hands_of(sample(0))
-        ),
-        Decision::Go
-    );
-    let composing = Sample {
-        composing: true,
-        ..sample(0)
-    };
-    assert_eq!(
-        decide(
-            Mode::Yolo,
-            Crossing::RealInput,
-            free(),
-            &hands_of(composing)
-        ),
-        Decision::Go
-    );
-    for (s, busy) in [
-        (
-            Sample {
-                secure_input: true,
-                ..sample(0)
-            },
-            Busy::SecureInput,
-        ),
-        (
-            Sample {
-                system_prompt: true,
-                ..sample(0)
-            },
-            Busy::SystemPrompt,
-        ),
-        (
-            Sample {
-                locked: true,
-                ..sample(0)
-            },
-            Busy::Locked,
-        ),
-        (
-            Sample {
-                key_down: true,
-                ..sample(0)
-            },
-            Busy::ButtonHeld,
-        ),
-    ] {
-        assert_eq!(
-            decide(Mode::Yolo, Crossing::RealInput, free(), &hands_of(s)),
-            Decision::WaitHands(busy)
-        );
+    type SetSample = fn(&mut Sample);
+    let c = Crossing::RealInput;
+    check(Mode::Yolo, c, free(), &idle(0), Decision::Go);
+    let composing = hands_with(0, |s| s.composing = true);
+    check(Mode::Yolo, c, free(), &composing, Decision::Go);
+    let blocked: [(SetSample, Busy); 4] = [
+        (|s| s.secure_input = true, Busy::SecureInput),
+        (|s| s.system_prompt = true, Busy::SystemPrompt),
+        (|s| s.locked = true, Busy::Locked),
+        (|s| s.key_down = true, Busy::ButtonHeld),
+    ];
+    for (edit, busy) in blocked {
+        check(Mode::Yolo, c, free(), &hands_with(0, edit), wait(busy));
     }
     // The gap after a hold holds in YOLO too.
     let mut t = Tracker::default();
     t.observe(&sample(0));
     t.hold_ended(100_000 - HOLD_GAP_MS + 1);
-    assert_eq!(
-        decide(Mode::Yolo, Crossing::RealInput, free(), &t.hands(100_000)),
-        Decision::WaitHands(Busy::HoldGap)
+    check(
+        Mode::Yolo,
+        c,
+        free(),
+        &t.hands(100_000),
+        wait(Busy::HoldGap),
     );
 }
 
 #[test]
 fn auto_starts_a_front_hold_at_rest_and_never_during_composition() {
-    assert_eq!(
-        decide(Mode::Auto, Crossing::FrontHold, free(), &rested()),
-        Decision::Go
-    );
-    let composing = Sample {
-        composing: true,
-        ..sample(60_000)
-    };
-    assert_eq!(
-        decide(
-            Mode::Auto,
-            Crossing::FrontHold,
-            free(),
-            &hands_of(composing.clone())
-        ),
-        Decision::WaitHands(Busy::Composing)
-    );
-    assert_eq!(
-        decide(
-            Mode::Yolo,
-            Crossing::FrontHold,
-            free(),
-            &hands_of(composing)
-        ),
-        Decision::Go
-    );
+    let c = Crossing::FrontHold;
+    check(Mode::Auto, c, free(), &rested(), Decision::Go);
+    let composing = hands_with(60_000, |s| s.composing = true);
+    check(Mode::Auto, c, free(), &composing, wait(Busy::Composing));
+    check(Mode::Yolo, c, free(), &composing, Decision::Go);
 }
 
 #[test]
 fn auto_keyboard_borrow_waits_for_two_seconds_of_quiet() {
-    use crate::user_activity::BORROW_REST_MS;
-    assert_eq!(
-        decide(
-            Mode::Auto,
-            Crossing::KeyboardBorrow,
-            free(),
-            &hands_of(sample(BORROW_REST_MS))
-        ),
-        Decision::Go
+    let c = Crossing::KeyboardBorrow;
+    check(Mode::Auto, c, free(), &idle(BORROW_REST_MS), Decision::Go);
+    check(
+        Mode::Auto,
+        c,
+        free(),
+        &idle(BORROW_REST_MS - 1),
+        wait(Busy::Active),
     );
-    assert_eq!(
-        decide(
-            Mode::Auto,
-            Crossing::KeyboardBorrow,
-            free(),
-            &hands_of(sample(BORROW_REST_MS - 1))
-        ),
-        Decision::WaitHands(Busy::Active)
-    );
-    let composing = Sample {
-        composing: true,
-        ..sample(60_000)
-    };
-    assert_eq!(
-        decide(
-            Mode::Auto,
-            Crossing::KeyboardBorrow,
-            free(),
-            &hands_of(composing)
-        ),
-        Decision::WaitHands(Busy::Composing)
-    );
+    let composing = hands_with(60_000, |s| s.composing = true);
+    check(Mode::Auto, c, free(), &composing, wait(Busy::Composing));
 }
 
 #[test]
@@ -452,65 +367,41 @@ fn a_failing_armed_hold_is_tried_at_most_once_a_second_whatever_drives() {
     assert!((0..5000).step_by(50).filter(|n| n % 150 == 0).count() > 30);
     // An observer that's down is looked at again at the fast pace.
     let mut retry = Retry::default();
-    assert_eq!(retry.blocked(Blocker::Observer, 100), WAITING_SAMPLE);
-    assert_eq!(retry.wait_ms(100 + WAITING_SAMPLE), 0);
-    assert_eq!(retry.wait_ms(150), WAITING_SAMPLE - 50);
+    assert_eq!(retry.blocked(Blocker::Observer, 100), WAITING_SAMPLE_MS);
+    assert_eq!(retry.wait_ms(100 + WAITING_SAMPLE_MS), 0);
+    assert_eq!(retry.wait_ms(150), WAITING_SAMPLE_MS - 50);
     retry.clear();
     assert_eq!(retry.wait_ms(150), 0);
     assert_eq!(Blocker::Glow.retry_ms(), ARMED_HOLD_RETRY_MS);
     assert_eq!(Blocker::Glow.waiting_on(), "glowUnavailable");
 }
 
-const WAITING_SAMPLE: u64 = crate::user_activity::WAITING_SAMPLE_MS;
-
 #[test]
 fn a_blocked_mode_reports_why_and_looks_again() {
+    type SetBlockers = fn(&mut Blockers);
     let free = Blockers {
         watching: true,
         ..Blockers::default()
     };
+    let cases: [(SetBlockers, Blocker); 5] = [
+        (|b| b.watching = false, Blocker::Observer),
+        (|b| b.loan_running = true, Blocker::Busy),
+        (|b| b.restoring = true, Blocker::Busy),
+        (|b| b.borrowing = true, Blocker::Busy),
+        // No observer outranks the rest: never a grant without it.
+        (
+            |b| {
+                b.watching = false;
+                b.loan_running = true;
+            },
+            Blocker::Observer,
+        ),
+    ];
     for mode in [Mode::Auto, Mode::Yolo] {
         assert_eq!(open_step(mode, true, free), OpenStep::Look);
-        let cases = [
-            (
-                Blockers {
-                    watching: false,
-                    ..free
-                },
-                Blocker::Observer,
-            ),
-            (
-                Blockers {
-                    loan_running: true,
-                    ..free
-                },
-                Blocker::Busy,
-            ),
-            (
-                Blockers {
-                    restoring: true,
-                    ..free
-                },
-                Blocker::Busy,
-            ),
-            (
-                Blockers {
-                    borrowing: true,
-                    ..free
-                },
-                Blocker::Busy,
-            ),
-            // No observer outranks the rest: never a grant without it.
-            (
-                Blockers {
-                    watching: false,
-                    loan_running: true,
-                    ..free
-                },
-                Blocker::Observer,
-            ),
-        ];
-        for (blockers, blocker) in cases {
+        for (edit, blocker) in cases {
+            let mut blockers = free;
+            edit(&mut blockers);
             assert_eq!(
                 open_step(mode, true, blockers),
                 OpenStep::Blocked(blocker),
@@ -536,75 +427,54 @@ fn a_blocked_mode_reports_why_and_looks_again() {
     );
     // A failed armed hold backs off; the rest follow the fast sample.
     assert_eq!(Blocker::ArmedHold.retry_ms(), ARMED_HOLD_RETRY_MS);
-    assert_eq!(
-        Blocker::Observer.retry_ms(),
-        crate::user_activity::WAITING_SAMPLE_MS
-    );
+    assert_eq!(Blocker::Observer.retry_ms(), WAITING_SAMPLE_MS);
 }
 
 #[test]
 fn grant_close_for_grant_skips_restore_when_only_direct_untouched_and_no_held_keys() {
-    assert_eq!(
-        grant_close_for_grant(Some(7), true, true, false, false),
-        GrantClose::Verify
-    );
-    assert_eq!(
-        grant_close_for_grant(Some(7), true, true, true, false),
-        GrantClose::Restore
-    );
-    // YOLO held keys must trigger Restore even if `touched` is false.
-    assert_eq!(
-        grant_close_for_grant(Some(7), true, true, false, true),
-        GrantClose::Restore
-    );
-    assert_eq!(
-        grant_close_for_grant(Some(7), true, false, false, false),
-        GrantClose::Restore
-    );
-    assert_eq!(
-        grant_close_for_grant(None, true, true, false, false),
-        GrantClose::Drop
-    );
+    for (saved, ran, direct, touched, held, expected) in [
+        (Some(7), true, true, false, false, GrantClose::Verify),
+        (Some(7), true, true, true, false, GrantClose::Restore),
+        // YOLO held keys must trigger Restore even if `touched` is false.
+        (Some(7), true, true, false, true, GrantClose::Restore),
+        (Some(7), true, false, false, false, GrantClose::Restore),
+        (None, true, true, false, false, GrantClose::Drop),
+    ] {
+        assert_eq!(
+            grant_close_for_grant(saved, ran, direct, touched, held),
+            expected
+        );
+    }
 }
 
 #[test]
 fn unrestricted_bypasses_protected_kept_secure_input_and_system_prompt_but_not_ask_or_lock() {
-    let mut h = hands_of(Sample {
-        secure_input: true,
-        system_prompt: true,
-        ..sample(60_000)
+    let mut h = hands_with(60_000, |s| {
+        s.secure_input = true;
+        s.system_prompt = true;
     });
     h.unrestricted = true;
-    let guarded = Subject {
-        protected: true,
-        kept: true,
-        ..Subject::default()
-    };
-    assert_eq!(
-        decide(Mode::Auto, Crossing::RealInput, guarded, &h),
-        Decision::Go
-    );
-    assert_eq!(
-        decide(Mode::Yolo, Crossing::RealInput, guarded, &h),
-        Decision::Go
-    );
-    assert_eq!(
-        decide(Mode::Auto, Crossing::UserWindow, guarded, &h),
-        Decision::Go
-    );
-    // Ask mode still asks.
-    assert_eq!(
-        decide(Mode::Ask, Crossing::RealInput, guarded, &h),
-        Decision::AskPath
-    );
-    // Locked screen still waits.
-    let mut locked = hands_of(Sample {
-        locked: true,
-        ..sample(60_000)
+    let guarded = subject(|s| {
+        s.protected = true;
+        s.kept = true;
     });
+    for (mode, crossing, expected) in [
+        (Mode::Auto, Crossing::RealInput, Decision::Go),
+        (Mode::Yolo, Crossing::RealInput, Decision::Go),
+        (Mode::Auto, Crossing::UserWindow, Decision::Go),
+        // Ask mode still asks.
+        (Mode::Ask, Crossing::RealInput, Decision::AskPath),
+    ] {
+        check(mode, crossing, guarded, &h, expected);
+    }
+    // Locked screen still waits.
+    let mut locked = hands_with(60_000, |s| s.locked = true);
     locked.unrestricted = true;
-    assert_eq!(
-        decide(Mode::Yolo, Crossing::RealInput, free(), &locked),
-        Decision::WaitHands(Busy::Locked)
+    check(
+        Mode::Yolo,
+        Crossing::RealInput,
+        free(),
+        &locked,
+        wait(Busy::Locked),
     );
 }

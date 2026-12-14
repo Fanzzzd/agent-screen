@@ -8,14 +8,11 @@
 
 use super::cg;
 use crate::model::{DisplayId, Rect};
+use agent_screen_model::sync::LockExt as _;
 use std::collections::BTreeSet;
 
-fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// AeroSpace's closet displays online now.
-pub fn closets() -> Vec<DisplayId> {
+pub(crate) fn closets() -> Vec<DisplayId> {
     cg::online()
         .into_iter()
         .filter(|&d| cg::is_closet(d))
@@ -32,7 +29,7 @@ static FROM_CLOSET: std::sync::Mutex<BTreeSet<u32>> = std::sync::Mutex::new(BTre
 
 /// Move prompts off `displays` and AeroSpace's closet to the middle of the
 /// main display. The ones moved, as "owner window" for the log. Blocking.
-pub fn send_home(displays: &[DisplayId]) -> Vec<String> {
+pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
     let agents: Vec<Rect> = displays.iter().copied().map(cg::display_bounds).collect();
     let closet: Vec<Rect> = closets().into_iter().map(cg::display_bounds).collect();
     if agents.is_empty() && closet.is_empty() {
@@ -47,7 +44,7 @@ pub fn send_home(displays: &[DisplayId]) -> Vec<String> {
             continue;
         }
         let id = window.target.window_id;
-        let before = on_closet && lock(&FROM_CLOSET).contains(&id);
+        let before = on_closet && FROM_CLOSET.locked().contains(&id);
         if !agent_screen_model::alerts::sends_home(on_closet, before) {
             continue;
         }
@@ -69,7 +66,7 @@ pub fn send_home(displays: &[DisplayId]) -> Vec<String> {
         );
         if super::ax::set_position(&element, at.0, at.1) {
             if on_closet {
-                lock(&FROM_CLOSET).insert(id);
+                FROM_CLOSET.locked().insert(id);
             }
             moved.push(format!("{} {}", window.owner_name, window.target.window_id));
         }
@@ -78,7 +75,7 @@ pub fn send_home(displays: &[DisplayId]) -> Vec<String> {
 }
 
 /// Whether `target` is a macOS prompt's window, as "owner window".
-pub fn prompt_window(target: crate::model::WindowTarget) -> Option<String> {
+pub(crate) fn prompt_window(target: crate::model::WindowTarget) -> Option<String> {
     let w = cg::on_screen_where(|pid, _, _| pid == target.pid)
         .into_iter()
         .find(|w| w.target.window_id == target.window_id)?;
@@ -88,7 +85,7 @@ pub fn prompt_window(target: crate::model::WindowTarget) -> Option<String> {
 
 /// The prompt that is the top window at global point `at`, as "owner
 /// window", if one is: a press there would answer it.
-pub fn prompt_at(at: (f64, f64)) -> Option<String> {
+pub(crate) fn prompt_at(at: (f64, f64)) -> Option<String> {
     // Only the windows at the point are described, as on every click.
     let top =
         cg::on_screen_where(|_, layer, bounds| (0..1000).contains(&layer) && bounds.contains(at))
