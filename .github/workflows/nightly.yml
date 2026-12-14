@@ -134,14 +134,11 @@ jobs:
             200)
               last="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
               has_appcast="$(jq -r '[.assets[]?.name] | index("appcast.xml") != null' "$RUNNER_TEMP/nightly-release.json")"
-              # Each nightly uploads its DMG anew; release.yml's
-              # refresh-nightly touches only appcast.xml.
-              last_at="$(jq -r '[.assets[]? | select(.name | test("^AgentScreen-.*\\.dmg$")) | .created_at] | max // ""' "$RUNNER_TEMP/nightly-release.json")"
               ;;
             404)
               last=""
               has_appcast=false
-              last_at=""
+              : > "$RUNNER_TEMP/nightly-release.json"
               ;;
             *)
               echo "::error::Failed to query nightly release (HTTP $http_code)"
@@ -158,12 +155,8 @@ jobs:
             if [[ "$ci_passed" != true ]]; then
               echo "CI hasn't passed on $sha; a nightly waits for a commit CI passed."
               build=false
-            elif [[ -n "$last_at" ]]; then
-              age=$(($(date -u +%s) - $(date -u -d "$last_at" +%s)))
-              if ((age < 3 * 3600)); then
-                echo "The last nightly published $((age / 60)) minutes ago; the next waits until 3 hours have passed."
-                build=false
-              fi
+            elif ! .github/scripts/nightly-gap.sh "$RUNNER_TEMP/nightly-release.json"; then
+              build=false
             fi
           fi
           released="$(awk -F'"' '/^version/ { print $2; exit }' apps/macos/Cargo.toml)"
@@ -321,6 +314,7 @@ jobs:
           VERSION: ${{ needs.decide.outputs.version }}
           RELEASED: ${{ needs.decide.outputs.released }}
           RUN: ${{ github.run_number }}
+          FORCED: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
         run: |
           set -euo pipefail
           dmg="AgentScreen-$VERSION.dmg"
@@ -351,6 +345,21 @@ jobs:
             existing_run="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-run: \([0-9][0-9]*\) -->.*/\1/p' | head -n 1)"
             if [[ -n "$existing_run" && "$existing_run" -gt "$RUN" ]]; then
               echo "Existing nightly run #$existing_run is newer than #$RUN; refusing rollback."
+              exit 0
+            fi
+          fi
+
+          # A forced run skips the queue, so one may have published since
+          # decide: under the publish lock, an unforced run checks again,
+          # unless the last upload is its own, from an earlier attempt.
+          if [[ "$release_exists" == true && "$FORCED" != true && "${existing_run:-}" != "$RUN" ]]; then
+            last="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
+            if [[ "$last" == "$SHA" ]]; then
+              echo "A nightly of $SHA published since this run decided; nothing to publish."
+              exit 0
+            fi
+            if ! .github/scripts/nightly-gap.sh "$RUNNER_TEMP/nightly-release.json"; then
+              echo "A nightly published since this run decided; this one waits for a later run."
               exit 0
             fi
           fi

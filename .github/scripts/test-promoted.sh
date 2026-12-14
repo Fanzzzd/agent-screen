@@ -130,6 +130,15 @@ rm apps/macos/Cargo.toml.bak
 git commit -qam "chore(release): Agent Screen 0.1.41"
 expect "a dependency bump in Cargo.toml" 1 "No nightly was built from"
 git reset -q --hard HEAD^
+printf '\n[dependencies.bar]\nversion = "2.0.0"\n' >> apps/macos/Cargo.toml
+git commit -qam "pin bar"
+nightly 0.1.41-nightly.20261201.6 5
+sed -i.bak 's/^version = "2.0.0"$/version = "2.0.1"/' apps/macos/Cargo.toml
+rm apps/macos/Cargo.toml.bak
+git commit -qam "chore(release): Agent Screen 0.1.41"
+expect "a dependency table's version line" 1 "No nightly was built from"
+git reset -q --hard HEAD~2
+git tag -d nightly-build/0.1.41-nightly.20261201.6 > /dev/null
 mkdir -p crates/new
 printf '[package]\nname = "new"\nversion = "0.1.0"\n' > crates/new/Cargo.toml
 git add -A

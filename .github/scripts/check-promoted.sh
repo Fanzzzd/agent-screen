@@ -3,8 +3,9 @@
 # (ADR 0012, Promotion). The release commit passes when some `nightly-build/*`
 # tag points at a commit that differs from it only in what knope's release
 # pull request writes, and that nightly was published long enough ago:
-#   - the `version = "..."` line of apps/macos/Cargo.toml and
-#     crates/*/Cargo.toml, and `version = "..."` lines of Cargo.lock
+#   - `version = "..."` lines of apps/macos/Cargo.toml, crates/*/Cargo.toml
+#     and Cargo.lock that move apps/macos/Cargo.toml's version from the
+#     nightly's to the release's
 #   - CHANGELOG.md and .changeset/
 # nightly.yml pushes `nightly-build/<version>` as an annotated tag when it
 # publishes; the tagger date is the publish time.
@@ -56,11 +57,20 @@ promotable() {
     fi
   done
   git diff --quiet --no-renames "$1" "$target" -- . "${excludes[@]}" || return 1
-  # Every changed line in the manifests and the lockfile is a version.
-  local changed
+  # Every changed line in the manifests and the lockfile moves the app's
+  # version from the nightly's to the release's, as knope does.
+  local changed old new
   changed="$(git diff -U0 --no-renames "$1" "$target" -- "${version_paths[@]}")"
   changed="$(grep -E '^[-+]' <<< "$changed" | grep -vE '^(--- a/|\+\+\+ b/|--- /dev/null|\+\+\+ /dev/null)' || true)"
-  [[ -z "$changed" ]] || ! grep -qvE '^[-+]version = "[^"]*"$' <<< "$changed"
+  [[ -n "$changed" ]] || return 0
+  old="$(version_at "$1")"
+  new="$(version_at "$target")"
+  [[ -n "$old" && -n "$new" ]] || return 1
+  ! grep -qvxF -e "-version = \"$old\"" -e "+version = \"$new\"" <<< "$changed"
+}
+
+version_at() { # <commit>
+  git show "$1:apps/macos/Cargo.toml" 2> /dev/null | awk -F'"' '/^version/ { print $2; exit }'
 }
 
 # Newest published first. A lightweight tag says nothing of when it was
