@@ -4,6 +4,38 @@ members = ["apps/macos", "crates/model", "crates/mcp", "crates/store", "crates/c
 # Zed's code, patched in below; linted upstream, not here.
 exclude = ["vendor"]
 
+# Shared package metadata (keep `version` per-member for `knope.toml` and `release.sh`).
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+# Single source of truth for workspace crates and shared dependencies.
+[workspace.dependencies]
+agent-screen-colorsync = { path = "crates/colorsync" }
+agent-screen-mcp = { path = "crates/mcp" }
+agent-screen-model = { path = "crates/model" }
+agent-screen-store = { path = "crates/store" }
+
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+core-foundation = "0.10"
+dirs = "6"
+fs-err = "3"
+futures = "0.3"
+libc = "0.2"
+log = "0.4"
+parking_lot = "0.12"
+plist = "1"
+regex = "1"
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+strum = { version = "0.28", features = ["derive"] }
+tempfile = "3"
+tokio = "1"
+
 # Frames present off the main thread; see vendor/gpui_apple/Cargo.toml.
 [patch."https://github.com/zed-industries/zed"]
 gpui_apple = { path = "vendor/gpui_apple" }
@@ -17,6 +49,11 @@ debug = "line-tables-only"
 # unoptimized takes tens of ms a frame, which hides what animations do.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Parallel ThinLTO for smaller, faster release builds without stripping symbols
+# needed by `crash.rs` panic backtraces (same strategy as zed-industries/zed).
+[profile.release]
+lto = "thin"
 
 # Workspace-wide compiler and Clippy lints (aligned with astral-sh/uv and
 # zed-industries/zed, plus stricter anti-slop and async-safety guardrails).
