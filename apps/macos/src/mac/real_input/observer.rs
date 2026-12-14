@@ -467,7 +467,7 @@ pub(crate) fn recover_observer() {
 }
 
 /// E2E-only control hook: disable the real tap and take its timeout path.
-    // A guard left set would stop every later recovery.
+// A guard left set would stop every later recovery.
 /// The control handler gates this behind `debug_methods` and the e2e instance.
 pub(crate) fn debug_observer_timeout() {
     if let Some(p) = TAP.locked().as_ref() {
