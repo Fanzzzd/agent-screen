@@ -1,4 +1,5 @@
-# GitHub cancels a job after 15 minutes when no macOS runner takes it.
+# GitHub cancels a job after 15 minutes when no macOS runner takes it,
+# in CI, a release or a nightly build.
 # Of the 36 failed CI attempts from 10 to 19 November, 32 were that and
 # a plain rerun passed; see docs/research/ci-reliability.md. This reruns
 # such a run up to twice, and never a run where something really failed
@@ -9,7 +10,7 @@ name: Rerun jobs no runner took
 
 on:  # zizmor: ignore[dangerous-triggers] reruns jobs by id through gh; never checks out or runs the triggering code
   workflow_run:
-    workflows: [CI, Release]
+    workflows: [CI, Release, Nightly]
     types: [completed]
 
 permissions:
