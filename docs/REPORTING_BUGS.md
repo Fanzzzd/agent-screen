@@ -8,7 +8,7 @@ An agent whose Agent Screen tool failed calls **`report_issue`** in that session
 
 Every report waits on the card under the menu bar icon. Show Report shows all of it. Open on GitHub opens that one report's prefilled form in your browser for you to submit, and nothing leaves your Mac before that click. Once you have opened a report, later ones first search GitHub's public issues for the report's fingerprint. An open match comes back as `duplicate` with its number. A match closed as fixed, when a newer release is out, comes back as `fixed_in_newer_release`: update Agent Screen and try again. The same failure waits at most once a day, and at most five reports wait. Turn reports off on the card, in the menu's Agent Bug Reports or in Settings; the agent then gets the report back to show you, and nothing is sent.
 
-The rest of this page is for a report you file by hand.
+The rest of this page is for a report you file by hand. Search the open and closed issues first. A closed issue that came back in a newer release gets a new report that links it. For an install, update, crash or website problem with no MCP session, leave the diagnostics and MCP client fields empty or paste the `--version` output. Ask questions in [Discussions](https://github.com/Fanzzzd/agent-screen/discussions/categories/q-a) instead.
 
 ## Collect the failing session first
 
