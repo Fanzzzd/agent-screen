@@ -354,7 +354,10 @@ jobs:
           # unless the last upload is its own, from an earlier attempt.
           if [[ "$release_exists" == true && "$FORCED" != true && "${existing_run:-}" != "$RUN" ]]; then
             last="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
-            if [[ "$last" == "$SHA" ]]; then
+            # As decide: a published commit whose feed went missing is
+            # published again.
+            has_appcast="$(jq -r '[.assets[]?.name] | index("appcast.xml") != null' "$RUNNER_TEMP/nightly-release.json")"
+            if [[ "$last" == "$SHA" && "$has_appcast" == true ]]; then
               echo "A nightly of $SHA published since this run decided; nothing to publish."
               exit 0
             fi
