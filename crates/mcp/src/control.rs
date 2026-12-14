@@ -199,7 +199,7 @@ impl Turns {
             }
         }
         if let Some(note) = note
-            && !self.notes.iter().any(|n| n == note)
+            && !self.notes.iter().any(|n| n.contains(note))
         {
             self.notes.push(note.to_string());
         }
@@ -212,6 +212,29 @@ impl Turns {
         };
         let note = reply.get("turnsNote").and_then(Value::as_str);
         TURNS.try_with(|t| t.borrow_mut().add(entries, note)).ok();
+    }
+
+    /// Take an error text's `turns: [...]` line, and the notes after it,
+    /// into the running tool call's news. Outside a tool call, or when the
+    /// line doesn't parse, the text keeps it.
+    fn collect_line(message: &mut String) {
+        const MARK: &str = "\nturns: ";
+        let Some(at) = message.rfind(MARK) else {
+            return;
+        };
+        let tail = &message[at + MARK.len()..];
+        let mut values = serde_json::Deserializer::from_str(tail).into_iter::<Value>();
+        let Some(Ok(Value::Array(entries))) = values.next() else {
+            return;
+        };
+        let rest = tail[values.byte_offset()..].trim();
+        let note = (!rest.is_empty()).then_some(rest);
+        if TURNS
+            .try_with(|t| t.borrow_mut().add(&entries, note))
+            .is_ok()
+        {
+            message.truncate(at);
+        }
     }
 
     /// The `turns: [...]` line, with the notes after it.
@@ -330,14 +353,13 @@ impl Control {
         match &mut reply {
             Ok(object) => Turns::collect(object),
             Err(error) => {
+                // The app's text line, kept for an older host, may name
+                // windows its fields don't: collect it first, since it was
+                // read first, then the fields. The tool's answer says the
+                // merged news once (`tools::with_turns`).
+                Turns::collect_line(&mut error.message);
                 if let Some(turns) = &error.turns {
                     Turns::collect(turns);
-                    // The app's text line, kept for an older host, would
-                    // say the news a second time: the tool's answer says it
-                    // once from what was collected (`tools::with_turns`).
-                    if let Some(at) = error.message.rfind("\nturns: ") {
-                        error.message.truncate(at);
-                    }
                 }
             }
         }

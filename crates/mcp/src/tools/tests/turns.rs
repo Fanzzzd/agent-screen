@@ -108,3 +108,24 @@ async fn a_failed_follow_up_screenshot_says_its_news_once() {
     assert!(text.contains("action ran"), "{text}");
     assert_eq!(times(&text), 1, "{text}");
 }
+
+#[tokio::test]
+async fn an_errors_text_line_and_fields_both_reach_the_agent_once() {
+    // A failed launch writes the held window's entry into its text; its
+    // fields carry another window's news. The agent hears both, once each.
+    const MIXED: &str = r#"{"code":"failed","message":"could not open the URL\nturns: [{\"w\":8,\"app\":\"Dia\",\"st\":\"held\",\"by\":\"other\",\"purpose\":\"checkout\",\"eta\":30}]","turns":[{"w":5,"app":"Field","st":"gone","ev":"left","why":"idle"}]}"#;
+    let (control, _) = scripted(vec![("setDisposition", Err(MIXED))]);
+    let Err(error) = tool(
+        "set_disposition",
+        serde_json::json!({ "display_id": 7, "window_id": 5, "turn": "done" }),
+        &control,
+    )
+    .await
+    else {
+        panic!("the failure is an error")
+    };
+    let m = &error.message;
+    assert_eq!(times(m), 1, "{m}");
+    assert_eq!(m.matches(r#""purpose":"checkout""#).count(), 1, "{m}");
+    assert_eq!(m.matches("\nturns: ").count(), 1, "{m}");
+}
