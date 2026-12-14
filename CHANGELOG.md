@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.54 (2026-12-14)
+
+### Fixes
+
+- Collapse to Menu Bar on a phone's Viewer made the card vanish at once: the window shrank toward the menu bar icon with nothing drawn in it. Now the phone card shrinks and fades into the menu bar icon, as a display's Viewer does. A click or scroll on the card while it shrinks no longer reaches the phone.
+- Agent Screen tidies spare displays only while you leave the mouse and keyboard alone. Before, a background thread asked WindowServer about the input observer four times a second, even with no display open. The tidy also checked your idle time only before it looked at windows, so a display could be added or removed just after you started working again. Now Agent Screen asks WindowServer once before each tidy, every 15 s, and once more before it changes a display, when it also checks your idle time again. While the input observer is down, your last input it saw still counts, so a click right after one of Agent Screen's own key presses no longer reads as idle time.
+- A `place_window` call waiting in line for another session's window checks every 2 s that the window still exists. If that check ran while the window was moving between displays, it could miss the window, answer that it had closed, and erase the window's turn: every session's place in line, and a failed move could no longer give the window back. Now the check waits while the window moves, and a miss counts only if nothing moved the window during the check.
+- When a window you lent for a short visit failed to come back, your waiting `place_window` call answered `window_pending` at its timeout and never said why. Now it answers the error at once. A move that failed while the call ran its last check, or a window that landed then, no longer turns into a plain `window_pending`. When a window's app became a Protected App right at the end of the wait, the Window Request card could start a second full `timeout_seconds`. Now the call answers `window_pending` at its timeout, and a card waits only for the time the call has left.
+- When an agent session asked for another session's window from one display and then from a second display, the first `place_window` call kept waiting until its `timeout_seconds` ran out, although the window was going to the second display. Now the first call ends at once and names the display that took its place in line.
+
 ## 0.1.53 (2026-12-13)
 
 ### Fixes
