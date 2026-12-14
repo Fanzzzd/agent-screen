@@ -77,7 +77,16 @@ fi
 # chose the commit when the run started, so a rerun could publish a commit
 # main has since moved past. Run again, decide reads main's head anew.
 rerun=(--failed)
-if [[ "$workflow_name" == Nightly ]]; then rerun=(); fi
+if [[ "$workflow_name" == Nightly ]]; then
+  # A dispatched Nightly is forced by default, which skips decide's check
+  # of main's head: rerun later, it could publish a commit main has moved
+  # past. Whoever dispatched it runs it again.
+  if [[ "$event" == workflow_dispatch ]]; then
+    echo "Run $run is a dispatched Nightly; not rerunning a build that may skip main's head check."
+    exit 0
+  fi
+  rerun=()
+fi
 echo "Run $run attempt $attempt: $stuck job(s) never got a runner; rerunning ${rerun[*]:-the whole run}."
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
   echo "(dry run)"

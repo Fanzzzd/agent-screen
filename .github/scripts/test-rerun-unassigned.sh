@@ -13,7 +13,7 @@ trap 'rm -rf "$fake"' EXIT
 cat >"$fake/gh" <<'GH'
 #!/usr/bin/env bash
 case "$*" in
-  *"/actions/runs/1 "* | *"/actions/runs/1") printf '1\tpush\tabc\tmain\t9\t%s\n' "${FAKE_NAME:-CI}" ;;
+  *"/actions/runs/1 "* | *"/actions/runs/1") printf '1\t%s\tabc\tmain\t9\t%s\n' "${FAKE_EVENT:-push}" "${FAKE_NAME:-CI}" ;;
   *"/attempts/1/jobs"*) printf '%b' "$FAKE_JOBS" ;;
   *"/check-runs/"*"/annotations"*)
     args="$*"
@@ -32,7 +32,7 @@ failed=0
 expect() { # <name> <rerun|keep> <jobs, id TAB name per line> [id=note ...]
   local name="$1" want="$2" jobs="$3" got out
   shift 3
-  local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_JOBS="$jobs" FAKE_NAME="${FAKE_NAME:-CI}")
+  local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_JOBS="$jobs" FAKE_NAME="${FAKE_NAME:-CI}" FAKE_EVENT="${FAKE_EVENT:-push}")
   for note in "$@"; do env+=("FAKE_NOTE_${note%%=*}=${note#*=}"); done
   out="$(env "${env[@]}" "$script" 1 2>&1)" || { echo "FAIL $name: the script failed: $out"; failed=1; return; }
   got=keep
@@ -59,6 +59,11 @@ WANT_OUT="rerunning --failed" expect "a CI rerun keeps its passed jobs" rerun \
   '11\tmacOS build and tests\n' "11=$none"
 # A Nightly reruns whole, so its decide job reads main's head again.
 FAKE_NAME=Nightly WANT_OUT="rerunning the whole run" expect "a Nightly build had no runner" rerun \
+  '21\tbuild\n' "21=$none"
+FAKE_NAME=Nightly FAKE_EVENT=workflow_run WANT_OUT="rerunning the whole run" expect \
+  "a Nightly CI triggered had no runner" rerun '21\tbuild\n' "21=$none"
+# A dispatched Nightly may be forced past the head check: not rerun.
+FAKE_NAME=Nightly FAKE_EVENT=workflow_dispatch expect "a dispatched Nightly had no runner" keep \
   '21\tbuild\n' "21=$none"
 
 exit "$failed"
