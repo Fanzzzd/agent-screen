@@ -181,12 +181,15 @@ mod tests {
     #[test]
     fn the_old_panel_margin_cut_its_shadow_where_it_still_showed() {
         // The old floating margin, 8 above, 28 each side and 40 below, cut
-        // its 28-point blur at 1σ: 4.4 % black left at the side edge and
-        // 15 % above, a visible line, as the owner saw.
+        // its 28-point blur, dropped 10, at 1σ to the sides: 4.4 % black
+        // left at the side edges, 4.0 % at the bottom and 7.3 % at the top,
+        // a visible line, as the owner saw.
         let side = 0.28 * tail(28., 28.);
-        let top = 0.28 * tail(8. - 10., 28.);
+        let bottom = 0.28 * tail(40. - 10., 28.);
+        let top = 0.28 * tail(8. + 10., 28.);
         assert!(side > 0.04, "{side}");
-        assert!(top > 0.14, "{top}");
+        assert!(bottom > 0.035, "{bottom}");
+        assert!(top > 0.07, "{top}");
     }
 
     #[test]
