@@ -92,14 +92,8 @@ fn make_sealer() -> Box<dyn Sealer> {
 /// `AgentScreen state dump [--instance <name>]`: every record of the
 /// instance's and the Mac's databases, with their health, as JSON. Reads
 /// only: a database that isn't there stays so.
-pub(crate) fn dump_command(args: &[String]) -> i32 {
-    let instance = match dump_instance(args, agent_screen_mcp::endpoint::instance()) {
-        Ok(instance) => instance,
-        Err(message) => {
-            cli_err!("{message}\n");
-            return 2;
-        }
-    };
+pub(crate) fn dump_command(instance: Option<String>) -> i32 {
+    let instance = instance.or_else(agent_screen_mcp::endpoint::instance);
     let dir = agent_screen_mcp::endpoint::state_dir();
     let dump = Store::open(&dir, instance.as_deref()).dump();
     match serde_json::to_string_pretty(&dump.to_json()) {
@@ -111,58 +105,25 @@ pub(crate) fn dump_command(args: &[String]) -> i32 {
     }
 }
 
-/// The instance `state dump` reads: `--instance <name>` as
-/// `AGENTSCREEN_INSTANCE=<name>` names it, so `--instance default` is the
-/// instance named `default`, not the user's app; without it, this
-/// process's instance (`current`), None for the user's app.
-fn dump_instance(args: &[String], current: Option<String>) -> Result<Option<String>, String> {
-    let mut instance = current;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--instance" => match args.next() {
-                Some(name) if valid_instance(name) => instance = Some(name.clone()),
-                _ => return Err("--instance takes letters, digits and dashes".into()),
-            },
-            other => {
-                return Err(format!(
-                    "usage: AgentScreen state dump [--instance <name>] (not {other})"
-                ));
-            }
-        }
+/// Validates `--instance <name>` (letters, digits, and dashes).
+pub(crate) fn parse_instance(name: &str) -> Result<String, String> {
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        Ok(name.to_string())
+    } else {
+        Err("--instance takes letters, digits and dashes".into())
     }
-    Ok(instance)
-}
-
-fn valid_instance(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 #[cfg(test)]
 mod tests {
-    use super::dump_instance;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(ToString::to_string).collect()
-    }
+    use super::parse_instance;
 
     #[test]
-    fn state_dump_names_instances_as_the_environment_does() {
-        assert_eq!(dump_instance(&args(&[]), None), Ok(None));
-        assert_eq!(
-            dump_instance(&args(&[]), Some("e2e".into())),
-            Ok(Some("e2e".into()))
-        );
-        assert_eq!(
-            dump_instance(&args(&["--instance", "default"]), None),
-            Ok(Some("default".into()))
-        );
-        assert_eq!(
-            dump_instance(&args(&["--instance", "Default"]), None),
-            Ok(Some("Default".into()))
-        );
-        assert!(dump_instance(&args(&["--instance"]), None).is_err());
-        assert!(dump_instance(&args(&["--instance", "a/b"]), None).is_err());
-        assert!(dump_instance(&args(&["--other"]), None).is_err());
+    fn state_dump_validates_instance_names() {
+        assert_eq!(parse_instance("default").as_deref(), Ok("default"));
+        assert_eq!(parse_instance("Default").as_deref(), Ok("Default"));
+        assert_eq!(parse_instance("e2e-1").as_deref(), Ok("e2e-1"));
+        assert!(parse_instance("").is_err());
+        assert!(parse_instance("a/b").is_err());
     }
 }

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 /// The config's text; None when there is no file yet.
 pub(super) fn read(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
+    match fs_err::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -49,12 +49,12 @@ pub(super) fn write(path: &Path, before: Option<&str>, text: &str) -> Result<Wri
     let dir = target
         .parent()
         .ok_or_else(|| format!("{} has no folder", path.display()))?;
-    std::fs::create_dir_all(dir).map_err(fail)?;
+    fs_err::create_dir_all(dir).map_err(fail)?;
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
         // A new config may hold keys later: only the user reads it.
-        std::fs::metadata(&target).map_or(0o600, |m| m.permissions().mode() & 0o7777)
+        fs_err::metadata(&target).map_or(0o600, |m| m.permissions().mode() & 0o7777)
     };
     let name = target
         .file_name()

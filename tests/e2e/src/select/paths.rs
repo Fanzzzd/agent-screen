@@ -15,6 +15,7 @@ use crate::manifest::Area::{
 pub(crate) const PATHS: &[(&str, &[Area])] = &[
     // The app.
     ("apps/macos/src/main.rs", &[]),
+    ("apps/macos/src/cli.rs", &[]),
     ("apps/macos/src/logger.rs", &[]),
     ("apps/macos/src/num.rs", &[]),
     ("apps/macos/src/state.rs", &[Settings, Autonomy, Displays]),

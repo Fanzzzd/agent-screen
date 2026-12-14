@@ -240,7 +240,7 @@ impl Drop for Writer {
 }
 
 impl Writer {
-    fn new(path: PathBuf) -> Self {
+    fn unstarted(path: PathBuf) -> Self {
         let state = Arc::new((
             Mutex::new(QueueState {
                 pending: VecDeque::new(),
@@ -254,8 +254,16 @@ impl Writer {
             Condvar::new(),
             Condvar::new(),
         ));
-        let thread_state = state.clone();
-        let thread_path = path.clone();
+        Self {
+            state,
+            fallback_lock: Mutex::new(()),
+            path,
+        }
+    }
+
+    fn start(&self) {
+        let thread_state = self.state.clone();
+        let thread_path = self.path.clone();
         let spawned = std::thread::Builder::new()
             .name("displays-log".into())
             .spawn(move || {
@@ -263,14 +271,15 @@ impl Writer {
                 run(&thread_state, &thread_path);
             });
         if spawned.is_err() {
-            let mut s = state.0.lock();
+            let mut s = self.state.0.lock();
             s.alive = false;
         }
-        Self {
-            state,
-            fallback_lock: Mutex::new(()),
-            path,
-        }
+    }
+
+    fn new(path: PathBuf) -> Self {
+        let writer = Self::unstarted(path);
+        writer.start();
+        writer
     }
 
     fn append(&self, line: String) {
@@ -521,9 +530,9 @@ mod tests {
     #[test]
     fn critical_lines_are_not_dropped_under_queue_saturation() {
         let (_dir, path) = temp();
-        let writer = Writer::new(path.clone());
-        // Fill pending directly past QUEUE while holding the lock so we
-        // deterministically saturate without racing the writer thread.
+        // Saturate and exercise normal vs critical enqueue before starting the
+        // writer thread so draining can never race the saturation check.
+        let writer = Writer::unstarted(path.clone());
         {
             let mut s = writer.state.0.lock();
             for i in 0..QUEUE {
@@ -534,6 +543,7 @@ mod tests {
         // Normal append drops while full; critical append still enqueues.
         writer.append("dropped-normal\n".into());
         writer.append_critical("panic: keep me\n".into());
+        writer.start();
         assert!(writer.flush());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("dropped-normal\n"));

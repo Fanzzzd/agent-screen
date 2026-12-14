@@ -546,10 +546,7 @@ impl Shell {
             let report = cx
                 .background_executor()
                 .spawn(async move {
-                    agent_screen_mcp::diagnostics::cli(
-                        &["--json".into()],
-                        env!("CARGO_PKG_VERSION"),
-                    )
+                    agent_screen_mcp::diagnostics::run_cli(true, env!("CARGO_PKG_VERSION"))
                 })
                 .await;
             let text = match report {

@@ -445,23 +445,35 @@ fn every_id_and_alias_names_one_client() {
     assert_eq!(client("vscode-insiders").unwrap().id, "vscode");
 }
 
+#[derive(clap::Parser)]
+struct TestMcpCli {
+    #[command(subcommand)]
+    command: cli::Command,
+}
+
+fn parse_mcp(cmd: &str, args: &[&str]) -> Result<cli::Command, clap::Error> {
+    use clap::Parser as _;
+    let argv = ["mcp", cmd].into_iter().chain(args.iter().copied());
+    TestMcpCli::try_parse_from(argv).map(|c| c.command)
+}
+
 #[test]
 fn the_cli_reports_installs_and_refuses_unknown_clients() {
     let home = Home::new("cli");
     let env = &home.0;
     let exe = Path::new(EXE);
-    let run = |cmd: &str, args: &[&str]| {
-        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        cli::run(cmd, &args, exe, env).unwrap()
-    };
-    assert!(
-        cli::run("--v1", &[], exe, env).is_none(),
-        "not a command of these"
+    let run = |cmd: &str, args: &[&str]| cli::run(parse_mcp(cmd, args).unwrap(), exe, env);
+    assert!(parse_mcp("--v1", &[]).is_err(), "not a command of these");
+    let bad = parse_mcp("install", &["--client", "nope"]).err().unwrap();
+    assert_eq!(bad.exit_code(), 2);
+    assert!(bad.to_string().contains("unknown client nope"), "{bad}");
+    assert_eq!(
+        parse_mcp("status", &["--frobnicate"])
+            .err()
+            .unwrap()
+            .exit_code(),
+        2
     );
-    let bad = run("install", &["--client", "nope"]);
-    assert_eq!(bad.code, 2);
-    assert!(bad.text.contains("unknown client nope"), "{}", bad.text);
-    assert_eq!(run("status", &["--frobnicate"]).code, 2);
 
     let out = run("install", &["--client=cursor,zed", "--no-skill"]);
     assert_eq!(out.code, 0, "{}", out.text);
@@ -525,10 +537,7 @@ fn json_output_survives_a_path_that_isnt_utf8() {
     let odd = home.0.home.join(std::ffi::OsStr::from_bytes(b"codex-\xff"));
     let env = home.0.with_var("CODEX_HOME", &odd);
     let exe = Path::new(EXE);
-    let run = |cmd: &str, args: &[&str]| {
-        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        cli::run(cmd, &args, exe, &env).unwrap()
-    };
+    let run = |cmd: &str, args: &[&str]| cli::run(parse_mcp(cmd, args).unwrap(), exe, &env);
     // APFS refuses such a name, so the write fails; the report still comes.
     let installed = run("install", &["--client", "codex", "--no-skill", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&installed.text).unwrap();
