@@ -3,13 +3,15 @@
 
 mod button;
 mod card;
+pub(crate) mod elevation;
 mod hint;
 
-pub(crate) use button::{Keyboard, button, click_button, key_button, key_button_if, ring_shadow};
+pub(crate) use button::{Keyboard, button, click_button, key_button, key_button_if};
 pub(crate) use card::{
     card_button, forget_painted, label_row, painted, painted_button, painted_buttons, reason_text,
     title_row,
 };
+pub(crate) use elevation::Panel;
 pub(crate) use hint::{HINT_DELAY, hint};
 
 pub(crate) const PADDING: f32 = 14.;

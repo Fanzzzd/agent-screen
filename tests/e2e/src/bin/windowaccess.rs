@@ -27,8 +27,9 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, Frame, McpClient, ToolResult, Value, answer_window_soon as answer_soon, capture,
-    check, debug_pid, e2e_eprintln, e2e_main, e2e_println, field_app, json, open_user_stage, out,
-    probe, run, sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
+    card_rect, check, debug_pid, e2e_eprintln, e2e_main, e2e_println, field_app, json,
+    open_user_stage, out, probe, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
+    windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -286,9 +287,11 @@ impl Steps<'_> {
             .map(|a| a.iter().filter_map(Value::as_f64).collect())
             .unwrap_or_default();
         anyhow::ensure!(f.len() == 4, "no Viewer frame: {viewer}");
+        // The card, the window less the margin its shadow takes.
+        let c = card_rect([f[0], f[1], f[2], f[3]]);
         let file = capture(
             &format!("windowaccess-{lang}-viewer-{name}"),
-            [f[0], f[1], f[2], f[3].min(180.0)],
+            [c[0], c[1], c[2], c[3].min(180.0)],
         )?;
         e2e_println!("     Viewer {name}: {}", file.display());
         Ok(())

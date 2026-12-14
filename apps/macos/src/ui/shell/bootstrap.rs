@@ -18,7 +18,8 @@ use crate::ui::cards::resumed::ResumedCard;
 use crate::ui::cards::update::UpdateCard;
 use crate::ui::device_card::DeviceCard;
 use crate::ui::input_bar::InputBar;
-use crate::ui::peek::{self, Peek};
+use crate::ui::kit::Panel;
+use crate::ui::peek::Peek;
 use crate::ui::setup;
 use crate::ui::stream::Streams;
 use crate::ui::viewer::Viewer;
@@ -185,7 +186,7 @@ fn open_keyless_card<V: gpui::Render + 'static>(
         .update(cx, |_, window, _| native::ns_window(window))?
         .expect(what);
     native::style_panel(&ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&ns, crate::ui::theme::PANEL_MARGIN);
+    native::own_shadow(&ns, Panel::Floating.margin());
     native::set_keyable(&ns, false);
     Ok((handle, ns))
 }
@@ -235,7 +236,7 @@ fn open_panels(
         .update(cx, |_, window, _| native::ns_window(window))?
         .expect("Help Card window");
     native::style_panel(&card_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&card_ns, crate::ui::theme::PANEL_MARGIN);
+    native::own_shadow(&card_ns, Panel::Floating.margin());
     native::set_keyable_while_typing(&card_ns);
     let (report, report_ns) = open_keyless_card(cx, "Bug Report Card window", {
         let weak = weak.clone();
@@ -271,7 +272,7 @@ fn open_panels(
     // menu's level: a press on the Viewer's picture meanwhile closes it
     // (`viewer_input::set_menu_open`) rather than passing to AppKit.
     native::style_panel(&picker_ns, native::LEVEL_POP_UP_MENU + 1);
-    native::own_shadow(&picker_ns, crate::ui::theme::PANEL_MARGIN);
+    native::own_shadow(&picker_ns, Panel::Popover.margin());
     native::set_keyable(&picker_ns, true);
     let bar = {
         let (weak, core) = (weak.clone(), core.clone());
@@ -286,7 +287,7 @@ fn open_panels(
     // Stop leaves the user's app in front. Just above the Red Glow, which
     // would tint its Stop.
     native::style_panel(&bar_ns, native::BORDER_LEVEL + 1);
-    native::own_shadow(&bar_ns, crate::ui::theme::PANEL_MARGIN);
+    native::own_shadow(&bar_ns, Panel::Floating.margin());
     native::set_keyable(&bar_ns, false);
     let peek_ns = peek
         .update(cx, |_, window, _| native::ns_window(window))?
@@ -295,9 +296,9 @@ fn open_panels(
         .update(cx, |_, window, _| native::ns_window(window))?
         .expect("Viewer window");
     native::style_panel(&peek_ns, native::LEVEL_POP_UP_MENU);
-    native::own_shadow(&peek_ns, peek::MARGIN);
+    native::own_shadow(&peek_ns, Panel::Floating.margin());
     native::style_panel(&viewer_ns, native::LEVEL_FLOATING);
-    native::own_shadow(&viewer_ns, crate::ui::theme::PANEL_MARGIN);
+    native::own_shadow(&viewer_ns, Panel::Floating.margin());
     // Peek never takes the keyboard from the user's app; neither panel
     // becomes the main window.
     native::set_keyable(&peek_ns, false);

@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, capture, check, debug_pid, e2e_main, e2e_println, instance, json, now_ms, open_stage,
-    out, pixel, run, sleep_ms, windows_of, with_test_app,
+    Control, capture, card_margin, check, debug_pid, e2e_main, e2e_println, instance, json, now_ms,
+    open_stage, out, pixel, run, sleep_ms, windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -135,7 +135,12 @@ fn test(app_log: &Path) -> Result<()> {
         card.len() >= 3 && card[2] - card[0] > 20.0,
         format!("pixel {card:?} in {}", shot.display()),
     );
-    let right = pixel(&shot, grown.width - 40.0, grown.height / 2.0);
+    // 12 pt inside the card's right edge, in from the shadow's margin.
+    let right = pixel(
+        &shot,
+        grown.width - card_margin()[3] - 12.0,
+        grown.height / 2.0,
+    );
     check(
         "Peek grew and draws out to its right edge",
         // Peek's gray, not black and not the wallpaper behind an empty

@@ -4,7 +4,7 @@
 //! lists currently connected phones, and explains how to connect iPhone,
 //! Android, or Simulator devices.
 
-use super::kit::{BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
+use super::kit::{BUTTONS, GAP, PADDING, Panel, RADIUS, TITLE, Tone, card_button, title_row};
 use super::shell::{Shell, tell};
 use super::theme::{self, Theme};
 use crate::core::Core;
@@ -66,7 +66,7 @@ impl DeviceCard {
 
 impl Render for DeviceCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::shadowed(RADIUS, self.card(window, cx))
+        theme::shadowed(Panel::Floating, RADIUS, self.card(window, cx))
     }
 }
 

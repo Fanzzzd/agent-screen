@@ -9,8 +9,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, capture, check, debug_pid, json, open_stage, pixel, run_e2e, sleep_ms, windows_of,
-    with_test_app,
+    Control, capture, card_margin, check, debug_pid, json, open_stage, pixel, run_e2e, sleep_ms,
+    windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -54,10 +54,12 @@ fn test() -> Result<()> {
         .find(|w| w.id == peek.id)
         .context("Peek closed")?;
     let shot = capture("peekrapid", [after.x, after.y, after.width, after.height])?;
-    // Four display tiles and the "+": the card's edges are the window's.
-    let (wide, _, _) = (after.width, 0, 0);
-    let left = pixel(&shot, 3.0, after.height / 2.0);
-    let right = pixel(&shot, after.width - 3.0, after.height / 2.0);
+    // Four display tiles and the "+": the card fills the window less the
+    // margin for its shadow (`card_margin`), so look 3 pt inside it.
+    let wide = after.width;
+    let [_, margin_left, _, margin_right] = card_margin();
+    let left = pixel(&shot, margin_left + 3.0, after.height / 2.0);
+    let right = pixel(&shot, after.width - margin_right - 3.0, after.height / 2.0);
     let gray = |p: &[f64]| p.len() >= 3 && p[0] > 25.0 && (p[2] - p[0]).abs() < 12.0;
     check(
         "Peek is one card filling its window after three quick +",

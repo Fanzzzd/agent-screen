@@ -11,7 +11,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    CARD_MARGIN, Control, Value, check, debug_pid, e2e_println, json, out, run_e2e_only, sh,
+    Control, Value, card_margin, check, debug_pid, e2e_println, json, out, run_e2e_only, sh,
     sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
@@ -75,7 +75,7 @@ fn test() -> Result<()> {
         );
         let (window, card) = (rect(&panel["window"]), rect(&panel["card"]));
         let inset = window.zip(card).is_some_and(|(w, c)| {
-            let [top, left, bottom, right] = CARD_MARGIN;
+            let [top, left, bottom, right] = card_margin();
             (c[0] - w[0] - left).abs() < 0.5
                 && (c[1] - w[1] - top).abs() < 0.5
                 && (w[2] - c[2] - left - right).abs() < 0.5

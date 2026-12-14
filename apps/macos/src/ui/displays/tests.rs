@@ -1,7 +1,7 @@
 //! Unit tests for the Displays Window's previews, lines and map fit.
 
 use super::live_tiles;
-use super::map::{CANVAS, Fit};
+use super::map::{CANVAS, FIT_MARGIN, Fit};
 use super::previews::{PREVIEWS, made_up};
 use super::text::hidden_line;
 use agent_screen_model::arrangement::Side;
@@ -91,4 +91,12 @@ fn fit_maps_a_canvas_point_back_to_the_global_point() {
     let (x, y, _, _) = fit.place(&Rect::new(0., 0., 100., 100.));
     let back = fit.unplace((x - 1.5, y - 1.5));
     assert!((back.0).abs() < 0.01 && (back.1).abs() < 0.01, "{back:?}");
+}
+
+#[test]
+fn a_dragged_tiles_shadow_fits_in_the_maps_margin() {
+    // The map's well clips its tiles; a tile at its resting place keeps
+    // its whole shadow inside.
+    let extent = agent_screen_model::elevation::CARD.extent();
+    assert!(extent.iter().all(|&side| side <= FIT_MARGIN), "{extent:?}");
 }

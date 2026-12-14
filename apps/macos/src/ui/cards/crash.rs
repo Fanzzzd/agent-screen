@@ -33,7 +33,11 @@ impl Render for CrashCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // One outline, the card's border, and one shadow, the card's own
         // (`native::own_shadow`).
-        theme::shadowed(RADIUS, self.card(window, cx))
+        theme::shadowed(
+            crate::ui::kit::Panel::Floating,
+            RADIUS,
+            self.card(window, cx),
+        )
     }
 }
 

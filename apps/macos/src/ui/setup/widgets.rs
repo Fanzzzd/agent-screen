@@ -3,7 +3,7 @@
 //! reach shows the same focus ring.
 
 use crate::i18n::t;
-use crate::ui::kit::{Keyboard, key_button};
+use crate::ui::kit::{Keyboard, elevation, key_button};
 use crate::ui::theme::Theme;
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -11,16 +11,6 @@ use gpui::{
     prelude::FluentBuilder, px, svg,
 };
 use std::rc::Rc;
-
-fn inset_shadow(color: Hsla, width: f32) -> gpui::BoxShadow {
-    gpui::BoxShadow {
-        color,
-        offset: gpui::point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(width),
-        inset: true,
-    }
-}
 
 /// A list row's button: 24 pt.
 pub(super) fn small_button(
@@ -112,13 +102,7 @@ pub(super) fn toggle(
                 .size(px(18.))
                 .rounded_full()
                 .bg(gpui::white())
-                .shadow(vec![gpui::BoxShadow {
-                    color: gpui::black().opacity(0.3),
-                    offset: gpui::point(px(0.), px(1.)),
-                    blur_radius: px(2.),
-                    spread_radius: px(0.),
-                    inset: false,
-                }])
+                .shadow(elevation::raised())
                 .when(on, |d| d.ml(px(16.))),
         )
         .into_any_element()
@@ -360,7 +344,7 @@ impl Row {
             .when(!self.top, Styled::items_center)
             .when(self.flash, |d| {
                 d.bg(theme.accent.opacity(0.15))
-                    .shadow(vec![inset_shadow(theme.accent, 1.5)])
+                    .shadow(vec![elevation::inset_ring(theme.accent, 1.5)])
             })
             .children(self.lead)
             .child(col)
@@ -418,7 +402,7 @@ pub(super) fn section(
         .flex_col()
         .when_some(frame.tint, |d, (color, bg, border)| {
             d.bg(color.opacity(bg))
-                .shadow(vec![inset_shadow(color.opacity(border), 1.)])
+                .shadow(vec![elevation::inset_ring(color.opacity(border), 1.)])
         })
         .children(rows.into_iter().enumerate().map(|(i, row)| {
             div()
@@ -517,7 +501,7 @@ pub(super) fn confirm_box(
         .p(px(12.))
         .rounded(px(10.))
         .bg(color.opacity(0.08))
-        .shadow(vec![inset_shadow(color.opacity(0.25), 1.)])
+        .shadow(vec![elevation::inset_ring(color.opacity(0.25), 1.)])
         .flex()
         .flex_col()
         .gap(px(4.))

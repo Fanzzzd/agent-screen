@@ -221,9 +221,9 @@ fn test(log: &Path) -> Result<()> {
         .find(|w| !before.contains(&w.id))
         .context("Peek didn't open")?;
 
-    // Peek's window has room around the card for the shadow it draws:
-    // 28 pt each side.
-    let card = peek.width - 56.0;
+    // Peek's window has room around the card for the shadow it draws
+    // (`card_margin`).
+    let card = peek.card().width;
     let asked = now_ms();
     let created = asked;
     control.call("debugShow", json!({ "surface": "create" }))?;

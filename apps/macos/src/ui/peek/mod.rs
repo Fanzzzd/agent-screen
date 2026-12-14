@@ -21,6 +21,7 @@ use phone_tile::phone_tile;
 use pills::mode_pill;
 use tile::{Look, grow, tile};
 
+use super::kit::Panel;
 use super::shell::{Shell, tell};
 use super::status::{AccessLine, Status, Wait};
 use super::stream::{NewFrame, Streams};
@@ -67,9 +68,6 @@ pub(crate) const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::
     narrow_add: NARROW,
 };
 const RADIUS: f32 = 18.;
-/// Room around the card in Peek's window, top, left, bottom, right, for
-/// the shadow Peek draws itself (`native::own_shadow`).
-pub(crate) const MARGIN: [f64; 4] = theme::PANEL_MARGIN;
 /// A tile grows in or shrinks out over this, as Peek's frame changes with
 /// it (`Shell::show_peek`).
 pub(crate) const RESIZE: Duration = Duration::from_millis(260);
@@ -488,13 +486,15 @@ impl Render for Peek {
         let shell = self.shell.clone();
         let add_display_focused = self.focused == Some(ids.len() + phones.len());
         let add_device_focused = self.focused == Some(ids.len() + phones.len() + 1);
-        let [top, left, bottom, right] = MARGIN.map(to_f32);
+        // Room around the card for the shadow Peek draws itself
+        // (`native::own_shadow`).
+        let [top, left, bottom, right] = Panel::Floating.margin().map(to_f32);
         let card = div()
             .id("card")
             .absolute()
             .top(px(top))
             .bottom(px(bottom))
-            .shadow(theme::panel_shadow())
+            .shadow(Panel::Floating.shadows())
             .flex()
             .gap(px(SPACING))
             .p(px(PADDING))

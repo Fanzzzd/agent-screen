@@ -22,7 +22,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    CARD_MARGIN, Control, Value, check, debug_pid, e2e_println, json, out, probe, run_e2e_only, sh,
+    Control, Value, card_margin, check, debug_pid, e2e_println, json, out, probe, run_e2e_only, sh,
     sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -154,13 +154,13 @@ fn grew(before: &Value, after: &Value, key: &str) -> Vec<String> {
 }
 
 /// The Viewer's window draws no WindowServer shadow or outline, and its
-/// card sits in it with `CARD_MARGIN` around, where the card's own shadow
+/// card sits in it with `card_margin()` around, where the card's own shadow
 /// goes, plus the side keys' gutter when `gutter`.
 fn layout_checks(name: &str, layout: &Value, gutter: f64) -> Result<[f64; 4]> {
     let frame = rect(&layout["viewerFrame"]).context("no Viewer frame")?;
     let card = rect(&layout["viewerControls"]["viewer-phone"]).context("no card")?;
     // Measured inside the card's 1-pt border.
-    let [top, left, bottom, right] = CARD_MARGIN.map(|m| m + 1.0);
+    let [top, left, bottom, right] = card_margin().map(|m| m + 1.0);
     check(
         &format!("{name}: the card sits in the Viewer window with room for its shadow"),
         (card[0] - left - gutter).abs() < 0.5
@@ -329,7 +329,7 @@ fn android_side_keys(control: &Control) -> Result<()> {
     );
     // Outside the margin, where the window takes the pointer: a key in the
     // margin would let clicks through to the window below.
-    let [_, left, _, right] = CARD_MARGIN;
+    let [_, left, _, right] = card_margin();
     let inside = keys.iter().all(|k| {
         rect(&layout["viewerControls"][k])
             .is_some_and(|r| r[0] >= left - 0.5 && r[0] + r[2] <= frame[2] - right + 0.5)

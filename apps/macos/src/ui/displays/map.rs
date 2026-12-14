@@ -6,6 +6,7 @@ use super::arrange::{Grab, Grip, STRIP_GRAB};
 use super::text::tile_name;
 use crate::mac::uc::Snapshot;
 use crate::num::to_f32;
+use crate::ui::kit::elevation;
 use crate::ui::theme::Theme;
 use agent_screen_model::arrangement::Side;
 use agent_screen_model::model::{DisplayId, Rect};
@@ -17,6 +18,9 @@ use gpui::{
 };
 
 pub(super) const CANVAS: (f32, f32) = (592., 236.);
+/// Room around the screens on the map, inside its clipping well: a
+/// dragged tile's shadow (`elevation::CARD`) fits in it.
+pub(super) const FIT_MARGIN: f64 = 16.;
 pub(super) const MAP: (f32, f32) = (520., 200.);
 
 impl Displays {
@@ -157,13 +161,7 @@ fn menu_bar_ghost((x, y): (f32, f32), width: f32, theme: &Theme) -> AnyElement {
         .h(px(8.))
         .rounded(px(3.))
         .bg(theme.secondary.opacity(0.85))
-        .shadow(vec![gpui::BoxShadow {
-            color: gpui::black().opacity(0.25),
-            offset: gpui::point(px(0.), px(2.)),
-            blur_radius: px(6.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
+        .shadow(elevation::card())
         .into_any_element()
 }
 
@@ -221,15 +219,7 @@ pub(super) fn tile_view(
         .flex_col()
         .items_center()
         .justify_center()
-        .when(lifted, |d| {
-            d.shadow(vec![gpui::BoxShadow {
-                color: gpui::black().opacity(0.22),
-                offset: gpui::point(px(0.), px(4.)),
-                blur_radius: px(12.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-        })
+        .when(lifted, |d| d.shadow(elevation::card()))
         .when(main && user, |d| {
             d.child(
                 div()
@@ -285,7 +275,7 @@ pub(super) struct Fit {
 
 impl Fit {
     pub(super) fn new(rects: &[Rect], (w, h): (f32, f32)) -> Self {
-        let margin = 16.;
+        let margin = FIT_MARGIN;
         let Some(first) = rects.first() else {
             return Self {
                 origin: (0., 0.),

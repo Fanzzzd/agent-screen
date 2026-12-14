@@ -358,11 +358,12 @@ fn test(control: &Control, id: &Value, pid: u32) -> Result<()> {
     let bar = || {
         windows_of(pid)
             .into_iter()
-            .find(|w| w.layer == 1001 && w.height < 120.0)
+            .find(|w| w.layer == 1001 && w.card().height < 120.0)
     };
     show(control, id, "input-bar-keyboard")?;
     let shown = bar();
     if let Some(b) = &shown {
+        let b = b.card();
         agent_screen_tests::capture("glow-input-bar-keyboard", [b.x, b.y, b.width, b.height]).ok();
     }
     show(control, id, "input-bar-stop")?;

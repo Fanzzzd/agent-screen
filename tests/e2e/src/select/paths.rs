@@ -186,6 +186,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/display_drag.rs", &[Settings]),
     ("crates/model/src/display_picture.rs", &[Displays]),
     ("crates/model/src/display_policy.rs", &[Displays, Phones]),
+    // Every panel's shadow and margin, as `ui/theme.rs`.
+    ("crates/model/src/elevation.rs", &[]),
     ("crates/model/src/ended.rs", &[Displays]),
     ("crates/model/src/front_hold.rs", &[InputQueue, AgentInput]),
     ("crates/model/src/give_list.rs", &[Viewer, Windows]),

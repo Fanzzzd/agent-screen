@@ -3,7 +3,7 @@
 use super::{Badge, HINT_DELAY, LABEL, TITLE, Tone, button, hint, tabular};
 use crate::i18n::t;
 use crate::num::to_f32;
-use crate::ui::theme::{self, Theme};
+use crate::ui::theme::Theme;
 use gpui::{
     Bounds, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px, svg,
@@ -115,7 +115,7 @@ pub(crate) fn painted(id: &'static str) -> impl IntoElement {
         move |bounds, _, _| {
             // From the card's corner: its window has a margin around it
             // for the card's shadow.
-            let [top, left, _, _] = theme::PANEL_MARGIN.map(|m| px(to_f32(m)));
+            let [top, left, _, _] = super::Panel::Floating.margin().map(|m| px(to_f32(m)));
             let bounds = Bounds::new(bounds.origin - gpui::point(left, top), bounds.size);
             PAINTED.with(|b| b.borrow_mut().insert(id, bounds));
         },
