@@ -2,7 +2,7 @@ use super::{
     Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS, Promise, Slot,
     Turn, Usage, Waiter, WindowId, clean_purpose,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Every window's turn, visit and line, and what each session has yet to
 /// hear.
@@ -22,11 +22,11 @@ pub struct Turns {
     /// (`front_queue::look_kept`) invalidate only when a Window Turn crossed
     /// that display while probing (#412).
     move_epochs: BTreeMap<DisplayId, u64>,
-    /// Windows a placement between one session's displays moves now, with
-    /// its token (`Turns::placing_within`), until it lands or rolls back.
-    /// Kept apart from the slots so a turn that starts or ends meanwhile
-    /// still sees the placement (#501).
-    placing: BTreeMap<WindowId, u64>,
+    /// Windows placements between one session's displays move now, with
+    /// each placement's token (`Turns::placing_within`), until it lands or
+    /// rolls back. Kept apart from the slots so a turn that starts or ends
+    /// meanwhile still sees them (#501).
+    placing: BTreeMap<WindowId, BTreeSet<u64>>,
 }
 
 /// What a window lookup saw of a window's turn when it started
@@ -585,9 +585,12 @@ impl Turns {
     /// displays: `to` has it now. The window may be off screen meanwhile,
     /// so this counts as a move for window lookups (#501).
     pub fn moved_within(&mut self, window: WindowId, from: DisplayId, to: DisplayId) {
-        if let Some(slot) = self.slots.get_mut(&window).filter(|s| s.holder == from) {
-            slot.holder = to;
+        if let Some(slot) = self.slots.get_mut(&window) {
+            // Whoever holds the turn, the window moved.
             slot.moves += 1;
+            if slot.holder == from {
+                slot.holder = to;
+            }
         }
     }
 
@@ -598,15 +601,18 @@ impl Turns {
         self.moved_within(window, from, to);
         self.next_move_token += 1;
         let token = self.next_move_token;
-        self.placing.insert(window, token);
+        self.placing.entry(window).or_default().insert(token);
         token
     }
 
-    /// The placement `token` landed or rolled back. A newer placement's
-    /// mark stays.
+    /// The placement `token` landed or rolled back. Other placements of
+    /// the window that still run keep their marks.
     pub fn placed(&mut self, window: WindowId, token: u64) {
-        if self.placing.get(&window) == Some(&token) {
-            self.placing.remove(&window);
+        if let Some(tokens) = self.placing.get_mut(&window) {
+            tokens.remove(&token);
+            if tokens.is_empty() {
+                self.placing.remove(&window);
+            }
         }
     }
 

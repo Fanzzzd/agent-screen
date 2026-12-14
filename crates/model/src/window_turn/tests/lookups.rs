@@ -185,3 +185,29 @@ fn a_placement_outlives_a_pruned_turn() {
     d.placed(&moved);
     assert!(d.turns.look_start(123).is_some());
 }
+
+#[test]
+fn overlapping_placements_block_lookups_until_the_last_one_ends() {
+    let mut d = waiting();
+    let older = d.turns.placing_within(123, 7, 10);
+    let newer = d.turns.placing_within(123, 7, 10);
+    d.turns.placed(123, newer);
+    assert_eq!(d.turns.look_start(123), None, "the older one still runs");
+    d.turns.placed(123, older);
+    assert!(d.turns.look_start(123).is_some());
+}
+
+#[test]
+fn a_placement_from_a_display_without_the_turn_still_counts_as_a_move() {
+    let mut d = waiting();
+    let look = d.turns.look_start(123).unwrap();
+    // Display 10 recorded the window, while display 7 holds its turn.
+    let token = d.turns.placing_within(123, 10, 9);
+    d.turns.placed(123, token);
+    assert_eq!(d.turns.slot(123).unwrap().holder, 7);
+    assert!(
+        !d.turns.forget_unseen(123, look),
+        "it moved during the lookup"
+    );
+    assert_eq!(in_line(&d), vec![8]);
+}
