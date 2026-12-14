@@ -11,6 +11,6 @@
 1536 apps/macos/src/phone/mod.rs
 1605 apps/macos/src/phone/scrcpy.rs
 1536 apps/macos/src/phone/stream.rs
-2999 apps/macos/src/ui/viewer.rs
+2994 apps/macos/src/ui/viewer.rs
 4399 crates/model/src/phone.rs
 861 crates/model/src/phone_tree.rs

@@ -100,9 +100,11 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         card().is_none(),
         "",
     );
+    // The Viewer's card is wider than the 320-pt cards'.
     let viewer = windows_of(pid)
         .into_iter()
-        .find(|w| w.width > 400.0 && w.layer > 0);
+        .map(|w| w.card())
+        .find(|c| c.width > 400.0 && c.layer > 0);
     if let Some(v) = viewer {
         let file = capture("viewer-header", [v.x, v.y, v.width, 60.0])?;
         e2e_println!("     header: {}", file.display());
@@ -124,7 +126,8 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
     );
     if let Some(v) = windows_of(pid)
         .into_iter()
-        .find(|w| w.width > 400.0 && w.layer > 0)
+        .map(|w| w.card())
+        .find(|c| c.width > 400.0 && c.layer > 0)
     {
         let file = capture("viewer-steps", [v.x, v.y, v.width, 140.0])?;
         e2e_println!("     steps: {}", file.display());

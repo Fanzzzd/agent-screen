@@ -157,25 +157,46 @@ mod tests {
         }
     }
 
+    /// The most black any of `level`'s layers leaves past `margin`, on any
+    /// side: each layer's shape is the surface grown by its spread and
+    /// moved down by its drop.
+    fn left_over(level: Elevation, [top, left, bottom, right]: Extent) -> f64 {
+        let mut most: f64 = 0.;
+        for layer in level.layers {
+            let sigma = f64::from(layer.blur);
+            let (opacity, drop) = (f64::from(layer.opacity), f64::from(layer.drop));
+            let spread = f64::from(layer.spread);
+            for distance in [top + drop, left, bottom - drop, right] {
+                most = most.max(opacity * tail(distance - spread, sigma));
+            }
+        }
+        most
+    }
+
     #[test]
     fn at_its_margin_no_shadow_is_left_to_see() {
         // Past the margin the shadow is under a 1/255 step, on every side.
         for (name, level) in LEVELS {
-            let [top, left, bottom, right] = level.margin();
-            for layer in level.layers {
-                let sigma = f64::from(layer.blur);
-                let (opacity, drop) = (f64::from(layer.opacity), f64::from(layer.drop));
-                for (side, distance) in [
-                    ("top", top + drop),
-                    ("left", left),
-                    ("bottom", bottom - drop),
-                    ("right", right),
-                ] {
-                    let left_over = opacity * tail(distance, sigma);
-                    assert!(left_over < 1. / 255., "{name} {side}: {left_over}");
-                }
-            }
+            let left = left_over(level, level.margin());
+            assert!(left < 1. / 255., "{name}: {left}");
         }
+    }
+
+    #[test]
+    fn a_spread_widens_the_margin_by_itself() {
+        const SPREAD: Elevation = Elevation {
+            layers: &[Layer {
+                opacity: 0.3,
+                drop: 2.,
+                blur: 4.,
+                spread: 8.,
+            }],
+        };
+        assert!(same(SPREAD.extent(), [18., 20., 22., 20.]));
+        assert!(left_over(SPREAD, SPREAD.margin()) < 1. / 255.);
+        // A margin that forgot the spread would cut the blur at 1σ.
+        let short = SPREAD.margin().map(|side| side - 8.);
+        assert!(left_over(SPREAD, short) > 0.04);
     }
 
     #[test]
