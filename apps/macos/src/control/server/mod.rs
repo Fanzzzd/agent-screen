@@ -20,6 +20,7 @@ use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
 use futures::channel::{mpsc, oneshot};
 use parking_lot::Mutex;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -593,17 +594,13 @@ async fn serve<R, W>(
             // no longer ends the connection.
             line = String::from_utf8_lossy(&bytes).into_owned();
         }
-        let Ok(Value::Object(request)) = serde_json::from_str::<Value>(line.trim_end()) else {
+        let Ok(Value::Object(raw)) = serde_json::from_str::<Value>(line.trim_end()) else {
             continue;
         };
-        let Some(method) = request
-            .get("method")
-            .and_then(Value::as_str)
-            .map(String::from)
+        let Ok(RpcRequest { id, method, params }) = serde_json::from_value(Value::Object(raw))
         else {
             continue;
         };
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
         // Diagnostics never registers a session or touches the main/UI thread.
         if let Some(mut reply) = agent_screen_mcp::diagnostics::control_reply(
             id.clone(),
@@ -628,8 +625,8 @@ async fn serve<R, W>(
             lines.send(bytes).ok();
             continue;
         }
-        let params = match request.get("params") {
-            Some(Value::Object(params)) => params.clone(),
+        let params = match params {
+            Value::Object(params) => params,
             _ => Map::new(),
         };
         let (reply, answer) = oneshot::channel();
@@ -685,6 +682,15 @@ async fn serve<R, W>(
     }
     // An aborted writer reports itself cancelled.
     write_task.await.ok();
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    #[serde(default)]
+    id: Value,
+    method: String,
+    #[serde(default)]
+    params: Value,
 }
 
 #[cfg(test)]

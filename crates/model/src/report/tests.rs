@@ -11,8 +11,18 @@ fn redactor() -> Redactor {
     )
 }
 
-fn draft(args: &Value) -> Draft {
-    Draft::from_args(args.as_object().unwrap()).unwrap()
+fn simple_draft(title: &str, expected: &str, actual: &str) -> Draft {
+    Draft {
+        title: title.into(),
+        steps: Vec::new(),
+        expected: expected.into(),
+        actual: actual.into(),
+        reproducible: Reproducible::Unknown,
+        tool: None,
+        error: None,
+    }
+    .validate()
+    .unwrap()
 }
 
 fn facts() -> Facts {
@@ -252,19 +262,32 @@ fn arguments_keep_handles_and_drop_the_users_words() {
 
 #[test]
 fn a_report_carries_the_versions_and_no_user_data() {
-    let d = draft(&json!({
-        "title": "computer left_click on Q3 Budget · Numbers did nothing",
-        "steps": ["Opened /Users/alice/Documents/q3.numbers"],
-        "calls": [
-            { "tool": "computer", "arguments": { "display_id": 5, "action": "type", "text": "hunter2" }, "result": "typed into \"Inbox (1,204) - Mail\"" },
-            { "tool": "some_other_server_tool", "arguments": {} }
+    let d = Draft {
+        title: "computer left_click on Q3 Budget · Numbers did nothing".into(),
+        steps: vec![
+            Step::Note("Opened /Users/alice/Documents/q3.numbers".into()),
+            Step::Call {
+                tool: "computer".into(),
+                arguments: json!({ "display_id": 5, "action": "type", "text": "hunter2" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                result: Some("typed into \"Inbox (1,204) - Mail\"".into()),
+            },
+            Step::Call {
+                tool: "some_other_server_tool".into(),
+                arguments: Map::new(),
+                result: None,
+            },
         ],
-        "expected": "The cell at https://intranet.corp.com/x is selected",
-        "actual": "Nothing happened",
-        "reproducible": "always",
-        "tool": "computer",
-        "error": "window 4021 is not on display 5"
-    }));
+        expected: "The cell at https://intranet.corp.com/x is selected".into(),
+        actual: "Nothing happened".into(),
+        reproducible: Reproducible::Always,
+        tool: Some("computer".into()),
+        error: Some("window 4021 is not on display 5".into()),
+    }
+    .validate()
+    .unwrap();
     let report = prepare(&d, &facts(), &redactor());
     let all = format!("{} {}", report.title, report.body());
     for gone in [
@@ -330,8 +353,7 @@ fn the_fingerprint_ignores_numbers_and_wording() {
 
 #[test]
 fn the_form_url_fits_githubs_limit() {
-    let mut d =
-        draft(&json!({ "title": "t", "expected": "e", "actual": "it failed ".repeat(500) }));
+    let mut d = simple_draft("t", "e", &"it failed ".repeat(500));
     d.steps = (0..30)
         .map(|i| Step::Note(format!("step {i} {}", "then clicked ".repeat(20))))
         .collect();
@@ -345,11 +367,7 @@ fn the_form_url_fits_githubs_limit() {
     assert!(url.starts_with(
         "https://github.com/Fanzzzd/agent-screen/issues/new?template=bug_report.yml&title=t"
     ));
-    let short = prepare(
-        &draft(&json!({ "title": "a b", "expected": "e", "actual": "x" })),
-        &facts(),
-        &redactor(),
-    );
+    let short = prepare(&simple_draft("a b", "e", "x"), &facts(), &redactor());
     let (url, cut) = form_url(&short);
     assert!(!cut && url.contains("title=a%20b") && url.contains("&macos=26.1"));
 }
@@ -542,21 +560,31 @@ fn not_now_drops_one_report_and_off_drops_all() {
 }
 
 #[test]
-fn missing_fields_are_refused() {
-    let error = Draft::from_args(
-        json!({ "title": "t", "expected": "e" })
-            .as_object()
-            .unwrap(),
-    )
+fn missing_fields_are_refused_and_steps_are_capped() {
+    let error = Draft {
+        title: "t".into(),
+        steps: Vec::new(),
+        expected: "e".into(),
+        actual: "   ".into(),
+        reproducible: Reproducible::Unknown,
+        tool: None,
+        error: None,
+    }
+    .validate()
     .unwrap_err();
     assert_eq!(error, "actual is required");
-    let error = Draft::from_args(
-        json!({ "title": "t", "expected": "e", "actual": "a", "reproducible": "maybe" })
-            .as_object()
-            .unwrap(),
-    )
-    .unwrap_err();
-    assert!(error.contains("reproducible"));
+    let capped = Draft {
+        title: "t".into(),
+        steps: (0..40).map(|i| Step::Note(format!("s{i}"))).collect(),
+        expected: "e".into(),
+        actual: "a".into(),
+        reproducible: Reproducible::Unknown,
+        tool: None,
+        error: None,
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(capped.steps.len(), MAX_STEPS);
 }
 #[test]
 fn text_with_a_letter_before_a_wide_character_never_panics() {

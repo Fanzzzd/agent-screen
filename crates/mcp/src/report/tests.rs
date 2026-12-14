@@ -250,11 +250,13 @@ async fn the_relay_posts_only_after_the_users_relay_consent() {
         json!({ "number": 300, "url": "u300" }),
     )])
     .await;
-    let draft = Draft::from_args(
+    let draft = crate::tools::decode::<crate::tools::ReportIssueParams>(
         json!({ "title": "t", "expected": "e", "actual": "typed \"secret\"" })
             .as_object()
             .unwrap(),
     )
+    .unwrap()
+    .into_draft()
     .unwrap();
     let out = Outgoing {
         report: model::prepare(&draft, &Facts::default(), &Redactor::new([], [])),

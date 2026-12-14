@@ -55,18 +55,6 @@ pub enum Reproducible {
 }
 
 impl Reproducible {
-    pub fn parse(s: Option<&str>) -> Result<Self, String> {
-        match s {
-            None | Some("unknown") => Ok(Self::Unknown),
-            Some("always") => Ok(Self::Always),
-            Some("sometimes") => Ok(Self::Sometimes),
-            Some("once") => Ok(Self::Once),
-            Some(other) => Err(format!(
-                "reproducible must be always, sometimes, once or unknown, not {other}"
-            )),
-        }
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Always => "always",
@@ -102,68 +90,20 @@ pub struct Draft {
     pub error: Option<String>,
 }
 
-fn required(args: &Map<String, Value>, key: &str) -> Result<String, String> {
-    optional(args, key)?
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| format!("{key} is required"))
-}
-
-fn optional(args: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(format!("{key} must be a string")),
-    }
-}
-
 impl Draft {
-    /// The tool's arguments, checked.
-    pub fn from_args(args: &Map<String, Value>) -> Result<Self, String> {
-        // `steps` are sentences and `calls` tool calls: plain lists, as
-        // every client's schema converter takes. A call in `steps` works too.
-        let list = |key: &str| match args.get(key) {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(items)) => Ok(items.clone()),
-            Some(_) => Err(format!("{key} must be a list")),
-        };
-        let items: Vec<Value> = list("steps")?.into_iter().chain(list("calls")?).collect();
-        let steps = items
-            .iter()
-            .take(MAX_STEPS)
-            .map(|item| match item {
-                Value::String(s) => Ok(Step::Note(s.clone())),
-                Value::Object(o) => {
-                    let tool = o
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .ok_or("each call needs tool")?
-                        .to_string();
-                    let arguments = match o.get("arguments") {
-                        None | Some(Value::Null) => Map::new(),
-                        Some(Value::Object(a)) => a.clone(),
-                        Some(_) => return Err("a call's arguments must be an object".into()),
-                    };
-                    let result = o.get("result").and_then(Value::as_str).map(String::from);
-                    Ok(Step::Call {
-                        tool,
-                        arguments,
-                        result,
-                    })
-                }
-                _ => Err(
-                    "each step is a string, and each call {tool, arguments, result}".to_string(),
-                ),
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(Self {
-            title: required(args, "title")?,
-            steps,
-            expected: required(args, "expected")?,
-            actual: required(args, "actual")?,
-            reproducible: Reproducible::parse(optional(args, "reproducible")?.as_deref())?,
-            tool: optional(args, "tool")?,
-            error: optional(args, "error")?,
-        })
+    /// Check required fields and cap step count before redaction.
+    pub fn validate(mut self) -> Result<Self, String> {
+        for (key, value) in [
+            ("title", &self.title),
+            ("expected", &self.expected),
+            ("actual", &self.actual),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("{key} is required"));
+            }
+        }
+        self.steps.truncate(MAX_STEPS);
+        Ok(self)
     }
 }
 

@@ -1,5 +1,10 @@
-use super::args::{Args, parse_expect_seconds, parse_purpose, scope_arg};
+use super::args::parse_expect_seconds;
 use super::queue::{note_text, unseen_note};
+use super::schema::elements::{
+    ActOnElementParams, ElementActionParam, ElementResultParam, GetWindowStateParams,
+    WaitForChangeParams,
+};
+use super::schema::parameters::tree_scope;
 use super::windows::strayed_note;
 use super::{Cancelled, Output, image, text};
 use crate::control::{Control, ControlError, Object};
@@ -9,18 +14,18 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 pub(super) async fn get_window_state(
-    a: &Args<'_>,
+    p: GetWindowStateParams,
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let scope = scope_arg(a)?;
+    let scope = tree_scope(p.root, p.max_depth);
     let depth = scope.max_depth;
     let state = window_state(
         control,
-        a.require_int("display_id")?,
-        a.require_int("window_id")?,
+        p.display_id.0,
+        p.window_id.0,
         scope,
-        a.bool("image")?.unwrap_or(true),
+        p.image.unwrap_or(true),
     )
     .await?;
     let mut content = state.content(depth);
@@ -33,22 +38,22 @@ pub(super) async fn get_window_state(
 static NEXT_WAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(super) async fn wait_for_change(
-    a: &Args<'_>,
+    p: WaitForChangeParams,
     control: &Control,
     cancelled: Cancelled,
 ) -> Result<Output, ControlError> {
-    let display = a.require_int("display_id")?;
-    let window = a.require_int("window_id")?;
-    let scope = scope_arg(a)?;
+    let display = p.display_id.0;
+    let window = p.window_id.0;
+    let scope = tree_scope(p.root, p.max_depth);
     let conditions = json!({
-        "changed": a.0.get("changed"),
-        "appears": a.0.get("appears"),
-        "disappears": a.0.get("disappears"),
+        "changed": p.changed,
+        "appears": p.appears,
+        "disappears": p.disappears,
     });
     // The app checks the same rules, before it reads anything.
     agent_screen_model::watch::Conditions::from_json(&conditions).map_err(ControlError::invalid)?;
-    let timeout = agent_screen_model::watch::timeout(a.number("timeout_seconds")?)
-        .map_err(ControlError::invalid)?;
+    let timeout =
+        agent_screen_model::watch::timeout(p.timeout_seconds).map_err(ControlError::invalid)?;
     let wait = NEXT_WAIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let baseline = control.last_tree(display, window, scope);
     let call = control.call(
@@ -100,36 +105,16 @@ pub(super) async fn wait_for_change(
     ))]))
 }
 
-const ELEMENT_ACTIONS: &[&str] = &[
-    "press",
-    "click",
-    "double_click",
-    "right_click",
-    "show_menu",
-    "focus",
-    "set_value",
-    "insert_text",
-    "read_text",
-    "scroll_into_view",
-    "increment",
-    "decrement",
-];
-
 pub(super) async fn act_on_element(
-    a: &Args<'_>,
+    p: ActOnElementParams,
+    purpose: Option<String>,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let display = a.require_int("display_id")?;
-    let window = a.require_int("window_id")?;
-    let result = a
-        .one_of("result", &["state", "changes", "none"])?
-        .unwrap_or_else(|| "state".into());
-    let scope = scope_arg(a)?;
-    let action = a
-        .one_of("action", ELEMENT_ACTIONS)?
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    let real_input = a.bool("real_input")?;
-    if real_input.is_some() && action != "press" {
+    let display = p.display_id.0;
+    let window = p.window_id.0;
+    let result = p.result.unwrap_or(ElementResultParam::State);
+    let scope = tree_scope(p.root, p.max_depth);
+    if p.real_input.is_some() && p.action != ElementActionParam::Press {
         return Err(ControlError::invalid(
             "real_input applies to press on a menu item of an Electron app's menu bar",
         ));
@@ -139,15 +124,14 @@ pub(super) async fn act_on_element(
     if scope.root.is_some() {
         window_state_reply(control, display, window, scope, false).await?;
     }
-    let purpose = parse_purpose(a)?;
-    let expect_seconds = parse_expect_seconds(a)?;
+    let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
     let mut params = json!({
         "displayId": display,
         "windowId": window,
-        "element": a.require_int("element")?,
-        "action": action,
-        "value": a.string("value")?,
-        "realInput": real_input,
+        "element": p.element,
+        "action": p.action,
+        "value": p.value,
+        "realInput": p.real_input,
         "root": scope.root,
         "maxDepth": scope.max_depth
     });
@@ -158,7 +142,7 @@ pub(super) async fn act_on_element(
         params["expectSeconds"] = json!(expect_seconds);
     }
     let reply = control.call("elementAction", params).await?;
-    if action == "read_text" {
+    if p.action == ElementActionParam::ReadText {
         let field = |key: &str| reply.get(key).and_then(Value::as_str).map(String::from);
         let mut out = String::new();
         if let Some(selected) = field("selected") {
@@ -194,8 +178,8 @@ pub(super) async fn act_on_element(
             error.message
         ))])));
     }
-    let need_image = result != "none";
-    noted(read_after_action(control, display, window, scope, &result, need_image).await)
+    let need_image = result != ElementResultParam::None;
+    noted(read_after_action(control, display, window, scope, result, need_image).await)
 }
 
 async fn read_after_action(
@@ -203,14 +187,18 @@ async fn read_after_action(
     display: i64,
     window: i64,
     scope: Scope,
-    result: &str,
+    result: ElementResultParam,
     need_image: bool,
 ) -> Result<Output, ControlError> {
     let depth = scope.max_depth;
     match window_state(control, display, window, scope, need_image).await {
         // The action ran: a stale or busy root afterward must not
         // read as a failure the agent would retry.
-        Err(error) if scope.root.is_some() && error.code != "not_found" && result == "none" => {
+        Err(error)
+            if scope.root.is_some()
+                && error.code != "not_found"
+                && result == ElementResultParam::None =>
+        {
             Ok(Output::Content(vec![text("Done.")]))
         }
         Err(error) if scope.root.is_some() && error.code != "not_found" => {
@@ -266,9 +254,9 @@ async fn read_after_action(
             error.message
         ))])),
         Ok(state) => Ok(Output::Content(match result {
-            "none" => vec![text(format!("Done.{}", state.strayed))],
-            "changes" => state.changes(depth),
-            _ => state.content(depth),
+            ElementResultParam::None => vec![text(format!("Done.{}", state.strayed))],
+            ElementResultParam::Changes => state.changes(depth),
+            ElementResultParam::State => state.content(depth),
         })),
     }
 }

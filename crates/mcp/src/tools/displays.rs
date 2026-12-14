@@ -1,4 +1,7 @@
-use super::args::{Args, parse_expect_seconds, parse_purpose};
+use super::args::{parse_expect_seconds, parse_purpose, parse_user_instruction};
+use super::schema::displays::{
+    CreateDisplayParams, EndDisplayParams, RecordActionParam, RecordDisplayParams, UseDisplayParams,
+};
 use super::{Output, image};
 use crate::control::{Control, ControlError, Object};
 use crate::session::Session;
@@ -6,12 +9,12 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 pub(super) async fn create_display(
-    a: &Args<'_>,
+    p: CreateDisplayParams,
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
-    let new = a.flag("new");
+    let title = p.title.unwrap_or_else(|| session.folder.clone());
+    let new = p.new.unwrap_or(false);
     // A display ended by the app quitting hands its apps on, so
     // their windows, now on the user's screen, are strays here.
     // Only this session's, by the display they were on, and taken
@@ -41,8 +44,8 @@ pub(super) async fn create_display(
                 "sessionKey": session.key,
                 "client": session.client,
                 "title": title,
-                "width": a.int("width")?,
-                "height": a.int("height")?,
+                "width": p.width,
+                "height": p.height,
                 "new": new,
                 "adopt": adopt,
                 "adoptGroups": groups,
@@ -97,34 +100,32 @@ pub(super) async fn create_display(
 }
 
 pub(super) async fn use_display(
-    a: &Args<'_>,
+    p: UseDisplayParams,
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let screen = a.string("screen")?;
-    let screen_id = a.int("screen_id")?;
-    if screen.is_some() && screen_id.is_some() {
+    if p.screen.is_some() && p.screen_id.is_some() {
         return Err(ControlError::invalid(
             "pass either screen or screen_id, not both",
         ));
     }
-    let title = a.string("title")?.unwrap_or_else(|| session.folder.clone());
-    let purpose = parse_purpose(a)?;
-    let expect_seconds = parse_expect_seconds(a)?;
-    if let Some(phone) = a.string("phone")? {
-        if screen.is_some() || screen_id.is_some() {
+    let title = p.title.clone().unwrap_or_else(|| session.folder.clone());
+    let purpose = parse_purpose(p.purpose.as_ref().map(|v| v.0.clone()))?;
+    let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
+    if p.phone.is_some() {
+        if p.screen.is_some() || p.screen_id.is_some() {
             return Err(ControlError::invalid(
                 "pass phone, or screen or screen_id, not both",
             ));
         }
-        return use_phone(a, session, control, phone, title, purpose, expect_seconds).await;
+        return use_phone(p, session, control, title, purpose, expect_seconds).await;
     }
     let mut params = json!({
         "sessionKey": session.key,
         "client": session.client,
         "title": title,
-        "screen": screen,
-        "screenId": screen_id,
+        "screen": p.screen,
+        "screenId": p.screen_id,
     });
     if let Some(purpose) = purpose {
         params["purpose"] = json!(purpose);
@@ -184,10 +185,9 @@ pub(super) async fn use_display(
 /// `use_display` with phone (ADR 0033): the phone's display handle, the
 /// connected phones and a first screenshot.
 async fn use_phone(
-    a: &Args<'_>,
+    p: UseDisplayParams,
     session: &Session,
     control: &Control,
-    phone: String,
     title: String,
     purpose: Option<String>,
     expect_seconds: Option<u64>,
@@ -196,10 +196,10 @@ async fn use_phone(
         "sessionKey": session.key,
         "client": session.client,
         "title": title,
-        "phone": phone,
-        "userInstruction": a.user_instruction()?,
-        "reason": a.string("reason")?,
-        "timeoutSeconds": a.number("timeout_seconds")?,
+        "phone": p.phone,
+        "userInstruction": parse_user_instruction(p.user_instruction)?,
+        "reason": p.reason,
+        "timeoutSeconds": p.timeout_seconds,
     });
     if let Some(purpose) = purpose {
         params["purpose"] = json!(purpose);
@@ -266,27 +266,25 @@ async fn use_phone(
 }
 
 pub(super) async fn record_display(
-    a: &Args<'_>,
+    p: RecordDisplayParams,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let action = a
-        .one_of("action", &["start", "stop"])?
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    let method = if action == "start" {
-        "recordStart"
-    } else {
-        "recordStop"
+    let method = match p.action {
+        RecordActionParam::Start => "recordStart",
+        RecordActionParam::Stop => "recordStop",
     };
     let reply = control
-        .call(method, json!({ "displayId": a.require_int("display_id")? }))
+        .call(method, json!({ "displayId": p.display_id.0 }))
         .await?;
     Ok(Output::Object(Value::Object(reply)))
 }
 
-pub(super) async fn end_display(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
-    let display = a.require_int("display_id")?;
+pub(super) async fn end_display(
+    p: EndDisplayParams,
+    control: &Control,
+) -> Result<Output, ControlError> {
     let reply = control
-        .call("endDisplay", json!({ "displayId": display }))
+        .call("endDisplay", json!({ "displayId": p.display_id.0 }))
         .await?;
     Ok(Output::Object(end_reply_output(&reply)))
 }

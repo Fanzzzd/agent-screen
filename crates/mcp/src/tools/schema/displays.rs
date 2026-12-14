@@ -1,14 +1,72 @@
 //! Tools that create, attach to, end and record displays.
 
-use super::parameters::{
-    display_id, expect_seconds_schema, object, purpose_schema, user_instruction,
-};
+use super::super::args::opt_whole_i64;
+use super::parameters::{DisplayIdParam, ExpectSecondsParam, PurposeParam};
 use super::{Hints, PLAIN, always_load, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct CreateDisplayParams {
+    /// Short task title shown to the user, e.g. "Book flights". Give each of the session's displays its own.
+    pub(crate) title: Option<String>,
+    /// Make another display instead of returning the latest. Each one makes the whole Mac reconfigure its screens: only when the task needs two at once. At most 4 per session.
+    pub(crate) new: Option<bool>,
+    /// Width in points, 640 to 2560. Default 1280. A wider display's screenshots are scaled down to fit the image limit.
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    #[schemars(range(min = 640, max = 2560))]
+    pub(crate) width: Option<i64>,
+    /// Height in points, 480 to 1600. Default 800.
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    #[schemars(range(min = 480, max = 1600))]
+    pub(crate) height: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct UseDisplayParams {
+    /// "main" (default) or part of a physical display's name, such as "Studio Display" or "Built-in". Omit if passing screen_id.
+    pub(crate) screen: Option<String>,
+    /// Exact physical screen_id from a previous use_display reply's screens list. Omit if passing screen.
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    pub(crate) screen_id: Option<i64>,
+    /// Attach to a connected phone: "any" when one is connected, its phone_id or part of its name from phones, or a platform (android, ios_usb, iphone_mirroring, ios_simulator). Not with screen or screen_id.
+    pub(crate) phone: Option<String>,
+    /// The user's own words from this chat that tell you to operate this phone, quoted exactly. Agent Screen can't see the chat; it shows and records them.
+    pub(crate) user_instruction: Option<String>,
+    /// With phone: a short reason the user sees if they are asked.
+    pub(crate) reason: Option<String>,
+    /// With phone: seconds to wait for the user's answer if they are asked. Default 60.
+    #[schemars(range(min = 5.0, max = 300.0))]
+    pub(crate) timeout_seconds: Option<f64>,
+    /// Short task title shown to the user while attached.
+    pub(crate) title: Option<String>,
+    pub(crate) purpose: Option<PurposeParam>,
+    pub(crate) expect_seconds: Option<ExpectSecondsParam>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct EndDisplayParams {
+    pub(crate) display_id: DisplayIdParam,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecordActionParam {
+    Start,
+    Stop,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct RecordDisplayParams {
+    pub(crate) display_id: DisplayIdParam,
+    /// start or stop.
+    pub(crate) action: RecordActionParam,
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        always_load(tool(
+        always_load(tool::<CreateDisplayParams>(
             "create_display",
             "Create Agent Display",
             &[
@@ -21,18 +79,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "width and height are in points; scale is screenshot pixels per point. Every other tool uses screenshot pixels.",
                 "Put windows on it with launch_app or place_window, then operate it with computer.",
             ],
-            object(
-                json!({
-                    "title": { "type": "string", "description": "Short task title shown to the user, e.g. \"Book flights\". Give each of the session's displays its own." },
-                    "new": { "type": "boolean", "description": "Make another display instead of returning the latest. Each one makes the whole Mac reconfigure its screens: only when the task needs two at once. At most 4 per session." },
-                    "width": { "type": "integer", "minimum": 640, "maximum": 2560, "description": "Width in points, 640 to 2560. Default 1280. A wider display's screenshots are scaled down to fit the image limit." },
-                    "height": { "type": "integer", "minimum": 480, "maximum": 1600, "description": "Height in points, 480 to 1600. Default 800." }
-                }),
-                &[],
-            ),
             PLAIN,
         )),
-        tool(
+        tool::<UseDisplayParams>(
             "use_display",
             "Attach to the user's screen or a phone",
             &[
@@ -47,56 +96,33 @@ pub(super) fn tools() -> Vec<Value> {
                 "With phone, attach instead to a phone connected to this Mac: an Android device or emulator (ADB), an iPhone over USB",
                 "(WebDriverAgent), iPhone Mirroring or a booted iOS Simulator. The reply has display_kind phone, a screenshot, and phones,",
                 "every connected phone. computer, get_window_state, act_on_element, launch_app, request_help, request_control,",
-                "wait_for_control and end_display then take its display_id; input goes straight to the phone, never through the user's",
-                "pointer or keyboard, and needs no \"Allow agents on your screens\". The user may be asked on a card first.",
+                "wait_for_control and end_display work on it. Ask the user to operate a phone first, or quote their words in",
+                "user_instruction. Pass \"any\" when one phone is connected; otherwise pick a phone_id or platform.",
             ],
-            object(
-                json!({
-                    "screen": { "type": "string", "description": "\"main\" (default) or part of a physical display's name, such as \"Studio Display\" or \"Built-in\". Omit if passing screen_id." },
-                    "screen_id": { "type": "integer", "description": "Exact physical screen_id from a previous use_display reply's screens list. Omit if passing screen." },
-                    "phone": { "type": "string", "description": "Attach to a connected phone: \"any\" when one is connected, its phone_id or part of its name from phones, or a platform (android, ios_usb, iphone_mirroring, ios_simulator). Not with screen or screen_id." },
-                    "user_instruction": user_instruction("operate this phone"),
-                    "reason": { "type": "string", "description": "With phone: a short reason the user sees if they are asked." },
-                    "timeout_seconds": { "type": "number", "minimum": 5, "maximum": 300, "description": "With phone: seconds to wait for the user's answer if they are asked. Default 60." },
-                    "title": { "type": "string", "description": "Short task title shown to the user while attached." },
-                    "purpose": purpose_schema(),
-                    "expect_seconds": expect_seconds_schema()
-                }),
-                &[],
-            ),
             PLAIN,
         ),
-        tool(
+        tool::<EndDisplayParams>(
             "end_display",
             "End Agent Display",
             &[
-                "Finish with the display. It accepts no more input and its display_id stops working.",
-                "On a virtual Agent Display, windows the user handed over go back to them, remaining windows wait for review (give each a set_disposition first), and an empty display closes.",
-                "On a physical User Display, it detaches without closing or moving any window. On a phone, it detaches and closes nothing.",
-                "Your other displays, if any, go on.",
+                "Close the Agent Display when you are done, or detach from a User Display or phone without closing its windows.",
+                "For a virtual display, windows stay on the Mac for the user to review until they dismiss it.",
+                "Call it when you finish so the user can review and dismiss the display.",
             ],
-            object(json!({ "display_id": display_id() }), &["display_id"]),
             Hints {
                 destructive: true,
                 ..PLAIN
             },
         ),
-        tool(
+        tool::<RecordDisplayParams>(
             "record_display",
-            "Record the display to video",
+            "Record the display to a video",
             &[
-                "start records the display to an MP4 in ~/Movies/Agent Screen, with a timeline beside it: one JSON line per",
-                "action you take and per Takeover, each with t, its seconds into the video. stop finishes both and returns",
-                "their paths, and under sound which apps are heard: only an app whose every window is on your display.",
-                "A recording also stops when the display ends, and after 30 minutes. The user sees that the display is being recorded.",
+                "Start or stop recording an Agent Display to an MP4 file on disk. The recording runs in the app until",
+                "you stop it, or until the display ends, when the path is returned or saved under ~/Library/Application",
+                "Support/Agent Screen/Recordings. Use it when the user asks to record a task or wants a video of what you",
+                "did, or when a bug needs a video to reproduce.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "action": { "type": "string", "enum": ["start", "stop"], "description": "start or stop." }
-                }),
-                &["display_id", "action"],
-            ),
             PLAIN,
         ),
     ]
