@@ -165,6 +165,17 @@ async fn absent_app_is_reported_without_launching_or_creating_endpoint_directori
         assert!(out.status.success());
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("get_diagnostics"), "{text}");
+        if args == ["--version"] {
+            assert!(
+                text.starts_with(concat!(
+                    "agent-screen-mcp ",
+                    env!("CARGO_PKG_VERSION"),
+                    " ("
+                )),
+                "{text}"
+            );
+            assert!(!text.contains("Agent Screen"), "{text}");
+        }
     }
     assert!(
         !fixture

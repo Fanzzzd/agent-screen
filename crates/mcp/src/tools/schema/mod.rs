@@ -244,4 +244,118 @@ mod tests {
             .unwrap_or("");
         assert!(turn_desc.contains("set_disposition"), "{turn_desc:?}");
     }
+
+    fn describe_prop(schema: &Value) -> String {
+        let Some(obj) = schema.as_object() else {
+            return schema.to_string();
+        };
+        let mut parts = Vec::new();
+        if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+            parts.push(ty.to_string());
+        }
+        if let Some(variants) = obj.get("enum").and_then(Value::as_array) {
+            let names: Vec<&str> = variants.iter().filter_map(Value::as_str).collect();
+            parts.push(format!("enum({})", names.join("|")));
+        }
+        if let Some(min) = obj.get("minimum") {
+            parts.push(format!("min={min}"));
+        }
+        if let Some(max) = obj.get("maximum") {
+            parts.push(format!("max={max}"));
+        }
+        if let Some(min) = obj.get("minLength") {
+            parts.push(format!("minLen={min}"));
+        }
+        if let Some(max) = obj.get("maxLength") {
+            parts.push(format!("maxLen={max}"));
+        }
+        if let Some(min) = obj.get("minItems") {
+            parts.push(format!("minItems={min}"));
+        }
+        if let Some(max) = obj.get("maxItems") {
+            parts.push(format!("maxItems={max}"));
+        }
+        if let Some(items) = obj.get("items") {
+            parts.push(format!("items={}", describe_prop(items)));
+        }
+        if let Some(add) = obj.get("additionalProperties") {
+            if add.is_object() {
+                parts.push(format!("values={}", describe_prop(add)));
+            } else if add == &Value::Bool(false) {
+                parts.push("closed".into());
+            }
+        }
+        if let Some(req) = obj.get("required").and_then(Value::as_array) {
+            let mut names: Vec<&str> = req.iter().filter_map(Value::as_str).collect();
+            names.sort_unstable();
+            if !names.is_empty() {
+                parts.push(format!("req=[{}]", names.join(",")));
+            }
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            let mut inner: Vec<String> = props
+                .iter()
+                .map(|(k, v)| format!("{k}:{}", describe_prop(v)))
+                .collect();
+            inner.sort();
+            parts.push(format!("{{{}}}", inner.join(",")));
+        }
+        parts.join(",")
+    }
+
+    #[test]
+    fn tool_catalog_snapshot_matches() {
+        let summary: Vec<String> = definitions()
+            .into_iter()
+            .map(|t| {
+                let name = t["name"].as_str().unwrap_or("");
+                let ro = t["annotations"]["readOnlyHint"] == true;
+                let dest = t["annotations"]["destructiveHint"] == true;
+                let idem = t["annotations"]["idempotentHint"] == true;
+                let open = t["annotations"]["openWorldHint"] == true;
+                let upfront = t["_meta"]["anthropic/alwaysLoad"] == true;
+                let req: Vec<&str> = t["inputSchema"]["required"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let mut props: Vec<String> = t["inputSchema"]["properties"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| format!("{k}:{}", describe_prop(v)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                props.sort();
+                format!(
+                    "{name} | ro={ro} dest={dest} idem={idem} open={open} upfront={upfront} | req={req:?} | props=[{}]",
+                    props.join("; ")
+                )
+            })
+            .collect();
+        insta::assert_json_snapshot!(summary, @r###"
+        [
+          "get_diagnostics | ro=true dest=false idem=false open=false upfront=false | req=[] | props=[]",
+          "report_issue | ro=false dest=false idem=false open=true upfront=false | req=[\"title\", \"expected\", \"actual\"] | props=[actual:string; calls:array,items=object,req=[tool],{arguments:object,result:string,tool:string}; error:string; expected:string; reproducible:string,enum(always|sometimes|once|unknown); steps:array,items=string; title:string; tool:string]",
+          "create_display | ro=false dest=false idem=false open=false upfront=true | req=[] | props=[height:integer,min=480,max=1600; new:boolean; title:string; width:integer,min=640,max=2560]",
+          "use_display | ro=false dest=false idem=false open=false upfront=false | req=[] | props=[expect_seconds:integer,min=1,max=3600; phone:string; purpose:string,maxLen=40; reason:string; screen:string; screen_id:integer; timeout_seconds:number,min=5.0,max=300.0; title:string; user_instruction:string]",
+          "end_display | ro=false dest=true idem=false open=false upfront=false | req=[\"display_id\"] | props=[display_id:integer]",
+          "record_display | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\", \"action\"] | props=[action:string,enum(start|stop); display_id:integer]",
+          "computer | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\", \"action\"] | props=[action:string,enum(screenshot|left_click|right_click|middle_click|double_click|triple_click|mouse_move|left_click_drag|left_mouse_down|left_mouse_up|scroll|type|key|hold_key|cursor_position|zoom|wait); at_step_end:boolean; coordinate:array,minItems=2,maxItems=2,items=number; display_id:integer; duration:number; expect_seconds:integer,min=1,max=3600; in_seconds:integer,min=1,max=3600; input_source:string; purpose:string,maxLen=40; real_input:boolean; region:array,minItems=4,maxItems=4,items=number; screenshot:boolean; scroll_amount:integer; scroll_direction:string,enum(up|down|left|right); start_coordinate:array,minItems=2,maxItems=2,items=number; text:string; turn:string,enum(use|free|done); via_input_method:boolean]",
+          "input_queue | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\", \"action\"] | props=[action:string,enum(request|wait|status|withdraw|defer|done); after:string,minLen=1,maxLen=80; display_id:integer; expect_seconds:integer,min=1,max=3600; operation:string,minLen=1,maxLen=2048; purpose:string,maxLen=40; reason:string,minLen=1,maxLen=300; request_id:integer,min=1; timeout_seconds:number,min=0.0,max=60.0]",
+          "wait_for_control | ro=true dest=false idem=false open=false upfront=false | req=[\"display_id\"] | props=[display_id:integer; timeout_seconds:number,min=1.0,max=600.0]",
+          "request_help | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\"] | props=[display_id:integer; reason:string; steps:array,maxItems=5,items=string; timeout_seconds:number,min=1.0,max=600.0; user_instruction:string; withdraw:boolean]",
+          "request_control | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\"] | props=[control:string,enum(agent|user); display_id:integer; reason:string; resume:string; signal_id:integer; timeout_seconds:number,min=1.0,max=600.0; user_instruction:string; withdraw:boolean]",
+          "window_access | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\", \"action\"] | props=[action:string,enum(grant|revoke|return|status); all:boolean; apps:array,items=string; display_id:integer; user_instruction:string; window_id:integer]",
+          "list_windows | ro=true dest=false idem=false open=false upfront=false | req=[\"display_id\"] | props=[display_id:integer; strays:boolean]",
+          "place_window | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\"] | props=[app:string; at_step_end:boolean; display_id:integer; expect_seconds:integer,min=1,max=3600; height:number; in_seconds:integer,min=1,max=3600; purpose:string,maxLen=40; timeout_seconds:number,min=1.0,max=600.0; turn:string,enum(use|free|done); user_instruction:string; width:number; window_id:integer; x:number; y:number]",
+          "app_notes | ro=false dest=false idem=false open=false upfront=false | req=[\"action\"] | props=[action:string,enum(get|list|set|append|delete|reset); bundle_id:string; note:string]",
+          "launch_app | ro=false dest=false idem=false open=true upfront=false | req=[\"display_id\"] | props=[app:string; arguments:array,items=string; display_id:integer; environment:object,values=string; open:string]",
+          "set_disposition | ro=false dest=false idem=true open=false upfront=false | req=[\"display_id\"] | props=[at_step_end:boolean; display_id:integer; disposition:string,enum(keep|close); in_seconds:integer,min=1,max=3600; purpose:string,maxLen=40; turn:string,enum(use|free|done); window_id:integer]",
+          "get_window_state | ro=true dest=false idem=false open=false upfront=false | req=[\"display_id\", \"window_id\"] | props=[at_step_end:boolean; display_id:integer; image:boolean; in_seconds:integer,min=1,max=3600; max_depth:integer,min=0; purpose:string,maxLen=40; root:integer,min=0; turn:string,enum(use|free|done); window_id:integer]",
+          "act_on_element | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\", \"window_id\", \"element\", \"action\"] | props=[action:string,enum(press|click|double_click|right_click|show_menu|focus|set_value|insert_text|read_text|scroll_into_view|increment|decrement); at_step_end:boolean; display_id:integer; element:integer; expect_seconds:integer,min=1,max=3600; in_seconds:integer,min=1,max=3600; max_depth:integer,min=0; purpose:string,maxLen=40; real_input:boolean; result:string,enum(state|changes|none); root:integer,min=0; turn:string,enum(use|free|done); value:string; window_id:integer]",
+          "wait_for_change | ro=true dest=false idem=false open=false upfront=false | req=[\"display_id\", \"window_id\"] | props=[appears:object,closed,{role:string,text:string}; at_step_end:boolean; changed:boolean; disappears:object,closed,{role:string,text:string}; display_id:integer; in_seconds:integer,min=1,max=3600; max_depth:integer,min=0; purpose:string,maxLen=40; root:integer,min=0; timeout_seconds:number,min=0.0,max=120.0; turn:string,enum(use|free|done); window_id:integer]"
+        ]
+        "###);
+    }
 }

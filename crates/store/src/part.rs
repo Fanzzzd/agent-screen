@@ -674,9 +674,9 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
         return false;
     };
     let marker = dir.join(format!("{}.corrupt-{unix}.marker", stems[2]));
-    let marked = std::fs::write(&marker, b"")
-        .and_then(|()| std::fs::File::open(&marker)?.sync_all())
-        .and_then(|()| std::fs::File::open(dir)?.sync_all());
+    let marked = fs_err::write(&marker, b"")
+        .and_then(|()| fs_err::File::open(&marker)?.sync_all())
+        .and_then(|()| fs_err::File::open(dir)?.sync_all());
     if let Err(error) = marked {
         log::warn!("store: mark {} corrupt: {error}", path.display());
         return false;
@@ -686,7 +686,7 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
         let from = dir.join(stem);
         if from.exists() {
             let to = dir.join(format!("{stem}.corrupt-{unix}"));
-            if let Err(error) = std::fs::rename(&from, &to) {
+            if let Err(error) = fs_err::rename(&from, &to) {
                 log::warn!("store: set aside {}: {error}", from.display());
                 remove_file_logged(&from);
                 if stem == &stems[2] {
@@ -709,7 +709,7 @@ pub(super) fn prune_set_aside(path: &Path, unix: i64) {
         return;
     };
     let keep = unix.to_string();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
         let file = entry.file_name();
         let Some(file) = file.to_str() else { continue };
         let earlier = stems.iter().any(|stem| {
@@ -723,7 +723,7 @@ pub(super) fn prune_set_aside(path: &Path, unix: i64) {
 }
 
 fn remove_file_logged(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
+    if let Err(error) = fs_err::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!("store: remove {}: {error}", path.display());

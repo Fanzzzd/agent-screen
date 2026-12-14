@@ -85,7 +85,11 @@ pub(super) fn watch_input() {
 }
 
 /// Start the shell: the menu bar icon, Peek, the Viewer and the guards.
-pub(crate) fn start(core: &Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<Shell>> {
+pub(crate) fn start(
+    core: &Entity<Core>,
+    reopen_setup: bool,
+    cx: &mut App,
+) -> anyhow::Result<Entity<Shell>> {
     let mtm = MainThreadMarker::new().expect("main thread");
     let (events, mut native_events) = mpsc::unbounded::<Native>();
     native::set_sender(events);
@@ -160,9 +164,8 @@ pub(crate) fn start(core: &Entity<Core>, cx: &mut App) -> anyhow::Result<Entity<
             permissions::tcc_preflight_raw(Permission::Accessibility),
         );
         shell.icon.set_needs_setup(!status.complete());
-        // Reopened from the setup window: finish setup with the agents.
-        let reopened = std::env::args().any(|a| a == "--setup");
-        if !status.complete() || reopened {
+        // Reopened from the setup window (`--setup`): finish setup with the agents.
+        if !status.complete() || reopen_setup {
             shell.open_setup(cx);
         }
         shell.refresh_phones(cx);

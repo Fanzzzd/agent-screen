@@ -34,12 +34,11 @@ use agent_screen_tests::{
 use anyhow::{Context, Result, bail};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let options = match plan::parse(&args) {
+    let options = match plan::parse_env() {
         Ok(options) => options,
-        Err(why) => {
-            e2e_eprintln!("{why}\n\n{}", plan::USAGE);
-            return ExitCode::from(2);
+        Err(err) => {
+            err.print().ok();
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
         }
     };
     match suite(&options) {
@@ -72,7 +71,7 @@ fn suite(options: &Options) -> Result<bool> {
         return Ok(true);
     }
     let order = select::ordered(&picked.scripts);
-    describe(&order, &picked, &took, options.limits);
+    describe(&order, &picked, &took, options.limits());
     if options.dry_run || order.is_empty() {
         return Ok(true);
     }
@@ -105,7 +104,7 @@ fn suite(options: &Options) -> Result<bool> {
     let executables = prebuild_scripts(&order);
     let rows = run_all(
         &order,
-        options.limits,
+        options.limits(),
         took,
         &executables,
         prebuilt_app,

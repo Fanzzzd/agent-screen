@@ -34,6 +34,7 @@ macro_rules! cli_err {
 mod i18n;
 mod app_notes;
 mod autonomy;
+mod cli;
 mod control;
 mod core;
 mod crash;
@@ -100,33 +101,6 @@ use agent_screen_model::{keychord, model, numbers};
 use control::server::{self, Event};
 use futures::StreamExt;
 use gpui::{ActivationPolicy, App, AppContext, AsyncApp};
-
-const USAGE: &str = "Agent Screen gives AI agents their own virtual displays.
-
-Usage:
-  AgentScreen               start the menu bar app (open Agent Screen.app instead)
-  AgentScreen mcp           the MCP server's pipe into the app, started by an agent client over stdio
-  AgentScreen mcp status [--json]
-                          which agent clients this Mac has and whether they run this copy
-  AgentScreen mcp install [--client <id,...>] [--no-skill] [--dry-run] [--json]
-                          register the MCP server with every client found, or the ones named
-  AgentScreen mcp uninstall [--client <id,...>] [--dry-run] [--json]
-                          remove the server's entry, leaving other servers and settings
-  AgentScreen colorsync     whether the helper that keeps macOS's display list short is set up
-  AgentScreen colorsync setup | remove | reclaim
-                          set it up or remove it (asks for an administrator password),
-                          or run it now
-  AgentScreen permissions reset [--yes]
-                          clear Agent Screen's Screen Recording, Accessibility and Input
-                          Monitoring entries, then reopen it at Settings (ends open displays)
-  AgentScreen state dump [--instance <name>]
-                          print the saved state's records and their databases' health as JSON,
-                          reading only
-  AgentScreen diagnostics [--json]
-                          report this CLI and the responding app without starting it
-                          for the failing MCP process, use get_diagnostics in that session
-  AgentScreen --version     print compiled package/build metadata (older-build fallback)
-";
 
 fn register_layer_hooks() {
     mac::display::set_park_fillers_hook(core::park_fillers);
@@ -263,129 +237,6 @@ fn build_ui_bridge() -> control::ui_bridge::UiBridge {
     }
 }
 
-/// The arguments as text, with U+FFFD for bytes that aren't UTF-8:
-/// `std::env::args` panics on such an argument, before the CLI can say what
-/// is wrong with it.
-fn lossy_args(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<String> {
-    args.map(|a| a.to_string_lossy().into_owned()).collect()
-}
-
-/// `AgentScreen colorsync [setup|remove|reclaim]`: the helper that keeps
-/// macOS's display registry short (ADR 0009, `mac::colorsync`).
-fn colorsync(command: Option<&str>) -> i32 {
-    use mac::colorsync::{self, Helper};
-    let prompt = "Agent Screen wants to keep macOS's list of displays short, so the Mac doesn't stutter when displays change.";
-    let result = match command {
-        None => {
-            return cli_out!("helper: {:?}\n", colorsync::helper()).map_or_else(|c| c, |()| 0);
-        }
-        Some("setup") => colorsync::set_up(prompt).map(|()| "set up".to_string()),
-        Some("remove") => colorsync::remove(prompt).map(|()| "removed".to_string()),
-        Some("reclaim") if colorsync::helper() == Helper::Ready => {
-            colorsync::reclaim().map(|report| report.line)
-        }
-        Some("reclaim") => Err("set the helper up first: AgentScreen colorsync setup".into()),
-        Some(other) => Err(format!("unknown command {other}")),
-    };
-    match result {
-        Ok(done) => cli_out!("{done}\n").map_or_else(|c| c, |()| 0),
-        Err(error) => {
-            cli_err!("Agent Screen colorsync: {error}\n");
-            1
-        }
-    }
-}
-
-/// `AgentScreen permissions reset [--yes]`: Settings' Reset Permissions
-/// from Terminal. A running app runs the helper and quits; otherwise this
-/// process starts it. Returns the exit code.
-fn permissions_cli(args: &[String]) -> i32 {
-    use std::io::{BufRead, Write};
-    let yes = match args {
-        [reset] if reset == "reset" => false,
-        [reset, yes] if reset == "reset" && (yes == "--yes" || yes == "-y") => true,
-        _ => {
-            cli_err!("Usage: AgentScreen permissions reset [--yes]\n");
-            return 2;
-        }
-    };
-    // Refused here, as for a bare binary with no bundle id, nothing runs.
-    if let Err(error) = mac::permissions::reset_script() {
-        cli_err!("Agent Screen permissions: {error}\n");
-        return 1;
-    }
-    if !yes {
-        if let Err(code) = cli_out!(
-            "This clears only Agent Screen's Screen Recording, Accessibility and Input Monitoring entries ({}), ends any open Agent Displays, and reopens Settings so you can turn them on again.\nReset? [y/N] ",
-            mac::permissions::bundle_id()
-        ) {
-            return code;
-        }
-        let mut answer = String::new();
-        std::io::stdin().lock().read_line(&mut answer).ok();
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            let _ = cli_out!("Nothing was reset.\n").ok();
-            return 1;
-        }
-    }
-    // The user confirmed above; the running app asks again in its own
-    // Settings, so another process on the socket can't reset alone.
-    let socket_gone =
-        match std::os::unix::net::UnixStream::connect(agent_screen_mcp::endpoint::socket_path()) {
-            Ok(mut socket) => {
-                let request = serde_json::json!({
-                    "id": 1,
-                    "method": "resetPermissions",
-                    "params": { "confirmed": true },
-                });
-                let mut line = String::new();
-                let replied = writeln!(socket, "{request}")
-                    .and_then(|()| std::io::BufReader::new(&socket).read_line(&mut line));
-                let reply: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-                if replied.is_err() || reply.get("error").is_some_and(|e| !e.is_null()) {
-                    cli_err!(
-                        "Agent Screen permissions: the running app refused: {}\n",
-                        reply["error"]["message"].as_str().unwrap_or("no reply")
-                    );
-                    return 1;
-                }
-                let printed = if reply["result"]["status"] == "confirm" {
-                    cli_out!(
-                        "Agent Screen's Settings asks too: press Reset & Reopen there to reset.\n"
-                    )
-                } else {
-                    cli_out!("Agent Screen quits, resets its permissions and opens Settings.\n")
-                };
-                return printed.map_or_else(|c| c, |()| 0);
-            }
-            Err(e) => matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ),
-        };
-    // No app answers: this process runs the helper, which waits for it,
-    // only when no copy of the app is alive, or it would reset under it.
-    let running = mac::permissions::running_pids(&mac::permissions::bundle_id());
-    if !agent_screen_model::tcc_reset::may_run_without_app(
-        socket_gone,
-        &running,
-        std::process::id(),
-    ) {
-        cli_err!(
-            "Agent Screen permissions: Agent Screen is running but doesn't answer (pid {running:?}). Quit it, open Agent Screen first, then try again.\n"
-        );
-        return 1;
-    }
-    match mac::permissions::reset_and_relaunch() {
-        Ok(()) => cli_out!("Agent Screen's permissions reset now; Settings opens next.\n")
-            .map_or_else(|c| c, |()| 0),
-        Err(error) => {
-            cli_err!("Agent Screen permissions: {error}\n");
-            1
-        }
-    }
-}
-
 gpui::actions!(agent_screen, [OpenSetup, HideApp, QuitApp]);
 
 /// The menu bar macOS shows while Agent Screen is the active app, as with
@@ -412,92 +263,6 @@ fn app_menu(cx: &mut App) {
         ],
         disabled: false,
     }]);
-}
-
-fn cli() -> Option<i32> {
-    match std::env::args().nth(1).as_deref() {
-        Some("--help" | "-h" | "help") => Some(cli_out!("{USAGE}").map_or_else(|c| c, |()| 0)),
-        Some("--version" | "-V") => Some(
-            cli_out!(
-                "{}\n",
-                agent_screen_mcp::diagnostics::version(env!("CARGO_PKG_VERSION"))
-            )
-            .map_or_else(|c| c, |()| 0),
-        ),
-        Some("diagnostics") => {
-            match agent_screen_mcp::diagnostics::cli(
-                &std::env::args().skip(2).collect::<Vec<_>>(),
-                env!("CARGO_PKG_VERSION"),
-            ) {
-                Ok(report) => Some(cli_out!("{report}").map_or_else(|c| c, |()| 0)),
-                Err(error) => {
-                    cli_err!("{error}\n");
-                    Some(2)
-                }
-            }
-        }
-        // --setup: reopened from the setup window, which shows again.
-        Some("colorsync") => Some(colorsync(std::env::args().nth(2).as_deref())),
-        Some("permissions") => {
-            let args: Vec<String> = lossy_args(std::env::args_os().skip(2));
-            Some(permissions_cli(&args))
-        }
-        Some("state") => {
-            let args: Vec<String> = lossy_args(std::env::args_os().skip(2));
-            match args.split_first() {
-                Some((dump, rest)) if dump == "dump" => Some(state::dump_command(rest)),
-                _ => {
-                    cli_err!("Agent Screen: state takes dump\n\n{USAGE}");
-                    Some(2)
-                }
-            }
-        }
-        Some(other) if other != "mcp" && other != "--setup" && !other.starts_with("-psn") => {
-            cli_err!("Agent Screen: unknown argument {other}\n\n{USAGE}");
-            Some(2)
-        }
-        _ => mcp_cli(),
-    }
-}
-
-fn mcp_cli() -> Option<i32> {
-    // `AgentScreen mcp status | install | uninstall`: the agent clients'
-    // configs, read and edited by the registry in `install`.
-    let args = lossy_args(std::env::args_os());
-    let arg = |n: usize| args.get(n).cloned();
-    if arg(1).as_deref() == Some("mcp")
-        && let Some(command) = arg(2)
-    {
-        let exe = std::env::current_exe().unwrap_or_default();
-        let rest = &args[3.min(args.len())..];
-        let env = agent_screen_mcp::install::Env::current();
-        if let Some(out) = agent_screen_mcp::install::cli::run(&command, rest, &exe, &env) {
-            if out.code == 2 {
-                cli_err!("{}", out.text);
-                return Some(out.code);
-            }
-            return Some(cli_out!("{}", out.text).map_or_else(|c| c, |()| out.code));
-        }
-    }
-    // `AgentScreen mcp`: the pipe a client starts over stdio. It forwards
-    // the client's lines to the MCP host in the running app (ADR 0021).
-    if arg(1).as_deref() == Some("mcp") {
-        // `--v1` serves the tools in this process, as before the pipe: for
-        // the v1 compatibility test only.
-        let served = if arg(2).as_deref() == Some("--v1") {
-            agent_screen_mcp::run_v1()
-        } else {
-            agent_screen_mcp::run(env!("CARGO_PKG_VERSION"))
-        };
-        return Some(match served {
-            Ok(()) => 0,
-            Err(error) => {
-                cli_err!("Agent Screen mcp: {error}\n");
-                1
-            }
-        });
-    }
-    None
 }
 
 fn install_panic_hook() {
@@ -570,9 +335,10 @@ fn clean_up_after_last_launch() {
 }
 
 fn main() {
-    if let Some(code) = cli() {
-        std::process::exit(code);
-    }
+    let reopen_setup = match cli::run() {
+        cli::Launch::Exit(code) => std::process::exit(code),
+        cli::Launch::Run { setup } => setup,
+    };
     // One app per user: another one answering on the control socket owns
     // the displays and the menu bar icon.
     #[cfg(unix)]
@@ -595,12 +361,12 @@ fn main() {
             mac::native::MenuAction::OpenSettings,
         ));
     });
-    app.run(start_app);
+    app.run(move |cx| start_app(cx, reopen_setup));
     phone::shutdown();
     logger::enter_direct_mode();
 }
 
-fn start_app(cx: &mut App) {
+fn start_app(cx: &mut App, reopen_setup: bool) {
     // Displays an abort removed fall between this line and the last
     // one before it.
     lifecycle::line(&format!(
@@ -619,7 +385,7 @@ fn start_app(cx: &mut App) {
     core::watch_colorsync(core.clone(), cx);
     core::watch_idle(core.clone(), cx);
     core::watch_uc(core.clone(), cx);
-    if let Err(error) = ui::shell::start(&core, cx) {
+    if let Err(error) = ui::shell::start(&core, reopen_setup, cx) {
         log::error!("Agent Screen: UI failed: {error}");
     }
     start_web_preview(cx);
@@ -710,65 +476,5 @@ fn start_control_socket(core: gpui::Entity<core::Core>, cx: &mut App) {
             .detach();
         }
         Err(error) => log::error!("Agent Screen: control socket failed: {error}"),
-    }
-}
-
-#[cfg(test)]
-mod cli_tests {
-    #[test]
-    fn help_names_the_supported_diagnostics_paths() {
-        assert!(super::USAGE.contains("AgentScreen diagnostics [--json]"));
-        assert!(super::USAGE.contains("get_diagnostics"));
-        assert!(super::USAGE.contains("AgentScreen --version"));
-        let help =
-            agent_screen_mcp::diagnostics::cli(&["--help".into()], env!("CARGO_PKG_VERSION"))
-                .unwrap();
-        assert!(help.contains("REPORTING_BUGS.md"));
-    }
-
-    #[test]
-    fn an_argument_that_isnt_utf8_reaches_the_cli() {
-        use std::os::unix::ffi::OsStringExt;
-        let bad = std::ffi::OsString::from_vec(vec![b'c', 0xff]);
-        let args = super::lossy_args(
-            [
-                "AgentScreen".into(),
-                "mcp".into(),
-                "install".into(),
-                "--client".into(),
-                bad,
-            ]
-            .into_iter(),
-        );
-        assert_eq!(args[4], "c\u{fffd}");
-        let env = agent_screen_mcp::install::Env::for_home(std::env::temp_dir().join("as-none"));
-        let out = agent_screen_mcp::install::cli::run(
-            &args[2],
-            &args[3..],
-            std::path::Path::new("/x"),
-            &env,
-        )
-        .unwrap();
-        assert_eq!(out.code, 2);
-        assert!(
-            out.text
-                .contains("unknown client c\u{fffd}; the clients are claude-code")
-        );
-    }
-
-    #[test]
-    fn help_lists_the_mcp_commands() {
-        assert!(super::USAGE.contains(agent_screen_mcp::install::cli::USAGE));
-        assert!(super::USAGE.contains("AgentScreen permissions reset [--yes]"));
-    }
-
-    #[test]
-    fn permissions_takes_only_reset() {
-        assert_eq!(super::permissions_cli(&[]), 2);
-        assert_eq!(super::permissions_cli(&["wipe".into()]), 2);
-        assert_eq!(
-            super::permissions_cli(&["reset".into(), "--force".into()]),
-            2
-        );
     }
 }

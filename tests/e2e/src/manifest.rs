@@ -21,6 +21,7 @@ mod labels {
         EnumString,
         IntoStaticStr,
         VariantArray,
+        clap::ValueEnum,
     )]
     #[strum(serialize_all = "kebab-case")]
     pub enum Area {
@@ -97,7 +98,7 @@ mod labels {
     }
 
     /// When `suite` runs a script.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, IntoStaticStr)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, IntoStaticStr, clap::ValueEnum)]
     #[strum(serialize_all = "kebab-case")]
     pub enum Tier {
         /// The small set that gives fast confidence across every area.
@@ -106,6 +107,7 @@ mod labels {
         Full,
         /// Never run by `suite`: a tool, a measurement or recorder with no
         /// checks, or a script with needs of its own, which `note` names.
+        #[value(skip)]
         Manual,
     }
 

@@ -318,22 +318,13 @@ fn instance_label(instance: Option<&str>) -> &'static str {
     }
 }
 
-pub const CLI_USAGE: &str = "Usage: AgentScreen diagnostics [--json]\n\nReport this CLI and the responding app without starting it.\nFor the failing MCP process, collect get_diagnostics in that session.\nOlder builds: AgentScreen --version. See docs/REPORTING_BUGS.md.\n";
-
-/// The app and development binary use this same CLI path. Help and invalid
-/// arguments return before constructing a runtime or opening an endpoint.
-pub fn cli(args: &[String], package_version: &str) -> anyhow::Result<String> {
-    if args == ["--help"] || args == ["-h"] {
-        return Ok(CLI_USAGE.into());
-    }
-    if !args.is_empty() && args != ["--json"] {
-        anyhow::bail!("{CLI_USAGE}");
-    }
+/// Collect and format diagnostics for the CLI and status card without starting the app.
+pub fn run_cli(as_json: bool, package_version: &str) -> anyhow::Result<String> {
     let report = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(collect(Collector::Cli, package_version));
-    if args == ["--json"] {
+    if as_json {
         return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
     }
     let app = report
@@ -357,7 +348,7 @@ pub fn cli(args: &[String], package_version: &str) -> anyhow::Result<String> {
 
 pub fn version(package_version: &str) -> String {
     format!(
-        "Agent Screen {}. For bug reports use diagnostics --json or MCP get_diagnostics.",
+        "{}. For bug reports use diagnostics --json or MCP get_diagnostics.",
         identity_summary(&build_identity(package_version))
     )
 }

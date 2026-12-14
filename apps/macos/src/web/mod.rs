@@ -88,8 +88,8 @@ fn owns_state_file(contents: &str, pid: u32) -> bool {
 fn write_state_file(port: u16) -> std::io::Result<()> {
     let path = agent_screen_mcp::endpoint::web_state_path();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).ok();
+        fs_err::create_dir_all(parent)?;
+        fs_err::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).ok();
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let body = serde_json::to_string(&WebStateFile {
@@ -97,9 +97,9 @@ fn write_state_file(port: u16) -> std::io::Result<()> {
         pid: std::process::id(),
     })
     .map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, body)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).ok();
-    std::fs::rename(&tmp, &path)?;
+    fs_err::write(&tmp, body)?;
+    fs_err::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).ok();
+    fs_err::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -116,11 +116,11 @@ pub(crate) fn restore_state() {
 /// Remove this process's web preview state file on shutdown or panic.
 pub(crate) fn delete_state() {
     let path = agent_screen_mcp::endpoint::web_state_path();
-    let Ok(contents) = std::fs::read_to_string(&path) else {
+    let Ok(contents) = fs_err::read_to_string(&path) else {
         return;
     };
     if owns_state_file(&contents, std::process::id()) {
-        std::fs::remove_file(path).ok();
+        fs_err::remove_file(path).ok();
     }
 }
 
