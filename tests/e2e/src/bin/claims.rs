@@ -52,7 +52,7 @@ fn claim_path(pid: u32) -> std::path::PathBuf {
 
 /// The claimed display and window ids.
 fn claims(pid: u32) -> (Vec<u64>, Vec<u64>) {
-    let text = std::fs::read_to_string(claim_path(pid)).unwrap_or_default();
+    let text = fs_err::read_to_string(claim_path(pid)).unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or_default();
     let ids = |key: &str| {
         value[key]

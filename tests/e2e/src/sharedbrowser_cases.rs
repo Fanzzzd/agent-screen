@@ -9,7 +9,7 @@ pub const KEY: &str = "sharedbrowser";
 
 /// The harness's log since `from` lines in.
 pub fn lines(log: &std::path::Path, from: usize) -> Vec<String> {
-    std::fs::read_to_string(log)
+    fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .skip(from)

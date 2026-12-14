@@ -20,7 +20,7 @@ impl Fixture {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&dir).expect("create the fixture home directory");
+        fs_err::create_dir(&dir).expect("create the fixture home directory");
         Self(dir)
     }
 
@@ -38,7 +38,7 @@ impl Fixture {
         let base = self.0.join("Library/Application Support/Agent Screen");
         #[cfg(not(target_os = "macos"))]
         let base = self.0.join("agent-screen");
-        std::fs::create_dir_all(&base).expect("create the app socket directory");
+        fs_err::create_dir_all(&base).expect("create the app socket directory");
         tokio::net::UnixListener::bind(base.join("control-diagnostics-test.sock"))
             .expect("bind the fake app socket")
     }
@@ -46,7 +46,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).ok();
+        fs_err::remove_dir_all(&self.0).ok();
     }
 }
 
@@ -155,7 +155,7 @@ async fn absent_app_is_reported_without_launching_or_creating_endpoint_directori
     let report = cli(fixture.command()).await;
     assert_eq!(report["app"]["status"], "unavailable");
     assert_eq!(report["comparison"], "unknown");
-    assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 0);
+    assert_eq!(fs_err::read_dir(&fixture.0).unwrap().count(), 0);
     for args in [
         ["diagnostics", "--help"].as_slice(),
         ["--version"].as_slice(),
@@ -186,7 +186,7 @@ async fn absent_app_is_reported_without_launching_or_creating_endpoint_directori
             .status
             .success()
     );
-    assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 0);
+    assert_eq!(fs_err::read_dir(&fixture.0).unwrap().count(), 0);
 }
 
 #[tokio::test]

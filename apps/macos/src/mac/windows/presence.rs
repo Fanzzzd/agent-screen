@@ -3,46 +3,65 @@ use crate::mac::cg;
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::presence::{ClosedMarks, Presence};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::LazyLock;
 
-/// Active window-to-display ownership snapshot bound directly to
-/// `Core::displays` (`Displays::bind_recorded_owners`, L3), so every
-/// `windows::on_display`, `counts`, dismissal, spare, and input-routing check
-/// resolves ownership with one rule (`effective_agent_display`, ADR 0018).
-static RECORDED_OWNERS: LazyLock<Arc<RwLock<BTreeMap<u32, DisplayId>>>> =
-    LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
+#[expect(
+    clippy::disallowed_types,
+    reason = "crates/model stays dependency-free and binds Arc<std::sync::RwLock<_>> sinks"
+)]
+mod model_sinks {
+    use crate::model::DisplayId;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, LazyLock, RwLock};
 
-static SPACE_ELIGIBLE: LazyLock<Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>>> =
-    LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
+    /// Active window-to-display ownership snapshot bound directly to
+    /// `Core::displays` (`Displays::bind_recorded_owners`, L3), so every
+    /// `windows::on_display`, `counts`, dismissal, spare, and input-routing check
+    /// resolves ownership with one rule (`effective_agent_display`, ADR 0018).
+    pub(super) static RECORDED_OWNERS: LazyLock<Arc<RwLock<BTreeMap<u32, DisplayId>>>> =
+        LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
 
-static RECORDED_SERIALS: LazyLock<Arc<RwLock<agent_screen_model::model::RecordSerialsMap>>> =
-    LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
+    pub(super) static SPACE_ELIGIBLE: LazyLock<
+        Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>>,
+    > = LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
 
-/// Live Agent Displays no Agent Session holds (`Displays::unheld_ids`), bound
-/// to `Core::displays`, for a give-back off the main thread.
-static UNHELD: LazyLock<Arc<RwLock<Vec<DisplayId>>>> =
-    LazyLock::new(|| Arc::new(RwLock::new(Vec::new())));
+    pub(super) static RECORDED_SERIALS: LazyLock<
+        Arc<RwLock<agent_screen_model::model::RecordSerialsMap>>,
+    > = LazyLock::new(|| Arc::new(RwLock::new(BTreeMap::new())));
 
-pub(crate) fn unheld_handle() -> Arc<RwLock<Vec<DisplayId>>> {
-    UNHELD.clone()
+    /// Live Agent Displays no Agent Session holds (`Displays::unheld_ids`), bound
+    /// to `Core::displays`, for a give-back off the main thread.
+    pub(super) static UNHELD: LazyLock<Arc<RwLock<Vec<DisplayId>>>> =
+        LazyLock::new(|| Arc::new(RwLock::new(Vec::new())));
+
+    pub(crate) fn unheld_handle() -> Arc<RwLock<Vec<DisplayId>>> {
+        UNHELD.clone()
+    }
+
+    pub(crate) fn recorded_owners_handle() -> Arc<RwLock<BTreeMap<u32, DisplayId>>> {
+        RECORDED_OWNERS.clone()
+    }
+
+    pub(crate) fn space_eligible_handle() -> Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>>
+    {
+        SPACE_ELIGIBLE.clone()
+    }
+
+    pub(crate) fn record_serials_handle() -> Arc<RwLock<agent_screen_model::model::RecordSerialsMap>>
+    {
+        RECORDED_SERIALS.clone()
+    }
 }
+
+use model_sinks::{RECORDED_OWNERS, RECORDED_SERIALS, SPACE_ELIGIBLE, UNHELD};
+pub(crate) use model_sinks::{
+    record_serials_handle, recorded_owners_handle, space_eligible_handle, unheld_handle,
+};
 
 /// Whether display `id` is a live Agent Display no Agent Session holds,
 /// such as one the user made with Peek's +.
 pub(crate) fn is_unheld_display(id: DisplayId) -> bool {
     UNHELD.read().is_ok_and(|g| g.contains(&id))
-}
-
-pub(crate) fn recorded_owners_handle() -> Arc<RwLock<BTreeMap<u32, DisplayId>>> {
-    RECORDED_OWNERS.clone()
-}
-
-pub(crate) fn space_eligible_handle() -> Arc<RwLock<agent_screen_model::model::SpaceEligibleMap>> {
-    SPACE_ELIGIBLE.clone()
-}
-
-pub(crate) fn record_serials_handle() -> Arc<RwLock<agent_screen_model::model::RecordSerialsMap>> {
-    RECORDED_SERIALS.clone()
 }
 
 /// Whether `(display, window_id)` still holds an active (not returned, not

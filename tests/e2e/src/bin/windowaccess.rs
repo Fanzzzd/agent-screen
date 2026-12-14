@@ -198,7 +198,7 @@ fn claimed(window: u64) -> bool {
     let file = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(
         "Library/Application Support/AeroSpace/claims/{pid}.json"
     ));
-    std::fs::read_to_string(file)
+    fs_err::read_to_string(file)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .is_some_and(|v| ids(&v["windows"]).contains(&window))

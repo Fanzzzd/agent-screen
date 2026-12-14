@@ -325,7 +325,7 @@ impl ArmedLead {
 #[expect(clippy::float_cmp, reason = "exact float equality in glow scale tests")]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     #[test]
     fn coverage_needs_every_expected_display_visible() {
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn armed_lead_waits_full_duration_from_visible_armed_glow() {
         let lead = Duration::from_millis(400);
-        let t0 = Instant::now();
+        let t0 = crate::test_instant();
         let mut tracker = ArmedLead::default();
 
         assert_eq!(tracker.remaining(t0, lead), Some(lead));
@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn armed_lead_restarts_on_rebuild_or_newly_appeared_screen() {
         let lead = Duration::from_millis(400);
-        let t0 = Instant::now();
+        let t0 = crate::test_instant();
         let mut tracker = ArmedLead::default();
 
         tracker.sync(Glow::Armed, true, true, t0);
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn armed_lead_does_not_count_intervening_live_time() {
         let lead = Duration::from_millis(400);
-        let t0 = Instant::now();
+        let t0 = crate::test_instant();
         let mut tracker = ArmedLead::default();
 
         tracker.sync(Glow::Armed, true, true, t0);
@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn armed_lead_skips_re_wait_for_second_loan_unless_uncovered_or_reset() {
         let lead = Duration::from_millis(400);
-        let t0 = Instant::now();
+        let t0 = crate::test_instant();
         let mut tracker = ArmedLead::default();
 
         tracker.sync(Glow::Armed, true, true, t0);

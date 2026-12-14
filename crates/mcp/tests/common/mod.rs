@@ -19,8 +19,8 @@ pub(crate) struct Fixture(pub PathBuf);
 impl Fixture {
     pub(crate) fn new(name: &str) -> Self {
         let path = PathBuf::from("/tmp").join(format!("as-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&path).ok();
-        std::fs::create_dir(&path).expect("create the fixture home directory");
+        fs_err::remove_dir_all(&path).ok();
+        fs_err::create_dir(&path).expect("create the fixture home directory");
         Self(path)
     }
 
@@ -34,7 +34,7 @@ impl Fixture {
         let base = self.0.join("Library/Application Support/Agent Screen");
         #[cfg(not(target_os = "macos"))]
         let base = self.0.join("agent-screen");
-        std::fs::create_dir_all(&base).expect("create the app socket directory");
+        fs_err::create_dir_all(&base).expect("create the app socket directory");
         base.join(format!("control-{instance}.sock"))
     }
 
@@ -52,7 +52,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).ok();
+        fs_err::remove_dir_all(&self.0).ok();
     }
 }
 

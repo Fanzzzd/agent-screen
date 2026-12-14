@@ -59,8 +59,8 @@ fn test(fixture: &std::path::Path) -> Result<()> {
     let id = display["displayId"].as_u64().context("display id")?;
     let marker = out().join("menuchoice-setter");
     let pane_state = out().join("menuchoice-pane-state");
-    std::fs::remove_file(&marker).ok();
-    std::fs::remove_file(&pane_state).ok();
+    fs_err::remove_file(&marker).ok();
+    fs_err::remove_file(&pane_state).ok();
     let result = (|| -> Result<()> {
         let launch = c.call(
             "launchApp",
@@ -344,7 +344,7 @@ for w in list {{
         .ok();
         let mut pane_shown = String::new();
         for _ in 0..20 {
-            pane_shown = std::fs::read_to_string(&pane_state).unwrap_or_default();
+            pane_shown = fs_err::read_to_string(&pane_state).unwrap_or_default();
             if pane_shown.contains("paneMenu=1") {
                 break;
             }
@@ -362,7 +362,7 @@ for w in list {{
             )
             .ok();
             for _ in 0..20 {
-                pane_shown = std::fs::read_to_string(&pane_state).unwrap_or_default();
+                pane_shown = fs_err::read_to_string(&pane_state).unwrap_or_default();
                 if pane_shown.contains("pane=Manually") && pane_shown.contains("paneMenu=0") {
                     break;
                 }

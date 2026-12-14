@@ -126,7 +126,7 @@ pub fn bundle_debug() -> Result<()> {
 fn spawn_debug(env: &[(&str, &str)]) -> Result<()> {
     let (stdout, stderr): (Stdio, Stdio) = match std::env::var("E2E_LOG") {
         Ok(file) => {
-            let log = std::fs::File::create(file)?;
+            let log = fs_err::File::create(file)?.into_file();
             (log.try_clone()?.into(), log.into())
         }
         Err(_) => (Stdio::null(), Stdio::null()),
@@ -207,7 +207,7 @@ fn started_with(env: &[(String, String)]) -> bool {
     let Some(pid) = debug_pid() else {
         return false;
     };
-    std::fs::read_to_string(env_marker()).is_ok_and(|note| note == env_note(pid, env))
+    fs_err::read_to_string(env_marker()).is_ok_and(|note| note == env_note(pid, env))
 }
 
 /// The debug app as a second instance beside the user's Agent Screen, which
@@ -238,20 +238,20 @@ pub fn start_test_app(env: &[(&str, &str)]) -> Result<()> {
         if current_instance() && started_with(&all) {
             return Ok(());
         }
-        std::fs::remove_file(env_marker()).ok();
+        fs_err::remove_file(env_marker()).ok();
         stop_test_app();
         if listening() {
             bail!("the running test app didn't quit, so the script's build and env can't apply");
         }
     }
-    std::fs::remove_file(env_marker()).ok();
+    fs_err::remove_file(env_marker()).ok();
     let envs: Vec<(&str, &str)> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     spawn_debug(&envs)?;
     if !wait_listening() {
         bail!("the test app didn't start");
     }
     let pid = debug_pid().context("find the test app's pid")?;
-    std::fs::write(env_marker(), env_note(pid, &all)).context("note the test app's env")?;
+    fs_err::write(env_marker(), env_note(pid, &all)).context("note the test app's env")?;
     Ok(())
 }
 

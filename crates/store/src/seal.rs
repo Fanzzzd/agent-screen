@@ -109,7 +109,7 @@ impl KeyState {
     pub fn fresh() -> Option<Self> {
         use std::io::Read;
         let mut key = [0u8; 32];
-        std::fs::File::open("/dev/urandom")
+        fs_err::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut key))
             .ok()?;
         if key == [0u8; 32] {
@@ -348,7 +348,7 @@ impl FileSealer {
     /// is none, and write it back when `job` says so. None when the file
     /// can't be read, made or written.
     fn with<T>(&self, job: impl FnOnce(&mut KeyState) -> (T, bool)) -> Option<T> {
-        use std::os::unix::fs::OpenOptionsExt;
+        use fs_err::os::unix::fs::OpenOptionsExt;
         let dir = self.path.parent()?;
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -360,16 +360,17 @@ impl FileSealer {
         }
         let mut lock_name = self.path.file_name()?.to_os_string();
         lock_name.push(".lock");
-        let lock = std::fs::OpenOptions::new()
+        let lock = fs_err::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .open(self.path.with_file_name(lock_name))
-            .ok()?;
+            .ok()?
+            .into_file();
         lock.lock().ok()?;
-        let (mut state, made) = match std::fs::read(&self.path) {
+        let (mut state, made) = match fs_err::read(&self.path) {
             Ok(text) => {
                 if let Some(state) = KeyState::from_json(&text) {
                     (state, false)
@@ -396,8 +397,8 @@ impl FileSealer {
 
     /// A new temp file beside the key, made here with mode 0600: never one
     /// that was already there, whose mode another process chose.
-    fn temp(&self) -> Option<(PathBuf, std::fs::File)> {
-        use std::os::unix::fs::OpenOptionsExt;
+    fn temp(&self) -> Option<(PathBuf, fs_err::File)> {
+        use fs_err::os::unix::fs::OpenOptionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         for _ in 0..8 {
@@ -408,7 +409,7 @@ impl FileSealer {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             let temp = PathBuf::from(temp);
-            match std::fs::OpenOptions::new()
+            match fs_err::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
@@ -434,14 +435,13 @@ impl FileSealer {
         let written = file
             .write_all(state.to_json().as_bytes())
             .and_then(|()| file.sync_all())
-            .and_then(|()| std::fs::rename(&temp, &self.path))
+            .and_then(|()| fs_err::rename(&temp, &self.path))
             .and_then(|()| {
-                std::fs::File::open(self.path.parent().unwrap_or_else(|| Path::new(".")))?
-                    .sync_all()
+                fs_err::File::open(self.path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
             });
         if let Err(e) = written {
             log::warn!("seal: write {}: {e}", self.path.display());
-            if let Err(e) = std::fs::remove_file(&temp) {
+            if let Err(e) = fs_err::remove_file(&temp) {
                 log::warn!("seal: remove {}: {e}", temp.display());
             }
             return false;

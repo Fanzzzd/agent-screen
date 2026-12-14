@@ -45,7 +45,7 @@ fn find(tree: &str, pattern: &str) -> Result<(i64, (f64, f64))> {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("signupcontrols-profile");
-    std::fs::remove_dir_all(&profile).ok();
+    fs_err::remove_dir_all(&profile).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Signup", "width": 1100, "height": 700 }),

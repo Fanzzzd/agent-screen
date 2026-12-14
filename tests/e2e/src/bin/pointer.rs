@@ -37,7 +37,7 @@ fn record(control: &Control) -> Result<()> {
     let frame: Rect = serde_json::from_value(viewer["frame"].clone())?;
 
     let movie = out().join("pointer.mov");
-    std::fs::remove_file(&movie).ok();
+    fs_err::remove_file(&movie).ok();
     let region = frame.map(|v| v.round().to_string()).join(",");
     let mut recorder = Command::new("/usr/sbin/screencapture")
         .args(["-v", "-x", "-V", "9", "-R", &region])
@@ -83,8 +83,8 @@ fn record(control: &Control) -> Result<()> {
         bail!("screencapture recorded nothing");
     }
     let frames = out().join("pointer");
-    std::fs::remove_dir_all(&frames).ok();
-    std::fs::create_dir_all(&frames)?;
+    fs_err::remove_dir_all(&frames).ok();
+    fs_err::create_dir_all(&frames)?;
     let ffmpeg = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(&movie)

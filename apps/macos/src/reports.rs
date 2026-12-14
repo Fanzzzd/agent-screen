@@ -64,7 +64,7 @@ pub(crate) fn open(url: &str) {
         cfg!(debug_assertions) && agent_screen_mcp::endpoint::instance().as_deref() == Some("e2e");
     if let Some(file) = std::env::var_os("AGENTSCREEN_REPORT_OPENS").filter(|_| test) {
         use std::io::Write;
-        let written = std::fs::OpenOptions::new()
+        let written = fs_err::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&file)

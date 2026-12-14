@@ -35,7 +35,7 @@ fn main() -> ExitCode {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("scrolljump-profile");
-    std::fs::remove_dir_all(&profile).ok();
+    fs_err::remove_dir_all(&profile).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Scroll", "width": 1100, "height": 700 }),

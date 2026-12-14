@@ -51,7 +51,7 @@ fn claimed() -> Vec<u64> {
     let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(
         "Library/Application Support/AeroSpace/claims/{pid}.json"
     ));
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = fs_err::read_to_string(path).unwrap_or_default();
     let value: Value = serde_json::from_str(&text).unwrap_or_default();
     value["windows"]
         .as_array()

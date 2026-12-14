@@ -25,7 +25,7 @@ fn target(path: &Path) -> Result<PathBuf, String> {
             Err(format!("{} isn't a file", path.display()))
         };
     }
-    match std::fs::canonicalize(path) {
+    match fs_err::canonicalize(path) {
         Ok(real) if real.is_file() => Ok(real),
         Ok(real) => Err(format!(
             "{} links to {}, which isn't a file; left alone",
@@ -103,9 +103,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let real = dir.join("dotfiles/settings.json");
-        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
-        std::fs::write(&real, "{}").unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        fs_err::create_dir_all(real.parent().unwrap()).unwrap();
+        fs_err::write(&real, "{}").unwrap();
+        fs_err::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
         let link = dir.join("settings.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_eq!(write(&link, Some("{}"), "{\"a\": 1}"), Ok(Written::Done));
@@ -113,12 +113,12 @@ mod tests {
             link.symlink_metadata().unwrap().file_type().is_symlink(),
             "the link stays"
         );
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{\"a\": 1}");
+        assert_eq!(fs_err::read_to_string(&real).unwrap(), "{\"a\": 1}");
         assert_eq!(
-            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            fs_err::metadata(&real).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        let leftovers = std::fs::read_dir(real.parent().unwrap()).unwrap().count();
+        let leftovers = fs_err::read_dir(real.parent().unwrap()).unwrap().count();
         assert_eq!(leftovers, 1, "no temporary file stays");
     }
 
@@ -140,16 +140,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let path = dir.join("c.json");
-        std::fs::write(&path, "theirs").unwrap();
+        fs_err::write(&path, "theirs").unwrap();
         assert_eq!(write(&path, Some("mine"), "new"), Ok(Written::Changed));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "theirs");
         let new = dir.join("sub/new.json");
         assert_eq!(write(&new, None, "x"), Ok(Written::Done));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                std::fs::metadata(&new).unwrap().permissions().mode() & 0o777,
+                fs_err::metadata(&new).unwrap().permissions().mode() & 0o777,
                 0o600
             );
         }

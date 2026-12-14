@@ -121,7 +121,7 @@ fn resolve(p: &Path) -> Result<PathBuf> {
     let mut rest = Vec::new();
     let mut cur = absolute.as_path();
     loop {
-        if let Ok(real) = std::fs::canonicalize(cur) {
+        if let Ok(real) = fs_err::canonicalize(cur) {
             let mut out = real;
             for part in rest.iter().rev() {
                 out.push(part);
@@ -179,7 +179,7 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
         .unwrap_or_default();
     let after: BTreeSet<String> = head.files.keys().cloned().collect();
     let diff_dir = args.out.join("diff");
-    std::fs::create_dir_all(&diff_dir)?;
+    fs_err::create_dir_all(&diff_dir)?;
     let mut rows = Vec::new();
     for file in before.union(&after) {
         let row = |status, changed_pixels, total_pixels, diff| Row {
@@ -197,7 +197,7 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
                 let status = visual::status(delta.changed, visual::threshold_of(file));
                 let diff = (status == Status::Changed)
                     .then(|| -> Result<String> {
-                        std::fs::write(diff_dir.join(file), delta.highlight.encode()?)?;
+                        fs_err::write(diff_dir.join(file), delta.highlight.encode()?)?;
                         Ok(format!("diff/{file}"))
                     })
                     .transpose()?;
@@ -212,16 +212,16 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
         });
     }
     let absolute = |p: &Path| {
-        std::fs::canonicalize(p)
+        fs_err::canonicalize(p)
             .unwrap_or_else(|_| p.to_path_buf())
             .to_string_lossy()
             .into_owned()
     };
-    std::fs::write(
+    fs_err::write(
         args.out.join("report.md"),
         visual::report_markdown(&rows, &absolute(&args.base), &absolute(&args.head)),
     )?;
-    std::fs::write(
+    fs_err::write(
         args.out.join("report.json"),
         serde_json::to_string_pretty(&json!({
             "base": absolute(&args.base),
@@ -239,8 +239,8 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
     );
     for kind in ["before", "after"] {
         let dir = args.out.join(kind);
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir)?;
+        fs_err::remove_dir_all(&dir).ok();
+        fs_err::create_dir_all(&dir)?;
     }
     for path in &section.attachments {
         let (kind, file) = path.split_once('/').context("attachment path")?;
@@ -249,16 +249,16 @@ fn compare(args: &Args) -> Result<Vec<Row>> {
         } else {
             &args.head
         };
-        std::fs::copy(from.join(file), args.out.join(path))
+        fs_err::copy(from.join(file), args.out.join(path))
             .with_context(|| format!("copy {file} into {}", args.out.join(kind).display()))?;
     }
-    std::fs::write(args.out.join("pr-section.md"), &section.markdown)?;
+    fs_err::write(args.out.join("pr-section.md"), &section.markdown)?;
     let mut attachments = String::new();
     for path in &section.attachments {
         use std::fmt::Write as _;
         writeln!(attachments, "./{path}").ok();
     }
-    std::fs::write(args.out.join("attachments.txt"), attachments)?;
+    fs_err::write(args.out.join("attachments.txt"), attachments)?;
     Ok(rows)
 }
 
@@ -269,9 +269,9 @@ mod tests {
     #[test]
     fn inputs_overlapping_the_output_are_refused() {
         let root = std::env::temp_dir().join(format!("shotdiff-overlap-{}", std::process::id()));
-        std::fs::remove_dir_all(&root).ok();
+        fs_err::remove_dir_all(&root).ok();
         for dir in ["base", "head", "out/before"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
+            fs_err::create_dir_all(root.join(dir)).unwrap();
         }
         let (base, head, out) = (root.join("base"), root.join("head"), root.join("out"));
         check_no_overlap(&base, &head, &out).unwrap();
@@ -289,6 +289,6 @@ mod tests {
             let e = check_no_overlap(&b, &h, &o).unwrap_err().to_string();
             assert!(e.contains("overlaps"), "{e}");
         }
-        std::fs::remove_dir_all(&root).ok();
+        fs_err::remove_dir_all(&root).ok();
     }
 }

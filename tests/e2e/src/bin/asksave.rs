@@ -30,9 +30,9 @@ fn main() -> ExitCode {
 fn ask_app() -> Result<PathBuf> {
     let app = out().join("AskSave.app");
     let macos = app.join("Contents/MacOS");
-    std::fs::create_dir_all(&macos)?;
-    std::fs::copy(tool("asksave")?, macos.join("AskSave"))?;
-    std::fs::write(
+    fs_err::create_dir_all(&macos)?;
+    fs_err::copy(tool("asksave")?, macos.join("AskSave"))?;
+    fs_err::write(
         app.join("Contents/Info.plist"),
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -62,7 +62,7 @@ fn log_path() -> PathBuf {
 /// Whether the display log says display `id` went, as a spare or for good,
 /// in its lines past `from`.
 fn display_gone(id: u64, from: usize) -> bool {
-    let log = std::fs::read(log_path()).unwrap_or_default();
+    let log = fs_err::read(log_path()).unwrap_or_default();
     let tail = String::from_utf8_lossy(&log[from.min(log.len())..]).to_string();
     tail.contains(&format!("kept display={id} "))
         || tail.contains(&format!("released display={id} "))
@@ -73,7 +73,7 @@ fn test(app: &Path, answer: &str) -> Result<()> {
     let control = Control::connect()?;
     let key = format!("asksave-{}", answer.len());
     let said = out().join("asksave.txt");
-    std::fs::remove_file(&said).ok();
+    fs_err::remove_file(&said).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": key, "title": "AskSave", "width": 1200, "height": 760 }),
@@ -86,7 +86,7 @@ fn test(app: &Path, answer: &str) -> Result<()> {
     )?;
     sleep_ms(1000);
     let pid = pid_of(&our_binary("AskSave").to_string_lossy()).context("AskSave running")?;
-    let from = std::fs::metadata(log_path())
+    let from = fs_err::metadata(log_path())
         .ok()
         .and_then(|m| usize::try_from(m.len()).ok())
         .unwrap_or(0);
@@ -96,7 +96,7 @@ fn test(app: &Path, answer: &str) -> Result<()> {
         json!({ "surface": "dismiss-confirm", "displayId": id }),
     )?;
     sleep_ms(3000);
-    let asked = std::fs::read_to_string(&said).unwrap_or_default();
+    let asked = fs_err::read_to_string(&said).unwrap_or_default();
     let area: Vec<f64> = probe(&["bounds", &id.to_string()])?
         .split_whitespace()
         .filter_map(|n| n.parse().ok())
@@ -130,7 +130,7 @@ fn test(app: &Path, answer: &str) -> Result<()> {
     );
     sleep_ms(4000);
     let gone = display_gone(id, from);
-    let after = std::fs::read_to_string(&said).unwrap_or_default();
+    let after = fs_err::read_to_string(&said).unwrap_or_default();
     if answer == "Cancel" {
         check(
             "after Cancel, the window and the display stay",

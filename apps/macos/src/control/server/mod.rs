@@ -126,8 +126,8 @@ pub(crate) enum Event {
 pub(crate) fn socket_path() -> PathBuf {
     let path = agent_screen_mcp::endpoint::socket_path();
     if let Some(base) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(base)
-            .and_then(|()| std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)))
+        && let Err(e) = fs_err::create_dir_all(base)
+            .and_then(|()| fs_err::set_permissions(base, std::fs::Permissions::from_mode(0o700)))
     {
         log::warn!("control: couldn't prepare {}: {e}", base.display());
     }
@@ -281,9 +281,9 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
         anyhow::bail!("another Agent Screen is listening on {}", path.display());
     }
     // A stale socket file may or may not exist; `bind` reports a real problem.
-    std::fs::remove_file(&path).ok();
+    fs_err::remove_file(&path).ok();
     let std_listener = std::os::unix::net::UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    fs_err::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     std_listener.set_nonblocking(true)?;
     let (events, rx) = mpsc::unbounded();
     let ledger = Arc::new(Ledger::persistent(crate::state::store()));

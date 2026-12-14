@@ -38,17 +38,17 @@ fn write(claims: &Claims) -> std::io::Result<()> {
 
 fn write_at(claims: &Claims, path: &std::path::Path) -> std::io::Result<()> {
     if claims.is_empty() {
-        return match std::fs::remove_file(path) {
+        return match fs_err::remove_file(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => result,
         };
     }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs_err::create_dir_all(parent)?;
     }
     let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, claims.to_json())?;
-    std::fs::rename(&temporary, path)
+    fs_err::write(&temporary, claims.to_json())?;
+    fs_err::rename(&temporary, path)
 }
 
 pub(crate) fn add_display(display: u32) {
@@ -173,7 +173,7 @@ pub(crate) fn touch() {
 
 /// On quit: AeroSpace lays out what is left as the user's.
 pub(crate) fn delete() {
-    if let Err(error) = std::fs::remove_file(path())
+    if let Err(error) = fs_err::remove_file(path())
         && error.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!("claims: removing the claim file failed: {error}");
@@ -187,7 +187,7 @@ pub(crate) fn sweep_dead() {
     let Some(dir) = own.parent() else {
         return;
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = fs_err::read_dir(dir) else {
         return;
     };
     let names: Vec<String> = entries
@@ -198,7 +198,7 @@ pub(crate) fn sweep_dead() {
         agent_screen_mcp::process::identity(i64::from(pid)).map(|i| i.executable)
     });
     for name in stale {
-        if std::fs::remove_file(dir.join(&name)).is_ok() {
+        if fs_err::remove_file(dir.join(&name)).is_ok() {
             log::info!("claims: removed {name}, left by an Agent Screen that is gone");
         }
     }
@@ -227,12 +227,12 @@ mod publication_tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir(&root).unwrap();
+        fs_err::create_dir(&root).unwrap();
         let path = root.join("claims.json");
         let mut state = Publication::new();
         // A directory at the temporary-file path makes the canonical write
         // fail without changing any user path or permission.
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        fs_err::create_dir(path.with_extension("json.tmp")).unwrap();
         assert!(
             state
                 .publish(false, |c| c.add_display(3), |c| write_at(c, &path))
@@ -241,32 +241,32 @@ mod publication_tests {
         assert!(state.desired().has_display(3));
         assert!(!state.published().has_display(3));
         assert!(!path.exists());
-        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        fs_err::remove_dir(path.with_extension("json.tmp")).unwrap();
         state
             .publish(false, |c| c.claim(7, 3), |c| write_at(c, &path))
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            fs_err::read_to_string(&path).unwrap(),
             r#"{"version":1,"displays":[3],"windows":[7]}"#
         );
         assert_eq!(state.desired(), state.published());
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        fs_err::create_dir(path.with_extension("json.tmp")).unwrap();
         let published = state.published().to_json();
         assert!(
             state
                 .publish(false, |c| c.release(7), |c| write_at(c, &path))
                 .is_err()
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), published);
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), published);
         assert_eq!(state.published().to_json(), published);
-        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
+        fs_err::remove_dir(path.with_extension("json.tmp")).unwrap();
         state
             .publish(false, |c| c.release(7), |c| write_at(c, &path))
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            fs_err::read_to_string(&path).unwrap(),
             state.published().to_json()
         );
-        std::fs::remove_dir_all(root).unwrap();
+        fs_err::remove_dir_all(root).unwrap();
     }
 }

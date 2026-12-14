@@ -117,7 +117,7 @@ fn record(
     let id = display["displayId"].as_u64().context("display id")?;
     // A named document, not "Untitled 32", in 16 pt so it reads in the GIF.
     let note = out().join("Launch note.rtf");
-    std::fs::write(
+    fs_err::write(
         &note,
         r"{\rtf1\ansi{\fonttbl\f0\fswiss Helvetica;}\f0\fs32 \par }",
     )?;
@@ -154,7 +154,7 @@ fn record(
         notes.user(&format!("move {} {}", ix + iw * x, iy + ih * y))
     };
 
-    std::fs::remove_file(&movie).ok();
+    fs_err::remove_file(&movie).ok();
     let region = frame.map(|v| v.round().to_string()).join(",");
     // An open stdin, as screencapture's video mode stops on a key typed there.
     *recorder = Some(
@@ -249,7 +249,7 @@ fn record(
     if !movie.exists() {
         bail!("screencapture recorded nothing");
     }
-    std::fs::create_dir_all(&media)?;
+    fs_err::create_dir_all(&media)?;
     let ffmpeg = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-t", &format!("{length:.1}"), "-i"])
         .arg(&movie)

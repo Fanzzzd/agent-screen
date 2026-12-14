@@ -1,4 +1,4 @@
-use super::{Direct, DirectAction, HeldPopup, InputQueue, Plan, wall_now};
+use super::{Direct, DirectAction, HeldPopup, InputQueue, Plan};
 use crate::input_queue::{GrantEnd, Owner, RequestId, Status};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
@@ -325,7 +325,7 @@ impl InputQueue {
         self.walls.retain(|id, _| requests.request(*id).is_some());
         // Every change to the queue ends here, so what the queue noted
         // just now gets the wall clock's time now.
-        let now = wall_now();
+        let now = (self.gate.wall_ms)();
         for r in requests.requests() {
             let walls = self.walls.entry(r.id).or_default();
             let stamp = |wall: &mut Option<u64>, noted: Option<u64>| {

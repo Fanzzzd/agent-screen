@@ -82,7 +82,7 @@ fn seen(title: &str, key: &str) -> String {
 }
 
 fn lines(log: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(log)
+    fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .map(String::from)
@@ -105,7 +105,7 @@ fn new_lines(log: &std::path::Path, before: usize, quiet: u64) -> Vec<String> {
 fn test(electron: &std::path::Path, pid: &mut Option<i64>) -> Result<()> {
     let control = Control::connect()?;
     let log = out().join("menupress.log");
-    std::fs::remove_file(&log).ok();
+    fs_err::remove_file(&log).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Menu press", "width": 1100, "height": 700 }),

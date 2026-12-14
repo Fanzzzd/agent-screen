@@ -82,12 +82,12 @@ fn scroll() -> Result<()> {
         e2e_println!("skip scroll: TextEdit or Calculator is the user's");
         return Ok(());
     }
-    std::fs::create_dir_all(out())?;
+    fs_err::create_dir_all(out())?;
     let text = out().join("long.txt");
     let lines: Vec<String> = (1..=400)
         .map(|i| format!("line {i} of a long document"))
         .collect();
-    std::fs::write(&text, lines.join("\n"))?;
+    fs_err::write(&text, lines.join("\n"))?;
     start_debug_app(&[])?;
     let control = Control::connect()?;
     let result = scroll_on(&control, &text);

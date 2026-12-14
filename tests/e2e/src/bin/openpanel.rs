@@ -133,7 +133,7 @@ fn panel(client: &McpClient, display_id: u64) -> Result<()> {
         let image = computer(json!({ "action": "screenshot" }))?.image();
         let wanted = std::env::var("SNAP").is_ok_and(|v| !v.is_empty());
         if let Some(image) = image.filter(|i| wanted && !i.is_empty()) {
-            std::fs::write(format!("/tmp/op-{name}.png"), image)?;
+            fs_err::write(format!("/tmp/op-{name}.png"), image)?;
         }
         Ok(())
     };

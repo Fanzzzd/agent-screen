@@ -132,15 +132,11 @@ pub(crate) fn lines_about(displays: &[DisplayId], max: usize) -> Vec<String> {
 /// The last `max` bytes of a file, from the first whole line in them.
 fn tail(path: &std::path::Path, max: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = fs_err::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(max);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
-    #[expect(
-        clippy::verbose_file_reads,
-        reason = "seeks to a tail offset before reading the remainder of the log"
-    )]
     file.read_to_end(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Some(match (start > 0, text.split_once('\n')) {
@@ -421,14 +417,14 @@ fn write_lines(path: &std::path::Path, lines: &[String]) -> bool {
         return true;
     }
     if let Some(dir) = path.parent()
-        && std::fs::create_dir_all(dir).is_err()
+        && fs_err::create_dir_all(dir).is_err()
     {
         return false;
     }
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > LIMIT) {
-        std::fs::rename(path, path.with_extension("old")).ok();
+    if fs_err::metadata(path).is_ok_and(|m| m.len() > LIMIT) {
+        fs_err::rename(path, path.with_extension("old")).ok();
     }
-    let Ok(mut file) = std::fs::OpenOptions::new()
+    let Ok(mut file) = fs_err::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
@@ -499,7 +495,7 @@ mod tests {
             writer.append(format!("line {i}\n"));
         }
         assert!(writer.flush());
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = fs_err::read_to_string(&path).unwrap();
         let mut want = String::new();
         for i in 0..500 {
             writeln!(want, "line {i}").ok();
@@ -517,13 +513,13 @@ mod tests {
         // An empty flush must NOT rotate the file before a reader inspects it.
         assert!(writer.flush());
         assert!(
-            std::fs::metadata(path.with_extension("old")).is_err(),
+            fs_err::metadata(path.with_extension("old")).is_err(),
             "empty flush rotated active log"
         );
         writer.append("fresh\n".into());
         assert!(writer.flush());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh\n");
-        let old = std::fs::metadata(path.with_extension("old")).unwrap();
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "fresh\n");
+        let old = fs_err::metadata(path.with_extension("old")).unwrap();
         assert!(old.len() > LIMIT);
     }
 
@@ -545,7 +541,7 @@ mod tests {
         writer.append_critical("panic: keep me\n".into());
         writer.start();
         assert!(writer.flush());
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = fs_err::read_to_string(&path).unwrap();
         assert!(!text.contains("dropped-normal\n"));
         assert!(text.contains("panic: keep me\n"));
         assert!(text.contains("dropped 1 lines"));
@@ -555,17 +551,17 @@ mod tests {
     fn flush_reports_false_when_log_cannot_be_opened() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("unwritable");
-        std::fs::create_dir_all(&dir).unwrap();
+        fs_err::create_dir_all(&dir).unwrap();
         // Passing a directory as the log file makes OpenOptions::open fail.
         let writer = Writer::new(dir.clone());
         writer.append("cannot write\n".into());
         assert!(!writer.flush());
         // Even if the path later becomes writable and a second batch succeeds,
         // flush still reports false because an earlier queued write failed.
-        std::fs::remove_dir_all(&dir).ok();
+        fs_err::remove_dir_all(&dir).ok();
         writer.append("later succeeds\n".into());
         assert!(!writer.flush());
-        assert_eq!(std::fs::read_to_string(&dir).unwrap(), "later succeeds\n");
+        assert_eq!(fs_err::read_to_string(&dir).unwrap(), "later succeeds\n");
     }
 
     #[test]
@@ -615,7 +611,7 @@ mod tests {
             h.join().unwrap();
         }
         writer.flush();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = fs_err::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 800);
         for t in 0..4 {
             let seen: Vec<usize> = text

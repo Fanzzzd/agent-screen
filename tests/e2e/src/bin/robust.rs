@@ -137,7 +137,7 @@ impl Robust {
                 sizes.push(image.len());
                 // Keep a large one to see what got in.
                 if image.len() >= 30_000 {
-                    std::fs::write(format!("/tmp/robust-large-{i}.jpg"), &image)?;
+                    fs_err::write(format!("/tmp/robust-large-{i}.jpg"), &image)?;
                 }
             }
         }
@@ -377,7 +377,7 @@ impl Robust {
 
         // A file opened in the running app: the window showing it is the agent's.
         let file = format!("/tmp/agent-screen robust {}.txt", now_ms());
-        std::fs::write(&file, "robust\n")?;
+        fs_err::write(&file, "robust\n")?;
         let opened = client.tool(
             "launch_app",
             json!({ "display_id": display_id, "app": "TextEdit", "open": file }),
@@ -397,7 +397,7 @@ impl Robust {
         temporary.push(file);
         // The same with a file URL.
         let url_file = format!("/tmp/agent-screen url {}.txt", now_ms());
-        std::fs::write(&url_file, "robust\n")?;
+        fs_err::write(&url_file, "robust\n")?;
         let by_url = client.tool(
             "launch_app",
             json!({

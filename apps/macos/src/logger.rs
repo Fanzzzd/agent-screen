@@ -258,12 +258,13 @@ impl DebugFile {
     fn open(&mut self) -> Option<&mut std::fs::File> {
         if self.file.is_none() {
             if let Some(dir) = self.path.parent() {
-                std::fs::create_dir_all(dir).ok();
+                fs_err::create_dir_all(dir).ok();
             }
-            self.file = std::fs::OpenOptions::new()
+            self.file = fs_err::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&self.path)
+                .map(fs_err::File::into_file)
                 .ok();
         }
         self.file.as_mut()
@@ -285,7 +286,7 @@ impl DebugFile {
     fn names_open_file(&self) -> bool {
         use std::os::unix::fs::MetadataExt;
         let Some(file) = &self.file else { return true };
-        match (file.metadata(), std::fs::metadata(&self.path)) {
+        match (file.metadata(), fs_err::metadata(&self.path)) {
             (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
             _ => false,
         }
@@ -308,7 +309,7 @@ impl DebugFile {
             self.file = None;
         } else if file.metadata().is_ok_and(|m| m.len() > self.limit) {
             self.file = None;
-            std::fs::rename(&self.path, self.path.with_extension("old")).ok();
+            fs_err::rename(&self.path, self.path.with_extension("old")).ok();
         }
     }
 }
@@ -451,7 +452,7 @@ mod logger_tests {
             "agent-screen-logger-{}-debug-file",
             std::process::id()
         ));
-        std::fs::remove_dir_all(&dir).ok();
+        fs_err::remove_dir_all(&dir).ok();
         let path = dir.join("app.log");
         let mut tee = Tee {
             out: Vec::new(),
@@ -463,10 +464,10 @@ mod logger_tests {
         tee.write_all(b"third\n").unwrap();
         tee.flush().unwrap();
         assert_eq!(tee.out, b"first line here\nsecond\nthird\n");
-        let old = std::fs::read_to_string(path.with_extension("old")).unwrap();
+        let old = fs_err::read_to_string(path.with_extension("old")).unwrap();
         assert_eq!(old, "first line here\nsecond\n");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "third\n");
+        fs_err::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -475,7 +476,7 @@ mod logger_tests {
             "agent-screen-logger-{}-deleted-file",
             std::process::id()
         ));
-        std::fs::remove_dir_all(&dir).ok();
+        fs_err::remove_dir_all(&dir).ok();
         let path = dir.join("app.log");
         let mut tee = Tee {
             out: Vec::new(),
@@ -483,11 +484,11 @@ mod logger_tests {
         };
         tee.write_all(b"before\n").unwrap();
         tee.flush().unwrap();
-        std::fs::remove_file(&path).unwrap();
+        fs_err::remove_file(&path).unwrap();
         tee.write_all(b"after\n").unwrap();
         tee.flush().unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "after\n");
+        fs_err::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -496,7 +497,7 @@ mod logger_tests {
             "agent-screen-logger-{}-replaced-file",
             std::process::id()
         ));
-        std::fs::remove_dir_all(&dir).ok();
+        fs_err::remove_dir_all(&dir).ok();
         let path = dir.join("app.log");
         let mut tee = Tee {
             out: Vec::new(),
@@ -505,13 +506,13 @@ mod logger_tests {
         tee.write_all(b"before\n").unwrap();
         tee.flush().unwrap();
         let moved = dir.join("moved.log");
-        std::fs::rename(&path, &moved).unwrap();
-        std::fs::write(&path, b"").unwrap();
+        fs_err::rename(&path, &moved).unwrap();
+        fs_err::write(&path, b"").unwrap();
         tee.write_all(b"after\n").unwrap();
         tee.flush().unwrap();
-        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "before\n");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(fs_err::read_to_string(&moved).unwrap(), "before\n");
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "after\n");
+        fs_err::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -520,15 +521,15 @@ mod logger_tests {
             "agent-screen-logger-{}-direct-file",
             std::process::id()
         ));
-        std::fs::remove_dir_all(&dir).ok();
+        fs_err::remove_dir_all(&dir).ok();
         let path = dir.join("app.log");
         for line in ["first line here\n", "second\n", "third\n"] {
             DebugFile::with_limit(path.clone(), 16).write_once(line.as_bytes());
         }
-        let old = std::fs::read_to_string(path.with_extension("old")).unwrap();
+        let old = fs_err::read_to_string(path.with_extension("old")).unwrap();
         assert_eq!(old, "first line here\nsecond\n");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third\n");
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), "third\n");
+        fs_err::remove_dir_all(&dir).ok();
     }
 
     #[test]

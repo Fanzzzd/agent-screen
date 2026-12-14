@@ -332,7 +332,7 @@ fn login_keychain() -> Result<(CFType, PathBuf), String> {
         dir.join("login.keychain")
     };
     own_entry(&path, false)?;
-    let path = std::fs::canonicalize(&path)
+    let path = fs_err::canonicalize(&path)
         .ok()
         .filter(|real| *real == path)
         .ok_or_else(|| format!("{} is not its own canonical path", path.display()))?;

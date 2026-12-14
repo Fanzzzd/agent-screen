@@ -74,7 +74,7 @@ fn dia_pid() -> Option<i64> {
 }
 
 fn display_log() -> String {
-    std::fs::read_to_string(
+    fs_err::read_to_string(
         std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
             .join("Library/Logs/Agent Screen/displays-e2e.log"),
     )
@@ -225,7 +225,7 @@ fn changes(from: usize) {
 fn app_log() -> String {
     std::env::var("E2E_LOG")
         .ok()
-        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|f| fs_err::read_to_string(f).ok())
         .unwrap_or_default()
 }
 

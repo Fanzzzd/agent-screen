@@ -29,7 +29,7 @@ fn display_log() -> String {
     std::env::var("HOME")
         .ok()
         .and_then(|home| {
-            std::fs::read_to_string(
+            fs_err::read_to_string(
                 std::path::PathBuf::from(home).join("Library/Logs/Agent Screen/displays-e2e.log"),
             )
             .ok()

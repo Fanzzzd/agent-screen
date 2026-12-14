@@ -78,7 +78,7 @@ pub(crate) enum NewPage {
 /// Arc and every Electron or CEF app ship Chromium's resources in a
 /// framework of their own.
 pub(crate) fn is_chromium(bundle: &Path) -> bool {
-    let Ok(frameworks) = std::fs::read_dir(bundle.join("Contents/Frameworks")) else {
+    let Ok(frameworks) = fs_err::read_dir(bundle.join("Contents/Frameworks")) else {
         return false;
     };
     frameworks.flatten().any(|f| {

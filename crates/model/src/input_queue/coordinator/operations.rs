@@ -18,7 +18,7 @@ fn trim_owned(mut text: String) -> String {
 
 impl InputQueue {
     pub fn now(&self) -> u64 {
-        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+        (self.gate.mono_ms)().saturating_sub(self.epoch_ms)
     }
 
     /// Called by display adoption, not by a tool that happens to name a

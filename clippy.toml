@@ -11,8 +11,36 @@ too-many-arguments-threshold = 7
 cognitive-complexity-threshold = 25
 type-complexity-threshold = 250
 
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "Use `parking_lot::Mutex` to avoid lock poisoning and smaller lock overhead." },
+    { path = "std::sync::RwLock", reason = "Use `parking_lot::RwLock` to avoid lock poisoning and writer starvation." },
+]
+
 disallowed-methods = [
     { path = "serde_json::from_reader", reason = "Parsing from a Reader is much slower than reading into a buffer first; use `serde_json::from_slice` or `serde_json::from_str` instead." },
+    { path = "std::fs::canonicalize", reason = "Use `fs_err::canonicalize` so I/O errors include the failing path." },
+    { path = "std::fs::copy", reason = "Use `fs_err::copy` so I/O errors include the failing path." },
+    { path = "std::fs::create_dir", reason = "Use `fs_err::create_dir` so I/O errors include the failing path." },
+    { path = "std::fs::create_dir_all", reason = "Use `fs_err::create_dir_all` so I/O errors include the failing path." },
+    { path = "std::fs::exists", reason = "Use `fs_err::exists` so I/O errors include the failing path." },
+    { path = "std::fs::hard_link", reason = "Use `fs_err::hard_link` so I/O errors include the failing path." },
+    { path = "std::fs::metadata", reason = "Use `fs_err::metadata` so I/O errors include the failing path." },
+    { path = "std::fs::read", reason = "Use `fs_err::read` so I/O errors include the failing path." },
+    { path = "std::fs::read_dir", reason = "Use `fs_err::read_dir` so I/O errors include the failing path." },
+    { path = "std::fs::read_link", reason = "Use `fs_err::read_link` so I/O errors include the failing path." },
+    { path = "std::fs::read_to_string", reason = "Use `fs_err::read_to_string` so I/O errors include the failing path." },
+    { path = "std::fs::remove_dir", reason = "Use `fs_err::remove_dir` so I/O errors include the failing path." },
+    { path = "std::fs::remove_dir_all", reason = "Use `fs_err::remove_dir_all` so I/O errors include the failing path." },
+    { path = "std::fs::remove_file", reason = "Use `fs_err::remove_file` so I/O errors include the failing path." },
+    { path = "std::fs::rename", reason = "Use `fs_err::rename` so I/O errors include the failing path." },
+    { path = "std::fs::set_permissions", reason = "Use `fs_err::set_permissions` so I/O errors include the failing path." },
+    { path = "std::fs::symlink_metadata", reason = "Use `fs_err::symlink_metadata` so I/O errors include the failing path." },
+    { path = "std::fs::write", reason = "Use `fs_err::write` so I/O errors include the failing path." },
+    { path = "std::fs::File::open", reason = "Use `fs_err::File::open` so I/O errors include the failing path." },
+    { path = "std::fs::File::create", reason = "Use `fs_err::File::create` so I/O errors include the failing path." },
+    { path = "std::fs::File::create_new", reason = "Use `fs_err::File::create_new` so I/O errors include the failing path." },
+    { path = "std::fs::File::options", reason = "Use `fs_err::OpenOptions::new` so I/O errors include the failing path." },
+    { path = "std::fs::OpenOptions::new", reason = "Use `fs_err::OpenOptions::new` so I/O errors include the failing path." },
 ]
 
 doc-valid-idents = [

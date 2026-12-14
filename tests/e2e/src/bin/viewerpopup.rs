@@ -76,7 +76,7 @@ fn test() -> Result<()> {
     let app = dropdown_app()?;
     // Every press the fixture takes and why its list closed, for a failure.
     let log = out().join("dropdown.log");
-    std::fs::remove_file(&log).ok();
+    fs_err::remove_file(&log).ok();
     control.call(
         "launchApp",
         json!({
@@ -163,7 +163,7 @@ fn test() -> Result<()> {
     check_give_menu(&control, id, &viewer, image, at)?;
     e2e_println!(
         "the fixture's presses:\n{}",
-        std::fs::read_to_string(&log).unwrap_or_default()
+        fs_err::read_to_string(&log).unwrap_or_default()
     );
     control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))?;
     Ok(())

@@ -348,12 +348,14 @@ fn a_finished_request_reports_when_it_was_asked_allowed_started_and_ended() {
     let (mut input, owner) = one();
     let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
     let asked = req_status(&input, &owner, id);
-    let before = wall_now();
+    let before = gate::wall_ms();
     assert!(asked["timing"]["askedAt"].as_u64().unwrap() <= before);
     assert!(asked["timing"]["askedAt"].as_u64().unwrap() + 60_000 > before);
     assert!(asked["timing"]["allowedAt"].is_null());
     assert!(asked["elapsedSeconds"].as_f64().is_some());
+    gate::advance_ms(10);
     approve(&mut input);
+    gate::advance_ms(15);
     run_loan(&mut input, id);
     let r = req_status(&input, &owner, id);
     assert_eq!(r["state"], "completed");

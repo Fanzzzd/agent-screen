@@ -164,7 +164,7 @@ fn test(stand_in: bool, port: u16, user_profile: &Path) -> Result<()> {
     let display = bounds(id)?;
     if stand_in {
         // Stands in for the user's own Chrome.
-        std::fs::remove_dir_all(user_profile).ok();
+        fs_err::remove_dir_all(user_profile).ok();
         control.call(
             "launchApp",
             json!({ "sessionKey": KEY, "displayId": id, "app": APP, "arguments": [

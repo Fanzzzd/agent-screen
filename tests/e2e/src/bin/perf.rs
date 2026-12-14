@@ -199,7 +199,7 @@ fn measure() -> Result<()> {
         let seconds = seconds.to_string();
         thread::spawn(move || probe(&["reconfigurations", &seconds]))
     };
-    let log_start = std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
+    let log_start = fs_err::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
     let online_before = probe(&["units"])?.lines().count();
     let started = Instant::now();
     sleep_ms(1500);
@@ -225,7 +225,7 @@ fn measure() -> Result<()> {
         .trim()
         .parse()
         .context("count")?;
-    let log = std::fs::read(log_path()).unwrap_or_default();
+    let log = fs_err::read(log_path()).unwrap_or_default();
     let tail = String::from_utf8_lossy(
         &log[usize::try_from(log_start)
             .unwrap_or(usize::MAX)
@@ -266,7 +266,7 @@ fn measure() -> Result<()> {
         e2e_println!("{k}: {v}");
     }
     let dir = out().join("perf");
-    std::fs::create_dir_all(&dir)?;
+    fs_err::create_dir_all(&dir)?;
     let file = dir.join(format!(
         "{}-{}.json",
         result["label"].as_str().unwrap_or("run").trim(),
@@ -274,7 +274,7 @@ fn measure() -> Result<()> {
     ));
     let mut full = result;
     full["otherAppLag"] = lag;
-    std::fs::write(&file, serde_json::to_string_pretty(&full)?)?;
+    fs_err::write(&file, serde_json::to_string_pretty(&full)?)?;
     e2e_println!("wrote {}", file.display());
     Ok(())
 }

@@ -67,6 +67,8 @@ mod park_side;
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
     clippy::doc_markdown,
     clippy::explicit_iter_loop,
     clippy::ignored_unit_patterns,

@@ -20,7 +20,7 @@ pub fn spend_display() -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let mut times: Vec<u64> = std::fs::read_to_string(ledger)
+    let mut times: Vec<u64> = fs_err::read_to_string(ledger)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.trim().parse().ok())
@@ -39,6 +39,6 @@ pub fn spend_display() -> Result<()> {
     for t in &times {
         writeln!(text, "{t}").ok();
     }
-    std::fs::write(ledger, text)?;
+    fs_err::write(ledger, text)?;
     Ok(())
 }

@@ -146,7 +146,7 @@ struct Typed {
 fn parse(file: &Path) -> Typed {
     let mut typed = Typed::default();
     let (mut letters, mut picking) = (false, false);
-    for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
+    for line in fs_err::read_to_string(file).unwrap_or_default().lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -210,7 +210,7 @@ impl Bench<'_> {
     }
 
     fn read(&self) -> (String, String) {
-        let line = std::fs::read_to_string(&self.saved).unwrap_or_default();
+        let line = fs_err::read_to_string(&self.saved).unwrap_or_default();
         let mut parts = line.split('\t').map(str::to_string);
         (
             parts.next().unwrap_or_default(),
@@ -586,7 +586,7 @@ fn check_candidates(b: &Bench, case: &Case, run: &Run) {
 
 fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> Result<()> {
     let saved = out().join("viewerwetype-field.txt");
-    std::fs::remove_file(&saved).ok();
+    fs_err::remove_file(&saved).ok();
     kill_ours(our_binary("Field"));
     let (width, height) = (900.0, 600.0);
     let display = control.call(

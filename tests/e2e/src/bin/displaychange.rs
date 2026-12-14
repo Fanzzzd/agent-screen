@@ -43,7 +43,7 @@ fn log_path() -> PathBuf {
 }
 
 fn read_from(file: &Path, at: u64) -> String {
-    let bytes = std::fs::read(file).unwrap_or_default();
+    let bytes = fs_err::read(file).unwrap_or_default();
     String::from_utf8_lossy(
         &bytes[usize::try_from(at).map_or(bytes.len(), |at| at.min(bytes.len()))..],
     )
@@ -65,7 +65,7 @@ fn test(app_log: &Path) -> Result<()> {
         .find(|w| !before.contains(&w.id))
         .context("Peek didn't open")?;
 
-    let from = std::fs::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
+    let from = fs_err::metadata(log_path()).map(|m| m.len()).unwrap_or(0);
     // A size no spare has, so the display is new; Peek grows a card.
     let width = 1000 + 8 * ((now_ms() / 1000 % 50) as u64);
     let made = control.call(

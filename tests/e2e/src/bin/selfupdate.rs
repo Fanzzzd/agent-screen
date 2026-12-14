@@ -34,8 +34,8 @@ fn main() -> ExitCode {
     let key = shellexpand(&key);
     run(|| {
         let dir = out().join("selfupdate");
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(dir.join("feed"))?;
+        fs_err::remove_dir_all(&dir).ok();
+        fs_err::create_dir_all(dir.join("feed"))?;
         let mut server = Command::new("/usr/bin/python3")
             .args(["-m", "http.server", PORT, "--bind", "127.0.0.1", "-d"])
             .arg(dir.join("feed"))
@@ -117,7 +117,7 @@ fn version_of(app: &Path) -> String {
 fn test(dir: &Path, key: &Path) -> Result<()> {
     let old = build_feed(dir, key)?;
     // 0.0.1, as the updtest instance, with the test feed.
-    let log = std::fs::File::create(dir.join("old.log"))?;
+    let log = fs_err::File::create(dir.join("old.log"))?.into_file();
     Command::new(old.join("Contents/MacOS/AgentScreen"))
         .env("AGENTSCREEN_INSTANCE", "updtest")
         .env("AGENTSCREEN_DEBUG", "1")
@@ -199,7 +199,7 @@ fn test(dir: &Path, key: &Path) -> Result<()> {
         version == "0.0.2",
         format!(
             "the bundle reads {version}; log:\n{}",
-            std::fs::read_to_string(dir.join("old.log"))
+            fs_err::read_to_string(dir.join("old.log"))
                 .unwrap_or_default()
                 .lines()
                 .rev()
@@ -227,10 +227,10 @@ fn build_feed(dir: &Path, key: &Path) -> Result<PathBuf> {
     let sparkle = PathBuf::from(sh(root().join("apps/macos/scripts/sparkle.sh"), &[])?.trim());
 
     let old = dir.join("old/Agent Screen.app");
-    std::fs::create_dir_all(old.parent().expect("the path has a parent directory"))?;
+    fs_err::create_dir_all(old.parent().expect("the path has a parent directory"))?;
     copy(&release, &old, "0.0.1")?;
     let new = dir.join("new/Agent Screen.app");
-    std::fs::create_dir_all(new.parent().expect("the path has a parent directory"))?;
+    fs_err::create_dir_all(new.parent().expect("the path has a parent directory"))?;
     copy(&release, &new, "0.0.2")?;
 
     let dmg = dir.join("feed/AgentScreen-0.0.2.dmg");
@@ -258,7 +258,7 @@ fn build_feed(dir: &Path, key: &Path) -> Result<PathBuf> {
             &dmg.to_string_lossy(),
         ],
     )?;
-    std::fs::write(
+    fs_err::write(
         dir.join("feed/appcast.xml"),
         format!(
             r#"<?xml version="1.0" encoding="utf-8"?>

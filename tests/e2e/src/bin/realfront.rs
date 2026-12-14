@@ -64,7 +64,7 @@ fn main() -> ExitCode {
             )?;
             let id = made["displayId"].clone();
             let log = out().join("realfront-keys.log");
-            std::fs::write(&log, "").ok();
+            fs_err::write(&log, "").ok();
             let mut harness = None;
             let result = test(&control, &id, &electron, &log, finder, &mut harness);
             control
@@ -324,7 +324,7 @@ fn test(
 
 /// The harness's log, each line without its time.
 fn lines(log: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(log)
+    fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .map(|l| l.split_once(' ').map_or(l, |(_, rest)| rest).to_string())

@@ -96,10 +96,10 @@ pub(crate) fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBu
             discard(&plan.staging);
             fail(format!("{}: {e}", plan.dest.display()))
         })?;
-        if let Err(e) = std::fs::remove_dir_all(&plan.staging) {
+        if let Err(e) = fs_err::remove_dir_all(&plan.staging) {
             log::warn!("the replaced copy stays at {}: {e}", plan.staging.display());
         }
-    } else if let Err(e) = std::fs::rename(&plan.staging, &plan.dest) {
+    } else if let Err(e) = fs_err::rename(&plan.staging, &plan.dest) {
         discard(&plan.staging);
         return Err(fail(format!("{}: {e}", plan.dest.display())));
     }
@@ -112,7 +112,7 @@ pub(crate) fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBu
 }
 
 fn discard(staging: &Path) {
-    if let Err(e) = std::fs::remove_dir_all(staging)
+    if let Err(e) = fs_err::remove_dir_all(staging)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!("removing {} failed: {e}", staging.display());

@@ -146,7 +146,7 @@ mod tests {
         let mut stack = vec![root];
         let mut missing = Vec::new();
         while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).expect("readable source dir") {
+            for entry in fs_err::read_dir(&dir).expect("readable source dir") {
                 let path = entry.expect("a dir entry").path();
                 if path.is_dir() {
                     stack.push(path);
@@ -155,7 +155,7 @@ mod tests {
                 if path.extension().is_none_or(|e| e != "rs") || path.ends_with("tests.rs") {
                     continue;
                 }
-                let text = std::fs::read_to_string(&path).expect("readable source");
+                let text = fs_err::read_to_string(&path).expect("readable source");
                 for part in text.split(".int(\"").skip(1) {
                     let key = part.split('"').next().unwrap_or_default();
                     if !INT_KEYS.contains(&key) && !LOOSE_INT_KEYS.contains(&key) {

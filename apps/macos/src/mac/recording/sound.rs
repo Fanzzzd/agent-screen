@@ -277,15 +277,15 @@ pub(super) fn finish_sound(
                 Ok(true) => {
                     // AVFoundation writes the file for its owner alone.
                     use std::os::unix::fs::PermissionsExt;
-                    let mode = std::fs::metadata(video)
+                    let mode = fs_err::metadata(video)
                         .map(|m| m.permissions().mode())
                         .unwrap_or(0o644);
                     if let Err(error) =
-                        std::fs::set_permissions(&joined, std::fs::Permissions::from_mode(mode))
+                        fs_err::set_permissions(&joined, std::fs::Permissions::from_mode(mode))
                     {
                         log::warn!("recording sound: setting permissions failed: {error}");
                     }
-                    match std::fs::rename(&joined, video) {
+                    match fs_err::rename(&joined, video) {
                         Ok(()) => None,
                         Err(e) => {
                             super::discard(&joined);

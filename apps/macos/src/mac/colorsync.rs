@@ -93,7 +93,7 @@ pub(crate) enum Helper {
 /// is this version. `sudo -l` won't do: it passes for an administrator whom
 /// sudo would still ask for the password.
 pub(crate) fn helper() -> Helper {
-    let Ok(meta) = std::fs::symlink_metadata(INSTALLED) else {
+    let Ok(meta) = fs_err::symlink_metadata(INSTALLED) else {
         return Helper::Missing;
     };
     if meta.uid() != 0 || meta.mode() & 0o022 != 0 || !meta.is_file() {

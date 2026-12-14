@@ -57,7 +57,7 @@ fn waiter(d: &mut Displays<()>) -> futures::channel::oneshot::Receiver<crate::re
 
 #[test]
 fn no_signal_until_the_viewer_leaves_or_the_user_goes_quiet() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     assert_eq!(w.current(t + secs(600)), None, "never touched, never idle");
     w.input(t);
@@ -73,7 +73,7 @@ fn no_signal_until_the_viewer_leaves_or_the_user_goes_quiet() {
 /// old input can't make an idle one the moment the user is back.
 #[test]
 fn coming_back_withdraws_the_signal_and_starts_the_quiet_over() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     w.input(t);
     w.viewer_left(t, Departure::Collapsed);
@@ -94,7 +94,7 @@ fn coming_back_withdraws_the_signal_and_starts_the_quiet_over() {
 /// press, however long the drag.
 #[test]
 fn a_held_press_is_never_idle_nor_resumed() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     w.press(t, true);
     assert_eq!(w.current(t + secs(60)), None);
@@ -118,7 +118,7 @@ fn a_held_press_is_never_idle_nor_resumed() {
 /// nothing.
 #[test]
 fn every_departure_ends_a_held_press_and_only_the_users_signals() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     for (how, signal) in [
         (Departure::ByApp, None),
         (Departure::Collapsed, Some(Signal::ViewerClosed)),
@@ -147,7 +147,7 @@ fn every_departure_ends_a_held_press_and_only_the_users_signals() {
 /// hands back, and the waiting agent hears the hand-back.
 #[test]
 fn the_users_leaving_asks_them_at_once() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     assert!(
         !d.note_viewer_left(7, t, Departure::Collapsed),
@@ -185,7 +185,7 @@ fn the_users_leaving_asks_them_at_once() {
 /// ask takes its place and stays.
 #[test]
 fn coming_back_withdraws_the_ask_and_the_agents_own_stays() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.begin_takeover(7);
     let mut rx = waiter(&mut d);
@@ -211,7 +211,7 @@ fn coming_back_withdraws_the_ask_and_the_agents_own_stays() {
 /// the collapse signal nor a Keep.
 #[test]
 fn input_draining_after_the_viewer_left_keeps_the_signal_and_keep() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     w.input(t);
     w.viewer_left(t + secs(1), Departure::Collapsed);
@@ -235,7 +235,7 @@ fn input_draining_after_the_viewer_left_keeps_the_signal_and_keep() {
 /// a withdraw leaves it and a timed-out wait is not on it.
 #[test]
 fn the_agents_withdraw_leaves_agent_screens_card() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.begin_takeover(7);
     d.note_viewer_left(7, t, Departure::Collapsed);
@@ -249,7 +249,7 @@ fn the_agents_withdraw_leaves_agent_screens_card() {
 /// signal; no signal, ask or resume comes until fresh input.
 #[test]
 fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.begin_takeover(7);
     d.note_takeover_input(7, t);
@@ -288,7 +288,7 @@ fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
 /// wait hears it once the guard passes, once per signal.
 #[test]
 fn each_signal_wakes_one_wait_past_the_guard() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     w.input(t);
     w.viewer_left(t, Departure::Collapsed);
@@ -317,7 +317,7 @@ fn each_signal_wakes_one_wait_past_the_guard() {
 /// leaves it for the next wait.
 #[test]
 fn a_signal_is_heard_only_when_it_stands_after_the_look() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.begin_takeover(7);
     d.note_takeover_input(7, t);
@@ -351,7 +351,7 @@ fn a_signal_is_heard_only_when_it_stands_after_the_look() {
 
 #[test]
 fn resume_needs_the_heard_signal_and_no_recent_input() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut w = Watch::default();
     assert_eq!(w.may_resume(0, t), Err(Refused::NoSignal));
     w.input(t);
@@ -370,7 +370,7 @@ fn resume_needs_the_heard_signal_and_no_recent_input() {
 /// hand-back does, and the ask with it. First of the two wins.
 #[test]
 fn the_agents_resume_ends_the_takeover_and_the_ask() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     assert_eq!(d.agent_resume(7, 0, t), Err(Refused::NotInTakeover));
     d.request_help(7, "Sign in".into(), Vec::new(), true);
@@ -399,7 +399,7 @@ fn the_agents_resume_ends_the_takeover_and_the_ask() {
 /// deadline leaves the wait what is left of its time, not a second.
 #[test]
 fn a_withdrawal_just_before_the_deadline_never_waits_past_it() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let ms = Duration::from_millis;
     let mut d = displays();
     d.begin_takeover(7);
@@ -422,7 +422,7 @@ fn a_withdrawal_just_before_the_deadline_never_waits_past_it() {
 /// before Done Signals sleeps to it and never looks.
 #[test]
 fn a_wait_has_one_deadline_and_old_servers_never_look() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     let step = |d: &Displays<()>, asked, signals, after| {
         d.wait_step(7, &Hearing::new(t, asked, signals), after)
@@ -447,7 +447,7 @@ fn a_wait_has_one_deadline_and_old_servers_never_look() {
 
 #[test]
 fn a_new_takeover_starts_a_new_watch_with_new_ids() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut d = displays();
     d.note_takeover_input(7, t);
     d.note_takeover_press(7, t, true);
@@ -490,7 +490,7 @@ fn notice(display: DisplayId, reason: &str) -> Notice {
 /// which keeps its whole time.
 #[test]
 fn notices_queue_per_display_and_each_shows_its_whole_time() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut n = Notices::default();
     n.push(notice(1, "a"));
     assert_eq!(n.show(t), Some(t + RESUMED_NOTICE));
@@ -511,7 +511,7 @@ fn notices_queue_per_display_and_each_shows_its_whole_time() {
 
 #[test]
 fn a_notice_behind_another_card_waits_and_gets_its_whole_time() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut n = Notices::default();
     n.push(notice(1, "a"));
     n.show(t);
@@ -525,7 +525,7 @@ fn a_notice_behind_another_card_waits_and_gets_its_whole_time() {
 
 #[test]
 fn a_displays_new_notice_replaces_its_old_one_and_dismiss_names_the_display() {
-    let t = Instant::now();
+    let t = crate::test_instant();
     let mut n = Notices::default();
     n.push(notice(1, "a"));
     n.push(notice(2, "b"));

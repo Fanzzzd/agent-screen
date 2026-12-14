@@ -43,7 +43,7 @@ fn center(tree: &str, pattern: &str) -> Result<(f64, f64)> {
 fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("firstclick-profile");
-    std::fs::remove_dir_all(&profile).ok();
+    fs_err::remove_dir_all(&profile).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "First click", "width": 1100, "height": 700 }),

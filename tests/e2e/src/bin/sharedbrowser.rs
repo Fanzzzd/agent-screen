@@ -76,7 +76,7 @@ fn main() -> ExitCode {
         )?;
             let id = made["displayId"].clone();
             let log = out().join("sharedbrowser-keys.log");
-            std::fs::remove_file(&log).ok();
+            fs_err::remove_file(&log).ok();
             let result = test(&control, &id, &electron, &log, &before.front);
             quit_electron_harness(1000);
             control

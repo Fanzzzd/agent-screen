@@ -259,7 +259,7 @@ fn start_field(case: &Case) -> Result<(u64, PathBuf)> {
     let marker = format!("--awaywindow-{}-{}", std::process::id(), case.name);
     let state = out().join(format!("awaywindow-{}.txt", case.name));
     for ext in ["txt.away", "txt.awayframe"] {
-        std::fs::remove_file(state.with_extension(ext)).ok();
+        fs_err::remove_file(state.with_extension(ext)).ok();
     }
     let mut env = vec![
         format!("FIELD_AWAY={}", case.away),

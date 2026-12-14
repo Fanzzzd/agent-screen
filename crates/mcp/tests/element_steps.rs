@@ -15,7 +15,7 @@ use tokio::net::UnixListener;
 struct CleanupDir(PathBuf);
 impl Drop for CleanupDir {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).ok();
+        fs_err::remove_dir_all(&self.0).ok();
     }
 }
 
@@ -78,13 +78,13 @@ where
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir(&home).expect("create the fixture home directory");
+    fs_err::create_dir(&home).expect("create the fixture home directory");
     let _dir = CleanupDir(home.clone());
     #[cfg(target_os = "macos")]
     let sock_dir = home.join("Library/Application Support/Agent Screen");
     #[cfg(not(target_os = "macos"))]
     let sock_dir = home.join("agent-screen");
-    std::fs::create_dir_all(&sock_dir).expect("create the app socket directory");
+    fs_err::create_dir_all(&sock_dir).expect("create the app socket directory");
     let listener =
         UnixListener::bind(sock_dir.join("control-steps.sock")).expect("bind the fake app socket");
     let server = tokio::spawn(async move {

@@ -396,7 +396,7 @@ fn test(port: u16, log: &Log) -> Result<()> {
         // LaunchServices with `open -j`, it came to the front as it
         // started, whatever `-g` asked.
         let dir = profile();
-        std::fs::remove_dir_all(&dir).ok();
+        fs_err::remove_dir_all(&dir).ok();
         let url = format!("http://127.0.0.1:{port}/");
         let (chrome, pipe) = start_stand_in(&dir)?;
         let mut hider = std::process::Command::new(agent_screen_tests::tool("probe")?)

@@ -39,7 +39,7 @@ fn leaked(control: &Control, id: &Value, n: usize) -> Result<usize> {
     let data = base64::engine::general_purpose::STANDARD
         .decode(shot["data"].as_str().context("image data")?)?;
     let path = out().join(format!("barleak-{n}.png"));
-    std::fs::write(&path, data)?;
+    fs_err::write(&path, data)?;
     Ok(probe(&[
         "strip",
         path.to_str().expect("e2e paths are valid UTF-8"),

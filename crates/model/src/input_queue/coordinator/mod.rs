@@ -20,7 +20,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
 
 pub(super) const EXECUTOR_AVAILABLE: bool = true;
 /// How long a front request waits before the display's card says so.
@@ -37,33 +36,31 @@ struct Walls {
     ended: Option<u64>,
 }
 
-fn wall_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// What the platform decides for the queue: the Autonomy Mode now, and
-/// whether a process runs a Protected App. A queue is built with one, so it
-/// never falls back to a mode nobody chose.
+/// What the platform decides for the queue: the Autonomy Mode now, whether
+/// a process runs a Protected App, and the monotonic / wall clocks in ms.
+/// A queue is built with one, so it never falls back to a mode or clock nobody chose.
 #[derive(Clone, Copy)]
 pub struct Gate {
     pub mode: fn() -> Mode,
     pub protected: fn(i32) -> bool,
+    pub mono_ms: fn() -> u64,
+    pub wall_ms: fn() -> u64,
 }
 
 impl Gate {
-    /// Ask, with no Protected App: how the queue decided in 0.1.44.
+    /// Ask, with no Protected App and a frozen zero clock (for pure tests).
     pub const ASK: Self = Self {
         mode: || Mode::Ask,
         protected: |_| false,
+        mono_ms: || 0,
+        wall_ms: || 0,
     };
 }
 
 pub struct InputQueue {
     gate: Gate,
     pub queue: Queue,
-    clock: Instant,
+    epoch_ms: u64,
     /// When each request was asked, allowed, started and ended, read from
     /// the wall clock as it happened, in milliseconds since 1970. `clock`
     /// stops while the Mac sleeps, so it gives only the durations.
@@ -375,7 +372,7 @@ impl InputQueue {
         Self {
             gate,
             queue: Queue::default(),
-            clock: Instant::now(),
+            epoch_ms: (gate.mono_ms)(),
             walls: BTreeMap::new(),
             approved: BTreeSet::new(),
             plans: BTreeMap::new(),

@@ -41,15 +41,15 @@ fn failed_start_frees_its_slot() {
 #[test]
 fn partial_files_go_unless_kept() {
     let dir = std::env::temp_dir().join(format!("as-recording-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    fs_err::create_dir_all(&dir).unwrap();
     let (gone_tl, gone_mp4, kept) = (
         dir.join("gone.jsonl"),
         dir.join("gone.mp4"),
         dir.join("kept"),
     );
-    std::fs::write(&gone_tl, "x").unwrap();
-    std::fs::write(&gone_mp4, "x").unwrap();
-    std::fs::write(&kept, "x").unwrap();
+    fs_err::write(&gone_tl, "x").unwrap();
+    fs_err::write(&gone_mp4, "x").unwrap();
+    fs_err::write(&kept, "x").unwrap();
     drop(PartialFiles(vec![gone_tl.clone(), gone_mp4.clone()]));
     let mut files = PartialFiles(vec![kept.clone()]);
     files.keep();
@@ -57,7 +57,7 @@ fn partial_files_go_unless_kept() {
     assert!(!gone_tl.exists());
     assert!(!gone_mp4.exists());
     assert!(kept.exists());
-    std::fs::remove_dir_all(&dir).ok();
+    fs_err::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(&file, b"partial").unwrap();
+    fs_err::write(&file, b"partial").unwrap();
 
     let (sink, handle, rx) = CallbackHandle::new();
     assert!(!handle.arm_delete(&file));
@@ -301,7 +301,7 @@ fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(&file2, b"partial2").unwrap();
+    fs_err::write(&file2, b"partial2").unwrap();
     let (sink2, handle2, rx2) = CallbackHandle::new();
     assert!(!handle2.arm_delete(&file2));
     sink2.complete(Ok(()));
@@ -322,7 +322,7 @@ fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(&file3, b"partial3").unwrap();
+    fs_err::write(&file3, b"partial3").unwrap();
     let (sink3, handle3, _rx3) = CallbackHandle::new();
     assert!(!handle3.arm_delete(&file3));
     handle3.release_sender();

@@ -5,9 +5,9 @@ use agent_screen_model::recording_playback::{
 };
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+use fs_err::os::unix::fs::OpenOptionsExt;
 use std::ffi::{CString, c_void};
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
@@ -122,7 +122,7 @@ pub(crate) fn library(folder: &Path) -> std::io::Result<Vec<Video>> {
     if !folder.exists() {
         return Ok(Vec::new());
     }
-    let mut files = std::fs::read_dir(folder)?
+    let mut files = fs_err::read_dir(folder)?
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|entry| {
@@ -161,7 +161,7 @@ pub(crate) fn timeline(video: &Path) -> Timeline {
     else {
         return Timeline::unavailable(Support::Missing);
     };
-    let file = match std::fs::OpenOptions::new()
+    let file = match fs_err::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(video.with_file_name(name))
@@ -211,21 +211,21 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir(&folder).unwrap();
+        fs_err::create_dir(&folder).unwrap();
         let video = folder.join("Fixture.mp4");
-        std::fs::write(&video, b"synthetic placeholder, never opened by AVPlayer").unwrap();
-        std::fs::write(folder.join("Fixture.timeline.jsonl"), b"invalid sidecar").unwrap();
-        std::fs::write(folder.join(".sound.mov"), b"").unwrap();
-        std::fs::create_dir(folder.join("directory.mp4")).unwrap();
+        fs_err::write(&video, b"synthetic placeholder, never opened by AVPlayer").unwrap();
+        fs_err::write(folder.join("Fixture.timeline.jsonl"), b"invalid sidecar").unwrap();
+        fs_err::write(folder.join(".sound.mov"), b"").unwrap();
+        fs_err::create_dir(folder.join("directory.mp4")).unwrap();
         let files = library(&folder).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, video);
         assert_eq!(timeline(&video).support, Support::Invalid);
-        std::fs::remove_file(folder.join("Fixture.timeline.jsonl")).unwrap();
+        fs_err::remove_file(folder.join("Fixture.timeline.jsonl")).unwrap();
         assert_eq!(timeline(&video).support, Support::Missing);
-        std::fs::write(folder.join("Fixture.timeline.jsonl"), [0xff, 0xfe]).unwrap();
+        fs_err::write(folder.join("Fixture.timeline.jsonl"), [0xff, 0xfe]).unwrap();
         assert_eq!(timeline(&video).support, Support::Invalid);
-        std::fs::write(
+        fs_err::write(
             folder.join("Fixture.timeline.jsonl"),
             vec![b' '; MAX_BYTES + 1],
         )
@@ -234,10 +234,10 @@ mod tests {
         assert_eq!(library(&folder).unwrap().len(), 1);
         std::os::unix::fs::symlink(&video, folder.join("Alias.mp4")).unwrap();
         assert_eq!(library(&folder).unwrap().len(), 1);
-        std::fs::write(folder.join("Uppercase.MP4"), b"synthetic").unwrap();
+        fs_err::write(folder.join("Uppercase.MP4"), b"synthetic").unwrap();
         assert_eq!(library(&folder).unwrap().len(), 2);
         let companion = folder.join("Fixture.timeline.jsonl");
-        std::fs::remove_file(&companion).unwrap();
+        fs_err::remove_file(&companion).unwrap();
         let linked_data = folder.join("linked-data.jsonl");
         let size = agent_screen_model::recording_playback::Size {
             width: 1280.0,
@@ -249,18 +249,18 @@ mod tests {
             agent_screen_model::recording_playback::timeline_end(0.0, true)
         );
         assert_eq!(Timeline::parse(Some(&valid)).support, Support::Ready);
-        std::fs::write(&linked_data, valid).unwrap();
+        fs_err::write(&linked_data, valid).unwrap();
         std::os::unix::fs::symlink(&linked_data, &companion).unwrap();
         assert_eq!(timeline(&video).support, Support::Invalid);
-        std::fs::remove_file(&companion).unwrap();
+        fs_err::remove_file(&companion).unwrap();
         let fifo = CString::new(companion.to_string_lossy().as_bytes()).unwrap();
         // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert_eq!(timeline(&video).support, Support::Invalid);
-        std::fs::remove_file(&companion).unwrap();
-        std::fs::create_dir(&companion).unwrap();
+        fs_err::remove_file(&companion).unwrap();
+        fs_err::create_dir(&companion).unwrap();
         assert_eq!(timeline(&video).support, Support::Invalid);
-        std::fs::remove_dir_all(folder).unwrap();
+        fs_err::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -273,20 +273,20 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir(&folder).unwrap();
+        fs_err::create_dir(&folder).unwrap();
         for name in [
             "Zebra 2026-10-01 09-00-00.mp4",
             "Alpha 2026-10-27 08-03-09.mp4",
             "Middle 2026-10-15 12-00-00-3-17930.mp4",
             "untitled.mp4",
         ] {
-            std::fs::write(folder.join(name), b"synthetic").unwrap();
+            fs_err::write(folder.join(name), b"synthetic").unwrap();
         }
         let files = library(&folder).unwrap();
         let labels: Vec<&str> = files.iter().map(|v| v.label.as_str()).collect();
         assert_eq!(labels, ["Alpha", "Middle", "Zebra", "untitled"]);
         assert_eq!(files[0].started.as_deref(), Some("2026-10-27 08:03:09"));
         assert_eq!(files[3].started, None);
-        std::fs::remove_dir_all(folder).unwrap();
+        fs_err::remove_dir_all(folder).unwrap();
     }
 }

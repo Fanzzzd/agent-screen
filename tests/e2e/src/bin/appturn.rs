@@ -47,7 +47,7 @@ fn main() -> ExitCode {
             start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
             let control = Control::connect()?;
             let log = out().join("appturn.log");
-            std::fs::remove_file(&log).ok();
+            fs_err::remove_file(&log).ok();
             let mut pid = None;
             let mut displays = Vec::new();
             let result = test(&control, &electron, &log, &mut pid, &mut displays);

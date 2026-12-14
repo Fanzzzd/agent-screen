@@ -22,7 +22,7 @@ fn repo() -> PathBuf {
 }
 
 fn read(file: &str) -> String {
-    std::fs::read_to_string(repo().join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"))
+    fs_err::read_to_string(repo().join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"))
 }
 
 fn tool_names() -> BTreeSet<String> {
@@ -221,7 +221,7 @@ fn stated_counts(text: &str) -> Vec<(usize, usize, &'static str)> {
 
 fn published_files() -> Vec<String> {
     fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
+        for entry in fs_err::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 walk(&path, root, out);

@@ -459,7 +459,7 @@ mod tests {
 
     fn files() -> BTreeSet<String> {
         let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin");
-        std::fs::read_dir(bin)
+        fs_err::read_dir(bin)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "rs"))
@@ -517,7 +517,7 @@ mod tests {
     /// list there is grouped by area: a `# area: …` line, then its scripts.
     #[test]
     fn the_docs_list_every_script_under_its_first_area() {
-        let doc = std::fs::read_to_string(crate::root().join("docs/DEVELOPMENT.md")).unwrap();
+        let doc = fs_err::read_to_string(crate::root().join("docs/DEVELOPMENT.md")).unwrap();
         let mut area = None;
         let mut grouped = std::collections::BTreeMap::new();
         let mut mentioned = BTreeSet::new();
@@ -599,7 +599,7 @@ mod tests {
                 continue;
             }
             let path = bin_dir.join(format!("{}.rs", s.name));
-            let text = std::fs::read_to_string(&path)
+            let text = fs_err::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             for marker in markers {
                 assert!(

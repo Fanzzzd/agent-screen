@@ -123,7 +123,7 @@ fn choose(control: &Control, choice: &str) -> Result<Value> {
 fn auto() -> Result<()> {
     stop_test_app();
     let file = park_side_file()?;
-    std::fs::remove_file(&file).ok();
+    fs_err::remove_file(&file).ok();
     start_test_app(&[
         ("AGENTSCREEN_LANG", "en"),
         ("AGENTSCREEN_TEST_UC_PEER", "right"),
@@ -143,7 +143,7 @@ fn auto() -> Result<()> {
         state["mode"] == "auto" && state["side"] == "left" && state["recommended"] == "left",
         state.to_string(),
     );
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let text = fs_err::read_to_string(&file).unwrap_or_default();
     let stored: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     check(
         "the file names the side in effect for AeroSpace, in Auto",

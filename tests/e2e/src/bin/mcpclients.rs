@@ -51,8 +51,8 @@ fn project(client: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir()
         .join(format!("agent-screen-mcpclients-{}", std::process::id()))
         .join(client);
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(&dir)?;
+    fs_err::remove_dir_all(&dir).ok();
+    fs_err::create_dir_all(&dir)?;
     Command::new("/usr/bin/git")
         .args(["init", "-q"])
         .current_dir(&dir)
@@ -63,7 +63,7 @@ fn project(client: &str) -> Result<PathBuf> {
 /// Run `command` in `dir` for at most `seconds`; its stdout and stderr.
 fn output(mut command: Command, dir: &Path, seconds: u64) -> Result<String> {
     let log = dir.join("output.log");
-    let file = std::fs::File::create(&log)?;
+    let file = fs_err::File::create(&log)?.into_file();
     let mut child = command
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -82,7 +82,7 @@ fn output(mut command: Command, dir: &Path, seconds: u64) -> Result<String> {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Ok(std::fs::read_to_string(&log).unwrap_or_default())
+    Ok(fs_err::read_to_string(&log).unwrap_or_default())
 }
 
 fn test() -> Result<()> {
@@ -95,14 +95,14 @@ fn test() -> Result<()> {
     // Cursor's CLI reads the project's .cursor/mcp.json.
     if let Some(cursor) = find("cursor-agent") {
         let dir = project("cursor")?;
-        std::fs::create_dir_all(dir.join(".cursor"))?;
-        std::fs::write(
+        fs_err::create_dir_all(dir.join(".cursor"))?;
+        fs_err::write(
             dir.join(".cursor/mcp.json"),
             json!({ "mcpServers": { SERVER: { "command": binary(), "args": ["mcp"], "env": env } } })
                 .to_string(),
         )?;
         let own_home = dir.join("home");
-        std::fs::create_dir_all(&own_home)?;
+        fs_err::create_dir_all(&own_home)?;
         let cli = |args: &[&str]| {
             let mut command = Command::new(&cursor);
             command.args(args).env("HOME", &own_home);
@@ -122,7 +122,7 @@ fn test() -> Result<()> {
         e2e_println!("     Cursor's CLI (cursor-agent) is not installed");
     }
 
-    std::fs::remove_dir_all(
+    fs_err::remove_dir_all(
         std::env::temp_dir().join(format!("agent-screen-mcpclients-{}", std::process::id())),
     )
     .ok();

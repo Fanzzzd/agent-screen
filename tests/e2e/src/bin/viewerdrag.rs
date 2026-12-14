@@ -246,7 +246,7 @@ fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
         }
         sleep_ms(60);
     }
-    let reached = std::fs::read_to_string(custom_state).unwrap_or_default();
+    let reached = fs_err::read_to_string(custom_state).unwrap_or_default();
     check(
         "the first press on a background window's own drag view reaches it, and the drag follows",
         reached.starts_with("downs=1 ") && !reached.ends_with("drags=0"),
@@ -309,7 +309,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
     )?;
     let mut state = String::new();
     for _ in 0..25 {
-        state = std::fs::read_to_string(pane_state).unwrap_or_default();
+        state = fs_err::read_to_string(pane_state).unwrap_or_default();
         if state.contains("paneMenu=1") {
             break;
         }
@@ -325,7 +325,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
             }),
         )?;
         for _ in 0..25 {
-            state = std::fs::read_to_string(pane_state).unwrap_or_default();
+            state = fs_err::read_to_string(pane_state).unwrap_or_default();
             if state.contains("pane=Manually") && state.contains("paneMenu=0") {
                 break;
             }
@@ -344,7 +344,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
         json!({ "kind": "click", "x": pop_pt.0, "y": pop_pt.1 }),
     )?;
     for _ in 0..25 {
-        state = std::fs::read_to_string(pane_state).unwrap_or_default();
+        state = fs_err::read_to_string(pane_state).unwrap_or_default();
         if state.contains("paneMenu=1") {
             break;
         }
@@ -357,7 +357,7 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
             json!({ "kind": "click", "x": 0.92, "y": 0.88 }),
         )?;
         for _ in 0..25 {
-            state = std::fs::read_to_string(pane_state).unwrap_or_default();
+            state = fs_err::read_to_string(pane_state).unwrap_or_default();
             if state.contains("paneMenu=0") {
                 break;
             }
@@ -413,9 +413,9 @@ fn test(fixture: &Path) -> Result<()> {
     sleep_ms(300);
 
     let pane_state = out().join("viewerdrag-pane-state");
-    std::fs::remove_file(&pane_state).ok();
+    fs_err::remove_file(&pane_state).ok();
     let custom_state = out().join("viewerdrag-custom-state");
-    std::fs::remove_file(&custom_state).ok();
+    fs_err::remove_file(&custom_state).ok();
     control.call(
         "launchApp",
         json!({

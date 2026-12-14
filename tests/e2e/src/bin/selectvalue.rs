@@ -218,7 +218,7 @@ impl Page<'_> {
 fn test(browser: &str) -> Result<()> {
     let control = Control::connect()?;
     let profile = out().join("selectvalue-profile");
-    std::fs::remove_dir_all(&profile).ok();
+    fs_err::remove_dir_all(&profile).ok();
     let page = format!("file://{}", fixture("web/selects.html").display());
     let display = control.call(
         "createDisplay",

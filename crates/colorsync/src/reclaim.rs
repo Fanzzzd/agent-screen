@@ -174,7 +174,7 @@ fn registry_dir() -> &'static Path {
 fn check_paths() -> Result<(), String> {
     for path in [registry_dir(), Path::new(REGISTRY)] {
         let meta =
-            std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            fs_err::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
             return Err(format!("{} is a link", path.display()));
         }
@@ -248,7 +248,7 @@ fn write_over(
         .to_writer_binary(&mut bytes)
         .map_err(|e| e.to_string())?;
     let mut name = [0u8; 8];
-    File::open("/dev/urandom")
+    fs_err::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut name))
         .map_err(|e| e.to_string())?;
     let hex: String = name
@@ -273,16 +273,16 @@ fn write_over(
         // can lock it out. It writes when displays change or someone picks
         // a profile, in bursts, so leave a registry written in the last
         // seconds for a later try.
-        let now = std::fs::symlink_metadata(REGISTRY).map_err(|e| e.to_string())?;
+        let now = fs_err::symlink_metadata(REGISTRY).map_err(|e| e.to_string())?;
         if stamp(&now) != was || !settled(&now) {
             return Ok(false);
         }
-        std::fs::rename(&temp, REGISTRY).map_err(|e| e.to_string())?;
+        fs_err::rename(&temp, REGISTRY).map_err(|e| e.to_string())?;
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {
         // Best-effort cleanup: the write's own error is what gets reported.
-        std::fs::remove_file(&temp).ok();
+        fs_err::remove_file(&temp).ok();
     }
     result
 }
@@ -291,7 +291,7 @@ fn write_over(
 /// always with English.
 pub fn languages() -> BTreeSet<String> {
     let mut languages: BTreeSet<String> = ["en".to_string()].into();
-    let Ok(homes) = std::fs::read_dir("/Users") else {
+    let Ok(homes) = fs_err::read_dir("/Users") else {
         return languages;
     };
     for home in homes.flatten() {
@@ -334,7 +334,7 @@ pub fn languages() -> BTreeSet<String> {
 pub fn run(keep: &BTreeSet<String>) -> Result<Report, String> {
     let online = online()?;
     let (registry, _, _, _, _) = read()?;
-    let bytes_before = std::fs::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
+    let bytes_before = fs_err::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
     let plan = policy::plan(&registry, &online, keep).map_err(|e| e.0)?;
     let mut report = Report {
         records_before: plan.records,
@@ -360,7 +360,7 @@ pub fn run(keep: &BTreeSet<String>) -> Result<Report, String> {
             .map_err(|e| e.0)?
             .records;
         if !policy::trim_names(&mut registry, &languages) {
-            report.bytes_after = std::fs::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
+            report.bytes_after = fs_err::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
             return Ok(report);
         }
         if write_over(&registry, was, uid, gid, mode)? {
@@ -370,7 +370,7 @@ pub fn run(keep: &BTreeSet<String>) -> Result<Report, String> {
             std::thread::sleep(SETTLE);
             let (mut after, _, _, _, _) = read()?;
             report.kept = !policy::trim_names(&mut after, &languages);
-            report.bytes_after = std::fs::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
+            report.bytes_after = fs_err::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
             return Ok(report);
         }
         std::thread::sleep(SETTLE);

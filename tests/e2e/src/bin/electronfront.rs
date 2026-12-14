@@ -65,7 +65,7 @@ fn main() -> ExitCode {
         )?;
             let id = made["displayId"].clone();
             let log = out().join("electronfront-keys.log");
-            std::fs::remove_file(&log).ok();
+            fs_err::remove_file(&log).ok();
             let mut holder = None;
             let result = test(&control, &id, &electron, &log, &mut holder);
             if let Some(mut h) = holder {
@@ -85,7 +85,7 @@ fn main() -> ExitCode {
 
 /// The harness's log since `from` lines in, with each line's time.
 fn timed(log: &std::path::Path, from: usize) -> Vec<String> {
-    std::fs::read_to_string(log)
+    fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .skip(from)

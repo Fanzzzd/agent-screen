@@ -14,7 +14,7 @@ pub(super) fn support_folder() -> Option<std::path::PathBuf> {
 /// The picture the user chose for Agent Displays, if any: a copy, so moving
 /// or deleting the original changes nothing.
 pub(crate) fn custom_wallpaper() -> Option<std::path::PathBuf> {
-    std::fs::read_dir(support_folder()?)
+    fs_err::read_dir(support_folder()?)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
@@ -31,9 +31,9 @@ pub(crate) fn custom_wallpaper() -> Option<std::path::PathBuf> {
 pub(crate) fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
     let folder = support_folder().ok_or("no home folder")?;
     if let Some(old) = custom_wallpaper() {
-        std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+        fs_err::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
-    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    fs_err::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let extension = picture
         .extension()
         .and_then(|e| e.to_str())
@@ -44,7 +44,7 @@ pub(crate) fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let copy = folder.join(format!("wallpaper-{stamp}.{extension}"));
-    std::fs::copy(picture, &copy).map_err(|e| format!("{}: {e}", picture.display()))?;
+    fs_err::copy(picture, &copy).map_err(|e| format!("{}: {e}", picture.display()))?;
     choose_wallpaper(Choice::Custom)
 }
 
@@ -122,17 +122,17 @@ fn built_in_picture(id: &str) -> Option<std::path::PathBuf> {
         return Some(path);
     }
     let (_, bytes, _) = BUILT_IN_PICTURES.iter().find(|(i, _, _)| *i == id)?;
-    std::fs::create_dir_all(&folder).ok()?;
-    for old in std::fs::read_dir(&folder).ok()?.flatten() {
+    fs_err::create_dir_all(&folder).ok()?;
+    for old in fs_err::read_dir(&folder).ok()?.flatten() {
         let stale = old
             .file_name()
             .to_str()
             .is_some_and(|n| wallpaper::is_copy_of(n, id));
-        if stale && let Err(error) = std::fs::remove_file(old.path()) {
+        if stale && let Err(error) = fs_err::remove_file(old.path()) {
             log::warn!("wallpaper: removing {}: {error}", old.path().display());
         }
     }
-    if let Err(error) = std::fs::write(&path, bytes) {
+    if let Err(error) = fs_err::write(&path, bytes) {
         log::warn!("wallpaper: {}: {error}", path.display());
         return None;
     }
@@ -182,7 +182,7 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
     if path.exists() {
         return Some(path);
     }
-    std::fs::create_dir_all(&folder).ok()?;
+    fs_err::create_dir_all(&folder).ok()?;
     let drawing = std::time::Instant::now();
     let drawn = draw_picture(&name, width, height, &path);
     log::info!(

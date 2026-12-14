@@ -50,7 +50,7 @@ fn main() -> ExitCode {
 
 fn log_text() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    std::fs::read_to_string(format!(
+    fs_err::read_to_string(format!(
         "{home}/Library/Logs/Agent Screen/displays-{}.log",
         instance().unwrap_or_default()
     ))

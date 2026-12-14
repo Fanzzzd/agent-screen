@@ -85,7 +85,7 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
     let agent_id = agent["displayId"].as_u64().context("display id")?;
     let stage_id = open_user_stage(stage)?;
     let saved = out().join("replykeys-field.txt");
-    std::fs::remove_file(&saved).ok();
+    fs_err::remove_file(&saved).ok();
     let field = stage.call(
         "launchApp",
         json!({
@@ -107,7 +107,7 @@ fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {
 }
 
 fn read_field(saved: &std::path::Path) -> String {
-    std::fs::read_to_string(saved)
+    fs_err::read_to_string(saved)
         .unwrap_or_default()
         .split('\t')
         .next()

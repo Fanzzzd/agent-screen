@@ -206,7 +206,7 @@ impl Manifest {
     pub fn read(dir: &Path) -> Result<Self> {
         let path = dir.join("manifest.json");
         let text =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            fs_err::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))
     }
 
@@ -215,10 +215,10 @@ impl Manifest {
     pub fn write(&self, dir: &Path) -> Result<()> {
         let path = dir.join("manifest.json");
         let partial = dir.join(format!(".manifest.json.{}.partial", std::process::id()));
-        std::fs::write(&partial, serde_json::to_string_pretty(self)? + "\n")
+        fs_err::write(&partial, serde_json::to_string_pretty(self)? + "\n")
             .with_context(|| format!("write {}", partial.display()))?;
-        std::fs::rename(&partial, &path).with_context(|| {
-            std::fs::remove_file(&partial).ok();
+        fs_err::rename(&partial, &path).with_context(|| {
+            fs_err::remove_file(&partial).ok();
             format!("rename {} to {}", partial.display(), path.display())
         })
     }
@@ -234,7 +234,7 @@ impl Manifest {
                 problems.push(format!("{name}: not a shot file name"));
                 continue;
             }
-            match std::fs::read(dir.join(name)) {
+            match fs_err::read(dir.join(name)) {
                 Ok(bytes) => {
                     let sum = sha256_hex(&bytes);
                     if sum != entry.sha256 {
@@ -282,7 +282,7 @@ impl Manifest {
 
 /// Every top-level `*.png` in `dir`, shot-shaped or not, sorted.
 pub fn png_files(dir: &Path) -> Result<Vec<String>> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
+    let mut names: Vec<String> = fs_err::read_dir(dir)
         .with_context(|| format!("read {}", dir.display()))?
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -333,7 +333,7 @@ impl Image {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let bytes = fs_err::read(path).with_context(|| format!("read {}", path.display()))?;
         Self::decode(&bytes).with_context(|| format!("decode {}", path.display()))
     }
 

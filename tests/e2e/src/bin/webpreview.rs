@@ -248,9 +248,9 @@ fn parse_preview_url(url: &str) -> Result<(u16, String)> {
 }
 
 fn save_jpeg(name: &str, bytes: &[u8]) -> Result<PathBuf> {
-    std::fs::create_dir_all(out())?;
+    fs_err::create_dir_all(out())?;
     let path = out().join(name);
-    std::fs::write(&path, bytes)?;
+    fs_err::write(&path, bytes)?;
     Ok(path)
 }
 
@@ -306,7 +306,7 @@ fn open_preview<'a>(control: &'a Control, client: &'a McpClient) -> Result<Rig<'
     let parsed = parse_preview_url(&preview_url);
     let state_path = PathBuf::from(std::env::var("HOME").unwrap_or_default())
         .join("Library/Application Support/Agent Screen/web-e2e.json");
-    let state_port = std::fs::read_to_string(&state_path)
+    let state_port = fs_err::read_to_string(&state_path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v["port"].as_u64())
@@ -495,7 +495,7 @@ fn check_frame_changes(rig: &Rig, first_path: &Path, last_path: &Path) -> Result
 fn check_small_change(rig: &Rig, mjpeg: &MjpegClient, last_path: &Path) -> Result<()> {
     let client = rig.client;
     let id = rig.id;
-    let mut baseline_bytes = std::fs::read(last_path)?;
+    let mut baseline_bytes = fs_err::read(last_path)?;
     while let Ok(part) = mjpeg.next_part(Duration::from_millis(200)) {
         baseline_bytes = part;
     }

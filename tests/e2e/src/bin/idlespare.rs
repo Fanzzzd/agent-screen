@@ -109,7 +109,7 @@ fn main() -> ExitCode {
 }
 
 fn read_log(extension: &str) -> String {
-    std::fs::read_to_string(
+    fs_err::read_to_string(
         std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
             .join("Library/Logs/Agent Screen/displays-e2e")
             .with_extension(extension),

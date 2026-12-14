@@ -189,7 +189,7 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(Default::default);
 
     let plist_path = bundle.join("Contents/Info.plist");
-    let mtime = std::fs::metadata(&plist_path)
+    let mtime = fs_err::metadata(&plist_path)
         .ok()
         .and_then(|m| m.modified().ok());
     if let Some((cached_mtime, exe)) = CACHE.lock().get(bundle)
@@ -199,7 +199,7 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     }
     // Safari's /Applications entry is a link into a cryptex; the running
     // app reports where it really is.
-    let canonical = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
+    let canonical = fs_err::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
     let exe = main_executable(&canonical);
     let mut cache = CACHE.lock();
     if cache.len() > 256 {

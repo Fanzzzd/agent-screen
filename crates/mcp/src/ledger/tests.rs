@@ -104,15 +104,16 @@ impl LegacyDir {
     }
 
     fn seed(&self, modified: Option<SystemTime>) -> &'static Store {
-        std::fs::remove_dir_all(&self.0).ok();
-        std::fs::create_dir_all(&self.0).unwrap();
+        fs_err::remove_dir_all(&self.0).ok();
+        fs_err::create_dir_all(&self.0).unwrap();
         let file = self.0.join("ledger-t.json");
-        std::fs::write(&file, LEGACY_JSON).unwrap();
+        fs_err::write(&file, LEGACY_JSON).unwrap();
         if let Some(time) = modified {
-            std::fs::File::options()
+            fs_err::OpenOptions::new()
                 .write(true)
                 .open(&file)
                 .unwrap()
+                .file()
                 .set_modified(time)
                 .unwrap();
         }
@@ -122,7 +123,7 @@ impl LegacyDir {
 
 impl Drop for LegacyDir {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).ok();
+        fs_err::remove_dir_all(&self.0).ok();
     }
 }
 

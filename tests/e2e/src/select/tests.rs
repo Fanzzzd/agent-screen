@@ -71,7 +71,7 @@ fn a_file_lands_in_its_areas() {
 #[test]
 fn every_glob_matches_a_file() {
     fn walk(dir: &std::path::Path, root: &std::path::Path, files: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 walk(&path, root, files);
@@ -109,7 +109,7 @@ fn every_glob_matches_a_file() {
 #[test]
 fn every_source_file_is_mapped() {
     fn walk_sources(dir: &std::path::Path, root: &std::path::Path, files: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if path
                 .file_name()

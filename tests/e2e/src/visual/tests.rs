@@ -95,7 +95,7 @@ fn manifest_of(dir: &Path, files: &[(&str, &[u8])]) -> Manifest {
         ..Manifest::default()
     };
     for (name, bytes) in files {
-        std::fs::write(dir.join(name), bytes).unwrap();
+        fs_err::write(dir.join(name), bytes).unwrap();
         manifest.files.insert(
             name.to_string(),
             Entry {
@@ -143,14 +143,14 @@ fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
         &[("a.en.light.png", b"one"), ("a.en.dark.png", b"two")],
     );
     // Files that aren't PNGs aren't the run's business.
-    std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
+    fs_err::write(dir.join("notes.txt"), b"mine").unwrap();
     manifest.write(dir).unwrap();
     let read = Manifest::read(dir).unwrap();
     assert_eq!(read, manifest);
     read.verify(dir).unwrap();
     assert_eq!(png_files(dir).unwrap(), ["a.en.dark.png", "a.en.light.png"]);
     // No temporary file is left beside it.
-    let left: Vec<String> = std::fs::read_dir(dir)
+    let left: Vec<String> = fs_err::read_dir(dir)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -159,18 +159,18 @@ fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
     assert!(left.is_empty(), "{left:?}");
 
     // A corrupted picture.
-    std::fs::write(dir.join("a.en.dark.png"), b"changed").unwrap();
+    fs_err::write(dir.join("a.en.dark.png"), b"changed").unwrap();
     let e = read.verify(dir).unwrap_err().to_string();
     assert!(e.contains("a.en.dark.png: sha256"), "{e}");
     // A missing one.
-    std::fs::remove_file(dir.join("a.en.dark.png")).unwrap();
+    fs_err::remove_file(dir.join("a.en.dark.png")).unwrap();
     let e = read.verify(dir).unwrap_err().to_string();
     assert!(e.contains("a.en.dark.png:"), "{e}");
     // One on disk the manifest doesn't list.
     let tmp2 = tempfile::tempdir().unwrap();
     let dir2 = tmp2.path();
     let m2 = manifest_of(dir2, &[("a.en.light.png", b"one")]);
-    std::fs::write(dir2.join("b.en.light.png"), b"stray").unwrap();
+    fs_err::write(dir2.join("b.en.light.png"), b"stray").unwrap();
     let e = m2.verify(dir2).unwrap_err().to_string();
     assert!(
         e.contains("b.en.light.png: on disk but not in the manifest"),
@@ -181,7 +181,7 @@ fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
     let dir3 = tmp3.path();
     let m4 = manifest_of(dir3, &[("a.en.light.png", b"one")]);
     m4.verify(dir3).unwrap();
-    std::fs::write(dir3.join("extra.png"), b"stray").unwrap();
+    fs_err::write(dir3.join("extra.png"), b"stray").unwrap();
     let e = m4.verify(dir3).unwrap_err().to_string();
     assert!(
         e.contains("extra.png: on disk but not in the manifest"),
