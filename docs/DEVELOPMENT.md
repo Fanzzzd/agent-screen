@@ -11,6 +11,7 @@ crates/model/      domain rules with no OS calls: displays, windows, key chords
 crates/colorsync/  the root helper that keeps ColorSync's display registry short (ADR 0009)
 crates/store/      the SQLite state store and sealed records (ADR 0035, ADR 0036)
 tests/e2e/         MCP scripts, user-side e2e tests and the README demo recorder
+fuzz/              standalone cargo-fuzz targets for parsers and control wire input (offline)
 vendor/            Zed's gpui_apple, patched
 docs/              ADRs, the AGENTS.md convention, Linux and Windows feasibility notes
 skills/            the agent-screen skill, docs/agents/AGENTS.md with frontmatter
@@ -218,6 +219,22 @@ cargo test -p agent-screen-model screen_edge # the Input Grant edge's outline: s
 The pages list the MCP tools and clients by hand, and `published_lists` fails CI when they drift from the code. When you add, rename or remove a tool or client, update `apps/website/public/mcp-clients/index.html` (the `#tools` cards and their counts, or the per-client sections), `llms.txt`, `llms-full.txt`, `virtual-display/index.html`, `README.md` and `docs/clients.md`; set `dateModified` and the Updated date on each changed page and its `lastmod` in `sitemap.xml`. The test's message names each file and line that disagrees.
 
 `mcp install` and Settings' Connect write the real clients' configs in your home folder. To try a change by hand, run the CLI with a temporary home, which keeps every config path inside it: `env -i HOME=$(mktemp -d) PATH=/usr/bin:/bin target/debug/AgentScreen mcp install --client cursor,goose`. No e2e script runs either.
+
+### Mutation testing and fuzzing (offline)
+
+Mutation testing and libFuzzer targets stay outside hot PR CI and run on demand:
+
+```sh
+# Mutation testing on crates/model (configured in .cargo/mutants.toml; requires cargo-mutants)
+pnpm check:mutants
+git diff origin/main > /tmp/diff.patch && cargo mutants --package agent-screen-model --in-diff /tmp/diff.patch
+
+# Standalone fuzz targets (requires nightly + cargo-fuzz)
+cargo +nightly fuzz run keychord_parse -- -max_total_time=60
+cargo +nightly fuzz run jsonc_parse -- -max_total_time=60
+cargo +nightly fuzz run control_ndjson -- -max_total_time=60
+cargo +nightly fuzz run tree_diff -- -max_total_time=60
+```
 
 End-to-end scripts drive the real app. Each is one file in `tests/e2e/src/bin`, run with `cargo e2e NAME`. `tests/e2e/src/manifest.rs` lists them all: the areas each covers, its tier, how it drives the app, whether you must keep your hands off the Mac while it runs, and the most displays it makes. A unit test fails when a script has no entry there, or when its line below sits under another area than its first.
 
