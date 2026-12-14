@@ -281,7 +281,7 @@ fn ending_destination_during_inflight_short_visit_preserves_return_priority() {
 }
 
 #[test]
-fn at_the_timeout_a_window_moving_to_the_call_or_landed_is_arriving() {
+fn at_the_timeout_a_window_moving_to_the_call_is_arriving() {
     let mut d = sessions();
     d.turn_join(123, 7, 30, "WeCom", 8, 0);
     assert!(!d.turns.arriving(123, 8));
@@ -301,11 +301,13 @@ fn at_the_timeout_a_window_moving_to_the_call_or_landed_is_arriving() {
     d.undo_transfer(moved);
     d.turns.stop_moving(123, tok);
     assert!(!d.turns.arriving(123, 8));
-    // It lands during the call's last check: still arriving, not a success.
+    // It lands by the call's last check: the call has it, no timeout.
     let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 300).unwrap();
     assert!(d.turn_moved_if(123, 8, Why::Done, None, 400, moved.move_token, None));
-    assert!(d.turns.arriving(123, 8));
-    assert!(!d.turns.arriving(123, 7));
+    d.finish_transfer(&moved);
+    assert!(!d.turns.arriving(123, 8));
+    assert!(d.turn_landed(123, 8));
+    assert!(!d.turn_landed(123, 7));
 }
 
 /// Display 10 is a second display of the asker's session (display 8's).

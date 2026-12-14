@@ -20,6 +20,7 @@ const INT_KEYS: &[&str] = &[
     "displayId",
     "down",
     "element",
+    "failMoves",
     "id",
     "idleMs",
     "injectKey",

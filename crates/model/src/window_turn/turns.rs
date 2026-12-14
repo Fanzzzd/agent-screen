@@ -440,17 +440,12 @@ impl Turns {
 
     /// Whether display `waiter`'s call for `window`, at its timeout, says
     /// the window is arriving (ADR 0030): the mover is moving it to
-    /// `waiter`, or it landed there during the call's last check. Either
-    /// way the call answers `window_pending` and applies no frame; the
-    /// repeat by `window_id` does. The timeout is a hard limit.
+    /// `waiter`. The call answers `window_pending` and applies no frame;
+    /// the repeat by `window_id` does. A window already there is no
+    /// timeout ([`crate::model::Displays::turn_landed`]).
     pub fn arriving(&self, window: WindowId, waiter: DisplayId) -> bool {
-        self.slot(window).is_some_and(|s| {
-            if s.moving {
-                s.moving_to == Some(waiter)
-            } else {
-                s.holder == waiter
-            }
-        })
+        self.slot(window)
+            .is_some_and(|s| s.moving && s.moving_to == Some(waiter))
     }
 
     pub fn slot_id(&self, window: WindowId) -> Option<u64> {

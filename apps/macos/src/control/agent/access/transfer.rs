@@ -132,21 +132,29 @@ pub(in crate::control::agent) async fn transfer_window_inner(
         },
         None => ReopenCheck::None,
     };
-    let begun = match place_and_hold_for_lifetime_with(
-        core,
-        target,
-        to,
-        to_initial,
-        prep.move_auth.clone(),
-        begun.review_source,
-        request_seq,
-        Some(begun.moved.to_serial()),
-        Some(begun.moved.serial()),
-        transfer_reopen,
-        cx,
-    )
-    .await
-    {
+    // `debugTurn`'s `failMoves` fails a mover's move here, before the
+    // window moves, so the unwind below runs as for a real failure.
+    let placed = if due.is_some() && crate::control::turn::take_failed_move() {
+        Err(format!(
+            "the {app} window could not move: its placement failed (debugTurn)"
+        ))
+    } else {
+        place_and_hold_for_lifetime_with(
+            core,
+            target,
+            to,
+            to_initial,
+            prep.move_auth.clone(),
+            begun.review_source,
+            request_seq,
+            Some(begun.moved.to_serial()),
+            Some(begun.moved.serial()),
+            transfer_reopen,
+            cx,
+        )
+        .await
+    };
+    let begun = match placed {
         Ok(()) => begun,
         Err(e) => xfer.unwind(&e, begun, &prep, cx).await?,
     };

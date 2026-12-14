@@ -4,9 +4,10 @@ use super::{
 };
 use crate::model::WindowTarget;
 use agent_screen_model::held::Held;
+use agent_screen_model::window_turn::wait::{Seen, Wake, wait_secs, wake};
 use agent_screen_model::window_turn::{Next, Turn, Why};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// How often the mover looks for a window due to move.
@@ -20,6 +21,13 @@ enum Failed {
 thread_local! {
     /// The mover runs.
     static MOVING: Cell<bool> = const { Cell::new(false) };
+    /// Moves of the mover still to fail, from the e2e instance's `debugTurn`.
+    static FAIL_MOVES: Cell<u32> = const { Cell::new(0) };
+    /// The `place_window` calls waiting in line, by `(window, waiter,
+    /// display_lifetime, wait_token)`: a failed move is published only to
+    /// a call still here (#503, #513).
+    static CALLS: RefCell<HashSet<(u32, DisplayId, u64, u64)>> =
+        RefCell::new(HashSet::new());
     /// A move to a waiter that failed, by `(window, waiter, display_lifetime, wait_token)`:
     /// only the exact matching `place_window` call consumes or clears it.
     static FAILED: RefCell<HashMap<(u32, DisplayId, u64, u64), Failed>> =
@@ -53,8 +61,7 @@ pub(in crate::control) async fn take_turn(
     let target = window.target;
     let w = target.window_id;
     let app = window.app.clone();
-    let seconds = timeout.unwrap_or(120.0).clamp(0.0, 600.0);
-    let until = Instant::now() + Duration::from_secs_f64(seconds);
+    let until = Instant::now() + Duration::from_secs_f64(wait_secs(timeout));
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     let bundle = off(cx, move || crate::mac::app::bundle_id(target.pid)).await;
@@ -94,79 +101,41 @@ pub(in crate::control) async fn take_turn(
         cx.notify();
         Ok(tok)
     })?;
-    if let (Some((_, lt)), Some(seq)) = (initial, request_seq) {
-        WAIT_SEQ.with(|m| m.borrow_mut().insert((w, id, lt, wait_token), seq));
+    if let Some((_, lt)) = initial {
+        CALLS.with(|m| m.borrow_mut().insert((w, id, lt, wait_token)));
+        if let Some(seq) = request_seq {
+            WAIT_SEQ.with(|m| m.borrow_mut().insert((w, id, lt, wait_token), seq));
+        }
     }
     log::info!(
         "display {id}: in line for window {w} ({app}), which display {} has",
         held.display
     );
     ensure_mover(core, cx);
+    let waiter = Waiter {
+        id,
+        initial,
+        w,
+        wait_token,
+        request_seq,
+        until,
+    };
     let mut looked = Instant::now();
     let outcome = loop {
-        let Standing {
-            arrived,
-            live,
-            known,
-            protected,
-            moving_to_us,
-            superseded,
-            moved_to,
-        } = core.read_with(cx, |c, _| {
-            Standing::read(
-                c,
-                id,
-                (w, wait_token),
-                initial,
-                bundle.as_deref(),
-                request_seq,
-            )
-        });
-        if !live {
-            break Err(crate::control::agent::ended_during_lifetime(
-                core, id, initial, cx,
-            ));
-        }
-        if arrived {
-            break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))]));
-        }
-        if let Some((_, lt)) = initial
-            && let Some(failed) = FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)))
-        {
-            break Err(match failed {
-                Failed::Error(message) => ControlError::failed(message),
-                Failed::Protected(message) => ControlError::with_code(PROTECTED, message),
-            });
-        }
-        if superseded && !moving_to_us {
-            break Err(withdrawn_error(&app));
-        }
-        // Another display of this session asked for the window: the place
-        // in line is that display's now, and the window goes there (#500).
-        if let Some(to) = moved_to
-            && !moving_to_us
-        {
-            break Err(replaced_by_error(&app, w, to));
-        }
-        if protected && !moving_to_us {
-            break Err(ControlError::with_code(
-                PROTECTED,
-                format!("the {app} window belongs to a Protected App"),
-            ));
-        }
-        if !known {
-            break Err(ControlError::not_found(format!(
-                "the {app} window is no longer with another session; call place_window again"
-            )));
+        let seen = core.read_with(cx, |c, _| waiter.seen(c, bundle.as_deref()));
+        match wake(seen) {
+            Wake::Wait => {}
+            Wake::Arrived => break Ok(Map::from_iter([("takenFrom".into(), json!(held.label))])),
+            ended => break Err(waiter.error(core, ended, seen, &app, cx)),
         }
         if looked.elapsed() >= Duration::from_secs(2) {
             looked = Instant::now();
             if let Some(error) = lost_window(core, id, initial, w, &app, cx).await {
                 break Err(error);
             }
-        }
-        if Instant::now() >= until {
-            break Err(timeout_error(core, id, initial, (w, wait_token), &app, cx));
+            // Check again at once: the window may have landed, a move to
+            // this call failed, or the timeout passed during the lookup.
+            continue;
         }
         cx.background_executor().timer(TICK).await;
     };
@@ -203,45 +172,84 @@ async fn lost_window(
     )))
 }
 
-/// Where a waiting display stands in line for window `w`.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is one fact the wait loop reads about the window in one step"
-)]
-struct Standing {
-    /// The display holds the window and none is moving it.
-    arrived: bool,
-    /// The display is the one that started the wait, and still live.
-    live: bool,
-    /// Some session still has the window.
-    known: bool,
-    protected: bool,
-    moving_to_us: bool,
-    /// The agent asked for another window since.
-    superseded: bool,
-    /// Another display of this session took the call's place in line (#500).
-    moved_to: Option<DisplayId>,
+/// A `place_window` call waiting in line for window `w`.
+#[derive(Clone, Copy)]
+struct Waiter {
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    w: u32,
+    wait_token: u64,
+    request_seq: Option<u64>,
+    until: Instant,
 }
 
-impl Standing {
-    fn read(
-        c: &Core,
-        id: DisplayId,
-        (w, wait_token): (u32, u64),
-        initial: Option<(crate::model::DisplayKind, u64)>,
-        bundle: Option<&str>,
-        request_seq: Option<u64>,
-    ) -> Self {
+impl Waiter {
+    /// The call's key in `CALLS`, `FAILED` and `WAIT_SEQ`.
+    fn key(self) -> Option<(u32, DisplayId, u64, u64)> {
+        self.initial
+            .map(|(_, lt)| (self.w, self.id, lt, self.wait_token))
+    }
+
+    /// Where the call stands in line, for [`wake`].
+    fn seen(self, c: &Core, bundle: Option<&str>) -> Seen {
+        let (id, w) = (self.id, self.w);
         let slot = c.displays.turns.slot(w);
-        Self {
-            arrived: slot.is_some_and(|s| s.holder == id && !s.moving),
-            live: initial
+        Seen {
+            live: self
+                .initial
                 .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)),
-            known: slot.is_some(),
+            arrived: c.displays.turn_landed(w, id),
+            failed: self
+                .key()
+                .is_some_and(|k| FAILED.with(|f| f.borrow().contains_key(&k))),
+            superseded: self
+                .request_seq
+                .is_some_and(|seq| !c.is_current_window_request(id, seq)),
             protected: c.autonomy.protected(bundle),
             moving_to_us: c.displays.turns.moving_to(w, id),
-            superseded: request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)),
-            moved_to: c.displays.turns.replaced_by(w, wait_token),
+            replaced_by: c.displays.turns.replaced_by(w, self.wait_token),
+            known: slot.is_some(),
+            due: Instant::now() >= self.until,
+        }
+    }
+
+    /// The error a check that ends the call with `wake` answers.
+    fn error(
+        self,
+        core: &Entity<Core>,
+        wake: Wake,
+        seen: Seen,
+        app: &str,
+        cx: &mut AsyncApp,
+    ) -> ControlError {
+        let (id, w) = (self.id, self.w);
+        match wake {
+            Wake::Ended => crate::control::agent::ended_during_lifetime(core, id, self.initial, cx),
+            Wake::Failed => {
+                match self
+                    .key()
+                    .and_then(|k| FAILED.with(|f| f.borrow_mut().remove(&k)))
+                {
+                    Some(Failed::Protected(message)) => ControlError::with_code(PROTECTED, message),
+                    Some(Failed::Error(message)) => ControlError::failed(message),
+                    None => ControlError::failed(format!("the {app} window could not move to you")),
+                }
+            }
+            Wake::Replaced => withdrawn_error(app),
+            // Another display of this session asked for the window: the
+            // place in line is that display's now, and the window goes
+            // there (#500).
+            Wake::ReplacedBy(to) => replaced_by_error(app, w, to),
+            Wake::Unknown => ControlError::not_found(format!(
+                "the {app} window is no longer with another session; call place_window again"
+            )),
+            Wake::Pending => pending(core, app, w, id, seen.protected && !seen.moving_to_us, cx),
+            Wake::Protected => ControlError::with_code(
+                PROTECTED,
+                format!("the {app} window belongs to a Protected App"),
+            ),
+            // The loop answers these itself and never passes them here.
+            Wake::Arrived | Wake::Wait => pending(core, app, w, id, false, cx),
         }
     }
 }
@@ -259,44 +267,20 @@ fn replaced_by_error(app: &str, w: u32, to: DisplayId) -> ControlError {
     ))
 }
 
-/// The answer at the call's queue timeout: the display ended, another
-/// display of the session took its place, or the window is still pending.
-fn timeout_error(
+/// The `window_pending` answer display `id`'s call for window `w` gives
+/// at its queue timeout, from [`timeout_message`]. `protected`: the
+/// window's app is a Protected App now.
+pub(in crate::control) fn pending(
     core: &Entity<Core>,
-    id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
-    (w, wait_token): (u32, u64),
     app: &str,
-    cx: &mut AsyncApp,
-) -> ControlError {
-    let live = core.read_with(cx, |c, _| {
-        initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
-    });
-    if !live {
-        return crate::control::agent::ended_during_lifetime(core, id, initial, cx);
-    }
-    // A replacement during the last window check still answers as one
-    // (#500), not as a timeout.
-    if let Some(to) = core.read_with(cx, |c, _| {
-        (!c.displays.turns.moving_to(w, id))
-            .then(|| c.displays.turns.replaced_by(w, wait_token))
-            .flatten()
-    }) {
-        return replaced_by_error(app, w, to);
-    }
-    pending_error(core, id, w, app, cx)
-}
-
-fn pending_error(
-    core: &Entity<Core>,
-    id: DisplayId,
     w: u32,
-    app: &str,
+    id: DisplayId,
+    protected: bool,
     cx: &mut AsyncApp,
 ) -> ControlError {
     let message = core.update(cx, |c, _| {
         let now = c.elapsed_ms();
-        timeout_message(&mut c.displays, app, w, id, now)
+        timeout_message(&mut c.displays, app, w, id, protected, now)
     });
     ControlError::with_code("window_pending", message)
 }
@@ -319,26 +303,32 @@ fn leave_line(
         c.displays.turns.call_done(w, wait_token);
     });
     if let Some((_, lt)) = initial {
+        CALLS.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
         FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)));
         WAIT_SEQ.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
     }
 }
 
 /// The `window_pending` text display `id`'s call for window `w` answers at
-/// its queue timeout, a hard limit. A window moving to the display, or
-/// landed there during the call's last check, is arriving: the call
-/// applies no frame, and the repeat by `window_id` does. The text carries
-/// the turn news it reads for this session, any window's.
+/// its queue timeout. A window moving to the display then is arriving: the
+/// call applies no frame, and the repeat by `window_id` does. A window that
+/// landed by the call's last check is no timeout: the call has it. The text
+/// carries the turn news it reads for this session, any window's.
 fn timeout_message<T>(
     displays: &mut agent_screen_model::model::Displays<T>,
     app: &str,
     w: u32,
     id: DisplayId,
+    protected: bool,
     now_ms: u64,
 ) -> String {
     let mut message = if displays.turns.arriving(w, id) {
         format!(
-            "the {app} window (window_id {w}) is moving to your display or has just arrived. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
+            "the {app} window (window_id {w}) is moving to your display. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
+        )
+    } else if protected {
+        format!(
+            "the {app} window belongs to a Protected App, and your timeout passed. Call place_window again to ask the user for it on a card, or do other work first"
         )
     } else {
         format!(
@@ -520,33 +510,30 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                 log::warn!(
                     "turn: window {window} could not move from display {from} to display {to}: {message}"
                 );
+                let failed = if code == PROTECTED {
+                    Failed::Protected(message)
+                } else {
+                    Failed::Error(message)
+                };
                 core.update(cx, |c, cx| {
                     let same_to = to_initial.is_some_and(|(_, lt)| {
                         c.displays.get(to).is_some_and(|d| d.lifetime == lt)
                     });
-                    if back {
-                        // It stays with its taker by today's rules, unless
-                        // its turn slot went or was replaced meanwhile (Take Back)
-                        // or `to` changed.
-                        if same_to
-                            && expected_slot_id
-                                .is_some_and(|sid| c.displays.turns.slot_id(window) == Some(sid))
-                        {
-                            c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
-                        }
-                    } else if let Some((_, lt)) = to_initial
-                        && let Some(tok) = expected_waiter_token
+                    // It stays with its taker by today's rules, unless its
+                    // turn slot went or was replaced meanwhile (Take Back) or
+                    // `to` changed.
+                    if back
                         && same_to
-                        && c.displays
-                            .turns
-                            .leave_call_token(window, to, tok, c.elapsed_ms())
+                        && expected_slot_id
+                            .is_some_and(|sid| c.displays.turns.slot_id(window) == Some(sid))
                     {
-                        let failed = if code == PROTECTED {
-                            Failed::Protected(message)
-                        } else {
-                            Failed::Error(message)
-                        };
-                        FAILED.with(|f| f.borrow_mut().insert((window, to, lt, tok), failed));
+                        c.displays.turns.set_turn(to, window, 0, "", Turn::Done);
+                    }
+                    if same_to
+                        && let Some((_, lt)) = to_initial
+                        && let Some(tok) = expected_waiter_token
+                    {
+                        publish_failure(c, (window, to, lt, tok), failed);
                     }
                     reconcile_ended_handovers(c, cx);
                     cx.notify();
@@ -557,6 +544,42 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
             return;
         }
     }
+}
+
+/// The call `to` waited in line with as the move started answers the
+/// failure, a return included (#503), while it still runs and no other
+/// display of its session took its place (#500). A call that already
+/// returned gets nothing: its next call joins the line again (#513). The
+/// rollback may have ended the call's turn in line already.
+fn publish_failure(c: &mut Core, key: (u32, DisplayId, u64, u64), failed: Failed) {
+    let (window, to, _, tok) = key;
+    if CALLS.with(|m| m.borrow().contains(&key))
+        && c.displays.turns.replaced_by(window, tok).is_none()
+    {
+        let now = c.elapsed_ms();
+        let _ = c.displays.turns.leave_call_token(window, to, tok, now);
+        FAILED.with(|f| f.borrow_mut().insert(key, failed));
+    } else {
+        log::info!(
+            "turn: display {to} has no call of its own waiting for window {window}; the failure stays in the log"
+        );
+    }
+}
+
+/// The mover's next `n` moves fail before the window moves, and roll
+/// back as a failed placement does: `debugTurn`'s `failMoves`, for the e2e
+/// instance.
+pub(in crate::control) fn fail_moves(n: u32) {
+    FAIL_MOVES.with(|f| f.set(n));
+}
+
+/// Whether this move of the mover is one `debugTurn` asked to fail.
+pub(in crate::control) fn take_failed_move() -> bool {
+    FAIL_MOVES.with(|f| {
+        let n = f.get();
+        f.set(n.saturating_sub(1));
+        n > 0
+    })
 }
 
 /// A move the mover picked that no longer stands when it starts.
@@ -674,7 +697,7 @@ mod tests {
     fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
         let mut d = holder_and_asker();
         d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        let message = timeout_message(&mut d, "WeCom", 123, 8, 40);
+        let message = timeout_message(&mut d, "WeCom", 123, 8, false, 40);
         assert_eq!(repeat_id(&message), 123, "{message}");
         assert!(
             message.contains("(display_id, x, y, width, height)"),
@@ -688,32 +711,23 @@ mod tests {
         );
     }
 
-    /// `WeCom` lands on display 8 during the call's last check: the call
-    /// still answers `window_pending`, so it applies no frame, and the
-    /// repeat by the answer's `window_id` frames the window in place.
-    /// A repeat by app name would not.
-    #[test]
-    fn a_window_landed_at_the_timeout_is_framed_by_the_repeat_by_id() {
-        use agent_screen_model::placement::frame_in_place;
-        let mut d = holder_and_asker();
-        let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        assert!(d.turn_moved_if(123, 8, Why::Done, None, 40, moved.move_token, None));
-        d.finish_transfer(&moved);
-        let message = timeout_message(&mut d, "WeCom", 123, 8, 50);
-        assert!(message.contains("has just arrived"), "{message}");
-        let id = repeat_id(&message);
-        // WeCom is on display 8 beside a window of its own.
-        let here = [789, 123];
-        assert_eq!(frame_in_place(Some(id), here), Some(123));
-        assert_eq!(frame_in_place(None, here), None);
-    }
-
     /// Still in line at the timeout: the usual `window_pending`, no `window_id`.
     #[test]
     fn a_call_in_line_at_the_timeout_gets_the_usual_answer() {
         let mut d = holder_and_asker();
-        let message = timeout_message(&mut d, "WeCom", 123, 8, 40);
+        let message = timeout_message(&mut d, "WeCom", 123, 8, false, 40);
         assert!(message.contains("with another agent session"), "{message}");
         assert!(!message.contains("window_id"), "{message}");
+    }
+
+    /// A Protected App's window at the timeout: the repeat asks the user on
+    /// a card, so the answer doesn't say nobody asks them (#509).
+    #[test]
+    fn a_protected_app_at_the_timeout_says_the_repeat_asks_the_user() {
+        let mut d = holder_and_asker();
+        let message = timeout_message(&mut d, "WeCom", 123, 8, true, 40);
+        assert!(message.contains("Protected App"), "{message}");
+        assert!(message.contains("on a card"), "{message}");
+        assert!(!message.contains("Nobody asks the user"), "{message}");
     }
 }
