@@ -189,3 +189,17 @@ fn page_localizes_readonly_text_and_frame_reuses_feed_with_grace() {
         assert!(events_rx.try_recv().is_err());
     });
 }
+
+#[test]
+fn state_file_deletion_requires_matching_pid() {
+    assert!(owns_state_file(r#"{"port":8080,"pid":42}"#, 42));
+    assert!(owns_state_file(r#"{"pid":42}"#, 42));
+    assert!(!owns_state_file(r#"{"port":8080,"pid":99}"#, 42));
+    assert!(!owns_state_file(r#"{"pid":99}"#, 42));
+    assert!(!owns_state_file(r#"{"port":8080}"#, 42));
+    assert!(!owns_state_file("[42]", 42));
+    assert!(!owns_state_file("[8080, 42]", 42));
+    assert!(!owns_state_file("42", 42));
+    assert!(!owns_state_file("not json", 42));
+    assert!(!owns_state_file("", 42));
+}

@@ -1,21 +1,26 @@
-use super::args::Args;
+use super::args::parse_user_instruction;
+use super::schema::input_queue::{
+    ControlOwnerParam, RequestControlParams, RequestHelpParams, WaitForControlParams,
+};
 use super::{Output, image};
 use crate::control::{Control, ControlError, Object};
 use serde_json::{Value, json};
 
-pub(super) async fn wait(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
-    let (out, shot) = wait_for_control(
-        control,
-        a.require_int("display_id")?,
-        a.number("timeout_seconds")?,
-    )
-    .await?;
+pub(super) async fn wait(
+    p: WaitForControlParams,
+    control: &Control,
+) -> Result<Output, ControlError> {
+    let (out, shot) =
+        wait_for_control(control, p.display_id.0, p.timeout_seconds.map(|t| t.0)).await?;
     Ok(with_shot(out, shot))
 }
 
-pub(super) async fn request_help(a: &Args<'_>, control: &Control) -> Result<Output, ControlError> {
-    let display = a.require_int("display_id")?;
-    if let Some(words) = a.user_instruction()? {
+pub(super) async fn request_help(
+    p: RequestHelpParams,
+    control: &Control,
+) -> Result<Output, ControlError> {
+    let display = p.display_id.0;
+    if let Some(words) = parse_user_instruction(p.user_instruction)? {
         control
             .call(
                 "answerHelp",
@@ -29,22 +34,22 @@ pub(super) async fn request_help(a: &Args<'_>, control: &Control) -> Result<Outp
             "note": "The Help Request ended on the user's words as you relayed them; Agent Screen didn't check them against the chat. Take a screenshot before you go on."
         })));
     }
-    if a.flag("withdraw") {
+    if p.withdraw.unwrap_or(false) {
         let reply = control
             .call("withdrawHelp", json!({ "displayId": display }))
             .await?;
         let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
         return Ok(Output::Object(json!({ "withdrawn": withdrawn })));
     }
-    let reason = a
-        .string("reason")?
+    let reason = p
+        .reason
         .ok_or_else(|| ControlError::invalid("reason is required"))?;
     // `answers`: this server tells the agent each answer, so the user
     // is offered Continue, Reply and Give a Window (ADR 0015).
     let asked = control
         .call(
             "requestHelp",
-            json!({ "displayId": display, "reason": reason, "steps": a.0.get("steps"), "answers": true }),
+            json!({ "displayId": display, "reason": reason, "steps": p.steps, "answers": true }),
         )
         .await?;
     // The user answered the last Help Request after its wait ended:
@@ -58,40 +63,39 @@ pub(super) async fn request_help(a: &Args<'_>, control: &Control) -> Result<Outp
         out["answeredEarlier"] = json!(true);
         return Ok(Output::Object(out));
     }
-    let (out, shot) = wait_for_control(control, display, a.number("timeout_seconds")?).await?;
+    let (out, shot) = wait_for_control(control, display, p.timeout_seconds.map(|t| t.0)).await?;
     Ok(with_shot(out, shot))
 }
 
 pub(super) async fn request_control(
-    a: &Args<'_>,
+    p: RequestControlParams,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    let display = a.require_int("display_id")?;
-    let control_arg = a.one_of("control", &["agent", "user"])?;
-    if let Some(words) = a.user_instruction()? {
-        let to = control_arg.unwrap_or_else(|| "agent".into());
+    let display = p.display_id.0;
+    if let Some(words) = parse_user_instruction(p.user_instruction)? {
+        let to = p.control.unwrap_or(ControlOwnerParam::Agent);
         let reply = control
             .call(
                 "requestControl",
                 json!({ "displayId": display, "userInstruction": words, "control": to }),
             )
             .await?;
-        return Ok(Output::Object(chat_control_output(&reply, &to)));
+        return Ok(Output::Object(chat_control_output(&reply, to.as_ref())));
     }
-    if control_arg.is_some() {
+    if p.control.is_some() {
         return Err(ControlError::invalid(
             "control needs user_instruction: the user's words from the chat",
         ));
     }
-    if a.flag("withdraw") {
+    if p.withdraw.unwrap_or(false) {
         let reply = control
             .call("withdrawControlRequest", json!({ "displayId": display }))
             .await?;
         let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
         return Ok(Output::Object(json!({ "withdrawn": withdrawn })));
     }
-    let resume = a.string("resume")?.filter(|r| !r.trim().is_empty());
-    let reason = match (&resume, a.string("reason")?) {
+    let resume = p.resume.filter(|r| !r.trim().is_empty());
+    let reason = match (&resume, p.reason) {
         (Some(why), _) => why.clone(),
         (None, Some(reason)) => reason,
         (None, None) => return Err(ControlError::invalid("reason is required")),
@@ -101,7 +105,7 @@ pub(super) async fn request_control(
     // ends the Takeover itself, on the signal it heard (ADR 0027). Refused,
     // it asks the user nothing.
     if resume.is_some() {
-        let id = a.int("signal_id")?.ok_or_else(|| {
+        let id = p.signal_id.ok_or_else(|| {
             ControlError::invalid(
                 "signal_id is required with resume: pass the signal_id from the user_may_be_done reply",
             )
@@ -114,7 +118,8 @@ pub(super) async fn request_control(
     if asked.get("resumed").is_some() {
         return Ok(Output::Object(resumed_output(&asked)));
     }
-    let (mut out, shot) = wait_for_control(control, display, a.number("timeout_seconds")?).await?;
+    let (mut out, shot) =
+        wait_for_control(control, display, p.timeout_seconds.map(|t| t.0)).await?;
     if asked.get("alreadyAsked") == Some(&Value::Bool(true)) {
         out["alreadyAsked"] = json!(true);
     }

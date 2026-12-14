@@ -1,5 +1,5 @@
 use super::{args, scripted, shot};
-use crate::tools::args::Args;
+use crate::tools::args::decode;
 use crate::tools::takeover::{
     chat_control_output, describe_wait, request_control, resumed_output, wait_for_control,
 };
@@ -333,9 +333,10 @@ async fn a_refused_resume_asks_the_user_nothing() {
             ("waitForControl", Ok(may_be_done(9))),
         ]);
         let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
-        let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
-            .await
-            .unwrap()
+        let Output::Object(out) =
+            request_control(decode(args.as_object().unwrap()).unwrap(), &control)
+                .await
+                .unwrap()
         else {
             panic!("an object");
         };
@@ -355,7 +356,7 @@ async fn a_resume_to_an_old_app_waits_as_a_request_does() {
         ("waitForControl", Ok(json!({ "resolution": "handedBack" }))),
     ]);
     let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
-    let Output::Object(out) = request_control(&Args(args.as_object().unwrap()), &control)
+    let Output::Object(out) = request_control(decode(args.as_object().unwrap()).unwrap(), &control)
         .await
         .unwrap()
     else {

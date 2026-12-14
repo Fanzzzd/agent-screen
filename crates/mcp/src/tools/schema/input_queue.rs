@@ -1,14 +1,99 @@
 //! Tools for the Input Queue and for taking turns with the user.
 
-use super::parameters::{
-    display_id, expect_seconds_schema, object, purpose_schema, timeout, user_instruction,
-};
+use super::super::args::opt_whole_i64;
+use super::parameters::{DisplayIdParam, ExpectSecondsParam, PurposeParam, TimeoutSecondsParam};
 use super::{PLAIN, READ_ONLY, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::AsRefStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum InputQueueActionParam {
+    Request,
+    Wait,
+    Status,
+    Withdraw,
+    Defer,
+    Done,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct InputQueueParams {
+    pub(crate) display_id: DisplayIdParam,
+    pub(crate) action: InputQueueActionParam,
+    /// The request_id reported by the blocked action or input_queue.
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    #[schemars(range(min = 1))]
+    pub(crate) request_id: Option<i64>,
+    /// For request: a stable token for this intended action. Reuse it when retrying the same request.
+    #[schemars(length(min = 1, max = 2048))]
+    pub(crate) operation: Option<String>,
+    /// For request: what the user is being asked to approve.
+    #[schemars(length(min = 1, max = 300))]
+    pub(crate) reason: Option<String>,
+    /// For defer: peer label from queue to move this request behind.
+    #[schemars(length(min = 1, max = 80))]
+    pub(crate) after: Option<String>,
+    pub(crate) purpose: Option<PurposeParam>,
+    pub(crate) expect_seconds: Option<ExpectSecondsParam>,
+    /// For request or wait: seconds to wait. Default 60. Timeout keeps the request queued.
+    #[schemars(range(min = 0.0, max = 60.0))]
+    pub(crate) timeout_seconds: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct WaitForControlParams {
+    pub(crate) display_id: DisplayIdParam,
+    pub(crate) timeout_seconds: Option<TimeoutSecondsParam>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct RequestHelpParams {
+    pub(crate) display_id: DisplayIdParam,
+    /// What you need the user to do, in one short sentence.
+    pub(crate) reason: Option<String>,
+    /// Up to 5 short steps, when the reason alone can't say how. The Viewer lists them while the user is in control.
+    #[schemars(length(max = 5))]
+    pub(crate) steps: Option<Vec<String>>,
+    /// Take back the open request instead; reason is then not needed.
+    pub(crate) withdraw: Option<bool>,
+    /// The user's own words from this chat that tell you to go on without them stepping in, quoted exactly. Agent Screen can't see the chat; it shows and records them.
+    pub(crate) user_instruction: Option<String>,
+    pub(crate) timeout_seconds: Option<TimeoutSecondsParam>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::AsRefStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum ControlOwnerParam {
+    Agent,
+    User,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct RequestControlParams {
+    pub(crate) display_id: DisplayIdParam,
+    /// Why you need the display back, in one short sentence.
+    pub(crate) reason: Option<String>,
+    /// Take back the open request instead; reason is then not needed.
+    pub(crate) withdraw: Option<bool>,
+    /// After state: user_may_be_done, what you saw that shows your step is done, in one short sentence. Ends the Takeover; reason is then not needed.
+    pub(crate) resume: Option<String>,
+    /// With resume: the signal_id from the user_may_be_done reply.
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    pub(crate) signal_id: Option<i64>,
+    /// The user's own words from this chat that tell you to continue, or to stop and let them take over, quoted exactly. Agent Screen can't see the chat; it shows and records them.
+    pub(crate) user_instruction: Option<String>,
+    /// With user_instruction: agent (default) hands the display back to you; user starts a Takeover.
+    pub(crate) control: Option<ControlOwnerParam>,
+    pub(crate) timeout_seconds: Option<TimeoutSecondsParam>,
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        tool(
+        tool::<InputQueueParams>(
             "input_queue",
             "Inspect or withdraw an input request",
             &[
@@ -25,23 +110,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "After input_pending, don't continue a split drag or assume success;",
                 "use a background alternative or request_help.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "action": { "type": "string", "enum": ["request", "wait", "status", "withdraw", "defer", "done"] },
-                    "request_id": { "type": "integer", "minimum": 1, "description": "The request_id reported by the blocked action or input_queue." },
-                    "operation": { "type": "string", "minLength": 1, "maxLength": 2048, "description": "For request: a stable token for this intended action. Reuse it when retrying the same request." },
-                    "reason": { "type": "string", "minLength": 1, "maxLength": 300, "description": "For request: what the user is being asked to approve." },
-                    "after": { "type": "string", "minLength": 1, "maxLength": 80, "description": "For defer: peer label from queue to move this request behind." },
-                    "purpose": purpose_schema(),
-                    "expect_seconds": expect_seconds_schema(),
-                    "timeout_seconds": { "type": "number", "minimum": 0, "maximum": 60, "description": "For request or wait: seconds to wait. Default 60. Timeout keeps the request queued." },
-                }),
-                &["display_id", "action"],
-            ),
             PLAIN,
         ),
-        tool(
+        tool::<WaitForControlParams>(
             "wait_for_control",
             "Wait for the user to hand the display back",
             &[
@@ -51,13 +122,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "returns here. When they collapse it or stop touching the display, it also returns state: user_may_be_done",
                 "with a screenshot: check your step, then call request_control with resume if it is done, or wait again.",
             ],
-            object(
-                json!({ "display_id": display_id(), "timeout_seconds": timeout() }),
-                &["display_id"],
-            ),
             READ_ONLY,
         ),
-        tool(
+        tool::<RequestHelpParams>(
             "request_help",
             "Ask the user to step in",
             &[
@@ -71,20 +138,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "use it only for an explicit answer the user gave in this chat. After a Takeover it can return",
                 "state: user_may_be_done; see request_control's resume.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "reason": { "type": "string", "description": "What you need the user to do, in one short sentence." },
-                    "steps": { "type": "array", "items": { "type": "string" }, "maxItems": 5, "description": "Up to 5 short steps, when the reason alone can't say how. The Viewer lists them while the user is in control." },
-                    "withdraw": { "type": "boolean", "description": "Take back the open request instead; reason is then not needed." },
-                    "user_instruction": user_instruction("go on without them stepping in"),
-                    "timeout_seconds": timeout()
-                }),
-                &["display_id"],
-            ),
             PLAIN,
         ),
-        tool(
+        tool::<RequestControlParams>(
             "request_control",
             "Ask the user to hand the display back",
             &[
@@ -100,19 +156,6 @@ pub(super) fn tools() -> Vec<Value> {
                 "with what you saw and that reply's signal_id: the Takeover ends, and the user sees a notice with Take Over. It is refused while the",
                 "user is still touching the display, after they chose Keep Control, and with no sign they are done; a refusal asks them nothing.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "reason": { "type": "string", "description": "Why you need the display back, in one short sentence." },
-                    "withdraw": { "type": "boolean", "description": "Take back the open request instead; reason is then not needed." },
-                    "resume": { "type": "string", "description": "After state: user_may_be_done, what you saw that shows your step is done, in one short sentence. Ends the Takeover; reason is then not needed." },
-                    "signal_id": { "type": "integer", "description": "With resume: the signal_id from the user_may_be_done reply." },
-                    "user_instruction": user_instruction("continue, or to stop and let them take over"),
-                    "control": { "type": "string", "enum": ["agent", "user"], "description": "With user_instruction: agent (default) hands the display back to you; user starts a Takeover." },
-                    "timeout_seconds": timeout()
-                }),
-                &["display_id"],
-            ),
             PLAIN,
         ),
     ]

@@ -13,6 +13,7 @@ use crate::model::DisplayId;
 use agent_screen_model::web_preview::TOKEN_BYTES;
 use futures::channel::mpsc;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::os::unix::fs::PermissionsExt;
@@ -66,6 +67,24 @@ fn random_token_bytes() -> [u8; TOKEN_BYTES] {
     out
 }
 
+#[derive(Serialize)]
+struct WebStateFile {
+    port: u16,
+    pid: u32,
+}
+
+#[derive(Deserialize)]
+struct WebStateOwner {
+    pid: u32,
+}
+
+fn owns_state_file(contents: &str, pid: u32) -> bool {
+    let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(contents) else {
+        return false;
+    };
+    serde_json::from_value::<WebStateOwner>(value).is_ok_and(|state| state.pid == pid)
+}
+
 fn write_state_file(port: u16) -> std::io::Result<()> {
     let path = agent_screen_mcp::endpoint::web_state_path();
     if let Some(parent) = path.parent() {
@@ -73,11 +92,11 @@ fn write_state_file(port: u16) -> std::io::Result<()> {
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).ok();
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let body = json!({
-        "port": port,
-        "pid": std::process::id(),
+    let body = serde_json::to_string(&WebStateFile {
+        port,
+        pid: std::process::id(),
     })
-    .to_string();
+    .map_err(std::io::Error::other)?;
     std::fs::write(&tmp, body)?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).ok();
     std::fs::rename(&tmp, &path)?;
@@ -100,11 +119,7 @@ pub(crate) fn delete_state() {
     let Ok(contents) = std::fs::read_to_string(&path) else {
         return;
     };
-    let owns = serde_json::from_str::<Value>(&contents)
-        .ok()
-        .and_then(|v| v.get("pid")?.as_u64())
-        .is_none_or(|pid| pid == u64::from(std::process::id()));
-    if owns {
+    if owns_state_file(&contents, std::process::id()) {
         std::fs::remove_file(path).ok();
     }
 }

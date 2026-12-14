@@ -1,12 +1,91 @@
 //! Tools for diagnostics and bug reports.
 
-use super::parameters::object;
 use super::{OPEN_WORLD, READ_ONLY, tool};
-use serde_json::{Value, json};
+use crate::control::ControlError;
+use agent_screen_model::report::{Draft, Reproducible, Step};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+#[derive(Deserialize, JsonSchema)]
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "braced empty struct derives an empty JSON object schema instead of null"
+)]
+pub(crate) struct EmptyParams {}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReproducibleParam {
+    Always,
+    Sometimes,
+    Once,
+    Unknown,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ReportCallParam {
+    pub(crate) tool: String,
+    pub(crate) arguments: Option<Map<String, Value>>,
+    /// What the call returned, shortened.
+    pub(crate) result: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ReportIssueParams {
+    /// One line naming the failure, such as "computer left_click on a Safari tab does nothing".
+    pub(crate) title: String,
+    /// What you did, in order, as sentences about Agent Screen's tools.
+    pub(crate) steps: Option<Vec<String>>,
+    /// The Agent Screen tool calls that led to the failure, in order. Arguments keep only handles, coordinates, actions and sizes; text, titles, URLs and paths are removed.
+    pub(crate) calls: Option<Vec<ReportCallParam>>,
+    /// What you expected to happen.
+    pub(crate) expected: String,
+    /// What happened instead.
+    pub(crate) actual: String,
+    /// Whether doing it again fails again. Default unknown.
+    pub(crate) reproducible: Option<ReproducibleParam>,
+    /// The Agent Screen tool that failed, such as computer.
+    pub(crate) tool: Option<String>,
+    /// The error text that tool returned, exactly. Reports with the same tool and error count as the same failure.
+    pub(crate) error: Option<String>,
+}
+
+impl ReportIssueParams {
+    pub(crate) fn into_draft(self) -> Result<Draft, ControlError> {
+        let notes = self.steps.unwrap_or_default().into_iter().map(Step::Note);
+        let calls = self
+            .calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| Step::Call {
+                tool: c.tool,
+                arguments: c.arguments.unwrap_or_default(),
+                result: c.result,
+            });
+        let reproducible = match self.reproducible.unwrap_or(ReproducibleParam::Unknown) {
+            ReproducibleParam::Always => Reproducible::Always,
+            ReproducibleParam::Sometimes => Reproducible::Sometimes,
+            ReproducibleParam::Once => Reproducible::Once,
+            ReproducibleParam::Unknown => Reproducible::Unknown,
+        };
+        Draft {
+            title: self.title,
+            steps: notes.chain(calls).collect(),
+            expected: self.expected,
+            actual: self.actual,
+            reproducible,
+            tool: self.tool,
+            error: self.error,
+        }
+        .validate()
+        .map_err(ControlError::invalid)
+    }
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        tool(
+        tool::<EmptyParams>(
             "get_diagnostics",
             "Collect bug report diagnostics",
             &[
@@ -14,10 +93,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "To report an Agent Screen bug yourself, call report_issue, which includes this report.",
                 "Works before create_display. Starts nothing, changes nothing and uploads nothing.",
             ],
-            object(json!({}), &[]),
             READ_ONLY,
         ),
-        tool(
+        tool::<ReportIssueParams>(
             "report_issue",
             "Report an Agent Screen bug",
             &[
@@ -30,35 +108,6 @@ pub(super) fn tools() -> Vec<Value> {
                 "The result shows the report as it would be sent and a status: waiting_for_user, duplicate (with the known issue's number),",
                 "fixed_in_newer_release (ask the user to update), already_reported, too_many or off. Tell the user what happened.",
             ],
-            object(
-                json!({
-                    "title": { "type": "string", "description": "One line naming the failure, such as \"computer left_click on a Safari tab does nothing\"." },
-                    "steps": {
-                        "type": "array",
-                        "description": "What you did, in order, as sentences about Agent Screen's tools.",
-                        "items": { "type": "string" }
-                    },
-                    "calls": {
-                        "type": "array",
-                        "description": "The Agent Screen tool calls that led to the failure, in order. Arguments keep only handles, coordinates, actions and sizes; text, titles, URLs and paths are removed.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": { "type": "string" },
-                                "arguments": { "type": "object" },
-                                "result": { "type": "string", "description": "What the call returned, shortened." }
-                            },
-                            "required": ["tool"]
-                        }
-                    },
-                    "expected": { "type": "string", "description": "What you expected to happen." },
-                    "actual": { "type": "string", "description": "What happened instead." },
-                    "reproducible": { "type": "string", "enum": ["always", "sometimes", "once", "unknown"], "description": "Whether doing it again fails again. Default unknown." },
-                    "tool": { "type": "string", "description": "The Agent Screen tool that failed, such as computer." },
-                    "error": { "type": "string", "description": "The error text that tool returned, exactly. Reports with the same tool and error count as the same failure." }
-                }),
-                &["title", "expected", "actual"],
-            ),
             OPEN_WORLD,
         ),
     ]

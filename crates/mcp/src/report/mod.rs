@@ -353,7 +353,7 @@ pub async fn run(
     sender: &dyn Sender,
     cancelled: crate::tools::Cancelled,
 ) -> Result<Value, ControlError> {
-    let draft = Draft::from_args(args).map_err(ControlError::invalid)?;
+    let draft = crate::tools::decode::<crate::tools::ReportIssueParams>(args)?.into_draft()?;
     let context = report_context(control, session).await?;
     let Prepared {
         mut report,

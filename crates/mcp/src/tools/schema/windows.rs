@@ -1,15 +1,77 @@
 //! Tools for finding and placing windows.
 
+use super::super::args::opt_whole_i64;
 use super::parameters::{
-    at_step_end_schema, display_id, expect_seconds_schema, in_seconds_schema, object,
-    purpose_schema, turn, user_instruction,
+    AtStepEndParam, DisplayIdParam, ExpectSecondsParam, InSecondsParam, PurposeParam, TurnParam,
 };
 use super::{PLAIN, READ_ONLY, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::AsRefStr)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum WindowAccessActionParam {
+    Grant,
+    Revoke,
+    Return,
+    Status,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct WindowAccessParams {
+    pub(crate) display_id: DisplayIdParam,
+    pub(crate) action: WindowAccessActionParam,
+    /// For grant and revoke: app names or bundle ids, e.g. "Safari" or "com.utmapp.UTM".
+    pub(crate) apps: Option<Vec<String>>,
+    /// For grant: every app. For return: every Handover. revoke without apps takes back the whole grant.
+    pub(crate) all: Option<bool>,
+    /// For return: the Handover to give back.
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    pub(crate) window_id: Option<i64>,
+    /// The user's own words from this chat that tell you to do this; required for grant and return, quoted exactly. Agent Screen can't see the chat; it shows and records them.
+    pub(crate) user_instruction: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ListWindowsParams {
+    pub(crate) display_id: DisplayIdParam,
+    /// List your apps' windows that opened off the display, and your windows that left it.
+    pub(crate) strays: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct PlaceWindowParams {
+    pub(crate) display_id: DisplayIdParam,
+    /// The window to move: a stray, the user's (on their screen or on a display no session uses), one on another of your displays, another session's (it moves by turn), or one already here.
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    pub(crate) window_id: Option<i64>,
+    /// Instead of window_id: the app whose front window to move, by name or bundle id, e.g. "UTM" or "com.utmapp.UTM".
+    pub(crate) app: Option<String>,
+    /// Left edge in screenshot pixels from the display's left edge.
+    pub(crate) x: Option<f64>,
+    /// Top edge in screenshot pixels from the display's top edge.
+    pub(crate) y: Option<f64>,
+    /// Width in screenshot pixels.
+    pub(crate) width: Option<f64>,
+    /// Height in screenshot pixels.
+    pub(crate) height: Option<f64>,
+    /// How long to wait for the user to answer a request for one of their windows, or for another session's window, 1 to 600. Default 120.
+    #[schemars(range(min = 1.0, max = 600.0))]
+    pub(crate) timeout_seconds: Option<f64>,
+    /// The user's own words from this chat that tell you to take this window, quoted exactly. Agent Screen can't see the chat; it shows and records them.
+    pub(crate) user_instruction: Option<String>,
+    pub(crate) expect_seconds: Option<ExpectSecondsParam>,
+    pub(crate) turn: Option<TurnParam>,
+    pub(crate) purpose: Option<PurposeParam>,
+    pub(crate) in_seconds: Option<InSecondsParam>,
+    pub(crate) at_step_end: Option<AtStepEndParam>,
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        tool(
+        tool::<WindowAccessParams>(
             "window_access",
             "Use the user's windows on their word",
             &[
@@ -22,20 +84,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "you to take it again. revoke takes back the grant, or the apps named. return gives Handovers back,",
                 "never your own windows. return and status cover display_id only. Every action returns the status.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "action": { "type": "string", "enum": ["grant", "revoke", "return", "status"] },
-                    "apps": { "type": "array", "items": { "type": "string" }, "description": "For grant and revoke: app names or bundle ids, e.g. \"Safari\" or \"com.utmapp.UTM\"." },
-                    "all": { "type": "boolean", "description": "For grant: every app. For return: every Handover. revoke without apps takes back the whole grant." },
-                    "window_id": { "type": "integer", "description": "For return: the Handover to give back." },
-                    "user_instruction": user_instruction("do this; required for grant and return")
-                }),
-                &["display_id", "action"],
-            ),
             PLAIN,
         ),
-        tool(
+        tool::<ListWindowsParams>(
             "list_windows",
             "List windows on the display",
             &[
@@ -48,16 +99,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "On a virtual Agent Display it never lists the user's windows (call place_window to ask for one); on a User Display it lists the windows on that physical screen.",
                 "On a phone, its screen is window 1, and apps lists the package or bundle ids launch_app takes.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "strays": { "type": "boolean", "description": "List your apps' windows that opened off the display, and your windows that left it." }
-                }),
-                &["display_id"],
-            ),
             READ_ONLY,
         ),
-        tool(
+        tool::<PlaceWindowParams>(
             "place_window",
             "Place a window on the display",
             &[
@@ -77,25 +121,6 @@ pub(super) fn tools() -> Vec<Value> {
                 "or resize it there. For a window already on this display, no frame arguments leaves its frame unchanged.",
                 "An explicit frame stays below the reserved menu bar strip, and the result's window is the frame the window ended with.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "window_id": { "type": "integer", "description": "The window to move: a stray, the user's (on their screen or on a display no session uses), one on another of your displays, another session's (it moves by turn), or one already here." },
-                    "app": { "type": "string", "description": "Instead of window_id: the app whose front window to move, by name or bundle id, e.g. \"UTM\" or \"com.utmapp.UTM\"." },
-                    "x": { "type": "number", "description": "Left edge in screenshot pixels from the display's left edge." },
-                    "y": { "type": "number", "description": "Top edge in screenshot pixels from the display's top edge." },
-                    "width": { "type": "number", "description": "Width in screenshot pixels." },
-                    "height": { "type": "number", "description": "Height in screenshot pixels." },
-                    "timeout_seconds": { "type": "number", "minimum": 1, "maximum": 600, "description": "How long to wait for the user to answer a request for one of their windows, or for another session's window, 1 to 600. Default 120." },
-                    "user_instruction": user_instruction("take this window"),
-                    "turn": turn("this window"),
-                    "purpose": purpose_schema(),
-                    "expect_seconds": expect_seconds_schema(),
-                    "in_seconds": in_seconds_schema(),
-                    "at_step_end": at_step_end_schema()
-                }),
-                &["display_id"],
-            ),
             PLAIN,
         ),
     ]
