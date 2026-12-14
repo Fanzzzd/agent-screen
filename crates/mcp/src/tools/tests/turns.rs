@@ -68,7 +68,7 @@ async fn the_news_of_a_refused_trailing_turn_rides_on_the_tools_answer() {
     ]);
     let Ok(Output::Content(content)) = tool(
         "computer",
-        serde_json::json!({ "display_id": 7, "action": "screenshot", "window_id": 5, "turn": "done" }),
+        serde_json::json!({ "display_id": 7, "action": "screenshot", "turn": "done" }),
         &control,
     )
     .await
