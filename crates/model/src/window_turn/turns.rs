@@ -2,7 +2,7 @@ use super::{
     Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS, Promise, Slot,
     Turn, Usage, Waiter, WindowId, clean_purpose,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Every window's turn, visit and line, and what each session has yet to
 /// hear.
@@ -22,6 +22,20 @@ pub struct Turns {
     /// (`front_queue::look_kept`) invalidate only when a Window Turn crossed
     /// that display while probing (#412).
     move_epochs: BTreeMap<DisplayId, u64>,
+    /// Windows placements between one session's displays move now, with
+    /// each placement's token (`Turns::placing_within`), until it lands or
+    /// rolls back. Kept apart from the slots so a turn that starts or ends
+    /// meanwhile still sees them (#501).
+    placing: BTreeMap<WindowId, BTreeSet<u64>>,
+}
+
+/// What a window lookup saw of a window's turn when it started
+/// ([`Turns::look_start`]). A negative lookup counts only while the turn
+/// still matches it ([`Turns::forget_unseen`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Look {
+    slot_id: u64,
+    moves: u64,
 }
 
 /// One saved turn: the holder, the window, its state and the session key
@@ -434,7 +448,9 @@ impl Turns {
     pub fn set_moving(&mut self, window: WindowId, moving: bool) {
         if let Some(slot) = self.slots.get_mut(&window) {
             slot.moving = moving;
-            if !moving {
+            if moving {
+                slot.moves += 1;
+            } else {
                 slot.moving_to = None;
                 slot.moving_short_visit = false;
                 slot.move_token = None;
@@ -466,6 +482,7 @@ impl Turns {
         {
             let slot = self.slots.get_mut(&window)?;
             slot.moving = true;
+            slot.moves += 1;
             slot.moving_to = to;
             slot.moving_short_visit = to.is_some_and(|dest| {
                 slot.waiters
@@ -565,11 +582,62 @@ impl Turns {
     }
 
     /// Display `from` moved the window to `to`, another of its session's
-    /// displays: `to` has it now.
+    /// displays: `to` has it now. The window may be off screen meanwhile,
+    /// so this counts as a move for window lookups (#501).
     pub fn moved_within(&mut self, window: WindowId, from: DisplayId, to: DisplayId) {
-        if let Some(slot) = self.slots.get_mut(&window).filter(|s| s.holder == from) {
-            slot.holder = to;
+        if let Some(slot) = self.slots.get_mut(&window) {
+            // Whoever holds the turn, the window moved.
+            slot.moves += 1;
+            if slot.holder == from {
+                slot.holder = to;
+            }
         }
+    }
+
+    /// Like [`Self::moved_within`], for a placement that starts now: until
+    /// [`Self::placed`] with the token returned, no window lookup for the
+    /// window starts (#501), whether or not it has a turn yet.
+    pub fn placing_within(&mut self, window: WindowId, from: DisplayId, to: DisplayId) -> u64 {
+        self.moved_within(window, from, to);
+        self.next_move_token += 1;
+        let token = self.next_move_token;
+        self.placing.entry(window).or_default().insert(token);
+        token
+    }
+
+    /// The placement `token` landed or rolled back. Other placements of
+    /// the window that still run keep their marks.
+    pub fn placed(&mut self, window: WindowId, token: u64) {
+        if let Some(tokens) = self.placing.get_mut(&window) {
+            tokens.remove(&token);
+            if tokens.is_empty() {
+                self.placing.remove(&window);
+            }
+        }
+    }
+
+    /// A window lookup for `window` starts: what it must still find when it
+    /// ends for a miss to count. `None` while the window moves or is being
+    /// placed, as it may be off screen (#501, #502), or when it has no turn.
+    pub fn look_start(&self, window: WindowId) -> Option<Look> {
+        if self.placing.contains_key(&window) {
+            return None;
+        }
+        self.slots.get(&window).filter(|s| !s.moving).map(|s| Look {
+            slot_id: s.slot_id,
+            moves: s.moves,
+        })
+    }
+
+    /// The lookup `look` didn't find `window`: it closed. Forget its turn
+    /// only if the same turn is still there and nothing moved the window
+    /// since the lookup started, nor moves it now. Returns whether it did.
+    pub fn forget_unseen(&mut self, window: WindowId, look: Look) -> bool {
+        if self.look_start(window) != Some(look) {
+            return false;
+        }
+        self.forget(window);
+        true
     }
 
     pub(super) fn tell(&mut self, event: Event) {

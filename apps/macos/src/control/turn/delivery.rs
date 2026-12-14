@@ -164,17 +164,21 @@ pub(in crate::control) async fn take_turn(
         }
         if looked.elapsed() >= Duration::from_secs(2) {
             looked = Instant::now();
-            let gone = off(cx, move || windows::find(w).is_none()).await;
-            if !same_live(cx) {
-                break Err(crate::control::agent::ended_during_lifetime(
-                    core, id, initial, cx,
-                ));
-            }
-            if gone {
-                core.update(cx, |c, _| c.displays.turns.forget(w));
-                break Err(ControlError::not_found(format!(
-                    "the {app} window closed while you waited for it"
-                )));
+            // A window that moves may be off screen for a moment: look only
+            // while its turn stays put, and count a miss only if it still
+            // does (#501, #502).
+            if let Some(look) = core.read_with(cx, |c, _| c.displays.turns.look_start(w)) {
+                let gone = off(cx, move || windows::find(w).is_none()).await;
+                if !same_live(cx) {
+                    break Err(crate::control::agent::ended_during_lifetime(
+                        core, id, initial, cx,
+                    ));
+                }
+                if gone && core.update(cx, |c, _| c.displays.turns.forget_unseen(w, look)) {
+                    break Err(ControlError::not_found(format!(
+                        "the {app} window closed while you waited for it"
+                    )));
+                }
             }
         }
         if Instant::now() >= until {

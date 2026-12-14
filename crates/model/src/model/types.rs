@@ -233,6 +233,9 @@ pub struct Moved {
     pub(super) record: Option<Record>,
     /// The destination's record before, if it had one.
     pub(super) before_to: Option<Record>,
+    /// The placement's token (`Turns::placing_within`): no window lookup
+    /// starts until `Displays::placed` or `Displays::undo_move` (#501).
+    pub(super) placing: u64,
 }
 
 /// What a display handle addresses: a virtual Agent Display created by
