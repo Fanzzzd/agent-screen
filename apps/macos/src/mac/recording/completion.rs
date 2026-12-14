@@ -3,12 +3,12 @@ use super::lifecycle::Recording;
 use super::sound::{Sound, StoppedSound, finish_sound, stop_sound_stream};
 use super::state::InFlightGuard;
 use agent_screen_model::recording_playback;
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Condvar, Mutex};
 use screencapturekit::prelude::SCStream;
 use screencapturekit::recording_output::SCRecordingOutput;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 /// Deferred unlink state shared between teardown and the ScreenCaptureKit
@@ -37,7 +37,7 @@ struct CallbackSinkInner {
 impl Drop for CallbackSinkInner {
     fn drop(&mut self) {
         let delete_path = {
-            let mut guard = self.delete.locked();
+            let mut guard = self.delete.lock();
             guard.terminal = true;
             guard.delete_on_terminal.take()
         };
@@ -57,7 +57,7 @@ pub(super) struct CallbackSink(Arc<CallbackSinkInner>);
 impl CallbackSink {
     pub(super) fn complete(&self, result: Result<(), String>) {
         let delete_path = {
-            let mut guard = self.0.delete.locked();
+            let mut guard = self.0.delete.lock();
             guard.terminal = true;
             guard.delete_on_terminal.take()
         };
@@ -67,7 +67,7 @@ impl CallbackSink {
         if let Some(path) = delete_path {
             super::discard(&path);
         }
-        let tx = self.0.tx.locked().take();
+        let tx = self.0.tx.lock().take();
         if let Some(tx) = tx {
             // The receiver is gone when teardown gave up waiting.
             tx.send(result).ok();
@@ -108,7 +108,7 @@ impl CallbackHandle {
     /// already fired (in which case `file` was unlinked and the sender dropped).
     pub(super) fn arm_delete(&self, file: &Path) -> bool {
         let already_terminal = {
-            let mut guard = self.delete.locked();
+            let mut guard = self.delete.lock();
             if guard.terminal {
                 guard.delete_on_terminal = None;
                 true
@@ -128,7 +128,7 @@ impl CallbackHandle {
     /// without disarming `delete_on_terminal`.
     pub(super) fn release_sender(&self) {
         if let Some(tx) = self.tx.upgrade() {
-            *tx.locked() = None;
+            *tx.lock() = None;
         }
     }
 
@@ -136,7 +136,7 @@ impl CallbackHandle {
     /// (for the `Disconnected` branch, where no callback will ever fire).
     fn take_armed_delete(&self) -> Option<PathBuf> {
         self.release_sender();
-        self.delete.locked().delete_on_terminal.take()
+        self.delete.lock().delete_on_terminal.take()
     }
 }
 
@@ -406,13 +406,13 @@ pub(super) fn defer_unlink_after_terminal(
     let spawned = std::thread::Builder::new()
         .name("recording-deferred-cleanup".into())
         .spawn(move || {
-            if let Some((finished, file, cb_handle, guard)) = worker_payload.locked().take() {
+            if let Some((finished, file, cb_handle, guard)) = worker_payload.lock().take() {
                 run_deferred_unlink(&finished, &file, &cb_handle, guard);
             }
         });
     if spawned.is_err() {
         log::warn!("recording: failed to spawn deferred cleanup watcher; waiting inline");
-        if let Some((finished, file, cb_handle, guard)) = payload.locked().take() {
+        if let Some((finished, file, cb_handle, guard)) = payload.lock().take() {
             run_deferred_unlink(&finished, &file, &cb_handle, guard);
         }
     }
@@ -467,7 +467,7 @@ pub(super) fn claim_sound_handoff(slot: &SoundHandoffSlot, video_ok: bool) -> Op
     let (lock, cv) = &**slot;
     let mut deadline =
         writer_shutdown_deadline(video_ok).unwrap_or_else(|| Instant::now() + FINISH_WAIT);
-    let mut state = lock.locked();
+    let mut state = lock.lock();
     loop {
         if matches!(*state, SoundHandoff::Ready(_))
             && let SoundHandoff::Ready(sound) =
@@ -493,10 +493,7 @@ pub(super) fn claim_sound_handoff(slot: &SoundHandoffSlot, video_ok: bool) -> Op
             *state = SoundHandoff::Abandoned;
             return None;
         };
-        let (next, _) = cv
-            .wait_timeout(state, left.min(Duration::from_millis(250)))
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state = next;
+        cv.wait_for(&mut state, left.min(Duration::from_millis(250)));
     }
 }
 
@@ -548,7 +545,7 @@ pub(super) fn defer_wait_after_terminal(
     let spawned = std::thread::Builder::new()
         .name("recording-late-video-wait".into())
         .spawn(move || {
-            let Some(mut state) = worker_box.locked().take()
+            let Some(mut state) = worker_box.lock().take()
             else {
                 return;
             };
@@ -608,7 +605,7 @@ pub(super) fn defer_wait_after_terminal(
         });
     if spawned.is_err() {
         log::warn!("recording: failed to spawn late video watcher; finalizing inline");
-        if let Some(mut state) = state_box.locked().take() {
+        if let Some(mut state) = state_box.lock().take() {
             write_timeline_footer(&mut state.writer, &state.video, state.seconds, false);
             state.cb_handle.release_sender();
             if let Some(slot) = state.sound_handoff {

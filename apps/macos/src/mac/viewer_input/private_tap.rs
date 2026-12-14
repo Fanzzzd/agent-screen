@@ -1,6 +1,4 @@
 use super::events::{handle, pressed_viewer};
-use agent_screen_model::sync::LockExt as _;
-
 use super::release::{release_lost_press_after_disable, release_lost_press_matching};
 use super::{KEY_AT_PRESS, MENU, STATE, TAKEN_EPOCH};
 use super::{PressedButton, State, window_at, window_number};
@@ -103,23 +101,19 @@ impl PrivateTapGate {
     }
 }
 
-pub(super) static PRIVATE_GATE: std::sync::Mutex<PrivateTapGate> =
-    std::sync::Mutex::new(PrivateTapGate::new());
+pub(super) static PRIVATE_GATE: parking_lot::Mutex<PrivateTapGate> =
+    parking_lot::Mutex::new(PrivateTapGate::new());
 
 pub(super) fn bump_private_tap() -> u64 {
-    PRIVATE_GATE.locked().bump_and_clear_held()
+    PRIVATE_GATE.lock().bump_and_clear_held()
 }
 
 /// Taken presses the main thread hasn't handled yet. Handling one makes the
 /// Viewer key and Agent Screen the front process, so a key typed right
 /// after it waits for that, as it did while the tap ran on the main thread.
-#[expect(
-    clippy::mutex_integer,
-    reason = "the count pairs with PRIVATE_DONE's condvar, which waits on a Mutex"
-)]
-static PRIVATE_PENDING: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+static PRIVATE_PENDING: parking_lot::Mutex<u32> = parking_lot::Mutex::new(0);
 
-static PRIVATE_DONE: std::sync::Condvar = std::sync::Condvar::new();
+static PRIVATE_DONE: parking_lot::Condvar = parking_lot::Condvar::new();
 
 /// The longest a key waits for the presses before it.
 const KEY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
@@ -146,7 +140,7 @@ pub(super) fn publish_picture_and_bump(s: &State, bump: bool) {
             let window = window_at(s.window)?;
             Some((window_number(window), content))
         });
-    PRIVATE_GATE.locked().publish(picture, bump);
+    PRIVATE_GATE.lock().publish(picture, bump);
 }
 
 /// Whether the private press's tap is installed and enabled.
@@ -332,7 +326,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         // Releases went by unseen meanwhile. A press still open never hears
         // its release: the main thread ends it, or the target keeps its
         // button down and every key waits behind a list's press (#287).
-        let lost_epoch = PRIVATE_GATE.locked().on_tap_disabled();
+        let lost_epoch = PRIVATE_GATE.lock().on_tap_disabled();
         if let Some(epoch) = lost_epoch {
             dispatch2::DispatchQueue::main()
                 .exec_async(move || release_lost_press_after_disable(epoch));
@@ -364,19 +358,19 @@ unsafe extern "C-unwind" fn private_press_seen(
     let at = (location.x, location.y);
     let epoch = if press.down {
         let snapshot = {
-            let g = PRIVATE_GATE.locked();
+            let g = PRIVATE_GATE.lock();
             g.picture.map(|(w, c)| (w, c, g.epoch))
         };
         let Some((pic_window, pic_content, pic_epoch)) = snapshot else {
-            PRIVATE_GATE.locked().clear_button(press.slot, press.bit);
+            PRIVATE_GATE.lock().clear_button(press.slot, press.bit);
             return event.as_ptr();
         };
         if !point_on_picture(pic_window, pic_content, at) {
-            PRIVATE_GATE.locked().clear_button(press.slot, press.bit);
+            PRIVATE_GATE.lock().clear_button(press.slot, press.bit);
             return event.as_ptr();
         }
         let Some(ep) = PRIVATE_GATE
-            .locked()
+            .lock()
             .on_tap_down(press.slot, press.bit, pic_epoch)
         else {
             return event.as_ptr();
@@ -385,7 +379,7 @@ unsafe extern "C-unwind" fn private_press_seen(
     } else {
         let Some(ep) =
             PRIVATE_GATE
-                .locked()
+                .lock()
                 .on_tap_follow(press.slot, press.bit, is_release(press.kind))
         else {
             return event.as_ptr();
@@ -426,14 +420,14 @@ pub(super) struct KeyHold;
 
 impl KeyHold {
     pub(super) fn new() -> Self {
-        *PRIVATE_PENDING.locked() += 1;
+        *PRIVATE_PENDING.lock() += 1;
         Self
     }
 }
 
 impl Drop for KeyHold {
     fn drop(&mut self) {
-        let mut pending = PRIVATE_PENDING.locked();
+        let mut pending = PRIVATE_PENDING.lock();
         *pending = pending.saturating_sub(1);
         PRIVATE_DONE.notify_all();
     }
@@ -442,13 +436,11 @@ impl Drop for KeyHold {
 /// Hold a key on the tap's thread until the main thread has handled the
 /// presses taken before it, for at most `KEY_WAIT`.
 fn wait_for_presses() {
-    let pending = PRIVATE_PENDING.locked();
+    let mut pending = PRIVATE_PENDING.lock();
     if *pending == 0 {
         return;
     }
-    let (pending, waited) = PRIVATE_DONE
-        .wait_timeout_while(pending, KEY_WAIT, |p| *p > 0)
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let waited = PRIVATE_DONE.wait_while_for(&mut pending, |p| *p > 0, KEY_WAIT);
     if waited.timed_out() {
         log::debug!(
             "viewer: a key went on with {} press(es) not handled yet",
@@ -495,7 +487,7 @@ fn private_taken(taken: Taken) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    if !PRIVATE_GATE.locked().accept_taken(taken.epoch) {
+    if !PRIVATE_GATE.lock().accept_taken(taken.epoch) {
         return;
     }
     // AppKit drops a press outside a modal window, and so does this. A

@@ -2,7 +2,6 @@ use super::{Window, all, why_away_on};
 use crate::mac::cg;
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::presence::{ClosedMarks, Presence};
-use agent_screen_model::sync::LockExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
@@ -283,17 +282,15 @@ pub(crate) fn on_user_display(display: DisplayId) -> Vec<Window> {
 /// none. The window server's lists leave out a hidden or minimized window,
 /// so this is where its app and title come from. A window leaves it when
 /// it closes, shows elsewhere, or goes home (`forget_seen`).
-static LAST_SEEN: LazyLock<std::sync::Mutex<HashMap<u32, (DisplayId, Window)>>> =
+static LAST_SEEN: LazyLock<parking_lot::Mutex<HashMap<u32, (DisplayId, Window)>>> =
     LazyLock::new(Default::default);
 
 /// Recorded windows `held_off_screen` found closed, skipped until they
 /// show on screen again.
-static CLOSED: LazyLock<std::sync::Mutex<ClosedMarks>> = LazyLock::new(Default::default);
+static CLOSED: LazyLock<parking_lot::Mutex<ClosedMarks>> = LazyLock::new(Default::default);
 
 fn note_seen(display: DisplayId, windows: &[Window]) {
-    let Ok(mut seen) = LAST_SEEN.lock() else {
-        return;
-    };
+    let mut seen = LAST_SEEN.lock();
     // Closed windows leave at the next look; this bounds what never does.
     if seen.len() > 4096 {
         seen.clear();
@@ -305,16 +302,13 @@ fn note_seen(display: DisplayId, windows: &[Window]) {
 
 /// The window went home or to the user: it is no display's to describe.
 pub(crate) fn forget_seen(window: u32) {
-    if let Ok(mut seen) = LAST_SEEN.lock() {
-        seen.remove(&window);
-    }
+    LAST_SEEN.lock().remove(&window);
 }
 
 /// The window as display `display` last listed it.
 pub(crate) fn seen_on(display: DisplayId, window: u32) -> Option<Window> {
     LAST_SEEN
         .lock()
-        .ok()?
         .get(&window)
         .filter(|(d, _)| *d == display)
         .map(|(_, w)| w.clone())
@@ -380,11 +374,9 @@ pub(crate) fn held_off_screen(
 ) -> Vec<(Window, Presence)> {
     let mut held: BTreeMap<u32, Option<Window>> =
         recorded.iter().map(|t| (t.window_id, None)).collect();
-    if let Ok(seen) = LAST_SEEN.lock() {
-        for (w, (d, window)) in seen.iter() {
-            if *d == display {
-                held.insert(*w, Some(window.clone()));
-            }
+    for (w, (d, window)) in LAST_SEEN.lock().iter() {
+        if *d == display {
+            held.insert(*w, Some(window.clone()));
         }
     }
     held.retain(|w, _| !shown.contains(w) && !not_its.contains(w));
@@ -393,7 +385,7 @@ pub(crate) fn held_off_screen(
     }
     let on = cg::on_screen_ids();
     {
-        let mut closed = CLOSED.locked();
+        let mut closed = CLOSED.lock();
         held.retain(|w, _| !closed.skip(*w, on.contains(w)));
     }
     let looked: Vec<(u32, Option<Window>, WindowTarget, Presence)> = held
@@ -408,7 +400,7 @@ pub(crate) fn held_off_screen(
         })
         .collect();
     {
-        let mut closed = CLOSED.locked();
+        let mut closed = CLOSED.lock();
         for (w, _, _, presence) in &looked {
             closed.note(*w, *presence);
         }

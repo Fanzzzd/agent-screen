@@ -6,7 +6,6 @@
 //! the main dispatch queue, so their nested run loop never runs inside a
 //! GPUI update.
 
-use agent_screen_model::sync::LockExt as _;
 mod appearance;
 mod glow;
 mod monitors;
@@ -387,9 +386,9 @@ pub(crate) fn main_runloop(f: impl FnOnce() + Send + 'static) {
     let Some(main) = CFRunLoop::main() else {
         return;
     };
-    let f = std::sync::Mutex::new(Some(f));
+    let f = parking_lot::Mutex::new(Some(f));
     let block = RcBlock::new(move || {
-        if let Some(f) = f.locked().take() {
+        if let Some(f) = f.lock().take() {
             f();
         }
     });

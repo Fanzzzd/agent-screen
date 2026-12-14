@@ -75,8 +75,7 @@ pub(crate) fn set(lang: Lang) -> bool {
 /// to end, and the language goes back to the default when this one ends.
 #[cfg(test)]
 pub(crate) fn set_for_test(lang: Lang) {
-    use agent_screen_model::sync::LockExt as _;
-    use std::sync::{Mutex, MutexGuard};
+    use parking_lot::{Mutex, MutexGuard};
     static PINNED: Mutex<()> = Mutex::new(());
     struct Pin(
         #[expect(
@@ -96,7 +95,7 @@ pub(crate) fn set_for_test(lang: Lang) {
     PIN.with(|pin| {
         let mut pin = pin.borrow_mut();
         if pin.is_none() {
-            *pin = Some(Pin(PINNED.locked()));
+            *pin = Some(Pin(PINNED.lock()));
         }
     });
     set(lang);
@@ -157,21 +156,19 @@ macro_rules! tf {
 /// "11月18日".
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "seconds since 1970 fit time_t for any real date, and the cast saturates"
+    reason = "seconds since 1970 fit i64 for any real date, and the cast saturates"
 )]
 pub(crate) fn day(seconds: f64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let seconds = seconds as libc::time_t;
-    // SAFETY: `libc::tm` is plain integers (and a pointer), valid when zeroed.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers come from live locals of the right types, and localtime_r writes only through `tm`.
-    unsafe { libc::localtime_r(&raw const seconds, &raw mut tm) };
-    let month = usize::try_from(tm.tm_mon.clamp(0, 11)).unwrap_or(0);
+    let ts = jiff::Timestamp::from_second(seconds as i64).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let date = jiff::ZonedDateTime::new(ts, jiff::tz::TimeZone::system()).date();
+    let month = usize::from(date.month().unsigned_abs().saturating_sub(1)).min(11);
+    let day = date.day();
     match lang() {
-        Lang::En => format!("{} {}", MONTHS[month], tm.tm_mday),
-        Lang::ZhHans => format!("{}月{}日", month + 1, tm.tm_mday),
+        Lang::En => format!("{} {day}", MONTHS[month]),
+        Lang::ZhHans => format!("{}月{day}日", month + 1),
     }
 }
 

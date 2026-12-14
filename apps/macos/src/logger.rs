@@ -1,9 +1,9 @@
 use crate::{lifecycle, mac};
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Upper bound on queued log lines so a permanently stalled stderr pipe cannot
@@ -61,7 +61,7 @@ impl AsyncWriter {
             .spawn(move || Self::run(&worker_queue, sink))
             .is_err()
         {
-            queue.state.locked().closed = true;
+            queue.state.lock().closed = true;
         }
         Self {
             queue,
@@ -74,12 +74,9 @@ impl AsyncWriter {
         let mut batch = Vec::new();
         loop {
             let (dropped, batch_end_seq) = {
-                let mut state = queue.state.locked();
+                let mut state = queue.state.lock();
                 while state.lines.is_empty() && state.dropped == 0 && !state.closed {
-                    state = queue
-                        .has_work
-                        .wait(state)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    queue.has_work.wait(&mut state);
                 }
                 if state.lines.is_empty() && state.dropped == 0 && state.closed {
                     break;
@@ -100,7 +97,7 @@ impl AsyncWriter {
                 out.write_all(line.as_bytes()).ok();
             }
             out.flush().ok();
-            let mut state = queue.state.locked();
+            let mut state = queue.state.lock();
             if batch_end_seq > state.flushed_seq {
                 state.flushed_seq = batch_end_seq;
             }
@@ -114,7 +111,7 @@ impl AsyncWriter {
             write_direct(&line);
             return;
         }
-        let mut state = self.queue.state.locked();
+        let mut state = self.queue.state.lock();
         if state.closed {
             drop(state);
             write_direct(&line);
@@ -132,7 +129,7 @@ impl AsyncWriter {
 
     fn flush(&self) {
         let deadline = Instant::now() + FLUSH_TIMEOUT;
-        let mut state = self.queue.state.locked();
+        let mut state = self.queue.state.lock();
         let target = state.enqueued_seq;
         while state.flushed_seq < target && !state.closed {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -141,12 +138,7 @@ impl AsyncWriter {
             if remaining.is_zero() {
                 break;
             }
-            let (next, timed_out) = self
-                .queue
-                .flushed
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state = next;
+            let timed_out = self.queue.flushed.wait_for(&mut state, remaining);
             if timed_out.timed_out() {
                 break;
             }
@@ -164,7 +156,7 @@ impl AsyncWriter {
 
 impl Drop for AsyncWriter {
     fn drop(&mut self) {
-        let mut state = self.queue.state.locked();
+        let mut state = self.queue.state.lock();
         state.closed = true;
         self.queue.has_work.notify_all();
         self.queue.flushed.notify_all();
@@ -541,12 +533,13 @@ mod logger_tests {
 
     #[test]
     fn async_writer_preserves_order_and_drops_no_lines_across_threads() {
-        use std::sync::{Arc, Mutex};
+        use parking_lot::Mutex;
+        use std::sync::Arc;
 
         struct SharedBuf(Arc<Mutex<Vec<u8>>>);
         impl Write for SharedBuf {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
+                self.0.lock().extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -570,7 +563,7 @@ mod logger_tests {
         }
         writer.flush();
 
-        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let text = String::from_utf8(buf.lock().clone()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2000);
         let mut next = [0usize; 4];
@@ -586,7 +579,8 @@ mod logger_tests {
 
     #[test]
     fn async_writer_does_not_block_caller_on_slow_sink_and_flushes_all() {
-        use std::sync::{Arc, Mutex};
+        use parking_lot::Mutex;
+        use std::sync::Arc;
         use std::time::Instant;
 
         struct SlowSink {
@@ -596,7 +590,7 @@ mod logger_tests {
         impl Write for SlowSink {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 std::thread::sleep(self.delay);
-                self.out.lock().unwrap().extend_from_slice(buf);
+                self.out.lock().extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -619,7 +613,7 @@ mod logger_tests {
             "enqueue should not block on slow sink; took {enqueue_elapsed:?}"
         );
         writer.flush();
-        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let text = String::from_utf8(out.lock().clone()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 10);
         for (i, line) in lines.iter().enumerate() {
@@ -629,12 +623,13 @@ mod logger_tests {
 
     #[test]
     fn async_writer_direct_mode_drains_queued_lines_before_switching() {
-        use std::sync::{Arc, Mutex};
+        use parking_lot::Mutex;
+        use std::sync::Arc;
 
         struct SharedBuf(Arc<Mutex<Vec<u8>>>);
         impl Write for SharedBuf {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
+                self.0.lock().extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -649,7 +644,7 @@ mod logger_tests {
         }
         writer.enter_direct_mode();
         assert!(writer.direct.load(Ordering::Acquire));
-        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let text = String::from_utf8(buf.lock().clone()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 50);
         for (i, line) in lines.iter().enumerate() {
@@ -669,16 +664,16 @@ mod logger_tests {
         }
         impl Write for StalledSink {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                let mut st = self.gate.state.lock().unwrap();
+                let mut st = self.gate.state.lock();
                 if !st.0 {
                     st.0 = true;
                     self.gate.cv.notify_all();
                     while !st.1 {
-                        st = self.gate.cv.wait(st).unwrap();
+                        self.gate.cv.wait(&mut st);
                     }
                 }
                 drop(st);
-                self.out.lock().unwrap().extend_from_slice(buf);
+                self.out.lock().extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -702,9 +697,9 @@ mod logger_tests {
         // First line enters `StalledSink::write` and blocks the writer thread.
         writer.write_line("first\n".to_string());
         {
-            let mut st = gate.state.lock().unwrap();
+            let mut st = gate.state.lock();
             while !st.0 {
-                st = gate.cv.wait(st).unwrap();
+                gate.cv.wait(&mut st);
             }
         }
 
@@ -715,13 +710,13 @@ mod logger_tests {
 
         // Unblock the sink and flush.
         {
-            let mut st = gate.state.lock().unwrap();
+            let mut st = gate.state.lock();
             st.1 = true;
             gate.cv.notify_all();
         }
         writer.flush();
 
-        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let text = String::from_utf8(out.lock().clone()).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines,

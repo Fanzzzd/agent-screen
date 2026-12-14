@@ -278,7 +278,7 @@ async fn a_done_signal_comes_from_one_call_with_its_id_and_screenshot() {
     assert_eq!(out["state"], "user_may_be_done");
     assert_eq!(out["signal_id"], 3);
     assert_eq!(image.unwrap()["type"], "image");
-    assert_eq!(*called.lock().unwrap(), ["waitForControl"]);
+    assert_eq!(*called.lock(), ["waitForControl"]);
 }
 
 #[tokio::test]
@@ -287,7 +287,7 @@ async fn a_done_signal_without_a_screenshot_still_tells_the_news() {
     let (out, image) = wait_for_control(&control, 7, Some(20.0)).await.unwrap();
     assert_eq!(out["state"], "user_may_be_done");
     assert!(image.is_none());
-    assert_eq!(*called.lock().unwrap(), ["waitForControl"]);
+    assert_eq!(*called.lock(), ["waitForControl"]);
 }
 
 /// GH#352 review 5: the display ended while the app's wait looked;
@@ -342,7 +342,7 @@ async fn a_refused_resume_asks_the_user_nothing() {
         assert_eq!(out["control"], "user", "{out}");
         assert_eq!(out["resumed"], false);
         assert!(out["note"].as_str().unwrap().contains(said), "{out}");
-        assert_eq!(*called.lock().unwrap(), ["requestControl"], "{refused}");
+        assert_eq!(*called.lock(), ["requestControl"], "{refused}");
     }
 }
 
@@ -362,8 +362,5 @@ async fn a_resume_to_an_old_app_waits_as_a_request_does() {
         panic!("an object");
     };
     assert_eq!(out["control"], "agent", "{out}");
-    assert_eq!(
-        *called.lock().unwrap(),
-        ["requestControl", "waitForControl"]
-    );
+    assert_eq!(*called.lock(), ["requestControl", "waitForControl"]);
 }

@@ -18,10 +18,10 @@ fn args(value: Value) -> Object {
 /// error reply. Keeps the scripted methods it was called with.
 fn scripted(
     script: Vec<(&'static str, Result<Value, &'static str>)>,
-) -> (Control, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+) -> (Control, std::sync::Arc<parking_lot::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let called = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let script = std::sync::Arc::new(std::sync::Mutex::new(
+    let called = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let script = std::sync::Arc::new(parking_lot::Mutex::new(
         script
             .into_iter()
             .collect::<std::collections::VecDeque<_>>(),
@@ -37,7 +37,7 @@ fn scripted(
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let method = request["method"].as_str().unwrap().to_string();
                 let next = {
-                    let mut script = script.lock().unwrap();
+                    let mut script = script.lock();
                     match script.front() {
                         Some((m, _)) if *m == method => script.pop_front().map(|(_, r)| r),
                         _ => None,
@@ -45,11 +45,11 @@ fn scripted(
                 };
                 let reply = match next {
                     Some(Ok(result)) => {
-                        seen.lock().unwrap().push(method);
+                        seen.lock().push(method);
                         json!({ "id": request["id"], "result": result })
                     }
                     Some(Err(message)) => {
-                        seen.lock().unwrap().push(method);
+                        seen.lock().push(method);
                         {
                             // "code|message" picks the error's code.
                             let (code, message) =

@@ -1,5 +1,4 @@
 use super::main_executable;
-use agent_screen_model::sync::LockExt as _;
 use objc2_app_kit::NSRunningApplication;
 use std::path::{Path, PathBuf};
 
@@ -182,8 +181,9 @@ impl ProcessWatch {
 }
 
 fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
+    use parking_lot::Mutex;
     use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
+    use std::sync::LazyLock;
     use std::time::SystemTime;
     type Entry = (Option<SystemTime>, Option<PathBuf>);
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, Entry>>> = LazyLock::new(Default::default);
@@ -192,7 +192,7 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     let mtime = std::fs::metadata(&plist_path)
         .ok()
         .and_then(|m| m.modified().ok());
-    if let Some((cached_mtime, exe)) = CACHE.locked().get(bundle)
+    if let Some((cached_mtime, exe)) = CACHE.lock().get(bundle)
         && *cached_mtime == mtime
     {
         return exe.clone();
@@ -201,7 +201,7 @@ fn cached_main_executable(bundle: &Path) -> Option<PathBuf> {
     // app reports where it really is.
     let canonical = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
     let exe = main_executable(&canonical);
-    let mut cache = CACHE.locked();
+    let mut cache = CACHE.lock();
     if cache.len() > 256 {
         cache.clear();
     }

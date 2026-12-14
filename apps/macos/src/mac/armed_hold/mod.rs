@@ -12,7 +12,6 @@
 //! this module's, and pass. Grants the user opened with Allow keep the
 //! listen-only observer and no hold.
 
-use agent_screen_model::sync::LockExt as _;
 mod delivery;
 mod replay;
 mod tap;
@@ -27,8 +26,8 @@ use agent_screen_model::autonomy::Mode;
 use agent_screen_model::key_hold::{Armed, Kind};
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGEventType};
+use parking_lot::Mutex;
 use std::ptr::NonNull;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -159,7 +158,7 @@ pub(crate) struct Stats {
 static LAST: Mutex<Option<Stats>> = Mutex::new(None);
 
 pub(crate) fn last() -> Option<Stats> {
-    *LAST.locked()
+    *LAST.lock()
 }
 
 /// `debugAutonomy holdFails`, the e2e instance only: `start` fails as if
@@ -203,8 +202,8 @@ pub(crate) fn debug_key(keycode: u16) -> bool {
     kept
 }
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.locked()
+fn state() -> parking_lot::MutexGuard<'static, State> {
+    STATE.lock()
 }
 
 /// Arm the hold for a grant `mode` opened. False when the tap can't be

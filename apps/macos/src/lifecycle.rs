@@ -7,11 +7,11 @@
 
 use crate::model::{DisplayId, EndReason};
 use agent_screen_model::ended::{self, Ending};
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 /// The file moves to `.old` past this size.
@@ -78,7 +78,7 @@ pub(crate) fn ended(
     session_key: Option<&str>,
 ) {
     log::info!(target: TARGET, "ended display={id} kind={} {}", kind.as_str(), ended::log_detail(reason, session_key));
-    let mut ends = ENDS.locked();
+    let mut ends = ENDS.lock();
     if ends.len() >= DIAGNOSED_ENDS {
         ends.pop_front();
     }
@@ -92,7 +92,7 @@ pub(crate) fn ended(
 
 /// The last ends, newest first: display ids, reasons and session tags only.
 pub(crate) fn recent_ends() -> serde_json::Value {
-    let ends = ENDS.locked();
+    let ends = ENDS.lock();
     ends.iter()
         .rev()
         .map(|e| {
@@ -233,7 +233,7 @@ struct Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         let (lock, work_cv, _) = &*self.state;
-        let mut s = lock.locked();
+        let mut s = lock.lock();
         s.shutdown = true;
         work_cv.notify_one();
     }
@@ -263,7 +263,7 @@ impl Writer {
                 run(&thread_state, &thread_path);
             });
         if spawned.is_err() {
-            let mut s = state.0.locked();
+            let mut s = state.0.lock();
             s.alive = false;
         }
         Self {
@@ -290,7 +290,7 @@ impl Writer {
         }
         let (lock, work_cv, _) = &*self.state;
         let alive = {
-            let mut s = lock.locked();
+            let mut s = lock.lock();
             if s.alive {
                 if !critical && s.pending.len() >= QUEUE {
                     s.dropped += 1;
@@ -304,15 +304,15 @@ impl Writer {
             false
         };
         debug_assert!(!alive);
-        let _fallback = self.fallback_lock.locked();
+        let _fallback = self.fallback_lock.lock();
         let seq = {
-            let mut s = lock.locked();
+            let mut s = lock.lock();
             let seq = s.next_seq + 1;
             s.next_seq = seq;
             seq
         };
         let ok = write_lines(&self.path, &[line]);
-        let mut s = lock.locked();
+        let mut s = lock.lock();
         s.processed_seq = seq;
         if !ok {
             s.first_failed_seq = Some(s.first_failed_seq.map_or(seq, |f| f.min(seq)));
@@ -329,7 +329,7 @@ impl Writer {
         }
         let (lock, work_cv, done_cv) = &*self.state;
         let deadline = Instant::now() + FLUSH_WAIT;
-        let mut s = lock.locked();
+        let mut s = lock.lock();
         let target = s.next_seq;
         if target == 0 {
             return true;
@@ -346,10 +346,7 @@ impl Writer {
             if remaining.is_zero() {
                 return false;
             }
-            let (guard, timeout) = done_cv
-                .wait_timeout(s, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            s = guard;
+            let timeout = done_cv.wait_for(&mut s, remaining);
             if timeout.timed_out() && s.processed_seq < target {
                 return false;
             }
@@ -363,7 +360,7 @@ struct AliveGuard(Arc<(Mutex<QueueState>, Condvar, Condvar)>);
 impl Drop for AliveGuard {
     fn drop(&mut self) {
         let (lock, _, done_cv) = &*self.0;
-        let mut s = lock.locked();
+        let mut s = lock.lock();
         s.alive = false;
         if s.processed_seq < s.next_seq {
             let abandoned = s.processed_seq + 1;
@@ -378,14 +375,12 @@ fn run(state: &Arc<(Mutex<QueueState>, Condvar, Condvar)>, path: &std::path::Pat
     let (lock, work_cv, done_cv) = &**state;
     loop {
         let (mut batch, batch_start_seq, batch_end_seq, lost) = {
-            let mut s = lock.locked();
+            let mut s = lock.lock();
             while s.pending.is_empty() && s.dropped == 0 {
                 if s.shutdown {
                     return;
                 }
-                s = work_cv
-                    .wait(s)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                work_cv.wait(&mut s);
             }
             let mut batch = Vec::with_capacity(s.pending.len().min(MAX_BATCH));
             while batch.len() < MAX_BATCH {
@@ -403,7 +398,7 @@ fn run(state: &Arc<(Mutex<QueueState>, Condvar, Condvar)>, path: &std::path::Pat
             batch.push(format!("{} log queue full, dropped {lost} lines\n", now()));
         }
         let ok = write_lines(path, &batch);
-        let mut s = lock.locked();
+        let mut s = lock.lock();
         s.processed_seq = batch_end_seq;
         if !ok {
             s.first_failed_seq.get_or_insert(batch_start_seq);
@@ -463,23 +458,16 @@ pub(crate) fn flush() -> bool {
 
 /// Local date and time to the millisecond, as the unified log shows it.
 pub(crate) fn now() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let seconds = libc::time_t::try_from(now.as_secs()).unwrap_or(libc::time_t::MAX);
-    // SAFETY: `libc::tm` is plain integers (and a pointer), valid when zeroed.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers come from live locals of the right types, and localtime_r writes only through `tm`.
-    unsafe { libc::localtime_r(&raw const seconds, &raw mut tm) };
+    let dt = jiff::ZonedDateTime::now();
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-        now.subsec_millis()
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.subsec_nanosecond() / 1_000_000,
     )
 }
 
@@ -488,18 +476,15 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-lifecycle-{}-{name}",
-            std::process::id()
-        ));
-        std::fs::remove_dir_all(&dir).ok();
-        dir.join("displays.log")
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("displays.log");
+        (dir, path)
     }
 
     #[test]
     fn flush_waits_for_ordered_lines() {
-        let path = temp("ordered");
+        let (_dir, path) = temp();
         let writer = Writer::new(path.clone());
         for i in 0..500 {
             writer.append(format!("line {i}\n"));
@@ -515,7 +500,7 @@ mod tests {
 
     #[test]
     fn rotates_past_the_limit() {
-        let path = temp("rotate");
+        let (_dir, path) = temp();
         let writer = Writer::new(path.clone());
         writer
             .append("x".repeat(usize::try_from(LIMIT).expect("the limit fits memory") + 1) + "\n");
@@ -535,12 +520,12 @@ mod tests {
 
     #[test]
     fn critical_lines_are_not_dropped_under_queue_saturation() {
-        let path = temp("critical");
+        let (_dir, path) = temp();
         let writer = Writer::new(path.clone());
         // Fill pending directly past QUEUE while holding the lock so we
         // deterministically saturate without racing the writer thread.
         {
-            let mut s = writer.state.0.lock().unwrap();
+            let mut s = writer.state.0.lock();
             for i in 0..QUEUE {
                 s.pending.push_back(format!("fill {i}\n"));
                 s.next_seq += 1;
@@ -558,11 +543,8 @@ mod tests {
 
     #[test]
     fn flush_reports_false_when_log_cannot_be_opened() {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-lifecycle-{}-unwritable",
-            std::process::id()
-        ));
-        std::fs::remove_dir_all(&dir).ok();
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("unwritable");
         std::fs::create_dir_all(&dir).unwrap();
         // Passing a directory as the log file makes OpenOptions::open fail.
         let writer = Writer::new(dir.clone());
@@ -594,13 +576,8 @@ mod tests {
 
     #[test]
     fn writer_thread_direct_write_failure_surfaces_in_flush() {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-lifecycle-{}-in-writer-fail",
-            std::process::id()
-        ));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        let writer = Writer::new(dir);
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Writer::new(dir.path().to_path_buf());
         IN_WRITER.with(|f| f.set(true));
         IN_WRITER_FAILED.with(|f| f.set(false));
         writer.append_critical("panic on writer thread\n".into());
@@ -611,7 +588,7 @@ mod tests {
 
     #[test]
     fn concurrent_appends_all_arrive() {
-        let path = temp("threads");
+        let (_dir, path) = temp();
         let writer = Arc::new(Writer::new(path.clone()));
         let handles: Vec<_> = (0..4)
             .map(|t| {

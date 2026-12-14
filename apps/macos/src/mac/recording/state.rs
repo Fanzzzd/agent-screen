@@ -1,9 +1,9 @@
 #[cfg(test)]
 use super::SHUTDOWN_WAIT;
 use agent_screen_model::model::DisplayId;
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// One display's place in the registry. A recording holds its `Starting`
@@ -132,7 +132,7 @@ impl<R> Shared<R> {
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry<R>> {
-        self.state.locked()
+        self.state.lock()
     }
 
     /// Reserve display `id` for a start, atomically with the check.
@@ -175,7 +175,7 @@ impl<R> Shared<R> {
             Some(Slot::Active { recording, .. }) => recording.clone(),
             _ => return None,
         };
-        let mut guard = handle.locked();
+        let mut guard = handle.lock();
         guard.as_mut().map(f)
     }
 
@@ -277,11 +277,7 @@ impl<R> Shared<R> {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            let (next, _) = self
-                .idle
-                .wait_timeout(all, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            all = next;
+            self.idle.wait_for(&mut all, remaining);
         }
         true
     }
@@ -346,7 +342,7 @@ impl<R> Finishing<'_, R> {
         self.recording
             .take()
             .expect("Finishing consumed once")
-            .locked()
+            .lock()
             .take()
             .expect("Active recording consumed once")
     }

@@ -8,23 +8,19 @@ const EXE: &str = "/Applications/Agent Screen.app/Contents/MacOS/AgentScreen";
 const DEV: &str = "/Users/me/agent-screen/target/Agent Screen Dev.app/Contents/MacOS/AgentScreen";
 const OLD: &str = "/Volumes/Agent Screen/Agent Screen.app/Contents/MacOS/AgentScreen";
 
-struct Home(Env);
+struct Home(
+    Env,
+    #[expect(dead_code, reason = "keeps temp directory alive until drop")] tempfile::TempDir,
+);
 
 impl Home {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-install-{name}-{}",
-            std::process::id()
-        ));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(Env::for_home(dir))
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0.home).ok();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("agent-screen-install-{name}-"))
+            .tempdir()
+            .unwrap();
+        let env = Env::for_home(dir.path().to_path_buf());
+        Self(env, dir)
     }
 }
 
@@ -527,7 +523,7 @@ fn json_output_survives_a_path_that_isnt_utf8() {
     use std::os::unix::ffi::OsStrExt;
     let home = Home::new("lossy");
     let odd = home.0.home.join(std::ffi::OsStr::from_bytes(b"codex-\xff"));
-    let env = home.0.clone().with_var("CODEX_HOME", &odd);
+    let env = home.0.with_var("CODEX_HOME", &odd);
     let exe = Path::new(EXE);
     let run = |cmd: &str, args: &[&str]| {
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();

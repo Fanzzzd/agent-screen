@@ -24,13 +24,13 @@ pub fn socket_path() -> PathBuf {
 /// The socket of an instance; `None` is the installed app's, and that of
 /// any bundle not named "Agent Screen Dev", such as the ungranted copy.
 pub fn socket_of(instance: Option<&str>) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
     let name = match instance {
         Some(i) => format!("control-{i}.sock"),
         None => "control.sock".into(),
     };
-    Path::new(&home)
-        .join("Library/Application Support/Agent Screen")
+    dirs::data_dir()
+        .unwrap_or_default()
+        .join("Agent Screen")
         .join(name)
 }
 

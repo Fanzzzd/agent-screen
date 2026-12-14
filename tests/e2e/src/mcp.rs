@@ -1,12 +1,12 @@
 //! A minimal MCP client over stdio: JSON-RPC lines to `AgentScreen mcp`.
 
-use crate::LockExt as _;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -252,7 +252,7 @@ impl McpClient {
 
     /// The server's pid.
     pub fn pid(&self) -> u32 {
-        self.server.locked().id()
+        self.server.lock().id()
     }
 
     fn spawn(
@@ -283,11 +283,11 @@ impl McpClient {
                     continue;
                 };
                 let Some(id) = reply.id else { continue };
-                if let Some(to) = replies.locked().remove(&id) {
+                if let Some(to) = replies.lock().remove(&id) {
                     to.send(reply).ok();
                 }
             }
-            replies.locked().clear();
+            replies.lock().clear();
         });
         let client = Self {
             stdin: Mutex::new(server.stdin.take()),
@@ -315,7 +315,7 @@ impl McpClient {
     }
 
     fn write(&self, message: &Value) -> Result<()> {
-        let mut stdin = self.stdin.locked();
+        let mut stdin = self.stdin.lock();
         let stdin = stdin
             .as_mut()
             .ok_or_else(|| anyhow!("the server is closed"))?;
@@ -327,7 +327,7 @@ impl McpClient {
     fn send(&self, method: &str, params: &Value) -> Result<Receiver<Reply>> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
-        self.pending.locked().insert(id, to);
+        self.pending.lock().insert(id, to);
         self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         Ok(from)
     }
@@ -373,8 +373,8 @@ impl McpClient {
     }
 
     pub fn close(&self) {
-        self.stdin.locked().take();
-        let mut server = self.server.locked();
+        self.stdin.lock().take();
+        let mut server = self.server.lock();
         server.kill().ok();
         server.wait().ok();
     }

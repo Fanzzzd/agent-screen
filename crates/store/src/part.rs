@@ -1,6 +1,6 @@
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Mutex, MutexGuard};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
@@ -98,7 +98,7 @@ impl Part {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<Opened>> {
-        self.open.locked()
+        self.open.lock()
     }
 
     /// Run `job` on the open database, opening it first. None, logged,
@@ -174,7 +174,7 @@ impl Part {
         query: impl Fn(&Connection) -> rusqlite::Result<Option<T>>,
     ) -> Found<T> {
         if let Some(Some(path)) = self.reads.get() {
-            let mut reader = self.reader.locked();
+            let mut reader = self.reader.lock();
             if reader.is_none() {
                 match open_reader(path) {
                     Ok(conn) => *reader = Some(conn),
@@ -197,14 +197,13 @@ impl Part {
             }
         }
         let mut open = match self.open.try_lock() {
-            Ok(open) => open,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Some(open) => open,
             // A write holds it; the first read waits for the first open.
-            Err(TryLockError::WouldBlock) if self.reads.get().is_some() => {
+            None if self.reads.get().is_some() => {
                 log::warn!("store: {} {key}: busy writing", self.scope.as_str());
                 return Found::Unreadable;
             }
-            Err(TryLockError::WouldBlock) => self.lock(),
+            None => self.lock(),
         };
         self.run(&mut open, key, |conn| query(conn))
             .map_or(Found::Unreadable, Found::from)

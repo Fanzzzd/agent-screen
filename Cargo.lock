@@ -123,11 +123,13 @@ dependencies = [
  "cc",
  "core-foundation 0.10.1",
  "core-video",
+ "dirs",
  "dispatch2",
  "futures",
  "gpui",
  "gpui_macos",
  "gpui_platform",
+ "jiff",
  "libc",
  "log",
  "objc2 0.6.5",
@@ -138,11 +140,15 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-user-notifications",
+ "parking_lot",
+ "plist",
  "raw-window-handle",
  "regex",
  "rustc-demangle",
+ "scopeguard",
  "screencapturekit 11.1.2",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -163,12 +169,16 @@ dependencies = [
  "agent-screen-model",
  "agent-screen-store",
  "anyhow",
+ "dirs",
  "libc",
+ "parking_lot",
  "rmcp",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml_edit 0.25.15+spec-1.1.0",
+ "url",
  "yaml-rust2",
 ]
 
@@ -188,10 +198,12 @@ dependencies = [
  "base64 0.22.1",
  "hmac",
  "log",
+ "parking_lot",
  "rusqlite",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tempfile",
 ]
 
 [[package]]
@@ -202,14 +214,19 @@ dependencies = [
  "agent-screen-store",
  "anyhow",
  "base64 0.22.1",
+ "dirs",
  "libc",
  "md-5",
+ "parking_lot",
+ "percent-encoding",
  "png 0.18.1",
  "regex",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "strum",
+ "tempfile",
 ]
 
 [[package]]
@@ -2841,6 +2858,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

@@ -11,16 +11,16 @@
 
 use crate::model::DisplayId;
 use agent_screen_model::app_turn::{Enter, Turn, Turns, WAIT_MS, What};
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::cell::RefCell;
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 static TURNS: Mutex<Turns> = Mutex::new(Turns::new());
 static FREED: Condvar = Condvar::new();
 
 fn turns() -> MutexGuard<'static, Turns> {
-    TURNS.locked()
+    TURNS.lock()
 }
 
 fn now_ms() -> u64 {
@@ -112,10 +112,7 @@ pub(crate) fn hold_while(
             }
             Enter::Wait { .. } => {
                 let left = Duration::from_millis(WAIT_MS.saturating_sub(waited).max(1));
-                held = FREED
-                    .wait_timeout(held, left.min(LOOK))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
+                FREED.wait_for(&mut held, left.min(LOOK));
             }
         }
     }
@@ -142,10 +139,7 @@ fn wait_out_loan(pid: i32, go: impl Fn() -> bool) -> bool {
             }
             return false;
         }
-        held = FREED
-            .wait_timeout(held, left.min(LOOK))
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0;
+        FREED.wait_for(&mut held, left.min(LOOK));
     }
 }
 

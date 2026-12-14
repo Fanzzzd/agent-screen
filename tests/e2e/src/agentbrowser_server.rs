@@ -1,7 +1,7 @@
-use crate::LockExt as _;
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -61,7 +61,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
     let path = first.split_whitespace().nth(1).unwrap_or("/");
     if let Some(n) = path.strip_prefix("/link?n=") {
         let reached = if agents_cookie { "agents" } else { "user" };
-        log.locked().push(format!("link {n} {reached}"));
+        log.lock().push(format!("link {n} {reached}"));
     }
     let cookie = if path.starts_with("/agent") {
         "Set-Cookie: who=agents; Path=/; Max-Age=600\r\n"
@@ -71,7 +71,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
     let body = match path.split_once('?') {
         Some(("/log", query)) => {
             let event = query.strip_prefix("e=").unwrap_or_default();
-            log.locked().push(decode(event));
+            log.lock().push(decode(event));
             ""
         }
         _ if path.starts_with("/agent") => AGENT_PAGE,
@@ -103,13 +103,13 @@ fn decode(s: &str) -> String {
 }
 
 pub(crate) fn mark(log: &Log) -> usize {
-    log.locked().len()
+    log.lock().len()
 }
 
 pub(crate) fn seen_within(log: &Log, from: usize, event: &str, ms: u64) -> bool {
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(ms) {
-        if log.locked().iter().skip(from).any(|e| e == event) {
+        if log.lock().iter().skip(from).any(|e| e == event) {
             return true;
         }
         sleep_ms(100);
@@ -118,5 +118,5 @@ pub(crate) fn seen_within(log: &Log, from: usize, event: &str, ms: u64) -> bool 
 }
 
 pub(crate) fn since(log: &Log, from: usize) -> Vec<String> {
-    log.locked().iter().skip(from).cloned().collect()
+    log.lock().iter().skip(from).cloned().collect()
 }

@@ -1,7 +1,6 @@
 //! Loopback-only, read-only HTTP server for previewing live Agent Displays in a
 //! local browser (`127.0.0.1:<port>/d/<token>`), see Web Preview in `CONTEXT.md` (ADR 0019).
 
-use agent_screen_model::sync::LockExt as _;
 mod encode;
 mod feed;
 mod http;
@@ -13,11 +12,12 @@ use crate::mac::capture::Latest;
 use crate::model::DisplayId;
 use agent_screen_model::web_preview::TOKEN_BYTES;
 use futures::channel::mpsc;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -194,7 +194,7 @@ pub(crate) fn register_display(
 ) -> Option<String> {
     let state = SERVER.get()?;
     let pixels = (doubled(points.0), doubled(points.1));
-    let mut reg = state.registry.locked();
+    let mut reg = state.registry.lock();
     if let Some(old_feed) = reg.feeds.remove(&display) {
         old_feed.expire();
         state
@@ -213,7 +213,7 @@ pub(crate) fn expire_display(display: DisplayId) {
     let Some(state) = SERVER.get() else {
         return;
     };
-    let mut reg = state.registry.locked();
+    let mut reg = state.registry.lock();
     let _ = reg.tokens.expire(display);
     if let Some(feed) = reg.feeds.remove(&display) {
         feed.expire();
@@ -226,7 +226,7 @@ pub(crate) fn expire_display(display: DisplayId) {
 
 pub(crate) fn preview_url(display: DisplayId) -> Option<String> {
     let state = SERVER.get()?;
-    let reg = state.registry.locked();
+    let reg = state.registry.lock();
     reg.tokens.url_of(display, state.port)
 }
 
@@ -244,7 +244,7 @@ pub(crate) fn debug_status() -> Value {
             "feedGeneration": Value::Null,
         });
     };
-    let reg = state.registry.locked();
+    let reg = state.registry.lock();
     let active_clients: usize = reg
         .feeds
         .values()

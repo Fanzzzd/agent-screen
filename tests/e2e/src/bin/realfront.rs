@@ -24,7 +24,6 @@
 //! minute, and moves your pointer for a second, twice: keep your hands off
 //! the Mac. Makes 1 display.
 
-use agent_screen_model::sync::LockExt as _;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -165,7 +164,7 @@ fn loan_click(
     control: &Control,
     id: &Value,
     call: ControlCall,
-    glows: &std::sync::Mutex<Vec<String>>,
+    glows: &parking_lot::Mutex<Vec<String>>,
 ) -> Result<(Result<Value>, Vec<String>)> {
     fronts_during(6, None, || {
         // The loan moves and clicks your pointer: that's the script's
@@ -187,7 +186,7 @@ fn loan_click(
                     if let Ok(g) = glow.call("debugGlow", json!({ "alpha": false }))
                         && let Some(state) = g["state"].as_str()
                     {
-                        let mut seen = glows.locked();
+                        let mut seen = glows.lock();
                         if seen.last().map(String::as_str) != Some(state) {
                             seen.push(state.to_string());
                         }
@@ -264,7 +263,7 @@ fn test(
                     "button": "left", "count": 1, "realInput": true }),
         )?;
         sleep_ms(800);
-        let glows = std::sync::Mutex::new(Vec::<String>::new());
+        let glows = parking_lot::Mutex::new(Vec::<String>::new());
         let (reply, fronts) = loan_click(control, id, call, &glows)?;
         let page: Vec<String> = lines(log).into_iter().skip(from).collect();
         check(
@@ -311,7 +310,7 @@ fn test(
             .call("debugGlow", json!({ "alpha": false }))
             .map(|g| g["state"].as_str().unwrap_or_default().to_string())
             .unwrap_or_default();
-        let seen = glows.into_inner().unwrap_or_default();
+        let seen = glows.into_inner();
         check(
             &format!(
                 "{round}: the Red Glow is Live while the loan runs, and off once the session is done"

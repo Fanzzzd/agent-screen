@@ -23,8 +23,9 @@
 //!
 //! Brings Dia forward twice, a few seconds each. Makes 1 display.
 
+use parking_lot::Mutex;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{

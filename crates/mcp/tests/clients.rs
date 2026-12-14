@@ -10,11 +10,12 @@ mod common;
 use agent_screen_mcp::host::{self, Client};
 use agent_screen_mcp::pipe::{self, FirstLine};
 use common::{Fixture, fake_app};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -199,7 +200,6 @@ fn start_app(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Mutex<
 fn last_session(requests: &Mutex<Vec<Value>>) -> String {
     requests
         .lock()
-        .expect("the request log lock is not poisoned")
         .iter()
         .rev()
         .find(|r| r["method"] == "createDisplay")

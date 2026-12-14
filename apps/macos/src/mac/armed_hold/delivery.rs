@@ -4,7 +4,6 @@ use super::replay::send_with;
 use super::tap::{TAP, tap_still_enabled};
 use super::{LAST, Queued, State, Stats, state};
 use agent_screen_model::key_hold::Kind;
-use agent_screen_model::sync::LockExt as _;
 use objc2_core_graphics::{CGEvent, CGEventTapLocation};
 use std::time::{Duration, Instant};
 
@@ -123,7 +122,7 @@ pub(super) fn finish_matching_with_clock(
         |_| {
             // Prove production's `post_to_session` always runs with `STATE` held.
             assert!(
-                STATE.try_lock().is_err(),
+                STATE.try_lock().is_none(),
                 "post_locked must run while STATE is locked"
             );
         },
@@ -318,7 +317,7 @@ pub(super) fn finish_matching_with_hooks(
             "armed hold: off; the user's window couldn't be confirmed key, so the held key downs were dropped rather than sent to the agent's window: {stats:?}"
         );
     }
-    *LAST.locked() = Some(stats);
+    *LAST.lock() = Some(stats);
     FinishOutcome {
         took_armed: true,
         confirmed: still_confirmed,

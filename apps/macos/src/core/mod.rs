@@ -188,7 +188,7 @@ pub(crate) struct Core {
     /// Monotonic origin for session activity and disconnect grace timestamps.
     started_at: Instant,
     /// In-flight calls whose `handle` future dropped mid-await (L8).
-    pub dropped_calls: std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+    pub dropped_calls: std::sync::Arc<parking_lot::Mutex<Vec<(String, u64)>>>,
     /// When a display was last taken on, new or spare.
     last_used: Option<Instant>,
     /// A spare is being made while the user is idle.
@@ -294,10 +294,9 @@ impl Core {
     }
 
     pub(crate) fn drain_dropped_calls(&mut self) {
-        if let Ok(mut guard) = self.dropped_calls.lock() {
-            for (key, at_ms) in guard.drain(..) {
-                self.displays.sessions.note_call_end(&key, at_ms);
-            }
+        let mut guard = self.dropped_calls.lock();
+        for (key, at_ms) in guard.drain(..) {
+            self.displays.sessions.note_call_end(&key, at_ms);
         }
     }
 

@@ -31,8 +31,8 @@ static NEXT_VIEWER_DRAG_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 type ActiveViewerDragMap = std::collections::HashMap<u32, Vec<(u64, Instant)>>;
 
-static ACTIVE_VIEWER_DRAGS: std::sync::LazyLock<std::sync::Mutex<ActiveViewerDragMap>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static ACTIVE_VIEWER_DRAGS: std::sync::LazyLock<parking_lot::Mutex<ActiveViewerDragMap>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
 /// RAII token marking `window_id` as actively being dragged in the Viewer or
 /// watched by `keep_on_display`, so `guard_placed` pauses only for that window
@@ -50,22 +50,19 @@ impl ViewerDragGuard {
 
     pub(super) fn new_at(window_id: u32, now: Instant) -> Self {
         let token = NEXT_VIEWER_DRAG_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut map) = ACTIVE_VIEWER_DRAGS.lock() {
-            let entries = map.entry(window_id).or_default();
-            entries.retain(|(_, started)| {
-                now.saturating_duration_since(*started) < VIEWER_DRAG_GUARD_TTL
-            });
-            entries.push((token, now));
-        }
+        let mut map = ACTIVE_VIEWER_DRAGS.lock();
+        let entries = map.entry(window_id).or_default();
+        entries
+            .retain(|(_, started)| now.saturating_duration_since(*started) < VIEWER_DRAG_GUARD_TTL);
+        entries.push((token, now));
         Self { window_id, token }
     }
 }
 
 impl Drop for ViewerDragGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = ACTIVE_VIEWER_DRAGS.lock()
-            && let Some(entries) = map.get_mut(&self.window_id)
-        {
+        let mut map = ACTIVE_VIEWER_DRAGS.lock();
+        if let Some(entries) = map.get_mut(&self.window_id) {
             entries.retain(|(token, _)| *token != self.token);
             if entries.is_empty() {
                 map.remove(&self.window_id);
@@ -79,9 +76,7 @@ pub(crate) fn viewer_watching_window(window_id: u32) -> bool {
 }
 
 pub(super) fn viewer_watching_window_at(window_id: u32, now: Instant) -> bool {
-    let Ok(mut map) = ACTIVE_VIEWER_DRAGS.lock() else {
-        return false;
-    };
+    let mut map = ACTIVE_VIEWER_DRAGS.lock();
     let Some(entries) = map.get_mut(&window_id) else {
         return false;
     };

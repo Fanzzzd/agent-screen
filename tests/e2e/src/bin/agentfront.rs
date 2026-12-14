@@ -11,11 +11,11 @@
 //! Needs Chrome not running: the instance is started on the test
 //! instance's agents' profile, never yours. Makes 1 display.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use agent_screen_tests::{
@@ -116,14 +116,14 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
                     continue;
                 };
                 let name = parts.next().unwrap_or("").to_string();
-                fronts.locked().push((at, pid, name));
+                fronts.lock().push((at, pid, name));
             }
         });
     }
     sleep_ms(500);
     let began = agent_screen_tests::now_ms();
     let log_start = sh_lenient("/bin/date", &["+%Y-%m-%d %H:%M:%S"]);
-    let user_front = fronts.locked().first().map(|f| f.1);
+    let user_front = fronts.lock().first().map(|f| f.1);
     e2e_println!("front before: {user_front:?}");
     // Each launch: its index, the instance's pid, and when it ran.
     let mut runs: Vec<(usize, i32, u128, u128)> = Vec::new();
@@ -161,7 +161,7 @@ fn test(launches: usize, port: u16, profile: &Path) -> Result<()> {
         .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
         .ok();
     let pids: Vec<i32> = runs.iter().map(|r| r.1).filter(|&p| p > 0).collect();
-    let fronts = fronts.locked().clone();
+    let fronts = fronts.lock().clone();
     let theirs: Vec<String> = fronts
         .iter()
         .filter(|f| f.0 >= began && pids.contains(&f.1))

@@ -380,7 +380,7 @@ pub(crate) fn type_keys(
     }
     let _session = crate::mac::real_input::SESSION_INPUT
         .try_lock()
-        .map_err(|_| {
+        .ok_or_else(|| {
             "an operation is using the session's keyboard or pointer; try again after it ends"
                 .to_string()
         })?;

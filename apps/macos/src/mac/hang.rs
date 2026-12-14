@@ -7,8 +7,8 @@
 //! the functions the time went to. `/usr/bin/sample` starts too slowly to
 //! catch most stalls; this sees each one from its 30th millisecond.
 
-use agent_screen_model::sync::LockExt as _;
-use std::sync::{Arc, Condvar, Mutex};
+use parking_lot::{Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Menus and alerts the user has open. AppKit runs a loop of its own while
@@ -74,21 +74,17 @@ pub(crate) fn watch() {
                 let ack_main = Arc::clone(&ack);
                 dispatch2::DispatchQueue::main().exec_async(move || {
                     let (lock, cv) = &*ack_main;
-                    *lock.locked() = target;
+                    *lock.lock() = target;
                     cv.notify_one();
                 });
                 samples.clear();
                 let (lock, cv) = &*ack;
-                let mut seen = lock.locked();
-                let (mut guard, _) = cv
-                    .wait_timeout_while(seen, LATE, |s| *s != target)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut seen = lock.lock();
+                let mut guard = seen;
+                cv.wait_while_for(&mut guard, |s| *s != target, LATE);
                 if *guard != target {
                     while *guard != target {
-                        let (next, _) = cv
-                            .wait_timeout_while(guard, TICK, |s| *s != target)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard = next;
+                        cv.wait_while_for(&mut guard, |s| *s != target, TICK);
                         if *guard == target {
                             break;
                         }
@@ -99,7 +95,7 @@ pub(crate) fn watch() {
                             if main.stack(&mut stack) {
                                 samples.push(stack);
                             }
-                            guard = lock.locked();
+                            guard = lock.lock();
                         }
                     }
                 }

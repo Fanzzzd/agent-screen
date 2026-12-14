@@ -1,7 +1,6 @@
 use super::{active_displays, cf, display_bounds, rect, window_display_role};
 use crate::model::{Rect, WindowTarget};
 use crate::num::{buffer_len_u32, nonneg, own_pid};
-use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::{
     CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreate,
@@ -346,10 +345,10 @@ fn is_remote_service_path(path: &str) -> bool {
 /// `TimeMachineSettings.appex` (#205, #207). A process's path stays for its
 /// life, so each answer is kept while the pid lives on.
 pub(crate) fn is_remote_view_service(pid: i32) -> bool {
+    use parking_lot::Mutex;
     use std::collections::HashMap;
-    use std::sync::Mutex;
     static KNOWN: Mutex<Option<HashMap<i32, bool>>> = Mutex::new(None);
-    let mut known = KNOWN.locked();
+    let mut known = KNOWN.lock();
     let known = known.get_or_insert_with(HashMap::new);
     if let Some(&remote) = known.get(&pid) {
         return remote;

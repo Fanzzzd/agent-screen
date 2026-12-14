@@ -8,7 +8,7 @@ use super::state::Finishing;
 use super::{Done, LONGEST, PartialFiles, RECORDINGS, StartTicket, folder};
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback::{self, Size};
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Condvar, Mutex};
 use screencapturekit::prelude::*;
 use screencapturekit::recording_output::{
     RecordingCallbacks, SCRecordingOutput, SCRecordingOutputCodec, SCRecordingOutputConfiguration,
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 pub(super) struct Recording {
@@ -77,7 +77,7 @@ pub(crate) fn start_reserved(
     let start_mark = began.clone();
     let callbacks = RecordingCallbacks::new()
         .on_start(move || {
-            start_mark.locked().get_or_insert_with(Instant::now);
+            start_mark.lock().get_or_insert_with(Instant::now);
         })
         .on_fail(move |error| {
             log::warn!("recording of display {id} failed: {error}");
@@ -356,13 +356,13 @@ fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
     let spawned = std::thread::Builder::new()
         .name("recording-sound-stop".into())
         .spawn(move || {
-            let Some((sound, stop_guard)) = worker_sound.locked().take() else {
+            let Some((sound, stop_guard)) = worker_sound.lock().take() else {
                 return;
             };
             let stopped = stop_sound_stream(sound);
             let (lock, cv) = &*worker_slot;
             let abandoned = {
-                let mut state = lock.locked();
+                let mut state = lock.lock();
                 if let SoundHandoff::Abandoned = *state {
                     Some(stopped)
                 } else {
@@ -380,12 +380,12 @@ fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
             drop(stop_guard);
         });
     if spawned.is_err() {
-        if let Some((sound, stop_guard)) = sound_box.locked().take() {
+        if let Some((sound, stop_guard)) = sound_box.lock().take() {
             // Defer `stop_sound_stream` until AFTER video teardown (inside
             // `claim_sound_handoff`) because `remove_recording_output` can
             // block waiting on the sound writer's terminal callback.
             let (lock, cv) = &*slot;
-            *lock.locked() = SoundHandoff::Inline(sound);
+            *lock.lock() = SoundHandoff::Inline(sound);
             cv.notify_all();
             drop(stop_guard);
         }
@@ -403,7 +403,7 @@ fn wait_for_video(
     began: &Mutex<Option<Instant>>,
     last_clock: f64,
 ) -> (Result<Result<(), String>, mpsc::RecvTimeoutError>, f64) {
-    let started = began.locked().is_some();
+    let started = began.lock().is_some();
     // Video always gets the full shutdown deadline (never cut short at 115 s
     // by the audio mux reserve) so a late-finishing video still produces a
     // complete MP4 + timeline footer (and still muxes with an already-ready
@@ -439,7 +439,7 @@ fn wait_for_video(
 }
 
 fn recorded_seconds(began: &Mutex<Option<Instant>>, output: &SCRecordingOutput) -> Option<f64> {
-    (*began.locked())?;
+    (*began.lock())?;
     output
         .recorded_duration()
         .as_seconds()
@@ -513,7 +513,7 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
                 .shutdown_deadline()
                 .is_some_and(|dl| Instant::now() >= dl);
             if !shutdown_expired {
-                let video_began = *began.locked();
+                let video_began = *began.lock();
                 let sound_problem = if sound_handoff.is_some() {
                     Some("waiting for the video to finish before merging sound".into())
                 } else {
@@ -557,7 +557,7 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
     };
     let complete = !timeline_failed && problem.is_none();
     write_timeline_footer(&mut writer, &video, seconds, complete);
-    let video_began = *began.locked();
+    let video_began = *began.lock();
     let (heard, left_out, sound_problem) =
         finish_sound_handoff(sound_handoff, &video, video_began, problem.is_none());
     log::info!(
@@ -581,27 +581,22 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
 
 /// Local time as 2026-10-15 02-30-05, for file names.
 fn chrono_like_stamp() -> String {
-    // SAFETY: `time` accepts a null out-pointer and returns the current time.
-    let now = unsafe { libc::time(std::ptr::null_mut()) };
-    // SAFETY: `tm` is a C struct of integers (and a pointer on macOS); all-zero is valid.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: `now` and `tm` are valid locals; `localtime_r` is thread-safe and writes only to `tm`.
-    unsafe { libc::localtime_r(&raw const now, &raw mut tm) };
+    let dt = jiff::ZonedDateTime::now();
     format!(
         "{:04}-{:02}-{:02} {:02}-{:02}-{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
     )
 }
 
 /// Add a line to display `id`'s timeline, if it is being recorded:
 /// `event` with `t`, the seconds into the video.
 fn clock(recording: &Recording) -> Option<f64> {
-    (*recording.began.locked())?;
+    (*recording.began.lock())?;
     recording
         .output
         .recorded_duration()

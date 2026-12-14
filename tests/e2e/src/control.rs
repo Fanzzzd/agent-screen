@@ -1,13 +1,13 @@
 //! The app's control socket: one JSON object per line each way, replies
 //! matched to requests by id (ADR 0005).
 
-use crate::LockExt as _;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -56,12 +56,12 @@ impl Control {
                 let Ok(reply) = serde_json::from_str::<Reply>(&line) else {
                     continue;
                 };
-                if let Some(to) = replies.locked().remove(&reply.id) {
+                if let Some(to) = replies.lock().remove(&reply.id) {
                     to.send(reply).ok();
                 }
             }
             // Closed: callers still waiting get an error.
-            replies.locked().clear();
+            replies.lock().clear();
         });
         Ok(Self {
             socket: Mutex::new(socket),
@@ -83,9 +83,9 @@ impl Control {
         crate::stop_if_you_acted(method)?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
-        self.pending.locked().insert(id, to);
+        self.pending.lock().insert(id, to);
         let line = json!({ "id": id, "method": method, "params": params });
-        writeln!(self.socket.locked(), "{line}")?;
+        writeln!(self.socket.lock(), "{line}")?;
         Ok(ControlCall {
             method: method.into(),
             reply: from,
@@ -136,6 +136,6 @@ impl ControlCall {
 
 impl Drop for Control {
     fn drop(&mut self) {
-        self.socket.locked().shutdown(std::net::Shutdown::Both).ok();
+        self.socket.lock().shutdown(std::net::Shutdown::Both).ok();
     }
 }

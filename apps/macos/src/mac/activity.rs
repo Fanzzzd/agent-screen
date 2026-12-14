@@ -7,14 +7,14 @@
 //! Also here: the e2e instance's override of the sample (`debugActivity`),
 //! and the lock, sleep and session observers that end a grant or a
 //! Keyboard Borrow. They leave the Autonomy Mode alone.
-use agent_screen_model::sync::LockExt as _;
 // The crossings that read it arrive in the next commits.
 
 use agent_screen_model::user_activity::{Hands, SAMPLE_MS, Sample, Tracker, WAITING_SAMPLE_MS};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// The monitor's clock: ms since the app started.
@@ -57,13 +57,13 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
 /// Crossings waiting on the monitor; while any does it samples every 250 ms.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 /// The sampler sleeps on this, so a start or a waiting crossing wakes it.
-static WAKE: LazyLock<(Mutex<()>, std::sync::Condvar)> =
-    LazyLock::new(|| (Mutex::new(()), std::sync::Condvar::new()));
+static WAKE: LazyLock<(Mutex<()>, parking_lot::Condvar)> =
+    LazyLock::new(|| (Mutex::new(()), parking_lot::Condvar::new()));
 /// Set when the override changed, so decisions read it at once.
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.locked()
+fn state() -> parking_lot::MutexGuard<'static, State> {
+    STATE.lock()
 }
 
 /// Start the monitor: Auto was chosen, or the app launched in Auto. It
@@ -96,9 +96,9 @@ pub(crate) fn start() {
                 };
                 {
                     let (lock, wake) = &*WAKE;
-                    let guard = lock.locked();
+                    let mut guard = lock.lock();
                     // Woken early or timed out: either way the loop samples.
-                    drop(wake.wait_timeout(guard, Duration::from_millis(period)));
+                    wake.wait_for(&mut guard, Duration::from_millis(period));
                 }
                 if state().generation != generation {
                     break;

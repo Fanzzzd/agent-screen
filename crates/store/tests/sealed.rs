@@ -3,17 +3,12 @@
 //! record taken once, a seal of another sealer, a sealer without a key, and
 //! a seal voided when a put can't write.
 
+mod common;
+
 use agent_screen_store::{Check, FileSealer, Record, Scope, Sealed, Sealer, Store};
+use common::folder;
 use rusqlite::Connection;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-
-fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("as-sealed-{name}-{}", std::process::id()));
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(&dir).expect("the scratch folder is created under the temp dir");
-    dir
-}
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Grant(String);
@@ -84,7 +79,6 @@ fn a_sealed_record_round_trips_and_a_new_handle_reads_it() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -99,7 +93,6 @@ fn a_hand_edited_value_is_forged() {
         store.get_sealed::<Grant>(&sealer),
         rejected(Check::Forged, "yolo")
     );
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -116,7 +109,6 @@ fn a_row_without_a_seal_is_unsealed() {
     assert!(store.put_sealed(&Grant("auto".into()), &sealer));
     assert!(store.put(&Grant("auto".into())));
     assert_eq!(row(&dir).1, None);
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -132,7 +124,6 @@ fn an_older_sealed_row_put_back_is_stale() {
         store.get_sealed::<Grant>(&sealer),
         rejected(Check::Stale, "auto")
     );
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -155,7 +146,6 @@ fn a_taken_record_is_gone_and_never_good_again() {
         rejected(Check::Stale, "ticket")
     );
     assert_eq!(store.take_sealed::<Grant>(&sealer), Sealed::Missing);
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A sealer of another alg over the same key file, as the Keychain's
@@ -201,7 +191,6 @@ fn a_seal_of_another_alg_is_rejected_both_ways() {
         store.get_sealed::<Grant>(&file),
         rejected(Check::Forged, "auto")
     );
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -221,7 +210,6 @@ fn without_a_key_nothing_is_sealed_or_checked() {
     assert!(!store.put_sealed(&Grant("auto".into()), &keyless));
     assert_eq!(row(&dir).0, "ask");
     assert!(!keyless.retire("named:t/grant"));
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -241,7 +229,6 @@ fn a_lost_key_forges_every_seal_and_instances_never_share_seals() {
         store.get_sealed::<Grant>(&sealer),
         rejected(Check::Forged, &value)
     );
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A sealer whose key reads but whose counter can't be kept.
@@ -362,7 +349,6 @@ fn retiring_a_sealed_record_removes_it_and_voids_every_copy() {
     let keyless = FileSealer::open(&blocked, Some("t"));
     assert!(!store.retire_sealed::<Grant>(&keyless));
     assert_eq!(grant_row(&dir), None);
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

@@ -30,7 +30,6 @@ pub mod sharedbrowser_cases;
 mod sharedbrowser_queue;
 pub mod visual;
 
-pub use agent_screen_model::sync::LockExt;
 pub use app::*;
 pub use commands::*;
 pub use control::Control;

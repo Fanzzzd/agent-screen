@@ -20,9 +20,10 @@
 //! Moves your pointer for a second, twice, and brings Dia forward twice:
 //! keep your hands off the Mac while the sign says so. Makes 1 display.
 
+use parking_lot::Mutex;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{

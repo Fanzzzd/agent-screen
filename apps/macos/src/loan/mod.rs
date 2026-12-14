@@ -4,7 +4,6 @@
 //! re-checking display bounds, window geometry, and containment before every
 //! real input event.
 
-use agent_screen_model::sync::LockExt as _;
 mod actions;
 mod direct;
 
@@ -16,8 +15,8 @@ use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
 use agent_screen_model::input_queue::Plan;
 use direct::execute_direct;
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, ax::Sendable>> = Mutex::new(BTreeMap::new());
@@ -27,7 +26,7 @@ static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
 /// its numeric token through `InputQueue` without linking macOS AX types.
 pub(crate) fn stash_direct_element(element: ax::Element) -> u64 {
     let token = NEXT_DIRECT_ELEMENT.fetch_add(1, Ordering::Relaxed);
-    let mut map = DIRECT_ELEMENTS.locked();
+    let mut map = DIRECT_ELEMENTS.lock();
     map.insert(token, ax::Sendable(element));
     token
 }
@@ -35,11 +34,11 @@ pub(crate) fn stash_direct_element(element: ax::Element) -> u64 {
 /// Drop a stashed AX element when its queued request is retired or fails to
 /// enqueue.
 pub(crate) fn release_direct_element(token: u64) {
-    DIRECT_ELEMENTS.locked().remove(&token);
+    DIRECT_ELEMENTS.lock().remove(&token);
 }
 
 fn take_direct_element(token: u64) -> Option<ax::Sendable> {
-    DIRECT_ELEMENTS.locked().remove(&token)
+    DIRECT_ELEMENTS.lock().remove(&token)
 }
 
 /// Resolve both process IDs (window host + optional hosted remote view panel)

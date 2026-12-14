@@ -8,7 +8,6 @@
 
 use super::cg;
 use crate::model::{DisplayId, Rect};
-use agent_screen_model::sync::LockExt as _;
 use std::collections::BTreeSet;
 
 /// AeroSpace's closet displays online now.
@@ -25,7 +24,7 @@ fn is_prompt(pid: i32, owner: &str) -> bool {
 }
 
 /// Prompt windows moved off the closet already (`alerts::sends_home`).
-static FROM_CLOSET: std::sync::Mutex<BTreeSet<u32>> = std::sync::Mutex::new(BTreeSet::new());
+static FROM_CLOSET: parking_lot::Mutex<BTreeSet<u32>> = parking_lot::Mutex::new(BTreeSet::new());
 
 /// Move prompts off `displays` and AeroSpace's closet to the middle of the
 /// main display. The ones moved, as "owner window" for the log. Blocking.
@@ -44,7 +43,7 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
             continue;
         }
         let id = window.target.window_id;
-        let before = on_closet && FROM_CLOSET.locked().contains(&id);
+        let before = on_closet && FROM_CLOSET.lock().contains(&id);
         if !agent_screen_model::alerts::sends_home(on_closet, before) {
             continue;
         }
@@ -66,7 +65,7 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
         );
         if super::ax::set_position(&element, at.0, at.1) {
             if on_closet {
-                FROM_CLOSET.locked().insert(id);
+                FROM_CLOSET.lock().insert(id);
             }
             moved.push(format!("{} {}", window.owner_name, window.target.window_id));
         }

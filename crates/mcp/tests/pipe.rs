@@ -5,10 +5,11 @@
 
 use agent_screen_mcp::host::{self, Client};
 use agent_screen_mcp::pipe::{self, FirstLine};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -101,9 +102,7 @@ async fn the_app_identifies_the_session_from_the_pipes_environment() {
     assert_eq!(created["result"]["structuredContent"]["display_id"], 7);
 
     // The session is the client's, not the process the host runs in.
-    let requests = requests
-        .lock()
-        .expect("the request log lock is not poisoned");
+    let requests = requests.lock();
     let create = requests
         .iter()
         .find(|r| r["method"] == "createDisplay")

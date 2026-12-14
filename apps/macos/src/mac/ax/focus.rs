@@ -11,24 +11,15 @@ pub(crate) fn enclosing_window_id(element: &AXUIElement) -> Option<u32> {
     enclosing_window_id_with_timeout(element, 0.1)
 }
 
-/// Runs `reset` when dropped, so every return path of a function runs it.
-pub(super) struct ResetOnDrop<F: FnMut()>(pub(super) F);
-
-impl<F: FnMut()> Drop for ResetOnDrop<F> {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
 fn enclosing_window_id_with_timeout(element: &AXUIElement, timeout: f32) -> Option<u32> {
     // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { element.set_messaging_timeout(timeout) };
     // `element` may be one the caller stores (a numbered element): put its
     // timeout back to the system default (0.0) on every way out.
-    let _reset = ResetOnDrop(|| {
+    scopeguard::defer! {
         // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { element.set_messaging_timeout(0.0) };
-    });
+    }
     if let Some(id) = window_id(element) {
         return Some(id);
     }
@@ -82,10 +73,10 @@ pub(super) fn strict_enclosing_window_id(element: &Element) -> Option<u32> {
     const TIMEOUT: f32 = 0.1;
     // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
     unsafe { element.set_messaging_timeout(TIMEOUT) };
-    let _reset = ResetOnDrop(|| {
+    scopeguard::defer! {
         // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
         unsafe { element.set_messaging_timeout(0.0) };
-    });
+    }
     let mut is_root = true;
     strict_enclosing_window_id_walk(
         element.clone(),

@@ -1,6 +1,5 @@
 use crate::i18n::t;
 use crate::model::DisplayId;
-use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::wallpaper::Choice;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSScreen, NSWorkspace};
@@ -9,8 +8,7 @@ use std::path::Path;
 
 /// Where Agent Screen keeps the picture the user chose for Agent Displays.
 pub(super) fn support_folder() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(Path::new(&home).join("Library/Application Support/Agent Screen"))
+    Some(dirs::data_dir()?.join("Agent Screen"))
 }
 
 /// The picture the user chose for Agent Displays, if any: a copy, so moving
@@ -515,11 +513,12 @@ pub(crate) fn forget_screen_names() {
 /// changes, which clear `SCREEN_NAMES`: every new display is one, and the
 /// next agent request asked `NSScreen` again on the main thread, 160 ms in
 /// a 10-agent run (#478).
-static MADE_NAMES: std::sync::LazyLock<std::sync::Mutex<agent_screen_model::wallpaper::MadeNames>> =
-    std::sync::LazyLock::new(Default::default);
+static MADE_NAMES: std::sync::LazyLock<
+    parking_lot::Mutex<agent_screen_model::wallpaper::MadeNames>,
+> = std::sync::LazyLock::new(Default::default);
 
-fn made_names() -> std::sync::MutexGuard<'static, agent_screen_model::wallpaper::MadeNames> {
-    MADE_NAMES.locked()
+fn made_names() -> parking_lot::MutexGuard<'static, agent_screen_model::wallpaper::MadeNames> {
+    MADE_NAMES.lock()
 }
 
 /// `display` was made with `name`, the name macOS shows for its screen
