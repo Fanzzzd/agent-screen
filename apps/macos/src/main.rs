@@ -303,6 +303,7 @@ fn install_panic_hook() {
 fn start_logging() {
     log::set_logger(&logger::Logger).ok();
     log::set_max_level(log::LevelFilter::Debug);
+    logger::tracing_layer::install();
     if logger::debug_switch() {
         log::info!(
             "{}=1: debug lines on, also in {}",

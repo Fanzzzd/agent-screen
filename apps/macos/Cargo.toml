@@ -30,6 +30,8 @@ scopeguard = "1"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 log.workspace = true
 regex.workspace = true
 agent-screen-mcp.workspace = true

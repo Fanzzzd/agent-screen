@@ -5,11 +5,13 @@
 //! locked at compile time.
 
 use serde::{Deserialize, Serialize};
-use strum::{AsRefStr, EnumIter, EnumString};
+use strum::{AsRefStr, EnumIter, EnumString, IntoStaticStr};
 
 /// Every production NDJSON method spoken over the local control socket (ADR 0005).
 /// Test-only `debug*` methods are handled outside this enum (`debug_gate`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, EnumString, EnumIter)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, EnumString, EnumIter, IntoStaticStr,
+)]
 #[strum(serialize_all = "camelCase")]
 pub enum ControlMethod {
     GetDiagnostics,
@@ -59,6 +61,19 @@ impl ControlMethod {
     /// Parse a wire method name into a known production control method.
     pub fn parse(method: &str) -> Option<Self> {
         method.parse().ok()
+    }
+
+    /// Privacy-safe static label for structured logs: known wire name, `"debug"`
+    /// for test-only `debug*` methods, or `"unknown"` so arbitrary caller strings
+    /// never enter logs.
+    pub fn log_label(method: &str) -> &'static str {
+        if let Some(known) = Self::parse(method) {
+            known.into()
+        } else if method.starts_with("debug") {
+            "debug"
+        } else {
+            "unknown"
+        }
     }
 
     /// True when this method drives an Agent Display so new windows opened right
@@ -188,6 +203,7 @@ mod tests {
             .map(|m| {
                 let wire = m.as_ref();
                 assert_eq!(ControlMethod::parse(wire), Some(m));
+                assert_eq!(ControlMethod::log_label(wire), wire);
                 format!(
                     "{wire} | acting={} rejoin={} replace={} move_replace={} notes={}",
                     m.is_acting(),
@@ -198,6 +214,8 @@ mod tests {
                 )
             })
             .collect();
+        assert_eq!(ControlMethod::log_label("debugShow"), "debug");
+        assert_eq!(ControlMethod::log_label("secret_arbitrary_text"), "unknown");
         insta::assert_json_snapshot!(catalog, @r###"
         [
           "getDiagnostics | acting=false rejoin=false replace=false move_replace=false notes=false",

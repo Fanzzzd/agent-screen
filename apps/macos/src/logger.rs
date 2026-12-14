@@ -1,3 +1,5 @@
+pub(crate) mod tracing_layer;
+
 use crate::{lifecycle, mac};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
@@ -342,6 +344,25 @@ impl<W: Write> Write for Tee<W> {
     }
 }
 
+pub(crate) fn log_all() -> bool {
+    // AGENTSCREEN_LOG_ALL=1 adds the libraries' lines, GPUI's errors
+    // among them.
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var_os("AGENTSCREEN_LOG_ALL").is_some())
+}
+
+pub(crate) fn write_formatted(target: &str, level: log::Level, body: &str) {
+    let line = if debug_switch() {
+        format!("{} Agent Screen {level}: {body}\n", lifecycle::now())
+    } else {
+        format!("Agent Screen {level}: {body}\n")
+    };
+    log_writer().write_line(line);
+    if target == lifecycle::TARGET {
+        lifecycle::critical_line(body);
+    }
+}
+
 /// Warnings always, debug lines in debug builds or under
 /// `AGENTSCREEN_LOG_DEBUG=1`, to stderr off the calling thread.
 pub(super) struct Logger;
@@ -357,25 +378,10 @@ impl log::Log for Logger {
     }
 
     fn log(&self, record: &log::Record) {
-        // AGENTSCREEN_LOG_ALL=1 adds the libraries' lines, GPUI's errors
-        // among them.
-        static ALL: OnceLock<bool> = OnceLock::new();
-        let all = *ALL.get_or_init(|| std::env::var_os("AGENTSCREEN_LOG_ALL").is_some());
-        if self.enabled(record.metadata()) && (all || record.target().starts_with("AgentScreen")) {
-            let line = if debug_switch() {
-                format!(
-                    "{} Agent Screen {}: {}\n",
-                    lifecycle::now(),
-                    record.level(),
-                    record.args()
-                )
-            } else {
-                format!("Agent Screen {}: {}\n", record.level(), record.args())
-            };
-            log_writer().write_line(line);
-            if record.target() == lifecycle::TARGET {
-                lifecycle::critical_line(&record.args().to_string());
-            }
+        if self.enabled(record.metadata())
+            && (log_all() || record.target().starts_with("AgentScreen"))
+        {
+            write_formatted(record.target(), record.level(), &record.args().to_string());
         }
     }
 
@@ -387,7 +393,7 @@ impl log::Log for Logger {
 }
 
 impl Logger {
-    fn allows(level: log::Level, target: &str, debug: bool, diagnostics: bool) -> bool {
+    pub(crate) fn allows(level: log::Level, target: &str, debug: bool, diagnostics: bool) -> bool {
         if target == mac::click_diagnostics::TARGET {
             return diagnostics && level <= log::Level::Info;
         }
