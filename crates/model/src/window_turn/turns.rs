@@ -137,7 +137,7 @@ impl Turns {
     }
 
     /// A call named the window without reading or acting on it, as
-    /// place_window or launch_app: it counts as use (rule 1).
+    /// `place_window` or `launch_app`: it counts as use (rule 1).
     pub fn touch(&mut self, display: DisplayId, window: WindowId, now_ms: u64) {
         self.usage
             .entry((display, window))
@@ -403,6 +403,30 @@ impl Turns {
         } else {
             false
         }
+    }
+
+    /// The display of the same session that took the place of the running
+    /// call `token` in `window`'s line (#500). That call no longer waits:
+    /// the window goes to the other display.
+    pub fn replaced_by(&self, window: WindowId, token: u64) -> Option<DisplayId> {
+        self.slot(window)?
+            .replaced
+            .iter()
+            .find(|&&(t, _)| t == token)
+            .map(|&(_, by)| by)
+    }
+
+    /// The call `token` returned: nothing more to tell it.
+    pub fn call_done(&mut self, window: WindowId, token: u64) {
+        if let Some(slot) = self.slots.get_mut(&window) {
+            slot.replaced.retain(|&(t, _)| t != token);
+        }
+    }
+
+    /// A move of `window` to `display` runs: the window is arriving there.
+    pub fn moving_to(&self, window: WindowId, display: DisplayId) -> bool {
+        self.slot(window)
+            .is_some_and(|s| s.moving && s.moving_to == Some(display))
     }
 
     pub fn waiter_token(&self, window: WindowId, waiter: DisplayId) -> Option<u64> {

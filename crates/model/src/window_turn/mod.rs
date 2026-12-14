@@ -6,7 +6,7 @@
 //! using it now, others may take it between its steps; it comes back) or
 //! [`Turn::Done`] (finished with it). Its calls on the window count as use
 //! ([`Usage`]). [`avail`] turns the two into what a session that asks with
-//! place_window may do: wait ([`Avail::Busy`], [`Avail::User`]), take it
+//! `place_window` may do: wait ([`Avail::Busy`], [`Avail::User`]), take it
 //! for a visit that ends back with the holder ([`Avail::Visit`]), or take
 //! it for good ([`Avail::Keep`]). [`crate::model::Displays::turn_next`] picks where the
 //! window goes next: to the first session waiting with a call in flight,
@@ -47,9 +47,12 @@ pub use turns::{Look, Saved, Turns, avail, avail_with_promise};
 /// A holder with no call on a window for this long has stopped using it.
 pub const IDLE_MS: u64 = 30_000;
 
-/// A waiter's place outlives its place_window call by this long; repeating
+/// A waiter's place outlives its `place_window` call by this long; repeating
 /// the call keeps it.
 pub const PLACE_MS: u64 = 120_000;
+
+/// `place_window`'s wait in line when the call gives no `timeout_seconds`.
+pub const QUEUE_SECS: f64 = 120.0;
 
 /// The most characters of a task title in `peer`.
 pub const TITLE_MAX: usize = 40;
@@ -160,7 +163,7 @@ pub enum Call {
     Input,
     /// Reads it: a screenshot, its element tree.
     Read,
-    /// Waits for it to change (wait_for_change).
+    /// Waits for it to change (`wait_for_change`).
     Wait,
 }
 
@@ -269,7 +272,7 @@ pub struct Away {
 pub struct Waiter {
     pub display: DisplayId,
     pub since_ms: u64,
-    /// Its place_window call is running: only then does the window move to
+    /// Its `place_window` call is running: only then does the window move to
     /// it, so nothing arrives unasked.
     pub in_flight: bool,
     pub last_call_ms: u64,
@@ -337,6 +340,9 @@ pub struct Slot {
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
+    /// Running calls whose place another display of their session took, by
+    /// call token, with that display (#500).
+    replaced: Vec<(u64, DisplayId)>,
 }
 
 impl Slot {
@@ -359,6 +365,7 @@ impl Slot {
             move_token: None,
             moves: 0,
             from_key: None,
+            replaced: Vec::new(),
         }
     }
 
@@ -655,7 +662,7 @@ pub fn peer(client: &str, title: &str) -> String {
 
 /// The holder's state and its seconds in it, from its session's liveness
 /// and whether the user has taken over its display: for a `held` entry,
-/// which launch_app gives before anyone asks.
+/// which `launch_app` gives before anyone asks.
 pub fn holder_state(liveness: &Liveness, takeover: bool) -> (Pst, u64) {
     let (busy, secs) = match *liveness {
         Liveness::InFlight { busy_secs } => (true, busy_secs),
