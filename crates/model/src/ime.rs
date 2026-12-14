@@ -58,8 +58,9 @@ const _: () = assert!(POST_DISPATCH_SLACK_SECS * 1000.0 < KEY_HELD.as_millis() a
 ///
 /// `raw_hid_secs` is the system's idle timer, which Agent Screen's own
 /// posts reset as the user's events do. `observer_idle_secs` is the time
-/// since the input observer last saw an event of the user's, None while it
-/// isn't watching or before it has seen one. `recent_posts` is Agent
+/// since the input observer last saw an event of the user's, None before it
+/// has seen one. While the observer is down, callers pass the last event it
+/// saw before it stopped. `recent_posts` is Agent
 /// Screen's recent posts in chronological order (oldest first): for each,
 /// how long ago it was noted and the user's idle time just before.
 ///
@@ -85,6 +86,16 @@ pub fn resolve_user_idle(
         })
         .map_or(raw_hid_secs, |&(elapsed, before)| before + elapsed);
     observer_idle_secs.map_or(hid, |seen| seen.min(hid))
+}
+
+/// The smaller of two idle readings, either of which may be missing: the
+/// observer's idle in its current span, and the time since the last user
+/// event it saw in any span.
+pub fn min_idle(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Why a borrow ended before its last key.
@@ -274,6 +285,26 @@ mod tests {
         // Read 2 ms after the post, the instant the key lands.
         let idle = resolve_user_idle(0.0, Some(0.0), &[(2.0 * MS, 5.0)]);
         assert!(close(idle, 0.0));
+    }
+
+    #[test]
+    fn the_observer_s_last_event_caps_the_fallback_after_it_stops() {
+        // 61 s idle, Agent Screen posted 10 ms ago, the user moved 2 ms
+        // later, and the observer saw the move before its tap went down.
+        // Without that event the move reads as the post (#505).
+        let posts = [(10.0 * MS, 61.0)];
+        assert!(close(resolve_user_idle(8.0 * MS, None, &posts), 61.01));
+        let seen = min_idle(None, Some(8.0 * MS));
+        assert!(close(resolve_user_idle(8.0 * MS, seen, &posts), 8.0 * MS));
+    }
+
+    #[test]
+    fn min_idle_takes_the_smaller_reading_present() {
+        assert_eq!(min_idle(None, None), None);
+        assert_eq!(min_idle(Some(2.0), None), Some(2.0));
+        assert_eq!(min_idle(None, Some(3.0)), Some(3.0));
+        assert_eq!(min_idle(Some(2.0), Some(3.0)), Some(2.0));
+        assert_eq!(min_idle(Some(4.0), Some(3.0)), Some(3.0));
     }
 
     #[test]

@@ -993,7 +993,7 @@
 1 clippy::let_underscore_must_use apps/macos/src/mac/native/mod.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/permissions.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/real_input/buttons.rs
-9 clippy::let_underscore_must_use apps/macos/src/mac/real_input/observer.rs
+8 clippy::let_underscore_must_use apps/macos/src/mac/real_input/observer.rs
 11 clippy::let_underscore_must_use apps/macos/src/mac/recording/completion.rs
 7 clippy::let_underscore_must_use apps/macos/src/mac/recording/lifecycle.rs
 1 clippy::let_underscore_must_use apps/macos/src/mac/recording/mod.rs
@@ -1655,7 +1655,7 @@
 3 clippy::redundant_closure_for_method_calls apps/macos/src/mac/native/mod.rs
 2 clippy::redundant_closure_for_method_calls apps/macos/src/mac/native/status_menu.rs
 5 clippy::redundant_closure_for_method_calls apps/macos/src/mac/real_input/mod.rs
-9 clippy::redundant_closure_for_method_calls apps/macos/src/mac/real_input/observer.rs
+6 clippy::redundant_closure_for_method_calls apps/macos/src/mac/real_input/observer.rs
 12 clippy::redundant_closure_for_method_calls apps/macos/src/mac/recording/completion.rs
 11 clippy::redundant_closure_for_method_calls apps/macos/src/mac/recording/lifecycle.rs
 6 clippy::redundant_closure_for_method_calls apps/macos/src/mac/recording/sound.rs

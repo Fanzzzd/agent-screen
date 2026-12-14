@@ -41,6 +41,11 @@ pub(super) struct ObserverState {
     pub(super) state: AtomicU64,
     pub(super) debug: AtomicU64,
     last_us: AtomicU64,
+    /// The latest user event ever observed, kept across outages: `last_us`
+    /// starts again at each enable, this never does. Caps the `POSTED`
+    /// fallback while the observer is down, so a user event it saw right
+    /// after an Agent Screen post isn't read as the post (#505).
+    seen_us: AtomicU64,
     /// When the current continuous-watching span became active (recorded AFTER
     /// `tap_enable` succeeds and BEFORE `publish_enabled`), so `tapped_idle`
     /// has a guaranteed lower bound even before the first user event arrives.
@@ -53,12 +58,22 @@ impl ObserverState {
             state: AtomicU64::new(0),
             debug: AtomicU64::new(0),
             last_us: AtomicU64::new(0),
+            seen_us: AtomicU64::new(0),
             watching_since_us: AtomicU64::new(0),
         }
     }
 
     pub(super) fn record_input(&self, at_us: u64) {
         self.last_us.fetch_max(at_us, Ordering::SeqCst);
+        self.seen_us.fetch_max(at_us, Ordering::SeqCst);
+    }
+
+    /// Seconds since the latest user event the observer ever saw, watching
+    /// or not. None before the first.
+    pub(super) fn seen_idle_at(&self, now_us: u64) -> Option<f64> {
+        let seen = self.seen_us.load(Ordering::SeqCst);
+        (seen > 0)
+            .then(|| std::time::Duration::from_micros(now_us.saturating_sub(seen)).as_secs_f64())
     }
 
     fn debug_is_down(&self) -> bool {
@@ -280,24 +295,22 @@ pub(super) fn vouched_check(
         .flatten()
 }
 
-/// Ask WindowServer about the tap every `CHECK_EVERY_MS` on a thread of
-/// its own, so `tidy_tapped_idle` never waits for it.
-fn check_health_forever() {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let spawned = thread::Builder::new()
-        .name("agent-screen-tap-health".into())
-        .spawn(|| {
-            loop {
-                observer_token();
-                thread::sleep(std::time::Duration::from_millis(tap_health::CHECK_EVERY_MS));
-            }
-        });
-    if spawned.is_err() {
-        STARTED.store(false, Ordering::SeqCst);
-    }
+/// Ask WindowServer about the tap once, off the main thread, so the next
+/// `tidy_tapped_idle` has a fresh check. The spares' tidy calls it just
+/// before each tidy, and once more after its window probe (#505).
+pub(crate) fn check_tap_health() {
+    observer_token();
+}
+
+/// How many live checks of the tap began, for `debugInputObserver`.
+pub(crate) fn tap_checks() -> u64 {
+    CHECK_SEQ.load(Ordering::SeqCst)
+}
+
+/// Seconds since the latest user event the observer saw, across outages.
+/// Caps the idle fallbacks while it isn't watching.
+pub(crate) fn last_seen_idle() -> Option<f64> {
+    OBSERVER.seen_idle_at(now_us())
 }
 
 pub(super) fn observer_token_with(
@@ -386,15 +399,16 @@ fn observer_disabled() {
 
 /// Actual tap health.
 pub fn observer_enabled() -> bool {
-    let tap = TAP.lock().unwrap_or_else(|e| e.into_inner());
-    tap.as_ref().is_some_and(|p| CGEvent::tap_is_enabled(&p.0))
+    tap_port().is_some_and(|tap| CGEvent::tap_is_enabled(&tap))
 }
 
 /// Recover only after the shell has revoked the old grant and finished
 /// releasing its inputs. Runs off the main thread so WindowServer event-tap
 /// IPC never stalls the UI thread. This restores observation, never permission.
+/// No thread holds `TAP` across a WindowServer call, and a recovery under
+/// way returns here before taking it (#505).
 pub fn recover_observer() {
-    if watching() || debug_is_down() {
+    if watching() || debug_is_down() || RECOVERING.load(Ordering::Acquire) {
         return;
     }
     let has_tap = TAP.lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -432,33 +446,33 @@ pub fn recover_observer() {
         }
         return;
     }
-    let _ = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("agent-screen-tap-recover".into())
         .spawn(|| {
-            let published = {
-                let tap = TAP.lock().unwrap_or_else(|e| e.into_inner());
-                match tap.as_ref() {
-                    Some(p) => {
-                        let preparing = OBSERVER.begin_enable();
-                        CGEvent::tap_enable(&p.0, true);
-                        let enabled = CGEvent::tap_is_enabled(&p.0);
-                        OBSERVER.publish_enabled(preparing, enabled, now_us())
-                    }
-                    None => false,
-                }
-            };
+            // The port, retained, so the WindowServer calls below don't
+            // hold `TAP`, which `recover_observer` reads on the main thread.
+            let published = tap_port().is_some_and(|tap| {
+                let preparing = OBSERVER.begin_enable();
+                CGEvent::tap_enable(&tap, true);
+                let enabled = CGEvent::tap_is_enabled(&tap);
+                OBSERVER.publish_enabled(preparing, enabled, now_us())
+            });
             if published {
                 log::info!("input queue: input observer recovered; a new approval is required");
             }
             RECOVERING.store(false, Ordering::Release);
         });
+    // A guard left set would stop every later recovery.
+    if spawned.is_err() {
+        RECOVERING.store(false, Ordering::Release);
+    }
 }
 
 /// E2E-only control hook: disable the real tap and take its timeout path.
 /// The control handler gates this behind debug_methods and the e2e instance.
 pub fn debug_observer_timeout() {
-    if let Some(p) = TAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        CGEvent::tap_enable(&p.0, false);
+    if let Some(tap) = tap_port() {
+        CGEvent::tap_enable(&tap, false);
     }
     observer_disabled();
 }
@@ -600,7 +614,6 @@ pub fn watch() {
             let enabled = CGEvent::tap_is_enabled(&tap);
             *TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(SendablePort(tap));
             OBSERVER.publish_enabled(preparing, enabled, now_us());
-            check_health_forever();
             let _ = ready_tx.send(());
             CFRunLoop::run();
             drop(source);
