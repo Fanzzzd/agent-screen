@@ -3,8 +3,9 @@
 //!
 //! `CGEventTapIsEnabled` is a synchronous `WindowServer` call, and one blocked
 //! Agent Screen's main thread for 377 ms while `WindowServer` was busy, under
-//! the spares' idle tidy. A thread of its own asks instead, every
-//! `CHECK_EVERY_MS`, and keeps the answer as a `Check`: the observer's token
+//! the spares' idle tidy. A background thread asks instead, just before each
+//! tidy and again after its window probe, and keeps the answer as a `Check`:
+//! the observer's token
 //! that stayed the same across a call that said enabled, and when the call
 //! began. A reader trusts the tap while its current token is that one and
 //! the check is at most `MAX_AGE_US` old. A disable, recovery or debug
@@ -20,12 +21,12 @@
 
 use crate::ime::resolve_user_idle;
 
-/// How often the tap's own thread asks `WindowServer`, in ms.
-pub const CHECK_EVERY_MS: u64 = 250;
-
 /// How old a check may be and still vouch for the tap, in µs. A
 /// `WindowServer` stall longer than this leaves readers without a check, and
-/// they act as if the tap were down, as when it isn't watching.
+/// they act as if the tap were down, as when it isn't watching. Checking
+/// only before a tidy, and again after its window probe when it goes on to
+/// change displays, costs `WindowServer` one or two calls per tidy instead
+/// of four a second (#505).
 pub const MAX_AGE_US: u64 = 1_000_000;
 
 /// One answer from `WindowServer` that the tap was enabled.

@@ -241,6 +241,9 @@ pub(super) fn debug_input_observer(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Va
         json!({
             "watching": crate::mac::real_input::watching(),
             "enabled": crate::mac::real_input::observer_enabled(),
+            // Live checks of the tap so far: the tidy makes one before it
+            // and one after its probe, a Keyboard Borrow its own (#505).
+            "tapChecks": crate::mac::real_input::tap_checks(),
         })
     }))
 }

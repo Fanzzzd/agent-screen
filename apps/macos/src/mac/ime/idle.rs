@@ -95,11 +95,13 @@ pub(super) fn prepare_post_idle() -> f64 {
     let raw = raw_hid_idle();
     let now = Instant::now();
     let untapped = untapped_hid_idle();
-    if let Some(tapped) = crate::mac::real_input::cached_observer_tapped_idle(raw) {
-        tapped.min(untapped)
-    } else {
-        let (posts, n) = history.snapshot(now);
-        resolve_user_idle(raw, None, &posts[..n]).min(untapped)
+    match crate::mac::real_input::cached_observer_tapped_idle(raw) {
+        Some(tapped) => tapped.min(untapped),
+        None => {
+            let (posts, n) = history.snapshot(now);
+            let seen = crate::mac::real_input::last_seen_idle();
+            resolve_user_idle(raw, seen, &posts[..n]).min(untapped)
+        }
     }
 }
 
@@ -132,7 +134,10 @@ pub(crate) fn tidy_user_idle() -> f64 {
     let (posts, n) = history.snapshot(Instant::now());
     let posts = &posts[..n];
     let vouched = crate::mac::real_input::tidy_tapped_idle(raw);
-    let observed = crate::mac::real_input::cached_observer_tapped_idle(raw);
+    let observed = agent_screen_model::ime::min_idle(
+        crate::mac::real_input::cached_observer_tapped_idle(raw),
+        crate::mac::real_input::last_seen_idle(),
+    );
     agent_screen_model::tap_health::tidy_idle(vouched, observed, raw, posts).min(untapped)
 }
 
@@ -140,7 +145,8 @@ pub(crate) fn tidy_user_idle() -> f64 {
 /// tablet. While the input observer watches, combines the observer's exact
 /// tapped-input idle with CoreGraphics's contamination-free untapped gesture
 /// and tablet idle, with zero post-dispatch heuristic. Only falls back to
-/// `POSTED` when the observer isn't watching yet.
+/// `POSTED` when the observer isn't watching, capped by the last user event
+/// it saw before it stopped.
 pub(crate) fn user_idle() -> f64 {
     let raw = raw_hid_idle();
     let untapped = untapped_hid_idle();
@@ -151,5 +157,6 @@ pub(crate) fn user_idle() -> f64 {
     let raw = raw_hid_idle();
     let now = Instant::now();
     let (posts, n) = history.snapshot(now);
-    resolve_user_idle(raw, None, &posts[..n]).min(untapped)
+    let seen = crate::mac::real_input::last_seen_idle();
+    resolve_user_idle(raw, seen, &posts[..n]).min(untapped)
 }

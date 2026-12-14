@@ -208,6 +208,22 @@ pub fn keep_spares(
     keep
 }
 
+/// Whether the idle tidy may release or make displays now. It asks before
+/// its window probe and again after it, since the user may come back, an
+/// app may start or the screen may lock meanwhile (#123, #423, #505). Each
+/// display added or removed stops every window on the Mac from drawing for
+/// a moment, so only while the user has been away for `idle_needed_secs`.
+/// `awake_and_unlocked` asks `WindowServer`, so it runs last, only when the
+/// rest allow.
+pub fn tidy_may_change(
+    idle_secs: f64,
+    idle_needed_secs: f64,
+    launching: bool,
+    awake_and_unlocked: impl FnOnce() -> bool,
+) -> bool {
+    idle_secs >= idle_needed_secs && !launching && awake_and_unlocked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +390,21 @@ mod tests {
     fn a_warm_spare_with_a_stuck_window_still_releases() {
         let spares = [windowed(spare(7, false)), spare(8, true)];
         assert_eq!(keep_spares(&spares, true, 3, &[]), vec![false, true]);
+    }
+
+    #[test]
+    fn the_tidy_changes_displays_only_while_the_user_is_away() {
+        assert!(tidy_may_change(60.0, 60.0, false, || true));
+        // The user came back during the probe.
+        assert!(!tidy_may_change(0.5, 60.0, false, || true));
+        assert!(!tidy_may_change(60.0, 60.0, true, || true));
+        assert!(!tidy_may_change(60.0, 60.0, false, || false));
+        // WindowServer is asked only when nothing else stops the tidy.
+        let mut asked = false;
+        assert!(!tidy_may_change(1.0, 60.0, false, || {
+            asked = true;
+            true
+        }));
+        assert!(!asked);
     }
 }

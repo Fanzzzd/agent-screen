@@ -210,21 +210,7 @@ impl Core {
     /// `READY` are ready. Window and display
     /// queries run off the UI thread.
     fn tidy(&mut self, cx: &mut Context<Self>) {
-        // Read on the main thread: no WindowServer call (#495).
-        if crate::mac::ime::tidy_user_idle() < idle().as_secs_f64() {
-            return;
-        }
-        // A display change while an app starts makes Chrome lose the place
-        // it was told to open its window at, and open it on the user's
-        // screen (#123). The next tidy comes soon enough.
-        if !self.launching.is_empty() {
-            return;
-        }
-        // Display sleep comes after a minute of idle too. While the user's
-        // displays sleep or the screen is locked, creating or releasing
-        // virtual displays can fail to park or stall CoreDisplay/WindowServer
-        // (#286, #423).
-        if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+        if !self.tidy_may_change() {
             return;
         }
         let spare_ids = self.spare_ids();
@@ -242,18 +228,16 @@ impl Core {
                     let (counts, physical) = windows::counts_and_physical(&spare_ids);
                     Self::probe_strays(&scope);
                     let ready = crate::mac::cg::users_awake() && !crate::mac::cg::screen_locked();
+                    // A fresh check of the tap for the idle read below.
+                    crate::mac::real_input::check_tap_health();
                     (online, counts, physical, ready)
                 })
                 .await;
             this.update(cx, |core, cx| {
-                // An app may have started or the screen may have locked while
-                // the windows were probed: leave virtual displays untouched
-                // until awake and unlocked (#123, #423).
-                if !awake_and_unlocked
-                    || !core.launching.is_empty()
-                    || !crate::mac::cg::users_awake()
-                    || crate::mac::cg::screen_locked()
-                {
+                // The user may have come back, an app may have started or
+                // the screen may have locked while the windows were probed:
+                // leave virtual displays untouched (#123, #423, #505).
+                if !awake_and_unlocked || !core.tidy_may_change() {
                     return;
                 }
                 // The old side goes as one: all of it released when only
@@ -332,6 +316,22 @@ impl Core {
             .ok();
         })
         .detach();
+    }
+
+    /// Whether the tidy may change displays now
+    /// (`spares::tidy_may_change`). The idle read makes no WindowServer
+    /// call (#495). A display change while an app starts makes Chrome lose
+    /// the place it was told to open its window at, and open it on the
+    /// user's screen (#123). While the user's displays sleep or the screen
+    /// is locked, creating or releasing virtual displays can fail to park
+    /// or stall CoreDisplay/WindowServer (#286, #423).
+    fn tidy_may_change(&self) -> bool {
+        agent_screen_model::spares::tidy_may_change(
+            crate::mac::ime::tidy_user_idle(),
+            idle().as_secs_f64(),
+            !self.launching.is_empty(),
+            || crate::mac::cg::users_awake() && !crate::mac::cg::screen_locked(),
+        )
     }
 
     /// Whether a spare display is being made, which changes the displays.
@@ -500,10 +500,18 @@ fn tidy_every() -> Duration {
 }
 
 /// Releases and the ready spare wait for the user to be idle (`tidy`).
+/// Before each tidy, one check of the input observer's tap off the main
+/// thread, so the tidy's idle read trusts the observer without asking
+/// WindowServer itself (`tap_health`). A check that stalls past
+/// `tap_health::MAX_AGE_US` vouches for nothing, and the tidy falls back
+/// to the system's idle timer.
 pub(crate) fn watch_idle(core: Entity<Core>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
             cx.background_executor().timer(tidy_every()).await;
+            cx.background_executor()
+                .spawn(async { crate::mac::real_input::check_tap_health() })
+                .await;
             core.update(cx, Core::tidy);
         }
     })

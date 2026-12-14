@@ -126,6 +126,14 @@ fn debug_down_and_live_tap_health_invalidate_the_token() {
 
     // Disable + recovery occurring during `tap_enabled()` changes the
     // epoch and must return None rather than a stale token.
+    // The last event seen outlives every outage and enable (#505).
+    assert_eq!(obs.seen_idle_at(3_500_000), Some(0.5));
+    obs.disable();
+    assert_eq!(obs.seen_idle_at(4_000_000), Some(1.0));
+    let prep5 = obs.begin_enable();
+    assert!(obs.publish_enabled(prep5, true, 4_000_000));
+    assert_eq!(obs.seen_idle_at(4_000_000), Some(1.0));
+
     let tok_raced = observer_token_with(&obs, || {
         obs.disable();
         let prep = obs.begin_enable();
