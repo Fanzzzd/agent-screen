@@ -74,13 +74,16 @@ pub const MAX_NEGOTIATION_SECS: u64 = 3600;
 pub const SHORT_VISIT_STARVATION_MS: u64 = 60_000;
 
 /// Normalize a short structured `purpose` string: collapse whitespace, drop
-/// empty input, and cap at [`PURPOSE_MAX`] Unicode characters (#412).
+/// empty input, and cap at [`PURPOSE_MAX`] Unicode characters without leaving
+/// a trailing space when truncation lands on a word boundary (#412).
 pub fn clean_purpose(raw: &str) -> Option<String> {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
     }
-    Some(collapsed.chars().take(PURPOSE_MAX).collect())
+    let truncated: String = collapsed.chars().take(PURPOSE_MAX).collect();
+    let trimmed = truncated.trim_end();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Clamp an optional duration in seconds into `1..=MAX_NEGOTIATION_SECS`.

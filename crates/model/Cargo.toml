@@ -10,5 +10,8 @@ description = "Agent Screen's domain rules: displays, sessions, window fates, ke
 futures.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true
