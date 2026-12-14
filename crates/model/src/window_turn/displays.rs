@@ -322,14 +322,12 @@ impl<H> Displays<H> {
             // A running call of another display loses its place here: it
             // hears it was replaced instead of waiting for a window that
             // now goes to `waiter` (#500).
-            let replaced: Vec<u64> = slot
-                .waiters
-                .iter()
-                .filter(|w| w.in_flight && w.display != waiter && ours.contains(&w.display))
-                .map(|w| w.call_token)
-                .collect();
-            slot.replaced
-                .extend(replaced.into_iter().map(|token| (token, waiter)));
+            slot.replaced.extend(
+                slot.waiters
+                    .iter()
+                    .filter(|w| w.in_flight && w.display != waiter && ours.contains(&w.display))
+                    .map(|w| (w.call_token, waiter)),
+            );
             let mut first = true;
             slot.waiters.retain_mut(|w| {
                 if !ours.contains(&w.display) {
