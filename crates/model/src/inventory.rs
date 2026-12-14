@@ -223,9 +223,11 @@ impl Inventory {
             Side::Right => d.bounds.max_x(),
         };
         let extreme = set.iter().map(|d| edge(d)).fold(f64::MIN, f64::max);
-        let mut at = set
-            .iter()
-            .filter(|d| (edge(d) - extreme).abs() < f64::EPSILON);
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+        )]
+        let mut at = set.iter().filter(|d| edge(d) == extreme);
         match (at.next(), at.next()) {
             (Some(d), None) => Holder::Display {
                 id: d.id,

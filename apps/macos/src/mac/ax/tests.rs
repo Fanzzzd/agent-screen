@@ -317,3 +317,13 @@ mod focus_tests {
         assert_eq!(resets.get(), 1);
     }
 }
+
+/// A slider whose step is far below `f64::EPSILON` still reads as moved
+/// after one step, so stepping continues to the target.
+#[test]
+fn a_slider_step_below_epsilon_counts_as_moved() {
+    let step = 2f64.powi(-54);
+    let before = 2f64.powi(-52);
+    assert!(super::actions::moved(before + step, before));
+    assert!(!super::actions::moved(before, before));
+}

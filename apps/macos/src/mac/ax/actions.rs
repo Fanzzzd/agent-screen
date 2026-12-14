@@ -102,8 +102,14 @@ pub(crate) fn open_in_address_field(target: WindowTarget, url: &str) -> bool {
     false
 }
 
-fn moved(read: f64, before: f64) -> bool {
-    (read - before).abs() > f64::EPSILON
+/// Any change in the read value counts: a slider's step may be far below
+/// `f64::EPSILON`.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+)]
+pub(super) fn moved(read: f64, before: f64) -> bool {
+    read != before
 }
 
 /// Substitute a slider value change for a drag only when AX publishes a

@@ -172,9 +172,12 @@ impl StatusIcon {
             return;
         }
         let now = defaults.doubleForKey(&place);
-        if defaults.objectForKey(&shown).is_none()
-            || (defaults.doubleForKey(&shown) - now).abs() > f64::EPSILON
-        {
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+        )]
+        let changed = defaults.doubleForKey(&shown) != now;
+        if defaults.objectForKey(&shown).is_none() || changed {
             defaults.setDouble_forKey(now, &shown);
         }
     }

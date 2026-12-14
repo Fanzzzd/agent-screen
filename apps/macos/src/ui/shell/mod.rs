@@ -403,9 +403,13 @@ pub(crate) struct Shell {
     reset: setup_ui::ResetStep,
 }
 
-/// True when two screen measures differ by more than rounding noise.
+/// True when two screen measures differ at all.
+#[expect(
+    clippy::float_cmp,
+    reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+)]
 pub(crate) fn differs(a: f64, b: f64) -> bool {
-    (a - b).abs() > f64::EPSILON
+    a != b
 }
 
 /// Pixel size a thumbnail needs: twice its width in points, for Retina.

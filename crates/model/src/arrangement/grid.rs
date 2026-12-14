@@ -505,7 +505,11 @@ fn out_of_the_way_right(rect: &Rect, screens: &[Screen]) -> bool {
 /// single corner point is not sharing an edge.
 pub(super) fn shares_edge(a: &Rect, b: &Rect) -> bool {
     let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) > a0.max(b0);
-    let same = |p: f64, q: f64| (p - q).abs() < f64::EPSILON;
+    #[expect(
+        clippy::float_cmp,
+        reason = "exact comparison is the rule: an epsilon misses real changes of small values"
+    )]
+    let same = |p: f64, q: f64| p == q;
     ((same(a.x, b.max_x()) || same(a.max_x(), b.x)) && overlap(a.y, a.max_y(), b.y, b.max_y()))
         || ((same(a.y, b.max_y()) || same(a.max_y(), b.y))
             && overlap(a.x, a.max_x(), b.x, b.max_x()))
