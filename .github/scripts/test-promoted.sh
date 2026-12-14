@@ -160,6 +160,13 @@ printf '#!/usr/bin/env bash\nexit 2\n' > "$shims/awk"
 chmod +x "$shims/awk"
 PATH="$shims:$PATH" expect "a failing diff filter" 1 "Could not compare"
 clear_shims
+# Only the version read fails, after printing a version, as a broken awk
+# could: the diff filter still runs on the real awk.
+real_awk="$(command -v awk)"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == *"^version"* ]] && { echo 0.1.41; exit 2; }; done\nexec "%s" "$@"\n' "$real_awk" > "$shims/awk"
+chmod +x "$shims/awk"
+PATH="$shims:$PATH" expect "a failing version read" 1 "Could not compare"
+clear_shims
 rmdir "$shims"
 
 # No nightly at all.

@@ -74,8 +74,8 @@ promotable() {
     /^[-+]/ { print }
   ')" || return 2
   [[ -n "$changed" ]] || return 0
-  old="$(version_at "$1")"
-  new="$(version_at "$target")"
+  old="$(version_at "$1")" || return 2
+  new="$(version_at "$target")" || return 2
   [[ -n "$old" && -n "$new" ]] || return 1
   # grep -v: 1 when every line is a version move, 0 when one isn't.
   status=0
