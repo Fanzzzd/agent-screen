@@ -21,6 +21,10 @@ run="$1"
 repo="${GITHUB_REPOSITORY:?}"
 max="${MAX_ATTEMPTS:-3}"
 unassigned='was not acquired by Runner'
+# CI's summary job fails whenever another job failed. Without a runner
+# annotation of its own it says nothing about why, and a rerun of the
+# failed jobs reruns it too.
+summary='CI passed'
 
 IFS=$'\t' read -r latest_attempt event head_sha head_branch workflow_id < <(
   gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_sha, .head_branch, .workflow_id] | @tsv')
@@ -40,12 +44,19 @@ while IFS=$'\t' read -r id name; do
   if [[ "$messages" == *"$unassigned"* ]]; then
     echo "no runner: $name"
     stuck=$((stuck + 1))
+  elif [[ "$name" == "$summary" ]]; then
+    # It failed because another job did; that job decides.
+    echo "summary: $name"
   else
     echo "other: $name: ${messages:-no annotation}"
     other=$((other + 1))
   fi
 done <<<"$jobs"
 
+if ((stuck == 0 && other == 0)); then
+  echo "Run $run attempt $attempt: only the summary job failed; not rerunning."
+  exit 0
+fi
 if ((other > 0)); then
   echo "Run $run attempt $attempt: $other job(s) failed for another reason; not rerunning."
   exit 0
