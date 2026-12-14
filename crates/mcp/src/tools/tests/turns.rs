@@ -82,3 +82,29 @@ async fn the_news_of_a_refused_trailing_turn_rides_on_the_tools_answer() {
         .join("\n");
     assert_eq!(times(&text), 1, "{text}");
 }
+
+#[tokio::test]
+async fn a_failed_follow_up_screenshot_says_its_news_once() {
+    // The click ran and its screenshot failed with turn news: the answer
+    // quotes the failure, and the news shows once, from what was collected.
+    let (control, _) = scripted(vec![
+        ("click", Ok(serde_json::json!({ "route": "background" }))),
+        ("screenshot", Err(REFUSED)),
+    ]);
+    let Ok(Output::Content(content)) = tool(
+        "computer",
+        serde_json::json!({ "display_id": 7, "action": "left_click", "coordinate": [10, 10] }),
+        &control,
+    )
+    .await
+    else {
+        panic!("the click ran")
+    };
+    let text: String = content
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("action ran"), "{text}");
+    assert_eq!(times(&text), 1, "{text}");
+}

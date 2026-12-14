@@ -324,14 +324,20 @@ impl Control {
             connection.pending.lock().remove(&id);
             return Err(closed(&error.to_string()));
         }
-        let reply = rx
+        let mut reply = rx
             .await
             .unwrap_or_else(|_| Err(closed("the connection dropped")));
-        match &reply {
+        match &mut reply {
             Ok(object) => Turns::collect(object),
             Err(error) => {
                 if let Some(turns) = &error.turns {
                     Turns::collect(turns);
+                    // The app's text line, kept for an older host, would
+                    // say the news a second time: the tool's answer says it
+                    // once from what was collected (`tools::with_turns`).
+                    if let Some(at) = error.message.rfind("\nturns: ") {
+                        error.message.truncate(at);
+                    }
                 }
             }
         }
