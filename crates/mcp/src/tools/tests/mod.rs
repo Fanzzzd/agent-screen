@@ -2,6 +2,7 @@ mod displays_and_windows;
 mod published_lists;
 mod screen;
 mod takeover;
+mod turns;
 
 use crate::control::{Control, Object};
 use serde_json::{Value, json};
@@ -51,10 +52,16 @@ fn scripted(
                     Some(Err(message)) => {
                         seen.lock().push(method);
                         {
-                            // "code|message" picks the error's code.
-                            let (code, message) =
-                                message.split_once('|').unwrap_or(("not_found", message));
-                            json!({ "id": request["id"], "error": { "code": code, "message": message } })
+                            // "code|message" picks the error's code; a JSON
+                            // object is the whole error.
+                            if message.starts_with('{') {
+                                let error: Value = serde_json::from_str(message).unwrap();
+                                json!({ "id": request["id"], "error": error })
+                            } else {
+                                let (code, message) =
+                                    message.split_once('|').unwrap_or(("not_found", message));
+                                json!({ "id": request["id"], "error": { "code": code, "message": message } })
+                            }
                         }
                     }
                     None => json!({ "id": request["id"], "result": {} }),

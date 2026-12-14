@@ -216,3 +216,25 @@ fn structured_intent_and_holder_promise_ride_on_turns_entries() {
     d.turns.touch(7, w, 90_000);
     assert_eq!(d.turn_next(w, 91_000), Next::To(8, Why::Free));
 }
+
+/// A later read of the same window keeps the change an earlier read told,
+/// once; a window only the later read has is added (#542).
+#[test]
+fn merging_a_later_read_keeps_the_news_once() {
+    let mut d = sessions();
+    d.turns.join(123, 7, 30, "WeCom", 8, 0);
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+    mv(&mut d, 8, Why::Free, 40_000);
+    let mut first = d.turn_entries(8, None, 40_000);
+    let later = d.turn_entries(8, None, 41_000);
+    assert!(later[0].ev.is_none());
+    merge(&mut first, &later);
+    assert_eq!(
+        json(&first),
+        r#""turns":[{"w":123,"app":"WeCom","st":"use","from":"Claude Code · Watch WeCom","ev":"got","why":"free"}]"#
+    );
+    let other = Entry::bare(456, "Notes", St::Use);
+    merge(&mut first, std::slice::from_ref(&other));
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1], other);
+}

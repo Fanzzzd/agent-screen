@@ -278,11 +278,10 @@ pub(in crate::control) fn pending(
     protected: bool,
     cx: &mut AsyncApp,
 ) -> ControlError {
-    let message = core.update(cx, |c, _| {
+    core.update(cx, |c, _| {
         let now = c.elapsed_ms();
-        timeout_message(&mut c.displays, app, w, id, protected, now)
-    });
-    ControlError::with_code("window_pending", message)
+        timeout_error(&mut c.displays, app, w, id, protected, now)
+    })
 }
 
 fn leave_line(
@@ -314,6 +313,23 @@ fn leave_line(
 /// call applies no frame, and the repeat by `window_id` does. A window that
 /// landed by the call's last check is no timeout: the call has it. The text
 /// carries the turn news it reads for this session, any window's.
+/// The `window_pending` error with [`timeout_message`]'s text, carrying the
+/// entries it read as fields too: they were this session's news once, and
+/// a later read on the reply no longer has them (#542).
+fn timeout_error<T>(
+    displays: &mut agent_screen_model::model::Displays<T>,
+    app: &str,
+    w: u32,
+    id: DisplayId,
+    protected: bool,
+    now_ms: u64,
+) -> ControlError {
+    let (message, entries) = timeout_message(displays, app, w, id, protected, now_ms);
+    let mut error = ControlError::with_code("window_pending", message);
+    error.turns = entries;
+    error
+}
+
 fn timeout_message<T>(
     displays: &mut agent_screen_model::model::Displays<T>,
     app: &str,
@@ -321,7 +337,7 @@ fn timeout_message<T>(
     id: DisplayId,
     protected: bool,
     now_ms: u64,
-) -> String {
+) -> (String, Vec<window_turn::Entry>) {
     let mut message = if displays.turns.arriving(w, id) {
         format!(
             "the {app} window (window_id {w}) is moving to your display. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
@@ -340,7 +356,7 @@ fn timeout_message<T>(
         message.push('\n');
         message.push_str(&window_turn::line(&entries));
     }
-    message
+    (message, entries)
 }
 
 /// The user's words name the window (rule 17): it moves now, in any state,
@@ -697,7 +713,7 @@ mod tests {
     fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
         let mut d = holder_and_asker();
         d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
-        let message = timeout_message(&mut d, "WeCom", 123, 8, false, 40);
+        let (message, _) = timeout_message(&mut d, "WeCom", 123, 8, false, 40);
         assert_eq!(repeat_id(&message), 123, "{message}");
         assert!(
             message.contains("(display_id, x, y, width, height)"),
@@ -711,11 +727,36 @@ mod tests {
         );
     }
 
+    /// The timeout reads Notes' news for display 8, and the reply's later
+    /// read no longer has it: the error's fields keep it, with its `why`,
+    /// and it shows once in the fields and once in the text (#542).
+    #[test]
+    fn the_timeouts_news_rides_on_the_errors_fields_once() {
+        let mut d = holder_and_asker();
+        let mut error = timeout_error(&mut d, "WeCom", 123, 8, false, 40);
+        let later = d.turn_entries(8, Some(123), 50);
+        assert!(later.iter().all(|e| e.ev.is_none()), "{later:?}");
+        super::super::put_on_error(&mut error, &later);
+        let wire = error.into_wire();
+        let turns = wire["turns"].to_string();
+        assert_eq!(turns.matches(r#""ev""#).count(), 1, "{turns}");
+        assert!(
+            wire["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["w"] == 456 && e["ev"].is_string() && e["why"].is_string()),
+            "{turns}"
+        );
+        let message = wire["message"].as_str().unwrap();
+        assert_eq!(message.matches(r#""ev""#).count(), 1, "{message}");
+    }
+
     /// Still in line at the timeout: the usual `window_pending`, no `window_id`.
     #[test]
     fn a_call_in_line_at_the_timeout_gets_the_usual_answer() {
         let mut d = holder_and_asker();
-        let message = timeout_message(&mut d, "WeCom", 123, 8, false, 40);
+        let (message, _) = timeout_message(&mut d, "WeCom", 123, 8, false, 40);
         assert!(message.contains("with another agent session"), "{message}");
         assert!(!message.contains("window_id"), "{message}");
     }
@@ -725,7 +766,7 @@ mod tests {
     #[test]
     fn a_protected_app_at_the_timeout_says_the_repeat_asks_the_user() {
         let mut d = holder_and_asker();
-        let message = timeout_message(&mut d, "WeCom", 123, 8, true, 40);
+        let (message, _) = timeout_message(&mut d, "WeCom", 123, 8, true, 40);
         assert!(message.contains("Protected App"), "{message}");
         assert!(message.contains("on a card"), "{message}");
         assert!(!message.contains("Nobody asks the user"), "{message}");

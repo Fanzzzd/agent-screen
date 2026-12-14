@@ -43,9 +43,37 @@ pub(crate) struct ControlError {
     pub blocked: Option<(i32, String)>,
     /// For `input_pending`: structured shared Input Queue summary across sessions (#412).
     pub queue: Option<Vec<Value>>,
+    /// The `turns` entries and their note the reply carries (ADR 0030), as
+    /// on a result, so the MCP side hears an error's turn news too (#542).
+    pub turns: Vec<agent_screen_model::window_turn::Entry>,
 }
 
 impl ControlError {
+    /// The `error` object of a reply on the wire.
+    pub(in crate::control) fn into_wire(self) -> Value {
+        // front_blocked is internal: a click, type or key call queues it.
+        // Any other call that meets it just failed.
+        let (code, current_run) = match self.code {
+            "front_blocked" => ("failed", false),
+            Self::ENDED_CURRENT_SESSION => ("ended", true),
+            code => (code, false),
+        };
+        let mut err = json!({ "code": code, "message": self.message });
+        if current_run {
+            err["currentRun"] = json!(true);
+        }
+        if let Some(queue) = self.queue {
+            err["queue"] = json!(queue);
+        }
+        if !self.turns.is_empty() {
+            err["turns"] = agent_screen_model::window_turn::value(&self.turns);
+            if let Some(note) = agent_screen_model::window_turn::notes(&self.turns) {
+                err["turnsNote"] = json!(note);
+            }
+        }
+        err
+    }
+
     /// Internal `code` for an `ended` reply known by the current running app
     /// to apply to the calling session (its own display or closed by the user).
     /// Serialized on the wire as `"code": "ended", "currentRun": true`.
@@ -57,6 +85,7 @@ impl ControlError {
             message: m.into(),
             blocked: None,
             queue: None,
+            turns: Vec::new(),
         }
     }
 
@@ -66,6 +95,7 @@ impl ControlError {
             message: m.into(),
             blocked: None,
             queue,
+            turns: Vec::new(),
         }
     }
 
@@ -645,23 +675,7 @@ async fn serve<R, W>(
         tokio::spawn(async move {
             let message = match answer.await {
                 Ok(Ok(result)) => json!({ "id": id, "result": result }),
-                Ok(Err(error)) => {
-                    // front_blocked is internal: a click, type or key call
-                    // queues it. Any other call that meets it just failed.
-                    let (code, current_run) = match error.code {
-                        "front_blocked" => ("failed", false),
-                        ControlError::ENDED_CURRENT_SESSION => ("ended", true),
-                        code => (code, false),
-                    };
-                    let mut err = json!({ "code": code, "message": error.message });
-                    if current_run {
-                        err["currentRun"] = json!(true);
-                    }
-                    if let Some(queue) = error.queue {
-                        err["queue"] = json!(queue);
-                    }
-                    json!({ "id": id, "error": err })
-                }
+                Ok(Err(error)) => json!({ "id": id, "error": error.into_wire() }),
                 Err(_) => {
                     json!({ "id": id, "error": { "code": "failed", "message": "the app dropped the request" } })
                 }

@@ -37,6 +37,9 @@ pub struct ControlError {
     pub current_run: bool,
     /// For `input_pending`: structured shared Input Queue summary across sessions (#412).
     pub queue: Option<Vec<Value>>,
+    /// The `turns` entries and `turnsNote` an error reply carried (ADR
+    /// 0030), as a result's: collected the same way (#542).
+    pub turns: Option<Box<Object>>,
 }
 
 impl ControlError {
@@ -46,11 +49,25 @@ impl ControlError {
             message: message.into(),
             current_run: false,
             queue: None,
+            turns: None,
         }
     }
 
     pub fn with_current_run(mut self, current_run: bool) -> Self {
         self.current_run = current_run;
+        self
+    }
+
+    /// The error reply's `turns` and `turnsNote`, when it has entries.
+    pub(crate) fn with_turns_of(mut self, error: &Value) -> Self {
+        if let Some(entries) = error.get("turns").filter(|t| t.is_array()) {
+            let mut turns = Object::new();
+            turns.insert("turns".into(), entries.clone());
+            if let Some(note) = error.get("turnsNote").filter(|n| n.is_string()) {
+                turns.insert("turnsNote".into(), note.clone());
+            }
+            self.turns = Some(Box::new(turns));
+        }
         self
     }
 
@@ -182,7 +199,7 @@ impl Turns {
             }
         }
         if let Some(note) = note
-            && !self.notes.iter().any(|n| n == note)
+            && !self.notes.iter().any(|n| n.contains(note))
         {
             self.notes.push(note.to_string());
         }
@@ -195,6 +212,69 @@ impl Turns {
         };
         let note = reply.get("turnsNote").and_then(Value::as_str);
         TURNS.try_with(|t| t.borrow_mut().add(entries, note)).ok();
+    }
+
+    /// Take an error's turn news into the running tool call's: its text's
+    /// `turns: [...]` line, kept for an older host, and its fields. They
+    /// describe one reply, so an entry for the same window is one entry:
+    /// the line's, which can hold the holder's `purpose` and `eta`, with
+    /// what only the fields say, such as `ev`, added. Outside a tool call
+    /// the text keeps its line.
+    fn collect_error(message: &mut String, fields: Option<&Object>) {
+        const MARK: &str = "\nturns: ";
+        let mut entries: Vec<Value> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut cut = None;
+        if let Some(at) = message.rfind(MARK) {
+            let tail = &message[at + MARK.len()..];
+            let mut values = serde_json::Deserializer::from_str(tail).into_iter::<Value>();
+            if let Some(Ok(Value::Array(line))) = values.next() {
+                let rest = tail[values.byte_offset()..].trim();
+                if !rest.is_empty() {
+                    notes.push(rest.to_string());
+                }
+                entries = line;
+                cut = Some(at);
+            }
+        }
+        if let Some(fields) = fields {
+            for entry in fields
+                .get("turns")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let w = entry.get("w");
+                match entries.iter_mut().find(|e| e.get("w") == w) {
+                    Some(Value::Object(known)) => {
+                        if let Value::Object(more) = entry {
+                            for (key, value) in more {
+                                known.entry(key.clone()).or_insert_with(|| value.clone());
+                            }
+                        }
+                    }
+                    _ => entries.push(entry.clone()),
+                }
+            }
+            if let Some(note) = fields.get("turnsNote").and_then(Value::as_str) {
+                notes.push(note.to_string());
+            }
+        }
+        if entries.is_empty() && notes.is_empty() {
+            return;
+        }
+        let added = TURNS.try_with(|t| {
+            let mut t = t.borrow_mut();
+            t.add(&entries, None);
+            for note in &notes {
+                t.add(&[], Some(note));
+            }
+        });
+        if added.is_ok()
+            && let Some(at) = cut
+        {
+            message.truncate(at);
+        }
     }
 
     /// The `turns: [...]` line, with the notes after it.
@@ -307,11 +387,16 @@ impl Control {
             connection.pending.lock().remove(&id);
             return Err(closed(&error.to_string()));
         }
-        let reply = rx
+        let mut reply = rx
             .await
             .unwrap_or_else(|_| Err(closed("the connection dropped")));
-        if let Ok(object) = &reply {
-            Turns::collect(object);
+        match &mut reply {
+            Ok(object) => Turns::collect(object),
+            Err(error) => {
+                // The tool's answer says the merged news once
+                // (`tools::with_turns`).
+                Turns::collect_error(&mut error.message, error.turns.as_deref());
+            }
         }
         reply
     }
@@ -482,7 +567,8 @@ async fn receive(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             )
-            .with_queue(error.get("queue").and_then(Value::as_array).cloned())),
+            .with_queue(error.get("queue").and_then(Value::as_array).cloned())
+            .with_turns_of(error)),
             (Some(Value::Object(result)), None) => Ok(result.clone()),
             _ => Ok(Object::new()),
         };

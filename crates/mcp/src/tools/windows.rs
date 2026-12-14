@@ -149,7 +149,22 @@ pub(super) async fn set_disposition(
     if reply.get("handedOver") == Some(&Value::Bool(true)) {
         out["note"] = json!("The user handed this window over; it returns to them regardless.");
     }
-    Ok(Output::Object(out))
+    Ok(Output::Object(disposition_output(&reply, out)))
+}
+
+/// `set_disposition`'s result `out` for its control reply. A turn the
+/// display had no say in changed nothing (#542): the turn fields go, and
+/// `turn_refused` says why; a disposition written stays.
+pub(super) fn disposition_output(reply: &Object, mut out: Value) -> Value {
+    if let Some(why) = reply.get("turnRefused").and_then(Value::as_str)
+        && let Some(object) = out.as_object_mut()
+    {
+        for key in ["turn", "purpose", "in_seconds", "at_step_end"] {
+            object.remove(key);
+        }
+        object.insert("turn_refused".into(), json!(why));
+    }
+    out
 }
 
 pub(super) async fn window_access(

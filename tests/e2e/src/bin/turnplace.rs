@@ -5,6 +5,9 @@
 //! display waits in line, then B's second display asks too. The first call
 //! ends within 3 s, naming the second display, instead of waiting to its
 //! timeout; A marks it free and it goes to the second display.
+//! B's `turn: done` from its first display then fails, naming the second;
+//! A's call for it answers that another session uses it, and `done` on the
+//! second display brings it back to A (#542).
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e cargo e2e turnplace`
 //!
@@ -138,7 +141,8 @@ fn test(tag: &str) -> Result<()> {
         .call("create_display", json!({ "title": "Asker" }))?
         .display_id()
         .context("B's display")?;
-    let b2 = second_display_asks(&holder, &asker, a, b1, tag)?;
+    let (b2, window, pid) = second_display_asks(&holder, &asker, a, b1, tag)?;
+    done_on_the_wrong_display(&holder, &asker, a, (b1, b2), window, pid)?;
     sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", tag]);
     sleep_ms(300);
     asker.call("end_display", json!({ "display_id": b2 }))?;
@@ -150,14 +154,15 @@ fn test(tag: &str) -> Result<()> {
 }
 
 /// B's first display waits in line, its second display asks, and the first
-/// call ends naming the second (#500). Returns the second display.
+/// call ends naming the second (#500). Returns the second display, the
+/// window and its pid.
 fn second_display_asks(
     holder: &McpClient,
     asker: &McpClient,
     a: u64,
     b1: u64,
     tag: &str,
-) -> Result<u64> {
+) -> Result<(u64, u64, u32)> {
     sign_step("a second display of the session asks / 同一会话的第二个显示器请求");
     let b2 = asker
         .call(
@@ -212,5 +217,81 @@ fn second_display_asks(
         !placed.is_error && within(5, || on(pid, window, b2) && settled(window, b2)),
         placed.text(),
     );
-    Ok(b2)
+    Ok((b2, window, pid))
+}
+
+/// Whether a move of `window` runs now, by its turn.
+fn moving(window: u64) -> bool {
+    Control::connect()
+        .and_then(|c| c.call("debugTurn", json!({})))
+        .ok()
+        .and_then(|t| t["slots"].as_array().cloned())
+        .is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|s| s["windowId"] == window && s["moving"] == true)
+        })
+}
+
+/// B says `done` on its display that doesn't hold the window, and A asks
+/// for it back while B still uses it on the other one (#542). The `done`
+/// fails naming the display that holds it; A's call answers that another
+/// session uses the window, not that it is moving; `done` on the right
+/// display brings it back to A.
+fn done_on_the_wrong_display(
+    holder: &McpClient,
+    asker: &McpClient,
+    a: u64,
+    (b1, b2): (u64, u64),
+    window: u64,
+    pid: u32,
+) -> Result<()> {
+    sign_step("done on the display that doesn't hold it / 在未持有窗口的显示器上说 done");
+    asker.tool(
+        "get_window_state",
+        json!({ "display_id": b2, "window_id": window }),
+    )?;
+    let wrong = asker.tool(
+        "set_disposition",
+        json!({ "display_id": b1, "window_id": window, "turn": "done" }),
+    )?;
+    check(
+        "done on the other display fails, naming the display that has the window",
+        wrong.is_error && wrong.text().contains(&format!("display {b2}")),
+        wrong.text(),
+    );
+    let asking = holder.begin(
+        "place_window",
+        json!({ "display_id": a, "window_id": window, "timeout_seconds": 8 }),
+    )?;
+    let until = Instant::now() + Duration::from_secs(7);
+    let mut moved = false;
+    while Instant::now() < until {
+        moved |= moving(window);
+        sleep_ms(250);
+    }
+    let pending = asking.wait()?;
+    check(
+        "A's call says another session uses it, not that it is moving",
+        pending.is_error
+            && pending.text().contains("with another agent session")
+            && !pending.text().contains("is moving to your display")
+            && !moved,
+        format!("moved {moved}: {}", pending.text()),
+    );
+    let done = asker.tool(
+        "set_disposition",
+        json!({ "display_id": b2, "window_id": window, "turn": "done" }),
+    )?;
+    check("done on the right display", !done.is_error, done.text());
+    let back = holder.tool(
+        "place_window",
+        json!({ "display_id": a, "window_id": window, "timeout_seconds": 20 }),
+    )?;
+    check(
+        "the window comes back to A",
+        !back.is_error && within(5, || on(pid, window, a) && settled(window, a)),
+        back.text(),
+    );
+    Ok(())
 }

@@ -8,7 +8,7 @@ use super::input::{Arm, finish_arm};
 use super::launch::file_target;
 use super::launch::running::waited_long_enough;
 use super::windows::apply_frame_request;
-use super::{Args, Params, needs_permissions, reply};
+use super::{Args, Params, needs_permissions, reply, turn_refused};
 use crate::control::server::ControlError;
 use crate::mac::ax;
 use crate::model::{FrameRequest, Rect, shot_scale};
@@ -497,5 +497,44 @@ mod required_params_tests {
             crate::control::agent::elements::lookup_numbered(&numbers, i64::MIN),
             (None, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod turn_refused_tests {
+    use super::{ControlError, turn_refused};
+    use serde_json::{Map, json};
+
+    fn refused() -> ControlError {
+        ControlError::not_found("window 5 is on your display 9, not on display 8")
+    }
+
+    #[test]
+    fn a_call_that_only_said_the_turn_answers_the_refusal() {
+        let mut reply = Ok(Map::new());
+        turn_refused(&mut reply, refused(), true);
+        assert!(reply.unwrap_err().message.contains("display 9"));
+    }
+
+    #[test]
+    fn a_disposition_written_before_the_refusal_keeps_its_answer() {
+        // A move between the disposition and the turn (#542): the
+        // disposition stands, so the reply says only the turn did nothing.
+        let mut reply = Ok(Map::from_iter([("handedOver".into(), json!(false))]));
+        turn_refused(&mut reply, refused(), false);
+        let object = reply.unwrap();
+        assert_eq!(object["handedOver"], json!(false));
+        assert!(
+            object["turnRefused"]
+                .as_str()
+                .is_some_and(|m| m.contains("display 9"))
+        );
+    }
+
+    #[test]
+    fn an_error_keeps_its_own_message() {
+        let mut reply = Err(ControlError::failed("no such display"));
+        turn_refused(&mut reply, refused(), true);
+        assert_eq!(reply.unwrap_err().message, "no such display");
     }
 }
