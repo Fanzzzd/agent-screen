@@ -181,6 +181,10 @@ async fn lost_window(
     app: &str,
     cx: &mut AsyncApp,
 ) -> Option<ControlError> {
+    // A window that moves may be off screen for a moment: look only while
+    // its turn stays put, and count a miss only if it still does (#501,
+    // #502).
+    let look = core.read_with(cx, |c, _| c.displays.turns.look_start(w))?;
     let gone = off(cx, move || windows::find(w).is_none()).await;
     let live = core.read_with(cx, |c, _| {
         initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime))
@@ -190,10 +194,9 @@ async fn lost_window(
             core, id, initial, cx,
         ));
     }
-    if !gone {
+    if !gone || !core.update(cx, |c, _| c.displays.turns.forget_unseen(w, look)) {
         return None;
     }
-    core.update(cx, |c, _| c.displays.turns.forget(w));
     Some(ControlError::not_found(format!(
         "the {app} window closed while you waited for it"
     )))
@@ -246,17 +249,10 @@ fn pending_error(
     app: &str,
     cx: &mut AsyncApp,
 ) -> ControlError {
-    let entries = core.update(cx, |c, _| {
+    let message = core.update(cx, |c, _| {
         let now = c.elapsed_ms();
-        c.displays.turn_entries(id, Some(w), now)
+        timeout_message(&mut c.displays, app, w, id, now)
     });
-    let mut message = format!(
-        "the {app} window is with another agent session, which is using it. It moves to you when that session is done with it, marks it free, or has not used it for 30 s. Repeat place_window, or do other work first. Nobody asks the user, so don't ask them to quit the app"
-    );
-    if !entries.is_empty() {
-        message.push('\n');
-        message.push_str(&window_turn::line(&entries));
-    }
     ControlError::with_code("window_pending", message)
 }
 
@@ -280,6 +276,35 @@ fn leave_line(
         FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)));
         WAIT_SEQ.with(|m| m.borrow_mut().remove(&(w, id, lt, wait_token)));
     }
+}
+
+/// The `window_pending` text display `id`'s call for window `w` answers at
+/// its queue timeout, a hard limit. A window moving to the display, or
+/// landed there during the call's last check, is arriving: the call
+/// applies no frame, and the repeat by `window_id` does. The text carries
+/// the turn news it reads for this session, any window's.
+fn timeout_message<T>(
+    displays: &mut agent_screen_model::model::Displays<T>,
+    app: &str,
+    w: u32,
+    id: DisplayId,
+    now_ms: u64,
+) -> String {
+    let mut message = if displays.turns.arriving(w, id) {
+        format!(
+            "the {app} window (window_id {w}) is moving to your display or has just arrived. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
+        )
+    } else {
+        format!(
+            "the {app} window is with another agent session, which is using it. It moves to you when that session is done with it, marks it free, or has not used it for 30 s. Repeat place_window, or do other work first. Nobody asks the user, so don't ask them to quit the app"
+        )
+    };
+    let entries = displays.turn_entries(id, Some(w), now_ms);
+    if !entries.is_empty() {
+        message.push('\n');
+        message.push_str(&window_turn::line(&entries));
+    }
+    message
 }
 
 /// The user's words name the window (rule 17): it moves now, in any state,
@@ -546,4 +571,103 @@ async fn move_window(
     )
     .await
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_screen_model::model::{Displays, Origin, Owner};
+
+    fn owner(key: &str, connection: u64) -> Owner {
+        Owner {
+            session_key: key.into(),
+            client: "Codex".into(),
+            title: key.into(),
+            connection,
+        }
+    }
+
+    /// Display 7 holds `WeCom` and Notes; display 8 waits in line for `WeCom`.
+    fn holder_and_asker() -> Displays<()> {
+        let mut d: Displays<()> = Displays::default();
+        d.add(7, "d7".into(), (800.0, 600.0), Some(owner("holder", 1)), ());
+        d.add(8, "d8".into(), (800.0, 600.0), Some(owner("asker", 2)), ());
+        d.get_mut(7).unwrap().claim(WECOM, Origin::Launched, None);
+        d.get_mut(7).unwrap().claim(NOTES, Origin::Launched, None);
+        d.turn_join(123, 7, 30, "WeCom", 8, 0);
+        // Notes moves to display 8: news display 8 has not read yet.
+        let moved = d.turn_transfer(7, 8, NOTES, "Notes", 10).unwrap();
+        assert!(d.turn_moved_if(456, 8, Why::Done, None, 20, moved.move_token, None));
+        d.finish_transfer(&moved);
+        d
+    }
+
+    const WECOM: WindowTarget = WindowTarget {
+        pid: 30,
+        window_id: 123,
+    };
+    const NOTES: WindowTarget = WindowTarget {
+        pid: 31,
+        window_id: 456,
+    };
+
+    /// The repeat call's `window_id`, read from the arriving answer.
+    fn repeat_id(message: &str) -> i64 {
+        message
+            .split("call place_window again with window_id ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .expect(message)
+    }
+
+    /// Display 8 asked for `WeCom` by app name and timed out while it was
+    /// moving there: the answer names the window, says to repeat the call
+    /// by `window_id`, and carries Notes' unread news once.
+    #[test]
+    fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
+        let mut d = holder_and_asker();
+        d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
+        let message = timeout_message(&mut d, "WeCom", 123, 8, 40);
+        assert_eq!(repeat_id(&message), 123, "{message}");
+        assert!(
+            message.contains("(display_id, x, y, width, height)"),
+            "{message}"
+        );
+        assert!(message.contains("\"w\":456"), "{message}");
+        assert!(
+            d.turn_entries(8, Some(123), 50)
+                .iter()
+                .all(|e| e.ev.is_none())
+        );
+    }
+
+    /// `WeCom` lands on display 8 during the call's last check: the call
+    /// still answers `window_pending`, so it applies no frame, and the
+    /// repeat by the answer's `window_id` frames the window in place.
+    /// A repeat by app name would not.
+    #[test]
+    fn a_window_landed_at_the_timeout_is_framed_by_the_repeat_by_id() {
+        use agent_screen_model::placement::frame_in_place;
+        let mut d = holder_and_asker();
+        let moved = d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
+        assert!(d.turn_moved_if(123, 8, Why::Done, None, 40, moved.move_token, None));
+        d.finish_transfer(&moved);
+        let message = timeout_message(&mut d, "WeCom", 123, 8, 50);
+        assert!(message.contains("has just arrived"), "{message}");
+        let id = repeat_id(&message);
+        // WeCom is on display 8 beside a window of its own.
+        let here = [789, 123];
+        assert_eq!(frame_in_place(Some(id), here), Some(123));
+        assert_eq!(frame_in_place(None, here), None);
+    }
+
+    /// Still in line at the timeout: the usual `window_pending`, no `window_id`.
+    #[test]
+    fn a_call_in_line_at_the_timeout_gets_the_usual_answer() {
+        let mut d = holder_and_asker();
+        let message = timeout_message(&mut d, "WeCom", 123, 8, 40);
+        assert!(message.contains("with another agent session"), "{message}");
+        assert!(!message.contains("window_id"), "{message}");
+    }
 }

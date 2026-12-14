@@ -93,6 +93,7 @@ pub mod spares;
 pub mod substitute;
 pub mod sync;
 pub mod takeover_end;
+pub mod tap_health;
 pub mod tcc_reset;
 pub mod transit;
 pub mod tree;

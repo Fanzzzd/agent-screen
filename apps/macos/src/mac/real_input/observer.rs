@@ -5,6 +5,7 @@ use super::is_agent_screen_tag;
 use crate::mac::native;
 use crate::mac::native::Native;
 use agent_screen_model::sync::LockExt as _;
+use agent_screen_model::tap_health;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -239,12 +240,63 @@ pub(crate) fn user_input_seq() -> u64 {
 /// watching or its `CGEventTap` is currently disabled in WindowServer (even if
 /// a stalled tap thread has not yet processed `TapDisabledByTimeout`).
 /// Two equal tokens prove no disable or recovery occurred between the two reads.
+/// Makes a WindowServer call. Each answer is kept for `tidy_tapped_idle`.
 pub(crate) fn observer_token() -> Option<ObserverToken> {
-    observer_token_with(&OBSERVER, || {
-        TAP.locked()
-            .as_ref()
-            .is_some_and(|tap| CGEvent::tap_is_enabled(&tap.0))
-    })
+    let seq = CHECK_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let at_us = now_us();
+    let token = observer_token_with(&OBSERVER, || {
+        tap_port().is_some_and(|tap| CGEvent::tap_is_enabled(&tap))
+    });
+    HEALTH
+        .locked()
+        .record(seq, token.map(|token| tap_health::Check { token, at_us }));
+    token
+}
+
+/// The tap's port, retained, so the WindowServer call doesn't hold `TAP`'s
+/// lock, which `recover_observer` takes on the main thread.
+fn tap_port() -> Option<CFRetained<CFMachPort>> {
+    TAP.locked().as_ref().map(|p| p.0.clone())
+}
+
+/// The latest live check of the tap, made off the main thread.
+static HEALTH: std::sync::Mutex<tap_health::Health<ObserverToken>> =
+    std::sync::Mutex::new(tap_health::Health::new());
+
+/// Numbers the live checks as they begin.
+static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The latest live check, when it vouches for the observer's current token.
+pub(super) fn vouched_check(
+    state: &ObserverState,
+    health: &std::sync::Mutex<tap_health::Health<ObserverToken>>,
+    now_us: u64,
+) -> Option<tap_health::Check<ObserverToken>> {
+    let current = state.token()?;
+    let check = health.locked().check().copied();
+    tap_health::vouches(check.as_ref(), &current, now_us)
+        .then_some(check)
+        .flatten()
+}
+
+/// Ask WindowServer about the tap every `CHECK_EVERY_MS` on a thread of
+/// its own, so `tidy_tapped_idle` never waits for it.
+fn check_health_forever() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("agent-screen-tap-health".into())
+        .spawn(|| {
+            loop {
+                observer_token();
+                thread::sleep(std::time::Duration::from_millis(tap_health::CHECK_EVERY_MS));
+            }
+        });
+    if spawned.is_err() {
+        STARTED.store(false, Ordering::SeqCst);
+    }
 }
 
 pub(super) fn observer_token_with(
@@ -272,6 +324,18 @@ pub(crate) fn observer_user_idle() -> Option<f64> {
 pub(crate) fn observer_tapped_idle(raw_hid_secs: f64) -> Option<f64> {
     observer_token()?;
     OBSERVER.tapped_idle_at(raw_hid_secs, now_us())
+}
+
+/// As `observer_tapped_idle`, with no WindowServer call: the latest check
+/// off the main thread vouches for the tap instead, and its age in seconds
+/// comes along (`tap_health::idle_since_check`). Only for paths that tidy up
+/// after the user; none that decides on the user's input.
+pub(crate) fn tidy_tapped_idle(raw_hid_secs: f64) -> Option<(f64, f64)> {
+    let now = now_us();
+    let check = vouched_check(&OBSERVER, &HEALTH, now)?;
+    let tapped = OBSERVER.tapped_idle_at(raw_hid_secs, now)?;
+    let age = std::time::Duration::from_micros(now.saturating_sub(check.at_us));
+    Some((tapped, age.as_secs_f64()))
 }
 
 /// Lock-free variant of `observer_tapped_idle` (no `CGEventTapIsEnabled` IPC)
@@ -552,6 +616,7 @@ pub(crate) fn watch() {
             let enabled = CGEvent::tap_is_enabled(&tap);
             *TAP.locked() = Some(SendablePort(tap));
             OBSERVER.publish_enabled(preparing, enabled, now_us());
+            check_health_forever();
             ready_tx.send(()).ok();
             CFRunLoop::run();
             drop(source);

@@ -7,6 +7,13 @@ fn the_system_window_note_names_the_window_and_request_help() {
 }
 
 #[test]
+fn only_a_window_named_by_id_on_the_display_takes_just_a_frame() {
+    assert_eq!(frame_in_place(Some(123), [456, 123]), Some(123));
+    assert_eq!(frame_in_place(Some(123), [456]), None);
+    assert_eq!(frame_in_place(None, [123]), None);
+}
+
+#[test]
 fn a_placed_window_rises_above_its_own_apps_windows_on_the_display() {
     // The main window 1 in front of the child 2, both of pid 7; another
     // app's window 9 in front of both.

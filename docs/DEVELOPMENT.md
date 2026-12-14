@@ -204,6 +204,7 @@ cargo test -p agent-screen-model input_queue::coordinator # actual Input Queue c
 cargo test -p agent-screen-mcp --test input_queue_protocol # queue/drag MCP statuses and no fallback after input_pending; mock socket only
 cargo test -p agent-screen-mcp --test pipe # the pipe's hello carries the client's session to an MCP host, and the pipe ends with its parent; no app
 cargo test -p agent-screen-mcp --test clients # the pipe driven as Claude Code, Codex, Gemini CLI and bare clients: each gets its own session by the rules in docs/clients.md, and each MCP version from 2024-11-05 to 2026-07-28 its own wire shape; no app
+cargo test -p agent-screen-mcp --lib published_lists # the website, llms.txt, llms-full.txt, README.md and docs/clients.md name every tool in definitions() and every client in install::CLIENTS, state their counts, and the sitemap's lastmod matches each page's dateModified
 cargo test -p agent-screen-mcp --lib install # the client registry: every client's config in a temporary home, JSONC, YAML and TOML edits, skills, the mcp status | install | uninstall output; never your own configs
 cargo test -p agent-screen --bin AgentScreen control::server # the app's socket side with macOS faked: a pipe gets a host whose connections close with it, adoption skips a reused pid, the orphan sweep ends only an MCP peer launchd adopted that is still the same process, and another user is refused; no app
 cargo test -p agent-screen-model input_queue # lifecycle, FIFO, withdrawal, approval generations and expiry
@@ -213,6 +214,8 @@ cargo test -p agent-screen-model numbers # full versus partial reads preserve st
 cargo test -p agent-screen-model watch # wait_for_change: conditions, counting appearances by content, timeout default and cap, poll gap
 cargo test -p agent-screen-model screen_edge # the Input Grant edge's outline: smoothed corners, notch, panels with measured shapes, and the outline against points of Apple's bezel art (crates/model/testdata)
 ```
+
+The pages list the MCP tools and clients by hand, and `published_lists` fails CI when they drift from the code. When you add, rename or remove a tool or client, update `apps/website/public/mcp-clients/index.html` (the `#tools` cards and their counts, or the per-client sections), `llms.txt`, `llms-full.txt`, `virtual-display/index.html`, `README.md` and `docs/clients.md`; set `dateModified` and the Updated date on each changed page and its `lastmod` in `sitemap.xml`. The test's message names each file and line that disagrees.
 
 `mcp install` and Settings' Connect write the real clients' configs in your home folder. To try a change by hand, run the CLI with a temporary home, which keeps every config path inside it: `env -i HOME=$(mktemp -d) PATH=/usr/bin:/bin target/debug/AgentScreen mcp install --client cursor,goose`. No e2e script runs either.
 
@@ -850,11 +853,49 @@ The preview generator parses the production Rust control points and stroke const
 
 `apps/macos/scripts/install.sh` builds a release app, quits any running Agent Screen, installs it as `/Applications/Agent Screen.app` and opens it. Debug builds in `target` don't touch the installed copy. An app started from a terminal borrows the terminal's privacy grants, so a build that works from the shell can still lack its own.
 
+## Add a blog post
+
+Posts live in `apps/website/blog/`, one HTML fragment per post, named `<slug>.html`. The slug is lowercase letters, digits and hyphens, and the post is served at `https://agentscreen.app/blog/<slug>/`. Each file starts with front matter, then the body as HTML, which goes into the page as written:
+
+```html
+---
+title: How agents share one Mac app
+description: One or two sentences for the index, search results, link cards and the feed.
+published: 2026-12-20
+updated: 2026-12-22
+---
+<h2 id="turns">Turns</h2>
+<p>Text with <code>code</code> and a <a href="/mcp-clients/">link</a>.</p>
+```
+
+| Field         | Required | Meaning                                                            |
+| ------------- | -------- | ------------------------------------------------------------------ |
+| `title`       | yes      | The h1, the page title and the feed item's title                   |
+| `description` | yes      | The lede, the meta and OG description, the feed item's description |
+| `published`   | yes      | `YYYY-MM-DD`; the index and the feed sort by it, newest first      |
+| `updated`     | no       | `YYYY-MM-DD`, defaults to `published`; the sitemap's `lastmod`     |
+| `draft`       | no       | `true` or `false`; `true` keeps the post out of every output       |
+
+The author is Fanzzzd on every post. The title is the page's only h1, so start the body's headings at h2. A title or description with a control character fails the build, since the feed is XML. A `.md` file in `apps/website/blog/` fails the build: there is no Markdown.
+
+Put a post's images in `apps/website/public/media/blog/` and link them as `/media/blog/<file>`. `version-media.mjs` adds `?v=` hashes only to files directly in `/media/`, so files in `/media/blog/` are revalidated on each visit, as before; use a new file name when an image changes. `version-media.mjs` also versions this site's asset paths it finds in a body's text, such as `/styles.css"` in code; escape the quote as `&quot;` in code samples.
+
+Then run the generator and commit what it writes:
+
+```sh
+node apps/website/scripts/blog.mjs           # or: pnpm --dir apps/website run blog
+node apps/website/scripts/blog.mjs --check   # what CI and deploy run; exits 1 when an output is stale
+```
+
+It writes `apps/website/public/blog/<slug>/index.html` (BlogPosting and BreadcrumbList JSON-LD, canonical, OG tags, visible Published and Updated dates), `public/blog/index.html`, `public/blog/rss.xml` (a summary feed: each item has the title, link, guid, pubDate and the front matter description, no post HTML), the `/blog/` URLs in `public/sitemap.xml`, and in `public/llms.txt` the lines between `<!-- blog:start -->` and `<!-- blog:end -->`. Each marker line must be there exactly once, or the build fails; the generator changes nothing else in `llms.txt`.
+
+Every file it writes under `public/blog/` has a `<!-- Generated by scripts/blog.mjs … -->` comment as its first line, or as its second after the doctype or XML declaration. It never overwrites a file that does not start so, even one that shows the comment further down and never deletes anything: a file without the comment at a path it writes, or any file in `public/blog/` it did not write (such as the page of a post you removed), fails both the build and `--check`, named, until you move or trash it. A `--src` folder that does not exist is an error. While the blog has no post, `/blog/` is `noindex` and stays out of the sitemap and `llms.txt`. The Worker redirects `/blog` and `/blog/<slug>` to the slash form with a 301 and serves the feed as `application/rss+xml; charset=utf-8`. `website.yml` runs the check and `node --test apps/website/scripts/blog.test.mjs`, and `cargo test -p agent-screen-mcp --lib published_lists` checks that each post's `dateModified` and Updated date match its sitemap `lastmod`. The tests build the fixtures in `apps/website/scripts/fixtures/blog/` into a temporary folder; they never reach the site.
+
 ## Release
 
 CI (`.github/workflows/ci.yml`) runs two jobs on every push and pull request. A Linux job checks formatting, the changesets and the website's media versions, and runs clippy and the tests of the model crate. One macOS 26 job runs clippy and the tests of the workspace. Pushes to `main` and `release` also build the release binary there and start it on macOS 15, so a symbol macOS 15 lacks fails before a release. A pull request runs one macOS job because GitHub sometimes assigns no macOS runner and cancels the job after 15 minutes: 8% of macOS jobs in November (`docs/research/ci-reliability.md`). `rerun-unassigned.yml` reruns a CI or Release run up to twice when every failed job carries GitHub's "not acquired by Runner" annotation. It never reruns when a step failed, nor a pull request's run once a newer push has its own run. Only `main` saves the Rust cache; pull requests and Release read it. Actions are pinned to commits.
 
-Website CI/CD (`.github/workflows/website.yml`) runs on changes to `apps/website/**` or `skills/agent-screen/SKILL.md`. Pull requests verify media hashes, Worker/script syntax and `wrangler deploy --dry-run` without credentials; merges to `main` deploy to Cloudflare Workers via the `main`-only `website` GitHub Environment (`CLOUDFLARE_API_TOKEN`), smoke-check live endpoints and ping IndexNow. App releases stay single-package under Knope (`.changeset/`), and `release.yml`'s `sync-website` job bumps the pinned `/download` version only after the new DMG is live so `/download` never 404s.
+Website CI/CD (`.github/workflows/website.yml`) runs on changes to `apps/website/**` or `skills/agent-screen/SKILL.md`. Pull requests verify media hashes, the blog's generated files, Worker/script syntax and `wrangler deploy --dry-run` without credentials; merges to `main` deploy to Cloudflare Workers via the `main`-only `website` GitHub Environment (`CLOUDFLARE_API_TOKEN`), smoke-check live endpoints and ping IndexNow. App releases stay single-package under Knope (`.changeset/`), and `release.yml`'s `sync-website` job bumps the pinned `/download` version only after the new DMG is live so `/download` never 404s.
 
 `LSMinimumSystemVersion` in `apps/macos/resources/Info.plist` (15.0) is the one place the minimum macOS lives. `bundle.sh`, `release.sh` and the macOS jobs of CI and Release export it as `MACOSX_DEPLOYMENT_TARGET`: rustc writes it into the binary's `minos`, and the cc crate compiles `apps/macos/native` for it. Unset, rustc writes 11.0 and the cc crate compiles for the SDK (26.5), so clang links a macOS 26-only API without a warning. rustc doesn't tell cargo about the variable, so the build scripts of both binaries rerun on it, and a cached binary is relinked. `.github/scripts/check-deployment-target.sh`, run by `bundle.sh` and after CI's release build, fails when the variable, the runner of `starts-on-macos-15` or a binary's `minos` differs from the plist. To raise the minimum, change the plist, that job, the cask's `depends_on macos:` in `release.sh` and `actool`'s `--minimum-deployment-target` (`bundle.sh`) together.
 
@@ -864,7 +905,14 @@ Releases follow the changesets model, with [knope](https://knope.tech) (`knope.t
 2. Every push to `main` with changesets runs `prepare-release.yml`. It keeps one pull request, **chore(release): Agent Screen x.y.z**, open from the `release` branch: the version in the three `Cargo.toml` files and `Cargo.lock`, and a new `CHANGELOG.md` section from the changesets, which it deletes.
 3. Merging that pull request runs `release.yml`, on its push to `main`, squashed or as a merge commit. Its first job releases when the push changed the version in `apps/macos/Cargo.toml` to one with no tag (`.github/scripts/release-decision.sh`). When a version on `main` has no tag and its release run has ended, that job fails on every later push until someone runs Release with "publish". The release then checks the Apple credentials first, then runs the checks, builds, signs and notarizes the DMG with `release.sh`, has knope tag `v<version>` and publish the GitHub release with the changelog section and the DMG, uploads `appcast.xml`, the feed installed apps read, with up to five tries, checks the downloaded DMG against the cask's sha256, and pushes the cask to `Fanzzzd/homebrew-agent-screen`. A release without `appcast.xml` fails its run. Re-run only the publish job of that run: its artifact holds the DMG that was released and the appcast signed for it. A run that rebuilt the DMG refuses to upload its own appcast, whose signature covers other bytes. `release.sh` refuses to sign with a Sparkle key whose public key is not `SUPublicEDKey` (`.github/scripts/check-sparkle-key.sh`).
 
-Commits follow Conventional Commits, and pull requests merge by squash with the title as the commit's subject (`CONTRIBUTING.md`, Commits and pull requests). `pr-title.yml` checks the title with `.github/scripts/check-pr-title.sh`. knope reads no commit messages (`ignore_conventional_commits`): versions and the changelog come from changesets only. prepare-release skips a push whose commit starts with `chore(release): Agent Screen `, the squashed release pull request; after a merge commit it runs and finds no changesets.
+4. After the release, the same run keeps the published metadata current, with nothing to remember:
+   - The build job attests the DMG's build provenance (`actions/attest-build-provenance`). Check a download with `gh attestation verify AgentScreen-<version>.dmg -R Fanzzzd/agent-screen`. A dry run attests nothing.
+   - The publish job uploads `AgentScreen-<version>.dmg.sha256` beside the DMG, the checksum of the DMG on GitHub. Check it with `shasum -a 256 -c AgentScreen-<version>.dmg.sha256`.
+   - `sync-website` runs `apps/website/scripts/set-release-version.mjs <version> <date>`, with the date the GitHub release was published (UTC). It pins `/download`, the home page and `llms*.txt` to the version, sets `<lastmod>` in `apps/website/public/sitemap.xml` to the release date for each page it changed (today the home page), and sets `version` in `server.json`. It pushes that to `main`, and `website.yml` deploys the site and sends the sitemap's URLs to IndexNow.
+   - `publish-mcp-registry` lists the version in the official MCP Registry as `io.github.Fanzzzd/agent-screen`, from `server.json` at the tag `v<version>`. It verifies `mcp-publisher` with cosign, signs in with the run's GitHub OIDC token (`mcp-publisher login github-oidc`, no secret) and runs `mcp-publisher publish`. It skips a version the registry already lists. A failure warns in the run's summary and leaves the run green, since the release is already out. To publish by hand, from `main` with `server.json` at the released version: `mcp-publisher login github` and `mcp-publisher publish`. The registry has no package type for a DMG or a Homebrew cask, so `server.json` lists no `packages`; the install steps and the stdio command sit in its `_meta`. Its `description` is at most 100 characters, the schema's limit.
+   - `glama.json` at the root names the maintainer for Glama's MCP directory. It needs no update per release.
+
+Commits follow Conventional Commits, and pull requests merge by squash with the title as the commit's subject (`CONTRIBUTING.md`, Commits and pull requests). `pr-title.yml` checks the title with `.github/scripts/check-pr-title.sh`, taken from the base commit so a pull request cannot edit its own check. knope reads no commit messages (`ignore_conventional_commits`): versions and the changelog come from changesets only. prepare-release skips a push whose commit starts with `chore(release): Agent Screen `, the squashed release pull request; after a merge commit it runs and finds no changesets.
 
 Running **Release** from the Actions tab is a dry run: checks, signing and the DMG, kept as an artifact, and nothing published.
 

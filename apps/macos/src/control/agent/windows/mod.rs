@@ -302,6 +302,7 @@ pub(super) async fn move_between_own(
             let same_lt = same_lifetime_in(c, to, to_initial);
             let same_live =
                 to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt));
+            c.displays.placed(&moved);
             if same_lt && !physically_on_to {
                 c.displays.undo_move(moved);
                 cx.notify();
@@ -316,6 +317,7 @@ pub(super) async fn move_between_own(
             target.window_id
         )));
     }
+    core.update(cx, |c, _| c.displays.placed(&moved));
     core.read_with(cx, |c, _| {
         if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
             return Err(ended_during_lifetime_in(c, to, to_initial));

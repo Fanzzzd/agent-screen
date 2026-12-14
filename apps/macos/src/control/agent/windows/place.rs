@@ -23,7 +23,7 @@ use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, FrameRequest, Moved, Origin, WindowTarget};
 use agent_screen_model::access::{Authority, Refusal};
 use agent_screen_model::held::Held;
-use agent_screen_model::placement::NamedApp;
+use agent_screen_model::placement::{NamedApp, frame_in_place};
 use agent_screen_model::{access, window_turn};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value};
@@ -150,9 +150,9 @@ impl Place<'_> {
             return Ok(None);
         };
         let here = off(cx, move || {
-            windows::on_display(id)
-                .into_iter()
-                .find(|w| i64::from(w.target.window_id) == wanted)
+            let on = windows::on_display(id);
+            let framed = frame_in_place(Some(wanted), on.iter().map(|w| w.target.window_id))?;
+            on.into_iter().find(|w| w.target.window_id == framed)
         })
         .await;
         if let Some(window) = here {
@@ -684,6 +684,9 @@ impl Place<'_> {
                 .undo_failed_place(target, (moved, claim_serial, before), e, cx)
                 .await);
         }
+        if let Some(moved) = moved.as_ref() {
+            core.update(cx, |c, _| c.displays.placed(moved));
+        }
         self.ensure_same_live(cx)?;
         self.framed(target, cx).await
     }
@@ -748,6 +751,9 @@ impl Place<'_> {
         let ended_err = core.update(cx, |c, cx| {
             let same_lt = same_lifetime_in(c, id, initial);
             let same_live = initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt));
+            if let Some(moved) = moved.as_ref() {
+                c.displays.placed(moved);
+            }
             if same_lt && !physically_on_id {
                 match moved {
                     Some(moved) => c.displays.undo_move(moved),

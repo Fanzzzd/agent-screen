@@ -1,7 +1,7 @@
 use super::buttons::{LEFT, OTHER, RIGHT, UserButtonState, event_button_slot};
 use super::observer::{
     ObserverState, note_user_input, noted_here, now_us, observe_tap_event, observed_idle,
-    observer_token_with, user_input_seq,
+    observer_token_with, user_input_seq, vouched_check,
 };
 use super::{TAG, observer_user_idle, user_event};
 use agent_screen_model::app_turn::What;
@@ -133,6 +133,50 @@ fn debug_down_and_live_tap_health_invalidate_the_token() {
         true
     });
     assert_eq!(tok_raced, None);
+}
+
+#[test]
+fn the_tidy_trusts_a_recent_live_check_of_the_same_span() {
+    use agent_screen_model::tap_health::{Check, Health, MAX_AGE_US};
+    let obs = ObserverState::new();
+    let health = std::sync::Mutex::new(Health::new());
+    let prep = obs.begin_enable();
+    assert!(obs.publish_enabled(prep, true, 1_000_000));
+    let tok = obs.token().expect("watching");
+    let vouched = |now| vouched_check(&obs, &health, now).map(|c| c.token);
+    let check = |token, at_us| Some(Check { token, at_us });
+
+    // No live check yet: not trusted.
+    assert_eq!(vouched(1_000_000), None);
+
+    // A live check that saw the tap enabled vouches until it ages out.
+    health.lock().unwrap().record(1, check(tok, 1_000_000));
+    assert_eq!(vouched(1_200_000), Some(tok));
+    assert_eq!(vouched(1_000_001 + MAX_AGE_US), None);
+
+    // A later check found the tap off; an earlier one finishing after it
+    // doesn't bring the trust back.
+    health.lock().unwrap().record(3, None);
+    health.lock().unwrap().record(2, check(tok, 1_100_000));
+    assert_eq!(vouched(1_200_000), None);
+
+    // An outage after the check moves the token: the old check is void,
+    // even once the tap is back and the check is still young.
+    health.lock().unwrap().record(4, check(tok, 1_250_000));
+    obs.disable();
+    assert_eq!(vouched(1_300_000), None);
+    let prep = obs.begin_enable();
+    assert!(obs.publish_enabled(prep, true, 1_400_000));
+    assert_eq!(vouched(1_400_000), None);
+
+    // So is a debug outage.
+    let tok2 = obs.token().expect("watching again");
+    health.lock().unwrap().record(5, check(tok2, 1_500_000));
+    assert_eq!(vouched(1_500_000), Some(tok2));
+    obs.set_debug_down(true, 1_600_000);
+    assert_eq!(vouched(1_600_000), None);
+    obs.set_debug_down(false, 1_700_000);
+    assert_eq!(vouched(1_700_000), None);
 }
 
 #[test]

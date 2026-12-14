@@ -13,6 +13,7 @@ mod menu;
 mod observer;
 mod restore;
 pub(crate) use menu::pick_menu_item;
+pub(crate) use observer::tidy_tapped_idle;
 pub(crate) use observer::{
     ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
     note_user_input, note_user_touch, observer_enabled, observer_tapped_idle, observer_token,

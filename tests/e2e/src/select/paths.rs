@@ -244,6 +244,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/substitute.rs", &[Elements, Browser]),
     ("crates/model/src/sync.rs", &[]),
     ("crates/model/src/takeover_end/**", &[Takeover]),
+    ("crates/model/src/tap_health.rs", &[Displays, InputQueue]),
     ("crates/model/src/tcc_reset.rs", &[Settings]),
     ("crates/model/src/tree.rs", &[Elements]),
     ("crates/model/src/type_ahead.rs", &[Elements, AgentInput]),

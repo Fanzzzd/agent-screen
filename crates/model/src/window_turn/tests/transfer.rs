@@ -279,3 +279,31 @@ fn ending_destination_during_inflight_short_visit_preserves_return_priority() {
     // handing the window straight to long waiter 9.
     assert_eq!(d.turn_next(w, 1_200), Next::Back(7, Why::End));
 }
+
+#[test]
+fn at_the_timeout_a_window_moving_to_the_call_or_landed_is_arriving() {
+    let mut d = sessions();
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    assert!(!d.turns.arriving(123, 8));
+    // A move to another display leaves display 8 in line.
+    let other = d.turn_transfer(7, 9, wecom(), "WeCom", 100).unwrap();
+    assert!(!d.turns.arriving(123, 8));
+    let tok = other.move_token.unwrap();
+    d.undo_transfer(other);
+    d.turns.stop_moving(123, tok);
+    assert!(!d.turns.slot(123).unwrap().moving);
+    // The move to display 8 runs: the window is arriving.
+    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 200).unwrap();
+    assert!(d.turns.arriving(123, 8));
+    assert!(!d.turns.arriving(123, 9));
+    // It rolls back: in line again.
+    let tok = moved.move_token.unwrap();
+    d.undo_transfer(moved);
+    d.turns.stop_moving(123, tok);
+    assert!(!d.turns.arriving(123, 8));
+    // It lands during the call's last check: still arriving, not a success.
+    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 300).unwrap();
+    assert!(d.turn_moved_if(123, 8, Why::Done, None, 400, moved.move_token, None));
+    assert!(d.turns.arriving(123, 8));
+    assert!(!d.turns.arriving(123, 7));
+}

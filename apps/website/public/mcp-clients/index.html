@@ -31,7 +31,7 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=d08dd339b5">
+<link rel="stylesheet" href="/styles.css?v=5527177b16">
 <noscript><style>.mcp-tabs { display: none; } .mcp-panel[hidden] { display: block; margin-top: 16px; }</style></noscript>
 <script defer src="/analytics.js?v=c770b54da0"></script>
 <script type="application/ld+json">
@@ -48,12 +48,12 @@
     {
       "@type": "TechArticle",
       "headline": "MCP computer use on macOS in the background: setup for 14 clients",
-      "description": "Configuration reference for connecting 14 MCP clients (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose) to Agent Screen's local stdio MCP server, with session rules, protocol versions, and all 19 tools.",
+      "description": "Configuration reference for connecting 14 MCP clients (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, and Goose) to Agent Screen's local stdio MCP server, with session rules, protocol versions, and all 20 tools.",
       "url": "https://agentscreen.app/mcp-clients/",
       "mainEntityOfPage": "https://agentscreen.app/mcp-clients/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-11-20",
-      "dateModified": "2026-12-10",
+      "dateModified": "2026-12-13",
       "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
       "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
     },
@@ -139,8 +139,8 @@
         <span>Local stdio</span>
         <span>No API keys</span>
         <span>Command: <code>AgentScreen mcp</code></span>
-        <span>19 tools</span>
-        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
+        <span>20 tools</span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-13">Dec 13, 2026</time></span>
       </div>
     </header>
 
@@ -539,7 +539,7 @@ startup_timeout_sec = 30</code></pre>
       </section>
 
       <section id="tools">
-        <h2>19 tools</h2>
+        <h2>20 tools</h2>
         <p class="mcp-sub">Every tool runs locally over stdio. Each session can only see and drive its own displays.</p>
         <div class="tools-grid">
           <div class="tool-card">
@@ -563,16 +563,17 @@ startup_timeout_sec = 30</code></pre>
             <p>Click, type, drag, read accessibility trees, act by element number, wait without polling, or queue real-pointer input.</p>
           </div>
           <div class="tool-card">
-            <h3>Windows &amp; recording <span class="tool-count">6</span></h3>
+            <h3>Windows, notes &amp; recording <span class="tool-count">7</span></h3>
             <ul class="tool-names">
               <li><code>launch_app</code></li>
               <li><code>place_window</code></li>
               <li><code>list_windows</code></li>
               <li><code>set_disposition</code></li>
               <li><code>window_access</code></li>
+              <li><code>app_notes</code></li>
               <li><code>record_display</code></li>
             </ul>
-            <p>Launch apps (Chrome on its own profile), recover and place windows, coordinate Window Turn, manage handed-over windows, and record MP4 with audio.</p>
+            <p>Launch apps (Chrome on its own profile), recover and place windows, coordinate Window Turn, manage handed-over windows, read and record per-app notes on what works, and record MP4 with audio.</p>
           </div>
           <div class="tool-card">
             <h3>Takeover &amp; diagnostics <span class="tool-count">5</span></h3>
