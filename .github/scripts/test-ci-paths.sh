@@ -63,7 +63,6 @@ expect "no path" true ""
 # writer never dies of SIGPIPE under pipefail.
 long() { echo crates/model/src/lib.rs; for i in $(seq 20000); do echo "docs/page-$i.md"; done; }
 tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
 set +e
 long | "$check" >"$tmp" 2>/dev/null
 codes="${PIPESTATUS[*]}"
@@ -75,6 +74,30 @@ else
   echo "FAIL a long list: got $out, exit codes $codes"
   failed=1
 fi
+
+# Given two commits, the script runs git diff itself. When git fails after
+# listing some paths, it fails and prints no answer, so the build runs.
+fake="$(mktemp -d)"
+trap 'rm -f "$tmp"; rm -rf "$fake"' EXIT
+cat >"$fake/git" <<'GIT'
+#!/usr/bin/env bash
+printf '%b' "$FAKE_DIFF"
+exit "${FAKE_EXIT:-0}"
+GIT
+chmod +x "$fake/git"
+diff_case() { # <name> <want stdout> <want exit 0|fail> <git output> <git exit>
+  local out code=0
+  out="$(PATH="$fake:$PATH" FAKE_DIFF="$4" FAKE_EXIT="$5" "$check" base head 2>/dev/null)" || code=fail
+  if [[ "$out" == "$2" && "$code" == "$3" ]]; then
+    echo "ok   $1"
+  else
+    echo "FAIL $1: want '$2' and exit $3, got '$out' and exit $code"
+    failed=1
+  fi
+}
+diff_case "a docs-only diff" macos=false 0 'docs/a.md\nCONTEXT.md\n' 0
+diff_case "a code diff" macos=true 0 'docs/a.md\ncrates/model/src/lib.rs\n' 0
+diff_case "git fails after listing docs" "" fail 'docs/a.md\n' 128
 
 # A Rust test that reads a repository file outside its crate joins
 # CARGO_MANIFEST_DIR with ../.., or calls the e2e crate's root(), and names

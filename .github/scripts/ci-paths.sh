@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Decides whether a pull request needs the macOS build: reads the changed
-# paths, one per line, and prints macos=true or macos=false for
-# $GITHUB_OUTPUT. A rename lists its old and new path.
+# Decides whether a pull request needs the macOS build: lists the paths
+# that changed between two commits, or reads them from stdin, one per
+# line, and prints macos=true or macos=false for $GITHUB_OUTPUT. A rename
+# lists its old and new path.
 #
 # The build is skipped only when every path is documentation the macOS job
-# never reads. Any other path, or no path at all, runs it.
-# Usage: git diff --name-only --no-renames HEAD^1 HEAD | ci-paths.sh
+# never reads. Any other path, or no path at all, runs it. When git fails,
+# the script fails and prints no answer, even if git listed some paths.
+# Usage: ci-paths.sh <base> <head>, or ci-paths.sh < paths
 set -euo pipefail
+
+if (($# == 2)); then
+  list="$(git diff --name-only --no-renames "$1" "$2")"
+  exec "$0" <<<"$list"
+fi
 
 # Files outside the crates that the macOS job's Rust tests read: the
 # published tool and client lists (crates/mcp/src/tools/tests/
