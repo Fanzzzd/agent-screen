@@ -15,9 +15,9 @@ body:
     id: searched
     attributes:
       label: Existing issues
-      description: Search [open and closed issues](https://github.com/Fanzzzd/agent-screen/issues?q=is%3Aissue) first. A report Agent Screen filed carries a fingerprint like `agentscreen-` and 12 hex digits; search for it.
+      description: Search [open and closed issues](https://github.com/Fanzzzd/agent-screen/issues?q=is%3Aissue) first. A report Agent Screen filed carries a fingerprint like `agentscreen-` and 12 hex digits; search for it. If a closed issue came back in a newer release, file this report and link that issue under Anything else.
       options:
-        - label: I searched the issues and found no report of this problem.
+        - label: I searched open and closed issues and found no open report of this problem.
           required: true
   - type: dropdown
     id: area
