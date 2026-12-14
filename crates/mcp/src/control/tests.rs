@@ -18,6 +18,7 @@ fn a_call_after_the_connection_ended_does_not_wait_forever() {
                 writer: Mutex::new(Box::new(writer)),
                 pending: pending.clone(),
                 open: open.clone(),
+                _receive_task: None,
             };
             // The app ends its side without reading: the reader drains.
             let (app_reads, mut app_writes) = tokio::io::split(app);
@@ -119,4 +120,40 @@ fn control_error_code_round_trips_and_detects_unknown_method() {
     // `ControlError` implements `std::error::Error`.
     let err_ref: &dyn std::error::Error = &legacy;
     assert_eq!(err_ref.to_string(), "invalid: unknown method waitForChange");
+}
+
+#[tokio::test]
+async fn dropping_control_and_connection_cancels_background_tasks() {
+    struct DropSignal(Option<oneshot::Sender<()>>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                tx.send(()).ok();
+            }
+        }
+    }
+    impl tokio::io::AsyncRead for DropSignal {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+    let control = Control::default();
+    let token = control.cancel.clone();
+    assert!(!token.is_cancelled());
+    drop(control);
+    assert!(token.is_cancelled());
+
+    let (dropped_tx, dropped_rx) = oneshot::channel();
+    let (_app, ours) = tokio::io::duplex(64);
+    let (_, writer) = tokio::io::split(ours);
+    let conn = attach(Box::new(DropSignal(Some(dropped_tx))), Box::new(writer));
+    drop(conn);
+    tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+        .await
+        .expect("receive task aborted on Connection drop")
+        .unwrap();
 }

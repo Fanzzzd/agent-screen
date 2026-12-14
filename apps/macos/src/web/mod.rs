@@ -166,7 +166,9 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                 // each connection holds a descriptor the control socket and
                 // the display records also need (#288).
                 let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+                let mut connections = tokio::task::JoinSet::new();
                 loop {
+                    while connections.try_join_next().is_some() {}
                     match listener.accept().await {
                         Ok((stream, _)) => {
                             let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -177,7 +179,7 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                                 continue;
                             };
                             let state = state.clone();
-                            tokio::spawn(async move {
+                            connections.spawn(async move {
                                 http::serve_connection(state, stream).await.ok();
                                 drop(slot);
                             });

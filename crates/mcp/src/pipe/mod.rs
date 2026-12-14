@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// The control protocol version of a pipe's connection. Version 1 is the
 /// app-level NDJSON protocol a v1 MCP process speaks (ADR 0005).
@@ -216,6 +217,14 @@ struct App {
     inflight: Inflight,
 }
 
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Forward lines between the client and the app until the client closes its
 /// end. `connect` reaches the app, starting it when it isn't running; its
 /// error is the message the client's request gets.
@@ -234,20 +243,22 @@ where
     // Lines to the client come from here and from the app's reader, in one
     // task so they never interleave.
     let (to_client, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
-    let writer = tokio::spawn(async move {
+    let mut writer = AbortOnDrop(tokio::spawn(async move {
         let mut client_out = client_out;
         while let Some(line) = outgoing.recv().await {
             if client_out.write_all(&line).await.is_err() || client_out.flush().await.is_err() {
                 break;
             }
         }
-    });
+    }));
+    let mut forwarders = JoinSet::new();
 
     let mut client_in = BufReader::new(client_in);
     let mut initialize: Option<Value> = None;
     let mut initialized = false;
     let mut connected_before = false;
     let mut app: Option<App> = None;
+    let mut pending_sets: Vec<Inflight> = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -283,9 +294,11 @@ where
                 // A client that starts over with initialize needs no replay.
                 let replaying = method.as_deref() != Some("initialize");
                 hello.resumed = connected_before && replaying && initialize.is_some();
-                match open(&connect, &hello, &to_client).await {
+                match open(&connect, &hello, &to_client, &mut forwarders).await {
                     Ok(mut opened) => {
                         connected_before = true;
+                        pending_sets.retain(|set| set.lock().is_some());
+                        pending_sets.push(opened.inflight.clone());
                         if hello.resumed {
                             // The line about to go is the client's own
                             // notifications/initialized: send it once.
@@ -343,11 +356,27 @@ where
         }
     }
 
-    // The client is done. Let the app finish what it was asked, briefly,
-    // as a client that closes stdin after its last request expects.
-    if let Some(inflight) = app.as_ref().map(|app| app.inflight.clone()) {
+    shutdown_pipe(app, &pending_sets, &mut forwarders, to_client, &mut writer).await;
+    Ok(())
+}
+
+async fn shutdown_pipe(
+    app: Option<App>,
+    pending_sets: &[Inflight],
+    forwarders: &mut JoinSet<()>,
+    to_client: mpsc::UnboundedSender<Vec<u8>>,
+    writer: &mut AbortOnDrop,
+) {
+    // The client is done. Let every connection with in-flight requests finish
+    // (or observe EOF and fail them) within one shared grace window, even if a
+    // failed write cleared `app` or a reconnect replaced it.
+    let waiting = || {
+        pending_sets
+            .iter()
+            .any(|set| set.lock().as_ref().is_some_and(|m| !m.is_empty()))
+    };
+    if waiting() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let waiting = || inflight.lock().as_ref().is_some_and(|m| !m.is_empty());
         while tokio::time::Instant::now() < deadline && waiting() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -357,24 +386,43 @@ where
     if let Some(mut app) = app {
         app.writer.shutdown().await.ok();
     }
+    // Stop lingering forwarders before draining any requests that outlived the
+    // grace window, then release `to_client` so `writer` flushes and exits.
+    forwarders.abort_all();
+    while forwarders.join_next().await.is_some() {}
+    for set in pending_sets {
+        fail_leftover(set, &to_client);
+    }
     drop(to_client);
-    tokio::time::timeout(Duration::from_secs(1), writer)
+    tokio::time::timeout(Duration::from_secs(1), &mut writer.0)
         .await
         .ok();
-    Ok(())
+}
+
+fn fail_leftover(inflight: &Inflight, to_client: &mpsc::UnboundedSender<Vec<u8>>) {
+    let left = inflight.lock().take().unwrap_or_default();
+    let mut left: Vec<_> = left.into_values().collect();
+    left.sort_by_key(|p| p.id.to_string());
+    for pending in left {
+        to_client
+            .send(failure(&pending.id, &pending.method, unanswered(&pending)))
+            .ok();
+    }
 }
 
 /// Connect, send the hello and read the app's answer; then forward the
-/// app's lines to the client from a task of their own.
+/// app's lines to the client from a task tracked in `forwarders`.
 async fn open<F, Fut>(
     connect: &F,
     hello: &Hello,
     to_client: &mpsc::UnboundedSender<Vec<u8>>,
+    forwarders: &mut JoinSet<()>,
 ) -> Result<App, String>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<(Reader, Writer), String>>,
 {
+    while forwarders.try_join_next().is_some() {}
     let (reader, mut writer) = connect().await?;
     writer
         .write_all(&hello.line())
@@ -392,7 +440,7 @@ where
         return Err(TOO_OLD.into());
     }
     let inflight: Inflight = Arc::new(Mutex::new(Some(HashMap::new())));
-    tokio::spawn(forward(reader, inflight.clone(), to_client.clone()));
+    forwarders.spawn(forward(reader, inflight.clone(), to_client.clone()));
     Ok(App { writer, inflight })
 }
 
@@ -444,14 +492,7 @@ async fn forward(
             break;
         }
     }
-    let left = inflight.lock().take().unwrap_or_default();
-    let mut left: Vec<_> = left.into_values().collect();
-    left.sort_by_key(|p| p.id.to_string());
-    for pending in left {
-        to_client
-            .send(failure(&pending.id, &pending.method, unanswered(&pending)))
-            .ok();
-    }
+    fail_leftover(&inflight, &to_client);
 }
 
 /// The pid of this process's parent.

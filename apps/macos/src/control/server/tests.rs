@@ -205,11 +205,11 @@ fn a_connection_the_host_opens_after_its_pipe_ended_serves_nothing() {
     runtime().block_on(async {
         let fake = Arc::new(Fake::default());
         let (shared, mut events) = shared(&fake, Ledger::default());
-        let (close, closed) = tokio::sync::watch::channel(false);
-        let AppLink::InProcess(open) = in_process(shared.clone(), closed) else {
+        let closed = CancellationToken::new();
+        let AppLink::InProcess(open) = in_process(shared.clone(), closed.clone()) else {
             panic!("not in process");
         };
-        close.send(true).ok();
+        closed.cancel();
         // A call still running opens a connection and sends at once:
         // the line and the close are both there when it is read. The
         // host may also end the connection before the line goes, and
@@ -401,5 +401,47 @@ fn non_object_and_malformed_requests_are_ignored_before_valid_requests() {
         let reply = next(&mut lines).await.expect("valid request gets a reply");
         assert_eq!(reply["id"], 3);
         assert!(reply["result"].is_object(), "{reply}");
+    });
+}
+
+#[test]
+fn cancelling_closed_token_aborts_pending_responders_immediately() {
+    runtime().block_on(async {
+        let (client_writes, server_reads) = tokio::io::duplex(4096);
+        let (server_writes, _client_reads) = tokio::io::duplex(4096);
+        let (events_tx, mut events_rx) = mpsc::unbounded();
+        let closed = CancellationToken::new();
+        let serve_closed = closed.clone();
+        let task = tokio::spawn(async move {
+            serve(
+                BufReader::new(server_reads),
+                server_writes,
+                None,
+                99,
+                &events_tx,
+                Some(serve_closed),
+                || {},
+            )
+            .await;
+        });
+        let mut client_writes = client_writes;
+        client_writes
+            .write_all(b"{\"id\":1,\"method\":\"waitForControl\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let (method, _, reply_tx) = request(&mut events_rx).await;
+        assert_eq!(method, "waitForControl");
+        assert!(!reply_tx.is_canceled());
+        // Cancelling the pipe token stops `serve` and aborts its responder
+        // task without waiting for `reply_tx` to be resolved.
+        closed.cancel();
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("serve exits immediately on cancel")
+            .unwrap();
+        assert!(
+            reply_tx.is_canceled(),
+            "responder task must be aborted when pipe closes"
+        );
     });
 }

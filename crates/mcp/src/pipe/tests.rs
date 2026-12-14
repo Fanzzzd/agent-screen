@@ -106,13 +106,7 @@ impl FakeApp {
     }
 }
 
-fn start(
-    down: Arc<Mutex<Option<String>>>,
-) -> (
-    Client,
-    Accepted,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
+fn start(down: Arc<Mutex<Option<String>>>) -> (Client, Accepted, JoinHandle<std::io::Result<()>>) {
     let (client_end, pipe_end) = duplex(1 << 16);
     let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
     let (connect, accepted) = connector(down);
@@ -550,4 +544,151 @@ fn the_app_tells_a_hello_from_a_v1_request_and_an_unknown_version() {
     };
     let reply: Value = serde_json::from_slice(&reply).unwrap();
     assert_eq!(reply["error"]["code"], "invalid");
+}
+
+#[tokio::test]
+async fn stopping_the_pipe_aborts_its_forwarder_task() {
+    let (client_end, pipe_end) = duplex(1 << 16);
+    let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
+    let (accepted_tx, mut accepted_rx) = unbounded_channel();
+    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+    let drop_tx = Arc::new(Mutex::new(Some(drop_tx)));
+    let connect = move || {
+        let accepted_tx = accepted_tx.clone();
+        let drop_tx = drop_tx.clone();
+        async move {
+            let (pipe_side, app_side) = duplex(1 << 16);
+            accepted_tx.send(app_side).unwrap();
+            let (r, w) = tokio::io::split(pipe_side);
+            let reader = DropSignalReader {
+                inner: r,
+                on_drop: drop_tx.lock().take(),
+            };
+            Ok((Box::new(reader) as Reader, Box::new(w) as Writer))
+        }
+    };
+    let task = tokio::spawn(async move { run(pipe_in, pipe_out, hello(), connect).await });
+    let (client_r, mut client_w) = tokio::io::split(client_end);
+    let mut client_lines = BufReader::new(client_r).lines();
+    client_w
+        .write_all(format!("{}\n", initialize()).as_bytes())
+        .await
+        .unwrap();
+    let mut app = FakeApp::accept(&mut accepted_rx).await;
+    app.hello().await;
+    app.next().await;
+    app.send(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+        .await;
+    let _ = client_lines.next_line().await.unwrap().unwrap();
+    // Even while `app` stays open, closing stdin ends the pipe and drops the
+    // forwarder's reader immediately rather than waiting on EOF.
+    client_w.shutdown().await.unwrap();
+    drop(client_w);
+    tokio::time::timeout(Duration::from_millis(500), task)
+        .await
+        .expect("pipe exits promptly without 1s writer timeout")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(500), drop_rx)
+        .await
+        .expect("forwarder task aborted and dropped its reader")
+        .unwrap();
+    drop(app);
+}
+
+#[tokio::test]
+async fn write_error_with_delayed_eof_and_immediate_stdin_close_still_fails_request() {
+    struct FailAfterHello<W> {
+        inner: W,
+        seen_hello: bool,
+        on_fail: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl<W: AsyncWrite + Unpin> AsyncWrite for FailAfterHello<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.seen_hello {
+                self.seen_hello = true;
+                return std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            }
+            if let Some(tx) = self.on_fail.take() {
+                tx.send(()).ok();
+            }
+            std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+        }
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (client_end, pipe_end) = duplex(1 << 16);
+    let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
+    let (accepted_tx, mut accepted_rx) = unbounded_channel();
+    let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+    let failed_tx = Arc::new(Mutex::new(Some(failed_tx)));
+    let connect = move || {
+        let accepted_tx = accepted_tx.clone();
+        let failed_tx = failed_tx.clone();
+        async move {
+            let (pipe_side, app_side) = duplex(1 << 16);
+            accepted_tx.send(app_side).unwrap();
+            let (r, w) = tokio::io::split(pipe_side);
+            let writer = FailAfterHello {
+                inner: w,
+                seen_hello: false,
+                on_fail: failed_tx.lock().take(),
+            };
+            Ok((Box::new(r) as Reader, Box::new(writer) as Writer))
+        }
+    };
+    let task = tokio::spawn(async move { run(pipe_in, pipe_out, hello(), connect).await });
+    let (client_r, mut client_w) = tokio::io::split(client_end);
+    let mut client_lines = BufReader::new(client_r).lines();
+
+    // Send a single tool call and close stdin immediately after it, before the
+    // app end finishes closing its write half.
+    client_w
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"list_windows\"}}\n",
+        )
+        .await
+        .unwrap();
+    client_w.shutdown().await.unwrap();
+    drop(client_w);
+
+    let mut app = FakeApp::accept(&mut accepted_rx).await;
+    app.hello().await;
+    tokio::time::timeout(Duration::from_secs(2), failed_rx)
+        .await
+        .expect("write failed")
+        .unwrap();
+    // Simulate delayed EOF from the app side after `write_all` already failed
+    // and stdin already closed (`app` is now `None` inside `pipe::run`).
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(app);
+
+    let line = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+        .await
+        .expect("client gets failure reply")
+        .unwrap()
+        .expect("reply line present");
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 9);
+    assert_eq!(reply["result"]["isError"], true);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("pipe finishes cleanly")
+        .unwrap()
+        .unwrap();
 }
