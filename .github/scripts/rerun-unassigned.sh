@@ -26,8 +26,8 @@ unassigned='was not acquired by Runner'
 # failed jobs reruns it too.
 summary='CI passed'
 
-IFS=$'\t' read -r latest_attempt event head_sha head_branch workflow_id < <(
-  gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_sha, .head_branch, .workflow_id] | @tsv')
+IFS=$'\t' read -r latest_attempt event head_sha head_branch workflow_id workflow_name < <(
+  gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_sha, .head_branch, .workflow_id, .name] | @tsv')
 attempt="${ATTEMPT:-$latest_attempt}"
 jobs="$(gh api --paginate "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=100" \
   --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.id)\t\(.name)"')"
@@ -73,9 +73,23 @@ if [[ "$event" == pull_request ]]; then
     exit 0
   fi
 fi
-echo "Run $run attempt $attempt: $stuck job(s) never got a runner; rerunning them."
+# A Nightly reruns whole: --failed keeps its finished decide job, which
+# chose the commit when the run started, so a rerun could publish a commit
+# main has since moved past. Run again, decide reads main's head anew.
+rerun=(--failed)
+if [[ "$workflow_name" == Nightly ]]; then
+  # A dispatched Nightly is forced by default, which skips decide's check
+  # of main's head: rerun later, it could publish a commit main has moved
+  # past. Whoever dispatched it runs it again.
+  if [[ "$event" == workflow_dispatch ]]; then
+    echo "Run $run is a dispatched Nightly; not rerunning a build that may skip main's head check."
+    exit 0
+  fi
+  rerun=()
+fi
+echo "Run $run attempt $attempt: $stuck job(s) never got a runner; rerunning ${rerun[*]:-the whole run}."
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
   echo "(dry run)"
   exit 0
 fi
-gh run rerun "$run" --failed --repo "$repo"
+gh run rerun "$run" "${rerun[@]}" --repo "$repo"
