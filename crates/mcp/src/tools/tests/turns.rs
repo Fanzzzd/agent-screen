@@ -113,7 +113,7 @@ async fn a_failed_follow_up_screenshot_says_its_news_once() {
 async fn an_errors_text_line_and_fields_both_reach_the_agent_once() {
     // A failed launch writes the held window's entry into its text; its
     // fields carry another window's news. The agent hears both, once each.
-    const MIXED: &str = r#"{"code":"failed","message":"could not open the URL\nturns: [{\"w\":8,\"app\":\"Dia\",\"st\":\"held\",\"by\":\"other\",\"purpose\":\"checkout\",\"eta\":30}]","turns":[{"w":5,"app":"Field","st":"gone","ev":"left","why":"idle"}]}"#;
+    const MIXED: &str = r#"{"code":"failed","message":"could not open the URL\nturns: [{\"w\":8,\"app\":\"Dia\",\"st\":\"held\",\"peer\":\"other\",\"purpose\":\"checkout\",\"eta\":30}]","turns":[{"w":5,"app":"Field","st":"gone","ev":"left","why":"idle"}]}"#;
     let (control, _) = scripted(vec![("setDisposition", Err(MIXED))]);
     let Err(error) = tool(
         "set_disposition",
@@ -134,7 +134,7 @@ async fn an_errors_text_line_and_fields_both_reach_the_agent_once() {
 async fn one_windows_holder_from_the_text_and_news_from_the_fields_stay_together() {
     // The window left this session and another holds it: the text line
     // says who and why, the fields say it left. One entry keeps both.
-    const SAME: &str = r#"{"code":"failed","message":"could not open the URL\nturns: [{\"w\":5,\"app\":\"Field\",\"st\":\"held\",\"by\":\"other\",\"purpose\":\"checkout\",\"eta\":30}]","turns":[{"w":5,"app":"Field","st":"gone","ev":"left","why":"done"}]}"#;
+    const SAME: &str = r#"{"code":"failed","message":"could not open the URL\nturns: [{\"w\":5,\"app\":\"Field\",\"st\":\"held\",\"peer\":\"other\",\"purpose\":\"checkout\",\"eta\":30}]","turns":[{"w":5,"app":"Field","st":"gone","ev":"left","why":"done"}]}"#;
     let (control, _) = scripted(vec![("setDisposition", Err(SAME))]);
     let Err(error) = tool(
         "set_disposition",
@@ -150,4 +150,7 @@ async fn one_windows_holder_from_the_text_and_news_from_the_fields_stay_together
     assert_eq!(m.matches(r#""purpose":"checkout""#).count(), 1, "{m}");
     assert_eq!(m.matches(r#""eta":30"#).count(), 1, "{m}");
     assert_eq!(m.matches(r#""w":5"#).count(), 1, "{m}");
+    for kept in [r#""st":"held""#, r#""peer":"other""#, r#""why":"done""#] {
+        assert_eq!(m.matches(kept).count(), 1, "{kept} in {m}");
+    }
 }
