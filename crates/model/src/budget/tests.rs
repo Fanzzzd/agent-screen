@@ -4,7 +4,7 @@ const WINDOW: Duration = Duration::from_secs(600);
 
 #[test]
 fn made_limit_allows_up_to_the_limit() {
-    let start = Instant::now();
+    let start = crate::test_instant();
     let mut limit = MadeLimit::new(3, WINDOW);
     for i in 0..3 {
         let at = start + Duration::from_secs(i);
@@ -17,7 +17,7 @@ fn made_limit_allows_up_to_the_limit() {
 
 #[test]
 fn made_limit_frees_a_slot_once_the_oldest_leaves_the_window() {
-    let start = Instant::now();
+    let start = crate::test_instant();
     let mut limit = MadeLimit::new(2, WINDOW);
     limit.record(start);
     limit.record(start + Duration::from_secs(300));
@@ -36,7 +36,7 @@ fn made_limit_frees_a_slot_once_the_oldest_leaves_the_window() {
 
 #[test]
 fn made_limit_takes_an_override() {
-    let start = Instant::now();
+    let start = crate::test_instant();
     let mut limit = MadeLimit::new(1, WINDOW);
     limit.record(start);
     assert!(limit.allows(start, None).is_err());

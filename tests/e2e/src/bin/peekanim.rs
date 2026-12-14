@@ -50,7 +50,7 @@ fn main() -> ExitCode {
 /// log, `ms` later.
 fn drawn(log: &Path, from: u128, ms: u64) -> Vec<(u128, f64)> {
     sleep_ms(ms);
-    std::fs::read_to_string(log)
+    fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -66,7 +66,7 @@ fn drawn(log: &Path, from: u128, ms: u64) -> Vec<(u128, f64)> {
 /// frame from `from` on, from the test app's log.
 fn tile(log: &Path, kind: &str, id: u64, from: u128) -> Vec<f64> {
     let key = format!("peek {kind} {id} ");
-    std::fs::read_to_string(log)
+    fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
@@ -131,7 +131,7 @@ fn watch_window(pid: u32, id: u64, ms: u128) -> std::thread::JoinHandle<Vec<(u12
 }
 
 fn newest_display() -> Option<u64> {
-    let log = std::fs::read_to_string(
+    let log = fs_err::read_to_string(
         std::path::PathBuf::from(std::env::var("HOME").ok()?)
             .join("Library/Logs/Agent Screen/displays-e2e.log"),
     )
@@ -285,7 +285,7 @@ fn test(log: &Path) -> Result<()> {
         regrowth(&widths, 0.5).is_none(),
         format!("grew back {:?}: {shrank:?}", regrowth(&widths, 0.5)),
     );
-    let as_drawn = std::fs::read_to_string(log)
+    let as_drawn = fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .filter(|l| l.contains(&format!("peek leaving {id} as drawn")))

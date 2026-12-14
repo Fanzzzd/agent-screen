@@ -325,13 +325,13 @@ fn keep(waited: Duration, report: &str) {
     };
     let stamp = crate::lifecycle::stamp().replace([' ', ':'], "-");
     let file = folder.join(format!("hang {stamp}.txt"));
-    if let Err(error) = std::fs::write(
+    if let Err(error) = fs_err::write(
         &file,
         format!("main thread busy {} ms\n{report}", waited.as_millis()),
     ) {
         log::warn!("hang: writing {} failed: {error}", file.display());
     }
-    let mut old: Vec<_> = std::fs::read_dir(&folder)
+    let mut old: Vec<_> = fs_err::read_dir(&folder)
         .into_iter()
         .flatten()
         .flatten()
@@ -344,7 +344,7 @@ fn keep(waited: Duration, report: &str) {
     old.sort();
     while old.len() > SAMPLES_KEPT {
         let stale = old.remove(0);
-        if let Err(error) = std::fs::remove_file(&stale) {
+        if let Err(error) = fs_err::remove_file(&stale) {
             log::warn!("hang: removing {} failed: {error}", stale.display());
         }
     }

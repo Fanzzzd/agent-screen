@@ -50,4 +50,6 @@ disallowed-methods = [
     { path = "std::env::vars", reason = "crates/model holds pure OS-free domain rules; pass values as parameters (AGENTS.md)" },
     { path = "std::env::vars_os", reason = "crates/model holds pure OS-free domain rules; pass values as parameters (AGENTS.md)" },
     { path = "std::process::exit", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::time::Instant::now", reason = "crates/model holds pure deterministic domain rules; pass timestamps or clocks as parameters" },
+    { path = "std::time::SystemTime::now", reason = "crates/model holds pure deterministic domain rules; pass timestamps or clocks as parameters" },
 ]

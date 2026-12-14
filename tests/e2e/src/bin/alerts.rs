@@ -55,7 +55,7 @@ fn alert_window(pid: u32) -> Option<Alert> {
 fn follow_up() -> Result<Child> {
     let built = tool("followup")?;
     let named = out().join("FollowUpUI");
-    std::fs::copy(&built, &named)?;
+    fs_err::copy(&built, &named)?;
     Ok(command(&named).arg("20").spawn()?)
 }
 

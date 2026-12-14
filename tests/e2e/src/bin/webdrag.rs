@@ -487,7 +487,7 @@ fn center(tree: &str, label: &str) -> Result<(i64, i64)> {
 /// its tab strip and toolbar: the same splitter and HTML5 drop.
 fn chrome(control: &Control, key: &str, id: &Value) -> Result<()> {
     let profile = out().join("webdrag-chrome");
-    std::fs::remove_dir_all(&profile).ok();
+    fs_err::remove_dir_all(&profile).ok();
     let page = format!("file://{}", fixture("web/drag.html").display());
     let launched = watched("Google Chrome", || {
         control.call(

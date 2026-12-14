@@ -406,7 +406,7 @@ enum LockError {
 /// process opens the database, or makes its `-wal` and `-shm` again,
 /// while another sets it aside.
 fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use fs_err::os::unix::fs::OpenOptionsExt;
     let mut name = path.file_name().ok_or(LockError::Open)?.to_os_string();
     name.push(".recover.lock");
     if let Some(dir) = path.parent()
@@ -414,14 +414,15 @@ fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
     {
         log::warn!("store: make {} private: {error}", dir.display());
     }
-    let file = std::fs::OpenOptions::new()
+    let file = fs_err::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .open(path.with_file_name(name))
-        .map_err(|_| LockError::Open)?;
+        .map_err(|_| LockError::Open)?
+        .into_file();
     let deadline = Instant::now() + RECOVER_WAIT;
     loop {
         let tried = match lock {
@@ -543,8 +544,8 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
 /// The database file, made only the user can read it before SQLite opens
 /// it. SQLite gives its `-wal` and `-shm` the same mode.
 fn create_private(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    match std::fs::OpenOptions::new()
+    use fs_err::os::unix::fs::OpenOptionsExt;
+    match fs_err::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -560,14 +561,14 @@ fn create_private(path: &Path) -> std::io::Result<()> {
 /// a copy left readable, made the user's alone. Folders are left alone.
 fn tighten(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = fs_err::metadata(path) else {
         return;
     };
     let group_and_other = meta.permissions().mode() & 0o077;
     if !meta.is_file() || group_and_other == 0 {
         return;
     }
-    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+    if let Err(error) = fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
         log::warn!("store: make {} private: {error}", path.display());
     }
 }
@@ -579,7 +580,7 @@ pub(super) fn set_aside_exists(path: &Path) -> bool {
         return false;
     };
     let prefix = format!("{name}.corrupt-");
-    std::fs::read_dir(dir)
+    fs_err::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()

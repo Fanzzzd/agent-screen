@@ -513,5 +513,5 @@ pub(crate) fn close(target: WindowTarget) -> Result<(), MoveError> {
 pub(crate) fn document_path(window: &AXUIElement) -> Option<std::path::PathBuf> {
     string_attribute(window, "AXDocument")
         .and_then(|url| file_url_path(&url))
-        .and_then(|p| std::fs::canonicalize(p).ok())
+        .and_then(|p| fs_err::canonicalize(p).ok())
 }

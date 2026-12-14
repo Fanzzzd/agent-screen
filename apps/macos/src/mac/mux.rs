@@ -150,7 +150,7 @@ fn compose(
 }
 
 fn remove_output(out: &Path) {
-    if let Err(error) = std::fs::remove_file(out)
+    if let Err(error) = fs_err::remove_file(out)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!("mux: removing {} failed: {error}", out.display());

@@ -596,7 +596,7 @@ impl Beginning<'_> {
         // file, whenever it comes, and never one the user opens meanwhile.
         let document = target
             .filter(|t| was_running && t.starts_with('/'))
-            .and_then(|t| std::fs::canonicalize(t).ok());
+            .and_then(|t| fs_err::canonicalize(t).ok());
         let first = (!was_running || !is_url)
             .then(|| target.map(String::from))
             .flatten();

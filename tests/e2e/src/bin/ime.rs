@@ -53,8 +53,8 @@ fn test(field: &Path) -> Result<()> {
     let control = Control::connect()?;
     let key = "ime";
     let saved = out().join("field.txt");
-    std::fs::remove_file(&saved).ok();
-    let read = || std::fs::read_to_string(&saved).unwrap_or_default();
+    fs_err::remove_file(&saved).ok();
+    let read = || fs_err::read_to_string(&saved).unwrap_or_default();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": key, "title": "IME", "width": 1280, "height": 800 }),

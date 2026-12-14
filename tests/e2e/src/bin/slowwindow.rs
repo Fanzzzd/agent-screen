@@ -52,7 +52,7 @@ fn main() -> ExitCode {
             )?;
             let id = made["displayId"].clone();
             let log = out().join("slowwindow.log");
-            std::fs::remove_file(&log).ok();
+            fs_err::remove_file(&log).ok();
             let mut pid = None;
             let result = test(&control, &id, &electron, &log, &mut pid);
             // Only the instance this script started.
@@ -118,7 +118,7 @@ fn test(
         .as_ref()
         .ok()
         .and_then(|v| v["window"]["windowId"].as_u64());
-    let pressed = std::fs::read_to_string(log)
+    let pressed = fs_err::read_to_string(log)
         .unwrap_or_default()
         .contains(&format!("new window {pid}"));
     check(

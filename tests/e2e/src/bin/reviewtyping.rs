@@ -51,10 +51,10 @@ fn main() -> ExitCode {
 fn test(field: &std::path::Path) -> Result<()> {
     kill_ours(our_binary("Field"));
     let saved = out().join("reviewtyping-field.txt");
-    std::fs::remove_file(&saved).ok();
+    fs_err::remove_file(&saved).ok();
     // Field writes its text, first on its line, ten times a second.
     let text = || {
-        std::fs::read_to_string(&saved)
+        fs_err::read_to_string(&saved)
             .unwrap_or_default()
             .split('\t')
             .next()

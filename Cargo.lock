@@ -160,6 +160,7 @@ name = "agent-screen-colorsync"
 version = "0.0.0"
 dependencies = [
  "core-foundation 0.10.1",
+ "fs-err",
  "libc",
  "plist",
  "serde_json",
@@ -226,6 +227,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "dirs",
+ "fs-err",
  "libc",
  "md-5",
  "parking_lot",

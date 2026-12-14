@@ -324,7 +324,7 @@ fn a_front_hold_counts_the_actions_on_its_app_and_stops_new_ones_as_it_ends() {
     // Scripts see the waiting line at once.
     assert_eq!(input.waiting_line(1), None);
     input.set_line_ms_for_tests(1);
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    gate::advance_ms(5);
     assert_eq!(input.waiting_line(1).as_deref(), Some("Dia"));
     input.set_line_ms_for_tests(0);
     assert_eq!(input.waiting_line(1), None);

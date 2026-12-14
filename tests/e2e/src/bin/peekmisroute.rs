@@ -74,7 +74,7 @@ fn test() -> Result<()> {
         instance().unwrap_or_default()
     ));
     // Only lines from this run count: display ids come back across runs.
-    let logged_before = std::fs::read_to_string(&log).unwrap_or_default().len();
+    let logged_before = fs_err::read_to_string(&log).unwrap_or_default().len();
     let switched = sh_lenient(tool("mode")?, &[&id.to_string(), "800", "600"]);
     e2e_println!("  switched to 800×600: {}", switched.trim());
     // The stream may misroute once per change: the switch and the switch
@@ -99,7 +99,7 @@ fn test() -> Result<()> {
         fine,
         now.to_string(),
     );
-    let noted = std::fs::read_to_string(&log)
+    let noted = fs_err::read_to_string(&log)
         .unwrap_or_default()
         .get(logged_before..)
         .unwrap_or_default()

@@ -34,8 +34,8 @@ fn main() -> ExitCode {
     }
     run(|| {
         let dir = out().join("onboarding");
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir)?;
+        fs_err::remove_dir_all(&dir).ok();
+        fs_err::create_dir_all(&dir)?;
         // A test app started earlier has another environment.
         stop_test_app();
         let (tccutil, open) = stand_ins(&dir)?;
@@ -116,14 +116,14 @@ fn test(dir: &Path) -> Result<()> {
 /// is gone, and Zed whose settings can't be read.
 fn agents_home(dir: &Path) -> Result<PathBuf> {
     let home = dir.join("home");
-    std::fs::create_dir_all(home.join(".cursor"))?;
-    std::fs::create_dir_all(home.join(".codex"))?;
-    std::fs::write(
+    fs_err::create_dir_all(home.join(".cursor"))?;
+    fs_err::create_dir_all(home.join(".codex"))?;
+    fs_err::write(
         home.join(".codex/config.toml"),
         "[mcp_servers.agent-screen-dev]\ncommand = \"/Volumes/Old/Agent Screen Dev.app/Contents/MacOS/AgentScreen\"\nargs = [\"mcp\"]\n",
     )?;
-    std::fs::create_dir_all(home.join(".config/zed"))?;
-    std::fs::write(home.join(".config/zed/settings.json"), "{ \"theme\": ")?;
+    fs_err::create_dir_all(home.join(".config/zed"))?;
+    fs_err::write(home.join(".config/zed/settings.json"), "{ \"theme\": ")?;
     Ok(home)
 }
 
@@ -133,7 +133,7 @@ fn agents_home(dir: &Path) -> Result<PathBuf> {
 fn agents(control: &Control, dir: &Path, shot: &dyn Fn(&str)) -> Result<()> {
     let home = dir.join("home");
     let exe = agent_screen_tests::binary_of(&debug_app());
-    let read = |p: &str| std::fs::read_to_string(home.join(p)).unwrap_or_default();
+    let read = |p: &str| fs_err::read_to_string(home.join(p)).unwrap_or_default();
     let wait_for = |what: &dyn Fn() -> bool| {
         for _ in 0..40 {
             if what() {
@@ -216,15 +216,15 @@ fn stand_ins(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         // Single-quoted for sh: a quote in the checkout's path closes the
         // quote, adds an escaped one and reopens it.
         let quoted = log.display().to_string().replace('\'', "'\\''");
-        std::fs::write(&script, format!("#!/bin/sh\necho \"$*\" >> '{quoted}'\n"))?;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        fs_err::write(&script, format!("#!/bin/sh\necho \"$*\" >> '{quoted}'\n"))?;
+        fs_err::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         made.push(script);
     }
     Ok((made[0].clone(), made[1].clone()))
 }
 
 fn log_of(dir: &Path, name: &str) -> String {
-    std::fs::read_to_string(dir.join(format!("{name}.log"))).unwrap_or_default()
+    fs_err::read_to_string(dir.join(format!("{name}.log"))).unwrap_or_default()
 }
 
 /// Wait up to 30 s for the open stand-in's line: the helper's last step.
@@ -302,8 +302,8 @@ fn reset_helper(control: &Control, dir: &Path) -> Result<()> {
             .write_all(input.as_bytes())?;
         Ok(child.wait_with_output()?)
     };
-    std::fs::write(dir.join("tccutil.log"), "")?;
-    std::fs::write(dir.join("open.log"), "")?;
+    fs_err::write(dir.join("tccutil.log"), "")?;
+    fs_err::write(dir.join("open.log"), "")?;
     let declined = run_cli(&["permissions", "reset"], "n\n")?;
     let said = String::from_utf8_lossy(&declined.stdout).to_string();
     check(
@@ -371,7 +371,7 @@ fn reset_helper(control: &Control, dir: &Path) -> Result<()> {
 /// The copy Move to Applications makes, into `dir/Applications`.
 fn move_app(control: &Control, dir: &Path) -> Result<()> {
     let source = dir.join("Download/Agent Screen.app");
-    std::fs::create_dir_all(source.parent().expect("the path has a parent directory"))?;
+    fs_err::create_dir_all(source.parent().expect("the path has a parent directory"))?;
     sh_lenient("/usr/bin/ditto", &[path(&debug_app()), path(&source)]);
     sh_lenient(
         "/usr/bin/xattr",
@@ -383,7 +383,7 @@ fn move_app(control: &Control, dir: &Path) -> Result<()> {
         ],
     );
     let to = dir.join("Applications");
-    std::fs::create_dir_all(&to)?;
+    fs_err::create_dir_all(&to)?;
     let dest = to.join("Agent Screen.app");
     let moved = |replace: bool| -> Result<agent_screen_tests::Value> {
         control.call(
@@ -431,7 +431,7 @@ fn move_app(control: &Control, dir: &Path) -> Result<()> {
         source.join("Contents/Info.plist").is_file(),
         "",
     );
-    let hidden: Vec<PathBuf> = std::fs::read_dir(&to)?
+    let hidden: Vec<PathBuf> = fs_err::read_dir(&to)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.file_name()
@@ -446,7 +446,7 @@ fn move_app(control: &Control, dir: &Path) -> Result<()> {
 
     // A copy there already: asked first, then replaced.
     let marker = dest.join("Contents/old-copy");
-    std::fs::write(&marker, "old")?;
+    fs_err::write(&marker, "old")?;
     let again = moved(false)?;
     check(
         "an Agent Screen already there is not replaced unasked",

@@ -111,7 +111,7 @@ fn measure(count: usize, seconds: u64, electron: Option<&std::path::Path>) -> Re
             )?
         } else {
             let profile = out().join(format!("load-{n}-profile"));
-            std::fs::remove_dir_all(&profile).ok();
+            fs_err::remove_dir_all(&profile).ok();
             control.call(
                 "launchApp",
                 json!({ "sessionKey": key, "displayId": id, "app": "Google Chrome", "arguments": [

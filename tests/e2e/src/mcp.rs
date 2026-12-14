@@ -184,7 +184,7 @@ impl Call<'_> {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(item.data.as_deref().unwrap_or(""))
                     .unwrap_or_default();
-                std::fs::write(&file, bytes)?;
+                fs_err::write(&file, bytes)?;
                 crate::e2e_println!("  {name}: image → {file}");
             } else {
                 crate::e2e_println!("  {name}{error}: {}", item.text.as_deref().unwrap_or(""));

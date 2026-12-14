@@ -66,7 +66,7 @@ fn test() -> Result<()> {
     let control = Control::connect()?;
     let profile = profile();
     let extensions = out().join("cursor-extensions");
-    std::fs::remove_dir_all(&profile).ok();
+    fs_err::remove_dir_all(&profile).ok();
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Cursor", "width": 1440, "height": 900 }),
@@ -116,11 +116,11 @@ fn test() -> Result<()> {
     choose("Terminal", "New Terminal")?;
     sleep_ms(3000);
     let before = tree()?;
-    std::fs::write(out().join("cursormenu-terminal.txt"), &before)?;
+    fs_err::write(out().join("cursormenu-terminal.txt"), &before)?;
     let note = choose("Edit", "Find")?;
     sleep_ms(1500);
     let after = tree()?;
-    std::fs::write(out().join("cursormenu-find.txt"), &after)?;
+    fs_err::write(out().join("cursormenu-find.txt"), &after)?;
     // Find boxes that came with the press, by height: the editor's is in
     // the top half of the window, the terminal panel's in the bottom.
     let field = Regex::new(r#"textfield "Find"[^\n]* at \((\d+),(\d+)\)"#)?;

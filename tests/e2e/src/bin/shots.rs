@@ -97,7 +97,7 @@ fn main() -> ExitCode {
     };
     // The e2e instance keeps its wallpaper choice; put back what was there.
     let choice = support().join("desktop-picture-e2e.txt");
-    let saved = std::fs::read(&choice).ok();
+    let saved = fs_err::read(&choice).ok();
     let mut made = None;
     let code = run(|| {
         clean(&args.out)?;
@@ -109,10 +109,10 @@ fn main() -> ExitCode {
     });
     match saved {
         Some(bytes) => {
-            std::fs::write(&choice, bytes).ok();
+            fs_err::write(&choice, bytes).ok();
         }
         None => {
-            std::fs::remove_file(&choice).ok();
+            fs_err::remove_file(&choice).ok();
         }
     }
     // The manifest says the folder is whole: only once every check passed,
@@ -146,7 +146,7 @@ fn main() -> ExitCode {
 /// (`visual::is_catalog_file`) and the manifest. Anything else there
 /// stays, shot-shaped PNGs outside the catalog included.
 fn clean(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
+    fs_err::create_dir_all(dir)?;
     let listed: Vec<String> = Manifest::read(dir)
         .map(|m| m.files.into_keys().collect())
         .unwrap_or_default();
@@ -157,7 +157,7 @@ fn clean(dir: &Path) -> Result<()> {
     gone.extend(listed.into_iter().filter(|f| visual::is_catalog_file(f)));
     gone.push("manifest.json".into());
     for name in gone {
-        match std::fs::remove_file(dir.join(&name)) {
+        match fs_err::remove_file(dir.join(&name)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("remove {name}")),
@@ -231,7 +231,7 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
                     };
                     let data = base64::engine::general_purpose::STANDARD
                         .decode(snapshot["data"].as_str().unwrap_or_default())?;
-                    std::fs::write(dir.join(&name), &data)?;
+                    fs_err::write(dir.join(&name), &data)?;
                     let (width, height) = (
                         u32::try_from(snapshot["width"].as_u64().unwrap_or(0))?,
                         u32::try_from(snapshot["height"].as_u64().unwrap_or(0))?,
@@ -318,7 +318,7 @@ fn check_variants_differ(
 
 fn build_manifest(mut files: BTreeMap<String, Entry>, dir: &Path) -> Result<Manifest> {
     for (name, entry) in &mut files {
-        entry.sha256 = visual::sha256_hex(&std::fs::read(dir.join(name))?);
+        entry.sha256 = visual::sha256_hex(&fs_err::read(dir.join(name))?);
     }
     let manifest = Manifest {
         sha: sh(

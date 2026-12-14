@@ -18,13 +18,17 @@ mod gate {
     thread_local! {
         static MODE: Cell<Mode> = const { Cell::new(Mode::Ask) };
         static PROTECTED: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+        static MONO_MS: Cell<u64> = const { Cell::new(0) };
+        static WALL_MS: Cell<u64> = const { Cell::new(1_700_000_000_000) };
     }
 
-    /// Ask with no Protected App until a test says otherwise; every test
-    /// runs on its own thread, so the defaults hold for the rest.
+    /// Ask with no Protected App and deterministic thread-local clocks until a
+    /// test says otherwise; every test runs on its own thread.
     pub(super) const THREAD: Gate = Gate {
         mode: || MODE.with(Cell::get),
         protected: |pid| PROTECTED.with(|p| p.borrow().contains(&pid)),
+        mono_ms: || MONO_MS.with(Cell::get),
+        wall_ms: || WALL_MS.with(Cell::get),
     };
 
     pub(super) fn set_mode(mode: Mode) {
@@ -33,6 +37,15 @@ mod gate {
 
     pub(super) fn protect(pids: &[i32]) {
         PROTECTED.with(|p| *p.borrow_mut() = pids.to_vec());
+    }
+
+    pub(super) fn wall_ms() -> u64 {
+        WALL_MS.with(Cell::get)
+    }
+
+    pub(super) fn advance_ms(delta: u64) {
+        MONO_MS.with(|m| m.set(m.get().saturating_add(delta)));
+        WALL_MS.with(|w| w.set(w.get().saturating_add(delta)));
     }
 }
 

@@ -120,10 +120,10 @@ impl Fixture {
         env: &[(&str, &str)],
     ) -> Result<Self> {
         let dir = std::env::temp_dir().join(format!("handoverpopups-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        fs_err::create_dir_all(&dir)?;
         let log = dir.join(format!("{id}.log"));
         let state = dir.join(format!("{id}.json"));
-        std::fs::remove_file(&log).ok();
+        fs_err::remove_file(&log).ok();
         let mut environment = serde_json::Map::new();
         environment.insert("POPUPS_LOG".into(), json!(log));
         environment.insert("POPUPS_STATE".into(), json!(state));
@@ -163,14 +163,14 @@ impl Fixture {
     }
 
     fn state(&self) -> Value {
-        std::fs::read_to_string(&self.state)
+        fs_err::read_to_string(&self.state)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        fs_err::read_to_string(&self.log).unwrap_or_default()
     }
 
     /// A point in the screenshot: `(dx, dy)` into the frame the fixture's
@@ -788,7 +788,7 @@ fn search_steps(
 }
 
 fn tail(file: &Path, lines: usize) -> String {
-    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let text = fs_err::read_to_string(file).unwrap_or_default();
     let all: Vec<&str> = text.lines().collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }

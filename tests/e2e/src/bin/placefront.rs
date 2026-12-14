@@ -393,7 +393,7 @@ struct Late {
 /// The run is the case this script is for: main-thread code alone would
 /// have left the child on the user's screen.
 fn late_for_the_3_s(id: u64, child_id: u64, late: &Late) {
-    let log = String::from_utf8_lossy(&std::fs::read(app_log()).unwrap_or_default()).to_string();
+    let log = String::from_utf8_lossy(&fs_err::read(app_log()).unwrap_or_default()).to_string();
     let with_child: Vec<Look> = looks(&log, id)
         .into_iter()
         .filter(|l| l.new.contains(&child_id))

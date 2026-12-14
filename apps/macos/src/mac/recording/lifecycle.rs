@@ -8,6 +8,7 @@ use super::state::Finishing;
 use super::{Done, LONGEST, PartialFiles, RECORDINGS, StartTicket, folder};
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback::{self, Size};
+use fs_err::os::unix::fs::OpenOptionsExt as _;
 use parking_lot::{Condvar, Mutex};
 use screencapturekit::prelude::*;
 use screencapturekit::recording_output::{
@@ -16,7 +17,6 @@ use screencapturekit::recording_output::{
 };
 use serde_json::{Value, json};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -54,8 +54,7 @@ pub(crate) fn start_reserved(
         return Err("recording needs macOS 15 or later".into());
     }
     let folder = folder();
-    std::fs::create_dir_all(&folder)
-        .map_err(|e| format!("can't make {}: {e}", folder.display()))?;
+    fs_err::create_dir_all(&folder).map_err(|e| format!("can't make {}: {e}", folder.display()))?;
     let (video, sound_file, timeline) = file_names(&folder, label, id)?;
 
     let bounds = crate::mac::cg::display_bounds(id);
@@ -248,12 +247,13 @@ fn open_timeline(
     pixels: (u32, u32),
     codec: &str,
 ) -> Result<(BufWriter<std::fs::File>, PartialFiles), String> {
-    let file = std::fs::OpenOptions::new()
+    let file = fs_err::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(timeline)
-        .map_err(|e| format!("can't write {}: {e}", timeline.display()))?;
+        .map_err(|e| format!("can't write {}: {e}", timeline.display()))?
+        .into_file();
     // Armed right after `create_new` (and before `writer` so drop closes the fd
     // before removing the file) so a write or flush failure never leaves an
     // incomplete timeline behind.

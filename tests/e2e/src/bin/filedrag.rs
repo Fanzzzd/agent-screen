@@ -96,9 +96,9 @@ fn count(title: &str, key: &str) -> i64 {
 #[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     let dir = std::env::temp_dir().join("agent-screen-filedrag");
-    std::fs::create_dir_all(&dir)?;
+    fs_err::create_dir_all(&dir)?;
     let file = dir.join(FILE);
-    std::fs::write(&file, "dropped by filedrag\n")?;
+    fs_err::write(&file, "dropped by filedrag\n")?;
     let (source_app, drop_app) = file_drag_apps()?;
     // A system drag session shows a transparent window of the source app
     // over every screen at the dragging level, 500, while it runs. One run

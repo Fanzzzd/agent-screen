@@ -67,7 +67,7 @@ fn edge_in_shot(control: &Control, id: &Value, y: i64, name: &str) -> Result<i64
     let data = base64::engine::general_purpose::STANDARD
         .decode(shot["data"].as_str().context("image")?)?;
     let path = out().join(format!("{name}.png"));
-    std::fs::write(&path, data)?;
+    fs_err::write(&path, data)?;
     let span = probe(&[
         "span",
         path.to_str().expect("e2e paths are valid UTF-8"),
@@ -338,7 +338,7 @@ fn red_in_shot(control: &Control, id: &Value, y: i64) -> Result<bool> {
     let data = base64::engine::general_purpose::STANDARD
         .decode(shot["data"].as_str().context("image")?)?;
     let path = out().join("electron-later.png");
-    std::fs::write(&path, data)?;
+    fs_err::write(&path, data)?;
     let span = probe(&[
         "span",
         path.to_str().expect("e2e paths are valid UTF-8"),

@@ -121,10 +121,10 @@ fn import_legacy(conn: &Connection, legacy: &[Legacy], import: Import) -> rusqli
         if file.grants && import == Import::NoGrants {
             continue;
         }
-        let Some(text) = std::fs::read_to_string(&file.path).ok() else {
+        let Some(text) = fs_err::read_to_string(&file.path).ok() else {
             continue;
         };
-        let at = std::fs::metadata(&file.path)
+        let at = fs_err::metadata(&file.path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())

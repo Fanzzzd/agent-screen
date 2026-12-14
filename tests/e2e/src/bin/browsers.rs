@@ -114,8 +114,8 @@ fn main() -> ExitCode {
     run(|| {
         let server = Server::start()?;
         let dir = std::env::temp_dir().join(format!("agent-screen-browsers-{}", now_ms()));
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
+        fs_err::create_dir_all(&dir)?;
+        fs_err::write(
             dir.join("select.html"),
             r#"<!doctype html><title>picked none</title>
 <style>body{margin:40px}select{font-size:24px;width:400px}</style>

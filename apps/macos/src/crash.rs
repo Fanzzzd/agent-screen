@@ -26,14 +26,14 @@ fn marker_path() -> PathBuf {
 }
 
 fn read(path: &PathBuf) -> Option<serde_json::Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    serde_json::from_str(&fs_err::read_to_string(path).ok()?).ok()
 }
 
 fn write(path: &PathBuf, value: &serde_json::Value) {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).ok();
+        fs_err::create_dir_all(dir).ok();
     }
-    if let Err(error) = std::fs::write(path, value.to_string()) {
+    if let Err(error) = fs_err::write(path, value.to_string()) {
         log::warn!("crash: {}: {error}", path.display());
     }
 }
@@ -68,9 +68,9 @@ pub(crate) fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str)
     );
     let path = record_path();
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).ok();
+        fs_err::create_dir_all(dir).ok();
     }
-    std::fs::write(path, record.to_json().to_string()).ok();
+    fs_err::write(path, record.to_json().to_string()).ok();
 }
 
 /// A panic off the main thread the app lived through: it didn't quit, so
@@ -79,7 +79,7 @@ pub(crate) fn lived_on() {
     match PENDING.lock().as_ref() {
         Some(earlier) => write(&record_path(), &earlier.to_json()),
         None => {
-            std::fs::remove_file(record_path()).ok();
+            fs_err::remove_file(record_path()).ok();
         }
     }
 }
@@ -283,7 +283,7 @@ pub(crate) fn at_launch() {
     );
     if launch.drop_record {
         log::info!("crash: the card showed the last crash at an earlier launch; dropped");
-        std::fs::remove_file(record_path()).ok();
+        fs_err::remove_file(record_path()).ok();
     }
     if let Some(record) = &launch.show {
         log::info!(
@@ -325,7 +325,7 @@ pub(crate) fn mark_shown() {
 /// Report… or Dismiss: the record goes.
 pub(crate) fn resolve() {
     PENDING.lock().take();
-    std::fs::remove_file(record_path()).ok();
+    fs_err::remove_file(record_path()).ok();
 }
 
 /// A clean quit: the next launch finds no marker. Another launch's marker
@@ -336,7 +336,7 @@ pub(crate) fn clean_quit() {
         .and_then(|v| Marker::from_json(&v))
         .is_some_and(|m| m.pid == std::process::id());
     if own {
-        std::fs::remove_file(path).ok();
+        fs_err::remove_file(path).ok();
     }
 }
 

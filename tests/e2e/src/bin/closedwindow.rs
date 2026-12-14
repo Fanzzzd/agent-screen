@@ -182,7 +182,7 @@ fn start_field() -> Result<(u64, PathBuf)> {
     let marker = format!("--closedwindow-{}", std::process::id());
     let out_file = out().join("closedwindow.txt");
     let state = out_file.with_extension("txt.away");
-    std::fs::remove_file(&state).ok();
+    fs_err::remove_file(&state).ok();
     let pid = open_field_bg(
         &[
             "FIELD_AWAY=close".into(),

@@ -21,7 +21,7 @@ fn path() -> PathBuf {
 
 /// The setting in the file, Auto on the right without one.
 pub(crate) fn load() -> ParkSetting {
-    ParkSetting::parse(std::fs::read_to_string(path()).ok().as_deref())
+    ParkSetting::parse(fs_err::read_to_string(path()).ok().as_deref())
 }
 
 /// Whether the file exists: Auto writes it the first time it finds a peer
@@ -36,13 +36,13 @@ pub(crate) fn saved() -> bool {
 pub(crate) fn save(setting: ParkSetting) {
     let path = path();
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).ok();
+        fs_err::create_dir_all(dir).ok();
     }
     let temp = path.with_extension(format!("json.{}", std::process::id()));
     let written =
-        std::fs::write(&temp, setting.to_json()).and_then(|()| std::fs::rename(&temp, &path));
+        fs_err::write(&temp, setting.to_json()).and_then(|()| fs_err::rename(&temp, &path));
     if let Err(error) = written {
-        std::fs::remove_file(&temp).ok();
+        fs_err::remove_file(&temp).ok();
         log::warn!("park side: {}: {error}", path.display());
     }
 }

@@ -74,7 +74,7 @@ fn a_sealed_record_round_trips_and_a_new_handle_reads_it() {
         Sealed::Good(Grant("auto".into()))
     );
     assert!(again.dump().scopes[0].rows.iter().any(|r| r.sealed));
-    let mode = std::fs::metadata(sealer.path())
+    let mode = fs_err::metadata(sealer.path())
         .unwrap()
         .permissions()
         .mode();
@@ -201,7 +201,7 @@ fn without_a_key_nothing_is_sealed_or_checked() {
     assert!(store.put_sealed(&Grant("ask".into()), &sealer));
     // A key folder that is a file: the key can't be read or made.
     let blocked = dir.join("blocked");
-    std::fs::write(&blocked, b"").unwrap();
+    fs_err::write(&blocked, b"").unwrap();
     let keyless = FileSealer::open(&blocked, Some("t"));
     assert_eq!(
         store.get_sealed::<Grant>(&keyless),
@@ -224,7 +224,7 @@ fn a_lost_key_forges_every_seal_and_instances_never_share_seals() {
     let other_sealer = FileSealer::open(&dir, Some("u"));
     assert!(other.put_sealed(&Grant("auto".into()), &other_sealer));
     assert_ne!(sealer.path(), other_sealer.path());
-    std::fs::remove_file(sealer.path()).unwrap();
+    fs_err::remove_file(sealer.path()).unwrap();
     assert_eq!(
         store.get_sealed::<Grant>(&sealer),
         rejected(Check::Forged, &value)
@@ -345,7 +345,7 @@ fn retiring_a_sealed_record_removes_it_and_voids_every_copy() {
     // Without a key the row still goes, and the answer says it failed.
     assert!(store.put_sealed(&Grant("three".into()), &sealer));
     let blocked = dir.join("blocked");
-    std::fs::write(&blocked, b"").unwrap();
+    fs_err::write(&blocked, b"").unwrap();
     let keyless = FileSealer::open(&blocked, Some("t"));
     assert!(!store.retire_sealed::<Grant>(&keyless));
     assert_eq!(grant_row(&dir), None);

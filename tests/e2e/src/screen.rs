@@ -105,7 +105,7 @@ pub(crate) fn start_sighting() {
     let mark = root().to_string_lossy().into_owned() + "/";
     // The watcher compares real executable paths: a `target` that is a
     // symlink, as in a worktree sharing another's build, would hide neither.
-    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let real = |p: PathBuf| fs_err::canonicalize(&p).unwrap_or(p);
     let overlay = real(out().join("overlay")).to_string_lossy().into_owned();
     let app = real(debug_app()).to_string_lossy().into_owned() + "/";
     let started = tool("sighting").and_then(|watcher| {
@@ -172,7 +172,7 @@ pub(crate) fn finish_sighting() -> bool {
         return true;
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    std::fs::write(
+    fs_err::write(
         out().join(format!("sightings-{}.jsonl", script_name())),
         text.as_bytes(),
     )
@@ -253,7 +253,7 @@ pub fn capture_window(name: &str, id: u64) -> Result<PathBuf> {
 
 pub fn digest(file: &Path) -> String {
     use std::fmt::Write as _;
-    let bytes = std::fs::read(file).unwrap_or_default();
+    let bytes = fs_err::read(file).unwrap_or_default();
     let digest = Md5::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {

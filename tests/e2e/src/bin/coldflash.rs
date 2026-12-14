@@ -46,7 +46,7 @@ fn test() -> Result<()> {
     let runs = env_usize("RUNS", 20);
     let mut placed = 0;
     for run in 1..=runs {
-        std::fs::remove_dir_all(profile()).ok();
+        fs_err::remove_dir_all(profile()).ok();
         let launched = control.call(
             "launchApp",
             json!({ "sessionKey": KEY, "displayId": id, "app": "Google Chrome", "arguments": [

@@ -161,3 +161,13 @@ pub mod phone;
 pub mod phone_tree;
 pub mod pointer_geometry;
 pub mod web_preview;
+
+/// Arbitrary monotonic epoch for unit tests of pure time-window logic.
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Instant has no public constructor; tests create a single arbitrary epoch"
+)]
+pub(crate) fn test_instant() -> std::time::Instant {
+    std::time::Instant::now()
+}

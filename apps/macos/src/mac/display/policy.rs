@@ -80,7 +80,7 @@ impl PolicySystem for MacPolicy {
 
     fn save(&mut self, hold: &PolicyHold) -> bool {
         if hold.is_empty() {
-            return match std::fs::remove_file(&self.path) {
+            return match fs_err::remove_file(&self.path) {
                 Ok(()) => true,
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             };
@@ -88,8 +88,8 @@ impl PolicySystem for MacPolicy {
         let temp = self
             .path
             .with_extension(format!("json.{}", std::process::id()));
-        let written = std::fs::write(&temp, hold.to_json().to_string())
-            .and_then(|()| std::fs::rename(&temp, &self.path));
+        let written = fs_err::write(&temp, hold.to_json().to_string())
+            .and_then(|()| fs_err::rename(&temp, &self.path));
         if let Err(e) = &written {
             log::warn!("couldn't write {}: {e}", self.path.display());
         }
@@ -141,11 +141,11 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
     use std::os::fd::AsRawFd;
     let path = connect_policy_path();
     if let Some(dir) = path.parent()
-        && let Err(error) = std::fs::create_dir_all(dir)
+        && let Err(error) = fs_err::create_dir_all(dir)
     {
         log::warn!("connect policy: creating {}: {error}", dir.display());
     }
-    let lock = std::fs::OpenOptions::new()
+    let lock = fs_err::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
@@ -161,7 +161,7 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
         log::warn!("couldn't lock {}", path.with_extension("lock").display());
         return None;
     }
-    let mut hold = std::fs::read(&path)
+    let mut hold = fs_err::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .and_then(|v| PolicyHold::from_json(&v))

@@ -205,7 +205,7 @@ fn red_rim(control: &Control, id: &Value) -> Result<(usize, usize)> {
     let data = base64::engine::general_purpose::STANDARD
         .decode(shot["data"].as_str().context("image data")?)?;
     let path = out().join("glow-agent-display.png");
-    std::fs::write(&path, data)?;
+    fs_err::write(&path, data)?;
     let size = probe(&[
         "imagesize",
         path.to_str().expect("e2e paths are valid UTF-8"),
@@ -379,7 +379,7 @@ fn test(control: &Control, id: &Value, pid: u32) -> Result<()> {
 /// glow, reaches the script's own window there.
 fn click_through(control: &Control, id: &Value) -> Result<()> {
     let counts = out().join("glow-hidclick.txt");
-    std::fs::remove_file(&counts).ok();
+    fs_err::remove_file(&counts).ok();
     let app = hidclick_app()?;
     allow_on_your_screen(
         "HIDClick",
@@ -423,7 +423,7 @@ fn click_through(control: &Control, id: &Value) -> Result<()> {
     let y = strip.y + strip.height / 2.0;
     hid(&["click", "4", &y.to_string()])?;
     sleep_ms(400);
-    let seen = std::fs::read_to_string(&counts).unwrap_or_default();
+    let seen = fs_err::read_to_string(&counts).unwrap_or_default();
     kill_ours(our_binary("HIDClick"));
     show(control, id, "glow-off")?;
     let at: Vec<&str> = pointer.split_whitespace().collect();

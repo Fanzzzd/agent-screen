@@ -94,7 +94,7 @@ fn test(electron: &std::path::Path) -> Result<()> {
     sleep_ms(300);
     let full = client.tool("get_window_state", at(json!({})))?;
     if let Some(image) = full.image() {
-        std::fs::write(out().join("subtree-full.png"), image)?;
+        fs_err::write(out().join("subtree-full.png"), image)?;
     }
     let first = numbered(&full, "Conversation 0").context("first conversation element")?;
     check(

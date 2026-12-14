@@ -113,7 +113,7 @@ impl Ime<'_> {
 
     fn read(&self) -> Field {
         sleep_ms(400);
-        let line = std::fs::read_to_string(&self.saved).unwrap_or_default();
+        let line = fs_err::read_to_string(&self.saved).unwrap_or_default();
         let mut parts = line.split('\t').map(str::to_string);
         Field {
             text: parts.next().unwrap_or_default(),
@@ -547,7 +547,7 @@ impl Ime<'_> {
             self.routed_by.borrow(),
             self.until_marked(Some("n"))
         );
-        std::fs::write(format!("{}.focus", saved.display()), "")?;
+        fs_err::write(format!("{}.focus", saved.display()), "")?;
         sleep_ms(500);
         let second = self.typed_key(34, "i", "inputMethod", "mark:ni");
         let second = format!("{second} by {}", self.routed_by.borrow());
@@ -660,7 +660,7 @@ impl Ime<'_> {
                 );
             }
         }
-        let moved = std::fs::read_to_string(moves).unwrap_or_default();
+        let moved = fs_err::read_to_string(moves).unwrap_or_default();
         e2e_println!(
             "     Field's 60 ms focus moves ran after: {} ms",
             moved.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -672,9 +672,9 @@ fn test(field: &std::path::Path) -> Result<()> {
     let control = Control::connect()?;
     let key = "viewerime";
     let saved = out().join("viewerime-field.txt");
-    std::fs::remove_file(&saved).ok();
+    fs_err::remove_file(&saved).ok();
     let moves = out().join("viewerime-field.txt.moves");
-    std::fs::remove_file(&moves).ok();
+    fs_err::remove_file(&moves).ok();
     kill_ours(our_binary("Field"));
     open_stage(&control)?;
     let (width, height) = (900.0, 600.0);

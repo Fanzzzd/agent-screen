@@ -29,7 +29,7 @@ fn create(control: &Control, key: &str, width: u32, height: u32) -> Result<u64> 
 }
 
 fn display_log() -> Result<String> {
-    Ok(std::fs::read_to_string(
+    Ok(fs_err::read_to_string(
         std::path::PathBuf::from(std::env::var("HOME")?)
             .join("Library/Logs/Agent Screen/displays-e2e.log"),
     )?)

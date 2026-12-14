@@ -32,10 +32,10 @@ pub(crate) fn is_running(bundle_id: &str) -> bool {
 
 /// The bundle's main executable, as its Info.plist names it.
 pub(crate) fn main_executable(bundle: &Path) -> Option<PathBuf> {
-    let plist = std::fs::read(bundle.join("Contents/Info.plist")).ok()?;
+    let plist = fs_err::read(bundle.join("Contents/Info.plist")).ok()?;
     let name = info_value(&plist, "CFBundleExecutable")?;
     let path = bundle.join("Contents/MacOS").join(name);
-    Some(std::fs::canonicalize(&path).unwrap_or(path))
+    Some(fs_err::canonicalize(&path).unwrap_or(path))
 }
 
 /// A string value from an Info.plist, XML or binary.
@@ -89,7 +89,7 @@ pub(crate) fn is_cocoa(pid: i32) -> Option<bool> {
 fn foreign_toolkit(bundle: &Path) -> bool {
     let contents = bundle.join("Contents");
     let names = |dir: &str| -> Vec<String> {
-        std::fs::read_dir(contents.join(dir))
+        fs_err::read_dir(contents.join(dir))
             .map(|d| {
                 d.flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -183,7 +183,7 @@ pub(crate) fn identify(app: &str) -> Option<agent_screen_model::access::AppId> {
         }
     }
     let bundle = resolve(wanted)?;
-    let plist = std::fs::read(bundle.join("Contents/Info.plist")).ok()?;
+    let plist = fs_err::read(bundle.join("Contents/Info.plist")).ok()?;
     let bundle_id = info_value(&plist, "CFBundleIdentifier")?;
     let name = info_value(&plist, "CFBundleDisplayName")
         .or_else(|| info_value(&plist, "CFBundleName"))
@@ -270,7 +270,7 @@ pub(crate) fn handles_web(bundle: &Path) -> bool {
 }
 
 fn read_handles_web(bundle: &Path) -> bool {
-    let Ok(plist) = std::fs::read(bundle.join("Contents/Info.plist")) else {
+    let Ok(plist) = fs_err::read(bundle.join("Contents/Info.plist")) else {
         return false;
     };
     plist_handles_web(&plist)
@@ -399,7 +399,7 @@ impl agent_screen_model::launch::AppLookup for Mac {
             return None;
         }
         let (folder, name) = (path.parent()?, path.file_name()?.to_str()?);
-        let on_disk = std::fs::read_dir(folder)
+        let on_disk = fs_err::read_dir(folder)
             .ok()
             .and_then(|entries| {
                 entries
@@ -425,13 +425,13 @@ impl agent_screen_model::launch::AppLookup for Mac {
 
 /// The bundle id in an app bundle's Info.plist.
 pub(crate) fn bundle_id_at(bundle: &Path) -> Option<String> {
-    let plist = std::fs::read(bundle.join("Contents/Info.plist")).ok()?;
+    let plist = fs_err::read(bundle.join("Contents/Info.plist")).ok()?;
     info_value(&plist, "CFBundleIdentifier")
 }
 
 /// The version of the app at `bundle`, as its build number.
 pub(crate) fn bundle_version_at(bundle: &Path) -> Option<String> {
-    let plist = std::fs::read(bundle.join("Contents/Info.plist")).ok()?;
+    let plist = fs_err::read(bundle.join("Contents/Info.plist")).ok()?;
     info_value(&plist, "CFBundleVersion")
 }
 

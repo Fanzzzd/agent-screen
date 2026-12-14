@@ -106,7 +106,7 @@ fn main() -> ExitCode {
     run(|| {
         let (api, mock) = Mock::start()?;
         let opens = out().join("reportissue-opens.txt");
-        std::fs::remove_file(&opens).ok();
+        fs_err::remove_file(&opens).ok();
         // The app reads both settings at start, so start one that has them.
         stop_test_app();
         forget_reports()?;
@@ -173,7 +173,7 @@ impl Rig<'_> {
     }
 
     fn opened(&self) -> Vec<String> {
-        std::fs::read_to_string(self.opens)
+        fs_err::read_to_string(self.opens)
             .unwrap_or_default()
             .lines()
             .map(String::from)

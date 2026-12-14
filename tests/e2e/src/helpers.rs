@@ -161,7 +161,7 @@ pub fn harness_window(control: &Control, id: &Value) -> Result<Option<Value>> {
 
 /// Read the e2e instance's displays log file.
 pub fn e2e_log_text() -> String {
-    std::fs::read_to_string(
+    fs_err::read_to_string(
         PathBuf::from(std::env::var("HOME").unwrap_or_default())
             .join("Library/Logs/Agent Screen/displays-e2e.log"),
     )
@@ -239,7 +239,7 @@ pub fn parse_fronts(output: &str) -> Vec<(u128, i64, String)> {
 /// Wait up to 5 s for a Field fixture file to contain non-empty text.
 pub fn read_field_file(file: &Path) -> Result<String> {
     for _ in 0..50 {
-        if let Ok(text) = std::fs::read_to_string(file)
+        if let Ok(text) = fs_err::read_to_string(file)
             && !text.trim().is_empty()
         {
             return Ok(text.trim().to_string());

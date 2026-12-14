@@ -125,8 +125,8 @@ pub fn cut_stage(
     if !output.status.success() {
         bail!("{}", String::from_utf8_lossy(&output.stderr));
     }
-    std::fs::remove_file(video).ok();
-    std::fs::remove_file(video.with_extension("timeline.jsonl")).ok();
+    fs_err::remove_file(video).ok();
+    fs_err::remove_file(video.with_extension("timeline.jsonl")).ok();
     Ok(())
 }
 
@@ -191,7 +191,7 @@ fn support() -> PathBuf {
 /// moved aside, and `picture` put in its place, as the app's wallpaper
 /// setting keeps it. Give the result to `put_back_wallpaper`.
 pub fn wear_wallpaper(picture: &Path) -> Option<(PathBuf, Vec<u8>)> {
-    let saved = std::fs::read_dir(support()).ok().and_then(|entries| {
+    let saved = fs_err::read_dir(support()).ok().and_then(|entries| {
         entries.flatten().map(|e| e.path()).find(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
@@ -199,17 +199,17 @@ pub fn wear_wallpaper(picture: &Path) -> Option<(PathBuf, Vec<u8>)> {
         })
     });
     let saved = saved.and_then(|path| {
-        let bytes = std::fs::read(&path).ok()?;
-        std::fs::remove_file(&path).ok()?;
+        let bytes = fs_err::read(&path).ok()?;
+        fs_err::remove_file(&path).ok()?;
         Some((path, bytes))
     });
-    std::fs::copy(picture, support().join("wallpaper-recording.png")).ok();
+    fs_err::copy(picture, support().join("wallpaper-recording.png")).ok();
     saved
 }
 
 pub fn put_back_wallpaper(saved: Option<(PathBuf, Vec<u8>)>) {
-    std::fs::remove_file(support().join("wallpaper-recording.png")).ok();
+    fs_err::remove_file(support().join("wallpaper-recording.png")).ok();
     if let Some((path, bytes)) = saved {
-        std::fs::write(path, bytes).ok();
+        fs_err::write(path, bytes).ok();
     }
 }

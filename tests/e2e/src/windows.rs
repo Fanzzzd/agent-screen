@@ -110,7 +110,7 @@ pub fn kill_ours(path: impl AsRef<Path>) {
 /// shared target directory.
 pub fn our_binary(name: &str) -> PathBuf {
     let path = out().join(format!("{name}.app/Contents/MacOS/{name}"));
-    std::fs::canonicalize(&path).unwrap_or(path)
+    fs_err::canonicalize(&path).unwrap_or(path)
 }
 
 /// Quit every browser process on the profile folder `dir`: TERM, then KILL

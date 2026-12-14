@@ -68,14 +68,14 @@ fn test() -> Result<()> {
     // An older copy of Paper, as an earlier version's artwork left it, in
     // the e2e instance's own folder: the user's app has another.
     let copies = support_dir().join("Wallpapers e2e");
-    std::fs::create_dir_all(&copies)?;
-    for entry in std::fs::read_dir(&copies)?.flatten() {
+    fs_err::create_dir_all(&copies)?;
+    for entry in fs_err::read_dir(&copies)?.flatten() {
         if entry.file_name().to_string_lossy().starts_with("paper-") {
-            std::fs::remove_file(entry.path())?;
+            fs_err::remove_file(entry.path())?;
         }
     }
     let stale = copies.join("paper-0000000000000000.png");
-    std::fs::write(&stale, b"old artwork")?;
+    fs_err::write(&stale, b"old artwork")?;
 
     show("wallpaper-paper")?;
     let paper = picture_when(id, |p| p.contains("/Wallpapers e2e/paper-"));
@@ -84,7 +84,7 @@ fn test() -> Result<()> {
         paper.contains("/Wallpapers e2e/paper-"),
         format!("display {id} shows {paper:?}"),
     );
-    let same = std::fs::read(&paper).ok() == std::fs::read(asset("paper")).ok();
+    let same = fs_err::read(&paper).ok() == fs_err::read(asset("paper")).ok();
     check(
         "the picture shown is Paper's artwork, byte for byte",
         same,

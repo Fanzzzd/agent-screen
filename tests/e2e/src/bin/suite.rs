@@ -128,7 +128,7 @@ fn logs() -> PathBuf {
 
 /// How long each script took the last time it ran, in seconds.
 fn durations() -> BTreeMap<String, u64> {
-    std::fs::read_to_string(logs().join("durations.json"))
+    fs_err::read_to_string(logs().join("durations.json"))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -136,7 +136,7 @@ fn durations() -> BTreeMap<String, u64> {
 
 fn keep_durations(took: &BTreeMap<String, u64>) {
     if let Ok(text) = serde_json::to_string_pretty(took) {
-        std::fs::write(logs().join("durations.json"), text).ok();
+        fs_err::write(logs().join("durations.json"), text).ok();
     }
 }
 
@@ -301,7 +301,7 @@ fn displays_made() -> Vec<i64> {
     let texts: Vec<String> = names
         .iter()
         .flat_map(|name| ["old", "log"].map(|kind| folder.join(format!("{name}.{kind}"))))
-        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|path| fs_err::read_to_string(path).ok())
         .collect();
     if texts.is_empty() && !NO_LOG.swap(true, std::sync::atomic::Ordering::Relaxed) {
         e2e_println!(
@@ -377,7 +377,7 @@ fn run_all(
     prebuilt_app: bool,
     while_you_work: bool,
 ) -> Result<Vec<Row>> {
-    std::fs::create_dir_all(logs())?;
+    fs_err::create_dir_all(logs())?;
     let began = now()?;
     let mut rows: Vec<Row> = Vec::new();
     let mut warned = false;
@@ -490,7 +490,7 @@ fn run(
     while_you_work: bool,
 ) -> Result<Row> {
     let log = logs().join(format!("{}.log", script.name));
-    let file = std::fs::File::create(&log)?;
+    let file = fs_err::File::create(&log)?.into_file();
     let started = Instant::now();
     let mut cmd = if let Some(exe) = executables.get(script.name) {
         command(exe)
@@ -518,7 +518,7 @@ fn run(
         .status()
         .with_context(|| format!("can't start {}", script.name))?;
     let secs = started.elapsed().as_secs();
-    let output = String::from_utf8_lossy(&std::fs::read(&log)?).into_owned();
+    let output = String::from_utf8_lossy(&fs_err::read(&log)?).into_owned();
     let (outcome, detail) = plan::outcome(status.success(), &output);
     Ok(Row {
         name: script.name,

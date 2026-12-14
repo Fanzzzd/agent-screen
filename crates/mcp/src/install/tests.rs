@@ -73,9 +73,9 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
         let home = Home::new(client.id);
         let env = &home.0;
         let config = client.config(env);
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs_err::create_dir_all(config.parent().unwrap()).unwrap();
         let before = with_other_server(client);
-        std::fs::write(&config, before).unwrap();
+        fs_err::write(&config, before).unwrap();
         assert!(client.detected(env), "{client:?}: its config shows it");
         assert_eq!(state(client, env, EXE), State::NotConnected, "{client:?}");
 
@@ -85,7 +85,7 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
             Ok(Done::AddedTo(config.clone())),
             "{client:?}"
         );
-        let installed = std::fs::read_to_string(&config).unwrap();
+        let installed = fs_err::read_to_string(&config).unwrap();
         assert_eq!(
             state(client, env, EXE),
             State::Connected,
@@ -99,13 +99,13 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
         let again = install(Path::new(EXE), env, &only(client));
         assert_eq!(again.outcomes[0].result, Ok(Done::Already), "{client:?}");
         assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
+            fs_err::read_to_string(&config).unwrap(),
             installed,
             "{client:?}"
         );
 
         // A copy run from the disk image, since moved to Applications.
-        std::fs::write(&config, installed.replace(EXE, OLD)).unwrap();
+        fs_err::write(&config, installed.replace(EXE, OLD)).unwrap();
         assert_eq!(
             state(client, env, EXE),
             State::StalePath(OLD.into()),
@@ -121,7 +121,7 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
             "{client:?}"
         );
         assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
+            fs_err::read_to_string(&config).unwrap(),
             installed,
             "{client:?}"
         );
@@ -137,7 +137,7 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
             "{client:?}"
         );
         assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
+            fs_err::read_to_string(&config).unwrap(),
             installed,
             "{client:?}"
         );
@@ -149,7 +149,7 @@ fn every_client_installs_repairs_and_uninstalls_without_touching_the_rest() {
             Ok(Removed::From(config.clone())),
             "{client:?}"
         );
-        let after = std::fs::read_to_string(&config).unwrap();
+        let after = fs_err::read_to_string(&config).unwrap();
         assert_eq!(state(client, env, EXE), State::NotConnected, "{client:?}");
         assert!(
             after.contains("other") && after.contains("mine"),
@@ -183,8 +183,8 @@ fn a_broken_config_is_never_written() {
         let home = Home::new(&format!("broken-{}", client.id));
         let env = &home.0;
         let config = client.config(env);
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        std::fs::write(&config, broken(client)).unwrap();
+        fs_err::create_dir_all(config.parent().unwrap()).unwrap();
+        fs_err::write(&config, broken(client)).unwrap();
         assert!(
             matches!(state(client, env, EXE), State::InvalidConfig(_)),
             "{client:?}"
@@ -194,7 +194,7 @@ fn a_broken_config_is_never_written() {
         let removed = uninstall(Path::new(EXE), env, Some(&[client]), false);
         assert!(removed[0].result.is_err(), "{client:?}");
         assert_eq!(
-            std::fs::read_to_string(&config).unwrap(),
+            fs_err::read_to_string(&config).unwrap(),
             broken(client),
             "{client:?}"
         );
@@ -209,7 +209,7 @@ fn the_expected_entry_for_each_json_client() {
     let entry = |id: &str, pointer: &str| {
         let client = client(id).unwrap();
         install(Path::new(EXE), env, &only(client));
-        let text = std::fs::read_to_string(client.config(env)).unwrap();
+        let text = fs_err::read_to_string(client.config(env)).unwrap();
         jsonc::read(&text)
             .unwrap()
             .pointer(pointer)
@@ -286,8 +286,8 @@ fn config_paths_follow_the_clients_variables() {
         h.join(".claude.json")
     );
     // OpenCode reads opencode.jsonc first when there is one.
-    std::fs::create_dir_all(h.join("xdg/opencode")).unwrap();
-    std::fs::write(h.join("xdg/opencode/opencode.jsonc"), "{}").unwrap();
+    fs_err::create_dir_all(h.join("xdg/opencode")).unwrap();
+    fs_err::write(h.join("xdg/opencode/opencode.jsonc"), "{}").unwrap();
     assert_eq!(
         client("opencode").unwrap().config(&env),
         h.join("xdg/opencode/opencode.jsonc")
@@ -305,8 +305,8 @@ fn antigravity_follows_where_its_version_keeps_the_config() {
         env.home.join(".gemini/config/mcp_config.json")
     );
     let legacy = env.home.join(".gemini/antigravity/mcp_config.json");
-    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-    std::fs::write(&legacy, "").unwrap();
+    fs_err::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs_err::write(&legacy, "").unwrap();
     assert_eq!(agy.config(env), legacy, "Antigravity 1 only");
     install(Path::new(EXE), env, &only(agy));
     assert_eq!(
@@ -314,7 +314,7 @@ fn antigravity_follows_where_its_version_keeps_the_config() {
         State::Connected,
         "an empty file reads as no settings"
     );
-    std::fs::create_dir_all(env.home.join(".gemini/config")).unwrap();
+    fs_err::create_dir_all(env.home.join(".gemini/config")).unwrap();
     assert_eq!(
         agy.config(env),
         env.home.join(".gemini/config/mcp_config.json")
@@ -329,10 +329,10 @@ fn detects_by_app_command_line_or_folder() {
         CLIENTS.iter().all(|c| !c.detected(env)),
         "an empty home has none"
     );
-    std::fs::create_dir_all(env.home.join("Applications/Cursor.app")).unwrap();
-    std::fs::create_dir_all(env.home.join(".local/bin")).unwrap();
-    std::fs::write(env.home.join(".local/bin/goose"), "").unwrap();
-    std::fs::create_dir_all(vscode_storage(env, "rooveterinaryinc.roo-cline")).unwrap();
+    fs_err::create_dir_all(env.home.join("Applications/Cursor.app")).unwrap();
+    fs_err::create_dir_all(env.home.join(".local/bin")).unwrap();
+    fs_err::write(env.home.join(".local/bin/goose"), "").unwrap();
+    fs_err::create_dir_all(vscode_storage(env, "rooveterinaryinc.roo-cline")).unwrap();
     let found: Vec<&str> = CLIENTS
         .iter()
         .filter(|c| c.detected(env))
@@ -416,8 +416,8 @@ fn refreshes_skills_only_for_the_installed_app() {
     let home = Home::new("refresh");
     let env = &home.0;
     let shared = skills::shared(env);
-    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
-    std::fs::write(&shared, "older").unwrap();
+    fs_err::create_dir_all(shared.parent().unwrap()).unwrap();
+    fs_err::write(&shared, "older").unwrap();
     assert!(refresh_skills_in(Path::new(DEV), env).is_empty());
     assert!(
         refresh_skills_in(
@@ -429,7 +429,7 @@ fn refreshes_skills_only_for_the_installed_app() {
     let e2e = env.clone().with_var("AGENTSCREEN_INSTANCE", "e2e");
     assert!(refresh_skills_in(Path::new(EXE), &e2e).is_empty());
     assert_eq!(refresh_skills_in(Path::new(EXE), env), vec![shared.clone()]);
-    assert_eq!(std::fs::read_to_string(&shared).unwrap(), SKILL);
+    assert_eq!(fs_err::read_to_string(&shared).unwrap(), SKILL);
 }
 
 #[test]
@@ -519,7 +519,7 @@ fn the_cli_reports_installs_and_refuses_unknown_clients() {
             .contains("Cursor (cursor): not connected")
     );
 
-    std::fs::write(client("zed").unwrap().config(env), "{").unwrap();
+    fs_err::write(client("zed").unwrap().config(env), "{").unwrap();
     let out = run("install", &["--client", "zed"]);
     assert_eq!(out.code, 1, "{}", out.text);
     assert!(

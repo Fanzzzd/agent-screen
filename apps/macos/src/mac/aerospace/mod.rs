@@ -450,11 +450,11 @@ fn read_ignoring(display_exists: bool) -> Option<Ignoring> {
     let path = config_path();
     let configured = path
         .as_ref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|path| fs_err::read_to_string(path).ok())
         .is_some_and(|text| ignores_agent_displays(&text));
     let key = (
         super::app::running_pid(&bundle).unwrap_or(0),
-        path.and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()),
+        path.and_then(|p| fs_err::metadata(p).and_then(|m| m.modified()).ok()),
     );
     let mut loaded = LOADED.lock();
     // Asking AeroSpace makes it refresh every window, which takes a second
@@ -496,7 +496,7 @@ fn contains(binary: &std::path::Path, needle: &'static [u8]) -> bool {
         bool,
     )>;
     static SEEN: parking_lot::Mutex<Seen> = parking_lot::Mutex::new(Vec::new());
-    let modified = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
+    let modified = fs_err::metadata(binary).and_then(|m| m.modified()).ok();
     let mut seen = SEEN.lock();
     if let Some(modified) = modified
         && let Some((.., answer)) = seen
@@ -506,7 +506,7 @@ fn contains(binary: &std::path::Path, needle: &'static [u8]) -> bool {
         return *answer;
     }
     let answer =
-        std::fs::read(binary).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle));
+        fs_err::read(binary).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle));
     if let Some(modified) = modified {
         seen.retain(|(n, ..)| *n != needle);
         seen.push((needle, binary.to_path_buf(), modified, answer));
@@ -679,11 +679,11 @@ fn not_written(reason: impl Into<String>) -> NotIgnored {
 /// symlinked config, as dotfile managers make, keeps its link: the file it
 /// points to changes.
 fn replace(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = &fs_err::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = path.with_file_name(format!(".{name}.agent-screen"));
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, path)
+    fs_err::write(&temporary, text)?;
+    fs_err::rename(&temporary, path)
 }
 
 /// Add Agent Displays to `ignored-monitors` and reload AeroSpace's config.
@@ -702,7 +702,7 @@ pub(crate) fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
     }
     let (path, old) = match present.into_iter().next() {
         Some(path) => {
-            let old = std::fs::read_to_string(&path).map_err(|e| not_written(e.to_string()))?;
+            let old = fs_err::read_to_string(&path).map_err(|e| not_written(e.to_string()))?;
             (path, Some(old))
         }
         None => (xdg_config_path(), None),
@@ -712,7 +712,7 @@ pub(crate) fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
     } else {
         let bundle = super::app::running_bundle("bobko.aerospace")
             .ok_or_else(|| not_written("AeroSpace isn't running"))?;
-        std::fs::read_to_string(bundle.join("Contents/Resources/default-config.toml"))
+        fs_err::read_to_string(bundle.join("Contents/Resources/default-config.toml"))
             .map_err(|e| not_written(format!("AeroSpace's default config: {e}")))?
     };
     let backup = if let Some(old) = &old {
@@ -723,11 +723,11 @@ pub(crate) fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
             backup = path.with_file_name(format!("{name}.before-agent-screen-{n}"));
             n += 1;
         }
-        std::fs::write(&backup, old).map_err(|e| not_written(e.to_string()))?;
+        fs_err::write(&backup, old).map_err(|e| not_written(e.to_string()))?;
         Some(backup)
     } else {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| not_written(e.to_string()))?;
+            fs_err::create_dir_all(dir).map_err(|e| not_written(e.to_string()))?;
         }
         None
     };
@@ -740,7 +740,7 @@ pub(crate) fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
     if let Err(refused) = aerospace.run(&["reload-config", "--no-gui"]) {
         let restored = match &old {
             Some(old) => replace(&path, old),
-            None => std::fs::remove_file(&path),
+            None => fs_err::remove_file(&path),
         };
         if let Err(e) = aerospace.run(&["reload-config", "--no-gui"]) {
             log::warn!("aerospace: reloading the restored config failed: {e}");

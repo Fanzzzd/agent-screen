@@ -31,7 +31,7 @@ fn main() -> ExitCode {
             quit_app("Calculator");
             stop_test_app();
             for file in made {
-                std::fs::remove_file(file).ok();
+                fs_err::remove_file(file).ok();
             }
             result
         })
@@ -93,7 +93,7 @@ fn test(made: &mut Vec<String>) -> Result<()> {
 
     // The sidecar also has a header, pointer lines and an end line; the
     // action lines are the ones checked here.
-    let lines: Vec<Value> = std::fs::read_to_string(&timeline)?
+    let lines: Vec<Value> = fs_err::read_to_string(&timeline)?
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|l| l["action"].is_string())

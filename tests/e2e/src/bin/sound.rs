@@ -72,7 +72,7 @@ fn wav(path: &std::path::Path) -> Result<()> {
     for s in samples {
         bytes.extend(s.to_le_bytes());
     }
-    std::fs::write(path, bytes)?;
+    fs_err::write(path, bytes)?;
     Ok(())
 }
 
@@ -171,8 +171,8 @@ fn test(control: &Control, electron: &std::path::Path) -> Result<()> {
         format!("{unwanted:.1} dB"),
     );
     if heard && quiet {
-        std::fs::remove_file(&video).ok();
-        std::fs::remove_file(video.with_extension("timeline.jsonl")).ok();
+        fs_err::remove_file(&video).ok();
+        fs_err::remove_file(video.with_extension("timeline.jsonl")).ok();
     } else {
         e2e_println!("kept {}", video.display());
     }

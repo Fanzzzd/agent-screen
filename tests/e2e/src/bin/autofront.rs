@@ -88,8 +88,8 @@ fn main() -> ExitCode {
 /// A Keyboard Borrow in Auto waits for rest and for the composition to end.
 fn borrow(control: &Control, id: &Value) -> Result<()> {
     let saved = out().join("autofront-field.txt");
-    std::fs::remove_file(&saved).ok();
-    let read = || std::fs::read_to_string(&saved).unwrap_or_default();
+    fs_err::remove_file(&saved).ok();
+    let read = || fs_err::read_to_string(&saved).unwrap_or_default();
     control.call(
         "launchApp",
         json!({ "sessionKey": KEY, "displayId": id, "app": field_app()?.to_str(),
@@ -180,7 +180,7 @@ fn quit_harness() {
 }
 
 fn lines(log: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(log)
+    fs_err::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .map(|l| l.split_once(' ').map_or(l, |(_, rest)| rest).to_string())
@@ -205,7 +205,7 @@ fn front_request(control: &Control, id: &Value) -> Result<()> {
         return Ok(());
     }
     let log = out().join("autofront-keys.log");
-    std::fs::remove_file(&log).ok();
+    fs_err::remove_file(&log).ok();
     sh_lenient(
         "/usr/bin/open",
         &[

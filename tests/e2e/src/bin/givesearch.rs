@@ -232,7 +232,7 @@ fn start_field(title: &str) -> Result<(u64, PathBuf)> {
     let marker = format!("--givesearch-{}", std::process::id());
     let state = out().join("givesearch.txt");
     for ext in ["txt.away", "txt.awayframe"] {
-        std::fs::remove_file(state.with_extension(ext)).ok();
+        fs_err::remove_file(state.with_extension(ext)).ok();
     }
     let pid = open_field_bg(
         &[

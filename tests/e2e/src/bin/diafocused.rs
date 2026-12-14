@@ -170,7 +170,7 @@ fn start_hidtype(bundle_id: &str) -> Option<std::process::Child> {
         e2e_println!("no {HIDTYPE}: type in your browser window yourself for the whole run");
         return None;
     }
-    std::fs::remove_file(HIDTYPE_STOP).ok();
+    fs_err::remove_file(HIDTYPE_STOP).ok();
     std::process::Command::new(HIDTYPE)
         .args(["600", bundle_id])
         .stdout(std::process::Stdio::piped())
@@ -182,7 +182,7 @@ fn stop_hidtype(child: Option<std::process::Child>) {
     let Some(child) = child else {
         return;
     };
-    std::fs::write(HIDTYPE_STOP, b"").ok();
+    fs_err::write(HIDTYPE_STOP, b"").ok();
     if let Ok(output) = child.wait_with_output() {
         e2e_println!("{}", String::from_utf8_lossy(&output.stdout).trim());
     }

@@ -421,7 +421,7 @@ fn capture(pid: u32, name: &str) -> Result<()> {
         e2e_println!("  no window to capture for {name}");
         return Ok(());
     };
-    std::fs::create_dir_all(out())?;
+    fs_err::create_dir_all(out())?;
     let file = out().join(format!("{name}.png"));
     sh(
         "/usr/sbin/screencapture",

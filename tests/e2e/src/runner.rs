@@ -132,11 +132,12 @@ pub fn hold_e2e_lock() -> Result<Option<std::fs::File>> {
     if std::env::var("AGENTSCREEN_E2E_LOCKED").is_ok_and(|v| v == "1") {
         return Ok(None);
     }
-    let file = std::fs::OpenOptions::new()
+    let file = fs_err::OpenOptions::new()
         .create(true)
         .append(true)
         .open(E2E_LOCK)
-        .with_context(|| format!("open {E2E_LOCK}"))?;
+        .with_context(|| format!("open {E2E_LOCK}"))?
+        .into_file();
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {

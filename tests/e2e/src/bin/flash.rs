@@ -63,7 +63,7 @@ fn test(times: &mut Vec<i64>) -> Result<()> {
             let file =
                 env_is("FILES", "1").then(|| format!("/tmp/agent-screen flash {}.txt", now_ms()));
             if let Some(file) = &file {
-                std::fs::write(file, "flash\n")?;
+                fs_err::write(file, "flash\n")?;
             }
             let (seen, ()) = watch_flash("TextEdit", || {
                 let reply = launch(file.as_deref())?;

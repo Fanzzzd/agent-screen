@@ -96,7 +96,7 @@ fn databases_are_private_to_the_user() {
     assert!(store.put(&Count(1)));
     assert!(store.put(&Shared("x".into())));
     for name in ["state.sqlite3", "machine.sqlite3"] {
-        let mode = std::fs::metadata(dir.join(name))
+        let mode = fs_err::metadata(dir.join(name))
             .unwrap()
             .permissions()
             .mode();
@@ -212,7 +212,7 @@ fn legacy(instance: Option<&str>) -> Vec<(&'static str, Scope, String, &'static 
 
 fn write_legacy(dir: &Path, instance: Option<&str>) {
     for (_, _, name, text) in legacy(instance) {
-        std::fs::write(dir.join(name), text).expect("the legacy file is written");
+        fs_err::write(dir.join(name), text).expect("the legacy file is written");
     }
 }
 
@@ -299,9 +299,9 @@ fn legacy_files_are_imported_once_and_never_read_again() {
     assert!(store.put(&Transit { on: false }));
     drop(store);
 
-    std::fs::write(dir.join("transit-t.json"), r#"{"on":true}"#).unwrap();
-    std::fs::write(dir.join("desktop-picture-t.txt"), "sky").unwrap();
-    std::fs::write(dir.join("identities.json"), r#"{"1":"NEW"}"#).unwrap();
+    fs_err::write(dir.join("transit-t.json"), r#"{"on":true}"#).unwrap();
+    fs_err::write(dir.join("desktop-picture-t.txt"), "sky").unwrap();
+    fs_err::write(dir.join("identities.json"), r#"{"1":"NEW"}"#).unwrap();
     let again = Store::open(&dir, Some("t"));
     assert_eq!(again.get::<Transit>(), Some(Transit { on: false }));
     assert_eq!(
@@ -316,9 +316,9 @@ fn a_corrupt_database_is_set_aside_and_imported_again() {
     let dir = folder("corrupt");
     write_legacy(&dir, Some("t"));
     let path = dir.join("state-t.sqlite3");
-    std::fs::write(&path, b"this is not a database, not at all, no header here").unwrap();
+    fs_err::write(&path, b"this is not a database, not at all, no header here").unwrap();
     // An earlier copy set aside: only the newest stays.
-    std::fs::write(dir.join("state-t.sqlite3.corrupt-1"), b"old").unwrap();
+    fs_err::write(dir.join("state-t.sqlite3.corrupt-1"), b"old").unwrap();
 
     let store = Store::open(&dir, Some("t"));
     assert_eq!(store.get::<Transit>(), Some(Transit { on: true }));
@@ -327,7 +327,7 @@ fn a_corrupt_database_is_set_aside_and_imported_again() {
     // The machine's database wasn't opened, nor made.
     assert_eq!(dump.scopes[1].health, Health::Missing);
     assert_eq!(dump.health(), Health::Recovered);
-    let set_aside: Vec<String> = std::fs::read_dir(&dir)
+    let set_aside: Vec<String> = fs_err::read_dir(&*dir)
         .unwrap()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
@@ -336,7 +336,7 @@ fn a_corrupt_database_is_set_aside_and_imported_again() {
     assert_eq!(set_aside.len(), 1, "{set_aside:?}");
     assert_ne!(set_aside[0], "state-t.sqlite3.corrupt-1");
     assert_eq!(
-        std::fs::read(dir.join(&set_aside[0])).unwrap(),
+        fs_err::read(dir.join(&set_aside[0])).unwrap(),
         b"this is not a database, not at all, no header here"
     );
     assert!(store.put(&Transit { on: false }));
@@ -352,7 +352,7 @@ fn a_database_it_cannot_make_lives_in_memory() {
     write_legacy(&dir, Some("t"));
     // A folder where the database would go: SQLite can open neither it
     // nor a new file there.
-    std::fs::create_dir_all(dir.join("state-t.sqlite3")).unwrap();
+    fs_err::create_dir_all(dir.join("state-t.sqlite3")).unwrap();
     let store = Store::open(&dir, Some("t"));
     assert_eq!(store.get::<Transit>(), Some(Transit { on: true }));
     assert!(!store.put(&Transit { on: false }));
@@ -395,7 +395,7 @@ fn a_row_no_record_reads_any_more_leaves_the_store_healthy() {
     // An earlier version's `spaces-noticed`, and its legacy file, stay on
     // an upgraded Mac: nothing reads them and nothing breaks.
     let dir = folder("retired");
-    std::fs::write(dir.join("spaces-noticed-t"), "").unwrap();
+    fs_err::write(dir.join("spaces-noticed-t"), "").unwrap();
     {
         let store = Store::open(&dir, Some("t"));
         assert!(store.put(&Count(1)));
@@ -451,7 +451,7 @@ fn a_state_folder_that_is_a_file_lives_in_memory() {
     let dir = folder("unusable");
     // The state folder is a file: nothing can be made in it.
     let file = dir.join("not-a-folder");
-    std::fs::write(&file, "x").unwrap();
+    fs_err::write(&file, "x").unwrap();
     let store = Store::open(&file, Some("t"));
     assert_eq!(store.get::<Count>(), None);
     // In memory for this launch: writes land there, not saved.
@@ -475,8 +475,8 @@ const GRANTING: &str = r#"{"mode":"auto","protected":[],"yoloEnded":null,"allowU
 #[test]
 fn a_revoked_autonomy_mode_is_not_brought_back_after_corruption() {
     let dir = folder("revoked");
-    std::fs::write(dir.join("autonomy-t.json"), GRANTING).unwrap();
-    std::fs::write(dir.join("transit-t.json"), r#"{"on":true}"#).unwrap();
+    fs_err::write(dir.join("autonomy-t.json"), GRANTING).unwrap();
+    fs_err::write(dir.join("transit-t.json"), r#"{"on":true}"#).unwrap();
     // The first database imports it.
     let store = Store::open(&dir, Some("t"));
     let first = store.get::<Setting>().unwrap();
@@ -491,12 +491,12 @@ fn a_revoked_autonomy_mode_is_not_brought_back_after_corruption() {
     drop(store);
 
     // The database is damaged; the stale file is still there.
-    std::fs::write(
+    fs_err::write(
         dir.join("state-t.sqlite3"),
         b"garbage, not a database at all, no",
     )
     .unwrap();
-    std::fs::remove_file(dir.join("state-t.sqlite3-wal")).ok();
+    fs_err::remove_file(dir.join("state-t.sqlite3-wal")).ok();
     let store = Store::open(&dir, Some("t"));
     assert_eq!(store.get::<Transit>(), Some(Transit { on: true }));
     assert_eq!(store.dump().scopes[0].health, Health::Recovered);
@@ -516,10 +516,10 @@ fn a_revoked_autonomy_mode_is_not_brought_back_after_corruption() {
 fn a_database_made_again_while_open_elsewhere_is_never_rebuilt_twice() {
     const HANDLES: usize = 8;
     let dir = folder("recover-race");
-    std::fs::write(dir.join("autonomy-t.json"), GRANTING).unwrap();
+    fs_err::write(dir.join("autonomy-t.json"), GRANTING).unwrap();
     let path = dir.join("state-t.sqlite3");
     let garbage = b"garbage, not a database at all, not one bit of it";
-    std::fs::write(&path, garbage).unwrap();
+    fs_err::write(&path, garbage).unwrap();
 
     let barrier = std::sync::Barrier::new(HANDLES);
     std::thread::scope(|s| {
@@ -537,23 +537,23 @@ fn a_database_made_again_while_open_elsewhere_is_never_rebuilt_twice() {
     let store = Store::open(&dir, Some("t"));
     assert_eq!(store.get::<Count>(), Some(Count(HANDLES as u64)));
     assert_eq!(store.get::<Setting>(), None);
-    let set_aside: Vec<String> = std::fs::read_dir(&dir)
+    let set_aside: Vec<String> = fs_err::read_dir(&*dir)
         .unwrap()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n.contains(".corrupt-"))
         .collect();
     assert_eq!(set_aside.len(), 1, "{set_aside:?}");
-    assert_eq!(std::fs::read(dir.join(&set_aside[0])).unwrap(), garbage);
+    assert_eq!(fs_err::read(dir.join(&set_aside[0])).unwrap(), garbage);
 }
 
 #[test]
 fn the_users_app_and_an_instance_named_default_never_share_a_database() {
     let dir = folder("default-name");
-    std::fs::write(dir.join("transit-default.json"), r#"{"on":true}"#).unwrap();
-    std::fs::write(dir.join("autonomy-default.json"), GRANTING).unwrap();
-    std::fs::write(dir.join("ledger.json"), "[]").unwrap();
-    std::fs::write(
+    fs_err::write(dir.join("transit-default.json"), r#"{"on":true}"#).unwrap();
+    fs_err::write(dir.join("autonomy-default.json"), GRANTING).unwrap();
+    fs_err::write(dir.join("ledger.json"), "[]").unwrap();
+    fs_err::write(
         dir.join("ledger-default.json"),
         r#"{"savedMs":1,"displays":[]}"#,
     )
@@ -598,7 +598,7 @@ fn an_existing_readable_database_is_made_private_on_open() {
     for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
         let file = dir.join(name);
         if file.exists() {
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            fs_err::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
     }
     let store = Store::open(&dir, None);
@@ -606,7 +606,7 @@ fn an_existing_readable_database_is_made_private_on_open() {
     for name in ["state.sqlite3", "state.sqlite3-wal", "state.sqlite3-shm"] {
         let file = dir.join(name);
         if file.exists() {
-            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            let mode = fs_err::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{name}");
         }
     }
@@ -616,7 +616,7 @@ fn an_existing_readable_database_is_made_private_on_open() {
     let nested = dir.join("made/here");
     assert!(Store::open(&nested, None).put(&Count(1)));
     for folder in [dir.join("made"), nested] {
-        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        let mode = fs_err::metadata(&folder).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
     }
 }
@@ -650,8 +650,8 @@ fn a_read_never_waits_behind_a_write_waiting_for_another_process() {
 #[test]
 fn an_instance_named_default_in_another_case_never_imports_the_users_grant() {
     let dir = folder("default-case");
-    std::fs::write(dir.join("autonomy-default.json"), GRANTING).unwrap();
-    std::fs::write(dir.join("transit-default.json"), r#"{"on":true}"#).unwrap();
+    fs_err::write(dir.join("autonomy-default.json"), GRANTING).unwrap();
+    fs_err::write(dir.join("transit-default.json"), r#"{"on":true}"#).unwrap();
     let named = Store::open(&dir, Some("Default"));
     assert_eq!(named.get::<Setting>(), None);
     assert_eq!(named.get::<Transit>(), None);
@@ -667,7 +667,7 @@ fn an_instance_named_default_in_another_case_never_imports_the_users_grant() {
 fn volatile_put_is_not_durable() {
     let dir = folder("volatile-put");
     // A folder where the database goes: SQLite can't open it.
-    std::fs::create_dir(dir.join("state.sqlite3")).unwrap();
+    fs_err::create_dir(dir.join("state.sqlite3")).unwrap();
     let store = Store::open(&dir, None);
     assert!(!store.put(&Count(5)));
     assert_eq!(store.get::<Count>(), Some(Count(5)));

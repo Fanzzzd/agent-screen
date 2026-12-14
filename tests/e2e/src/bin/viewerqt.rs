@@ -78,7 +78,7 @@ struct List {
 
 impl List {
     fn state(&self) -> Value {
-        std::fs::read_to_string(&self.state)
+        fs_err::read_to_string(&self.state)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Value::Null)
@@ -233,7 +233,7 @@ impl List {
 
     /// The part of the log since the last case mark.
     fn last_case(&self) -> String {
-        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let log = fs_err::read_to_string(&self.log).unwrap_or_default();
         log.rsplit("--- ").next().unwrap_or_default().to_string()
     }
 }
@@ -307,8 +307,8 @@ fn test(app: &std::path::Path) -> Result<()> {
 /// Every case with the results in a `mode` window (tools/qtlist.py).
 fn cases(list: &List, app: &std::path::Path) -> Result<()> {
     let (id, mode, log) = (list.id, list.mode, &list.log);
-    std::fs::remove_file(&list.state).ok();
-    std::fs::remove_file(log).ok();
+    fs_err::remove_file(&list.state).ok();
+    fs_err::remove_file(log).ok();
     let label = |what: &str| format!("{mode}: {what}");
     let launched = list.agent(
         "launchApp",
@@ -394,7 +394,7 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
 
     e2e_println!(
         "{mode}: the Qt list's log:\n{}",
-        std::fs::read_to_string(log).unwrap_or_default()
+        fs_err::read_to_string(log).unwrap_or_default()
     );
     Ok(())
 }
@@ -498,7 +498,7 @@ fn wait_pick(list: &List) -> Value {
 
 /// A line in the Qt list's log that the next case starts here.
 fn mark(list: &List, case: &str) {
-    std::fs::OpenOptions::new()
+    fs_err::OpenOptions::new()
         .append(true)
         .open(&list.log)
         .and_then(|mut f| std::io::Write::write_all(&mut f, format!("--- {case}\n").as_bytes()))

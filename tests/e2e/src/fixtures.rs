@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub(super) fn modified(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    fs_err::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// A Swift helper from `tools/`, built into target/e2e when its source is
@@ -12,7 +12,7 @@ pub(super) fn modified(path: &Path) -> Option<std::time::SystemTime> {
 pub fn tool(name: &str) -> Result<PathBuf> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tools/{name}.swift"));
     let binary = out().join(name);
-    std::fs::create_dir_all(out())?;
+    fs_err::create_dir_all(out())?;
     if modified(&binary) < modified(&source) {
         sh(
             "/usr/bin/swiftc",
@@ -32,7 +32,7 @@ pub fn tool(name: &str) -> Result<PathBuf> {
 /// that fails to build fails later, where the script uses it.
 pub fn prebuild_tools() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(entries) = fs_err::read_dir(&dir) else {
         return;
     };
     let stale: Vec<String> = entries
@@ -163,9 +163,9 @@ pub fn qt_list_app() -> Result<Option<PathBuf>> {
     let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
     let script = tools.join("qtlist.py");
     let app = out().join("QtList.app");
-    std::fs::remove_dir_all(&app).ok();
+    fs_err::remove_dir_all(&app).ok();
     let macos = app.join("Contents/MacOS");
-    std::fs::create_dir_all(&macos)?;
+    fs_err::create_dir_all(&macos)?;
     // The bundle's executable is tools/qtlaunch.c, which runs the script
     // with the framework's Python in its own process, so the pid launch_app
     // starts is the app: Homebrew's python starts Python.app as a second
@@ -208,7 +208,7 @@ pub fn qt_list_app() -> Result<Option<PathBuf>> {
                 .expect("e2e paths are valid UTF-8"),
         ],
     )?;
-    std::fs::write(
+    fs_err::write(
         app.join("Contents/Info.plist"),
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -283,7 +283,7 @@ fn swift_app_as(tool_name: &str, name: &str, id: &str) -> Result<PathBuf> {
         modified(&src),
         modified(&dst),
         modified(&code_resources),
-        std::fs::read_to_string(&plist_path).ok().as_deref(),
+        fs_err::read_to_string(&plist_path).ok().as_deref(),
         &plist,
     );
     if up_to_date {
@@ -291,11 +291,11 @@ fn swift_app_as(tool_name: &str, name: &str, id: &str) -> Result<PathBuf> {
     }
     let sig_dir = app.join("Contents/_CodeSignature");
     if sig_dir.exists() {
-        std::fs::remove_dir_all(&sig_dir)?;
+        fs_err::remove_dir_all(&sig_dir)?;
     }
-    std::fs::create_dir_all(&macos)?;
-    std::fs::copy(&src, &dst)?;
-    std::fs::write(&plist_path, plist)?;
+    fs_err::create_dir_all(&macos)?;
+    fs_err::copy(&src, &dst)?;
+    fs_err::write(&plist_path, plist)?;
     if let Err(err) = sh(
         "/usr/bin/codesign",
         &[
@@ -305,7 +305,7 @@ fn swift_app_as(tool_name: &str, name: &str, id: &str) -> Result<PathBuf> {
             app.to_str().expect("e2e paths are valid UTF-8"),
         ],
     ) {
-        std::fs::remove_dir_all(&sig_dir).ok();
+        fs_err::remove_dir_all(&sig_dir).ok();
         return Err(err);
     }
     Ok(app)

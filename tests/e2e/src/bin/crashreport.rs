@@ -37,7 +37,7 @@ fn state(name: &str) -> PathBuf {
 }
 
 fn read(path: &PathBuf) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    serde_json::from_str(&fs_err::read_to_string(path).ok()?).ok()
 }
 
 fn card() -> Result<Value> {
@@ -99,7 +99,7 @@ fn test() -> Result<()> {
     let home = std::env::var("HOME").unwrap_or_default();
     // A clean slate: a normal quit, and no crash left from an earlier run.
     stop_test_app();
-    std::fs::remove_file(state("crash")).ok();
+    fs_err::remove_file(state("crash")).ok();
     start_test_app(ENV)?;
     quiet("no crash card after a clean start")?;
     let marker = read(&state("running"));

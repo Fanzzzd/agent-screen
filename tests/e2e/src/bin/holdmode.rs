@@ -41,7 +41,7 @@ fn test() -> Result<()> {
         "Library/Logs/Agent Screen/displays-{}.log",
         instance().unwrap_or_default()
     ));
-    let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+    let logged = || fs_err::read_to_string(&log).unwrap_or_default();
     let before_log = logged().len();
     let switched = sh_lenient(tool("mode")?, &[&id.to_string(), "800", "600"]);
     let dropped = mode(id)?;

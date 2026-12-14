@@ -20,7 +20,7 @@ use common::{Fixture, fake_app};
 async fn the_app_identifies_the_session_from_the_pipes_environment() {
     let fixture = Fixture::new("pipe-session");
     let project = fixture.0.join("where-the-client-works");
-    std::fs::create_dir(&project).unwrap();
+    fs_err::create_dir(&project).unwrap();
     let listener = fixture.listener("pipe-session");
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
     let app_requests = requests.clone();

@@ -49,7 +49,7 @@ fn near(a: f64, b: f64) -> bool {
 }
 
 fn test(profile: &std::path::Path) -> Result<()> {
-    std::fs::remove_dir_all(profile).ok();
+    fs_err::remove_dir_all(profile).ok();
     let client = McpClient::start(&[])?;
     let made = client.call("create_display", json!({ "width": 1280, "height": 800 }))?;
     let id = made.display_id().context("display id")?;

@@ -65,7 +65,7 @@ impl Drop for PartialFiles {
 }
 
 fn discard(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
+    if let Err(error) = fs_err::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         log::warn!("recording: removing {} failed: {error}", path.display());

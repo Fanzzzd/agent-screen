@@ -69,8 +69,8 @@ fn linked(env: &Env, path: &Path) -> bool {
         return true;
     }
     let (Ok(real), Ok(real_base), Ok(rest)) = (
-        std::fs::canonicalize(there),
-        std::fs::canonicalize(&base),
+        fs_err::canonicalize(there),
+        fs_err::canonicalize(&base),
         there.strip_prefix(&base),
     ) else {
         return false;
@@ -82,7 +82,7 @@ fn linked(env: &Env, path: &Path) -> bool {
 /// ~/.agents lists the skills it keeps, in ~/.agents/skills and the copies
 /// or links it makes in each agent's folder.
 fn skills_installer_keeps(env: &Env) -> bool {
-    std::fs::read_to_string(env.home.join(".agents/.skill-lock.json"))
+    fs_err::read_to_string(env.home.join(".agents/.skill-lock.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .is_some_and(|lock| lock["skills"].get("agent-screen").is_some())
@@ -97,14 +97,14 @@ pub fn write(env: &Env, path: &Path) -> Result<Skill, String> {
     if kept_elsewhere(env, path) {
         return Ok(Skill::Linked(path.to_path_buf()));
     }
-    if std::fs::read_to_string(path).is_ok_and(|text| text == SKILL) {
+    if fs_err::read_to_string(path).is_ok_and(|text| text == SKILL) {
         return Ok(Skill::Current(path.to_path_buf()));
     }
     let fail = |e: std::io::Error| format!("could not write {}: {e}", path.display());
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(fail)?;
+        fs_err::create_dir_all(dir).map_err(fail)?;
     }
-    std::fs::write(path, SKILL).map_err(fail)?;
+    fs_err::write(path, SKILL).map_err(fail)?;
     Ok(Skill::Written(path.to_path_buf()))
 }
 
@@ -138,7 +138,7 @@ pub fn copy_state(env: &Env, path: &Path) -> Copy {
     if linked(env, path) {
         return Copy::Linked;
     }
-    match std::fs::read_to_string(path) {
+    match fs_err::read_to_string(path) {
         Err(_) => Copy::Missing,
         Ok(_) if skills_installer_keeps(env) => Copy::Linked,
         Ok(text) if text == SKILL => Copy::Current,
@@ -161,7 +161,7 @@ pub fn refresh(env: &Env) -> Vec<PathBuf> {
 /// Whether Claude Code has the agent-screen plugin from this repository's
 /// marketplace, which carries the skill: a second copy would only repeat it.
 fn claude_plugin_installed(env: &Env) -> bool {
-    let read = |p: &str| std::fs::read_to_string(env.claude_home().join(p)).unwrap_or_default();
+    let read = |p: &str| fs_err::read_to_string(env.claude_home().join(p)).unwrap_or_default();
     plugin_listed(
         &read("plugins/installed_plugins.json"),
         &read("settings.json"),
@@ -194,8 +194,8 @@ mod tests {
     fn home(name: &str) -> Env {
         let dir =
             std::env::temp_dir().join(format!("agent-screen-skills-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        fs_err::remove_dir_all(&dir).ok();
+        fs_err::create_dir_all(&dir).unwrap();
         Env::for_home(dir)
     }
 
@@ -222,26 +222,26 @@ mod tests {
         let env = home("once");
         let path = env.home.join("skills/agent-screen/SKILL.md");
         assert!(matches!(write(&env, &path), Ok(Skill::Written(_))));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), SKILL);
+        assert_eq!(fs_err::read_to_string(&path).unwrap(), SKILL);
         assert!(matches!(write(&env, &path), Ok(Skill::Current(_))));
-        std::fs::write(&path, "an older skill").unwrap();
+        fs_err::write(&path, "an older skill").unwrap();
         assert!(matches!(write(&env, &path), Ok(Skill::Written(_))));
         // A folder linked by another installer keeps that installer's copy.
         let elsewhere = env.home.join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        std::fs::write(elsewhere.join("SKILL.md"), "theirs").unwrap();
+        fs_err::create_dir_all(&elsewhere).unwrap();
+        fs_err::write(elsewhere.join("SKILL.md"), "theirs").unwrap();
         let linked = env.home.join("linked/agent-screen");
-        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        fs_err::create_dir_all(linked.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
         assert!(matches!(
             write(&env, &linked.join("SKILL.md")),
             Ok(Skill::Linked(_))
         ));
         assert_eq!(
-            std::fs::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
+            fs_err::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
             "theirs"
         );
-        std::fs::remove_dir_all(&env.home).unwrap();
+        fs_err::remove_dir_all(&env.home).unwrap();
     }
 
     #[test]
@@ -253,8 +253,8 @@ mod tests {
         );
         assert!(matches!(write_shared(&env), Ok(Skill::Written(_))));
         assert_eq!(write_codex(&env), Ok(Skill::Shared(shared(&env))));
-        std::fs::write(shared(&env), "npx's").unwrap();
-        std::fs::write(
+        fs_err::write(shared(&env), "npx's").unwrap();
+        fs_err::write(
             env.home.join(".agents/.skill-lock.json"),
             r#"{"version":3,"skills":{"agent-screen":{}}}"#,
         )
@@ -262,19 +262,19 @@ mod tests {
         assert_eq!(write_shared(&env), Ok(Skill::Linked(shared(&env))));
         assert_eq!(copy_state(&env, &shared(&env)), Copy::Linked);
         assert!(refresh(&env).is_empty());
-        assert_eq!(std::fs::read_to_string(shared(&env)).unwrap(), "npx's");
-        std::fs::remove_dir_all(&env.home).unwrap();
+        assert_eq!(fs_err::read_to_string(shared(&env)).unwrap(), "npx's");
+        fs_err::remove_dir_all(&env.home).unwrap();
     }
 
     #[test]
     fn leaves_every_copy_the_skills_installer_keeps() {
         let env = home("lock");
         for path in [claude(&env), codex(&env)] {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "npx's copy").unwrap();
+            fs_err::create_dir_all(path.parent().unwrap()).unwrap();
+            fs_err::write(&path, "npx's copy").unwrap();
         }
-        std::fs::create_dir_all(env.home.join(".agents")).unwrap();
-        std::fs::write(
+        fs_err::create_dir_all(env.home.join(".agents")).unwrap();
+        fs_err::write(
             env.home.join(".agents/.skill-lock.json"),
             r#"{"skills":{"agent-screen":{}}}"#,
         )
@@ -284,9 +284,9 @@ mod tests {
         assert_eq!(copy_state(&env, &claude(&env)), Copy::Linked);
         assert!(refresh(&env).is_empty());
         for path in [claude(&env), codex(&env)] {
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "npx's copy");
+            assert_eq!(fs_err::read_to_string(&path).unwrap(), "npx's copy");
         }
-        std::fs::remove_dir_all(&env.home).unwrap();
+        fs_err::remove_dir_all(&env.home).unwrap();
     }
 
     #[test]
@@ -294,43 +294,43 @@ mod tests {
         let env = home("dotfiles");
         // A dotfiles manager links ~/.agents itself.
         let dotfiles = env.home.join("dotfiles/agents");
-        std::fs::create_dir_all(dotfiles.join("skills/agent-screen")).unwrap();
-        std::fs::write(dotfiles.join("skills/agent-screen/SKILL.md"), "older").unwrap();
+        fs_err::create_dir_all(dotfiles.join("skills/agent-screen")).unwrap();
+        fs_err::write(dotfiles.join("skills/agent-screen/SKILL.md"), "older").unwrap();
         std::os::unix::fs::symlink(&dotfiles, env.home.join(".agents")).unwrap();
         assert_eq!(write_shared(&env), Ok(Skill::Linked(shared(&env))));
         assert_eq!(copy_state(&env, &shared(&env)), Copy::Linked);
         assert!(refresh(&env).is_empty());
         assert_eq!(
-            std::fs::read_to_string(dotfiles.join("skills/agent-screen/SKILL.md")).unwrap(),
+            fs_err::read_to_string(dotfiles.join("skills/agent-screen/SKILL.md")).unwrap(),
             "older"
         );
         // A linked ~/.claude, with no skill there yet.
         let claude_real = env.home.join("dotfiles/claude");
-        std::fs::create_dir_all(&claude_real).unwrap();
+        fs_err::create_dir_all(&claude_real).unwrap();
         std::os::unix::fs::symlink(&claude_real, env.home.join(".claude")).unwrap();
         assert_eq!(write_claude(&env), Ok(Skill::Linked(claude(&env))));
         assert!(!claude_real.join("skills").exists());
         // A dangling link as the file.
         let codex_dir = env.codex_home().join("skills/agent-screen");
-        std::fs::create_dir_all(&codex_dir).unwrap();
+        fs_err::create_dir_all(&codex_dir).unwrap();
         std::os::unix::fs::symlink(env.home.join("nowhere"), codex_dir.join("SKILL.md")).unwrap();
-        std::fs::remove_dir_all(dotfiles.parent().unwrap().join("agents")).unwrap();
+        fs_err::remove_dir_all(dotfiles.parent().unwrap().join("agents")).unwrap();
         assert_eq!(write_codex(&env), Ok(Skill::Linked(codex(&env))));
         assert!(!env.home.join("nowhere").exists());
-        std::fs::remove_dir_all(&env.home).unwrap();
+        fs_err::remove_dir_all(&env.home).unwrap();
     }
 
     #[test]
     fn refreshes_only_older_copies_it_wrote() {
         let env = home("refresh");
         for path in [claude(&env), shared(&env)] {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "older").unwrap();
+            fs_err::create_dir_all(path.parent().unwrap()).unwrap();
+            fs_err::write(&path, "older").unwrap();
         }
         assert_eq!(refresh(&env), vec![claude(&env), shared(&env)]);
         assert_eq!(copy_state(&env, &codex(&env)), Copy::Missing);
         assert_eq!(copy_state(&env, &shared(&env)), Copy::Current);
         assert!(refresh(&env).is_empty());
-        std::fs::remove_dir_all(&env.home).unwrap();
+        fs_err::remove_dir_all(&env.home).unwrap();
     }
 }
