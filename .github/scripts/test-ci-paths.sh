@@ -21,6 +21,7 @@ expect() { # <name> <true|false> <changed paths, one per line>
 
 # Skipped: documentation, the website, the issue forms.
 expect "an ADR" false "docs/adr/0001-skylight-input.md"
+expect "a docs page" false "docs/aerospace.md"
 expect "a docs image" false "docs/media/hero.png"
 expect "the website's worker" false "apps/website/src/index.ts"
 expect "a website script" false "apps/website/scripts/version-media.mjs"
@@ -30,7 +31,7 @@ CONTEXT.md
 CHANGELOG.md"
 expect "a changeset" false ".changeset/keep-window.md"
 expect "an e2e note" false "tests/e2e/README.md"
-expect "docs and website together" false "docs/DEVELOPMENT.md
+expect "docs and website together" false "docs/REPORTING_BUGS.md
 apps/website/package.json
 SECURITY.md"
 
@@ -41,6 +42,7 @@ expect "the agent snippet" true "docs/agents/AGENTS.md"
 expect "the skill" true "skills/agent-screen/SKILL.md"
 expect "a website page" true "apps/website/public/mcp-clients/index.html"
 expect "llms.txt" true "apps/website/public/llms.txt"
+expect "the e2e script list" true "docs/DEVELOPMENT.md"
 
 # Run: code, CI and anything unknown.
 expect "app source" true "apps/macos/src/main.rs"
@@ -57,12 +59,32 @@ expect "a file renamed out of the docs" true "docs/old.md
 crates/model/src/old.rs"
 expect "no path" true ""
 
+# A list longer than a pipe's buffer: the classifier reads it all, so the
+# writer never dies of SIGPIPE under pipefail.
+long() { echo crates/model/src/lib.rs; for i in $(seq 20000); do echo "docs/page-$i.md"; done; }
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
+set +e
+long | "$check" >"$tmp" 2>/dev/null
+codes="${PIPESTATUS[*]}"
+set -e
+out="$(cat "$tmp")"
+if [[ "$out" == macos=true && "$codes" == "0 0" ]]; then
+  echo "ok   a long list is read to the end"
+else
+  echo "FAIL a long list: got $out, exit codes $codes"
+  failed=1
+fi
+
 # A Rust test that reads a repository file outside its crate joins
-# CARGO_MANIFEST_DIR with ../.. and names the file in a string. Each such
-# path must run the macOS build.
+# CARGO_MANIFEST_DIR with ../.., or calls the e2e crate's root(), and names
+# the file in a string. Each such path must run the macOS build. The e2e
+# binaries under tests/e2e/src/bin read repository files only when a
+# script runs, which CI never does.
 seen=0
 while IFS= read -r file; do
-  grep -q '"\.\./\.\."' "$file" || continue
+  [[ "$file" == "$root"/tests/e2e/src/bin/* ]] && continue
+  grep -qE '"\.\./\.\."|root\(\)' "$file" || continue
   while IFS= read -r path; do
     seen=$((seen + 1))
     probe="$path"
@@ -70,7 +92,7 @@ while IFS= read -r file; do
     expect "${file#"$root"/} reads $path" true "$probe"
   done < <(grep -oE '"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*"' "$file" | tr -d '"' |
     grep -E '/|\.(md|txt|html|xml|json|toml)$' | grep -vE '^\.\./' | sort -u)
-done < <(grep -rl --include='*.rs' 'CARGO_MANIFEST_DIR' "$root/crates" "$root/apps/macos")
+done < <(grep -rlE --include='*.rs' 'CARGO_MANIFEST_DIR|root\(\)' "$root/crates" "$root/apps/macos" "$root/tests/e2e/src")
 if ((seen < 6)); then
   echo "FAIL the scan found $seen repository paths in Rust tests; it should see at least 6"
   failed=1

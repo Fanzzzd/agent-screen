@@ -10,11 +10,12 @@ set -euo pipefail
 
 # Files outside the crates that the macOS job's Rust tests read: the
 # published tool and client lists (crates/mcp/src/tools/tests/
-# published_lists.rs) and the agent snippet (crates/mcp/tests/skill.rs).
-# test-ci-paths.sh fails when such a test names a path this misses.
+# published_lists.rs), the agent snippet (crates/mcp/tests/skill.rs) and
+# the e2e script list (tests/e2e/src/manifest.rs). test-ci-paths.sh fails
+# when such a test names a path this misses.
 needs_build() {
   case "$1" in
-    README.md | docs/clients.md | docs/agents/* | skills/* | apps/website/public/*) return 0 ;;
+    README.md | docs/clients.md | docs/DEVELOPMENT.md | docs/agents/* | skills/* | apps/website/public/*) return 0 ;;
   esac
   return 1
 }
@@ -30,16 +31,22 @@ docs_only() {
   return 1
 }
 
+# Read to the end: exiting early would kill the writer with SIGPIPE, and
+# under pipefail that fails the step.
 any=0
+build=''
 while IFS= read -r path; do
   [[ -z "$path" ]] && continue
   any=1
-  if needs_build "$path" || ! docs_only "$path"; then
-    echo "$path needs the macOS build." >&2
-    echo macos=true
-    exit 0
+  if [[ -z "$build" ]] && { needs_build "$path" || ! docs_only "$path"; }; then
+    build="$path"
   fi
 done
+if [[ -n "$build" ]]; then
+  echo "$build needs the macOS build." >&2
+  echo macos=true
+  exit 0
+fi
 if ((any == 0)); then
   echo "No changed path listed: run the macOS build." >&2
   echo macos=true

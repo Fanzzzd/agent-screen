@@ -139,6 +139,8 @@ jobs:
       # The paths that let a pull request skip the macOS build, below.
       - name: Do the CI path rules hold?
         run: .github/scripts/test-ci-paths.sh
+      - name: Do the rules for rerunning unassigned jobs hold?
+        run: .github/scripts/test-rerun-unassigned.sh
 
       # A reminder on main, not a gate: pr-evidence.yml gates pull requests.
       - name: Does the app change come with a changeset?
