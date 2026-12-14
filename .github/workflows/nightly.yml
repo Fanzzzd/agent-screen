@@ -1,28 +1,42 @@
-# Builds main every night and publishes it as the rolling `nightly`
-# pre-release, which Agent Screen reads on its Nightly update channel
-# (ADR 0012). A Nightly build is signed, notarized and EdDSA-signed as a
-# release is, with the same bundle id, so it updates in place and keeps
-# its privacy grants.
+# Builds main after CI passes on it and publishes it as the rolling
+# `nightly` pre-release, which Agent Screen reads on its Nightly update
+# channel (ADR 0012). A Nightly build is signed, notarized and
+# EdDSA-signed as a release is, with the same bundle id, so it updates in
+# place and keeps its privacy grants. Releases ship only code that ran as
+# a nightly first (ADR 0012, Promotion; .github/scripts/check-promoted.sh),
+# so each nightly also pushes an annotated tag `nightly/<version>` at the
+# built commit, dated when it published.
+#
+# Nightlies are at least 3 hours apart: Sparkle checks every 4 hours, so
+# a closer one reaches no one sooner. A commit the gap skipped is built by
+# the hourly schedule once the gap has passed.
 #
 # It never changes main, the changelog, the changesets or knope's
 # versions, never touches /releases/latest, and never pushes to the
 # Homebrew tap. The `nightly` release keeps one DMG and its appcast.xml.
 #
 # Run it from the Actions tab, on main, to cut a nightly at once; "force"
-# builds even if main hasn't changed since the last one.
+# builds even if main hasn't changed since the last one, and inside the
+# 3-hour gap.
 #
 # Secrets: those of release.yml, in the same `release` environment,
 # except TAP_DEPLOY_KEY.
 name: Nightly
 
 on:
+  # Only CI's push runs on main build, of the commit CI checked (see the
+  # decide job's if:); a pull request's run never does.
+  workflow_run:  # zizmor: ignore[dangerous-triggers] builds only main's own pushed commit, never a pull request's code
+    workflows: [CI]
+    branches: [main]
+    types: [completed]
   schedule:
-    # 20:00 UTC, 04:00 in China.
-    - cron: "0 20 * * *"
+    # Hourly, off the hour: builds main when CI's run fell inside the gap.
+    - cron: "41 * * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: "Build even if main hasn't changed since the last nightly"
+        description: "Build even if main hasn't changed since the last nightly, or the last one is under 3 hours old"
         type: boolean
         default: true
 
@@ -32,10 +46,18 @@ permissions:
 
 jobs:
   decide:
+    # CI's push runs on main that passed, nothing else of CI's.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      # Other Nightly runs still going.
+      actions: read
     outputs:
       build: ${{ steps.decide.outputs.build }}
       sha: ${{ steps.decide.outputs.sha }}
@@ -55,6 +77,7 @@ jobs:
           FORCE: ${{ inputs.force }}
           REF: ${{ github.ref }}
           RUN: ${{ github.run_number }}
+          CHECKED: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
           # The release environment's secrets are for main only.
@@ -63,6 +86,13 @@ jobs:
             exit 1
           fi
           sha="$(git rev-parse HEAD)"
+          # After CI, build only the commit it checked, and only while it
+          # is still main's head: a newer commit's own CI run decides.
+          if [[ "$EVENT" == workflow_run && "$CHECKED" != "$sha" ]]; then
+            echo "CI checked $CHECKED, but main is now at $sha; that commit's CI run decides."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Only treat a commit as already published when the nightly release
           # carries BOTH the published SHA marker (written after uploads
           # succeed) AND appcast.xml, so a partial failure retries next time.
@@ -75,10 +105,14 @@ jobs:
             200)
               last="$(jq -r '.body // ""' "$RUNNER_TEMP/nightly-release.json" | sed -n 's/.*<!-- nightly-sha: \([0-9a-f]\{40\}\) -->.*/\1/p' | head -n 1)"
               has_appcast="$(jq -r '[.assets[]?.name] | index("appcast.xml") != null' "$RUNNER_TEMP/nightly-release.json")"
+              # Each nightly uploads its DMG anew; release.yml's
+              # refresh-nightly touches only appcast.xml.
+              last_at="$(jq -r '[.assets[]? | select(.name | test("^AgentScreen-.*\\.dmg$")) | .created_at] | max // ""' "$RUNNER_TEMP/nightly-release.json")"
               ;;
             404)
               last=""
               has_appcast=false
+              last_at=""
               ;;
             *)
               echo "::error::Failed to query nightly release (HTTP $http_code)"
@@ -90,6 +124,24 @@ jobs:
           if [[ "$last" == "$sha" && "$has_appcast" == true && ( "$EVENT" == schedule || "$FORCE" != true ) ]]; then
             echo "main is still at $sha, and the published nightly already has appcast.xml."
             build=false
+          fi
+          # At least 3 hours between nightlies, and one at a time; "force"
+          # skips both.
+          if [[ "$build" == true && ( "$EVENT" != workflow_dispatch || "$FORCE" != true ) ]]; then
+            if [[ -n "$last_at" ]]; then
+              age=$(($(date -u +%s) - $(date -u -d "$last_at" +%s)))
+              if ((age < 3 * 3600)); then
+                echo "The last nightly published $((age / 60)) minutes ago; the next waits until 3 hours have passed."
+                build=false
+              fi
+            fi
+            # An earlier run still building or publishing goes first.
+            earlier="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs?per_page=30" \
+              --jq "[.workflow_runs[] | select(.status != \"completed\" and .run_number < $RUN)] | length")"
+            if ((earlier > 0)); then
+              echo "An earlier Nightly run is still going; it decides first."
+              build=false
+            fi
           fi
           released="$(awk -F'"' '/^version/ { print $2; exit }' apps/macos/Cargo.toml)"
           day="$(date -u +%Y%m%d)"
@@ -155,7 +207,7 @@ jobs:
 
       # As in release.yml, so CI's cache fits.
       - name: Build for LSMinimumSystemVersion
-        run: echo "MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/macos/resources/Info.plist)" >> "$GITHUB_ENV"
+        run: echo "MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/macos/resources/Info.plist)" >> "$GITHUB_ENV"  # zizmor: ignore[github-env] main's own commit, never a pull request's
       - run: rustup show active-toolchain
       - name: Keep only the pinned toolchain
         run: |
@@ -396,5 +448,13 @@ jobs:
             echo "Stable feed changed ($prev_state -> $MERGED_STABLE_STATE) during publish; refreshing appcast.xml"
             gh release upload nightly "$RUNNER_TEMP/appcast.xml" --clobber
           done
+
+          # The record a release is promoted from (check-promoted.sh): an
+          # annotated tag, since its date is when this nightly published.
+          # knope and release-decision.sh read only v<version> tags.
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            tag -f -a -m "Agent Screen Nightly $VERSION" "nightly/$VERSION" "$SHA"
+          git push -f origin "refs/tags/nightly/$VERSION"
 
           gh release view nightly --json isPrerelease,assets --jq '{isPrerelease, assets: [.assets[].name]}'

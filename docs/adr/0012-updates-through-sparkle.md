@@ -11,12 +11,21 @@ Release builds embed Sparkle 2, the update framework most Mac apps outside the A
 
 ## Channels
 
-Settings' Updates row picks the feed: **Stable**, the default, or **Nightly**, builds of `main` before the next release (`agent_screen_model::update::Channel`). The choice is the `update-channel` record of the instance's store (ADR 0035), so the e2e instance never changes the user's. Sparkle asks the delegate for the feed before every check (`feedURLStringForUpdater:`): a script's test feed first, then the channel's. Switching to Nightly checks at once.
+Settings' Updates row picks the feed: **Stable**, the default, or **Nightly**, builds of `main` that releases are promoted from (`agent_screen_model::update::Channel`). The choice is the `update-channel` record of the instance's store (ADR 0035), so the e2e instance never changes the user's. Sparkle asks the delegate for the feed before every check (`feedURLStringForUpdater:`): a script's test feed first, then the channel's. Switching to Nightly checks at once.
 
 - Stable reads `appcast.xml` of the latest GitHub release, as `SUFeedURL` says.
-- Nightly reads `appcast.xml` of the rolling pre-release tagged `nightly`, which `nightly.yml` rebuilds daily from `main`. GitHub's latest release never points at a pre-release, so Stable users never see a nightly. That feed names the nightly and the latest release.
+- Nightly reads `appcast.xml` of the rolling pre-release tagged `nightly`, which `nightly.yml` rebuilds from `main` after CI passes on it, at least 3 hours after the last nightly. Sparkle checks every 4 hours, so a closer nightly would reach no one sooner. An hourly schedule builds a commit that fell inside the gap once the gap has passed. GitHub's latest release never points at a pre-release, so Stable users never see a nightly. That feed names the nightly and the latest release.
 - A nightly is the next patch, the date and the run: `0.1.50-nightly.20261204.17` is what users see, and diagnostics, crash reports and `report_issue` name it with the channel. Sparkle 2 ignores everything from a `-` on, so `CFBundleVersion` and `sparkle:version` carry it as `0.1.50.nightly.20261204.17`, which Sparkle ranks above `0.1.49`, above earlier nightlies and below `0.1.50`. A Nightly install therefore moves to `0.1.50` the day it ships.
 - A nightly has the release's bundle id, Developer ID and EdDSA key, so it updates in place and keeps the privacy grants. Going back to Stable keeps the installed nightly until a release ranks above it; Sparkle never downgrades.
+
+## Promotion
+
+A release ships only code that ran as a nightly for at least 2 hours. Seven releases shipped in ten days of December 2026, and nothing stood between a merge and users: 0.1.53 moved idle detection off the main thread, and 0.1.54 had to fix it 15 hours later, since the new thread asked WindowServer four times a second. Now the owner's Macs run Nightly, and a regression meets them first.
+
+- Each nightly pushes an annotated tag `nightly/<version>` at the commit it built. The tagger date is when it published. knope and `release-decision.sh` read only `v<version>` tags.
+- `.github/scripts/check-promoted.sh` passes a release commit when some `nightly/*` commit differs from it only in what knope's release pull request writes: the `version` lines of `apps/macos/Cargo.toml`, `crates/*/Cargo.toml` and `Cargo.lock`, `CHANGELOG.md` and `.changeset/`. That nightly must have published at least 2 hours earlier.
+- The release pull request's CI runs it as `Promoted from a nightly`, and `release.yml` runs it again before it builds. The release pull request is `main` plus the release commit, so its code ran as a nightly when the nightly of its base commit did.
+- A security fix can skip the 2 hours: Release from the Actions tab with "publish" and "skip_soak". It still needs the nightly. The PR check stays out of the required checks so that path stays open.
 
 ## When it installs
 

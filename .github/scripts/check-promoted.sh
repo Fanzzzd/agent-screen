@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Checks that a release ships only code that ran as a Nightly first
+# (ADR 0012, Promotion). The release commit passes when some `nightly/*`
+# tag points at a commit that differs from it only in what knope's release
+# pull request writes, and that nightly was published long enough ago:
+#   - the `version = "..."` line of apps/macos/Cargo.toml and
+#     crates/*/Cargo.toml, and `version = "..."` lines of Cargo.lock
+#   - CHANGELOG.md and .changeset/
+# nightly.yml pushes `nightly/<version>` as an annotated tag when it
+# publishes; the tagger date is the publish time.
+#
+# Prints, and writes to $GITHUB_OUTPUT when set:
+#   nightly=<tag>         the nightly the commit is promoted from
+#   published=<epoch>     when that nightly was published
+# Exits 1, with an ::error:: line, when no nightly matches or the newest
+# match is younger than the soak.
+#
+# Usage: check-promoted.sh [--skip-soak] [<commit>]
+# --skip-soak still needs the nightly, not its age: for a security fix.
+# SOAK_SECONDS (default 7200) and NOW (epoch seconds) are for tests.
+set -euo pipefail
+
+skip_soak=false
+if [[ "${1:-}" == --skip-soak ]]; then
+  skip_soak=true
+  shift
+fi
+target="$(git rev-parse "${1:-HEAD}^{commit}")"
+soak="${SOAK_SECONDS:-7200}"
+now="${NOW:-$(date +%s)}"
+
+out() {
+  echo "$1"
+  if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
+}
+
+# The files a release pull request may change, as pathspecs.
+release_paths=(
+  apps/macos/Cargo.toml
+  ':(glob)crates/*/Cargo.toml'
+  Cargo.lock
+  CHANGELOG.md
+  .changeset
+)
+# Of those, the files where only version lines may change.
+version_paths=(apps/macos/Cargo.toml ':(glob)crates/*/Cargo.toml' Cargo.lock)
+
+# Whether <commit> differs from the target only as a release does.
+promotable() {
+  local excludes=() path
+  for path in "${release_paths[@]}"; do
+    if [[ "$path" == ':(glob)'* ]]; then
+      excludes+=(":(exclude,glob)${path#:(glob)}")
+    else
+      excludes+=(":(exclude)$path")
+    fi
+  done
+  git diff --quiet --no-renames "$1" "$target" -- . "${excludes[@]}" || return 1
+  # Every changed line in the manifests and the lockfile is a version.
+  local changed
+  changed="$(git diff -U0 --no-renames "$1" "$target" -- "${version_paths[@]}")"
+  changed="$(grep -E '^[-+]' <<< "$changed" | grep -vE '^(--- a/|\+\+\+ b/|--- /dev/null|\+\+\+ /dev/null)' || true)"
+  [[ -z "$changed" ]] || ! grep -qvE '^[-+]version = "[^"]*"$' <<< "$changed"
+}
+
+# Newest published first. A lightweight tag says nothing of when it was
+# published, so only annotated ones count.
+matched=""
+matched_at=""
+newest=""
+while read -r tag type published commit; do
+  if [[ "$type" != tag || -z "$published" || -z "$commit" ]]; then
+    echo "Skipping $tag: not an annotated tag."
+    continue
+  fi
+  [[ -n "$newest" ]] || newest="$tag"
+  promotable "$commit" || continue
+  if ((now - published >= soak)); then
+    out "nightly=$tag"
+    out "published=$published"
+    echo "$target is $tag, published $(((now - published) / 60)) minutes ago."
+    exit 0
+  fi
+  # Remember the oldest match: it is the first to soak.
+  matched="$tag"
+  matched_at="$published"
+done < <(git for-each-ref --sort=-taggerdate \
+  --format='%(refname:short) %(objecttype) %(taggerdate:unix) %(*objectname)' refs/tags/nightly/)
+
+if [[ -n "$matched" ]]; then
+  if [[ "$skip_soak" == true ]]; then
+    out "nightly=$matched"
+    out "published=$matched_at"
+    echo "::warning::$target is $matched, published $(((now - matched_at) / 60)) minutes ago. Releasing without the soak (skip_soak)."
+    exit 0
+  fi
+  ready="$(date -u -d "@$((matched_at + soak))" '+%Y-%m-%d %H:%M UTC' 2> /dev/null ||
+    date -u -r "$((matched_at + soak))" '+%Y-%m-%d %H:%M UTC')"
+  echo "::error::$target is $matched, published $(((now - matched_at) / 60)) minutes ago. A release waits until it has run $((soak / 3600)) h as a nightly, at $ready. Re-run this job then."
+  exit 1
+fi
+
+echo "::error::No nightly was built from $target's code. Wait for the next nightly of main, or run Nightly from the Actions tab with \"force\", then re-run this job once it has run $((soak / 3600)) h."
+if [[ -n "$newest" ]]; then
+  echo "The newest nightly, $newest, differs in:"
+  git diff --name-only --no-renames "$newest" "$target" | head -n 20
+fi
+exit 1

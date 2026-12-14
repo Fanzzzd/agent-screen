@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Tests check-promoted.sh on a scratch repository shaped like main: nightly
+# tags as nightly.yml pushes them, and release commits as knope's release
+# pull request writes them, squashed onto main.
+set -euo pipefail
+
+check="$(cd "$(dirname "$0")" && pwd)/check-promoted.sh"
+repo="$(mktemp -d)"
+trap 'rm -rf "$repo"' EXIT
+cd "$repo"
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+unset GITHUB_OUTPUT SOAK_SECONDS
+git init -q -b main
+
+# A fixed clock: the nightlies below are published hours before it.
+export NOW=1765800000
+hour=3600
+
+set_version() { # <version>
+  mkdir -p apps/macos crates/model
+  printf '[package]\nname = "agent-screen"\nversion = "%s"\n\n[dependencies]\nfoo = "1.0.0"\n' "$1" > apps/macos/Cargo.toml
+  printf '[package]\nname = "agent-screen-model"\nversion = "%s"\n' "$1" > crates/model/Cargo.toml
+  printf '[[package]]\nname = "agent-screen"\nversion = "%s"\n\n[[package]]\nname = "foo"\nversion = "1.0.0"\nchecksum = "aaa"\n' "$1" > Cargo.lock
+  git add -A
+}
+# A fix with its changeset, as a pull request merges it.
+changeset() { # <name>
+  mkdir -p .changeset apps/macos/src
+  echo "$1" >> apps/macos/src/main.rs
+  printf -- '---\ndefault: patch\n---\n\n%s\n' "$1" > ".changeset/$1.md"
+  git add -A
+  git commit -qm "fix: $1"
+}
+# An annotated nightly tag at HEAD, published <hours> before NOW.
+nightly() { # <version> <hours ago>
+  GIT_COMMITTER_DATE="@$((NOW - $2 * hour)) +0000" git tag -a -m "Nightly $1" "nightly/$1"
+}
+# knope's release commit on top of HEAD: versions, changelog, changesets.
+release() { # <version>
+  set_version "$1"
+  printf '## %s\n\n- notes\n' "$1" >> CHANGELOG.md
+  git rm -q -r --ignore-unmatch .changeset
+  git add -A
+  git commit -qm "chore(release): Agent Screen $1"
+}
+
+failed=0
+expect() { # <name> <want status> <want output substring> <args...>
+  local name="$1" want="$2" substring="$3" got status=0
+  shift 3
+  got="$("$check" "$@" 2>&1)" || status=$?
+  if [[ "$status" == "$want" && "$got" == *"$substring"* ]]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name: want exit $want with '$substring', got exit $status:"
+    sed 's/^/     /' <<< "$got"
+    failed=1
+  fi
+}
+
+set_version 0.1.40
+git commit -qm "chore(release): Agent Screen 0.1.40"
+git tag v0.1.40
+changeset first-fix
+nightly 0.1.41-nightly.20261201.1 5
+base="$(git rev-parse HEAD)"
+
+git checkout -qb release
+release 0.1.41
+expect "a release of a soaked nightly" 0 "nightly=nightly/0.1.41-nightly.20261201.1"
+git checkout -q main
+
+# Squashed onto main, the release commit has the same tree.
+git merge -q --squash release > /dev/null
+git commit -qm "chore(release): Agent Screen 0.1.41 (#1)"
+squashed="$(git rev-parse HEAD)"
+expect "the squashed release on main" 0 "nightly=nightly/0.1.41-nightly.20261201.1"
+
+# main moved after the nightly: the release pull request carries code that
+# never ran as a nightly.
+git reset -q --hard "$base"
+changeset second-fix
+git checkout -qB release
+release 0.1.41
+expect "a release with a commit after the nightly" 1 "No nightly was built from"
+expect "names what differs from the newest nightly" 1 "apps/macos/src/main.rs"
+expect "skip_soak still needs a nightly" 1 "No nightly was built from" --skip-soak
+
+# A nightly of the new main, too fresh.
+git checkout -q main
+nightly 0.1.41-nightly.20261201.2 1
+git checkout -q release
+expect "a nightly younger than the soak" 1 "published 60 minutes ago"
+expect "skip_soak takes a fresh nightly" 0 "nightly=nightly/0.1.41-nightly.20261201.2" --skip-soak
+SOAK_SECONDS=1800 expect "a shorter soak" 0 "nightly=nightly/0.1.41-nightly.20261201.2"
+
+# Two nightlies of the same code: the older one counts once it soaks.
+git checkout -q main
+git tag -d nightly/0.1.41-nightly.20261201.2 > /dev/null
+nightly 0.1.41-nightly.20261201.2 3
+GIT_COMMITTER_DATE="@$((NOW - 1 * hour)) +0000" git tag -a -m "Nightly" nightly/0.1.41-nightly.20261201.3
+git checkout -q release
+expect "an older nightly of the same code" 0 "nightly=nightly/0.1.41-nightly.20261201.2"
+
+# A lightweight tag says nothing of when it was published.
+git checkout -q main
+git tag -d nightly/0.1.41-nightly.20261201.2 nightly/0.1.41-nightly.20261201.3 > /dev/null
+git tag nightly/0.1.41-nightly.20261201.4
+git checkout -q release
+expect "a lightweight nightly tag does not count" 1 "not an annotated tag"
+
+# The release may change version lines only, not a dependency.
+git checkout -q main
+git tag -d nightly/0.1.41-nightly.20261201.4 > /dev/null
+nightly 0.1.41-nightly.20261201.5 5
+git checkout -q release
+sed -i.bak 's/^checksum = "aaa"$/checksum = "bbb"/' Cargo.lock
+sed -i.bak 's/^version = "1.0.0"$/version = "1.0.1"/' Cargo.lock
+rm Cargo.lock.bak
+git commit -qam "chore(release): Agent Screen 0.1.41"
+expect "a dependency bump in Cargo.lock" 1 "No nightly was built from"
+git reset -q --hard HEAD^
+sed -i.bak 's/^foo = "1.0.0"$/foo = "1.0.1"/' apps/macos/Cargo.toml
+rm apps/macos/Cargo.toml.bak
+git commit -qam "chore(release): Agent Screen 0.1.41"
+expect "a dependency bump in Cargo.toml" 1 "No nightly was built from"
+git reset -q --hard HEAD^
+mkdir -p crates/new
+printf '[package]\nname = "new"\nversion = "0.1.0"\n' > crates/new/Cargo.toml
+git add -A
+git commit -qm "chore(release): Agent Screen 0.1.41"
+expect "a new crate" 1 "No nightly was built from"
+git reset -q --hard HEAD^
+expect "the release pull request itself" 0 "nightly=nightly/0.1.41-nightly.20261201.5"
+
+# No nightly at all.
+git checkout -q "$squashed"
+for t in $(git tag -l 'nightly/*'); do git tag -d "$t"; done > /dev/null
+expect "no nightly tags" 1 "No nightly was built from"
+
+exit "$failed"
