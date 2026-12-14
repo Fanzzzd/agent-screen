@@ -650,4 +650,10 @@ impl Args<'_> {
         self.int(key)
             .ok_or_else(|| ControlError::invalid(format!("{key} must be an integer")))
     }
+
+    /// Decode the request parameters into a typed `serde` struct.
+    pub(super) fn decode<T: serde::de::DeserializeOwned>(&self) -> Result<T, ControlError> {
+        serde_json::from_value(Value::Object(self.0.clone()))
+            .map_err(|e| ControlError::invalid(e.to_string()))
+    }
 }

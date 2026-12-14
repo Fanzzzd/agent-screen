@@ -1,12 +1,67 @@
 //! Tools for diagnostics and bug reports.
 
-use super::parameters::object;
 use super::{OPEN_WORLD, READ_ONLY, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(
+    clippy::empty_structs_with_brackets,
+    reason = "braced empty struct derives an empty JSON object schema instead of null"
+)]
+struct EmptyParams {}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ReproducibleParam {
+    Always,
+    Sometimes,
+    Once,
+    Unknown,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct ReportCallParam {
+    tool: String,
+    arguments: Option<Map<String, Value>>,
+    #[schemars(description = "What the call returned, shortened.")]
+    result: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct ReportIssueParams {
+    #[schemars(
+        description = "One line naming the failure, such as \"computer left_click on a Safari tab does nothing\"."
+    )]
+    title: String,
+    #[schemars(description = "What you did, in order, as sentences about Agent Screen's tools.")]
+    steps: Option<Vec<String>>,
+    #[schemars(
+        description = "The Agent Screen tool calls that led to the failure, in order. Arguments keep only handles, coordinates, actions and sizes; text, titles, URLs and paths are removed."
+    )]
+    calls: Option<Vec<ReportCallParam>>,
+    #[schemars(description = "What you expected to happen.")]
+    expected: String,
+    #[schemars(description = "What happened instead.")]
+    actual: String,
+    #[schemars(description = "Whether doing it again fails again. Default unknown.")]
+    reproducible: Option<ReproducibleParam>,
+    #[schemars(description = "The Agent Screen tool that failed, such as computer.")]
+    tool: Option<String>,
+    #[schemars(
+        description = "The error text that tool returned, exactly. Reports with the same tool and error count as the same failure."
+    )]
+    error: Option<String>,
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        tool(
+        tool::<EmptyParams>(
             "get_diagnostics",
             "Collect bug report diagnostics",
             &[
@@ -14,10 +69,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "To report an Agent Screen bug yourself, call report_issue, which includes this report.",
                 "Works before create_display. Starts nothing, changes nothing and uploads nothing.",
             ],
-            object(json!({}), &[]),
             READ_ONLY,
         ),
-        tool(
+        tool::<ReportIssueParams>(
             "report_issue",
             "Report an Agent Screen bug",
             &[
@@ -30,35 +84,6 @@ pub(super) fn tools() -> Vec<Value> {
                 "The result shows the report as it would be sent and a status: waiting_for_user, duplicate (with the known issue's number),",
                 "fixed_in_newer_release (ask the user to update), already_reported, too_many or off. Tell the user what happened.",
             ],
-            object(
-                json!({
-                    "title": { "type": "string", "description": "One line naming the failure, such as \"computer left_click on a Safari tab does nothing\"." },
-                    "steps": {
-                        "type": "array",
-                        "description": "What you did, in order, as sentences about Agent Screen's tools.",
-                        "items": { "type": "string" }
-                    },
-                    "calls": {
-                        "type": "array",
-                        "description": "The Agent Screen tool calls that led to the failure, in order. Arguments keep only handles, coordinates, actions and sizes; text, titles, URLs and paths are removed.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": { "type": "string" },
-                                "arguments": { "type": "object" },
-                                "result": { "type": "string", "description": "What the call returned, shortened." }
-                            },
-                            "required": ["tool"]
-                        }
-                    },
-                    "expected": { "type": "string", "description": "What you expected to happen." },
-                    "actual": { "type": "string", "description": "What happened instead." },
-                    "reproducible": { "type": "string", "enum": ["always", "sometimes", "once", "unknown"], "description": "Whether doing it again fails again. Default unknown." },
-                    "tool": { "type": "string", "description": "The Agent Screen tool that failed, such as computer." },
-                    "error": { "type": "string", "description": "The error text that tool returned, exactly. Reports with the same tool and error count as the same failure." }
-                }),
-                &["title", "expected", "actual"],
-            ),
             OPEN_WORLD,
         ),
     ]

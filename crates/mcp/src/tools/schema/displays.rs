@@ -1,14 +1,94 @@
 //! Tools that create, attach to, end and record displays.
 
-use super::parameters::{
-    display_id, expect_seconds_schema, object, purpose_schema, user_instruction,
-};
+use super::parameters::{DisplayIdParam, ExpectSecondsParam, PurposeParam};
 use super::{Hints, PLAIN, always_load, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct CreateDisplayParams {
+    #[schemars(
+        description = "Short task title shown to the user, e.g. \"Book flights\". Give each of the session's displays its own."
+    )]
+    title: Option<String>,
+    #[schemars(
+        description = "Make another display instead of returning the latest. Each one makes the whole Mac reconfigure its screens: only when the task needs two at once. At most 4 per session."
+    )]
+    new: Option<bool>,
+    #[schemars(
+        description = "Width in points, 640 to 2560. Default 1280. A wider display's screenshots are scaled down to fit the image limit.",
+        range(min = 640, max = 2560)
+    )]
+    width: Option<i64>,
+    #[schemars(
+        description = "Height in points, 480 to 1600. Default 800.",
+        range(min = 480, max = 1600)
+    )]
+    height: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct UseDisplayParams {
+    #[schemars(
+        description = "\"main\" (default) or part of a physical display's name, such as \"Studio Display\" or \"Built-in\". Omit if passing screen_id."
+    )]
+    screen: Option<String>,
+    #[schemars(
+        description = "Exact physical screen_id from a previous use_display reply's screens list. Omit if passing screen."
+    )]
+    screen_id: Option<i64>,
+    #[schemars(
+        description = "Attach to a connected phone: \"any\" when one is connected, its phone_id or part of its name from phones, or a platform (android, ios_usb, iphone_mirroring, ios_simulator). Not with screen or screen_id."
+    )]
+    phone: Option<String>,
+    #[schemars(
+        description = "The user's own words from this chat that tell you to operate this phone, quoted exactly. Agent Screen can't see the chat; it shows and records them."
+    )]
+    user_instruction: Option<String>,
+    #[schemars(description = "With phone: a short reason the user sees if they are asked.")]
+    reason: Option<String>,
+    #[schemars(
+        description = "With phone: seconds to wait for the user's answer if they are asked. Default 60.",
+        range(min = 5.0, max = 300.0)
+    )]
+    timeout_seconds: Option<f64>,
+    #[schemars(description = "Short task title shown to the user while attached.")]
+    title: Option<String>,
+    purpose: Option<PurposeParam>,
+    expect_seconds: Option<ExpectSecondsParam>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct EndDisplayParams {
+    display_id: DisplayIdParam,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum RecordActionParam {
+    Start,
+    Stop,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct RecordDisplayParams {
+    display_id: DisplayIdParam,
+    #[schemars(description = "start or stop.")]
+    action: RecordActionParam,
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        always_load(tool(
+        always_load(tool::<CreateDisplayParams>(
             "create_display",
             "Create Agent Display",
             &[
@@ -21,18 +101,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "width and height are in points; scale is screenshot pixels per point. Every other tool uses screenshot pixels.",
                 "Put windows on it with launch_app or place_window, then operate it with computer.",
             ],
-            object(
-                json!({
-                    "title": { "type": "string", "description": "Short task title shown to the user, e.g. \"Book flights\". Give each of the session's displays its own." },
-                    "new": { "type": "boolean", "description": "Make another display instead of returning the latest. Each one makes the whole Mac reconfigure its screens: only when the task needs two at once. At most 4 per session." },
-                    "width": { "type": "integer", "minimum": 640, "maximum": 2560, "description": "Width in points, 640 to 2560. Default 1280. A wider display's screenshots are scaled down to fit the image limit." },
-                    "height": { "type": "integer", "minimum": 480, "maximum": 1600, "description": "Height in points, 480 to 1600. Default 800." }
-                }),
-                &[],
-            ),
             PLAIN,
         )),
-        tool(
+        tool::<UseDisplayParams>(
             "use_display",
             "Attach to the user's screen or a phone",
             &[
@@ -50,23 +121,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "wait_for_control and end_display then take its display_id; input goes straight to the phone, never through the user's",
                 "pointer or keyboard, and needs no \"Allow agents on your screens\". The user may be asked on a card first.",
             ],
-            object(
-                json!({
-                    "screen": { "type": "string", "description": "\"main\" (default) or part of a physical display's name, such as \"Studio Display\" or \"Built-in\". Omit if passing screen_id." },
-                    "screen_id": { "type": "integer", "description": "Exact physical screen_id from a previous use_display reply's screens list. Omit if passing screen." },
-                    "phone": { "type": "string", "description": "Attach to a connected phone: \"any\" when one is connected, its phone_id or part of its name from phones, or a platform (android, ios_usb, iphone_mirroring, ios_simulator). Not with screen or screen_id." },
-                    "user_instruction": user_instruction("operate this phone"),
-                    "reason": { "type": "string", "description": "With phone: a short reason the user sees if they are asked." },
-                    "timeout_seconds": { "type": "number", "minimum": 5, "maximum": 300, "description": "With phone: seconds to wait for the user's answer if they are asked. Default 60." },
-                    "title": { "type": "string", "description": "Short task title shown to the user while attached." },
-                    "purpose": purpose_schema(),
-                    "expect_seconds": expect_seconds_schema()
-                }),
-                &[],
-            ),
             PLAIN,
         ),
-        tool(
+        tool::<EndDisplayParams>(
             "end_display",
             "End Agent Display",
             &[
@@ -75,13 +132,12 @@ pub(super) fn tools() -> Vec<Value> {
                 "On a physical User Display, it detaches without closing or moving any window. On a phone, it detaches and closes nothing.",
                 "Your other displays, if any, go on.",
             ],
-            object(json!({ "display_id": display_id() }), &["display_id"]),
             Hints {
                 destructive: true,
                 ..PLAIN
             },
         ),
-        tool(
+        tool::<RecordDisplayParams>(
             "record_display",
             "Record the display to video",
             &[
@@ -90,13 +146,6 @@ pub(super) fn tools() -> Vec<Value> {
                 "their paths, and under sound which apps are heard: only an app whose every window is on your display.",
                 "A recording also stops when the display ends, and after 30 minutes. The user sees that the display is being recorded.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "action": { "type": "string", "enum": ["start", "stop"], "description": "start or stop." }
-                }),
-                &["display_id", "action"],
-            ),
             PLAIN,
         ),
     ]

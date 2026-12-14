@@ -1,15 +1,126 @@
 //! Tools that read and act on a window's elements.
 
 use super::parameters::{
-    at_step_end_schema, display_id, element_match, expect_seconds_schema, in_seconds_schema,
-    max_depth, object, purpose_schema, tree_root, turn, window_id,
+    AtStepEndParam, DisplayIdParam, ElementMatchParam, ExpectSecondsParam, InSecondsParam,
+    MaxDepthParam, PurposeParam, TreeRootParam, TurnParam, WindowIdParam,
 };
 use super::{PLAIN, READ_ONLY, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct GetWindowStateParams {
+    display_id: DisplayIdParam,
+    window_id: WindowIdParam,
+    root: Option<TreeRootParam>,
+    max_depth: Option<MaxDepthParam>,
+    #[schemars(
+        description = "false leaves out the window image and returns the tree only. Default true."
+    )]
+    image: Option<bool>,
+    #[schemars(
+        description = "Your state for this window once the call ends: use, free or done. See set_disposition."
+    )]
+    turn: Option<TurnParam>,
+    purpose: Option<PurposeParam>,
+    in_seconds: Option<InSecondsParam>,
+    at_step_end: Option<AtStepEndParam>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ElementActionParam {
+    Press,
+    Click,
+    DoubleClick,
+    RightClick,
+    ShowMenu,
+    Focus,
+    SetValue,
+    InsertText,
+    ReadText,
+    ScrollIntoView,
+    Increment,
+    Decrement,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ElementResultParam {
+    State,
+    Changes,
+    None,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct ActOnElementParams {
+    display_id: DisplayIdParam,
+    window_id: WindowIdParam,
+    #[schemars(description = "The bracketed number from get_window_state.")]
+    element: i64,
+    action: ElementActionParam,
+    #[schemars(description = "Text for set_value and insert_text.")]
+    value: Option<String>,
+    #[schemars(
+        description = "Only for press on an Electron app's menu bar item. true: a real click once the user allows it. false: the item's keyboard shortcut, which some apps ignore while a text field has focus. Default: a real click only while a text field has focus."
+    )]
+    real_input: Option<bool>,
+    #[schemars(description = "What to return after the action. Default state.")]
+    result: Option<ElementResultParam>,
+    root: Option<TreeRootParam>,
+    max_depth: Option<MaxDepthParam>,
+    #[schemars(
+        description = "Your state for this window once the call ends: use, free or done. See set_disposition."
+    )]
+    turn: Option<TurnParam>,
+    purpose: Option<PurposeParam>,
+    expect_seconds: Option<ExpectSecondsParam>,
+    in_seconds: Option<InSecondsParam>,
+    at_step_end: Option<AtStepEndParam>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct WaitForChangeParams {
+    display_id: DisplayIdParam,
+    window_id: WindowIdParam,
+    root: Option<TreeRootParam>,
+    max_depth: Option<MaxDepthParam>,
+    #[schemars(
+        description = "Fire on any element appearing, changing or going away. Default: true unless appears or disappears is given."
+    )]
+    changed: Option<bool>,
+    #[schemars(
+        description = "Fire when more elements match than that tree had, such as a new row. Give role, text or both."
+    )]
+    appears: Option<ElementMatchParam>,
+    #[schemars(
+        description = "Fire when fewer elements match than that tree had, such as a spinner gone. Give role, text or both."
+    )]
+    disappears: Option<ElementMatchParam>,
+    #[schemars(
+        description = "Seconds to wait, at most 120. Default 30; 0 checks once.",
+        range(min = 0.0, max = 120.0)
+    )]
+    timeout_seconds: Option<f64>,
+    #[schemars(
+        description = "Your state for this window once the call ends: use, free or done. See set_disposition."
+    )]
+    turn: Option<TurnParam>,
+    purpose: Option<PurposeParam>,
+    in_seconds: Option<InSecondsParam>,
+    at_step_end: Option<AtStepEndParam>,
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        tool(
+        tool::<GetWindowStateParams>(
             "get_window_state",
             "See one window",
             &[
@@ -19,23 +130,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "max_depth (a branch with unread children is marked \"more inside\"), then read that branch with root.",
                 "On a phone, window 1 is its screen, and the tree comes from Android UI Automator or WebDriverAgent.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "window_id": window_id(),
-                    "root": tree_root(),
-                    "max_depth": max_depth(),
-                    "image": { "type": "boolean", "description": "false leaves out the window image and returns the tree only. Default true." },
-                    "turn": turn("this window"),
-                    "purpose": purpose_schema(),
-                    "in_seconds": in_seconds_schema(),
-                    "at_step_end": at_step_end_schema()
-                }),
-                &["display_id", "window_id"],
-            ),
             READ_ONLY,
         ),
-        tool(
+        tool::<ActOnElementParams>(
             "act_on_element",
             "Act on a window element",
             &[
@@ -55,34 +152,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "On a phone: press, click and focus tap; double_click double-taps; right_click and show_menu long-press;",
                 "set_value and insert_text tap the element and type; read_text reads it.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "window_id": window_id(),
-                    "element": { "type": "integer", "description": "The bracketed number from get_window_state." },
-                    "action": { "type": "string", "enum": [
-                        "press", "click", "double_click", "right_click", "show_menu", "focus", "set_value", "insert_text",
-                        "read_text", "scroll_into_view", "increment", "decrement"
-                    ] },
-                    "value": { "type": "string", "description": "Text for set_value and insert_text." },
-                    "real_input": {
-                        "type": "boolean",
-                        "description": "Only for press on an Electron app's menu bar item. true: a real click once the user allows it. false: the item's keyboard shortcut, which some apps ignore while a text field has focus. Default: a real click only while a text field has focus."
-                    },
-                    "result": { "type": "string", "enum": ["state", "changes", "none"], "description": "What to return after the action. Default state." },
-                    "root": tree_root(),
-                    "max_depth": max_depth(),
-                    "turn": turn("this window"),
-                    "purpose": purpose_schema(),
-                    "expect_seconds": expect_seconds_schema(),
-                    "in_seconds": in_seconds_schema(),
-                    "at_step_end": at_step_end_schema()
-                }),
-                &["display_id", "window_id", "element", "action"],
-            ),
             PLAIN,
         ),
-        tool(
+        tool::<WaitForChangeParams>(
             "wait_for_change",
             "Wait for a window to change",
             &[
@@ -97,31 +169,6 @@ pub(super) fn tools() -> Vec<Value> {
                 "400 elements: in a long window, such as a chat",
                 "history, pass root to watch the part you need.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "window_id": window_id(),
-                    "root": tree_root(),
-                    "max_depth": max_depth(),
-                    "changed": {
-                        "type": "boolean",
-                        "description": "Fire on any element appearing, changing or going away. Default: true unless appears or disappears is given."
-                    },
-                    "appears": element_match("Fire when more elements match than that tree had, such as a new row."),
-                    "disappears": element_match("Fire when fewer elements match than that tree had, such as a spinner gone."),
-                    "timeout_seconds": {
-                        "type": "number",
-                        "minimum": 0,
-                        "maximum": 120,
-                        "description": "Seconds to wait, at most 120. Default 30; 0 checks once."
-                    },
-                    "turn": turn("this window"),
-                    "purpose": purpose_schema(),
-                    "in_seconds": in_seconds_schema(),
-                    "at_step_end": at_step_end_schema()
-                }),
-                &["display_id", "window_id"],
-            ),
             READ_ONLY,
         ),
     ]

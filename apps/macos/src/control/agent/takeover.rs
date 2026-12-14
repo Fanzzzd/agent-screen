@@ -10,7 +10,34 @@ use agent_screen_model::request::{Answer, HelpAsked, Kind, Resolution, Woken};
 use agent_screen_model::takeover_end::{Hearing, Step};
 use futures::FutureExt;
 use gpui::{AsyncApp, Entity};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[derive(Serialize)]
+struct ReportContextReply {
+    automatic: bool,
+    consent: bool,
+    version: String,
+    revision: Option<String>,
+    dirty: Option<bool>,
+    macos: String,
+    aerospace: bool,
+    titles: Vec<String>,
+    private: Vec<String>,
+    name: Option<String>,
+    log: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileReportParams {
+    agent: Option<String>,
+    title: Option<String>,
+    fingerprint: Option<String>,
+    url: Option<String>,
+    body: Option<String>,
+    via: Option<String>,
+}
 
 /// What only the app knows for an agent's bug report (ADR 0024):
 /// the setting, the macOS version, whether AeroSpace runs, the
@@ -56,48 +83,45 @@ pub(super) async fn report_context(
     // The app's own build: what the user updates. The client's
     // process may be older.
     let build = agent_screen_mcp::diagnostics::build_identity(env!("CARGO_PKG_VERSION"));
-    Ok(json!({
-        "automatic": automatic,
-        "consent": consent,
-        "version": build.package_version,
-        "revision": build.git_revision,
-        "dirty": build.dirty,
-        "macos": crate::reports::macos_version(),
-        "aerospace": aerospace,
-        "titles": titles,
-        "private": labels.into_iter().chain(who).collect::<Vec<_>>(),
-        "name": name,
-        "log": log,
-    }))
+    serde_json::to_value(ReportContextReply {
+        automatic,
+        consent,
+        version: build.package_version,
+        revision: build.git_revision,
+        dirty: build.dirty,
+        macos: crate::reports::macos_version(),
+        aerospace,
+        titles,
+        private: labels.into_iter().chain(who).collect(),
+        name,
+        log,
+    })
+    .map_err(|e| ControlError::failed(e.to_string()))
 }
 
 /// Queue a redacted bug report for the menu bar (ADR 0024). A relay may
 /// submit immediately when the user has already agreed on the card.
 pub(super) async fn file_report(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
     use agent_screen_model::report::{self as model, Filed, Via};
+    let req: FileReportParams = p.decode()?;
     let prefix = format!(
         "https://github.com/{}/issues/new?template={}&",
         model::REPO,
         model::TEMPLATE
     );
     let filing = model::Filing {
-        agent: p.string("agent").unwrap_or_else(|| "An agent".into()),
-        title: p
-            .string("title")
+        agent: req.agent.unwrap_or_else(|| "An agent".into()),
+        title: req
+            .title
             .ok_or_else(|| ControlError::invalid("title is required"))?,
-        fingerprint: p.string("fingerprint").unwrap_or_default(),
-        url: p
-            .string("url")
+        fingerprint: req.fingerprint.unwrap_or_default(),
+        url: req
+            .url
             .filter(|u| u.starts_with(&prefix) && u.len() <= model::MAX_URL)
             .ok_or_else(|| ControlError::invalid(format!("url must start with {prefix}")))?,
-        body: p
-            .string("body")
-            .unwrap_or_default()
-            .chars()
-            .take(20_000)
-            .collect(),
+        body: req.body.unwrap_or_default().chars().take(20_000).collect(),
     };
-    let via = match p.string("via").as_deref() {
+    let via = match req.via.as_deref() {
         Some("relay") => Via::Relay,
         _ => Via::Form,
     };

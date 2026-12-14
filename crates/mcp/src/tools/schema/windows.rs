@@ -1,15 +1,98 @@
 //! Tools for finding and placing windows.
 
 use super::parameters::{
-    at_step_end_schema, display_id, expect_seconds_schema, in_seconds_schema, object,
-    purpose_schema, turn, user_instruction,
+    AtStepEndParam, DisplayIdParam, ExpectSecondsParam, InSecondsParam, PurposeParam, TurnParam,
 };
 use super::{PLAIN, READ_ONLY, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum WindowAccessActionParam {
+    Grant,
+    Revoke,
+    Return,
+    Status,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct WindowAccessParams {
+    display_id: DisplayIdParam,
+    action: WindowAccessActionParam,
+    #[schemars(
+        description = "For grant and revoke: app names or bundle ids, e.g. \"Safari\" or \"com.utmapp.UTM\"."
+    )]
+    apps: Option<Vec<String>>,
+    #[schemars(
+        description = "For grant: every app. For return: every Handover. revoke without apps takes back the whole grant."
+    )]
+    all: Option<bool>,
+    #[schemars(description = "For return: the Handover to give back.")]
+    window_id: Option<i64>,
+    #[schemars(
+        description = "The user's own words from this chat that tell you to do this; required for grant and return, quoted exactly. Agent Screen can't see the chat; it shows and records them."
+    )]
+    user_instruction: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct ListWindowsParams {
+    display_id: DisplayIdParam,
+    #[schemars(
+        description = "List your apps' windows that opened off the display, and your windows that left it."
+    )]
+    strays: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct PlaceWindowParams {
+    display_id: DisplayIdParam,
+    #[schemars(
+        description = "The window to move: a stray, the user's (on their screen or on a display no session uses), one on another of your displays, another session's (it moves by turn), or one already here."
+    )]
+    window_id: Option<i64>,
+    #[schemars(
+        description = "Instead of window_id: the app whose front window to move, by name or bundle id, e.g. \"UTM\" or \"com.utmapp.UTM\"."
+    )]
+    app: Option<String>,
+    #[schemars(description = "Left edge in screenshot pixels from the display's left edge.")]
+    x: Option<f64>,
+    #[schemars(description = "Top edge in screenshot pixels from the display's top edge.")]
+    y: Option<f64>,
+    #[schemars(description = "Width in screenshot pixels.")]
+    width: Option<f64>,
+    #[schemars(description = "Height in screenshot pixels.")]
+    height: Option<f64>,
+    #[schemars(
+        description = "How long to wait for the user to answer a request for one of their windows, or for another session's window, 1 to 600. Default 120.",
+        range(min = 1.0, max = 600.0)
+    )]
+    timeout_seconds: Option<f64>,
+    #[schemars(
+        description = "The user's own words from this chat that tell you to take this window, quoted exactly. Agent Screen can't see the chat; it shows and records them."
+    )]
+    user_instruction: Option<String>,
+    #[schemars(
+        description = "Your state for this window once the call ends: use, free or done. See set_disposition."
+    )]
+    turn: Option<TurnParam>,
+    purpose: Option<PurposeParam>,
+    expect_seconds: Option<ExpectSecondsParam>,
+    in_seconds: Option<InSecondsParam>,
+    at_step_end: Option<AtStepEndParam>,
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        tool(
+        tool::<WindowAccessParams>(
             "window_access",
             "Use the user's windows on their word",
             &[
@@ -22,20 +105,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "you to take it again. revoke takes back the grant, or the apps named. return gives Handovers back,",
                 "never your own windows. return and status cover display_id only. Every action returns the status.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "action": { "type": "string", "enum": ["grant", "revoke", "return", "status"] },
-                    "apps": { "type": "array", "items": { "type": "string" }, "description": "For grant and revoke: app names or bundle ids, e.g. \"Safari\" or \"com.utmapp.UTM\"." },
-                    "all": { "type": "boolean", "description": "For grant: every app. For return: every Handover. revoke without apps takes back the whole grant." },
-                    "window_id": { "type": "integer", "description": "For return: the Handover to give back." },
-                    "user_instruction": user_instruction("do this; required for grant and return")
-                }),
-                &["display_id", "action"],
-            ),
             PLAIN,
         ),
-        tool(
+        tool::<ListWindowsParams>(
             "list_windows",
             "List windows on the display",
             &[
@@ -48,16 +120,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "On a virtual Agent Display it never lists the user's windows (call place_window to ask for one); on a User Display it lists the windows on that physical screen.",
                 "On a phone, its screen is window 1, and apps lists the package or bundle ids launch_app takes.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "strays": { "type": "boolean", "description": "List your apps' windows that opened off the display, and your windows that left it." }
-                }),
-                &["display_id"],
-            ),
             READ_ONLY,
         ),
-        tool(
+        tool::<PlaceWindowParams>(
             "place_window",
             "Place a window on the display",
             &[
@@ -77,25 +142,6 @@ pub(super) fn tools() -> Vec<Value> {
                 "or resize it there. For a window already on this display, no frame arguments leaves its frame unchanged.",
                 "An explicit frame stays below the reserved menu bar strip, and the result's window is the frame the window ended with.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "window_id": { "type": "integer", "description": "The window to move: a stray, the user's (on their screen or on a display no session uses), one on another of your displays, another session's (it moves by turn), or one already here." },
-                    "app": { "type": "string", "description": "Instead of window_id: the app whose front window to move, by name or bundle id, e.g. \"UTM\" or \"com.utmapp.UTM\"." },
-                    "x": { "type": "number", "description": "Left edge in screenshot pixels from the display's left edge." },
-                    "y": { "type": "number", "description": "Top edge in screenshot pixels from the display's top edge." },
-                    "width": { "type": "number", "description": "Width in screenshot pixels." },
-                    "height": { "type": "number", "description": "Height in screenshot pixels." },
-                    "timeout_seconds": { "type": "number", "minimum": 1, "maximum": 600, "description": "How long to wait for the user to answer a request for one of their windows, or for another session's window, 1 to 600. Default 120." },
-                    "user_instruction": user_instruction("take this window"),
-                    "turn": turn("this window"),
-                    "purpose": purpose_schema(),
-                    "expect_seconds": expect_seconds_schema(),
-                    "in_seconds": in_seconds_schema(),
-                    "at_step_end": at_step_end_schema()
-                }),
-                &["display_id"],
-            ),
             PLAIN,
         ),
     ]

@@ -20,6 +20,7 @@ use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
 use futures::channel::{mpsc, oneshot};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -593,17 +594,10 @@ async fn serve<R, W>(
             // no longer ends the connection.
             line = String::from_utf8_lossy(&bytes).into_owned();
         }
-        let Ok(Value::Object(request)) = serde_json::from_str::<Value>(line.trim_end()) else {
+        let Ok(request) = serde_json::from_str::<RpcRequest>(line.trim_end()) else {
             continue;
         };
-        let Some(method) = request
-            .get("method")
-            .and_then(Value::as_str)
-            .map(String::from)
-        else {
-            continue;
-        };
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let RpcRequest { id, method, params } = request;
         // Diagnostics never registers a session or touches the main/UI thread.
         if let Some(mut reply) = agent_screen_mcp::diagnostics::control_reply(
             id.clone(),
@@ -628,8 +622,8 @@ async fn serve<R, W>(
             lines.send(bytes).ok();
             continue;
         }
-        let params = match request.get("params") {
-            Some(Value::Object(params)) => params.clone(),
+        let params = match params {
+            Value::Object(params) => params,
             _ => Map::new(),
         };
         let (reply, answer) = oneshot::channel();
@@ -646,8 +640,11 @@ async fn serve<R, W>(
         }
         let lines = lines.clone();
         tokio::spawn(async move {
-            let message = match answer.await {
-                Ok(Ok(result)) => json!({ "id": id, "result": result }),
+            let mut bytes = match answer.await {
+                Ok(Ok(result)) => serde_json::to_vec(&RpcResultReply {
+                    id: &id,
+                    result: &result,
+                }),
                 Ok(Err(error)) => {
                     // front_blocked is internal: a click, type or key call
                     // queues it. Any other call that meets it just failed.
@@ -656,20 +653,27 @@ async fn serve<R, W>(
                         ControlError::ENDED_CURRENT_SESSION => ("ended", true),
                         code => (code, false),
                     };
-                    let mut err = json!({ "code": code, "message": error.message });
-                    if current_run {
-                        err["currentRun"] = json!(true);
-                    }
-                    if let Some(queue) = error.queue {
-                        err["queue"] = json!(queue);
-                    }
-                    json!({ "id": id, "error": err })
+                    serde_json::to_vec(&RpcErrorReply {
+                        id: &id,
+                        error: RpcErrorBody {
+                            code,
+                            message: &error.message,
+                            current_run,
+                            queue: error.queue.as_deref(),
+                        },
+                    })
                 }
-                Err(_) => {
-                    json!({ "id": id, "error": { "code": "failed", "message": "the app dropped the request" } })
-                }
-            };
-            let mut bytes = serde_json::to_vec(&message).unwrap_or_default();
+                Err(_) => serde_json::to_vec(&RpcErrorReply {
+                    id: &id,
+                    error: RpcErrorBody {
+                        code: "failed",
+                        message: "the app dropped the request",
+                        current_run: false,
+                        queue: None,
+                    },
+                }),
+            }
+            .unwrap_or_default();
             bytes.push(b'\n');
             // The writer ends first when the connection drops.
             lines.send(bytes).ok();
@@ -685,6 +689,38 @@ async fn serve<R, W>(
     }
     // An aborted writer reports itself cancelled.
     write_task.await.ok();
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    #[serde(default)]
+    id: Value,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Serialize)]
+struct RpcResultReply<'a> {
+    id: &'a Value,
+    result: &'a Map<String, Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcErrorBody<'a> {
+    code: &'a str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    current_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue: Option<&'a [Value]>,
+}
+
+#[derive(Serialize)]
+struct RpcErrorReply<'a> {
+    id: &'a Value,
+    error: RpcErrorBody<'a>,
 }
 
 #[cfg(test)]

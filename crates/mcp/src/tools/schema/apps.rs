@@ -1,14 +1,88 @@
 //! Tools for apps: notes, launching and window turns.
 
-use super::parameters::{
-    at_step_end_schema, display_id, in_seconds_schema, object, purpose_schema,
-};
+use super::parameters::{AtStepEndParam, DisplayIdParam, InSecondsParam, PurposeParam, TurnParam};
 use super::{Hints, OPEN_WORLD, PLAIN, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum AppNotesActionParam {
+    Get,
+    List,
+    Set,
+    Append,
+    Delete,
+    Reset,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct AppNotesParams {
+    #[schemars(
+        description = "get one app's note, list every note, set or append to one, delete it, or reset it to the built-in note."
+    )]
+    action: AppNotesActionParam,
+    #[schemars(
+        description = "The app's bundle id, such as com.tencent.WeWorkMac. Required except for list."
+    )]
+    bundle_id: Option<String>,
+    #[schemars(description = "For set and append: the text, as short lines of UI tips.")]
+    note: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct LaunchAppParams {
+    display_id: DisplayIdParam,
+    #[schemars(
+        description = "App name (\"Safari\", \"Finder\"), bundle id (\"com.apple.Safari\") or the absolute path of an .app bundle (\"/tmp/build/MyApp.app\"). Required, except on a phone with open."
+    )]
+    app: Option<String>,
+    #[schemars(
+        description = "A URL (https://…, file://…) or a file path starting with / or ~/ to open in the app. Relative paths are refused."
+    )]
+    open: Option<String>,
+    #[schemars(
+        description = "Command-line arguments for a new instance of the app, passed as given."
+    )]
+    arguments: Option<Vec<String>>,
+    #[schemars(description = "Environment variables for a new instance of the app.")]
+    environment: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum DispositionParam {
+    Keep,
+    Close,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct SetDispositionParams {
+    display_id: DisplayIdParam,
+    #[schemars(
+        description = "A window on the display, from list_windows. Required with disposition."
+    )]
+    window_id: Option<i64>,
+    #[schemars(description = "keep or close.")]
+    disposition: Option<DispositionParam>,
+    #[schemars(description = "use, free or done.")]
+    turn: Option<TurnParam>,
+    purpose: Option<PurposeParam>,
+    in_seconds: Option<InSecondsParam>,
+    at_step_end: Option<AtStepEndParam>,
+}
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        tool(
+        tool::<AppNotesParams>(
             "app_notes",
             "Read or record notes on operating an app",
             &[
@@ -21,17 +95,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "Never store chat messages, document text, people's names or other personal data, or credentials.",
                 "delete removes an app's note (a built-in note stays off until reset); reset restores the note Agent Screen ships, if any.",
             ],
-            object(
-                json!({
-                    "action": { "type": "string", "enum": ["get", "list", "set", "append", "delete", "reset"], "description": "get one app's note, list every note, set or append to one, delete it, or reset it to the built-in note." },
-                    "bundle_id": { "type": "string", "description": "The app's bundle id, such as com.tencent.WeWorkMac. Required except for list." },
-                    "note": { "type": "string", "description": "For set and append: the text, as short lines of UI tips." }
-                }),
-                &["action"],
-            ),
             PLAIN,
         ),
-        tool(
+        tool::<LaunchAppParams>(
             "launch_app",
             "Launch an app on the display",
             &[
@@ -47,19 +113,9 @@ pub(super) fn tools() -> Vec<Value> {
                 "ask the user before making one or signing in.",
                 "On a phone, app is a package or bundle id (list_windows lists them), and open alone opens a URL in its default app.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "app": { "type": "string", "description": "App name (\"Safari\", \"Finder\"), bundle id (\"com.apple.Safari\") or the absolute path of an .app bundle (\"/tmp/build/MyApp.app\"). Required, except on a phone with open." },
-                    "open": { "type": "string", "description": "A URL (https://…, file://…) or a file path starting with / or ~/ to open in the app. Relative paths are refused." },
-                    "arguments": { "type": "array", "items": { "type": "string" }, "description": "Command-line arguments for a new instance of the app, passed as given." },
-                    "environment": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment variables for a new instance of the app." }
-                }),
-                &["display_id"],
-            ),
             OPEN_WORLD,
         ),
-        tool(
+        tool::<SetDispositionParams>(
             "set_disposition",
             "Keep or close a window when the display goes",
             &[
@@ -74,18 +130,6 @@ pub(super) fn tools() -> Vec<Value> {
                 "Without window_id, turn covers every window on the display. Pass purpose (<=40 chars) to declare what you are doing,",
                 "and in_seconds or at_step_end with turn: free to promise waiting peers when you will yield.",
             ],
-            object(
-                json!({
-                    "display_id": display_id(),
-                    "window_id": { "type": "integer", "description": "A window on the display, from list_windows. Required with disposition." },
-                    "disposition": { "type": "string", "enum": ["keep", "close"], "description": "keep or close." },
-                    "turn": { "type": "string", "enum": ["use", "free", "done"], "description": "use, free or done." },
-                    "purpose": purpose_schema(),
-                    "in_seconds": in_seconds_schema(),
-                    "at_step_end": at_step_end_schema()
-                }),
-                &["display_id"],
-            ),
             Hints {
                 idempotent: true,
                 ..PLAIN

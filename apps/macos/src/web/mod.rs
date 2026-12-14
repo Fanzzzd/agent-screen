@@ -13,9 +13,11 @@ use crate::model::DisplayId;
 use agent_screen_model::web_preview::TOKEN_BYTES;
 use futures::channel::mpsc;
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::ffi::c_void;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -66,6 +68,12 @@ fn random_token_bytes() -> [u8; TOKEN_BYTES] {
     out
 }
 
+#[derive(Serialize, Deserialize)]
+struct WebStateFile {
+    port: u16,
+    pid: u32,
+}
+
 fn write_state_file(port: u16) -> std::io::Result<()> {
     let path = agent_screen_mcp::endpoint::web_state_path();
     if let Some(parent) = path.parent() {
@@ -73,11 +81,11 @@ fn write_state_file(port: u16) -> std::io::Result<()> {
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).ok();
     }
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let body = json!({
-        "port": port,
-        "pid": std::process::id(),
+    let body = serde_json::to_string(&WebStateFile {
+        port,
+        pid: std::process::id(),
     })
-    .to_string();
+    .map_err(std::io::Error::other)?;
     std::fs::write(&tmp, body)?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).ok();
     std::fs::rename(&tmp, &path)?;
@@ -100,10 +108,9 @@ pub(crate) fn delete_state() {
     let Ok(contents) = std::fs::read_to_string(&path) else {
         return;
     };
-    let owns = serde_json::from_str::<Value>(&contents)
+    let owns = serde_json::from_str::<WebStateFile>(&contents)
         .ok()
-        .and_then(|v| v.get("pid")?.as_u64())
-        .is_none_or(|pid| pid == u64::from(std::process::id()));
+        .is_none_or(|state| state.pid == std::process::id());
     if owns {
         std::fs::remove_file(path).ok();
     }
@@ -230,34 +237,48 @@ pub(crate) fn preview_url(display: DisplayId) -> Option<String> {
     reg.tokens.url_of(display, state.port)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DebugStatus {
+    port: Option<u16>,
+    state_file: PathBuf,
+    encoded_frames: u64,
+    main_thread_encodes: u64,
+    active_clients: usize,
+    active_feeds: usize,
+    feed_generation: Option<u64>,
+}
+
 pub(crate) fn debug_status() -> Value {
-    let state_path = agent_screen_mcp::endpoint::web_state_path();
+    let state_file = agent_screen_mcp::endpoint::web_state_path();
     let (encoded_frames, main_thread_encodes) = encode::counts();
-    let Some(state) = SERVER.get() else {
-        return json!({
-            "port": Value::Null,
-            "stateFile": state_path,
-            "encodedFrames": encoded_frames,
-            "mainThreadEncodes": main_thread_encodes,
-            "activeClients": 0,
-            "activeFeeds": 0,
-            "feedGeneration": Value::Null,
-        });
+    let status = if let Some(state) = SERVER.get() {
+        let reg = state.registry.lock();
+        let active_clients = reg
+            .feeds
+            .values()
+            .map(|f| f.active_clients.load(Ordering::Relaxed))
+            .sum();
+        let feed_generation = reg.feeds.values().next().map(|f| f.generation);
+        DebugStatus {
+            port: Some(state.port),
+            state_file,
+            encoded_frames,
+            main_thread_encodes,
+            active_clients,
+            active_feeds: reg.feeds.len(),
+            feed_generation,
+        }
+    } else {
+        DebugStatus {
+            port: None,
+            state_file,
+            encoded_frames,
+            main_thread_encodes,
+            active_clients: 0,
+            active_feeds: 0,
+            feed_generation: None,
+        }
     };
-    let reg = state.registry.lock();
-    let active_clients: usize = reg
-        .feeds
-        .values()
-        .map(|f| f.active_clients.load(Ordering::Relaxed))
-        .sum();
-    let feed_generation = reg.feeds.values().next().map(|f| f.generation);
-    json!({
-        "port": state.port,
-        "stateFile": state_path,
-        "encodedFrames": encoded_frames,
-        "mainThreadEncodes": main_thread_encodes,
-        "activeClients": active_clients,
-        "activeFeeds": reg.feeds.len(),
-        "feedGeneration": feed_generation,
-    })
+    serde_json::to_value(status).unwrap_or(Value::Null)
 }

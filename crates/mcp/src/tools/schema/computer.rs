@@ -1,14 +1,92 @@
 //! The computer tool: input to a whole display.
 
 use super::parameters::{
-    at_step_end_schema, coordinate, display_id, expect_seconds_schema, in_seconds_schema, object,
-    purpose_schema, turn,
+    AtStepEndParam, Coordinate, DisplayIdParam, ExpectSecondsParam, InSecondsParam, PurposeParam,
+    Region, TurnParam,
 };
 use super::{PLAIN, tool};
-use serde_json::{Value, json};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ComputerActionParam {
+    Screenshot,
+    LeftClick,
+    RightClick,
+    MiddleClick,
+    DoubleClick,
+    TripleClick,
+    MouseMove,
+    LeftClickDrag,
+    LeftMouseDown,
+    LeftMouseUp,
+    Scroll,
+    Type,
+    Key,
+    HoldKey,
+    CursorPosition,
+    Zoom,
+    Wait,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ScrollDirectionParam {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "fields exist to derive the MCP tool JSON schema")]
+struct ComputerParams {
+    display_id: DisplayIdParam,
+    action: ComputerActionParam,
+    coordinate: Option<Coordinate>,
+    start_coordinate: Option<Coordinate>,
+    region: Option<Region>,
+    #[schemars(
+        description = "type: the text. key: an xdotool chord such as \"Return\", \"cmd+l\" or \"cmd+shift+t\"; hold_key: the key to hold. Clicks, drags and scroll: held modifiers such as \"shift\" or \"cmd+shift\"."
+    )]
+    text: Option<String>,
+    #[schemars(description = "up, down, left or right. Default down.")]
+    scroll_direction: Option<ScrollDirectionParam>,
+    #[schemars(description = "Scroll wheel clicks. Default 3.")]
+    scroll_amount: Option<i64>,
+    #[schemars(description = "Seconds: for wait, at most 30; for hold_key, at most 10.")]
+    duration: Option<f64>,
+    #[schemars(
+        description = "false returns only the action's text, without the screenshot, for steps you don't need to see, such as a run of key presses. Default true."
+    )]
+    screenshot: Option<bool>,
+    #[schemars(
+        description = "For left_click, double_click, triple_click, left_click_drag or left_mouse_down, after a background attempt visibly had no effect: ask the user to allow their real pointer. It runs only once they allow it, or as their Autonomy Mode permits."
+    )]
+    real_input: Option<bool>,
+    #[schemars(
+        description = "For type and key: send the keys through the user's input method (pinyin, Japanese, Korean) so they compose; text is then the keys to press, such as \"nihao \" for 你好. Compose and commit in one call, at most 250 keys. It briefly brings the app to the front and uses the user's keyboard: only to test input-method behavior."
+    )]
+    via_input_method: Option<bool>,
+    #[schemars(
+        description = "With via_input_method: the input source for the call, such as com.apple.inputmethod.SCIM.ITABC. Default: the current one."
+    )]
+    input_source: Option<String>,
+    #[schemars(
+        description = "Your state for every window on the display once the call ends: use, free or done. See set_disposition."
+    )]
+    turn: Option<TurnParam>,
+    purpose: Option<PurposeParam>,
+    expect_seconds: Option<ExpectSecondsParam>,
+    in_seconds: Option<InSecondsParam>,
+    at_step_end: Option<AtStepEndParam>,
+}
 
 pub(super) fn tools() -> Vec<Value> {
-    vec![tool(
+    vec![tool::<ComputerParams>(
         "computer",
         "Operate the display",
         &[
@@ -37,48 +115,6 @@ pub(super) fn tools() -> Vec<Value> {
             "the display has run, 20 s at most: choose in the pop-up in your next call. A click aimed at a pop-up that closed",
             "since your last screenshot is refused and sends nothing.",
         ],
-        object(
-            json!({
-                "display_id": display_id(),
-                "action": { "type": "string", "enum": [
-                    "screenshot", "left_click", "right_click", "middle_click", "double_click", "triple_click",
-                    "mouse_move", "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll", "type", "key",
-                    "hold_key", "cursor_position", "zoom", "wait"
-                ] },
-                "coordinate": coordinate(),
-                "start_coordinate": coordinate(),
-                "region": {
-                    "type": "array",
-                    "items": { "type": "number" },
-                    "minItems": 4,
-                    "maxItems": 4,
-                    "description": "[x0, y0, x1, y1] in screenshot pixels, for zoom."
-                },
-                "text": { "type": "string", "description": "type: the text. key: an xdotool chord such as \"Return\", \"cmd+l\" or \"cmd+shift+t\"; hold_key: the key to hold. Clicks, drags and scroll: held modifiers such as \"shift\" or \"cmd+shift\"." },
-                "scroll_direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "up, down, left or right. Default down." },
-                "scroll_amount": { "type": "integer", "description": "Scroll wheel clicks. Default 3." },
-                "duration": { "type": "number", "description": "Seconds: for wait, at most 30; for hold_key, at most 10." },
-                "screenshot": { "type": "boolean", "description": "false returns only the action's text, without the screenshot, for steps you don't need to see, such as a run of key presses. Default true." },
-                "real_input": {
-                    "type": "boolean",
-                    "description": "For left_click, double_click, triple_click, left_click_drag or left_mouse_down, after a background attempt visibly had no effect: ask the user to allow their real pointer. It runs only once they allow it, or as their Autonomy Mode permits."
-                },
-                "via_input_method": {
-                    "type": "boolean",
-                    "description": "For type and key: send the keys through the user's input method (pinyin, Japanese, Korean) so they compose; text is then the keys to press, such as \"nihao \" for 你好. Compose and commit in one call, at most 250 keys. It briefly brings the app to the front and uses the user's keyboard: only to test input-method behavior."
-                },
-                "input_source": {
-                    "type": "string",
-                    "description": "With via_input_method: the input source for the call, such as com.apple.inputmethod.SCIM.ITABC. Default: the current one."
-                },
-                "turn": turn("every window on the display"),
-                "purpose": purpose_schema(),
-                "expect_seconds": expect_seconds_schema(),
-                "in_seconds": in_seconds_schema(),
-                "at_step_end": at_step_end_schema()
-            }),
-            &["display_id", "action"],
-        ),
         PLAIN,
     )]
 }
