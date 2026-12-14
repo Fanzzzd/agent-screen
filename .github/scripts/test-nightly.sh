@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests what nightly.yml relies on without a Mac or a key: the nightly
-# version (nightly-version.sh) and the Nightly feed, which names the
-# nightly and the latest release (apps/macos/scripts/appcast.sh).
+# version (nightly-version.sh), the Nightly feed, which names the
+# nightly and the latest release (apps/macos/scripts/appcast.sh), and the
+# 3-hour gap between nightlies (nightly-gap.sh).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -113,9 +114,30 @@ else
 fi
 
 for script in "$root/apps/macos/scripts/release.sh" "$root/apps/macos/scripts/bundle.sh" \
-  "$appcast_sh" "$version_sh" "$root/apps/macos/scripts/check-sparkle-order.sh"; do
+  "$appcast_sh" "$version_sh" "$root/apps/macos/scripts/check-sparkle-order.sh" "$root/.github/scripts/nightly-gap.sh"; do
   if bash -n "$script"; then ok "bash -n ${script#"$root"/}"; else fail "bash -n ${script#"$root"/}"; fi
 done
+
+# The 3-hour gap between unforced nightlies (nightly-gap.sh), read from
+# the `nightly` release as GitHub's API returns it.
+gap_sh="$root/.github/scripts/nightly-gap.sh"
+now=1765800000 # 2025-12-15T12:00:00Z
+release_json() { # DMG created_at
+  printf '{"body":"x","assets":[{"name":"appcast.xml","created_at":"2025-12-15T11:59:00Z"},{"name":"AgentScreen-0.1.50-nightly.20251215.3.dmg","created_at":"%s"}]}' "$1" >"$work/release.json"
+}
+gap() { if "$gap_sh" "$work/release.json" "$now" >/dev/null; then echo publish; else echo wait; fi; }
+: >"$work/release.json"
+expect "no nightly release yet: publish" publish "$(gap)"
+release_json 2025-12-15T08:59:59Z
+expect "3 hours and a second after the last DMG: publish" publish "$(gap)"
+release_json 2025-12-15T09:00:00Z
+expect "exactly 3 hours: publish" publish "$(gap)"
+release_json 2025-12-15T09:00:01Z
+expect "a second short of 3 hours: wait" wait "$(gap)"
+release_json 2025-12-15T11:00:00Z
+expect "an hour after: wait, though appcast.xml is newer" wait "$(gap)"
+printf '{"body":"x","assets":[{"name":"appcast.xml","created_at":"2025-12-15T11:59:00Z"}]}' >"$work/release.json"
+expect "a release with no DMG: publish" publish "$(gap)"
 
 if ((failed)); then
   echo "test-nightly: failed"

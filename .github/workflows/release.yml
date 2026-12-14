@@ -9,6 +9,10 @@
 # current version instead, skipping what's already done: to finish a
 # release that failed partway.
 #
+# A release ships only code that ran as a nightly for 2 hours first
+# (ADR 0012, Promotion): the decide job runs check-promoted.sh. "skip_soak",
+# for a security fix, drops the 2 hours but still needs the nightly.
+#
 # Secrets, in the `release` environment, which the owner limits to main:
 # - DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD: the Developer ID
 #   Application certificate and its private key.
@@ -34,6 +38,10 @@ on:
     inputs:
       publish:
         description: "Publish the current version, skipping what is already done"
+        type: boolean
+        default: false
+      skip_soak:
+        description: "Security fixes only: publish a nightly's code before it has run 2 hours"
         type: boolean
         default: false
 
@@ -65,6 +73,27 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
         run: .github/scripts/release-decision.sh "$EVENT" "$BEFORE"
+      # The release pull request's CI runs the same check, so it shows
+      # there before the merge.
+      - name: Did this code run as a nightly first?
+        if: >-
+          steps.decide.outputs.decision == 'release' &&
+          (github.event_name != 'workflow_dispatch' || inputs.publish)
+        env:
+          SKIP_SOAK: ${{ inputs.skip_soak }}
+          VERSION: ${{ steps.decide.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Finishing a release that knope already tagged ships nothing new.
+          if git rev-parse -q --verify "refs/tags/v$VERSION^{commit}" > /dev/null; then
+            echo "v$VERSION is already tagged."
+            exit 0
+          fi
+          if [[ "$SKIP_SOAK" == true ]]; then
+            .github/scripts/check-promoted.sh --skip-soak
+          else
+            .github/scripts/check-promoted.sh
+          fi
       - name: Did the release of this version publish?
         if: steps.decide.outputs.decision == 'unpublished'
         env:
@@ -80,7 +109,7 @@ jobs:
             echo "The release of v$VERSION from $BUMPED_IN is still running."
             exit 0
           fi
-          echo "::error::v$VERSION, on main since $BUMPED_IN, has no tag, and no Release run for it is still running. Run Release from the Actions tab with \"publish\" ticked."
+          echo "::error::v$VERSION, on main since $BUMPED_IN, has no tag, and no Release run for it is still running. Run Release from the Actions tab with \"publish\" ticked once that code has run 2 hours as a nightly (check-promoted.sh), or with \"skip_soak\" too for a security fix."
           exit 1
 
   build:

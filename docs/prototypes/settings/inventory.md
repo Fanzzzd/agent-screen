@@ -109,7 +109,7 @@ Client states (`Pill`), from `preview_rows("setup-agents-mixed")`: Claude Code L
 
 | Row | Title | Detail | Action |
 |---|---|---|---|
-| Update Channel, badge check | "Update Channel" / "更新渠道" | Stable "Releases only." / "仅正式发布的版本。"; Nightly "Daily builds from main before the next release." / "来自 main 的每日构建，提前体验新修复。"; note (secondary) "Version {v}" / "版本 {v}" (nightly adds the short commit) | segments "Stable" / "稳定版", "Nightly" / "每日构建" |
+| Update Channel, badge check | "Update Channel" / "更新渠道" | Stable "Releases only." / "仅正式发布的版本。"; Nightly "Builds of main a few hours after each change. Releases come from these." / "main 每次改动后几小时内的构建，正式版从中晋级。"; note (secondary) "Version {v}" / "版本 {v}" (nightly adds the short commit) | segments "Stable" / "稳定版", "Nightly" / "每日构建" |
 
 ## Footer
 
