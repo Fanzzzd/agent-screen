@@ -13,7 +13,7 @@ trap 'rm -rf "$fake"' EXIT
 cat >"$fake/gh" <<'GH'
 #!/usr/bin/env bash
 case "$*" in
-  *"/actions/runs/1 "* | *"/actions/runs/1") printf '1\tpush\tabc\tmain\t9\n' ;;
+  *"/actions/runs/1 "* | *"/actions/runs/1") printf '1\tpush\tabc\tmain\t9\t%s\n' "${FAKE_NAME:-CI}" ;;
   *"/attempts/1/jobs"*) printf '%b' "$FAKE_JOBS" ;;
   *"/check-runs/"*"/annotations"*)
     args="$*"
@@ -32,12 +32,12 @@ failed=0
 expect() { # <name> <rerun|keep> <jobs, id TAB name per line> [id=note ...]
   local name="$1" want="$2" jobs="$3" got out
   shift 3
-  local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_JOBS="$jobs")
+  local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_JOBS="$jobs" FAKE_NAME="${FAKE_NAME:-CI}")
   for note in "$@"; do env+=("FAKE_NOTE_${note%%=*}=${note#*=}"); done
   out="$(env "${env[@]}" "$script" 1 2>&1)" || { echo "FAIL $name: the script failed: $out"; failed=1; return; }
   got=keep
   [[ "$out" == *"(dry run)"* ]] && got=rerun
-  if [[ "$got" == "$want" ]]; then
+  if [[ "$got" == "$want" && "$out" == *"${WANT_OUT:-}"* ]]; then
     echo "ok   $name"
   else
     echo "FAIL $name: want $want, got $got: $out"
@@ -55,5 +55,10 @@ expect "a test failed, and the summary with it" keep \
 expect "only the summary failed" keep '12\tCI passed\n'
 expect "no runner for one job, a failed step in another" keep \
   '11\tmacOS build and tests\n13\tLinux checks\n' "11=$none" "13=Process completed with exit code 1."
+WANT_OUT="rerunning --failed" expect "a CI rerun keeps its passed jobs" rerun \
+  '11\tmacOS build and tests\n' "11=$none"
+# A Nightly reruns whole, so its decide job reads main's head again.
+FAKE_NAME=Nightly WANT_OUT="rerunning the whole run" expect "a Nightly build had no runner" rerun \
+  '21\tbuild\n' "21=$none"
 
 exit "$failed"
