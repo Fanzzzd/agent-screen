@@ -370,21 +370,24 @@ pub(super) fn attach(
                 object.insert("turnsNote".into(), json!(note));
             }
         }
-        Err(error) => {
-            let note = window_turn::notes(&entries);
-            // The text line stays for an older `AgentScreen mcp`; a newer
-            // one reads the fields and adds no second line.
-            if !error.message.contains("\nturns: ") {
-                error.message.push('\n');
-                error.message.push_str(&window_turn::line(&entries));
-            }
-            if let Some(note) = &note {
-                error.message.push(' ');
-                error.message.push_str(note);
-            }
-            error.turns = Some(Box::new((window_turn::value(&entries), note)));
-        }
+        Err(error) => put_on_error(error, &entries),
     }
+}
+
+/// The `entries` a reply reads, put on its error: merged into the ones the
+/// error already carries, as a timeout's (#542), and as a text line.
+pub(super) fn put_on_error(error: &mut ControlError, entries: &[window_turn::Entry]) {
+    // The text line stays for an older `AgentScreen mcp`; a newer one
+    // reads the fields and adds no second line.
+    if !error.message.contains("\nturns: ") {
+        error.message.push('\n');
+        error.message.push_str(&window_turn::line(entries));
+    }
+    if let Some(note) = window_turn::notes(entries) {
+        error.message.push(' ');
+        error.message.push_str(&note);
+    }
+    window_turn::merge(&mut error.turns, entries);
 }
 
 /// Display `id` ended (rules 10, 13, 14, 19): its place in every line and

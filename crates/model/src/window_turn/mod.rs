@@ -711,6 +711,25 @@ pub fn value(entries: &[Entry]) -> Value {
     serde_json::from_str(&array(entries)).unwrap_or(Value::Null)
 }
 
+/// Entries `later` read after `earlier`, into one list: a later entry for
+/// a window replaces the earlier one, and keeps the earlier `ev` and `why`
+/// when it has none, since a session hears a change once (#542).
+pub fn merge(earlier: &mut Vec<Entry>, later: &[Entry]) {
+    for entry in later {
+        match earlier.iter_mut().find(|e| e.w == entry.w) {
+            Some(old) => {
+                let mut new = entry.clone();
+                if new.ev.is_none() {
+                    new.ev = old.ev;
+                    new.why = old.why;
+                }
+                *old = new;
+            }
+            None => earlier.push(entry.clone()),
+        }
+    }
+}
+
 /// The `turns` line for a reply made of text, or an error's text.
 pub fn line(entries: &[Entry]) -> String {
     format!("turns: {}", array(entries))

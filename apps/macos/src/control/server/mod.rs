@@ -45,12 +45,12 @@ pub(crate) struct ControlError {
     pub queue: Option<Vec<Value>>,
     /// The `turns` entries and their note the reply carries (ADR 0030), as
     /// on a result, so the MCP side hears an error's turn news too (#542).
-    pub turns: Option<Box<(Value, Option<String>)>>,
+    pub turns: Vec<agent_screen_model::window_turn::Entry>,
 }
 
 impl ControlError {
     /// The `error` object of a reply on the wire.
-    fn into_wire(self) -> Value {
+    pub(in crate::control) fn into_wire(self) -> Value {
         // front_blocked is internal: a click, type or key call queues it.
         // Any other call that meets it just failed.
         let (code, current_run) = match self.code {
@@ -65,9 +65,9 @@ impl ControlError {
         if let Some(queue) = self.queue {
             err["queue"] = json!(queue);
         }
-        if let Some((turns, note)) = self.turns.map(|t| *t) {
-            err["turns"] = turns;
-            if let Some(note) = note {
+        if !self.turns.is_empty() {
+            err["turns"] = agent_screen_model::window_turn::value(&self.turns);
+            if let Some(note) = agent_screen_model::window_turn::notes(&self.turns) {
                 err["turnsNote"] = json!(note);
             }
         }
@@ -85,7 +85,7 @@ impl ControlError {
             message: m.into(),
             blocked: None,
             queue: None,
-            turns: None,
+            turns: Vec::new(),
         }
     }
 
@@ -95,7 +95,7 @@ impl ControlError {
             message: m.into(),
             blocked: None,
             queue,
-            turns: None,
+            turns: Vec::new(),
         }
     }
 
