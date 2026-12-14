@@ -25,8 +25,10 @@ unassigned='was not acquired by Runner'
 IFS=$'\t' read -r latest_attempt event head_sha head_branch workflow_id < <(
   gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_sha, .head_branch, .workflow_id] | @tsv')
 attempt="${ATTEMPT:-$latest_attempt}"
+# CI's summary job, CI passed, fails whenever another job did. It carries
+# no annotation of its own, and a rerun of the failed jobs reruns it too.
 jobs="$(gh api --paginate "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=100" \
-  --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.id)\t\(.name)"')"
+  --jq '.jobs[] | select(.name != "CI passed") | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.id)\t\(.name)"')"
 
 if [[ -z "$jobs" ]]; then
   echo "Run $run attempt $attempt: no failed or cancelled job."

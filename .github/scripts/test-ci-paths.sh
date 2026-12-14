@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Tests ci-paths.sh, which lets a documentation-only pull request skip the
+# macOS build, and checks that no Rust test reads a file it would skip.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+check="$here/ci-paths.sh"
+root="$(cd "$here/../.." && pwd)"
+
+failed=0
+expect() { # <name> <true|false> <changed paths, one per line>
+  local got
+  got="$("$check" <<<"$3" 2>/dev/null)"
+  if [[ "$got" == "macos=$2" ]]; then
+    echo "ok   $1"
+  else
+    echo "FAIL $1: want macos=$2, got $got"
+    failed=1
+  fi
+}
+
+# Skipped: documentation, the website, the issue forms.
+expect "an ADR" false "docs/adr/0001-skylight-input.md"
+expect "a docs image" false "docs/media/hero.png"
+expect "the website's worker" false "apps/website/src/index.ts"
+expect "a website script" false "apps/website/scripts/version-media.mjs"
+expect "an issue form" false ".github/ISSUE_TEMPLATE/bug_report.yml"
+expect "root Markdown" false "CONTRIBUTING.md
+CONTEXT.md
+CHANGELOG.md"
+expect "a changeset" false ".changeset/keep-window.md"
+expect "an e2e note" false "tests/e2e/README.md"
+expect "docs and website together" false "docs/DEVELOPMENT.md
+apps/website/package.json
+SECURITY.md"
+
+# Run: files the macOS job's tests read.
+expect "README.md" true "README.md"
+expect "docs/clients.md" true "docs/clients.md"
+expect "the agent snippet" true "docs/agents/AGENTS.md"
+expect "the skill" true "skills/agent-screen/SKILL.md"
+expect "a website page" true "apps/website/public/mcp-clients/index.html"
+expect "llms.txt" true "apps/website/public/llms.txt"
+
+# Run: code, CI and anything unknown.
+expect "app source" true "apps/macos/src/main.rs"
+expect "Markdown in the app" true "apps/macos/NOTES.md"
+expect "Markdown in a crate" true "crates/mcp/README.md"
+expect "vendored Markdown" true "vendor/gpui_apple/README.md"
+expect "a workflow" true ".github/workflows/ci.yml"
+expect "a CI script" true ".github/scripts/ci-paths.sh"
+expect "Cargo.lock" true "Cargo.lock"
+expect "an e2e script" true "tests/e2e/src/bin/robust.rs"
+expect "a docs change with code" true "docs/DEVELOPMENT.md
+crates/model/src/lib.rs"
+expect "a file renamed out of the docs" true "docs/old.md
+crates/model/src/old.rs"
+expect "no path" true ""
+
+# A Rust test that reads a repository file outside its crate joins
+# CARGO_MANIFEST_DIR with ../.. and names the file in a string. Each such
+# path must run the macOS build.
+seen=0
+while IFS= read -r file; do
+  grep -q '"\.\./\.\."' "$file" || continue
+  while IFS= read -r path; do
+    seen=$((seen + 1))
+    probe="$path"
+    [[ "$path" == *.* ]] || probe="$path/x"
+    expect "${file#"$root"/} reads $path" true "$probe"
+  done < <(grep -oE '"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*"' "$file" | tr -d '"' |
+    grep -E '/|\.(md|txt|html|xml|json|toml)$' | grep -vE '^\.\./' | sort -u)
+done < <(grep -rl --include='*.rs' 'CARGO_MANIFEST_DIR' "$root/crates" "$root/apps/macos")
+if ((seen < 6)); then
+  echo "FAIL the scan found $seen repository paths in Rust tests; it should see at least 6"
+  failed=1
+fi
+
+exit "$failed"

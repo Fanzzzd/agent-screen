@@ -136,6 +136,9 @@ jobs:
         run: .github/scripts/test-visual-evidence.sh
       - name: Do the changeset rules hold?
         run: .github/scripts/test-changeset.sh
+      # The paths that let a pull request skip the macOS build, below.
+      - name: Do the CI path rules hold?
+        run: .github/scripts/test-ci-paths.sh
 
       # A reminder on main, not a gate: pr-evidence.yml gates pull requests.
       - name: Does the app change come with a changeset?
@@ -177,11 +180,47 @@ jobs:
       - run: cargo nextest run -p agent-screen-model -p agent-screen-store --locked
       - run: cargo test --doc -p agent-screen-model -p agent-screen-store --locked
 
+  # Whether a pull request needs the macOS build. A pull request that
+  # changes only documentation, the website or the issue forms skips it
+  # (ci-paths.sh says which paths). Pushes and manual runs always build.
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.paths.outputs.macos }}
+    steps:
+      # A pull request checks out its merge commit: the first parent is the
+      # base, so the diff between them is the pull request's change.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: .github/scripts
+      - id: paths
+        name: Does the change need the macOS build?
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" != pull_request ]]; then
+            echo "A $EVENT run always builds on macOS."
+            echo macos=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only --no-renames HEAD^1 HEAD | .github/scripts/ci-paths.sh >> "$GITHUB_OUTPUT"
+
   # One macOS job per pull request: each extra one is another chance that
   # no runner takes it. The job id stays `rust` so the cache key does too.
+  # A job its if: skips reports as passing a required check, so a skipped
+  # build never blocks a merge. When the path check fails, the build runs.
   rust:
     name: macOS build and tests
-    if: github.event_name != 'pull_request' || github.head_ref != 'release' || github.event.pull_request.head.repo.full_name != github.repository
+    needs: changes
+    if: >-
+      !cancelled() &&
+      needs.changes.outputs.macos != 'false' &&
+      (github.event_name != 'pull_request' || github.head_ref != 'release' || github.event.pull_request.head.repo.full_name != github.repository)
     # apple-metal needs the macOS 26 SDK.
     runs-on: macos-26
     # A warm run takes 3 minutes, a cold one 18.
@@ -260,3 +299,32 @@ jobs:
       - run: |
           chmod +x AgentScreen
           ./AgentScreen --version
+
+  # One check that sums up the run, for a ruleset to require: it fails when
+  # a job failed or was cancelled, and passes when the macOS jobs were
+  # skipped on purpose.
+  ci-passed:
+    name: CI passed
+    needs: [changes, linux, rust, starts-on-macos-15]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Did every job pass or skip on purpose?
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          LINUX: ${{ needs.linux.result }}
+          RUST: ${{ needs.rust.result }}
+          MACOS_15: ${{ needs.starts-on-macos-15.result }}
+        run: |
+          set -euo pipefail
+          bad=0
+          for job in "Changed paths=$CHANGES" "Linux checks=$LINUX" \
+            "macOS build and tests=$RUST" "starts-on-macos-15=$MACOS_15"; do
+            echo "$job"
+            case "${job#*=}" in
+              success | skipped) ;;
+              *) bad=1 ;;
+            esac
+          done
+          exit "$bad"
