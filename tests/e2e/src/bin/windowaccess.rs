@@ -92,6 +92,23 @@ fn same_frame(a: &Frame, b: &Frame) -> bool {
         && (a.height - b.height).abs() <= 2.0
 }
 
+/// The entry for `window` in an error text's `turns: [...]` line; `Null`
+/// when it has none.
+fn turn_entry(text: &str, window: u64) -> Value {
+    text.rfind("turns: [")
+        .and_then(|at| {
+            serde_json::Deserializer::from_str(&text[at + "turns: ".len()..])
+                .into_iter::<Value>()
+                .next()?
+                .ok()
+        })
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .find(|e| e["w"] == window)
+        .unwrap_or(Value::Null)
+}
+
 fn ids(v: &Value) -> Vec<u64> {
     v.as_array()
         .map(|a| {
@@ -621,26 +638,31 @@ impl Steps<'_> {
         );
 
         // Two sessions asking for the same window: stage asks while client holds
-        // it, and declining names the live holder session and connection state.
-        let decline_stage = answer_soon(stage_id, false);
+        // it. They take turns with no card (ADR 0030): the holder just used it,
+        // so stage waits in line and answers window_pending naming the holder.
+        let no_card = answer_soon(stage_id, false);
         let stage_ask = stage.call(
             "placeWindow",
             json!({
                 "sessionKey": "stage",
                 "displayId": stage_id,
                 "windowId": window,
-                "timeoutSeconds": 10
+                "timeoutSeconds": 3
             }),
         );
-        let stage_answered = decline_stage.join().expect("decline stage")?;
+        let card_answered = no_card.join().expect("answer stage")?;
         let stage_err = stage_ask.err().map(|e| e.to_string()).unwrap_or_default();
+        let wait = turn_entry(&stage_err, window);
         check(
-            "declining a second session's request names the live holder session",
-            stage_answered["answered"] == true
-                && stage_err.contains("Window access")
-                && stage_err.contains("[session ")
-                && stage_err.contains("connection open]"),
-            format!("err={stage_err:?}, answered={stage_answered}"),
+            "a second session's request opens no card and waits, naming the live holder",
+            card_answered["answered"] == false
+                && stage_err.contains("window_pending")
+                && wait["st"] == "wait"
+                && wait["pst"] == "use"
+                && wait["peer"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("· Window access")),
+            format!("err={stage_err:?}, card={card_answered}"),
         );
 
         // Dead session expiry (#189): closing client without end_display holds the
