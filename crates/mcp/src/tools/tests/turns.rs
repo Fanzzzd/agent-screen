@@ -129,3 +129,25 @@ async fn an_errors_text_line_and_fields_both_reach_the_agent_once() {
     assert_eq!(m.matches(r#""purpose":"checkout""#).count(), 1, "{m}");
     assert_eq!(m.matches("\nturns: ").count(), 1, "{m}");
 }
+
+#[tokio::test]
+async fn one_windows_holder_from_the_text_and_news_from_the_fields_stay_together() {
+    // The window left this session and another holds it: the text line
+    // says who and why, the fields say it left. One entry keeps both.
+    const SAME: &str = r#"{"code":"failed","message":"could not open the URL\nturns: [{\"w\":5,\"app\":\"Field\",\"st\":\"held\",\"by\":\"other\",\"purpose\":\"checkout\",\"eta\":30}]","turns":[{"w":5,"app":"Field","st":"gone","ev":"left","why":"done"}]}"#;
+    let (control, _) = scripted(vec![("setDisposition", Err(SAME))]);
+    let Err(error) = tool(
+        "set_disposition",
+        serde_json::json!({ "display_id": 7, "window_id": 5, "turn": "done" }),
+        &control,
+    )
+    .await
+    else {
+        panic!("the failure is an error")
+    };
+    let m = &error.message;
+    assert_eq!(times(m), 1, "{m}");
+    assert_eq!(m.matches(r#""purpose":"checkout""#).count(), 1, "{m}");
+    assert_eq!(m.matches(r#""eta":30"#).count(), 1, "{m}");
+    assert_eq!(m.matches(r#""w":5"#).count(), 1, "{m}");
+}

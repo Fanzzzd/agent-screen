@@ -214,24 +214,64 @@ impl Turns {
         TURNS.try_with(|t| t.borrow_mut().add(entries, note)).ok();
     }
 
-    /// Take an error text's `turns: [...]` line, and the notes after it,
-    /// into the running tool call's news. Outside a tool call, or when the
-    /// line doesn't parse, the text keeps it.
-    fn collect_line(message: &mut String) {
+    /// Take an error's turn news into the running tool call's: its text's
+    /// `turns: [...]` line, kept for an older host, and its fields. They
+    /// describe one reply, so an entry for the same window is one entry:
+    /// the line's, which can hold the holder's `purpose` and `eta`, with
+    /// what only the fields say, such as `ev`, added. Outside a tool call
+    /// the text keeps its line.
+    fn collect_error(message: &mut String, fields: Option<&Object>) {
         const MARK: &str = "\nturns: ";
-        let Some(at) = message.rfind(MARK) else {
+        let mut entries: Vec<Value> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut cut = None;
+        if let Some(at) = message.rfind(MARK) {
+            let tail = &message[at + MARK.len()..];
+            let mut values = serde_json::Deserializer::from_str(tail).into_iter::<Value>();
+            if let Some(Ok(Value::Array(line))) = values.next() {
+                let rest = tail[values.byte_offset()..].trim();
+                if !rest.is_empty() {
+                    notes.push(rest.to_string());
+                }
+                entries = line;
+                cut = Some(at);
+            }
+        }
+        if let Some(fields) = fields {
+            for entry in fields
+                .get("turns")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let w = entry.get("w");
+                match entries.iter_mut().find(|e| e.get("w") == w) {
+                    Some(Value::Object(known)) => {
+                        if let Value::Object(more) = entry {
+                            for (key, value) in more {
+                                known.entry(key.clone()).or_insert_with(|| value.clone());
+                            }
+                        }
+                    }
+                    _ => entries.push(entry.clone()),
+                }
+            }
+            if let Some(note) = fields.get("turnsNote").and_then(Value::as_str) {
+                notes.push(note.to_string());
+            }
+        }
+        if entries.is_empty() && notes.is_empty() {
             return;
-        };
-        let tail = &message[at + MARK.len()..];
-        let mut values = serde_json::Deserializer::from_str(tail).into_iter::<Value>();
-        let Some(Ok(Value::Array(entries))) = values.next() else {
-            return;
-        };
-        let rest = tail[values.byte_offset()..].trim();
-        let note = (!rest.is_empty()).then_some(rest);
-        if TURNS
-            .try_with(|t| t.borrow_mut().add(&entries, note))
-            .is_ok()
+        }
+        let added = TURNS.try_with(|t| {
+            let mut t = t.borrow_mut();
+            t.add(&entries, None);
+            for note in &notes {
+                t.add(&[], Some(note));
+            }
+        });
+        if added.is_ok()
+            && let Some(at) = cut
         {
             message.truncate(at);
         }
@@ -353,14 +393,9 @@ impl Control {
         match &mut reply {
             Ok(object) => Turns::collect(object),
             Err(error) => {
-                // The app's text line, kept for an older host, may name
-                // windows its fields don't: collect it first, since it was
-                // read first, then the fields. The tool's answer says the
-                // merged news once (`tools::with_turns`).
-                Turns::collect_line(&mut error.message);
-                if let Some(turns) = &error.turns {
-                    Turns::collect(turns);
-                }
+                // The tool's answer says the merged news once
+                // (`tools::with_turns`).
+                Turns::collect_error(&mut error.message, error.turns.as_deref());
             }
         }
         reply
