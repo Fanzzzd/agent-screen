@@ -18,14 +18,18 @@ pub struct Frame {
 }
 
 /// The room around each floating card in its window, top, left, bottom,
-/// right, where the app draws the card's shadow (`theme::PANEL_MARGIN`).
-pub const CARD_MARGIN: [f64; 4] = [8., 28., 40., 28.];
+/// right, where the app draws the card's shadow: its elevation's whole
+/// extent (`Panel::Floating`).
+#[must_use]
+pub fn card_margin() -> [f64; 4] {
+    agent_screen_model::elevation::FLOATING.margin()
+}
 
 impl Frame {
-    /// The card in this window: the window less `CARD_MARGIN`.
+    /// The card in this window: the window less `card_margin()`.
     #[must_use]
     pub fn card(&self) -> Self {
-        let [top, left, bottom, right] = CARD_MARGIN;
+        let [top, left, bottom, right] = card_margin();
         Self {
             id: self.id,
             layer: self.layer,

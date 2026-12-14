@@ -137,7 +137,7 @@ impl Setup {
                     .role(Role::TabList)
                     .tab_index(0)
                     .rounded(px(9.))
-                    .focus_visible(move |s| s.shadow(vec![kit::ring_shadow(ring)]))
+                    .focus_visible(move |s| s.shadow(vec![kit::elevation::focus_ring(ring)]))
                     .on_key_down(move |e: &KeyDownEvent, _, cx| {
                         let down = match e.keystroke.key.as_str() {
                             "down" => true,

@@ -319,7 +319,7 @@ impl Render for HelpCard {
         if queue {
             theme::in_margin(card)
         } else {
-            theme::shadowed(RADIUS, card)
+            theme::shadowed(kit::Panel::Floating, RADIUS, card)
         }
     }
 }

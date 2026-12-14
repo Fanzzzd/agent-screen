@@ -230,7 +230,7 @@ impl Render for InputBar {
                     .border_1()
                     .border_color(theme.card_border)
                     .rounded(px(HEIGHT / 2.))
-                    .shadow(theme::panel_shadow())
+                    .shadow(kit::Panel::Floating.shadows())
                     .text_size(px(12.))
                     .text_color(theme.label)
                     .whitespace_nowrap()

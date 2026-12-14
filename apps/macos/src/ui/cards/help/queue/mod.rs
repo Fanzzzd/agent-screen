@@ -11,7 +11,7 @@ use super::HelpCard;
 use crate::core::Core;
 use crate::i18n::t;
 use crate::ui::kit::{
-    BUTTONS, Badge, GAP, PADDING, RADIUS, Tone, card_button, clock, label_row, painted,
+    BUTTONS, Badge, GAP, PADDING, Panel, RADIUS, Tone, card_button, clock, label_row, painted,
     reason_text, title_row, zh,
 };
 use crate::ui::shell::{hint, tell};
@@ -70,7 +70,7 @@ impl HelpCard {
             .when(!asking, |d| d.border_1().border_color(theme.card_border))
             .rounded(px(RADIUS))
             // The one shadow, at the card's height as it paints.
-            .shadow(theme::panel_shadow())
+            .shadow(Panel::Floating.shadows())
             .text_color(theme.label)
             // The window takes the card's height once it is painted. The
             // card has its content's height, wherever the window is.

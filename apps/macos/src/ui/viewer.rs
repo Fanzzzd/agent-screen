@@ -1,6 +1,7 @@
 //! The Viewer: the large panel that mirrors one Agent Display and forwards
 //! the user's input to it.
 
+use super::kit::{Panel, elevation};
 use super::pointer;
 use super::shell::{Shell, tell};
 use super::status::{AccessLine, Kind, Status, Wait};
@@ -521,7 +522,7 @@ impl Viewer {
                     }),
             );
         // The card draws the one outline and the one shadow (`native::own_shadow`).
-        theme::shadowed(RADIUS, card).into_any_element()
+        theme::shadowed(Panel::Floating, RADIUS, card).into_any_element()
     }
 }
 
@@ -2157,7 +2158,7 @@ impl Viewer {
             .border_color(theme.card_border)
             .rounded(px(PHONE_RADIUS))
             // The one shadow: the window has none (`native::own_shadow`).
-            .shadow(theme::panel_shadow())
+            .shadow(Panel::Floating.shadows())
             .overflow_hidden()
             .child(measure("viewer-phone"))
             .child(header_row)
@@ -2564,13 +2565,7 @@ fn segmented(
             .when(selected, |d| {
                 d.bg(theme.segment)
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .shadow(vec![gpui::BoxShadow {
-                        color: gpui::black().opacity(0.12),
-                        offset: point(px(0.), px(1.)),
-                        blur_radius: px(2.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
+                    .shadow(elevation::raised())
             })
             .when(!selected, |d| d.hover(|s| s.bg(theme.control_hover)))
             .on_click(cx.listener(move |viewer: &mut Viewer, _, _, cx| {

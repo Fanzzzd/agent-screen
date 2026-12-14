@@ -6,7 +6,7 @@ use super::widgets::{self, Frame};
 use super::{AgentRow, Blocks, Pill, Prompt, Setup, TEST_PROMPT};
 use crate::i18n::t;
 use crate::mac::native::{self, MenuAction, Native};
-use crate::ui::kit::key_button;
+use crate::ui::kit::{elevation, key_button};
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use agent_screen_model::settings::{self as rules, client_row};
@@ -250,13 +250,7 @@ impl Setup {
             .when(!action, |d| d.py(px(1.)))
             .when(flash, |d| {
                 d.bg(theme.accent.opacity(0.15))
-                    .shadow(vec![gpui::BoxShadow {
-                        color: theme.accent,
-                        offset: gpui::point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(1.5),
-                        inset: true,
-                    }])
+                    .shadow(vec![elevation::inset_ring(theme.accent, 1.5)])
             })
             .child(
                 div()

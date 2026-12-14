@@ -27,6 +27,7 @@ pub mod direct_input;
 pub mod display_drag;
 pub mod display_picture;
 pub mod display_policy;
+pub mod elevation;
 pub mod ended;
 pub mod front_hold;
 pub mod give_list;

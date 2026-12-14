@@ -18,7 +18,7 @@ pub(crate) trait Keyboard: StatefulInteractiveElement + Styled + Sized {
         let ring = theme.accent;
         self.tab_index(0)
             // A ring outside the control, so the layout doesn't move.
-            .focus_visible(move |s| s.shadow(vec![ring_shadow(ring)]))
+            .focus_visible(move |s| s.shadow(vec![super::elevation::focus_ring(ring)]))
             .on_click(move |_, _, cx| action(cx))
             .on_key_down(move |e: &KeyDownEvent, _, cx| {
                 if matches!(e.keystroke.key.as_str(), "enter" | "space")
@@ -32,16 +32,6 @@ pub(crate) trait Keyboard: StatefulInteractiveElement + Styled + Sized {
 }
 
 impl Keyboard for gpui::Stateful<gpui::Div> {}
-
-pub(crate) fn ring_shadow(color: Hsla) -> gpui::BoxShadow {
-    gpui::BoxShadow {
-        color,
-        offset: gpui::point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(2.),
-        inset: false,
-    }
-}
 
 /// A pill's resting color, its hover and its text.
 #[derive(Clone, Copy)]

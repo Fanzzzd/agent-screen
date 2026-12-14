@@ -68,13 +68,11 @@ pub(super) fn reminder(
                     gpui::Animation::new(Duration::from_millis(2400)),
                     move |d, t| {
                         let swell = (t * 2. * std::f32::consts::TAU).cos() * -0.5 + 0.5;
-                        d.shadow(vec![gpui::BoxShadow {
-                            color: orange.opacity(0.85 * swell),
-                            offset: gpui::point(px(0.), px(0.)),
-                            blur_radius: px(4. + 10. * swell),
-                            spread_radius: px(2. * swell),
-                            inset: true,
-                        }])
+                        d.shadow(vec![kit::elevation::inset_glow(
+                            orange.opacity(0.85 * swell),
+                            4. + 10. * swell,
+                            2. * swell,
+                        )])
                     },
                 ),
         )

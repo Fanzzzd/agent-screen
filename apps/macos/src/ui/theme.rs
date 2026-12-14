@@ -1,20 +1,12 @@
 //! Colors and the icon set. Light and dark follow the system appearance.
 
+use crate::ui::kit::Panel;
 use gpui::{
-    App, AssetSource, Bounds, BoxShadow, Div, Hsla, IntoElement, ParentElement, PathBuilder,
-    Pixels, Result, SharedString, Styled, Window, WindowAppearance, canvas, div, point, px, rgb,
-    rgba,
+    App, AssetSource, Bounds, Div, Hsla, IntoElement, ParentElement, PathBuilder, Pixels, Result,
+    SharedString, Styled, Window, WindowAppearance, canvas, div, point, px, rgb, rgba,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
-
-/// Room around a floating card in its window, top, left, bottom, right,
-/// where the app draws the card's shadow (`native::own_shadow`). On macOS
-/// 26 WindowServer draws a panel's shadow and a light outline around the
-/// whole window, at its own corner radius and a frame behind the card, so
-/// a card that draws its own border showed two outlines. Every floating
-/// card draws one outline, its border, and one shadow, this one.
-pub(crate) const PANEL_MARGIN: [f64; 4] = [8., 28., 40., 28.];
 
 /// A small count (rows, steps, tiles) as `f32`; counts past `u16::MAX`
 /// saturate, far beyond anything laid out.
@@ -37,43 +29,27 @@ pub(crate) fn ceil_count(value: f32) -> usize {
     value.max(0.).ceil() as usize
 }
 
-const PANEL_SHADOW: [(f32, f32, f32); 2] = [
-    // Opacity, drop, blur: a tight contact shadow and a soft wide one.
-    (0.12, 1., 2.5),
-    (0.28, 10., 28.),
-];
-
-/// A floating card's shadow, as Peek's.
-pub(crate) fn panel_shadow() -> Vec<BoxShadow> {
-    PANEL_SHADOW
-        .iter()
-        .map(|&(opacity, drop, blur)| BoxShadow {
-            color: gpui::black().opacity(opacity),
-            offset: point(px(0.), px(drop)),
-            blur_radius: px(blur),
-            spread_radius: px(0.),
-            inset: false,
-        })
-        .collect()
-}
-
 /// A window's root for a floating card with corners of `radius`: the card
-/// fills the window less `PANEL_MARGIN`, with its shadow behind it. The
-/// card keeps its own border, the one outline.
-pub(crate) fn shadowed(radius: f32, card: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(crate::num::to_f32(m)));
+/// fills the window less `panel`'s margin, with its shadow behind it. On
+/// macOS 26 WindowServer draws a panel's shadow and a light outline around
+/// the whole window, at its own corner radius and a frame behind the card,
+/// so a card that draws its own border showed two outlines. Every floating
+/// card draws one outline, its border, and one shadow, this one
+/// (`native::own_shadow`).
+pub(crate) fn shadowed(panel: Panel, radius: f32, card: impl IntoElement) -> Div {
+    let [top, left, bottom, right] = panel.margin().map(|m| px(crate::num::to_f32(m)));
     let place = |d: Div| d.absolute().top(top).left(left).bottom(bottom).right(right);
     div()
         .size_full()
         .relative()
-        .child(place(div()).rounded(px(radius)).shadow(panel_shadow()))
+        .child(place(div()).rounded(px(radius)).shadow(panel.shadows()))
         .child(place(div()).child(card))
 }
 
-/// The window's root around content that draws its own shadow: the content
-/// fills the window less `PANEL_MARGIN`.
+/// The window's root around a floating panel that draws its own shadow:
+/// the panel fills the window less its margin.
 pub(crate) fn in_margin(content: impl IntoElement) -> Div {
-    let [top, left, bottom, right] = PANEL_MARGIN.map(|m| px(crate::num::to_f32(m)));
+    let [top, left, bottom, right] = Panel::Floating.margin().map(|m| px(crate::num::to_f32(m)));
     div().size_full().relative().child(
         div()
             .absolute()
