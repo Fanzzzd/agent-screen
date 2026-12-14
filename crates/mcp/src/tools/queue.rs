@@ -154,9 +154,12 @@ pub(super) async fn app_notes(
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
+    use crate::protocol::ControlMethod;
     use agent_screen_model::app_notes as notes;
     if p.action == AppNotesActionParam::List {
-        let reply = control.call("appNotesGet", json!({})).await?;
+        let reply = control
+            .call(ControlMethod::AppNotesGet.as_ref(), json!({}))
+            .await?;
         return Ok(Output::Object(Value::Object(reply)));
     }
     let bundle = p.bundle_id.ok_or_else(|| {
@@ -166,7 +169,10 @@ pub(super) async fn app_notes(
     let reply = match p.action {
         AppNotesActionParam::Get => {
             control
-                .call("appNotesGet", json!({ "bundleId": bundle }))
+                .call(
+                    ControlMethod::AppNotesGet.as_ref(),
+                    json!({ "bundleId": bundle }),
+                )
                 .await?
         }
         AppNotesActionParam::Set | AppNotesActionParam::Append => {
@@ -175,7 +181,7 @@ pub(super) async fn app_notes(
             notes::note_text(&note).map_err(|e| ControlError::invalid(e.to_string()))?;
             control
                 .call(
-                    "appNotesSet",
+                    ControlMethod::AppNotesSet.as_ref(),
                     json!({ "bundleId": bundle, "note": note, "append": p.action == AppNotesActionParam::Append }),
                 )
                 .await?
@@ -183,7 +189,7 @@ pub(super) async fn app_notes(
         AppNotesActionParam::Delete | AppNotesActionParam::Reset => {
             control
                 .call(
-                    "appNotesDelete",
+                    ControlMethod::AppNotesDelete.as_ref(),
                     json!({ "bundleId": bundle, "resetDefaults": p.action == AppNotesActionParam::Reset }),
                 )
                 .await?

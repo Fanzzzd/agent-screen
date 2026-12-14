@@ -8,6 +8,7 @@ use super::schema::parameters::tree_scope;
 use super::windows::strayed_note;
 use super::{Cancelled, Output, image, text};
 use crate::control::{Control, ControlError, ErrorCode, Object};
+use crate::protocol::{CancelWaitForChangeRequest, ControlMethod, WindowStateRequest};
 use crate::session::Session;
 use agent_screen_model::tree::Scope;
 use serde_json::{Value, json};
@@ -75,7 +76,13 @@ pub(super) async fn wait_for_change(
     let reply = tokio::select! {
         reply = call => reply,
         () = cancelled => {
-            control.call_open("cancelWaitForChange", json!({ "waitId": wait })).await.ok();
+            control
+                .call_open_typed(
+                    ControlMethod::CancelWaitForChange,
+                    &CancelWaitForChangeRequest { wait_id: wait },
+                )
+                .await
+                .ok();
             return Err(ControlError::new("failed", "the call was cancelled"));
         }
     };
@@ -555,16 +562,18 @@ async fn window_state_reply(
     scope: Scope,
     image: bool,
 ) -> Result<Object, ControlError> {
-    let mut params = json!({
-        "displayId": display,
-        "windowId": window,
-        "root": scope.root,
-        "maxDepth": scope.max_depth
-    });
-    if !image {
-        params["image"] = json!(false);
-    }
-    let state = control.call("windowState", params).await?;
+    let state = control
+        .call_typed(
+            ControlMethod::WindowState,
+            &WindowStateRequest {
+                display_id: display,
+                window_id: window,
+                root: scope.root,
+                max_depth: scope.max_depth,
+                image: (!image).then_some(false),
+            },
+        )
+        .await?;
     if scope.root.is_some() && state.get("root") != Some(&json!(scope.root)) {
         return Err(ControlError::new(
             "failed",

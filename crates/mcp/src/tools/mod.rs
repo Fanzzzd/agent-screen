@@ -21,6 +21,7 @@ use self::schema::elements::{ActOnElementParams, GetWindowStateParams, WaitForCh
 use self::schema::support::EmptyParams;
 use self::schema::windows::PlaceWindowParams;
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{ControlMethod, SetDispositionRequest};
 use crate::session::Session;
 use serde_json::{Value, json};
 
@@ -65,20 +66,19 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
         let window = window.or(placed);
         // place_window by app name that placed nothing names no window.
         if window.is_some() || name == "computer" {
-            let mut params = json!({ "displayId": display, "windowId": window });
-            if let Some(t) = turn.turn {
-                params["turn"] = json!(t);
-            }
-            if let Some(purpose) = turn.purpose {
-                params["purpose"] = json!(purpose);
-            }
-            if let Some(in_seconds) = turn.in_seconds {
-                params["inSeconds"] = json!(in_seconds);
-            }
-            if turn.at_step_end {
-                params["atStepEnd"] = json!(true);
-            }
-            control.call("setDisposition", params).await.ok();
+            let req = SetDispositionRequest {
+                display_id: display,
+                window_id: window,
+                disposition: None,
+                turn: turn.turn.map(|t| t.as_ref().to_string()),
+                purpose: turn.purpose,
+                in_seconds: turn.in_seconds,
+                at_step_end: turn.at_step_end.then_some(true),
+            };
+            control
+                .call_typed(ControlMethod::SetDisposition, &req)
+                .await
+                .ok();
         }
     }
     outcome

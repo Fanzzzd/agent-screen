@@ -6,6 +6,7 @@ use super::schema::windows::{
     ListWindowsParams, PlaceWindowParams, WindowAccessActionParam, WindowAccessParams,
 };
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{ControlMethod, ListWindowsRequest, SetDispositionRequest};
 use crate::session::Session;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -15,9 +16,12 @@ pub(super) async fn list_windows(
     control: &Control,
 ) -> Result<Output, ControlError> {
     let reply = control
-        .call(
-            "listWindows",
-            json!({ "displayId": p.display_id.0, "strays": p.strays.unwrap_or(false) }),
+        .call_typed(
+            ControlMethod::ListWindows,
+            &ListWindowsRequest {
+                display_id: p.display_id.0,
+                strays: p.strays.unwrap_or(false),
+            },
         )
         .await?;
     Ok(Output::Object(Value::Object(reply)))
@@ -113,23 +117,18 @@ pub(super) async fn set_disposition(
             ));
         }
     };
-    let mut params = json!({ "displayId": p.display_id.0, "windowId": window });
-    if let Some(disposition) = p.disposition {
-        params["disposition"] = json!(disposition);
-    }
-    if let Some(t) = turn.turn {
-        params["turn"] = json!(t);
-    }
-    if let Some(purpose) = &turn.purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(in_seconds) = turn.in_seconds {
-        params["inSeconds"] = json!(in_seconds);
-    }
-    if turn.at_step_end {
-        params["atStepEnd"] = json!(true);
-    }
-    let reply = control.call("setDisposition", params).await?;
+    let req = SetDispositionRequest {
+        display_id: p.display_id.0,
+        window_id: window,
+        disposition: p.disposition.map(|d| d.as_ref().to_string()),
+        turn: turn.turn.map(|t| t.as_ref().to_string()),
+        purpose: turn.purpose.clone(),
+        in_seconds: turn.in_seconds,
+        at_step_end: turn.at_step_end.then_some(true),
+    };
+    let reply = control
+        .call_typed(ControlMethod::SetDisposition, &req)
+        .await?;
     let mut out = json!({});
     if let Some(disposition) = p.disposition {
         out["disposition"] = json!(disposition);

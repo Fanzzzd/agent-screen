@@ -23,6 +23,7 @@ core-foundation = "0.10"
 dirs = "6"
 fs-err = "3"
 futures = "0.3"
+insta = { version = "1", features = ["json"] }
 libc = "0.2"
 log = "0.4"
 parking_lot = "0.12"

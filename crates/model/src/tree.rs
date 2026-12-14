@@ -393,17 +393,22 @@ Menu bar (press a title to list its items):
 
     #[test]
     fn a_depth_cut_keeps_the_top_and_counts_what_it_hides() {
-        assert_eq!(
-            cut_depth(TREE, 0),
-            "\
-[0] toolbar
-  … 4 more inside
-[5] textfield \"Search\" at (600,20) 200×24
-Menu bar (press a title to list its items):
-[6] menubaritem \"File\""
-        );
-        let one = cut_depth(TREE, 1);
-        assert!(one.contains("[2] group \"Folders\"\n    … 2 more inside\n[5]"));
+        insta::assert_snapshot!(cut_depth(TREE, 0), @r###"
+        [0] toolbar
+          … 4 more inside
+        [5] textfield "Search" at (600,20) 200×24
+        Menu bar (press a title to list its items):
+        [6] menubaritem "File"
+        "###);
+        insta::assert_snapshot!(cut_depth(TREE, 1), @r###"
+        [0] toolbar
+          [1] button "Reply" at (40,20) 30×30
+          [2] group "Folders"
+            … 2 more inside
+        [5] textfield "Search" at (600,20) 200×24
+        Menu bar (press a title to list its items):
+        [6] menubaritem "File"
+        "###);
         assert_eq!(cut_depth(TREE, 5), TREE);
     }
 
@@ -418,15 +423,11 @@ Menu bar (press a title to list its items):
 [7] sheet \"Reply\"
 Menu bar (press a title to list its items):
 [6] menubaritem \"File\"";
-        assert_eq!(
-            changes(TREE, after).as_deref(),
-            Some(
-                "\
-~ [3] row \"Inbox\" selected at (60,100) 200×20
-+ [7] sheet \"Reply\"
-- [4] row \"Sent\" at (60,120) 200×20"
-            )
-        );
+        insta::assert_snapshot!(changes(TREE, after).unwrap(), @r###"
+        ~ [3] row "Inbox" selected at (60,100) 200×20
+        + [7] sheet "Reply"
+        - [4] row "Sent" at (60,120) 200×20
+        "###);
         assert_eq!(changes(TREE, TREE), None);
     }
 }

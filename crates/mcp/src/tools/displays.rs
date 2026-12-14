@@ -269,12 +269,18 @@ pub(super) async fn record_display(
     p: RecordDisplayParams,
     control: &Control,
 ) -> Result<Output, ControlError> {
+    use crate::protocol::{ControlMethod, DisplayOnlyRequest};
     let method = match p.action {
-        RecordActionParam::Start => "recordStart",
-        RecordActionParam::Stop => "recordStop",
+        RecordActionParam::Start => ControlMethod::RecordStart,
+        RecordActionParam::Stop => ControlMethod::RecordStop,
     };
     let reply = control
-        .call(method, json!({ "displayId": p.display_id.0 }))
+        .call_typed(
+            method,
+            &DisplayOnlyRequest {
+                display_id: p.display_id.0,
+            },
+        )
         .await?;
     Ok(Output::Object(Value::Object(reply)))
 }
@@ -283,8 +289,14 @@ pub(super) async fn end_display(
     p: EndDisplayParams,
     control: &Control,
 ) -> Result<Output, ControlError> {
+    use crate::protocol::{ControlMethod, DisplayOnlyRequest};
     let reply = control
-        .call("endDisplay", json!({ "displayId": p.display_id.0 }))
+        .call_typed(
+            ControlMethod::EndDisplay,
+            &DisplayOnlyRequest {
+                display_id: p.display_id.0,
+            },
+        )
         .await?;
     Ok(Output::Object(end_reply_output(&reply)))
 }

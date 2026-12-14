@@ -11,6 +11,7 @@ pub mod ledger;
 pub mod line;
 pub mod pipe;
 pub mod process;
+pub mod protocol;
 pub mod report;
 mod session;
 mod tools;

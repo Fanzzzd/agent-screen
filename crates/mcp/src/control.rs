@@ -443,6 +443,28 @@ impl Control {
         self.call_on(&connection, method, params).await
     }
 
+    /// Invoke a production control method with a typed serializable request.
+    pub async fn call_typed<R: serde::Serialize>(
+        &self,
+        method: crate::protocol::ControlMethod,
+        params: &R,
+    ) -> Result<Object, ControlError> {
+        let value =
+            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
+        self.call(method.as_ref(), value).await
+    }
+
+    /// Like [`Control::call_open`], using a typed control method and payload.
+    pub async fn call_open_typed<R: serde::Serialize>(
+        &self,
+        method: crate::protocol::ControlMethod,
+        params: &R,
+    ) -> Result<Object, ControlError> {
+        let value =
+            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
+        self.call_open(method.as_ref(), value).await
+    }
+
     async fn call_on(
         &self,
         connection: &Connection,

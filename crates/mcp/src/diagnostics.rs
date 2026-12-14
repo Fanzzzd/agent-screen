@@ -111,7 +111,7 @@ pub fn app_identity(package_version: &str) -> Value {
 /// Shared NDJSON dispatcher for the app's additive read-only method. It has
 /// no session, display, OS input, filesystem or GUI dependencies.
 pub fn control_reply(id: Value, method: &str, package_version: &str) -> Option<Value> {
-    (method == "getDiagnostics").then(|| {
+    (method == crate::protocol::ControlMethod::GetDiagnostics.as_ref()).then(|| {
         let mut reply = json!({ "result": app_identity(package_version) });
         reply["id"] = id;
         reply
@@ -324,8 +324,17 @@ pub fn run_cli(as_json: bool, package_version: &str) -> anyhow::Result<String> {
         .enable_all()
         .build()?
         .block_on(collect(Collector::Cli, package_version));
+    format_cli(
+        &report,
+        as_json,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+fn format_cli(report: &Report, as_json: bool, os: &str, arch: &str) -> anyhow::Result<String> {
     if as_json {
-        return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
+        return Ok(format!("{}\n", serde_json::to_string_pretty(report)?));
     }
     let app = report
         .app
@@ -339,8 +348,8 @@ pub fn run_cli(as_json: bool, package_version: &str) -> anyhow::Result<String> {
         report.app.status,
         app,
         report.instance,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
+        os,
+        arch,
         report.comparison,
         report.guidance,
     ))
@@ -630,6 +639,123 @@ mod tests {
                 env!("AGENTSCREEN_STAMPED_VERSION")
             );
         }
+    }
+
+    fn sample_report() -> Report {
+        let build = BuildIdentity {
+            package_version: "0.2.0".into(),
+            git_revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            dirty: Some(false),
+            profile: Some("release".into()),
+            target: Some("aarch64-apple-darwin".into()),
+            control_protocol_version: CONTROL_PROTOCOL_VERSION,
+        };
+        let identity = ProcessIdentity {
+            build,
+            bundle_version: None,
+            bundle_version_status: "not_collected".into(),
+        };
+        Report {
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            collector: Collector::Cli,
+            local: identity.clone(),
+            mcp_status: "not_collected",
+            app: AppReport {
+                status: AppStatus::Available,
+                identity: Some(identity),
+                ended_displays: vec![EndedDisplay {
+                    display: 7,
+                    reason: "end_display".into(),
+                    session: "pipe:1a2b3c4d".into(),
+                }],
+                displays: vec![
+                    "displays: user 1, ours 1, other-instance 0, closet 0, mirror-secondary 0"
+                        .into(),
+                ],
+                update_channel: Some("stable".into()),
+                shared_spaces: Some(false),
+            },
+            instance: "default".into(),
+            os: json!({"name": "macos", "arch": "aarch64"}),
+            comparison: "same_source_metadata",
+            guidance: "Collect get_diagnostics in the failing MCP session before restarting it.",
+        }
+    }
+
+    #[test]
+    fn cli_diagnostics_format_snapshots_stay_stable() {
+        let report = sample_report();
+        let text = format_cli(&report, false, "macos", "aarch64").unwrap();
+        insta::assert_snapshot!(text, @r###"
+        Agent Screen diagnostics
+        Collector: CLI. MCP identity not collected.
+        Local: 0.2.0 (revision 0123456789abcdef0123456789abcdef01234567, dirty false, profile release, target aarch64-apple-darwin)
+        App: Available; 0.2.0 (revision 0123456789abcdef0123456789abcdef01234567, dirty false, profile release, target aarch64-apple-darwin)
+        Instance: default
+        OS/architecture: macos/aarch64
+        Comparison: same_source_metadata
+
+        Collect get_diagnostics in the failing MCP session before restarting it.
+
+        Use AgentScreen diagnostics --json for the full report.
+        "###);
+        let json_out = format_cli(&report, true, "macos", "aarch64").unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        insta::with_settings!({ sort_maps => true }, {
+            insta::assert_json_snapshot!(parsed, @r###"
+            {
+              "app": {
+                "displays": [
+                  "displays: user 1, ours 1, other-instance 0, closet 0, mirror-secondary 0"
+                ],
+                "ended_displays": [
+                  {
+                    "display": 7,
+                    "reason": "end_display",
+                    "session": "pipe:1a2b3c4d"
+                  }
+                ],
+                "identity": {
+                  "build": {
+                    "control_protocol_version": 2,
+                    "dirty": false,
+                    "git_revision": "0123456789abcdef0123456789abcdef01234567",
+                    "package_version": "0.2.0",
+                    "profile": "release",
+                    "target": "aarch64-apple-darwin"
+                  },
+                  "bundle_version": null,
+                  "bundle_version_status": "not_collected"
+                },
+                "shared_spaces": false,
+                "status": "available",
+                "update_channel": "stable"
+              },
+              "collector": "cli",
+              "comparison": "same_source_metadata",
+              "guidance": "Collect get_diagnostics in the failing MCP session before restarting it.",
+              "instance": "default",
+              "local": {
+                "build": {
+                  "control_protocol_version": 2,
+                  "dirty": false,
+                  "git_revision": "0123456789abcdef0123456789abcdef01234567",
+                  "package_version": "0.2.0",
+                  "profile": "release",
+                  "target": "aarch64-apple-darwin"
+                },
+                "bundle_version": null,
+                "bundle_version_status": "not_collected"
+              },
+              "mcp_status": "not_collected",
+              "os": {
+                "arch": "aarch64",
+                "name": "macos"
+              },
+              "report_schema_version": 1
+            }
+            "###);
+        });
     }
 
     fn ends<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(

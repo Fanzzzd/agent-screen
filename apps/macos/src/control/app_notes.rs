@@ -4,13 +4,9 @@
 
 use super::agent::Args;
 use super::server::ControlError;
+use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::app_notes::{self, MAX_APPS, NOTE_MAX_BYTES};
 use serde_json::{Value, json};
-
-/// Whether `method` is one of them.
-pub(super) fn handles(method: &str) -> bool {
-    matches!(method, "appNotesGet" | "appNotesSet" | "appNotesDelete")
-}
 
 fn bundle_id(p: &Args<'_>) -> Result<Option<String>, ControlError> {
     p.string("bundleId")
@@ -19,12 +15,12 @@ fn bundle_id(p: &Args<'_>) -> Result<Option<String>, ControlError> {
 }
 
 /// Answer one; `changed` says whether the notes changed, for Settings.
-pub(super) fn handle(method: &str, p: &Args<'_>) -> Result<(Value, bool), ControlError> {
+pub(super) fn handle(method: ControlMethod, p: &Args<'_>) -> Result<(Value, bool), ControlError> {
     let before = crate::app_notes::revision();
     let reply = match method {
         // `{bundleId}` gives that app's note, null when it has none;
         // without it every note.
-        "appNotesGet" => {
+        ControlMethod::AppNotesGet => {
             if let Some(id) = bundle_id(p)? {
                 match crate::app_notes::get(&id) {
                     Some(note) => note.to_json(),
@@ -42,7 +38,7 @@ pub(super) fn handle(method: &str, p: &Args<'_>) -> Result<(Value, bool), Contro
         }
         // `{bundleId, note, append?}`: replace the note, or add its new
         // lines.
-        "appNotesSet" => {
+        ControlMethod::AppNotesSet => {
             let id = bundle_id(p)?.ok_or_else(|| ControlError::invalid("bundleId is required"))?;
             let text = p.string("note").unwrap_or_default();
             let append = p.bool("append").unwrap_or(false);
@@ -64,7 +60,7 @@ pub(super) fn handle(method: &str, p: &Args<'_>) -> Result<(Value, bool), Contro
         // `{bundleId}` deletes that app's note, `resetDefaults` restores
         // what Agent Screen ships for it instead. Without `bundleId`:
         // every learned note, or with `resetDefaults` every note.
-        "appNotesDelete" => {
+        ControlMethod::AppNotesDelete => {
             let reset = p.bool("resetDefaults").unwrap_or(false);
             if let Some(id) = bundle_id(p)? {
                 let removed = crate::app_notes::change(|notes| {
@@ -92,7 +88,12 @@ pub(super) fn handle(method: &str, p: &Args<'_>) -> Result<(Value, bool), Contro
                 json!({ "cleared": cleared, "resetDefaults": reset })
             }
         }
-        other => return Err(ControlError::invalid(format!("unknown method {other}"))),
+        other => {
+            return Err(ControlError::invalid(format!(
+                "unknown method {}",
+                other.as_ref()
+            )));
+        }
     };
     Ok((reply, crate::app_notes::revision() != before))
 }
