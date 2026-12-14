@@ -342,6 +342,9 @@ impl Core {
     /// Make a spare of the size "+" makes, parked like any display.
     fn make_spare(&mut self, cx: &mut Context<Self>) {
         self.warming = true;
+        // When the tidy decided, before the display comes: `idlespare`
+        // times the idle threshold from this line.
+        crate::lifecycle::line("making a spare while idle");
         let size = crate::model::DEFAULT_SIZE;
         let (serial, name, slot) =
             self.next_name_held((crate::num::trunc_u32(size.0), crate::num::trunc_u32(size.1)));

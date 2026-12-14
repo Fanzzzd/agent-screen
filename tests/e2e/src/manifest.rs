@@ -330,6 +330,7 @@ pub const SCRIPTS: &[Script] = &[
     script("replykeys", &[Takeover], Full, Real, 2).hands_off(),
     script("helpcard", &[Takeover], Full, Hook, 1).hands_off(),
     script("holdmode", &[Displays], Full, Agent, 1),
+    script("idlespare", &[Displays], Full, Real, 3).hands_off(),
     script("ime", &[InputMethod, AgentInput], Core, Real, 1).hands_off(),
     script("inputfront", &[Windows, AgentInput], Full, Hook, 1).hands_off(),
     script("inputqueue", &[InputQueue], Full, Hook, 1).hands_off(),
