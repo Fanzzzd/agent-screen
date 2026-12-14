@@ -20,8 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # The script comes from the base commit, not the pull request's head,
+      # so a pull request can't rewrite the check that judges its title.
+      # A new scope counts once the change that adds it is on main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
       - name: Does the title follow the commit convention?

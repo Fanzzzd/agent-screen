@@ -60,7 +60,7 @@ Fixes #123
 
 - The subject reads `type(scope): summary`, at most 72 characters. Write the summary in the imperative and start it in lowercase, unless it starts with the name Agent Screen. It has no period.
 - Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`, `revert`.
-- Scopes, optional: `app` (apps/macos), `mcp` (crates/mcp), `model` (crates/model), `e2e` (tests/e2e), `website` (apps/website), `docs`, `release`.
+- Scopes, optional: `app` (apps/macos), `mcp` (crates/mcp), `model` (crates/model), `store` (crates/store), `colorsync` (crates/colorsync), `e2e` (tests/e2e), `website` (apps/website), `docs`, `release`.
 - The body wraps at 72 characters. It says what changed for users and why.
 - A footer `Fixes #N` closes the issue.
 - A breaking change to the control socket's protocol ([ADR 0005](docs/adr/0005-rust-app-and-mcp.md)) or to an MCP tool's schema gets `!` after the type or scope, as in `feat(mcp)!: rename place_window's frame arguments`, and a `BREAKING CHANGE:` footer that says what callers must change.
