@@ -15,7 +15,6 @@
 
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
-use agent_screen_model::sync::LockExt;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,7 +74,7 @@ type Reply = Result<Object, ControlError>;
 
 struct Connection {
     writer: Mutex<Writer>,
-    pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
 }
 
@@ -126,14 +125,14 @@ pub struct Control {
     next_id: AtomicU64,
     /// Sent first on every connection, so an app that starts or restarts
     /// later still hears it.
-    greeting: std::sync::Mutex<Option<(String, Value)>>,
+    greeting: parking_lot::Mutex<Option<(String, Value)>>,
     /// The displays sessions made here and the apps they started, for a
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
     /// The last element tree each window sent, by display, window and read scope, for
     /// `act_on_element`'s changes and `wait_for_change`, and whether its read
     /// stopped at the element budget.
-    trees: std::sync::Mutex<HashMap<TreeKey, (String, bool)>>,
+    trees: parking_lot::Mutex<HashMap<TreeKey, (String, bool)>>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
 }
@@ -248,7 +247,7 @@ impl Control {
         truncated: bool,
     ) -> Option<String> {
         self.trees
-            .locked()
+            .lock()
             .insert((display, window, scope), (tree, truncated))
             .map(|(tree, _)| tree)
     }
@@ -261,7 +260,7 @@ impl Control {
         window: i64,
         scope: agent_screen_model::tree::Scope,
     ) -> Option<(String, bool)> {
-        self.trees.locked().get(&(display, window, scope)).cloned()
+        self.trees.lock().get(&(display, window, scope)).cloned()
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Object, ControlError> {
@@ -295,7 +294,7 @@ impl Control {
             // Under the lock `receive` drains with at its end: a call that
             // comes after the drain hears the connection closed, instead of
             // waiting for an answer that never comes.
-            let mut pending = connection.pending.locked();
+            let mut pending = connection.pending.lock();
             if !connection.open.load(Ordering::Relaxed) {
                 return Err(closed("the connection closed"));
             }
@@ -305,7 +304,7 @@ impl Control {
             .map_err(|e| ControlError::new("failed", e.to_string()))?;
         line.push(b'\n');
         if let Err(error) = connection.writer.lock().await.write_all(&line).await {
-            connection.pending.locked().remove(&id);
+            connection.pending.lock().remove(&id);
             return Err(closed(&error.to_string()));
         }
         let reply = rx
@@ -323,7 +322,7 @@ impl Control {
     /// restarts later hears it too. In-process hosts run inside the app
     /// itself and need no polling task.
     pub async fn greet(self: &Arc<Self>, method: &str, params: Value) {
-        if self.greeting.locked().is_none() && matches!(self.link, AppLink::Socket) {
+        if self.greeting.lock().is_none() && matches!(self.link, AppLink::Socket) {
             let control = Arc::downgrade(self);
             tokio::spawn(async move {
                 loop {
@@ -343,7 +342,7 @@ impl Control {
                 }
             });
         }
-        *self.greeting.locked() = Some((method.into(), params));
+        *self.greeting.lock() = Some((method.into(), params));
         let slot = self.connection.lock().await;
         if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
             self.send_greeting(connection).await;
@@ -356,7 +355,7 @@ impl Control {
     /// Write the greeting without waiting for its reply, which `receive`
     /// drops for want of a pending entry.
     async fn send_greeting(&self, connection: &Connection) {
-        let Some((method, params)) = self.greeting.locked().clone() else {
+        let Some((method, params)) = self.greeting.lock().clone() else {
             return;
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
@@ -392,7 +391,7 @@ impl Control {
 }
 
 fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
-    let pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
+    let pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
     let open = Arc::new(AtomicBool::new(true));
     tokio::spawn(receive(
         BufReader::new(reader),
@@ -447,7 +446,7 @@ async fn start_app(first: std::io::Error) -> Result<(Reader, Writer), ControlErr
 
 async fn receive(
     mut reader: BufReader<Reader>,
-    pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
 ) {
     let mut line = String::new();
@@ -463,7 +462,7 @@ async fn receive(
         let Some(id) = reply.get("id").and_then(Value::as_u64) else {
             continue;
         };
-        let Some(settle) = pending.locked().remove(&id) else {
+        let Some(settle) = pending.lock().remove(&id) else {
             continue;
         };
         let outcome = match (reply.get("result"), reply.get("error")) {
@@ -489,7 +488,7 @@ async fn receive(
         };
         settle.send(outcome).ok();
     }
-    let mut pending = pending.locked();
+    let mut pending = pending.lock();
     open.store(false, Ordering::Relaxed);
     for (_, settle) in pending.drain() {
         settle
@@ -517,7 +516,7 @@ mod tests {
             .block_on(async {
                 let (app, ours) = tokio::io::duplex(1 << 16);
                 let (reader, writer) = tokio::io::split(ours);
-                let pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
+                let pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
                     Arc::default();
                 let open = Arc::new(AtomicBool::new(true));
                 let connection = Connection {

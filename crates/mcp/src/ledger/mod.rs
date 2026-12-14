@@ -17,11 +17,10 @@
 
 use crate::process::{self, Identity};
 use agent_screen_model::model::DisplayKind;
-use agent_screen_model::sync::LockExt;
 use agent_screen_store::{Record, Scope, Store};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 
 pub struct Ledger {
     state: Mutex<State>,
@@ -218,7 +217,7 @@ impl Ledger {
             identify,
             kept_by_app: true,
         };
-        ledger.save(&mut ledger.state.locked());
+        ledger.save(&mut ledger.state.lock());
         ledger
     }
 
@@ -226,7 +225,7 @@ impl Ledger {
     /// started anew. The app's own ledger has one run for its life.
     pub fn connected(&self) {
         if self.store.is_none() {
-            let mut state = self.state.locked();
+            let mut state = self.state.lock();
             state.run += 1;
             state.seen_this_run.clear();
         }
@@ -240,7 +239,7 @@ impl Ledger {
         if self.kept_by_app {
             return;
         }
-        let mut state = self.state.locked();
+        let mut state = self.state.lock();
         let run = state.run;
         if Self::has_prior_run(&state, id, session) {
             state.seen_this_run.insert((id, session.to_string()));
@@ -262,7 +261,7 @@ impl Ledger {
             return;
         }
         let process = (self.identify)(pid);
-        let mut state = self.state.locked();
+        let mut state = self.state.lock();
         let run = state.run;
         if let Some(made) = state.made.get_mut(&(display, run)) {
             made.started.push(Started { pid, process });
@@ -277,7 +276,7 @@ impl Ledger {
     /// after a restart (ADR 0016). An app keeps the process it was noted
     /// with; one new here is noted with the process that has its pid now.
     pub fn sync(&self, live: &[Live]) {
-        let mut state = self.state.locked();
+        let mut state = self.state.lock();
         let run = state.run;
         let mut before: HashMap<u64, Made> = HashMap::new();
         state.made.retain(|&(display, r), made| {
@@ -336,7 +335,7 @@ impl Ledger {
     /// or that ended since the app started didn't end with the app, and an
     /// earlier run's entry for its id is not its record.
     pub fn ended_with_app(&self, id: u64, session: &str) -> Option<DisplayKind> {
-        let state = self.state.locked();
+        let state = self.state.lock();
         if state.seen_this_run.contains(&(id, session.to_string())) {
             return None;
         }
@@ -363,7 +362,7 @@ impl Ledger {
     /// launched apps to adopt. They stay until `adopted`, so a `create_display`
     /// that fails hands them to the next one.
     pub fn orphans(&self, session: &str) -> Option<Vec<(u64, Vec<i64>)>> {
-        let state = self.state.locked();
+        let state = self.state.lock();
         let mut keys: Vec<(u64, u64)> = state
             .made
             .iter()
@@ -395,7 +394,7 @@ impl Ledger {
     /// ended when the app quit, for its next `create_display` to restore with
     /// its orphans (ADR 0030).
     pub fn orphan_turns(&self, session: &str) -> Vec<SavedTurn> {
-        let state = self.state.locked();
+        let state = self.state.lock();
         let mut turns: Vec<SavedTurn> = state
             .made
             .iter()
@@ -409,7 +408,7 @@ impl Ledger {
     /// A display of session `session` was made with its `orphans`: none is
     /// handed on again.
     pub fn adopted(&self, session: &str) {
-        let mut state = self.state.locked();
+        let mut state = self.state.lock();
         let run = state.run;
         for (&(_, r), m) in &mut state.made {
             if r < run && m.session == session {

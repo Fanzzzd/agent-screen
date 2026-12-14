@@ -30,9 +30,9 @@
 //!
 //! Brings Dia forward at most twice, a few seconds each. Makes 1 display.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
@@ -309,7 +309,7 @@ fn test(
             reply
         })?;
         let page = since(log, from);
-        let focus = focus.locked().clone();
+        let focus = focus.lock().clone();
         leave_dia(yours);
         withdraw(control, id, &clicked);
         e2e_println!(
@@ -519,7 +519,7 @@ fn sample_focus(
         let started = Instant::now();
         while started.elapsed() < span {
             let w = focused_window(dia);
-            into.locked().push(w);
+            into.lock().push(w);
             sleep_ms(10);
         }
     })

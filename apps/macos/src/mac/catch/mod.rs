@@ -3,7 +3,6 @@
 //! user's screen for a moment, and AeroSpace files it in the user's
 //! workspace and lays their windows out around it.
 
-use agent_screen_model::sync::LockExt as _;
 mod observer;
 mod workers;
 
@@ -14,7 +13,8 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::new_window;
 use agent_screen_model::new_window::{ACTION_WINDOW, Listing, Role, Seen};
 use objc2_application_services::AXError;
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 
 static REOPEN_USER_INPUT: OnceLock<fn(Towards)> = OnceLock::new();
 
@@ -79,7 +79,7 @@ pub(crate) fn launching(display: DisplayId, pid: i32) -> Launching {
     // Screen's own (ADR 0031), also when macOS reports it late.
     note_ours(pid);
     Launching {
-        id: LAUNCHES.locked().hold((display, pid), now),
+        id: LAUNCHES.lock().hold((display, pid), now),
         pid,
     }
 }
@@ -90,13 +90,13 @@ impl Launching {
     /// launch call's wait. Returns when the mark ends, or None once the
     /// user's use of the app ended it.
     pub(crate) fn renew(&self) -> Option<std::time::Instant> {
-        LAUNCHES.locked().renew(self.id, std::time::Instant::now())
+        LAUNCHES.lock().renew(self.id, std::time::Instant::now())
     }
 }
 
 impl Drop for Launching {
     fn drop(&mut self) {
-        LAUNCHES.locked().release(self.id);
+        LAUNCHES.lock().release(self.id);
         // An activation macOS reports after the launch returned.
         note_ours(self.pid);
     }
@@ -106,9 +106,9 @@ impl Drop for Launching {
 /// marks, once the user uses the app too (`Seen::ends_cold_start`) or
 /// takes it back.
 pub(crate) fn end_cold_start(display: DisplayId, pid: i32) {
-    LAUNCHES.locked().end((display, pid));
+    LAUNCHES.lock().end((display, pid));
     ACTED
-        .locked()
+        .lock()
         .retain(|(d, p, _)| !(*d == display && *p == Some(pid)));
 }
 
@@ -117,7 +117,7 @@ static LAST_DRIVEN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// When a display was last driven (`agent_acted`), if ever.
 pub(crate) fn last_driven() -> Option<std::time::Instant> {
-    *LAST_DRIVEN.locked()
+    *LAST_DRIVEN.lock()
 }
 
 /// When the user last pressed something outside Agent Screen that can
@@ -128,20 +128,20 @@ static LAST_FOCUS_PRESS: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// The user pressed Tab, Shift-Tab or a Command shortcut outside Agent
 /// Screen.
 pub(crate) fn user_pressed_focus_key() {
-    *LAST_FOCUS_PRESS.locked() = Some(std::time::Instant::now());
+    *LAST_FOCUS_PRESS.lock() = Some(std::time::Instant::now());
 }
 
 /// When the user last clicked, or pressed Tab or a Command shortcut,
 /// outside Agent Screen: the presses that focus a field. Typing into a field already focused does
 /// not.
 pub(crate) fn last_focus_press() -> Option<std::time::Instant> {
-    *LAST_FOCUS_PRESS.locked()
+    *LAST_FOCUS_PRESS.lock()
 }
 
 fn drive(display: DisplayId, pid: Option<i32>, span: std::time::Duration) {
     let now = std::time::Instant::now();
-    *LAST_DRIVEN.locked() = Some(now);
-    let mut acted = ACTED.locked();
+    *LAST_DRIVEN.lock() = Some(now);
+    let mut acted = ACTED.lock();
     acted.retain(|(_, _, until)| *until > now);
     let until = now + span;
     match acted
@@ -160,9 +160,9 @@ pub(crate) fn user_acted(towards: Towards) {
     }
     let now = std::time::Instant::now();
     if matches!(towards, Towards::Window(..) | Towards::Unknown) {
-        *LAST_FOCUS_PRESS.locked() = Some(now);
+        *LAST_FOCUS_PRESS.lock() = Some(now);
     }
-    let mut input = USER_INPUT.locked();
+    let mut input = USER_INPUT.lock();
     // Kept as long as the launch's watch may ask what came after a
     // window showed.
     input.retain(|(at, _)| now.duration_since(*at) < new_window::RESOLVE_BY);
@@ -214,20 +214,17 @@ pub(crate) fn user_key_to(pid: i32) {
 fn acted_recently(display: DisplayId, pid: i32) -> bool {
     let now = std::time::Instant::now();
     ACTED
-        .locked()
+        .lock()
         .iter()
         .any(|(d, p, until)| *d == display && p.is_none_or(|p| p == pid) && now < *until)
-        || LAUNCHES.locked().marks((display, pid), now)
+        || LAUNCHES.lock().marks((display, pid), now)
 }
 
 /// Whether the user clicked or pressed a key outside Agent Screen within
 /// `span`, as the global monitors record: Agent Screen's posted events
 /// never reach them.
 pub(crate) fn user_acted_within(span: std::time::Duration) -> bool {
-    USER_INPUT
-        .locked()
-        .iter()
-        .any(|(at, _)| at.elapsed() < span)
+    USER_INPUT.lock().iter().any(|(at, _)| at.elapsed() < span)
 }
 
 /// Whether an agent drove `pid` just now: its input, or an element action,
@@ -237,7 +234,7 @@ pub(crate) fn user_acted_within(span: std::time::Duration) -> bool {
 pub(crate) fn agent_drove(pid: i32) -> bool {
     let now = std::time::Instant::now();
     let driven: Vec<DisplayId> = ACTED
-        .locked()
+        .lock()
         .iter()
         .filter(|(_, p, until)| p.is_none() && now < *until)
         .map(|(d, _, _)| *d)
@@ -260,14 +257,14 @@ pub(crate) fn agent_drove(pid: i32) -> bool {
 fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
     let now = std::time::Instant::now();
     let mut others: Vec<(DisplayId, bool)> = ACTED
-        .locked()
+        .lock()
         .iter()
         .filter(|(d, p, until)| *d != display && p.is_none_or(|p| p == pid) && now < *until)
         .map(|(d, p, _)| (*d, p.is_some()))
         .collect();
     others.extend(
         LAUNCHES
-            .locked()
+            .lock()
             .marked(now)
             .into_iter()
             .filter(|(d, p)| *d != display && *p == pid)
@@ -310,7 +307,7 @@ static OURS: Mutex<Vec<(i32, std::time::Instant)>> = Mutex::new(Vec::new());
 pub(crate) fn note_ours(pid: i32) {
     let now = std::time::Instant::now();
     let span = std::time::Duration::from_millis(agent_screen_model::transit::OURS_MS);
-    let mut ours = OURS.locked();
+    let mut ours = OURS.lock();
     ours.retain(|(p, at)| *p != pid && now.duration_since(*at) <= span);
     ours.push((pid, now));
 }
@@ -319,7 +316,7 @@ pub(crate) fn note_ours(pid: i32) {
 /// `transit::OURS_MS` (`note_ours`).
 pub(crate) fn ours_lately(pid: i32) -> bool {
     let span = std::time::Duration::from_millis(agent_screen_model::transit::OURS_MS);
-    OURS.locked()
+    OURS.lock()
         .iter()
         .any(|&(p, at)| p == pid && at.elapsed() <= span)
 }
@@ -338,7 +335,7 @@ pub(crate) fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
         super::ime::holding(pid) || super::armed_hold::holding() || super::real_input::holding(pid);
     let now = std::time::Instant::now();
     let ours = OURS
-        .locked()
+        .lock()
         .iter()
         .filter(|(p, _)| *p == pid)
         .map(|&(_, at)| ms(at))
@@ -346,7 +343,7 @@ pub(crate) fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
         .or_else(|| {
             // An agent's launch_app of it.
             LAUNCHES
-                .locked()
+                .lock()
                 .marked(now)
                 .iter()
                 .any(|(_, p)| *p == pid)
@@ -354,7 +351,7 @@ pub(crate) fn activation_front(pid: i32) -> agent_screen_model::transit::Front {
         });
     let span = std::time::Duration::from_millis(GESTURE_MS);
     let recent: Vec<(std::time::Instant, Towards)> = USER_INPUT
-        .locked()
+        .lock()
         .iter()
         .filter(|(at, _)| at.elapsed() <= span)
         .copied()
@@ -402,7 +399,7 @@ pub(crate) fn user_acted_since(pid: i32, since: std::time::Instant) -> bool {
 /// Blocking.
 pub(crate) fn user_brought_forward(pid: i32, since: std::time::Instant) -> bool {
     let input: Vec<Towards> = USER_INPUT
-        .locked()
+        .lock()
         .iter()
         .filter(|(at, _)| *at >= since)
         .map(|&(_, towards)| towards)
@@ -431,7 +428,7 @@ pub(crate) fn user_brought_forward(pid: i32, since: std::time::Instant) -> bool 
 /// for the activity monitor's start (ADR 0025).
 pub(crate) fn recent_windows() -> Vec<(u32, u64)> {
     USER_INPUT
-        .locked()
+        .lock()
         .iter()
         .filter_map(|(at, towards)| match towards {
             Towards::Window(window, _) => Some((*window, crate::num::millis(at.elapsed()))),
@@ -464,7 +461,7 @@ fn timed_targets(
     when: impl Fn(std::time::Instant) -> bool,
 ) -> Vec<(std::time::Instant, Option<i32>)> {
     let input: Vec<(std::time::Instant, Towards)> = USER_INPUT
-        .locked()
+        .lock()
         .iter()
         .filter(|(at, _)| when(*at))
         .copied()

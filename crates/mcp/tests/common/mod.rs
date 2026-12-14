@@ -7,10 +7,11 @@
 
 use agent_screen_mcp::AppLink;
 use agent_screen_mcp::endpoint::{Reader, Writer};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub(crate) struct Fixture(pub PathBuf);
@@ -73,10 +74,7 @@ pub(crate) fn fake_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
                     }
                     _ => json!({}),
                 };
-                requests
-                    .lock()
-                    .expect("the request log lock is not poisoned")
-                    .push(request.clone());
+                requests.lock().push(request.clone());
                 let reply = json!({ "id": request["id"], "result": result });
                 app_writes
                     .write_all(format!("{reply}\n").as_bytes())

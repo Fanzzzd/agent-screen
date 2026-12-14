@@ -1,5 +1,6 @@
 use super::*;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -43,7 +44,7 @@ async fn mock(routes: Vec<(&'static str, u16, Value)>) -> (String, Arc<Mutex<Vec
                 .nth(1)
                 .unwrap_or_default()
                 .to_string();
-            log.lock().unwrap().push(request);
+            log.lock().push(request);
             let (status, body) = routes
                 .iter()
                 .find(|(prefix, _, _)| path.starts_with(prefix))
@@ -75,7 +76,7 @@ fn fake_app(context: Value, filed: &'static str) -> (Control, Arc<Mutex<Vec<Valu
                     "fileReport" => json!({ "status": filed }),
                     _ => json!({}),
                 };
-                kept.lock().unwrap().push(request.clone());
+                kept.lock().push(request.clone());
                 let reply = json!({ "id": request["id"], "result": result });
                 app_writes
                     .write_all(format!("{reply}\n").as_bytes())
@@ -132,7 +133,6 @@ fn issue(number: u64, state: &str, reason: Option<&str>) -> Value {
 fn filed(requests: &Mutex<Vec<Value>>) -> Option<Value> {
     requests
         .lock()
-        .unwrap()
         .iter()
         .find(|r| r["method"] == "fileReport")
         .cloned()
@@ -211,7 +211,7 @@ async fn search_and_latest_release_read_the_mock() {
         github.latest_release().await.unwrap().as_deref(),
         Some("0.1.50")
     );
-    let requests = seen.lock().unwrap().join("\n");
+    let requests = seen.lock().join("\n");
     assert!(
         requests.contains(
             "q=repo%3AFanzzzd%2Fagent-screen%20is%3Aissue%20%22agentscreen-0123456789ab%22"
@@ -277,8 +277,8 @@ async fn the_relay_posts_only_after_the_users_relay_consent() {
     // Without the consent the app keeps it on the card: no post.
     let (waiting, asked) = fake_app(context(true, true), "waiting");
     assert_eq!(relay.send(&waiting, &out).await.unwrap(), Sent::Waiting);
-    assert!(seen.lock().unwrap().is_empty());
-    assert_eq!(asked.lock().unwrap()[0]["params"]["via"], "relay");
+    assert!(seen.lock().is_empty());
+    assert_eq!(asked.lock()[0]["params"]["via"], "relay");
     assert_eq!(
         relay.send(&control, &out).await.unwrap(),
         Sent::Filed {
@@ -286,7 +286,7 @@ async fn the_relay_posts_only_after_the_users_relay_consent() {
             url: "u300".into()
         }
     );
-    let request = seen.lock().unwrap().join("\n");
+    let request = seen.lock().join("\n");
     assert!(request.starts_with("POST /report"));
     assert!(!request.contains("secret") && request.contains("[text]"));
 }
@@ -301,7 +301,7 @@ async fn before_consent_nothing_is_read_from_github_and_the_report_waits() {
     )
     .await;
     assert_eq!(result["status"], "waiting_for_user");
-    assert!(seen.lock().unwrap().is_empty(), "GitHub was read");
+    assert!(seen.lock().is_empty(), "GitHub was read");
     assert!(
         result["duplicate_check"]
             .as_str()
@@ -344,7 +344,7 @@ async fn after_consent_a_new_report_is_checked_and_still_waits() {
         run_mocked(true, true, json!({}), releases("v0.0.1", json!([]))).await;
     assert_eq!(result["status"], "waiting_for_user");
     assert_eq!(result["duplicate_check"], "checked");
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().len(), 2);
     assert!(filed(&requests).is_some());
 }
 
@@ -404,7 +404,7 @@ async fn an_open_duplicate_returns_its_number() {
 async fn reporting_off_sends_nothing_and_reads_nothing() {
     let (result, seen, requests) = run_mocked(false, true, json!({}), vec![]).await;
     assert_eq!(result["status"], "off");
-    assert!(seen.lock().unwrap().is_empty());
+    assert!(seen.lock().is_empty());
     assert!(filed(&requests).is_none());
 }
 

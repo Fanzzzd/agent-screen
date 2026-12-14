@@ -2,8 +2,6 @@ use super::config::{Config, FOR_SESSION, PERMANENTLY};
 use super::{SERIALS, VirtualDisplay, knob};
 use crate::mac::cg;
 use agent_screen_model::arrangement;
-use agent_screen_model::sync::LockExt as _;
-
 /// Displays that got a taken unit number, kept online while Agent Screen has
 /// displays. WindowServer numbers a new display by how many are online, so
 /// once a unit is gone from the middle, as when the user unplugs a monitor
@@ -11,20 +9,20 @@ use agent_screen_model::sync::LockExt as _;
 /// Making it again and releasing the twin each time is two display changes
 /// more, and each change moves the other displays and may drop their
 /// windows on the user's screen. A kept twin fills the gap.
-pub(super) static FILLERS: std::sync::Mutex<Vec<VirtualDisplay>> =
-    std::sync::Mutex::new(Vec::new());
+pub(super) static FILLERS: parking_lot::Mutex<Vec<VirtualDisplay>> =
+    parking_lot::Mutex::new(Vec::new());
 pub(super) const MAX_FILLERS: usize = 2;
 
 /// Whether `id` is one of this instance's displays, Spares included: an
 /// Agent Screen display whose serial this app holds. Serial ranges differ
 /// per instance.
 pub(crate) fn is_ours(id: u32) -> bool {
-    cg::is_agent_screen(id) && SERIALS.locked().contains(&cg::serial(id))
+    cg::is_agent_screen(id) && SERIALS.lock().contains(&cg::serial(id))
 }
 
 /// Ids of the kept twins.
 pub(crate) fn filler_ids() -> Vec<u32> {
-    FILLERS.locked().iter().map(|d| d.id).collect()
+    FILLERS.lock().iter().map(|d| d.id).collect()
 }
 
 /// Whether `id` shares its unit number with a display of Agent Screen's,
@@ -44,7 +42,7 @@ pub(crate) fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
         return;
     }
     let old = old_side(virtual_ids);
-    let mut fillers = FILLERS.locked();
+    let mut fillers = FILLERS.lock();
     let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
         .into_iter()
         .partition(|f| twins_ours(f.id) && !old.frozen(f.id));
@@ -62,7 +60,7 @@ pub(crate) fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
 /// Release the kept twins, once Agent Screen has no other display, but
 /// those `old` keeps on the old side (`OldSide::stays`). Whether one went.
 pub(crate) fn release_fillers(old: &arrangement::OldSide) -> bool {
-    let mut fillers = FILLERS.locked();
+    let mut fillers = FILLERS.lock();
     let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
         .into_iter()
         .partition(|f| old.stays(f.id));
@@ -263,15 +261,15 @@ struct Parking {
     probed: bool,
 }
 
-static PARKING: std::sync::Mutex<Parking> = std::sync::Mutex::new(Parking {
+static PARKING: parking_lot::Mutex<Parking> = parking_lot::Mutex::new(Parking {
     side: arrangement::Side::Right,
     in_use: Vec::new(),
     with_windows: Vec::new(),
     probed: true,
 });
 
-fn parking() -> std::sync::MutexGuard<'static, Parking> {
-    PARKING.locked()
+fn parking() -> parking_lot::MutexGuard<'static, Parking> {
+    PARKING.lock()
 }
 
 /// The side the user picked for Agent Displays.

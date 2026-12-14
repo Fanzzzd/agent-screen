@@ -1,4 +1,3 @@
-use crate::LockExt as _;
 use crate::runner::{FIRST_FAILURE, PASSES};
 use crate::{
     Control, card_of, command, env_is, failed, json, locked, manifest, now_millis, now_ms, probe,
@@ -53,10 +52,10 @@ struct Sign {
     hidden: usize,
 }
 
-static SIGN: std::sync::Mutex<Option<Sign>> = std::sync::Mutex::new(None);
+static SIGN: parking_lot::Mutex<Option<Sign>> = parking_lot::Mutex::new(None);
 
-fn sign() -> std::sync::MutexGuard<'static, Option<Sign>> {
-    SIGN.locked()
+fn sign() -> parking_lot::MutexGuard<'static, Option<Sign>> {
+    SIGN.lock()
 }
 
 impl Sign {
@@ -190,7 +189,7 @@ pub(crate) fn open_sign() -> bool {
 /// 1970: the watch for the user's input leaves it out.
 static OWN_INPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When the user first used the Mac during the run, in seconds into it.
-pub(super) static YOU_ACTED: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+pub(super) static YOU_ACTED: parking_lot::Mutex<Option<u64>> = parking_lot::Mutex::new(None);
 
 /// With `E2E_ABORT_ON_INPUT=1`, a run the user touched stops acting: from
 /// then on every action, new display and real input of the script fails,
@@ -220,7 +219,7 @@ pub fn stop_if_you_acted(what: &str) -> Result<()> {
     if !env_is("E2E_ABORT_ON_INPUT", "1") || !ACTS.contains(&what) {
         return Ok(());
     }
-    match *YOU_ACTED.locked() {
+    match *YOU_ACTED.lock() {
         Some(at) => {
             anyhow::bail!("stopped: you used the Mac {at} s into the run, so {what} wasn't sent")
         }
@@ -239,7 +238,7 @@ fn watch_for_you() {
             let ours = own > 0 && now_ms().saturating_sub(own) < 1500;
             if idle_seconds() == 0 && !ours && started.elapsed() > Duration::from_secs(1) {
                 let at = started.elapsed().as_secs();
-                *YOU_ACTED.locked() = Some(at);
+                *YOU_ACTED.lock() = Some(at);
                 crate::e2e_println!(
                     "     you used the mouse or keyboard {at} s into the run; results may be off"
                 );
@@ -278,7 +277,7 @@ pub(crate) fn finish_sign(outcome: Outcome) {
         }
         Outcome::Failed => {
             let n = failed().max(1);
-            let first = FIRST_FAILURE.locked().clone().unwrap_or_default();
+            let first = FIRST_FAILURE.lock().clone().unwrap_or_default();
             format!("fail {n} 项失败 / {n} failed\t{name}: {first}")
         }
         Outcome::Skipped(reason) => format!("skip 跳过 / skipped\t{name}: {reason}"),
@@ -457,7 +456,7 @@ pub fn wait_for_unlocked() -> bool {
 /// for the user land there.
 pub struct Holder {
     child: std::process::Child,
-    printed: std::sync::Arc<std::sync::Mutex<String>>,
+    printed: std::sync::Arc<parking_lot::Mutex<String>>,
 }
 
 impl Holder {
@@ -471,7 +470,7 @@ impl Holder {
             .stdout(Stdio::piped())
             .spawn()?;
         let mut stdout = child.stdout.take().context("keyholder's stdout")?;
-        let printed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let printed = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
         let sink = printed.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 256];
@@ -479,9 +478,7 @@ impl Holder {
                 if n == 0 {
                     break;
                 }
-                if let Ok(mut s) = sink.lock() {
-                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
-                }
+                sink.lock().push_str(&String::from_utf8_lossy(&buf[..n]));
             }
         });
         Ok(Self { child, printed })
@@ -493,12 +490,12 @@ impl Holder {
 
     /// Everything it printed: key changes and each text, in order.
     pub fn printed(&self) -> String {
-        self.printed.lock().map(|s| s.clone()).unwrap_or_default()
+        self.printed.lock().clone()
     }
 
     /// The field's text now.
     pub fn text(&self) -> String {
-        let printed = self.printed.lock().map(|s| s.clone()).unwrap_or_default();
+        let printed = self.printed.lock().clone();
         printed
             .lines()
             .rev()

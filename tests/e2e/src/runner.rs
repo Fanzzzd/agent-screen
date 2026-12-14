@@ -1,4 +1,3 @@
-use crate::LockExt as _;
 use crate::input::{Outcome, RUNNING, YOU_ACTED, finish_sign, open_sign, script_name};
 use crate::screen::{finish_sighting, start_sighting};
 use crate::{
@@ -61,11 +60,11 @@ macro_rules! e2e_eprintln {
 
 static FAILURES: AtomicIsize = AtomicIsize::new(0);
 pub(super) static PASSES: AtomicIsize = AtomicIsize::new(0);
-pub(super) static FIRST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(super) static FIRST_FAILURE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 fn note_failure(label: &str) {
     FIRST_FAILURE
-        .locked()
+        .lock()
         .get_or_insert_with(|| label.to_string());
 }
 
@@ -188,7 +187,7 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
         }
     }
     finish_sighting();
-    if let Some(at) = *YOU_ACTED.locked() {
+    if let Some(at) = *YOU_ACTED.lock() {
         e2e_println!(
             "note: you used the mouse or keyboard {at} s into the run; a failure may come from that"
         );

@@ -15,7 +15,6 @@
 //! development bundle, runs without updates.
 
 use super::native::{self, MenuAction, Native};
-use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::update::Channel;
 use block2::{DynBlock, RcBlock};
 use objc2::rc::{Allocated, Retained};
@@ -24,8 +23,8 @@ use objc2::{AnyThread, define_class, msg_send, sel};
 use objc2_foundation::{
     NSBundle, NSDictionary, NSError, NSLocalizedDescriptionKey, NSString, NSUserDefaults,
 };
+use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// `SPUUserUpdateChoiceSkip` in Sparkle's `SPUUserUpdateState.h`. Replying
@@ -411,7 +410,7 @@ pub(crate) fn feed() -> String {
 
 /// The update channel the user picked in Settings, Stable without one.
 pub(crate) fn channel() -> Channel {
-    let mut cached = CHANNEL.locked();
+    let mut cached = CHANNEL.lock();
     *cached.get_or_insert_with(load_channel)
 }
 
@@ -423,7 +422,7 @@ pub(crate) fn channel() -> Channel {
 /// False when `channel` was already the one.
 pub(crate) fn set_channel(channel: Channel) -> bool {
     {
-        let mut cached = CHANNEL.locked();
+        let mut cached = CHANNEL.lock();
         if *cached.get_or_insert_with(load_channel) == channel {
             return false;
         }

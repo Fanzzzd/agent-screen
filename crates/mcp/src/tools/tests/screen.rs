@@ -358,7 +358,7 @@ async fn a_bad_screenshot_argument_fails_before_the_click() {
     let (control, called) = scripted(vec![("click", Ok(json!({})))]);
     let args = click_args(json!({ "screenshot": "yes" }));
     assert!(computer(&Args(&args), &control).await.is_err());
-    assert!(called.lock().unwrap().is_empty());
+    assert!(called.lock().is_empty());
 }
 
 #[tokio::test]
@@ -488,7 +488,7 @@ async fn a_bad_window_id_after_the_tool_ran_keeps_its_outcome() {
 #[tokio::test]
 async fn use_display_and_act_on_element_forward_intent_fields() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+    let received = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<(String, Value)>::new()));
     let seen = received.clone();
     let link = crate::control::AppLink::InProcess(std::sync::Arc::new(move || {
         let (host_writes, app_reads) = tokio::io::duplex(1 << 16);
@@ -501,15 +501,11 @@ async fn use_display_and_act_on_element_forward_intent_fields() {
                 let method = request["method"].as_str().unwrap().to_string();
                 let result = match method.as_str() {
                     "useDisplay" => {
-                        seen.lock()
-                            .unwrap()
-                            .push((method, request["params"].clone()));
+                        seen.lock().push((method, request["params"].clone()));
                         json!({ "displayId": 1, "displayKind": "user", "name": "Main", "isMain": true, "width": 1440, "height": 900, "scale": 2.0, "reused": false, "screens": [] })
                     }
                     "elementAction" => {
-                        seen.lock()
-                            .unwrap()
-                            .push((method, request["params"].clone()));
+                        seen.lock().push((method, request["params"].clone()));
                         json!({})
                     }
                     _ => json!({}),
@@ -542,7 +538,7 @@ async fn use_display_and_act_on_element_forward_intent_fields() {
     act_on_element(&Args(act_args.as_object().unwrap()), &control)
         .await
         .unwrap();
-    let calls = received.lock().unwrap();
+    let calls = received.lock();
     assert_eq!(calls[0].0, "useDisplay");
     assert_eq!(calls[0].1["purpose"], "1 Dock click");
     assert_eq!(calls[0].1["expectSeconds"], 10);

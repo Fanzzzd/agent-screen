@@ -4,9 +4,8 @@ use crate::part::{prune_set_aside, quarantine, set_aside_exists};
 
 #[test]
 fn markers_match_without_case() {
-    let dir = std::env::temp_dir().join(format!("as-store-icase-{}", std::process::id()));
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
     std::fs::write(dir.join("State-Work.sqlite3.corrupt-3.marker"), b"").unwrap();
     assert!(set_aside_exists(&dir.join("state-work.sqlite3")));
     assert!(!set_aside_exists(&dir.join("state-other.sqlite3")));
@@ -14,7 +13,6 @@ fn markers_match_without_case() {
     prune_set_aside(&dir.join("state-work.sqlite3"), 3);
     assert!(!dir.join("State-Work.sqlite3.corrupt-1").exists());
     assert!(dir.join("State-Work.sqlite3.corrupt-3.marker").exists());
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -50,9 +48,8 @@ fn health_reports_the_worst_database() {
 
 #[test]
 fn a_failed_set_aside_still_leaves_a_mark_and_the_earlier_copy() {
-    let dir = std::env::temp_dir().join(format!("as-store-mark-{}", std::process::id()));
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let path = dir.join("state.sqlite3");
     std::fs::write(&path, b"garbage").unwrap();
     std::fs::write(dir.join("state.sqlite3.corrupt-1"), b"older").unwrap();
@@ -75,14 +72,13 @@ fn a_failed_set_aside_still_leaves_a_mark_and_the_earlier_copy() {
     std::fs::write(dir.join("state.sqlite3.corrupt-7"), b"old").unwrap();
     std::fs::write(dir.join("state.sqlite3-wal.corrupt-7"), b"old").unwrap();
     prune_set_aside(&path, 42);
-    let mut left: Vec<String> = std::fs::read_dir(&dir)
+    let mut left: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     left.sort();
     assert_eq!(left, ["state.sqlite3.corrupt-42.marker"]);
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

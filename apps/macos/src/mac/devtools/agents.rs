@@ -1,25 +1,24 @@
 use super::{AgentsHold, channel};
 use crate::model::WindowTarget;
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The agents' own browser instances (ADR 0022), shared by every session:
 /// each pid with when it started and its `--user-data-dir=` argument.
-fn agents() -> std::sync::MutexGuard<'static, HashMap<i32, (Instant, String)>> {
+fn agents() -> parking_lot::MutexGuard<'static, HashMap<i32, (Instant, String)>> {
     static AGENTS: std::sync::LazyLock<Mutex<HashMap<i32, (Instant, String)>>> =
         std::sync::LazyLock::new(Default::default);
-    AGENTS.locked()
+    AGENTS.lock()
 }
 
 /// Launches and quits of the agents' instances (ADR 0022).
 static USE: Mutex<agent_screen_model::agent_browser::AgentsUse> =
     Mutex::new(agent_screen_model::agent_browser::AgentsUse::new());
-static USE_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+static USE_CHANGED: parking_lot::Condvar = parking_lot::Condvar::new();
 
-fn using() -> std::sync::MutexGuard<'static, agent_screen_model::agent_browser::AgentsUse> {
-    USE.locked()
+fn using() -> parking_lot::MutexGuard<'static, agent_screen_model::agent_browser::AgentsUse> {
+    USE.lock()
 }
 
 impl Drop for AgentsHold {
@@ -44,10 +43,7 @@ pub(crate) fn hold_agents() -> AgentsHold {
             state.force_hold();
             break;
         }
-        state = USE_CHANGED
-            .wait_timeout(state, left)
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0;
+        USE_CHANGED.wait_for(&mut state, left);
     }
     AgentsHold(())
 }
@@ -211,7 +207,7 @@ pub(super) static FORWARDED: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn forwarded_recently() -> bool {
     FORWARDED
-        .locked()
+        .lock()
         .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
 }
 

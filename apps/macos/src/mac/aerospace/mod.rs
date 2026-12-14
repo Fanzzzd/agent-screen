@@ -5,7 +5,6 @@
 //! main thread on it deadlocks until AX times out. A stuck CLI is killed
 //! after 5 s.
 
-use agent_screen_model::sync::LockExt as _;
 #[cfg(test)]
 mod tests;
 
@@ -322,10 +321,10 @@ pub(crate) struct Layout {
     pub focused: Option<String>,
 }
 
-static REMEMBERED: std::sync::Mutex<Option<Layout>> = std::sync::Mutex::new(None);
+static REMEMBERED: parking_lot::Mutex<Option<Layout>> = parking_lot::Mutex::new(None);
 
-fn remembered() -> std::sync::MutexGuard<'static, Option<Layout>> {
-    REMEMBERED.locked()
+fn remembered() -> parking_lot::MutexGuard<'static, Option<Layout>> {
+    REMEMBERED.lock()
 }
 
 fn keep(now: Layout) {
@@ -434,8 +433,8 @@ pub(crate) fn ignores_now() -> bool {
 
 /// The AeroSpace process and config file last seen leaving an existing
 /// Agent Display alone.
-static LOADED: std::sync::Mutex<Option<(i32, Option<std::time::SystemTime>)>> =
-    std::sync::Mutex::new(None);
+static LOADED: parking_lot::Mutex<Option<(i32, Option<std::time::SystemTime>)>> =
+    parking_lot::Mutex::new(None);
 
 fn read_ignoring(display_exists: bool) -> Option<Ignoring> {
     let bundle = super::app::running_bundle("bobko.aerospace")?;
@@ -457,7 +456,7 @@ fn read_ignoring(display_exists: bool) -> Option<Ignoring> {
         super::app::running_pid(&bundle).unwrap_or(0),
         path.and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()),
     );
-    let mut loaded = LOADED.locked();
+    let mut loaded = LOADED.lock();
     // Asking AeroSpace makes it refresh every window, which takes a second
     // under load and stalls it meanwhile. With no Agent Display online it
     // would list none whatever its config, so the file decides; once one
@@ -496,9 +495,9 @@ fn contains(binary: &std::path::Path, needle: &'static [u8]) -> bool {
         std::time::SystemTime,
         bool,
     )>;
-    static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(Vec::new());
+    static SEEN: parking_lot::Mutex<Seen> = parking_lot::Mutex::new(Vec::new());
     let modified = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
-    let mut seen = SEEN.locked();
+    let mut seen = SEEN.lock();
     if let Some(modified) = modified
         && let Some((.., answer)) = seen
             .iter()

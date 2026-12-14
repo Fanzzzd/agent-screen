@@ -1,6 +1,5 @@
 use super::{MenuAction, Native, keep, main_async, send};
 use crate::i18n::t;
-use agent_screen_model::sync::LockExt as _;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -497,13 +496,13 @@ pub(crate) fn app_icon_png(pid: i32, points: f64) -> Option<Vec<u8>> {
 /// Menu bar heights measured since the screens last changed. Measuring asks
 /// WindowServer for the display's spaces, which blocks while displays are
 /// being added or removed; the Viewer reads it every frame.
-static MENU_BARS: std::sync::Mutex<Vec<(u32, f64)>> = std::sync::Mutex::new(Vec::new());
+static MENU_BARS: parking_lot::Mutex<Vec<(u32, f64)>> = parking_lot::Mutex::new(Vec::new());
 
 /// The cached height for `display`, or `measure`'s, kept for next time.
 /// Without a measurement (off the main thread, or no such screen) it's the
 /// standard 24 pt and nothing is kept.
 fn cached_menu_bar(display: u32, measure: impl FnOnce() -> Option<f64>) -> f64 {
-    let mut bars = MENU_BARS.locked();
+    let mut bars = MENU_BARS.lock();
     if let Some(&(_, height)) = bars.iter().find(|(id, _)| *id == display) {
         return height;
     }
@@ -518,7 +517,7 @@ fn cached_menu_bar(display: u32, measure: impl FnOnce() -> Option<f64>) -> f64 {
 
 /// Measure again after the screens change.
 pub(crate) fn forget_menu_bars() {
-    MENU_BARS.locked().clear();
+    MENU_BARS.lock().clear();
 }
 
 /// Height of the menu bar on a display, in points.

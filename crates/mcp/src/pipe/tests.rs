@@ -30,7 +30,7 @@ fn connector(down: Arc<Mutex<Option<String>>>) -> (impl Fn() -> Connecting, Acce
     let (tx, rx): (UnboundedSender<DuplexStream>, _) = unbounded_channel();
     let connect = move || {
         let tx = tx.clone();
-        let down = down.lock().unwrap().clone();
+        let down = down.lock().clone();
         Box::pin(async move {
             if let Some(message) = down {
                 return Err(message);
@@ -309,7 +309,7 @@ async fn a_request_whose_retry_connection_also_closes_is_still_answered() {
             let (pipe_end, app_end) = duplex(1 << 16);
             conn_tx.send(app_end).unwrap();
             let (r, w) = tokio::io::split(pipe_end);
-            let mut guard = state.lock().unwrap();
+            let mut guard = state.lock();
             let index = guard.0;
             guard.0 += 1;
             match index {
@@ -477,7 +477,7 @@ async fn an_app_that_wont_start_or_predates_the_pipe_fails_the_request() {
 
     // The app is up now, but an old one: it answers the hello as an
     // unknown method.
-    *down.lock().unwrap() = None;
+    *down.lock() = None;
     client.send(initialize()).await;
     let mut app = FakeApp::accept(&mut accepted).await;
     let hello = app.next().await;

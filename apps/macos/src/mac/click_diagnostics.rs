@@ -44,13 +44,8 @@ impl Click {
 }
 
 pub(crate) fn within<T>(click: Option<Click>, phase: Phase, action: impl FnOnce() -> T) -> T {
-    struct Restore(Option<(Click, Phase)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ACTIVE.with(|a| a.set(self.0));
-        }
-    }
-    let _restore = Restore(ACTIVE.with(|a| a.replace(click.map(|c| (c, phase)))));
+    let previous = ACTIVE.with(|a| a.replace(click.map(|c| (c, phase))));
+    let _restore = scopeguard::guard(previous, |prev| ACTIVE.with(|a| a.set(prev)));
     action()
 }
 

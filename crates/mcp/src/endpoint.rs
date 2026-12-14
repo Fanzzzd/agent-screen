@@ -35,26 +35,25 @@ pub fn is_dev_exe(exe: &std::path::Path) -> bool {
 /// The per-user directory where the app keeps its control socket, web
 /// preview state file and its store (ADR 0035).
 pub fn state_dir() -> std::path::PathBuf {
-    use std::path::PathBuf;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = dirs::home_dir().unwrap_or_default();
     #[cfg(target_os = "macos")]
     {
-        home.join("Library/Application Support/Agent Screen")
+        dirs::data_dir()
+            .unwrap_or_else(|| home.join("Library/Application Support"))
+            .join("Agent Screen")
     }
     // XDG_RUNTIME_DIR is per user and mode 0700 by the spec.
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::env::var_os("XDG_RUNTIME_DIR")
-            .map(|dir| PathBuf::from(dir).join("agent-screen"))
+            .map(|dir| std::path::PathBuf::from(dir).join("agent-screen"))
             .unwrap_or_else(|| home.join(".local/state/agent-screen"))
     }
     #[cfg(windows)]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("Agent Screen"))
-            .unwrap_or_else(|| home.join("AppData/Local/Agent Screen"))
+        dirs::data_local_dir()
+            .unwrap_or_else(|| home.join("AppData/Local"))
+            .join("Agent Screen")
     }
 }
 

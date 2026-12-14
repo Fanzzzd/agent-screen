@@ -21,7 +21,6 @@
 //! build keeps its key in a file, and never calls Security.framework.
 //! The key is never logged.
 
-use agent_screen_model::sync::LockExt as _;
 use agent_screen_store::seal::{KeyState, Sealer};
 use agent_screen_store::{Check, seal};
 use core_foundation::array::{CFArray, CFArrayRef};
@@ -30,9 +29,9 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::string::{CFString, CFStringRef};
+use parking_lot::{Mutex, MutexGuard};
 use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 
 #[cfg(debug_assertions)]
 static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -211,7 +210,7 @@ impl NoInteraction {
     /// None when interaction can't be read or turned off: no keychain call
     /// then, since one might show a dialog or leave the switch changed.
     fn new() -> Option<Self> {
-        let turn = KEYCHAIN.locked();
+        let turn = KEYCHAIN.lock();
         let mut was = 1u8;
         // SAFETY: `was` is a valid local out-pointer; `KEYCHAIN` is held throughout.
         unsafe {

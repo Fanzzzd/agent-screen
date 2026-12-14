@@ -3,8 +3,8 @@
 //! the refusal for the life of the process. A made one is kept, and two
 //! attempts never run at once.
 
-use agent_screen_model::sync::LockExt as _;
-use std::sync::{Condvar, Mutex, OnceLock};
+use parking_lot::{Condvar, Mutex};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub(crate) struct TryOnce<T> {
@@ -31,7 +31,7 @@ impl<T> TryOnce<T> {
         if let Some(made) = self.made.get() {
             return Some(made);
         }
-        let _making = self.making.locked();
+        let _making = self.making.lock();
         if let Some(made) = self.made.get() {
             return Some(made);
         }
@@ -63,7 +63,7 @@ pub(crate) struct Report<T: 'static>(&'static InFlight<T>);
 impl<T> Report<T> {
     /// The attempt is over: `made` waits for a caller, or nothing did.
     pub(crate) fn made(self, made: Option<T>) {
-        let mut slot = self.0.slot.locked();
+        let mut slot = self.0.slot.lock();
         *slot = match made {
             Some(made) => Slot::Made(made),
             None => Slot::Idle,
@@ -88,23 +88,21 @@ impl<T> InFlight<T> {
         timeout: Duration,
         start: impl FnOnce(Report<T>) -> bool,
     ) -> Option<T> {
-        let mut slot = self.slot.locked();
+        let mut slot = self.slot.lock();
         if matches!(*slot, Slot::Idle) {
             *slot = Slot::Running;
             drop(slot);
             if !start(Report(self)) {
-                let mut slot = self.slot.locked();
+                let mut slot = self.slot.lock();
                 if matches!(*slot, Slot::Running) {
                     *slot = Slot::Idle;
                 }
                 return None;
             }
-            slot = self.slot.locked();
+            slot = self.slot.lock();
         }
-        let (mut slot, _) = self
-            .done
-            .wait_timeout_while(slot, timeout, |s| matches!(s, Slot::Running))
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.done
+            .wait_while_for(&mut slot, |s| matches!(s, Slot::Running), timeout);
         match std::mem::replace(&mut *slot, Slot::Idle) {
             Slot::Made(made) => Some(made),
             Slot::Running => {

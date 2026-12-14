@@ -22,10 +22,10 @@
 //!   no display reconfiguration intervened, then sleeps with zero wakeups when
 //!   no guarded display is online.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
 use std::ptr::NonNull;
-use std::sync::{Condvar, LazyLock, Mutex, Once, OnceLock, mpsc};
+use std::sync::{LazyLock, Once, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use agent_screen_model::cursor_guard::{Decision, GuardDisplay, GuardLayout, classify_display};
@@ -267,7 +267,7 @@ pub(crate) fn install_tap() {
 /// Publish this instance's virtual display ids (live Agent Displays, Spares,
 /// retiring displays, and fillers) and wake the worker if the list changed.
 pub(crate) fn set_owned_virtual_ids(ids: Vec<DisplayId>) {
-    let mut state = SHARED.state.locked();
+    let mut state = SHARED.state.lock();
     if state.owned_virtual == ids {
         return;
     }
@@ -281,7 +281,7 @@ pub(crate) fn set_owned_virtual_ids(ids: Vec<DisplayId>) {
 /// CoreGraphics reported a display reconfiguration (`state.reconfiguring` is
 /// `true` on `kCGDisplayBeginConfigurationFlag`, `false` on completion).
 pub(crate) fn notify_displays_changed(change: DisplayChangeState) {
-    let mut state = SHARED.state.locked();
+    let mut state = SHARED.state.lock();
     state.on_displays_changed(change, Instant::now());
     drop(state);
     SHARED.wake.notify_one();
@@ -358,7 +358,7 @@ unsafe extern "C-unwind" fn cursor_event_seen(
     let at = (loc.x, loc.y);
     let mut wake_worker = false;
     let _ = super::real_input::try_cursor_guard_turn(|| {
-        let Ok(mut state) = SHARED.state.try_lock() else {
+        let Some(mut state) = SHARED.state.try_lock() else {
             return;
         };
         if !state.tap_ready(cg::display_change_state()) {
@@ -384,16 +384,11 @@ unsafe extern "C-unwind" fn cursor_event_seen(
 fn worker_loop() {
     loop {
         let refresh = {
-            let mut state = SHARED.state.locked();
+            let mut state = SHARED.state.lock();
             let mut change_before = cg::display_change_state();
             match state.reconfig_action(change_before, Instant::now()) {
                 ReconfigAction::Wait(remaining) => {
-                    drop(
-                        SHARED
-                            .wake
-                            .wait_timeout(state, remaining)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    );
+                    SHARED.wake.wait_for(&mut state, remaining);
                     continue;
                 }
                 ReconfigAction::ClearStale(tracked_gen) => {
@@ -422,14 +417,14 @@ fn worker_loop() {
         if let Some((before, owned)) = refresh {
             let layout = read_layout(&owned);
             let after = cg::display_change_state();
-            let mut state = SHARED.state.locked();
+            let mut state = SHARED.state.lock();
             if !state.apply_refresh(layout, before, after) {
                 continue;
             }
         }
 
         let (layout, owned, layout_generation, last_good, from_tap) = {
-            let mut state = SHARED.state.locked();
+            let mut state = SHARED.state.lock();
             if !state.layout_valid || state.dirty || state.reconfiguring.is_some() {
                 continue;
             }
@@ -437,10 +432,7 @@ fn worker_loop() {
                 // Clear any stale tap wake before sleeping with zero timer wakeups.
                 state.pending_warp = false;
                 while state.can_sleep_idle(cg::display_change_state()) {
-                    state = SHARED
-                        .wake
-                        .wait(state)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    SHARED.wake.wait(&mut state);
                 }
                 continue;
             }
@@ -457,7 +449,7 @@ fn worker_loop() {
         if let Some(updated_good) =
             check_and_pull_back(&layout, &owned, layout_generation, last_good, from_tap)
         {
-            let mut state = SHARED.state.locked();
+            let mut state = SHARED.state.lock();
             if state.layout_valid
                 && state.layout_generation == layout_generation
                 && !state.pending_warp
@@ -466,14 +458,9 @@ fn worker_loop() {
             }
         }
 
-        let state = SHARED.state.locked();
+        let mut state = SHARED.state.lock();
         if state.can_sleep_idle(cg::display_change_state()) && !state.pending_warp {
-            drop(
-                SHARED
-                    .wake
-                    .wait_timeout(state, POLL_INTERVAL)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+            SHARED.wake.wait_for(&mut state, POLL_INTERVAL);
         }
     }
 }

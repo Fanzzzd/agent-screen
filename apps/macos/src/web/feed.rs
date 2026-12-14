@@ -6,11 +6,11 @@ use super::{
 };
 use crate::mac::capture::{Frame, Latest};
 use crate::model::DisplayId;
-use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::web_preview::{PreviewToken, PreviewTokens, Route, preview_size};
+use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{Notify, oneshot, watch};
 
@@ -141,7 +141,7 @@ impl ClientLease {
     /// Release, keeping an idle `/frame.jpg` feed alive for the grace period.
     pub(super) fn finish_with_grace(mut self) {
         let state = self.state.clone();
-        let mut reg = state.registry.locked();
+        let mut reg = state.registry.lock();
         extend_frame_grace(&state, &mut reg, self.display, &self.feed);
         self.release(&mut reg);
     }
@@ -153,7 +153,7 @@ impl Drop for ClientLease {
             return;
         }
         let state = self.state.clone();
-        let mut reg = state.registry.locked();
+        let mut reg = state.registry.lock();
         self.release(&mut reg);
     }
 }
@@ -167,7 +167,7 @@ pub(super) enum Resolved {
 
 /// Route `target` and take the lease its response needs.
 pub(super) fn resolve_target(state: &Arc<ServerState>, target: &str) -> Option<Resolved> {
-    let mut reg = state.registry.locked();
+    let mut reg = state.registry.lock();
     let (entry, token, route) = reg.tokens.resolve(target)?;
     let display = entry.display;
     let label = entry.label.clone();
@@ -219,9 +219,9 @@ fn spawn_feed(
 }
 
 fn abort_failed_feed(state: &ServerState, feed: &FeedHandle) {
-    let mut reg = state.registry.locked();
+    let mut reg = state.registry.lock();
     feed.expired.store(true, Ordering::Release);
-    let _ = feed.grace_until.locked().take();
+    let _ = feed.grace_until.lock().take();
     if reg
         .feeds
         .get(&feed.display)
@@ -255,7 +255,7 @@ fn extend_frame_grace(
         return;
     }
     let deadline = tokio::time::Instant::now() + FRAME_LEASE_GRACE;
-    let mut guard = feed.grace_until.locked();
+    let mut guard = feed.grace_until.lock();
     let was_none = guard.is_none();
     *guard = Some(deadline);
     drop(guard);
@@ -278,8 +278,8 @@ async fn run_grace_task(state: Arc<ServerState>, display: DisplayId, feed: Arc<F
         tokio::pin!(stop);
         stop.as_mut().enable();
         let deadline = {
-            let mut reg = state.registry.locked();
-            let mut guard = feed.grace_until.locked();
+            let mut reg = state.registry.lock();
+            let mut guard = feed.grace_until.lock();
             match *guard {
                 None => return,
                 Some(_) if feed.expired.load(Ordering::Acquire) => {
@@ -314,7 +314,7 @@ fn acquire_stream_lease(
         existing.leases.fetch_add(1, Ordering::AcqRel);
         existing.active_clients.fetch_add(1, Ordering::AcqRel);
         existing.stream_clients.fetch_add(1, Ordering::AcqRel);
-        if existing.grace_until.locked().take().is_some() {
+        if existing.grace_until.lock().take().is_some() {
             existing.leases.fetch_sub(1, Ordering::AcqRel);
             existing.stop.notify_waiters();
         }

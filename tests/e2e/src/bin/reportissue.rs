@@ -18,13 +18,13 @@
     reason = "window frames are whole points read back from the system, so exact equality is the check"
 )]
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use agent_screen_model::report::Reports;
 use agent_screen_tests::{
@@ -64,7 +64,7 @@ impl Mock {
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
                 state.requests.fetch_add(1, Ordering::SeqCst);
-                state.paths.locked().push(path.clone());
+                state.paths.lock().push(path.clone());
                 let body = if path.starts_with("/search/issues") {
                     if state.duplicate.load(Ordering::SeqCst) {
                         json!({ "items": [{ "number": 52, "state": "open", "title": "known", "html_url": "https://github.com/Fanzzzd/agent-screen/issues/52" }] })
@@ -201,7 +201,7 @@ impl Rig<'_> {
             format!(
                 "{} requests: {:?}",
                 self.mock.count(),
-                self.mock.paths.locked()
+                self.mock.paths.lock()
             ),
         );
         let leaked: Vec<&str> = ["hunter2", "Payroll", "10.0.0.5", "ghp_abc123"]

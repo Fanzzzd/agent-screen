@@ -223,10 +223,8 @@ fn key_windows(sources: &[String]) -> Vec<String> {
 }
 
 /// What the stand-in printed so far, read without waiting.
-fn holder_lines(out: &std::sync::Arc<std::sync::Mutex<String>>, from: usize) -> Vec<String> {
-    out.lock()
-        .map(|s| s.lines().skip(from).map(String::from).collect())
-        .unwrap_or_default()
+fn holder_lines(out: &std::sync::Arc<parking_lot::Mutex<String>>, from: usize) -> Vec<String> {
+    out.lock().lines().skip(from).map(String::from).collect()
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear scenario")]
@@ -310,7 +308,7 @@ fn test(
         .stdout(Stdio::piped())
         .spawn()?;
     let mut stdout = child.stdout.take().context("keyholder stdout")?;
-    let printed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let printed = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
     {
         let printed = printed.clone();
         std::thread::spawn(move || {
@@ -319,9 +317,7 @@ fn test(
                 if n == 0 {
                     break;
                 }
-                if let Ok(mut s) = printed.lock() {
-                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
-                }
+                printed.lock().push_str(&String::from_utf8_lossy(&buf[..n]));
             }
         });
     }

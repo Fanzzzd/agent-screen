@@ -123,7 +123,7 @@ fn post_locked_rechecks_tap_enabled_under_state_lock() {
         |_| Instant::now(),
         || false,
         |_| {
-            assert!(STATE.try_lock().is_err());
+            assert!(STATE.try_lock().is_none());
         },
     );
     assert_eq!(
@@ -309,7 +309,7 @@ fn hold_status_never_fabricates_grace_over_and_post_holds_state_lock() {
             id,
             || true,
             |active, grace, holding| active && !grace && !holding,
-            || posted_under_lock = matches!(STATE.try_lock(), Err(TryLockError::WouldBlock)),
+            || posted_under_lock = STATE.try_lock().is_none(),
         ),
         Ok(())
     );

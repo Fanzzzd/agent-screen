@@ -9,7 +9,6 @@ use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
-use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::viewer_keys::Secrecy;
 use futures::channel::oneshot;
 use objc2_core_graphics::CGEventFlags;
@@ -28,9 +27,9 @@ pub(crate) struct Forwarder {
     pub(super) stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// What has the keyboard in the target, for the Viewer's input
     /// method, looked up on a thread of its own.
-    pub(super) probe: std::sync::Arc<(std::sync::Mutex<Probe>, std::sync::Condvar)>,
+    pub(super) probe: std::sync::Arc<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>,
     /// Why the last job sent nothing, when an App Turn refused it.
-    busy: std::sync::Arc<std::sync::Mutex<Option<crate::mac::app_turn::Busy>>>,
+    busy: std::sync::Arc<parking_lot::Mutex<Option<crate::mac::app_turn::Busy>>>,
 }
 
 impl Default for Forwarder {
@@ -50,7 +49,7 @@ impl Forwarder {
         let stopped = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         let worker_stopped = stopped.clone();
         let busy =
-            std::sync::Arc::<std::sync::Mutex<Option<crate::mac::app_turn::Busy>>>::default();
+            std::sync::Arc::<parking_lot::Mutex<Option<crate::mac::app_turn::Busy>>>::default();
         thread::Builder::new()
             .name("agent-screen-input".into())
             .spawn(move || {
@@ -85,7 +84,7 @@ impl Forwarder {
                 }
             })
             .expect("input thread");
-        let probe = std::sync::Arc::<(std::sync::Mutex<Probe>, std::sync::Condvar)>::default();
+        let probe = std::sync::Arc::<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>::default();
         let weak = std::sync::Arc::downgrade(&probe);
         thread::Builder::new()
             .name("agent-screen-focus".into())
@@ -151,10 +150,10 @@ impl Forwarder {
         let (tx, rx) = oneshot::channel();
         let busy = self.busy.clone();
         self.send(move |worker| {
-            *busy.locked() = None;
+            *busy.lock() = None;
             let out = job(worker);
             if let Some(refused) = crate::mac::app_turn::job_done() {
-                *busy.locked() = Some(refused);
+                *busy.lock() = Some(refused);
             }
             // The caller may have stopped waiting; the result is then unwanted.
             tx.send(out).ok();
@@ -180,7 +179,7 @@ impl Forwarder {
         flags: CGEventFlags,
         trace: Option<Click>,
     ) {
-        self.probe.0.locked().press(at);
+        self.probe.0.lock().press(at);
         self.send(move |w| {
             diagnostics::within(trace, Phase::Down, || {
                 w.drag_guard = None;
@@ -324,7 +323,7 @@ impl Forwarder {
     pub(crate) fn inspect(&self, within: Rect, moved: bool) {
         let probe = self.probe.clone();
         let ticket = {
-            let mut p = probe.0.locked();
+            let mut p = probe.0.lock();
             if moved {
                 p.moved();
             }
@@ -334,7 +333,7 @@ impl Forwarder {
         // the focus thread.
         self.send(move |w| {
             let (lock, changed) = &*probe;
-            let mut p = lock.locked();
+            let mut p = lock.lock();
             // The key or click before went out just now: the app gets it
             // from here.
             if moved {
@@ -349,7 +348,7 @@ impl Forwarder {
     /// typed faster than lookups answer would otherwise keep the latest
     /// one ahead of every answer.
     pub(crate) fn inspect_unless_pending(&self, within: Rect) {
-        let pending = self.probe.0.locked().pending();
+        let pending = self.probe.0.lock().pending();
         if !pending {
             self.inspect(within, false);
         }
@@ -357,18 +356,18 @@ impl Forwarder {
 
     /// Whether the target's focus is a password field, as last looked up.
     pub(crate) fn secrecy(&self) -> Secrecy {
-        self.probe.0.locked().secrecy()
+        self.probe.0.lock().secrecy()
     }
 
     /// How many lookups the Viewer has asked for, for tests.
     pub(crate) fn inspections(&self) -> u64 {
-        self.probe.0.locked().asked
+        self.probe.0.lock().asked
     }
 
     /// Where the user's text goes on the display, in global points: the
     /// caret the target last reported, else the point last pressed.
     pub(crate) fn caret(&self) -> Option<Rect> {
-        self.probe.0.locked().rect()
+        self.probe.0.lock().rect()
     }
 
     /// Focus the display's window of app `pid` for a menu command: the one
@@ -404,6 +403,6 @@ impl Forwarder {
     /// refused it (ADR 0030); cleared by reading it. Read right after a
     /// call that sent nothing.
     pub(crate) fn take_busy(&self) -> Option<crate::mac::app_turn::Busy> {
-        self.busy.locked().take()
+        self.busy.lock().take()
     }
 }

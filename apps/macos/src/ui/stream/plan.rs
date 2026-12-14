@@ -1,10 +1,10 @@
 //! Per-Agent-Display stream state and the pure plans for what `Streams::want` should do.
 
 use crate::mac::capture::{Capture, Latest};
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Subscribers that read frames off the main thread (`Latest`) and do not need
@@ -134,7 +134,7 @@ impl Stream {
         }
         let before = self.running;
         self.running = wanted;
-        *self.target.locked() = wanted;
+        *self.target.lock() = wanted;
         if wanted.0 == 0 {
             if has_capture {
                 WantPlan::Stop

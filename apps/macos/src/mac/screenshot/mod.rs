@@ -2,10 +2,10 @@
 //! point so screenshot pixels and input coordinates are the same numbers.
 
 use crate::model::{DisplayId, WindowTarget};
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use screencapturekit::prelude::*;
 use screencapturekit::screenshot_manager::{CGImage, SCScreenshotManager};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -79,7 +79,7 @@ impl<T> ContentCache<T> {
         fetch: impl FnOnce() -> Result<T, E>,
     ) -> Result<Arc<T>, E> {
         let generation = {
-            let cache = self.state.locked();
+            let cache = self.state.lock();
             if let Some(entry) = &cache.listing {
                 let current = entry.stamp == stamp
                     && match &ids {
@@ -94,7 +94,7 @@ impl<T> ContentCache<T> {
         };
         let ids = ids.unwrap_or_else(load_ids);
         let content = Arc::new(fetch()?);
-        let mut cache = self.state.locked();
+        let mut cache = self.state.lock();
         if cache.generation == generation {
             cache.listing = Some(Listing {
                 content: content.clone(),
@@ -107,7 +107,7 @@ impl<T> ContentCache<T> {
     }
 
     fn forget(&self) {
-        let mut cache = self.state.locked();
+        let mut cache = self.state.lock();
         cache.listing = None;
         cache.generation = cache.generation.wrapping_add(1);
     }

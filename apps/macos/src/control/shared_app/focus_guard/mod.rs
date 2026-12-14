@@ -1,5 +1,4 @@
 use super::{Beside, ControlError, WindowTarget, ax, names, off, title_of};
-use agent_screen_model::sync::LockExt as _;
 use gpui::AsyncApp;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -125,18 +124,18 @@ pub(super) struct FocusGuard {
     /// (initialized from capture and never advanced past observed user input)
     /// so user input during an AX write, readback poll, or watch interval stays
     /// visible to subsequent checks.
-    last_read_started: std::sync::Arc<std::sync::Mutex<Instant>>,
+    last_read_started: std::sync::Arc<parking_lot::Mutex<Instant>>,
     /// True if user key/click input arrived during capture's live-focus read
     /// (even after one re-read), so `current_user_window` may be stale and
     /// restoration must refuse (`Unknown`) rather than raising an abandoned window.
     capture_ambiguous: bool,
     /// Newly opened agent/stolen windows persisted across immediate and
     /// post-watch checks on this guard.
-    known_stolen_new: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    known_stolen_new: std::sync::Arc<parking_lot::Mutex<Vec<u32>>>,
     /// New windows first observed overlapping user input, persisted across
     /// immediate and post-watch checks (and guard refreshes) so a later calm
     /// check never loses overlap history and adopts an ambiguous window.
-    known_ambiguous_new: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    known_ambiguous_new: std::sync::Arc<parking_lot::Mutex<Vec<u32>>>,
 }
 
 /// Resolve the pre-write user window and ambiguity flag from a live focus read
@@ -236,21 +235,21 @@ impl FocusGuard {
             agent_host,
             user_windows_before,
             activity_since: captured_at,
-            last_read_started: std::sync::Arc::new(std::sync::Mutex::new(captured_at)),
+            last_read_started: std::sync::Arc::new(parking_lot::Mutex::new(captured_at)),
             capture_ambiguous,
-            known_stolen_new: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            known_ambiguous_new: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            known_stolen_new: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            known_ambiguous_new: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 
     fn remember(&self, known_stolen: Vec<u32>, known_ambiguous: Vec<u32>) {
-        let mut stolen = self.known_stolen_new.locked();
+        let mut stolen = self.known_stolen_new.lock();
         for w in known_stolen {
             if !stolen.contains(&w) {
                 stolen.push(w);
             }
         }
-        let mut ambiguous = self.known_ambiguous_new.locked();
+        let mut ambiguous = self.known_ambiguous_new.lock();
         for w in known_ambiguous {
             if !ambiguous.contains(&w) {
                 ambiguous.push(w);
@@ -275,8 +274,8 @@ impl FocusGuard {
             .current_user_window
             .load(std::sync::atomic::Ordering::Relaxed);
         let activity_since = self.activity_since;
-        let mut known_stolen = self.known_stolen_new.locked().clone();
-        let mut known_ambiguous = self.known_ambiguous_new.locked().clone();
+        let mut known_stolen = self.known_stolen_new.lock().clone();
+        let mut known_ambiguous = self.known_ambiguous_new.lock().clone();
         let last_read_started = self.last_read_started.clone();
         let outcome = check_and_restore_with_history(
             current_user,
@@ -509,20 +508,20 @@ where
 fn read_focus(
     pid: i32,
     activity_since: Instant,
-    last_read_started: &std::sync::Mutex<Instant>,
+    last_read_started: &parking_lot::Mutex<Instant>,
 ) -> FocusedSample {
     // Capture `read_started` BEFORE querying `acted_since_prev` so
     // the `[prev, ...]` and `[read_started, ...]` intervals overlap
     // with zero gap, and only advance `last_read_started` when no
     // user input was observed in `[prev, end_of_read]`.
     let read_started = Instant::now();
-    let prev = *last_read_started.locked();
+    let prev = *last_read_started.lock();
     let acted_before = user_key_or_click_since(activity_since);
     let acted_since_prev = user_key_or_click_since(prev);
     let window = ax::strict_focused_window_or_sheet_id(pid);
     let acted_during_read = user_key_or_click_since(read_started);
     {
-        let mut slot = last_read_started.locked();
+        let mut slot = last_read_started.lock();
         advance_last_read_started(&mut slot, read_started, acted_since_prev, acted_during_read);
     }
     FocusedSample {

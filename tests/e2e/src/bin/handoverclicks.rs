@@ -47,12 +47,12 @@
 //! Needs Chrome not running: it starts Chrome on its own profile in /tmp,
 //! never yours. Makes 1 display.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Mutex, MutexGuard};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use agent_screen_tests::{
     Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, json,
@@ -165,7 +165,7 @@ fn serve(log: Log) -> Result<u16> {
 }
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.locked()
+    m.lock()
 }
 
 /// The page's events since `from` once `done` says they're all in, or

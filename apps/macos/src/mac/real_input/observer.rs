@@ -4,7 +4,6 @@ use super::buttons::user_buttons_at;
 use super::is_agent_screen_tag;
 use crate::mac::native;
 use crate::mac::native::Native;
-use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::tap_health;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
@@ -263,7 +262,7 @@ pub(crate) fn observer_token() -> Option<ObserverToken> {
         tap_port().is_some_and(|tap| CGEvent::tap_is_enabled(&tap))
     });
     HEALTH
-        .locked()
+        .lock()
         .record(seq, token.map(|token| tap_health::Check { token, at_us }));
     token
 }
@@ -271,12 +270,12 @@ pub(crate) fn observer_token() -> Option<ObserverToken> {
 /// The tap's port, retained, so the WindowServer call doesn't hold `TAP`'s
 /// lock, which `recover_observer` takes on the main thread.
 fn tap_port() -> Option<CFRetained<CFMachPort>> {
-    TAP.locked().as_ref().map(|p| p.0.clone())
+    TAP.lock().as_ref().map(|p| p.0.clone())
 }
 
 /// The latest live check of the tap, made off the main thread.
-static HEALTH: std::sync::Mutex<tap_health::Health<ObserverToken>> =
-    std::sync::Mutex::new(tap_health::Health::new());
+static HEALTH: parking_lot::Mutex<tap_health::Health<ObserverToken>> =
+    parking_lot::Mutex::new(tap_health::Health::new());
 
 /// Numbers the live checks as they begin.
 static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -284,11 +283,11 @@ static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
 /// The latest live check, when it vouches for the observer's current token.
 pub(super) fn vouched_check(
     state: &ObserverState,
-    health: &std::sync::Mutex<tap_health::Health<ObserverToken>>,
+    health: &parking_lot::Mutex<tap_health::Health<ObserverToken>>,
     now_us: u64,
 ) -> Option<tap_health::Check<ObserverToken>> {
     let current = state.token()?;
-    let check = health.locked().check().copied();
+    let check = health.lock().check().copied();
     tap_health::vouches(check.as_ref(), &current, now_us)
         .then_some(check)
         .flatten()
@@ -380,7 +379,7 @@ struct SendablePort(CFRetained<CFMachPort>);
 // SAFETY: `CFMachPort` is thread-safe for `CGEventTapEnable` and `CGEventTapIsEnabled`. The port is retained here for the life of the app.
 unsafe impl Send for SendablePort {}
 
-static TAP: std::sync::Mutex<Option<SendablePort>> = std::sync::Mutex::new(None);
+static TAP: parking_lot::Mutex<Option<SendablePort>> = parking_lot::Mutex::new(None);
 
 static RECOVERING: AtomicBool = AtomicBool::new(false);
 
@@ -409,7 +408,7 @@ pub(crate) fn recover_observer() {
     if watching() || debug_is_down() || RECOVERING.load(Ordering::Acquire) {
         return;
     }
-    let has_tap = TAP.locked().is_some();
+    let has_tap = TAP.lock().is_some();
     // Before Accessibility a key tap makes macOS ask for Input Monitoring:
     // the launch's guard holds here too (#342).
     if !has_tap && !crate::mac::ax::is_trusted() {
@@ -422,8 +421,9 @@ pub(crate) fn recover_observer() {
     // it now (#342). `watch` waits until it's registered or refused.
     if !has_tap {
         // At most every 5 s: each try spawns the tap's thread.
-        static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-        let mut tried = TRIED.locked();
+        static TRIED: parking_lot::Mutex<Option<std::time::Instant>> =
+            parking_lot::Mutex::new(None);
+        let mut tried = TRIED.lock();
         if tried.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)) {
             RECOVERING.store(false, Ordering::Release);
             return;
@@ -527,7 +527,7 @@ pub(super) fn observe_tap_event(kind: CGEventType, mark: i64) {
     observe_tap_event_at(kind, mark, default_button_number(kind), 0);
 }
 
-static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static INSTALL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 static UNAVAILABLE_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -565,8 +565,8 @@ pub(crate) fn watch() {
     if !crate::mac::ax::is_trusted() {
         return;
     }
-    let _one = INSTALL.locked();
-    if TAP.locked().is_some() {
+    let _one = INSTALL.lock();
+    if TAP.lock().is_some() {
         return;
     }
     let kinds = [
@@ -625,7 +625,7 @@ pub(crate) fn watch() {
             let preparing = OBSERVER.begin_enable();
             CGEvent::tap_enable(&tap, true);
             let enabled = CGEvent::tap_is_enabled(&tap);
-            *TAP.locked() = Some(SendablePort(tap));
+            *TAP.lock() = Some(SendablePort(tap));
             OBSERVER.publish_enabled(preparing, enabled, now_us());
             ready_tx.send(()).ok();
             CFRunLoop::run();

@@ -117,7 +117,7 @@ fn page_localizes_readonly_text_and_frame_reuses_feed_with_grace() {
         runtime: rt.handle().clone(),
     });
     let token = {
-        let mut reg = state.registry.lock().unwrap();
+        let mut reg = state.registry.lock();
         let tok = reg
             .tokens
             .issue(42, [0x22; TOKEN_BYTES], "Agent 1", (2560, 1600));
@@ -127,8 +127,7 @@ fn page_localizes_readonly_text_and_frame_reuses_feed_with_grace() {
         feed.active_clients.store(0, Ordering::Release);
         feed.stream_clients.store(0, Ordering::Release);
         feed.leases.store(1, Ordering::Release);
-        *feed.grace_until.lock().unwrap() =
-            Some(tokio::time::Instant::now() + Duration::from_secs(5));
+        *feed.grace_until.lock() = Some(tokio::time::Instant::now() + Duration::from_secs(5));
         std::mem::forget(tx);
         reg.feeds.insert(42, feed);
         reg.next_gen = 1;
@@ -185,7 +184,7 @@ fn page_localizes_readonly_text_and_frame_reuses_feed_with_grace() {
             let raw = client.await.unwrap();
             assert!(raw.starts_with(b"HTTP/1.1 200 OK\r\n"));
         }
-        let reg = state.registry.lock().unwrap();
+        let reg = state.registry.lock();
         assert_eq!(reg.feeds.get(&42).map(|f| f.generation), Some(1));
         assert!(events_rx.try_recv().is_err());
     });

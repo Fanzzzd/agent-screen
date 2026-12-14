@@ -1,6 +1,5 @@
 use super::{CGEventSourceCounterForEventType, CGEventSourceSecondsSinceLastEventType};
 use agent_screen_model::ime::resolve_user_idle;
-use agent_screen_model::sync::LockExt as _;
 use objc2_core_graphics::CGEventSourceStateID;
 use std::time::Instant;
 
@@ -54,7 +53,7 @@ impl PostedHistory {
     }
 }
 
-static POSTED: std::sync::Mutex<PostedHistory> = std::sync::Mutex::new(PostedHistory::new());
+static POSTED: parking_lot::Mutex<PostedHistory> = parking_lot::Mutex::new(PostedHistory::new());
 
 fn raw_hid_idle() -> f64 {
     // SAFETY: plain enum and integer arguments; the call only reads the HID system's idle counters. `!0` is `kCGAnyInputEventType`.
@@ -91,7 +90,7 @@ fn untapped_hid_idle() -> f64 {
 /// final lock-free Stop / user-touch check so acquiring `POSTED` and reading
 /// CoreGraphics idle counters never run AFTER Stop was already checked.
 pub(super) fn prepare_post_idle() -> f64 {
-    let history = POSTED.locked();
+    let history = POSTED.lock();
     let raw = raw_hid_idle();
     let now = Instant::now();
     let untapped = untapped_hid_idle();
@@ -106,7 +105,7 @@ pub(super) fn prepare_post_idle() -> f64 {
 
 /// Record a pre-computed pre-post idle value in `POSTED` after posting.
 pub(super) fn commit_posted(idle: f64) {
-    let mut history = POSTED.locked();
+    let mut history = POSTED.lock();
     history.push(Instant::now(), idle);
 }
 
@@ -124,9 +123,7 @@ pub(crate) fn note_posted() {
 /// since that check counts unless Agent Screen posted it.
 pub(crate) fn tidy_user_idle() -> f64 {
     let untapped = untapped_hid_idle();
-    let history = POSTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let history = POSTED.lock();
     // The timer first, then the posts' ages, as `user_idle` reads them: a
     // late timer read must not make the user's event match an older post.
     let raw = raw_hid_idle();
@@ -152,7 +149,7 @@ pub(crate) fn user_idle() -> f64 {
     if let Some(tapped) = crate::mac::real_input::observer_tapped_idle(raw) {
         return tapped.min(untapped);
     }
-    let history = POSTED.locked();
+    let history = POSTED.lock();
     let raw = raw_hid_idle();
     let now = Instant::now();
     let (posts, n) = history.snapshot(now);

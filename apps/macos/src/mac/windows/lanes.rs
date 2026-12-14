@@ -4,8 +4,6 @@ use super::{all, confirmed_on_user_display, place_if, recover_if, space_eligible
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::placement::{RaiseStep, raise_step};
-use agent_screen_model::sync::LockExt as _;
-
 /// What Agent Screen knows of windows the user took back, and a lane per
 /// window for the OS calls that move it. A move for the agent, a frame
 /// write and a move home of one window take its lane in turn, so one
@@ -15,8 +13,9 @@ use agent_screen_model::sync::LockExt as _;
 /// never wait for each other.
 #[derive(Default)]
 pub(crate) struct Lanes {
-    state: std::sync::Mutex<Returns>,
-    lanes: std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<std::sync::Mutex<()>>>>,
+    state: parking_lot::Mutex<Returns>,
+    lanes:
+        parking_lot::Mutex<std::collections::HashMap<u32, std::sync::Arc<parking_lot::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -28,18 +27,18 @@ struct Returns {
 }
 
 impl Lanes {
-    fn state(&self) -> std::sync::MutexGuard<'_, Returns> {
-        self.state.locked()
+    fn state(&self) -> parking_lot::MutexGuard<'_, Returns> {
+        self.state.lock()
     }
 
     /// Run `f` in the window's lane, after the window's earlier OS calls.
     fn in_lane<T>(&self, window: u32, f: impl FnOnce() -> T) -> T {
-        let lane = self.lanes.locked().entry(window).or_default().clone();
-        let held = lane.locked();
+        let lane = self.lanes.lock().entry(window).or_default().clone();
+        let held = lane.lock();
         let out = f();
         drop(held);
         // Nobody else waits on it: let it go.
-        let mut lanes = self.lanes.locked();
+        let mut lanes = self.lanes.lock();
         if lanes
             .get(&window)
             .is_some_and(|l| std::sync::Arc::strong_count(l) == 2)
@@ -54,15 +53,11 @@ impl Lanes {
     /// live location and commit `keep_reopened_with_user` atomically without
     /// ever blocking or deadlocking (#413).
     fn try_in_lane<T>(&self, window: u32, f: impl FnOnce() -> T) -> Option<T> {
-        let lane = self.lanes.locked().entry(window).or_default().clone();
-        let held = match lane.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
+        let lane = self.lanes.lock().entry(window).or_default().clone();
+        let held = lane.try_lock()?;
         let out = f();
         drop(held);
-        let mut lanes = self.lanes.locked();
+        let mut lanes = self.lanes.lock();
         if lanes
             .get(&window)
             .is_some_and(|l| std::sync::Arc::strong_count(l) == 2)

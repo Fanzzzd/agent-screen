@@ -7,8 +7,6 @@ use agent_screen_model::arrangement;
 use agent_screen_model::landing::{
     self, Landing, OnLanding, RecentMirrors, StoredSets, UserBefore,
 };
-use agent_screen_model::sync::LockExt as _;
-
 /// Once one display in `made` has landed on the user's screen, turn the
 /// mirror off and keep them all (`unmirror`). Where that isn't allowed or
 /// doesn't hold, release every display in `made`: that one's unit number.
@@ -72,8 +70,8 @@ fn arrangement_key(before: &[arrangement::Screen]) -> Option<String> {
 /// The user's displays before the display worker's current creation or
 /// reuse: origin, the display each mirrored, and mode
 /// (`snapshot_users`). `unmirror` puts them back as they were.
-static USERS_BEFORE: std::sync::Mutex<Vec<(UserBefore, Option<Mode>)>> =
-    std::sync::Mutex::new(Vec::new());
+static USERS_BEFORE: parking_lot::Mutex<Vec<(UserBefore, Option<Mode>)>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// Take `USERS_BEFORE` from the user displays among `before`.
 pub(super) fn snapshot_users(before: &[arrangement::Screen]) {
@@ -89,7 +87,7 @@ pub(super) fn snapshot_users(before: &[arrangement::Screen]) {
             (user, Mode::current(s.id))
         })
         .collect();
-    *USERS_BEFORE.locked() = users;
+    *USERS_BEFORE.lock() = users;
 }
 
 /// New displays `new` of which one landed on the user's screen, with
@@ -139,7 +137,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         .iter()
         .filter_map(|&d| cg::mirrors(d).map(|m| (d, m)))
         .collect();
-    let users = USERS_BEFORE.locked();
+    let users = USERS_BEFORE.lock();
     let plan = landing::unmirror_plan(
         &users.iter().map(|(u, _)| *u).collect::<Vec<_>>(),
         &mirrors_now,

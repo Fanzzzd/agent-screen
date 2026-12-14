@@ -5,7 +5,6 @@ use super::menus::MENU_NAMES;
 use super::tree::web_area;
 use super::window::window_element;
 use crate::model::WindowTarget;
-use agent_screen_model::sync::LockExt as _;
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 use std::ptr::NonNull;
@@ -322,9 +321,9 @@ pub(crate) fn ensure_web_tree(target: WindowTarget) {
 }
 
 pub(super) fn ask_for_web_tree(pid: i32, window: &AXUIElement) {
-    static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    static ASKED: parking_lot::Mutex<Vec<i32>> = parking_lot::Mutex::new(Vec::new());
     {
-        let mut asked = ASKED.locked();
+        let mut asked = ASKED.lock();
         if asked.contains(&pid) {
             return;
         }
@@ -364,7 +363,7 @@ struct Published {
 /// again: a busy app would hold it for `application`'s whole timeout.
 const REPUBLISH_TIMEOUT: f32 = 0.1;
 
-static PUBLISHED: std::sync::Mutex<Vec<(i32, Published)>> = std::sync::Mutex::new(Vec::new());
+static PUBLISHED: parking_lot::Mutex<Vec<(i32, Published)>> = parking_lot::Mutex::new(Vec::new());
 
 /// How long a page tree takes to come up after it's asked for, at most.
 const WEB_TREE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -374,7 +373,7 @@ const WEB_TREE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 pub(super) fn publish_once(pid: i32) -> bool {
     // Known: whether it is a web app, and whether to ask it again.
     let known = {
-        let mut published = PUBLISHED.locked();
+        let mut published = PUBLISHED.lock();
         published.iter_mut().find(|(p, _)| *p == pid).map(|(_, p)| {
             let again = p.web
                 && !p.set
@@ -390,7 +389,7 @@ pub(super) fn publish_once(pid: i32) -> bool {
         Some((web, false)) => return web,
         Some((_, true)) => {
             if publish_web_tree(pid, REPUBLISH_TIMEOUT) {
-                let mut published = PUBLISHED.locked();
+                let mut published = PUBLISHED.lock();
                 if let Some((_, p)) = published.iter_mut().find(|(p, _)| *p == pid) {
                     // Its page tree comes up from now.
                     p.set = true;
@@ -403,7 +402,7 @@ pub(super) fn publish_once(pid: i32) -> bool {
     }
     let set = publish_web_tree(pid, 1.0);
     let now = std::time::Instant::now();
-    let mut published = PUBLISHED.locked();
+    let mut published = PUBLISHED.lock();
     if let Some((_, p)) = published.iter().find(|(p, _)| *p == pid) {
         return p.web;
     }
@@ -435,7 +434,7 @@ fn chromium(bundle: &std::path::Path) -> bool {
 }
 
 pub(super) fn web_tree_ready(pid: i32) {
-    let mut published = PUBLISHED.locked();
+    let mut published = PUBLISHED.lock();
     if let Some((_, p)) = published.iter_mut().find(|(p, _)| *p == pid) {
         p.ready = true;
     }
@@ -444,7 +443,7 @@ pub(super) fn web_tree_ready(pid: i32) {
 /// Whether `pid` is a Chromium or Electron app whose page tree may not be
 /// up yet: asked for less than `WEB_TREE_WAIT` ago and not seen since.
 pub(super) fn web_tree_pending(pid: i32) -> bool {
-    let published = PUBLISHED.locked();
+    let published = PUBLISHED.lock();
     published
         .iter()
         .find(|(p, _)| *p == pid)
