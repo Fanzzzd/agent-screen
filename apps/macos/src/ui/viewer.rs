@@ -20,7 +20,7 @@ use agent_screen_model::phone::{
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, Role, ScrollDelta,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Role, ScrollDelta,
     ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, TouchPhase, UTF16Selection,
     WeakEntity, Window, canvas, div, point, prelude::FluentBuilder, px, size, surface, svg,
 };
@@ -28,6 +28,8 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
+
+mod collapse;
 
 pub const HEADER: f32 = 52.;
 /// The phone card's geometry. One inset on every side of the screen and
@@ -149,6 +151,8 @@ pub struct Viewer {
     pub display: Option<DisplayId>,
     /// Connected phone open in the Viewer (mutually exclusive with `display`).
     pub phone: Option<PhoneId>,
+    /// Shrinking into the menu bar icon: still drawn, takes no input (`collapse`).
+    pub collapsing: bool,
     phone_focus: FocusHandle,
     phone_press: Option<(PhoneId, Instant, (f32, f32))>,
     phone_pointer: ViewerPointer<PhoneId>,
@@ -235,6 +239,7 @@ impl Viewer {
             phone_streams,
             display: None,
             phone: None,
+            collapsing: false,
             phone_focus: cx.focus_handle(),
             phone_press: None,
             phone_pointer: ViewerPointer::default(),
@@ -341,8 +346,9 @@ impl Viewer {
     }
 }
 
-impl Render for Viewer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Viewer {
+    /// What the card draws; `collapse` wraps it in the Viewer's one `Render`.
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = theme::theme(window);
         if let Some(held) = self.phone_pointer.target().cloned() {
             let live = self.phone.as_ref() == Some(&held)
@@ -2790,15 +2796,8 @@ impl Viewer {
                 target,
                 point,
                 click_count,
-            } => (
-                target,
-                DirectInput::PointerUp {
-                    x: point.0,
-                    y: point.1,
-                    click_count,
-                },
-            ),
-            PointerAction::Down {
+            }
+            | PointerAction::Down {
                 target,
                 point,
                 click_count,

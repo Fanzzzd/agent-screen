@@ -12,6 +12,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let is_up = matches!(input, phone::DirectInput::PointerUp { .. });
+        if !self.viewer_takes_input(&id, is_up, cx) {
+            return;
+        }
         let Some(info) = self.core.update(cx, |core, cx| {
             if core.phones.is_dismissed(&id) {
                 return None;
@@ -243,6 +246,9 @@ impl Shell {
         mut req: ActionRequest,
         cx: &mut Context<Self>,
     ) {
+        if !self.viewer_takes_input(&id, false, cx) {
+            return;
+        }
         let Some(info) = self.core.update(cx, |core, cx| {
             if core.phones.is_dismissed(&id) {
                 return None;

@@ -370,13 +370,37 @@ fn android_side_keys(control: &Control) -> Result<()> {
 }
 
 fn collapse_puts_viewer_away(control: &Control) -> Result<()> {
-    click(control, ANDROID, "phone-collapse")?;
-    sleep_ms(600);
+    // `click` waits 400 ms, longer than the 320 ms collapse.
+    let clicked = control.send(
+        "debugPhoneViewerClick",
+        json!({ "control": "phone-collapse" }),
+    )?;
+    if let Some(error) = clicked.error {
+        anyhow::bail!("phone-collapse: {}", error.message);
+    }
+    sleep_ms(120);
+    let mid = control.call("debugPhones", json!({}))?;
+    let state = |l: &Value| {
+        format!(
+            "phone {} drawn {} collapsing {}",
+            l["viewerPhone"], l["viewerDrawnPhone"], l["viewerCollapsing"]
+        )
+    };
+    check(
+        "The phone card keeps drawing the phone while it collapses",
+        mid["viewerPhone"].is_null()
+            && mid["viewerDrawnPhone"] == ANDROID
+            && mid["viewerCollapsing"] == true,
+        state(&mid),
+    );
+    sleep_ms(500);
     let layout = control.call("debugPhones", json!({}))?;
     check(
         "Collapse puts the phone Viewer away",
-        layout["viewerPhone"].is_null(),
-        layout["viewerPhone"].to_string(),
+        layout["viewerPhone"].is_null()
+            && layout["viewerDrawnPhone"].is_null()
+            && layout["viewerCollapsing"] == false,
+        state(&layout),
     );
     Ok(())
 }
