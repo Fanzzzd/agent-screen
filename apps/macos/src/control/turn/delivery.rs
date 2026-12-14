@@ -129,7 +129,14 @@ pub(in crate::control) async fn take_turn(
             superseded,
             moved_to,
         } = core.read_with(cx, |c, _| {
-            Standing::read(c, id, (w, wait_token), initial, bundle.as_deref(), request_seq)
+            Standing::read(
+                c,
+                id,
+                (w, wait_token),
+                initial,
+                bundle.as_deref(),
+                request_seq,
+            )
         });
         if !live {
             break Err(crate::control::agent::ended_during_lifetime(
