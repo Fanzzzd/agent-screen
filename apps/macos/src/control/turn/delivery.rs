@@ -58,6 +58,12 @@ pub(in crate::control) async fn take_turn(
             "your request for the {app} window was withdrawn: you asked for another window"
         ))
     };
+    // Another display of this session took the call's place (#500).
+    let replaced_by_err = |to: DisplayId| {
+        ControlError::failed(format!(
+            "your session asked for the {app} window (window_id {w}) again from display {to}, which took this call's place in line. The window goes to display {to}, not here, when that call gets it. To have it here instead, call place_window on this display again"
+        ))
+    };
     let seconds = timeout.unwrap_or(120.0).clamp(0.0, 600.0);
     let until = Instant::now() + Duration::from_secs_f64(seconds);
     let initial = initial
@@ -121,8 +127,9 @@ pub(in crate::control) async fn take_turn(
             protected,
             moving_to_us,
             superseded,
+            moved_to,
         } = core.read_with(cx, |c, _| {
-            Standing::read(c, id, w, initial, bundle.as_deref(), request_seq)
+            Standing::read(c, id, (w, wait_token), initial, bundle.as_deref(), request_seq)
         });
         if !live {
             break Err(crate::control::agent::ended_during_lifetime(
@@ -143,6 +150,13 @@ pub(in crate::control) async fn take_turn(
         if superseded && !moving_to_us {
             break Err(replaced_err());
         }
+        // Another display of this session asked for the window: the place
+        // in line is that display's now, and the window goes there (#500).
+        if let Some(to) = moved_to
+            && !moving_to_us
+        {
+            break Err(replaced_by_err(to));
+        }
         if protected && !moving_to_us {
             break Err(ControlError::with_code(
                 PROTECTED,
@@ -161,11 +175,21 @@ pub(in crate::control) async fn take_turn(
             }
         }
         if Instant::now() >= until {
-            break Err(if same_live(cx) {
-                pending_error(core, id, w, &app, cx)
-            } else {
-                crate::control::agent::ended_during_lifetime(core, id, initial, cx)
-            });
+            if !same_live(cx) {
+                break Err(crate::control::agent::ended_during_lifetime(
+                    core, id, initial, cx,
+                ));
+            }
+            // A replacement during the window check above still answers
+            // as one (#500), not as a timeout.
+            if let Some(to) = core.read_with(cx, |c, _| {
+                (!c.displays.turns.moving_to(w, id))
+                    .then(|| c.displays.turns.replaced_by(w, wait_token))
+                    .flatten()
+            }) {
+                break Err(replaced_by_err(to));
+            }
+            break Err(pending_error(core, id, w, &app, cx));
         }
         cx.background_executor().timer(TICK).await;
     };
@@ -218,13 +242,15 @@ struct Standing {
     moving_to_us: bool,
     /// The agent asked for another window since.
     superseded: bool,
+    /// Another display of this session took the call's place in line (#500).
+    moved_to: Option<DisplayId>,
 }
 
 impl Standing {
     fn read(
         c: &Core,
         id: DisplayId,
-        w: u32,
+        (w, wait_token): (u32, u64),
         initial: Option<(crate::model::DisplayKind, u64)>,
         bundle: Option<&str>,
         request_seq: Option<u64>,
@@ -236,8 +262,9 @@ impl Standing {
                 .is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)),
             known: slot.is_some(),
             protected: c.autonomy.protected(bundle),
-            moving_to_us: slot.is_some_and(|s| s.moving && s.moving_to == Some(id)),
+            moving_to_us: c.displays.turns.moving_to(w, id),
             superseded: request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)),
+            moved_to: c.displays.turns.replaced_by(w, wait_token),
         }
     }
 }
@@ -271,6 +298,7 @@ fn leave_line(
                 cx.notify();
             }
         }
+        c.displays.turns.call_done(w, wait_token);
     });
     if let Some((_, lt)) = initial {
         FAILED.with(|f| f.borrow_mut().remove(&(w, id, lt, wait_token)));
@@ -349,19 +377,19 @@ pub(in crate::control) async fn user_move(
         }
         Err(e) => Err(e),
     };
-    if moved.is_err() {
-        core.update(cx, |c, cx| {
-            if to_initial
+    core.update(cx, |c, cx| {
+        if moved.is_err()
+            && to_initial
                 .is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt))
-            {
-                let now = c.elapsed_ms();
-                if c.displays.turns.leave_call_token(w, id, wait_token, now) {
-                    reconcile_ended_handovers(c, cx);
-                    cx.notify();
-                }
+        {
+            let now = c.elapsed_ms();
+            if c.displays.turns.leave_call_token(w, id, wait_token, now) {
+                reconcile_ended_handovers(c, cx);
+                cx.notify();
             }
-        });
-    }
+        }
+        c.displays.turns.call_done(w, wait_token);
+    });
     moved
 }
 

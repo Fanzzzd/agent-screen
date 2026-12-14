@@ -52,6 +52,9 @@ pub const IDLE_MS: u64 = 30_000;
 /// the call keeps it.
 pub const PLACE_MS: u64 = 120_000;
 
+/// `place_window`'s wait in line when the call gives no `timeout_seconds`.
+pub const QUEUE_SECS: f64 = 120.0;
+
 /// The most characters of a task title in `peer`.
 pub const TITLE_MAX: usize = 40;
 
@@ -343,6 +346,9 @@ pub struct Slot {
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
+    /// Running calls whose place another display of their session took, by
+    /// call token, with that display (#500).
+    replaced: Vec<(u64, DisplayId)>,
 }
 
 impl Slot {
@@ -365,6 +371,7 @@ impl Slot {
             move_token: None,
             moves: 0,
             from_key: None,
+            replaced: Vec::new(),
         }
     }
 
