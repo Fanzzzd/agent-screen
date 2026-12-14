@@ -4,12 +4,12 @@
 # EdDSA-signed as a release is, with the same bundle id, so it updates in
 # place and keeps its privacy grants. Releases ship only code that ran as
 # a nightly first (ADR 0012, Promotion; .github/scripts/check-promoted.sh),
-# so each nightly also pushes an annotated tag `nightly/<version>` at the
-# built commit, dated when it published.
+# so each nightly also pushes an annotated tag `nightly-build/<version>`
+# at the built commit, dated when it published.
 #
 # Nightlies are at least 3 hours apart: Sparkle checks every 4 hours, so
 # a closer one reaches no one sooner. A commit the gap skipped is built by
-# the hourly schedule once the gap has passed.
+# the hourly schedule once the gap has passed, if CI passed on it.
 #
 # It never changes main, the changelog, the changesets or knope's
 # versions, never touches /releases/latest, and never pushes to the
@@ -93,6 +93,25 @@ jobs:
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Without "force": only a commit CI passed on main, at least 3
+          # hours after the last nightly, one run at a time.
+          gated=true
+          if [[ "$EVENT" == workflow_dispatch && "$FORCE" == true ]]; then gated=false; fi
+          earlier=0
+          ci_passed=true
+          if [[ "$gated" == true ]]; then
+            # Before reading the release: an earlier run that finishes after
+            # this query has published by the time the release is read, so
+            # its DMG's date counts for the gap below.
+            earlier="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs?per_page=30" \
+              --jq "[.workflow_runs[] | select(.status != \"completed\" and .run_number < $RUN)] | length")"
+            # The schedule runs whatever main is; CI must have passed on it.
+            if [[ "$EVENT" != workflow_run ]]; then
+              ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&per_page=10" \
+                --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+              ((ci > 0)) || ci_passed=false
+            fi
+          fi
           # Only treat a commit as already published when the nightly release
           # carries BOTH the published SHA marker (written after uploads
           # succeed) AND appcast.xml, so a partial failure retries next time.
@@ -125,22 +144,19 @@ jobs:
             echo "main is still at $sha, and the published nightly already has appcast.xml."
             build=false
           fi
-          # At least 3 hours between nightlies, and one at a time; "force"
-          # skips both.
-          if [[ "$build" == true && ( "$EVENT" != workflow_dispatch || "$FORCE" != true ) ]]; then
-            if [[ -n "$last_at" ]]; then
+          if [[ "$build" == true && "$gated" == true ]]; then
+            if ((earlier > 0)); then
+              echo "An earlier Nightly run is still going; it decides first."
+              build=false
+            elif [[ "$ci_passed" != true ]]; then
+              echo "CI hasn't passed on $sha; a nightly waits for a commit CI passed."
+              build=false
+            elif [[ -n "$last_at" ]]; then
               age=$(($(date -u +%s) - $(date -u -d "$last_at" +%s)))
               if ((age < 3 * 3600)); then
                 echo "The last nightly published $((age / 60)) minutes ago; the next waits until 3 hours have passed."
                 build=false
               fi
-            fi
-            # An earlier run still building or publishing goes first.
-            earlier="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs?per_page=30" \
-              --jq "[.workflow_runs[] | select(.status != \"completed\" and .run_number < $RUN)] | length")"
-            if ((earlier > 0)); then
-              echo "An earlier Nightly run is still going; it decides first."
-              build=false
             fi
           fi
           released="$(awk -F'"' '/^version/ { print $2; exit }' apps/macos/Cargo.toml)"
@@ -403,6 +419,18 @@ jobs:
           git tag -f nightly "$SHA"
           git push -f origin refs/tags/nightly
 
+          # The record a release is promoted from (check-promoted.sh): an
+          # annotated tag, since its date is when this nightly published.
+          # Not nightly/<version>: Git can't keep refs/tags/nightly and
+          # refs/tags/nightly/... at once. Pushed before the nightly-sha
+          # marker below, so a failed push leaves the commit unpublished
+          # and the next run retries it. knope and release-decision.sh
+          # read only v<version> tags.
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            tag -f -a -m "Agent Screen Nightly $VERSION" "nightly-build/$VERSION" "$SHA"
+          git push -f origin "refs/tags/nightly-build/$VERSION"
+
           # Embed the signed nightly-only appcast in the release body (single
           # writer: this workflow) so release.yml's refresh-nightly always reads
           # the authoritative current nightly item even if a concurrent upload
@@ -448,13 +476,5 @@ jobs:
             echo "Stable feed changed ($prev_state -> $MERGED_STABLE_STATE) during publish; refreshing appcast.xml"
             gh release upload nightly "$RUNNER_TEMP/appcast.xml" --clobber
           done
-
-          # The record a release is promoted from (check-promoted.sh): an
-          # annotated tag, since its date is when this nightly published.
-          # knope and release-decision.sh read only v<version> tags.
-          git -c user.name='github-actions[bot]' \
-            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            tag -f -a -m "Agent Screen Nightly $VERSION" "nightly/$VERSION" "$SHA"
-          git push -f origin "refs/tags/nightly/$VERSION"
 
           gh release view nightly --json isPrerelease,assets --jq '{isPrerelease, assets: [.assets[].name]}'

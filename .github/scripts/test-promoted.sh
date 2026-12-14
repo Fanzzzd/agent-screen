@@ -35,8 +35,10 @@ changeset() { # <name>
   git commit -qm "fix: $1"
 }
 # An annotated nightly tag at HEAD, published <hours> before NOW.
+# nightly.yml also moves the rolling tag `nightly` there.
 nightly() { # <version> <hours ago>
-  GIT_COMMITTER_DATE="@$((NOW - $2 * hour)) +0000" git tag -a -m "Nightly $1" "nightly/$1"
+  GIT_COMMITTER_DATE="@$((NOW - $2 * hour)) +0000" git tag -a -m "Nightly $1" "nightly-build/$1"
+  git tag -f nightly > /dev/null
 }
 # knope's release commit on top of HEAD: versions, changelog, changesets.
 release() { # <version>
@@ -70,14 +72,14 @@ base="$(git rev-parse HEAD)"
 
 git checkout -qb release
 release 0.1.41
-expect "a release of a soaked nightly" 0 "nightly=nightly/0.1.41-nightly.20261201.1"
+expect "a release of a soaked nightly" 0 "nightly=nightly-build/0.1.41-nightly.20261201.1"
 git checkout -q main
 
 # Squashed onto main, the release commit has the same tree.
 git merge -q --squash release > /dev/null
 git commit -qm "chore(release): Agent Screen 0.1.41 (#1)"
 squashed="$(git rev-parse HEAD)"
-expect "the squashed release on main" 0 "nightly=nightly/0.1.41-nightly.20261201.1"
+expect "the squashed release on main" 0 "nightly=nightly-build/0.1.41-nightly.20261201.1"
 
 # main moved after the nightly: the release pull request carries code that
 # never ran as a nightly.
@@ -94,27 +96,27 @@ git checkout -q main
 nightly 0.1.41-nightly.20261201.2 1
 git checkout -q release
 expect "a nightly younger than the soak" 1 "published 60 minutes ago"
-expect "skip_soak takes a fresh nightly" 0 "nightly=nightly/0.1.41-nightly.20261201.2" --skip-soak
-SOAK_SECONDS=1800 expect "a shorter soak" 0 "nightly=nightly/0.1.41-nightly.20261201.2"
+expect "skip_soak takes a fresh nightly" 0 "nightly=nightly-build/0.1.41-nightly.20261201.2" --skip-soak
+SOAK_SECONDS=1800 expect "a shorter soak" 0 "nightly=nightly-build/0.1.41-nightly.20261201.2"
 
 # Two nightlies of the same code: the older one counts once it soaks.
 git checkout -q main
-git tag -d nightly/0.1.41-nightly.20261201.2 > /dev/null
+git tag -d nightly-build/0.1.41-nightly.20261201.2 > /dev/null
 nightly 0.1.41-nightly.20261201.2 3
-GIT_COMMITTER_DATE="@$((NOW - 1 * hour)) +0000" git tag -a -m "Nightly" nightly/0.1.41-nightly.20261201.3
+GIT_COMMITTER_DATE="@$((NOW - 1 * hour)) +0000" git tag -a -m "Nightly" nightly-build/0.1.41-nightly.20261201.3
 git checkout -q release
-expect "an older nightly of the same code" 0 "nightly=nightly/0.1.41-nightly.20261201.2"
+expect "an older nightly of the same code" 0 "nightly=nightly-build/0.1.41-nightly.20261201.2"
 
 # A lightweight tag says nothing of when it was published.
 git checkout -q main
-git tag -d nightly/0.1.41-nightly.20261201.2 nightly/0.1.41-nightly.20261201.3 > /dev/null
-git tag nightly/0.1.41-nightly.20261201.4
+git tag -d nightly-build/0.1.41-nightly.20261201.2 nightly-build/0.1.41-nightly.20261201.3 > /dev/null
+git tag nightly-build/0.1.41-nightly.20261201.4
 git checkout -q release
 expect "a lightweight nightly tag does not count" 1 "not an annotated tag"
 
 # The release may change version lines only, not a dependency.
 git checkout -q main
-git tag -d nightly/0.1.41-nightly.20261201.4 > /dev/null
+git tag -d nightly-build/0.1.41-nightly.20261201.4 > /dev/null
 nightly 0.1.41-nightly.20261201.5 5
 git checkout -q release
 sed -i.bak 's/^checksum = "aaa"$/checksum = "bbb"/' Cargo.lock
@@ -134,11 +136,11 @@ git add -A
 git commit -qm "chore(release): Agent Screen 0.1.41"
 expect "a new crate" 1 "No nightly was built from"
 git reset -q --hard HEAD^
-expect "the release pull request itself" 0 "nightly=nightly/0.1.41-nightly.20261201.5"
+expect "the release pull request itself" 0 "nightly=nightly-build/0.1.41-nightly.20261201.5"
 
 # No nightly at all.
 git checkout -q "$squashed"
-for t in $(git tag -l 'nightly/*'); do git tag -d "$t"; done > /dev/null
+for t in $(git tag -l 'nightly-build/*'); do git tag -d "$t"; done > /dev/null
 expect "no nightly tags" 1 "No nightly was built from"
 
 exit "$failed"

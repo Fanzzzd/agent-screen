@@ -322,7 +322,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # History and the nightly/* tags.
+          # History and the nightly-build/* tags.
           fetch-depth: 0
       - name: Did this code run as a nightly for 2 hours?
         run: .github/scripts/check-promoted.sh

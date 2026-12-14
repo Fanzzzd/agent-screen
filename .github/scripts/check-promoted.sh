@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Checks that a release ships only code that ran as a Nightly first
-# (ADR 0012, Promotion). The release commit passes when some `nightly/*`
+# (ADR 0012, Promotion). The release commit passes when some `nightly-build/*`
 # tag points at a commit that differs from it only in what knope's release
 # pull request writes, and that nightly was published long enough ago:
 #   - the `version = "..."` line of apps/macos/Cargo.toml and
 #     crates/*/Cargo.toml, and `version = "..."` lines of Cargo.lock
 #   - CHANGELOG.md and .changeset/
-# nightly.yml pushes `nightly/<version>` as an annotated tag when it
+# nightly.yml pushes `nightly-build/<version>` as an annotated tag when it
 # publishes; the tagger date is the publish time.
 #
 # Prints, and writes to $GITHUB_OUTPUT when set:
@@ -85,7 +85,7 @@ while read -r tag type published commit; do
   matched="$tag"
   matched_at="$published"
 done < <(git for-each-ref --sort=-taggerdate \
-  --format='%(refname:short) %(objecttype) %(taggerdate:unix) %(*objectname)' refs/tags/nightly/)
+  --format='%(refname:short) %(objecttype) %(taggerdate:unix) %(*objectname)' refs/tags/nightly-build/)
 
 if [[ -n "$matched" ]]; then
   if [[ "$skip_soak" == true ]]; then
