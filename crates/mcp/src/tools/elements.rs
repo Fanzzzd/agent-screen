@@ -7,7 +7,7 @@ use super::schema::elements::{
 use super::schema::parameters::tree_scope;
 use super::windows::strayed_note;
 use super::{Cancelled, Output, image, text};
-use crate::control::{Control, ControlError, Object};
+use crate::control::{Control, ControlError, ErrorCode, Object};
 use crate::session::Session;
 use agent_screen_model::tree::Scope;
 use serde_json::{Value, json};
@@ -80,7 +80,7 @@ pub(super) async fn wait_for_change(
         }
     };
     let reply = reply.map_err(|error| {
-        if error.message.contains("unknown method") {
+        if error.is_unknown_method() {
             ControlError::new(
                 "failed",
                 "this Agent Screen app predates wait_for_change; update Agent Screen",
@@ -196,12 +196,12 @@ async fn read_after_action(
         // read as a failure the agent would retry.
         Err(error)
             if scope.root.is_some()
-                && error.code != "not_found"
+                && error.code_kind() != ErrorCode::NotFound
                 && result == ElementResultParam::None =>
         {
             Ok(Output::Content(vec![text("Done.")]))
         }
-        Err(error) if scope.root.is_some() && error.code != "not_found" => {
+        Err(error) if scope.root.is_some() && error.code_kind() != ErrorCode::NotFound => {
             Ok(Output::Content(vec![text(format!(
                 "Done. The action ran, but its requested subtree could not be read afterward: {}. Call get_window_state without root to find the current tree.",
                 error.message
@@ -209,15 +209,15 @@ async fn read_after_action(
         }
         // The action took its own window out of sight, as Minimize
         // does: it ran, and the window is still open.
-        Err(error) if error.code == "off_screen" => Ok(Output::Content(vec![text(format!(
-            "Done. Afterwards {}.",
-            error.message
-        ))])),
+        Err(error) if error.code_kind() == ErrorCode::OffScreen => Ok(Output::Content(vec![text(
+            format!("Done. Afterwards {}.", error.message),
+        )])),
         // OK, Save or Close took its own window away: that is the
         // action working, so show what is on the display now. A
         // window the user gave to another session says so itself.
         Err(error)
-            if error.code == "not_found" && !error.message.contains("to another agent session") =>
+            if error.code_kind() == ErrorCode::NotFound
+                && !error.message.contains("to another agent session") =>
         {
             match control
                 .call("listWindows", json!({ "displayId": display }))

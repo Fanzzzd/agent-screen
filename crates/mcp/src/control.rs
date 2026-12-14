@@ -24,8 +24,84 @@ use tokio::sync::{Mutex, oneshot};
 
 pub(crate) type Object = Map<String, Value>;
 
+/// Typed control-socket error code exchanged over ADR 0005.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ErrorCode {
+    Invalid,
+    NotFound,
+    OffScreen,
+    Ended,
+    FrontBlocked,
+    Takeover,
+    AppBusy,
+    InputPending,
+    Unavailable,
+    Failed,
+    Away,
+    Unsupported,
+    WindowPending,
+    Blocked,
+    Locked,
+    Permission,
+    Disabled,
+    WindowInUse,
+    /// Forward-compatible code emitted by a newer app build.
+    Other(String),
+}
+
+impl ErrorCode {
+    pub fn parse(code: &str) -> Self {
+        match code {
+            "invalid" => Self::Invalid,
+            "not_found" => Self::NotFound,
+            "off_screen" => Self::OffScreen,
+            "ended" => Self::Ended,
+            "front_blocked" => Self::FrontBlocked,
+            "takeover" => Self::Takeover,
+            "app_busy" => Self::AppBusy,
+            "input_pending" => Self::InputPending,
+            "unavailable" => Self::Unavailable,
+            "failed" => Self::Failed,
+            "away" => Self::Away,
+            "unsupported" => Self::Unsupported,
+            "window_pending" => Self::WindowPending,
+            "blocked" => Self::Blocked,
+            "locked" => Self::Locked,
+            "permission" => Self::Permission,
+            "disabled" => Self::Disabled,
+            "window_in_use" => Self::WindowInUse,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::NotFound => "not_found",
+            Self::OffScreen => "off_screen",
+            Self::Ended => "ended",
+            Self::FrontBlocked => "front_blocked",
+            Self::Takeover => "takeover",
+            Self::AppBusy => "app_busy",
+            Self::InputPending => "input_pending",
+            Self::Unavailable => "unavailable",
+            Self::Failed => "failed",
+            Self::Away => "away",
+            Self::Unsupported => "unsupported",
+            Self::WindowPending => "window_pending",
+            Self::Blocked => "blocked",
+            Self::Locked => "locked",
+            Self::Permission => "permission",
+            Self::Disabled => "disabled",
+            Self::WindowInUse => "window_in_use",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
 /// A request the Agent Screen app refused or could not serve.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{code}: {message}")]
 pub struct ControlError {
     /// `invalid`, `not_found`, `ended`, `takeover`, `failed`, or
     /// `unavailable` when the app is not running.
@@ -79,11 +155,17 @@ impl ControlError {
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new("invalid", message)
     }
-}
 
-impl std::fmt::Display for ControlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
+    pub fn code_kind(&self) -> ErrorCode {
+        ErrorCode::parse(&self.code)
+    }
+
+    /// True when an older app rejected a method it predates (wired as
+    /// `"invalid"` with `"unknown method ..."` or `"unknown_method"`).
+    pub fn is_unknown_method(&self) -> bool {
+        self.code == "unknown_method"
+            || (self.code_kind() == ErrorCode::Invalid
+                && self.message.starts_with("unknown method"))
     }
 }
 
@@ -588,88 +670,4 @@ fn closed(detail: &str) -> ControlError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A call that reaches a connection after its reader ended, and after
-    /// the reader answered every waiting call, hears that it closed.
-    #[test]
-    fn a_call_after_the_connection_ended_does_not_wait_forever() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let (app, ours) = tokio::io::duplex(1 << 16);
-                let (reader, writer) = tokio::io::split(ours);
-                let pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
-                    Arc::default();
-                let open = Arc::new(AtomicBool::new(true));
-                let connection = Connection {
-                    writer: Mutex::new(Box::new(writer)),
-                    pending: pending.clone(),
-                    open: open.clone(),
-                };
-                // The app ends its side without reading: the reader drains.
-                let (app_reads, mut app_writes) = tokio::io::split(app);
-                app_writes.shutdown().await.unwrap();
-                let reader: Reader = Box::new(reader);
-                receive(BufReader::new(reader), pending, open).await;
-                let control = Control::default();
-                let answered = tokio::time::timeout(
-                    std::time::Duration::from_secs(1),
-                    control.call_on(&connection, "listDisplays", json!({})),
-                )
-                .await;
-                drop(app_reads);
-                let reply = answered.expect("the call waited for an answer that never comes");
-                assert_eq!(reply.unwrap_err().code, "unavailable");
-            });
-    }
-
-    #[test]
-    fn change_baselines_are_separate_for_roots_and_traversal_depths() {
-        let control = Control::default();
-        let full = agent_screen_model::tree::Scope::default();
-        let shallow = agent_screen_model::tree::Scope {
-            root: None,
-            max_depth: Some(1),
-        };
-        let pane = agent_screen_model::tree::Scope {
-            root: Some(2),
-            max_depth: Some(1),
-        };
-        assert_eq!(control.swap_tree(7, 8, full, "full".into(), false), None);
-        assert_eq!(
-            control.swap_tree(7, 8, shallow, "shallow".into(), false),
-            None
-        );
-        assert_eq!(control.swap_tree(7, 8, pane, "pane".into(), false), None);
-        assert_eq!(
-            control.swap_tree(7, 8, pane, "new pane".into(), false),
-            Some("pane".into())
-        );
-        assert_eq!(
-            control.swap_tree(7, 8, full, "new full".into(), false),
-            Some("full".into())
-        );
-    }
-
-    #[tokio::test]
-    async fn every_request_names_the_session_of_its_tool_call() {
-        let named = SESSION_KEY
-            .scope("a".into(), async {
-                with_session(json!({ "displayId": 7 }))
-            })
-            .await;
-        assert_eq!(named, json!({ "displayId": 7, "sessionKey": "a" }));
-        // createDisplay names its own; outside a tool call, nothing is added.
-        let own = SESSION_KEY
-            .scope("a".into(), async {
-                with_session(json!({ "sessionKey": "b" }))
-            })
-            .await;
-        assert_eq!(own, json!({ "sessionKey": "b" }));
-        assert_eq!(with_session(json!({})), json!({}));
-    }
-}
+mod tests;

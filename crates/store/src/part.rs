@@ -310,12 +310,14 @@ impl Part {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum Failure {
     /// SQLite says the file is no database or a damaged one.
+    #[error("corrupt database: {0}")]
     Corrupt(String),
     /// Anything else: permissions, a full disk, another process holding
     /// the lock past the deadline. The file may be fine, so it stays.
+    #[error("{0}")]
     Other(String),
 }
 
@@ -335,12 +337,15 @@ impl From<rusqlite::Error> for Failure {
 /// database is checked again first, and one another process made anew
 /// meanwhile is used as it is, with its `-wal` and `-shm`.
 fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
-    let Ok(_lock) = file_lock(path, Lock::Exclusive) else {
-        log::warn!(
-            "store: another process is still recovering {}; in memory for this launch",
-            path.display()
-        );
-        return volatile(legacy, Health::Volatile, Import::NoGrants);
+    let _lock = match file_lock(path, Lock::Exclusive) {
+        Ok(lock) => lock,
+        Err(error) => {
+            log::warn!(
+                "store: cannot lock {} for recovery ({error}); in memory for this launch",
+                path.display()
+            );
+            return volatile(legacy, Health::Volatile, Import::NoGrants);
+        }
     };
     match open_retrying(path, legacy, true) {
         Ok(conn) => {
@@ -392,12 +397,20 @@ enum Lock {
     Exclusive,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum LockError {
-    /// The lock file couldn't be made, such as in a state folder that
-    /// isn't one.
-    Open,
+    /// The lock file couldn't be created or opened, such as in a state folder
+    /// that isn't a directory.
+    #[error("could not open recovery lock: {0}")]
+    Open(#[source] std::io::Error),
+    /// The OS refused the `flock` syscall on the opened lock file.
+    #[error("could not acquire recovery lock: {0}")]
+    Lock(#[source] std::io::Error),
+    /// The database path had no filename component.
+    #[error("database path has no filename")]
+    MissingName,
     /// Another process held it past `RECOVER_WAIT`.
+    #[error("another process held recovery lock past deadline")]
     Busy,
 }
 
@@ -407,7 +420,10 @@ enum LockError {
 /// while another sets it aside.
 fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
     use fs_err::os::unix::fs::OpenOptionsExt;
-    let mut name = path.file_name().ok_or(LockError::Open)?.to_os_string();
+    let mut name = path
+        .file_name()
+        .ok_or(LockError::MissingName)?
+        .to_os_string();
     name.push(".recover.lock");
     if let Some(dir) = path.parent()
         && let Err(error) = make_private_dir(dir)
@@ -421,7 +437,7 @@ fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
         .truncate(false)
         .mode(0o600)
         .open(path.with_file_name(name))
-        .map_err(|_| LockError::Open)?
+        .map_err(LockError::Open)?
         .into_file();
     let deadline = Instant::now() + RECOVER_WAIT;
     loop {
@@ -435,7 +451,7 @@ fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(std::fs::TryLockError::WouldBlock) => return Err(LockError::Busy),
-            Err(std::fs::TryLockError::Error(_)) => return Err(LockError::Open),
+            Err(std::fs::TryLockError::Error(err)) => return Err(LockError::Lock(err)),
         }
     }
 }

@@ -34,7 +34,8 @@ use tokio::net::UnixListener;
 pub(crate) mod cast;
 
 /// A request the app refused or could not serve.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{code}: {message}")]
 pub(crate) struct ControlError {
     pub code: &'static str,
     pub message: String,
