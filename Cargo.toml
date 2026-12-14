@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["apps/macos", "crates/model", "crates/mcp", "crates/store", "crates/colorsync", "tests/e2e"]
-# Zed's code, patched in below; linted upstream, not here.
-exclude = ["vendor"]
+# Zed's code (patched in below) and standalone cargo-fuzz targets; run separately.
+exclude = ["vendor", "fuzz"]
 
 # Shared package metadata (keep `version` per-member for `knope.toml` and `release.sh`).
 [workspace.package]

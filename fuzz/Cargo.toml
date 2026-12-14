@@ -1,0 +1,45 @@
+[package]
+name = "agent-screen-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+agent-screen-mcp = { path = "../crates/mcp" }
+agent-screen-model = { path = "../crates/model" }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+
+[[bin]]
+name = "keychord_parse"
+path = "fuzz_targets/keychord_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsonc_parse"
+path = "fuzz_targets/jsonc_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_ndjson"
+path = "fuzz_targets/control_ndjson.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_diff"
+path = "fuzz_targets/tree_diff.rs"
+test = false
+doc = false
+bench = false
