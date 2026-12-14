@@ -6,7 +6,7 @@ set -euo pipefail
 
 title="${1-}"
 types='feat|fix|perf|refactor|test|docs|build|ci|chore|revert'
-scopes='app|mcp|model|e2e|website|docs|release'
+scopes='app|mcp|model|store|colorsync|e2e|website|docs|release'
 # The summary starts in lowercase, or with the name Agent Screen, as the
 # release title does.
 pattern="^($types)(\\(($scopes)\\))?!?: ([^A-Z[:space:]]|Agent Screen ).*[^.[:space:]]\$"
