@@ -61,8 +61,9 @@ pub(crate) struct InSecondsParam(
 pub(crate) struct AtStepEndParam(pub(crate) bool);
 
 /// Your state for this window (or every window on the display for computer / without window_id) once the call ends: use, free or done. See set_disposition.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::AsRefStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum TurnParam {
     Use,
     Free,

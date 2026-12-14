@@ -36,6 +36,7 @@ agent-screen-colorsync.workspace = true
 agent-screen-store.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

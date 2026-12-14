@@ -190,7 +190,7 @@ fn permissions_reset(yes: bool) -> i32 {
             Ok(mut socket) => {
                 let request = serde_json::json!({
                     "id": 1,
-                    "method": "resetPermissions",
+                    "method": agent_screen_mcp::protocol::ControlMethod::ResetPermissions.as_ref(),
                     "params": { "confirmed": true },
                 });
                 let mut line = String::new();
@@ -303,12 +303,28 @@ mod tests {
     #[test]
     fn help_lists_diagnostics_mcp_and_permissions() {
         let help = build_command().render_long_help().to_string();
-        assert!(help.contains("diagnostics"), "{help}");
-        assert!(help.contains("get_diagnostics"), "{help}");
-        assert!(help.contains("REPORTING_BUGS.md"), "{help}");
-        assert!(help.contains("mcp"), "{help}");
-        assert!(help.contains("permissions"), "{help}");
-        assert!(help.contains("--version"), "{help}");
+        insta::assert_snapshot!(help, @r###"
+        Agent Screen gives AI agents their own virtual displays.
+
+        Run without a subcommand to start the menu bar app. For a failing MCP session, collect `get_diagnostics` in that session (see `docs/REPORTING_BUGS.md`).
+
+        Usage: AgentScreen [COMMAND]
+
+        Commands:
+          mcp          Serve the MCP pipe over stdio, or register/remove agent clients
+          colorsync    Inspect or manage the helper that keeps macOS's display list short
+          permissions  Manage Agent Screen's macOS privacy permissions
+          state        Inspect saved local state
+          diagnostics  Report this CLI and the responding app without starting it (for MCP issues use `get_diagnostics`; see `docs/REPORTING_BUGS.md`)
+          help         Print this message or the help of the given subcommand(s)
+
+        Options:
+          -h, --help
+                  Print help (see a summary with '-h')
+
+          -V, --version
+                  Print version
+        "###);
     }
 
     #[test]
