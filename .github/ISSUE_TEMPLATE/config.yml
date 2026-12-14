@@ -1,5 +1,11 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Ask a question
+    url: https://github.com/Fanzzzd/agent-screen/discussions/categories/q-a
+    about: Ask how to set up or use Agent Screen in Discussions. Open an issue only for a bug or a feature request.
+  - name: How to report a bug
+    url: https://github.com/Fanzzzd/agent-screen/blob/main/docs/REPORTING_BUGS.md
+    about: What to collect before you file a bug report, and how agents file reports themselves.
   - name: Report a vulnerability
     url: https://github.com/Fanzzzd/agent-screen/security/policy
     about: Report security problems privately, as SECURITY.md says. Don't open an issue.
