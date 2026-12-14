@@ -72,7 +72,9 @@ pub(super) async fn launch_now(
         Ok(before) => before,
         Err(launched) => return Ok(*launched),
     };
-    let poll_pids = pid_poller(&path, s.only);
+    // The watch that read the instances before the launch: its first
+    // scan was pre-launch, so a process that starts now counts as new.
+    let poll_pids = pid_poller(&s.process_watch);
     // The agents' running instance is shared by every session: its window
     // is the one its pipe made for this page, found below, and a catch
     // could take another session's window first.
@@ -214,6 +216,7 @@ struct Surroundings {
     fresh: bool,
     only: Option<i32>,
     instances_before: Vec<i32>,
+    process_watch: ProcessWatchRef,
     was_running: bool,
     bounds: crate::model::Rect,
     screen: Option<String>,
@@ -240,7 +243,9 @@ async fn before_launch(
     // place_window's reopen goes to the one process it found, never another
     // instance of the bundle.
     let only = agents.as_ref().map(|a| a.pid).or(start.reopen_pid);
-    let instances_before = off(cx, pid_poller(path, only)).await;
+    let process_watch =
+        std::sync::Arc::new(std::sync::Mutex::new(app::ProcessWatch::new(path, only)));
+    let instances_before = off(cx, pid_poller(&process_watch)).await;
     let was_running = !fresh && !instances_before.is_empty();
     // The process place_window would reopen quit meanwhile: starting the
     // app again would be a cold start nobody asked for.
@@ -285,6 +290,7 @@ async fn before_launch(
         fresh,
         only,
         instances_before,
+        process_watch,
         was_running,
         bounds,
         screen,
@@ -538,11 +544,12 @@ async fn show_on_display(pid: i32, bounds: crate::model::Rect, cx: &mut AsyncApp
     off(cx, move || app::unhide(pid)).await;
 }
 
-fn pid_poller(
-    path: &std::path::Path,
-    only: Option<i32>,
-) -> impl Fn() -> Vec<i32> + Clone + Send + 'static {
-    let watch = std::sync::Arc::new(std::sync::Mutex::new(app::ProcessWatch::new(path, only)));
+/// One launch's process watch, shared by the scan before the launch and the
+/// polls after it (`app::ProcessWatch`: its first scan must be pre-launch).
+type ProcessWatchRef = std::sync::Arc<std::sync::Mutex<app::ProcessWatch>>;
+
+fn pid_poller(watch: &ProcessWatchRef) -> impl Fn() -> Vec<i32> + Clone + Send + 'static {
+    let watch = std::sync::Arc::clone(watch);
     move || watch.locked().poll_running_pids()
 }
 
