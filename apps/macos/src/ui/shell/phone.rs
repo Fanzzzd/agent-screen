@@ -54,18 +54,19 @@ impl Shell {
             .into_iter()
             .map(|(id, rect)| (id.to_string(), serde_json::json!(rect)))
             .collect();
-        let notice = self.viewer.as_ref().and_then(|(viewer, _)| {
-            viewer
-                .read(cx)
-                .ok()
-                .and_then(|v| v.phone_notice().map(str::to_string))
-        });
+        let drawn = self
+            .viewer
+            .as_ref()
+            .and_then(|(viewer, _)| viewer.read(cx).ok());
+        let notice = drawn.and_then(|v| v.phone_notice().map(str::to_string));
         serde_json::json!({
             "viewerPhone": viewer_phone,
             "viewerFrame": frame,
             "viewerShadow": shadow,
             "viewerControls": controls,
             "viewerNotice": notice,
+            "viewerDrawnPhone": drawn.and_then(|v| v.phone.clone()),
+            "viewerCollapsing": drawn.is_some_and(|v| v.collapsing),
             "peekShown": self.peek.shown(),
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
@@ -170,6 +171,7 @@ impl Shell {
                 viewer.clear_phone_notice();
             }
             viewer.phone = Some(id.clone());
+            viewer.collapsing = false;
             viewer.switches += 1;
             cx.notify();
         });

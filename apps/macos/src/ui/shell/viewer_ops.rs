@@ -3,7 +3,7 @@ use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::DisplayId;
 use crate::ui::viewer::Viewer;
-use gpui::Context;
+use gpui::{App, Context};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use objc2_foundation::NSRect;
@@ -256,6 +256,20 @@ impl Shell {
         if !self.viewer_open {
             return;
         }
+        // A display's card and a phone's collapse alike: the card keeps
+        // drawing what it showed while it shrinks, and takes no input
+        // (`Viewer::takes_input`) until the step below puts it away.
+        let lift = viewer
+            .update(cx, |viewer, _, cx| {
+                viewer.collapsing = true;
+                cx.notify();
+                viewer.take_phone_touch_lift()
+            })
+            .ok()
+            .flatten();
+        if let Some((phone_id, input)) = lift {
+            self.phone_direct_input(phone_id, input, cx);
+        }
         self.remember_resting(&window);
         self.viewer_open = false;
         if let Some(id) = self.viewer_display {
@@ -268,18 +282,6 @@ impl Shell {
                 .update(cx, |s, cx| s.want(id, "viewer", 0, (0, 0), cx));
         }
         if self.viewer_phone.take().is_some() {
-            let lift = viewer
-                .update(cx, |viewer, _, cx| {
-                    let lift = viewer.take_phone_touch_lift();
-                    viewer.phone = None;
-                    cx.notify();
-                    lift
-                })
-                .ok()
-                .flatten();
-            if let Some((phone_id, input)) = lift {
-                self.phone_direct_input(phone_id, input, cx);
-            }
             self.stop_phone_subscriber("viewer", cx);
         }
         self.viewer_generation += 1;
@@ -295,9 +297,18 @@ impl Shell {
                 native::animate_alpha(&fading, 0.0, 0.16, native::Curve::EaseIn);
             }
         });
-        self.after(Duration::from_millis(320), cx, move |shell, _| {
+        self.after(Duration::from_millis(320), cx, move |shell, cx| {
             if shell.viewer_generation == generation {
                 native::order_out(&window);
+                // The display stays, so reopening it keeps its menu bar and
+                // skips the switch crossfade.
+                viewer
+                    .update(cx, |viewer, _, cx| {
+                        viewer.collapsing = false;
+                        viewer.phone = None;
+                        cx.notify();
+                    })
+                    .ok();
             }
         });
     }
@@ -332,6 +343,14 @@ impl Shell {
         if let Some((_, window)) = &self.viewer {
             native::make_key(window);
         }
+    }
+
+    /// Whether the Viewer passes input to phone `id` (`Viewer::takes_input`).
+    pub(super) fn viewer_takes_input(&self, id: &str, lift: bool, cx: &App) -> bool {
+        self.viewer
+            .as_ref()
+            .and_then(|(viewer, _)| viewer.read(cx).ok())
+            .is_some_and(|viewer| viewer.takes_input(id, lift))
     }
 
     /// The user's first input takes the display over from its agent.
@@ -394,6 +413,7 @@ fn show_display(
                 viewer.menu_bar = None;
             }
             viewer.phone = None;
+            viewer.collapsing = false;
             viewer.display = Some(id);
             viewer.count = count;
             viewer.drop_target = false;
