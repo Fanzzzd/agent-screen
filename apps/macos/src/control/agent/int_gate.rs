@@ -24,11 +24,13 @@ const INT_KEYS: &[&str] = &[
     "idleMs",
     "injectKey",
     "key",
+    "maxDepth",
     "ms",
     "pid",
     "presses",
     "repeat",
     "requestId",
+    "root",
     "screenId",
     "shift",
     "signalId",
@@ -38,11 +40,11 @@ const INT_KEYS: &[&str] = &[
     "windowPid",
 ];
 
-/// Keys one method reads with `Args::int` and another as a fractional
-/// number (`placeWindow`'s `width`, an element tree's `maxDepth`): the gate
-/// lets them through, and the integer reader's default applies.
+/// Keys only a debug method reads with `Args::int`, which other methods
+/// read as fractional numbers (`placeWindow`'s `width`): the gate lets
+/// them through, and the debug reader's default applies.
 #[cfg(test)]
-const LOOSE_INT_KEYS: &[&str] = &["height", "maxDepth", "root", "width"];
+const LOOSE_INT_KEYS: &[&str] = &["height", "width"];
 
 /// The error for the first present integer argument that is a number but
 /// not a whole integer a double holds exactly. `null`, a missing key and a
@@ -122,7 +124,17 @@ mod tests {
             refused(&json!({ "displayId": 3.0, "count": 2, "x": 1.5, "width": 800.5 })),
             None
         );
-        assert_eq!(refused(&json!({ "key": "a", "maxDepth": 2.5 })), None);
+        assert_eq!(refused(&json!({ "key": "a", "maxDepth": 2 })), None);
+    }
+
+    /// A phone's `windowState` with `root: 7.8` or `maxDepth: 2.5` would
+    /// drop that traversal limit if the value read as absent.
+    #[test]
+    fn a_fractional_tree_root_or_depth_is_refused() {
+        let message = refused(&json!({ "root": 7.8 }));
+        assert_eq!(message.as_deref(), Some("root must be an integer"));
+        let message = refused(&json!({ "maxDepth": 2.5 }));
+        assert_eq!(message.as_deref(), Some("maxDepth must be an integer"));
     }
 
     /// Every key the control layer reads with `Args::int` is listed, so a

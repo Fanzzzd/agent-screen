@@ -461,17 +461,17 @@ pub(crate) fn recover_observer() {
             RECOVERING.store(false, Ordering::Release);
         });
     // A guard left set would stop every later recovery.
-    if spawned.is_err() {
+    if let Err(why) = spawned {
+        log::warn!("input queue: could not start the observer's recovery: {why}");
         RECOVERING.store(false, Ordering::Release);
     }
 }
 
 /// E2E-only control hook: disable the real tap and take its timeout path.
-// A guard left set would stop every later recovery.
 /// The control handler gates this behind `debug_methods` and the e2e instance.
 pub(crate) fn debug_observer_timeout() {
-    if let Some(p) = TAP.locked().as_ref() {
-        CGEvent::tap_enable(&p.0, false);
+    if let Some(tap) = tap_port() {
+        CGEvent::tap_enable(&tap, false);
     }
     observer_disabled();
 }
