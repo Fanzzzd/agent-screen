@@ -37,6 +37,9 @@ pub struct ControlError {
     pub current_run: bool,
     /// For `input_pending`: structured shared Input Queue summary across sessions (#412).
     pub queue: Option<Vec<Value>>,
+    /// The `turns` entries and `turnsNote` an error reply carried (ADR
+    /// 0030), as a result's: collected the same way (#542).
+    pub turns: Option<Box<Object>>,
 }
 
 impl ControlError {
@@ -46,11 +49,25 @@ impl ControlError {
             message: message.into(),
             current_run: false,
             queue: None,
+            turns: None,
         }
     }
 
     pub fn with_current_run(mut self, current_run: bool) -> Self {
         self.current_run = current_run;
+        self
+    }
+
+    /// The error reply's `turns` and `turnsNote`, when it has entries.
+    pub(crate) fn with_turns_of(mut self, error: &Value) -> Self {
+        if let Some(entries) = error.get("turns").filter(|t| t.is_array()) {
+            let mut turns = Object::new();
+            turns.insert("turns".into(), entries.clone());
+            if let Some(note) = error.get("turnsNote").filter(|n| n.is_string()) {
+                turns.insert("turnsNote".into(), note.clone());
+            }
+            self.turns = Some(Box::new(turns));
+        }
         self
     }
 
@@ -310,8 +327,13 @@ impl Control {
         let reply = rx
             .await
             .unwrap_or_else(|_| Err(closed("the connection dropped")));
-        if let Ok(object) = &reply {
-            Turns::collect(object);
+        match &reply {
+            Ok(object) => Turns::collect(object),
+            Err(error) => {
+                if let Some(turns) = &error.turns {
+                    Turns::collect(turns);
+                }
+            }
         }
         reply
     }
@@ -482,7 +504,8 @@ async fn receive(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             )
-            .with_queue(error.get("queue").and_then(Value::as_array).cloned())),
+            .with_queue(error.get("queue").and_then(Value::as_array).cloned())
+            .with_turns_of(error)),
             (Some(Value::Object(result)), None) => Ok(result.clone()),
             _ => Ok(Object::new()),
         };

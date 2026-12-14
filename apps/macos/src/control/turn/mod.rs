@@ -371,14 +371,18 @@ pub(super) fn attach(
             }
         }
         Err(error) => {
+            let note = window_turn::notes(&entries);
+            // The text line stays for an older `AgentScreen mcp`; a newer
+            // one reads the fields and adds no second line.
             if !error.message.contains("\nturns: ") {
                 error.message.push('\n');
                 error.message.push_str(&window_turn::line(&entries));
             }
-            if let Some(note) = window_turn::notes(&entries) {
+            if let Some(note) = &note {
                 error.message.push(' ');
-                error.message.push_str(&note);
+                error.message.push_str(note);
             }
+            error.turns = Some(Box::new((window_turn::value(&entries), note)));
         }
     }
 }

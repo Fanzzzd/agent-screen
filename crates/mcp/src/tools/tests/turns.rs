@@ -1,0 +1,84 @@
+//! The turn news an error reply carries reaches the agent once (#542).
+
+use super::{args as object, scripted, shot};
+use crate::control::{Control, ControlError, TURNS, Turns};
+use crate::session::Session;
+use crate::tools::{Output, run, with_turns};
+
+/// The app's refusal of a turn: the `turns` line in its text, for an
+/// older `AgentScreen mcp`, and the same entries as fields.
+const REFUSED: &str = r#"{"code":"not_found","message":"window 5 is on display 9, another agent session's, not on display 7, so nothing changed. Only the display that has a window says its turn\nturns: [{\"w\":5,\"app\":\"Field\",\"st\":\"gone\",\"ev\":\"left\",\"why\":\"idle\"}]","turns":[{"w":5,"app":"Field","st":"gone","ev":"left","why":"idle"}]}"#;
+
+/// One tool call as the host runs it: its replies' turns collected, then
+/// put on its answer.
+async fn tool(
+    name: &str,
+    args: serde_json::Value,
+    control: &Control,
+) -> Result<Output, ControlError> {
+    let args = object(args);
+    let session = Session {
+        key: "k".into(),
+        client: "test".into(),
+        folder: "proj".into(),
+    };
+    let (outcome, turns) = TURNS
+        .scope(std::cell::RefCell::default(), async {
+            let outcome = run(
+                name,
+                &args,
+                &session,
+                control,
+                Box::pin(std::future::pending()),
+            )
+            .await;
+            (outcome, TURNS.with(std::cell::RefCell::<Turns>::take))
+        })
+        .await;
+    with_turns(outcome, &turns)
+}
+
+fn times(text: &str) -> usize {
+    text.matches(r#""ev":"left""#).count()
+}
+
+#[tokio::test]
+async fn a_refused_turns_news_is_in_the_error_once() {
+    let (control, _) = scripted(vec![("setDisposition", Err(REFUSED))]);
+    let Err(error) = tool(
+        "set_disposition",
+        serde_json::json!({ "display_id": 7, "window_id": 5, "turn": "done" }),
+        &control,
+    )
+    .await
+    else {
+        panic!("the refused turn is an error")
+    };
+    assert!(error.message.contains("display 9"), "{}", error.message);
+    assert_eq!(times(&error.message), 1, "{}", error.message);
+}
+
+#[tokio::test]
+async fn the_news_of_a_refused_trailing_turn_rides_on_the_tools_answer() {
+    // The screenshot ran; the turn it said for window 5 was refused. Its
+    // news, which the app sends once, still reaches the agent, once.
+    let (control, _) = scripted(vec![
+        ("screenshot", Ok(shot())),
+        ("setDisposition", Err(REFUSED)),
+    ]);
+    let Ok(Output::Content(content)) = tool(
+        "computer",
+        serde_json::json!({ "display_id": 7, "action": "screenshot", "window_id": 5, "turn": "done" }),
+        &control,
+    )
+    .await
+    else {
+        panic!("the screenshot is the answer")
+    };
+    let text: String = content
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(times(&text), 1, "{text}");
+}
