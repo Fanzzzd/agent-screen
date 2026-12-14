@@ -416,6 +416,7 @@ pub const SCRIPTS: &[Script] = &[
     script("timing", &[Performance, Displays], Full, Agent, 11).hands_off().manual(MEASURES),
     script("transit", &[WindowAccess, Windows, Displays], Full, Hook, 3),
     script("transitdock", &[WindowAccess, Windows, Displays], Full, Real, 3).hands_off(),
+    script("turnplace", &[WindowAccess, Windows], Full, Hook, 3),
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unheldwindow", &[WindowAccess, Windows, Autonomy], Full, Hook, 3).hands_off(),
     script("unmirror", &[Displays], Full, Agent, 4).hands_off(),

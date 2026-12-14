@@ -272,7 +272,8 @@ impl<H> Displays<H> {
 
     /// Display `waiter` asks for `window`, which `holder` has: one place in
     /// line per session (rule 8), so a session asking from another of its
-    /// displays keeps its place.
+    /// displays keeps its place. A call still running on the other display
+    /// is replaced ([`Turns::replaced_by`]).
     pub fn turn_join(
         &mut self,
         window: WindowId,
@@ -315,6 +316,17 @@ impl<H> Displays<H> {
             })
             .unwrap_or_default();
         if let Some(slot) = self.turns.slots.get_mut(&window) {
+            // A running call of another display loses its place here: it
+            // hears it was replaced instead of waiting for a window that
+            // now goes to `waiter` (#500).
+            let replaced: Vec<u64> = slot
+                .waiters
+                .iter()
+                .filter(|w| w.in_flight && w.display != waiter && ours.contains(&w.display))
+                .map(|w| w.call_token)
+                .collect();
+            slot.replaced
+                .extend(replaced.into_iter().map(|token| (token, waiter)));
             let mut first = true;
             slot.waiters.retain_mut(|w| {
                 if !ours.contains(&w.display) {

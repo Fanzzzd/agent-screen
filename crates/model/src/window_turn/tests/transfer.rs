@@ -332,3 +332,82 @@ fn at_the_timeout_a_window_moving_to_the_call_or_landed_is_arriving() {
     assert!(d.turns.arriving(123, 8));
     assert!(!d.turns.arriving(123, 7));
 }
+
+/// Display 10 is a second display of the asker's session (display 8's).
+fn with_second_asker_display(d: &mut Displays<()>) {
+    d.add(
+        10,
+        "d10".into(),
+        (800.0, 600.0),
+        Some(owner("asker", "Codex", "Send report", 2)),
+        (),
+    );
+}
+
+#[test]
+fn a_second_display_of_the_session_replaces_the_running_call() {
+    let mut d = sessions();
+    with_second_asker_display(&mut d);
+    let first = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    assert_eq!(d.turns.replaced_by(123, first), None);
+    // Display 10 asks while display 8's call still waits: the session keeps
+    // one place, now display 10's, and display 8's call hears it (#500).
+    let second = d.turn_join(123, 7, 30, "WeCom", 10, 1_000);
+    assert_eq!(d.turns.replaced_by(123, first), Some(10));
+    assert_eq!(d.turns.replaced_by(123, second), None);
+    let waiters = &d.turns.slot(123).unwrap().waiters;
+    assert_eq!(waiters.len(), 1);
+    assert_eq!(waiters[0].display, 10);
+    assert_eq!(waiters[0].since_ms, 0, "the session keeps its place");
+    // Display 8's call ends: its cleanup leaves display 10's place alone.
+    assert!(!d.turns.leave_call_token(123, 8, first, 1_100));
+    d.turns.call_done(123, first);
+    assert_eq!(d.turns.replaced_by(123, first), None);
+    assert!(d.turns.slot(123).unwrap().waiters[0].in_flight);
+    // The window goes to display 10.
+    assert_eq!(d.turn_next(123, IDLE + 2_000), Next::To(10, Why::Idle));
+}
+
+#[test]
+fn a_returned_call_or_the_same_display_is_not_replaced() {
+    let mut d = sessions();
+    with_second_asker_display(&mut d);
+    let first = d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    // Display 8's call returned and kept its place: nothing to tell it.
+    assert!(d.turns.leave_call_token(123, 8, first, 500));
+    let second = d.turn_join(123, 7, 30, "WeCom", 10, 1_000);
+    assert_eq!(d.turns.replaced_by(123, first), None);
+    // A repeat from display 10 itself is a retry, not a replacement.
+    let third = d.turn_join(123, 7, 30, "WeCom", 10, 2_000);
+    assert_eq!(d.turns.replaced_by(123, second), None);
+    assert_eq!(d.turns.waiter_token(123, 10), Some(third));
+    // Another session's call never replaces display 10's.
+    d.turn_join(123, 7, 30, "WeCom", 9, 3_000);
+    assert_eq!(d.turns.replaced_by(123, third), None);
+}
+
+#[test]
+fn a_window_moving_to_a_display_is_arriving_there_until_the_move_ends() {
+    let mut d = sessions();
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    // The move to display 8 runs and publishes display 8's record before
+    // the placement is checked.
+    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 100).unwrap();
+    assert!(d.get(8).unwrap().records.contains_key(&123));
+    assert!(d.turns.moving_to(123, 8));
+    assert!(!d.turns.moving_to(123, 9));
+    assert!(!d.turns.moving_to(123, 7));
+    // The checks fail and the move rolls back: display 7 has it again.
+    let tok = moved.move_token.unwrap();
+    d.undo_transfer(moved);
+    d.turns.stop_moving(123, tok);
+    assert!(!d.turns.moving_to(123, 8));
+    assert!(!d.get(8).unwrap().records.contains_key(&123));
+    assert_eq!(d.turns.slot(123).unwrap().holder, 7);
+    // A move that lands ends too, with display 8 the holder.
+    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 200).unwrap();
+    assert!(d.turns.moving_to(123, 8));
+    assert!(d.turn_moved_if(123, 8, Why::Done, None, 300, moved.move_token, None));
+    assert!(!d.turns.moving_to(123, 8));
+    assert_eq!(d.turns.slot(123).unwrap().holder, 8);
+}

@@ -551,7 +551,6 @@
 6 clippy::doc_markdown apps/macos/src/control/phone.rs
 1 clippy::doc_markdown apps/macos/src/control/server/tests.rs
 6 clippy::doc_markdown apps/macos/src/control/shared_app/mod.rs
-1 clippy::doc_markdown apps/macos/src/control/turn/delivery.rs
 3 clippy::doc_markdown apps/macos/src/control/turn/mod.rs
 8 clippy::doc_markdown apps/macos/src/control/values/mod.rs
 1 clippy::doc_markdown apps/macos/src/core/handover.rs
@@ -711,9 +710,7 @@
 5 clippy::doc_markdown crates/model/src/viewer_press.rs
 2 clippy::doc_markdown crates/model/src/watch.rs
 1 clippy::doc_markdown crates/model/src/window_turn/entries.rs
-5 clippy::doc_markdown crates/model/src/window_turn/mod.rs
 2 clippy::doc_markdown crates/model/src/window_turn/tests/mod.rs
-2 clippy::doc_markdown crates/model/src/window_turn/turns.rs
 1 clippy::doc_markdown tests/e2e/src/agentbrowser_cases.rs
 9 clippy::doc_markdown tests/e2e/src/app.rs
 4 clippy::doc_markdown tests/e2e/src/bin/agentbrowser.rs
