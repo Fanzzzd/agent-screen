@@ -3,10 +3,10 @@
 //! for another process's lock, or for a disk that stalls; a caller on the
 //! main thread must never wait with it.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::{Condvar, Mutex};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -22,8 +22,8 @@ pub(super) struct Later {
 impl Later {
     /// Queue `job` behind every job queued before it.
     pub(super) fn push(&self, job: Job) {
-        *self.pending.0.locked() += 1;
-        let mut queue = self.queue.locked();
+        *self.pending.0.lock() += 1;
+        let mut queue = self.queue.lock();
         let job = match queue.as_ref() {
             Some(sender) => match sender.send(job) {
                 Ok(()) => return,
@@ -42,7 +42,7 @@ impl Later {
                         log::warn!("store: a queued write panicked");
                     }
                     let (count, done) = &*pending;
-                    let mut count = count.locked();
+                    let mut count = count.lock();
                     *count = count.saturating_sub(1);
                     done.notify_all();
                 }
@@ -69,7 +69,7 @@ impl Later {
 
     fn done_one(&self) {
         let (count, done) = &*self.pending;
-        let mut count = count.locked();
+        let mut count = count.lock();
         *count = count.saturating_sub(1);
         done.notify_all();
     }
@@ -79,16 +79,13 @@ impl Later {
     pub(super) fn settle(&self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         let (count, done) = &*self.pending;
-        let mut count = count.locked();
+        let mut count = count.lock();
         while *count > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
             }
-            count = done
-                .wait_timeout(count, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            done.wait_for(&mut count, left);
         }
         true
     }

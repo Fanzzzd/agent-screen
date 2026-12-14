@@ -18,10 +18,10 @@
 //! `AGENTSCREEN_KEEP_CONNECT_POLICY=1` turns that off, to test the
 //! unmirror. No app launches or pointer input.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader};
 use std::process::{ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use agent_screen_tests::{
     Control, check, debug_pid, e2e_println, json, listening, now_ms,
@@ -101,7 +101,7 @@ while true {{
                 if line == "ready" {
                     ready_tx.send(()).ok();
                 } else {
-                    into.locked().push(line);
+                    into.lock().push(line);
                 }
             }
         });
@@ -116,7 +116,7 @@ while true {{
         self.child.kill().ok();
         self.child.wait().ok();
         self.lines
-            .locked()
+            .lock()
             .iter()
             .filter_map(|l| {
                 let parts: Vec<&str> = l.split(' ').collect();

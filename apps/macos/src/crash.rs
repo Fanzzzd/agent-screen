@@ -5,9 +5,8 @@
 //! offers the crash on the crash card.
 
 use agent_screen_model::crash::{self as model, Marker, Record};
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::Duration;
 
 /// The crash the card offers, until Report… or Dismiss.
@@ -77,7 +76,7 @@ pub(crate) fn write_panic(info: &std::panic::PanicHookInfo<'_>, backtrace: &str)
 /// A panic off the main thread the app lived through: it didn't quit, so
 /// the crash it offers, if any, is the one from before.
 pub(crate) fn lived_on() {
-    match PENDING.locked().as_ref() {
+    match PENDING.lock().as_ref() {
         Some(earlier) => write(&record_path(), &earlier.to_json()),
         None => {
             std::fs::remove_file(record_path()).ok();
@@ -306,17 +305,17 @@ pub(crate) fn at_launch() {
         .to_json(),
     );
     catch_sigterm();
-    *PENDING.locked() = launch.show;
+    *PENDING.lock() = launch.show;
 }
 
 /// The crash the card offers.
 pub(crate) fn pending() -> Option<Record> {
-    PENDING.locked().clone()
+    PENDING.lock().clone()
 }
 
 /// The card showed the crash: a launch after this one drops it.
 pub(crate) fn mark_shown() {
-    let mut pending = PENDING.locked();
+    let mut pending = PENDING.lock();
     if let Some(record) = pending.as_mut().filter(|r| !r.shown) {
         record.shown = true;
         write(&record_path(), &record.to_json());
@@ -325,7 +324,7 @@ pub(crate) fn mark_shown() {
 
 /// Report… or Dismiss: the record goes.
 pub(crate) fn resolve() {
-    PENDING.locked().take();
+    PENDING.lock().take();
     std::fs::remove_file(record_path()).ok();
 }
 

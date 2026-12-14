@@ -7,13 +7,13 @@
 //! twin (`cg::unit_twin`), and each frame's screen rect is checked as well:
 //! frames of another screen are dropped.
 
-use agent_screen_model::sync::LockExt as _;
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::CVPixelBuffer;
+use parking_lot::Mutex;
 use screencapturekit::cm::{CMSampleBufferSCExt, SCFrameStatus};
 use screencapturekit::prelude::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// The newest frame. Older ones are dropped: the Viewer only ever shows the
 /// latest.
@@ -50,7 +50,7 @@ impl Latest {
     /// while it is off, or before its first frame, which is what any
     /// change is compared with.
     pub(crate) fn counted(&self) -> Option<u64> {
-        (self.counting.load(Ordering::Acquire) && !self.samples.locked().0.is_empty())
+        (self.counting.load(Ordering::Acquire) && !self.samples.lock().0.is_empty())
             .then(|| self.changes.load(Ordering::Relaxed))
     }
 
@@ -67,7 +67,7 @@ impl Latest {
             // action's first changed frame would be treated as the baseline and
             // missed by `shared_app::Watcher`.
             let current = self.current();
-            let mut s = self.samples.locked();
+            let mut s = self.samples.lock();
             if s.0.is_empty()
                 && let Some((frame, _)) = current
             {
@@ -77,7 +77,7 @@ impl Latest {
             self.counting.store(true, Ordering::Release);
         } else {
             self.counting.store(false, Ordering::Release);
-            let mut s = self.samples.locked();
+            let mut s = self.samples.lock();
             s.0.clear();
             s.1.clear();
         }
@@ -88,7 +88,7 @@ impl Latest {
     fn record_frame(&self, serial: u64, buffer: CVPixelBuffer, skip: f64) {
         self.skip_bits.store(skip.to_bits(), Ordering::Relaxed);
         if self.counting.load(Ordering::Acquire) {
-            let mut guard = self.samples.locked();
+            let mut guard = self.samples.lock();
             let (before, now) = &mut *guard;
             luma_grid_into(&buffer, skip, now);
             if changed(before, now) {
@@ -99,8 +99,8 @@ impl Latest {
         self.good_serial.fetch_max(serial, Ordering::Relaxed);
         self.from.store(serial, Ordering::Relaxed);
         let seq = self.delivered.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.current.locked() = Some((Frame(buffer.clone()), seq));
-        *self.frame.locked() = Some(Frame(buffer));
+        *self.current.lock() = Some((Frame(buffer.clone()), seq));
+        *self.frame.lock() = Some(Frame(buffer));
         self.notify.notify_waiters();
     }
 }
@@ -181,22 +181,22 @@ impl Frame {
 
 impl Latest {
     pub(crate) fn take(&self) -> Option<CVPixelBuffer> {
-        self.frame.locked().take().map(|f| f.0)
+        self.frame.lock().take().map(|f| f.0)
     }
 
     /// Retain the latest frame and its `delivered` sequence number without
     /// removing it from `Streams`.
     pub(crate) fn current(&self) -> Option<(Frame, u64)> {
         self.current
-            .locked()
+            .lock()
             .as_ref()
             .map(|(f, seq)| (Frame(f.0.clone()), *seq))
     }
 
     pub(crate) fn clear(&self) {
-        *self.frame.locked() = None;
-        *self.current.locked() = None;
-        let mut s = self.samples.locked();
+        *self.frame.lock() = None;
+        *self.current.lock() = None;
+        let mut s = self.samples.lock();
         s.0.clear();
         s.1.clear();
         self.notify.notify_waiters();
@@ -231,7 +231,7 @@ fn verify_frame_bounds(
     mut check: impl FnMut(crate::model::Rect) -> Result<(), CGRect>,
 ) -> Result<crate::model::Rect, CGRect> {
     let want = {
-        let mut guard = cached.locked();
+        let mut guard = cached.lock();
         if guard.0 != stamp {
             *guard = read_bounds();
         }
@@ -241,7 +241,7 @@ fn verify_frame_bounds(
         Ok(want)
     } else {
         let fresh = read_bounds();
-        *cached.locked() = fresh;
+        *cached.lock() = fresh;
         check(fresh.1).map(|()| fresh.1)
     }
 }
@@ -413,8 +413,8 @@ impl Capture {
     /// stream. Calls run one at a time and read `target` when their turn
     /// comes, so the last one leaves the newest rate in place.
     pub(crate) fn reconfigure(&self, target: &Mutex<(i32, (u32, u32))>) -> anyhow::Result<()> {
-        let _turn = self.turn.locked();
-        let (fps, pixels) = *target.locked();
+        let _turn = self.turn.lock();
+        let (fps, pixels) = *target.lock();
         if fps > 0 {
             self.stream
                 .update_configuration(&configuration(pixels, fps))?;
@@ -427,7 +427,7 @@ impl Capture {
     /// Leave out status items that appeared since the stream started.
     /// Blocking.
     pub(crate) fn refresh_filter(&self, display_id: u32) {
-        let _turn = self.turn.locked();
+        let _turn = self.turn.lock();
         if let Ok(filter) = super::screenshot::filter(display_id, false, false)
             && let Err(error) = self.stream.update_content_filter(&filter)
         {

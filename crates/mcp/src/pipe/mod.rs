@@ -14,13 +14,13 @@
 use crate::diagnostics::BuildIdentity;
 use crate::endpoint::{Reader, Writer};
 use crate::session::ClientEnv;
-use agent_screen_model::sync::LockExt;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -306,7 +306,7 @@ where
             }
             let current = app.as_mut().expect("connected");
             {
-                let mut inflight = current.inflight.locked();
+                let mut inflight = current.inflight.lock();
                 if let Some(map) = inflight.as_mut() {
                     if let Some((id, method)) = &request {
                         let tool = (method == "tools/call").then(|| tool.clone()).flatten();
@@ -347,7 +347,7 @@ where
     // as a client that closes stdin after its last request expects.
     if let Some(inflight) = app.as_ref().map(|app| app.inflight.clone()) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let waiting = || inflight.locked().as_ref().is_some_and(|m| !m.is_empty());
+        let waiting = || inflight.lock().as_ref().is_some_and(|m| !m.is_empty());
         while tokio::time::Instant::now() < deadline && waiting() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -433,7 +433,7 @@ async fn forward(
             if id == json!(REPLAY_ID) {
                 continue;
             }
-            if let Some(map) = inflight.locked().as_mut() {
+            if let Some(map) = inflight.lock().as_mut() {
                 map.remove(&id.to_string());
             }
         }
@@ -444,7 +444,7 @@ async fn forward(
             break;
         }
     }
-    let left = inflight.locked().take().unwrap_or_default();
+    let left = inflight.lock().take().unwrap_or_default();
     let mut left: Vec<_> = left.into_values().collect();
     left.sort_by_key(|p| p.id.to_string());
     for pending in left {

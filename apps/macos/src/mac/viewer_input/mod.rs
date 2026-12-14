@@ -21,7 +21,6 @@
 //! The answer routes them; when the wait runs out they go as keys. Held
 //! keys belong to a generation too, and a drop discards them.
 
-use agent_screen_model::sync::LockExt as _;
 mod events;
 mod ime_bridge;
 mod inject;
@@ -191,7 +190,7 @@ fn set_pressed(s: &mut State, pressed: Option<PressedButton>) {
     s.pressed_epoch = pressed.map(|_| {
         TAKEN_EPOCH
             .with(Cell::get)
-            .unwrap_or_else(|| PRIVATE_GATE.locked().epoch)
+            .unwrap_or_else(|| PRIVATE_GATE.lock().epoch)
     });
     report_input(s);
 }
@@ -538,7 +537,7 @@ pub(crate) fn install() {
         if private_press() && button.number <= 2 {
             return;
         }
-        let epoch = PRIVATE_GATE.locked().epoch;
+        let epoch = PRIVATE_GATE.lock().epoch;
         release_lost_press_matching(epoch, Some(button));
     });
     if let Some(monitor) =

@@ -3,9 +3,10 @@
 //! apps are known to close them in the background. The rules are in
 //! `agent_screen_model::popup_hold`.
 
+use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use agent_screen_model::open_menu::Listed;
@@ -128,15 +129,13 @@ const WATCH_LIMIT: Duration = Duration::from_secs(5);
 
 /// App `pid` closes its pop-ups when it leaves the front.
 pub(crate) fn learn(pid: i32) {
-    if let Ok(mut learned) = LEARNED.lock()
-        && learned.insert(pid)
-    {
+    if LEARNED.lock().insert(pid) {
         log::info!("popups: app {pid} shows its pop-ups only while in front");
     }
 }
 
 pub(crate) fn learned(pid: i32) -> bool {
-    LEARNED.lock().is_ok_and(|learned| learned.contains(&pid))
+    LEARNED.lock().contains(&pid)
 }
 
 /// The on-screen windows before a click, for `watch` and
@@ -156,7 +155,8 @@ pub(crate) fn before() -> Vec<Listed> {
 pub(crate) fn watch(display: DisplayId, pid: i32, before: Vec<Listed>) -> Watching {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let area = cg::display_bounds(display);
-    if let Ok(mut watches) = WATCHES.lock() {
+    {
+        let mut watches = WATCHES.lock();
         // The oldest of a display's goes when it has too many.
         let kept = watches.iter().filter(|c| c.display == display).count();
         if kept >= KEPT
@@ -218,15 +218,10 @@ fn watching() {
         // Sleep until a click is watched. Then, under the lock: whose
         // windows to read anew, and whether to read the front app.
         let (pids, asks_front) = {
-            let Ok(mut watches) = WATCHES.lock() else {
-                return;
-            };
+            let mut watches = WATCHES.lock();
             while !watches.iter().any(|c| !c.watch.finished()) {
                 scene = Scene::default();
-                watches = match WAKE.wait(watches) {
-                    Ok(watches) => watches,
-                    Err(_) => return,
-                };
+                WAKE.wait(&mut watches);
             }
             let active = || watches.iter().filter(|c| !c.watch.finished());
             // A new watch's list is the newest reading of those windows.
@@ -250,9 +245,7 @@ fn watching() {
         // The next look comes as soon as the watch that needs it soonest
         // asks (`Watch::look_in_ms`).
         let mut pause = popup_hold::WATCH_OPEN_LOOK_MS;
-        let Ok(mut watches) = WATCHES.lock() else {
-            return;
-        };
+        let mut watches = WATCHES.lock();
         for clicked in watches.iter_mut().filter(|c| !c.watch.finished()) {
             clicked.spent += took;
             clicked.cpu += used;
@@ -260,12 +253,7 @@ fn watching() {
             pause = pause.min(clicked.watch.look_in_ms());
         }
         // A new click's watch ends the pause: its first look comes at once.
-        if WAKE
-            .wait_timeout(watches, Duration::from_millis(pause))
-            .is_err()
-        {
-            return;
-        }
+        WAKE.wait_for(&mut watches, Duration::from_millis(pause));
     }
 }
 
@@ -360,9 +348,7 @@ impl Scene {
 /// itself, as a choice in a menu does. What they saw stays for the next
 /// reply (`Watch::cut`).
 pub(crate) fn acted(display: DisplayId) {
-    let Ok(mut watches) = WATCHES.lock() else {
-        return;
-    };
+    let mut watches = WATCHES.lock();
     for clicked in watches.iter_mut().filter(|c| c.display == display) {
         if !clicked.watch.finished() {
             clicked.watch.cut();
@@ -374,18 +360,15 @@ pub(crate) fn acted(display: DisplayId) {
 impl Watching {
     /// The click went out just now.
     pub(crate) fn sent(&self) {
-        if let Ok(mut watches) = WATCHES.lock()
-            && let Some(clicked) = watches.iter_mut().find(|c| c.id == self.0)
-        {
+        let mut watches = WATCHES.lock();
+        if let Some(clicked) = watches.iter_mut().find(|c| c.id == self.0) {
             clicked.sent = Some(Instant::now());
         }
     }
 
     /// The click sent nothing after all: no note for it.
     pub(crate) fn forget(self) {
-        if let Ok(mut watches) = WATCHES.lock() {
-            watches.retain(|c| c.id != self.0);
-        }
+        WATCHES.lock().retain(|c| c.id != self.0);
     }
 }
 
@@ -400,7 +383,7 @@ impl Watching {
 pub(crate) fn take_note(display: DisplayId) -> Option<BackgroundNote> {
     // Take the finished watches out.
     let mut seen = Vec::new();
-    WATCHES.lock().ok()?.retain(|clicked| {
+    WATCHES.lock().retain(|clicked| {
         let taken = clicked.display == display && clicked.watch.finished();
         if taken {
             seen.push((clicked.pid, clicked.watch.clone()));
@@ -415,9 +398,7 @@ pub(crate) fn take_note(display: DisplayId) -> Option<BackgroundNote> {
         let Some(note) = watch.note(learned(pid)) else {
             continue;
         };
-        let first = TOLD
-            .lock()
-            .is_ok_and(|mut told| told.insert((display, pid)));
+        let first = TOLD.lock().insert((display, pid));
         // What a click showed comes before what its app is known for.
         if popup_hold::tells(note, first) && (told.is_none() || note != BackgroundNote::Known) {
             told = Some(note);
@@ -539,14 +520,12 @@ static HOLD: Mutex<Option<HoldBase>> = Mutex::new(None);
 /// Real click `request` in app `pid` on `display` opened a pop-up that
 /// holds the grant; `before` is the window list from before the click.
 pub(crate) fn hold_began(request: u64, display: DisplayId, pid: i32, before: Vec<Listed>) {
-    if let Ok(mut hold) = HOLD.lock() {
-        *hold = Some(HoldBase {
-            request,
-            display,
-            pid,
-            before,
-        });
-    }
+    *HOLD.lock() = Some(HoldBase {
+        request,
+        display,
+        pid,
+        before,
+    });
 }
 
 /// A pop-up of the held app open on its display, for the hold of real
@@ -556,7 +535,6 @@ pub(crate) fn hold_began(request: u64, display: DisplayId, pid: i32, before: Vec
 pub(crate) fn held_open(request: u64, window: u32) -> Option<u32> {
     let (display, pid, before) = HOLD
         .lock()
-        .ok()?
         .as_ref()
         .filter(|hold| hold.request == request)
         .map(|hold| (hold.display, hold.pid, hold.before.clone()))?;

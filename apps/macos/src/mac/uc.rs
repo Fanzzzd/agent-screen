@@ -11,8 +11,6 @@ use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::data::CFData;
 use core_foundation::dictionary::CFDictionary;
-use core_foundation::number::CFNumber;
-use core_foundation::propertylist::{CFPropertyList, create_with_data};
 use core_foundation::string::{CFString, CFStringRef};
 use std::collections::HashMap;
 
@@ -118,14 +116,11 @@ pub(crate) fn read_stored() -> Stored {
         dict.find(CFString::new(key))
             .and_then(|v| v.downcast::<CFData>())
     };
-    let configuration = data(CONFIGURATION).map(|bytes| match create_with_data(bytes, 0) {
-        Ok((list, _)) => {
-            // SAFETY: `create_with_data` returns a +1 owned property list on success, as the create rule needs.
-            let list = unsafe { CFPropertyList::wrap_under_create_rule(list) };
+    let configuration = data(CONFIGURATION).map(|bytes| {
+        plist::from_bytes::<plist::Value>(bytes.bytes()).map_or(Plist::Other, |value| {
             let mut budget = MAX_ITEMS;
-            tree(&list, 0, &mut budget)
-        }
-        Err(_) => Plist::Other,
+            tree(&value, 0, &mut budget)
+        })
     });
     // Present but not data reads as a key that doesn't decode.
     let configuration = configuration.or_else(|| {
@@ -145,51 +140,28 @@ pub(crate) fn read_stored() -> Stored {
 }
 
 /// A property list as plain values, as far as `MAX_DEPTH` and `budget` go.
-fn tree(value: &CFPropertyList, depth: usize, budget: &mut usize) -> Plist {
+fn tree(value: &plist::Value, depth: usize, budget: &mut usize) -> Plist {
     if depth > MAX_DEPTH || *budget == 0 {
         return Plist::Other;
     }
     *budget -= 1;
-    if let Some(n) = value.downcast::<CFNumber>() {
-        return n.to_i64().map_or(Plist::Other, Plist::Int);
-    }
-    if let Some(d) = value.downcast::<CFData>() {
-        return Plist::Data(d.bytes().to_vec());
-    }
-    if let Some(s) = value.downcast::<CFString>() {
-        return Plist::Str(s.to_string());
-    }
-    if let Some(a) = value.downcast::<CFArray>() {
-        return Plist::Array(
-            a.get_all_values()
-                .into_iter()
-                .map(|v| {
-                    // SAFETY: `v` is a live element of the array `a`, which outlives this call; the get rule retains it.
-                    let item = unsafe { CFPropertyList::wrap_under_get_rule(v) };
-                    tree(&item, depth + 1, budget)
-                })
+    match value {
+        plist::Value::Integer(n) => n.as_signed().map_or(Plist::Other, Plist::Int),
+        plist::Value::Data(d) => Plist::Data(d.clone()),
+        plist::Value::String(s) => Plist::Str(s.clone()),
+        plist::Value::Array(items) => Plist::Array(
+            items
+                .iter()
+                .map(|item| tree(item, depth + 1, budget))
                 .collect(),
-        );
-    }
-    if let Some(d) = value.downcast::<CFDictionary>() {
-        let (keys, values) = d.get_keys_and_values();
-        return Plist::Dict(
-            keys.into_iter()
-                .zip(values)
-                .filter_map(|(k, v)| {
-                    // SAFETY: `k` is a live key of the dictionary `d`, which outlives this call; the get rule retains it.
-                    let key = unsafe { CFPropertyList::wrap_under_get_rule(k) }
-                        .downcast::<CFString>()?
-                        .to_string();
-                    // SAFETY: `v` is a live value of `d`, as for `k`.
-                    let item = unsafe { CFPropertyList::wrap_under_get_rule(v) };
-                    let value = tree(&item, depth + 1, budget);
-                    Some((key, value))
-                })
+        ),
+        plist::Value::Dictionary(dict) => Plist::Dict(
+            dict.iter()
+                .map(|(key, item)| (key.clone(), tree(item, depth + 1, budget)))
                 .collect(),
-        );
+        ),
+        _ => Plist::Other,
     }
-    Plist::Other
 }
 
 #[cfg(test)]

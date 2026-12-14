@@ -1,7 +1,7 @@
-use crate::LockExt as _;
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -97,7 +97,7 @@ impl Watcher {
                             && f.x + f.width <= x + w + 1.0
                             && f.y + f.height <= y + h + 1.0;
                         if f.layer == 0 && !inside {
-                            found.locked().push(format!(
+                            found.lock().push(format!(
                                 "pid {pid} window {} at {},{} {}x{}",
                                 f.id, f.x, f.y, f.width, f.height
                             ));
@@ -119,7 +119,7 @@ impl Watcher {
         if let Some(t) = self.thread.take() {
             t.join().ok();
         }
-        let mut seen = self.seen.locked().clone();
+        let mut seen = self.seen.lock().clone();
         seen.dedup();
         seen
     }
@@ -207,7 +207,7 @@ impl FrontWatch {
             while !stopped.load(Ordering::SeqCst) {
                 let now = front_pid();
                 let at = began.elapsed().as_millis();
-                let mut v = found.locked();
+                let mut v = found.lock();
                 if now != front {
                     match v.last_mut() {
                         Some((pid, _, until)) if *pid == now && last == now => *until = at,
@@ -233,7 +233,7 @@ impl FrontWatch {
             t.join().ok();
         }
         self.seen
-            .locked()
+            .lock()
             .iter()
             .map(|(pid, from, until)| format!("{pid:?} from {from} to {until} ms"))
             .collect()

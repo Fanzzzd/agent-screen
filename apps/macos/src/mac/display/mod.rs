@@ -5,7 +5,6 @@ use super::cg;
 use agent_screen_model::arrangement;
 use agent_screen_model::landing::Outcome;
 use agent_screen_model::model::{SerialBook, SerialSizes};
-use agent_screen_model::sync::LockExt as _;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -101,11 +100,11 @@ pub(crate) struct Extending(bool);
 
 /// Serials of this app's displays, spares included, and of displays being
 /// made.
-static SERIALS: std::sync::Mutex<std::collections::BTreeSet<u32>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+static SERIALS: parking_lot::Mutex<std::collections::BTreeSet<u32>> =
+    parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
 /// This instance's `serials` record, read on the first lease.
-static SIZES: std::sync::Mutex<SerialBook> = std::sync::Mutex::new(SerialBook::new());
+static SIZES: parking_lot::Mutex<SerialBook> = parking_lot::Mutex::new(SerialBook::new());
 
 fn load_sizes() -> Result<Option<SerialSizes>, agent_screen_store::Unreadable> {
     crate::state::store().try_get()
@@ -119,7 +118,7 @@ pub(crate) fn preload_serials() {
         .spawn(|| {
             // Read before taking the lock, so a lease meanwhile never waits.
             let read = load_sizes();
-            SIZES.locked().load(|| read);
+            SIZES.lock().load(|| read);
         });
     if let Err(error) = spawned {
         log::warn!("serials: no preload thread: {error}");
@@ -136,12 +135,12 @@ impl Serial {
     /// it can (`SerialSizes::serial_for`). The sizes are the instance's
     /// `serials` record.
     pub(crate) fn lease(first: u32, size: (u32, u32)) -> Self {
-        let mut taken = SERIALS.locked();
+        let mut taken = SERIALS.lock();
         // Only this instance writes its `serials`, so the copy in memory is
         // the record. The main thread leases, so the save never waits
         // here for the disk (`update_later`).
         let at = wall();
-        let serial = SIZES.locked().lease(load_sizes, first, &taken, size, at);
+        let serial = SIZES.lock().lease(load_sizes, first, &taken, size, at);
         // Noted on the stored record, so a lease made while it couldn't be
         // read never writes over the stored history.
         crate::state::store().update_later(move |mut stored: SerialSizes| {
@@ -164,7 +163,7 @@ impl Serial {
 
 impl Drop for Serial {
     fn drop(&mut self) {
-        SERIALS.locked().remove(&self.0);
+        SERIALS.lock().remove(&self.0);
     }
 }
 
@@ -236,7 +235,7 @@ impl VirtualDisplay {
                     return Err(NotMade::OnUser { unit });
                 }
                 let display = twinned.pop().expect("just pushed");
-                let mut fillers = FILLERS.locked();
+                let mut fillers = FILLERS.lock();
                 for twinned in twinned {
                     if fillers.len() < MAX_FILLERS && !twins_ours(twinned.id) {
                         crate::lifecycle::note("kept", twinned.id, "filler");
@@ -395,7 +394,7 @@ fn settle_mode(id: u32, width: u32, height: u32) {
 /// spot from where the others are.
 pub(crate) async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
     type Job = Box<dyn FnOnce() + Send>;
-    static WORKER: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    static WORKER: OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
     let worker = WORKER.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
@@ -411,14 +410,14 @@ pub(crate) async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send 
                 }
             })
             .expect("display thread");
-        std::sync::Mutex::new(send)
+        parking_lot::Mutex::new(send)
     });
     let (done, result) = futures::channel::oneshot::channel();
     let job: Job = Box::new(move || {
         // The caller dropped its receiver: nobody waits for the result.
         done.send(job()).ok();
     });
-    if worker.locked().send(job).is_err() {
+    if worker.lock().send(job).is_err() {
         log::error!("display thread is gone; the job was dropped");
     }
     result.await.expect("display job panicked")
@@ -529,7 +528,7 @@ async fn create_parked_inner(
         if parked.is_err() {
             // A unit-twin retry can retain fillers before it returns its
             // usable target. Failed creation owns those handles too.
-            let mut fillers = FILLERS.locked();
+            let mut fillers = FILLERS.lock();
             let (kept, released): (Vec<_>, Vec<_>) = std::mem::take(&mut *fillers)
                 .into_iter()
                 .partition(|d| previous_fillers.contains(&d.id));

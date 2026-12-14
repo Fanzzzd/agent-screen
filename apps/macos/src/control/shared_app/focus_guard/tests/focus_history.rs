@@ -5,8 +5,9 @@ use super::{
     AgentDisplay, History, RestoreCase, USER_DIALOG, USER_STD, USER_UNKNOWN, Unlisted, sample,
     sample_since, stolen, unknown,
 };
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -50,8 +51,8 @@ fn refresh_keeps_the_guards_history() {
     assert_eq!(kept.activity_since, original_at);
     assert_eq!(kept.user_windows_before, [10, 20]);
     assert_eq!(kept.current_user_window.load(Ordering::Relaxed), 20);
-    assert_eq!(*kept.known_stolen_new.lock().unwrap(), [88]);
-    assert_eq!(*kept.known_ambiguous_new.lock().unwrap(), [77]);
+    assert_eq!(*kept.known_stolen_new.lock(), [88]);
+    assert_eq!(*kept.known_ambiguous_new.lock(), [77]);
     assert_eq!(resolve_capture_live((None, false), None, 10), (10, true));
 }
 

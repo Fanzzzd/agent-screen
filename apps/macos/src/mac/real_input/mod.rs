@@ -5,7 +5,6 @@
 //! carries `TAG`, which tells it from the user's own input: while armed,
 //! any untagged mouse or key event is the user taking control back.
 
-use agent_screen_model::sync::LockExt as _;
 mod buttons;
 mod direct;
 mod gestures;
@@ -54,7 +53,7 @@ use std::time::Duration;
 
 /// Keyboard Borrow and a real-input loan use the same session input and
 /// cannot overlap, even if their target processes differ.
-pub(crate) static SESSION_INPUT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static SESSION_INPUT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// "ASQ!" in the event's source user data.
 pub(crate) const TAG: i64 = 0x4153_5121;
@@ -75,7 +74,7 @@ static DETACHED: AtomicBool = AtomicBool::new(false);
 /// Serializes pointer-ownership transitions (arming a grant, holding a loan,
 /// detaching the mouse for YOLO) against cursor-guard pull-backs so the guard
 /// can never warp an active loan's cursor or reattach a YOLO loan's mouse.
-static POINTER_OWNERSHIP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static POINTER_OWNERSHIP: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -88,7 +87,7 @@ unsafe extern "C" {
 /// Watch for the user's own input from now on, or stop. Either clears a
 /// touch from an earlier grant.
 pub(crate) fn arm(on: bool) {
-    let _guard = POINTER_OWNERSHIP.locked();
+    let _guard = POINTER_OWNERSHIP.lock();
     TOUCHED.store(false, Ordering::SeqCst);
     ARMED.store(on, Ordering::SeqCst);
 }
@@ -113,7 +112,7 @@ pub(crate) fn in_use() -> bool {
 /// (armed grant, holding loan, or detached YOLO mouse). Returns `None` if an
 /// Input Loan already owns the pointer.
 pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
-    let _guard = POINTER_OWNERSHIP.locked();
+    let _guard = POINTER_OWNERSHIP.lock();
     if in_use() {
         return None;
     }
@@ -124,7 +123,7 @@ pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
 /// returns `None` immediately on lock contention or while an Input Loan owns
 /// the pointer.
 pub(crate) fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
-    let _guard = POINTER_OWNERSHIP.try_lock().ok()?;
+    let _guard = POINTER_OWNERSHIP.try_lock()?;
     if in_use() {
         return None;
     }
@@ -146,7 +145,7 @@ pub(crate) fn is_ours(event: &NSEvent) -> bool {
 /// can't bend a drag's path, or attach it again (ADR 0025). Whether
 /// WindowServer took it.
 pub(crate) fn associate_mouse(connected: bool) -> bool {
-    let _guard = POINTER_OWNERSHIP.locked();
+    let _guard = POINTER_OWNERSHIP.lock();
     // SAFETY: a plain bool in; the call only attaches or detaches the cursor from the mouse, under `POINTER_OWNERSHIP`.
     let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 };
     if ok {
@@ -189,12 +188,12 @@ impl Outcome {
 
 fn begin_session() -> Result<
     (
-        std::sync::MutexGuard<'static, ()>,
+        parking_lot::MutexGuard<'static, ()>,
         CFRetained<CGEventSource>,
     ),
     Outcome,
 > {
-    let Ok(session) = SESSION_INPUT.try_lock() else {
+    let Some(session) = SESSION_INPUT.try_lock() else {
         return Err(Outcome::Refused(
             "another operation holds the session's keyboard or pointer",
         ));
@@ -212,7 +211,7 @@ fn begin_session() -> Result<
 
 fn begin_poster(
     flags: CGEventFlags,
-) -> Result<(std::sync::MutexGuard<'static, ()>, Poster), Outcome> {
+) -> Result<(parking_lot::MutexGuard<'static, ()>, Poster), Outcome> {
     let (session, source) = begin_session()?;
     Ok((
         session,
@@ -311,7 +310,7 @@ struct Holding;
 
 impl Holding {
     fn new(pid: i32) -> Self {
-        let _guard = POINTER_OWNERSHIP.locked();
+        let _guard = POINTER_OWNERSHIP.lock();
         HOLDING.store(pid, Ordering::SeqCst);
         Self
     }
@@ -319,7 +318,7 @@ impl Holding {
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        let _guard = POINTER_OWNERSHIP.locked();
+        let _guard = POINTER_OWNERSHIP.lock();
         HOLDING.store(0, Ordering::SeqCst);
     }
 }

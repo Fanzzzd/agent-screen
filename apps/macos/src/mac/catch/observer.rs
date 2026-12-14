@@ -3,12 +3,12 @@ use super::{acted_recently, end_cold_start, seen, user_acted_recently};
 use crate::mac::{ax, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::new_window::{Owner, Seen};
-use agent_screen_model::sync::LockExt as _;
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::CFString;
+use parking_lot::{Condvar, Mutex};
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 
 type Observer = *mut c_void;
 
@@ -249,12 +249,12 @@ impl Catch {
 
     /// Windows the user made in the app.
     pub(crate) fn skipped(&self) -> Vec<u32> {
-        self.target().skipped.locked().clone()
+        self.target().skipped.lock().clone()
     }
 
     /// Windows left where they opened, nobody's for sure.
     pub(crate) fn undecided(&self) -> Vec<u32> {
-        self.target().undecided.locked().clone()
+        self.target().undecided.lock().clone()
     }
 
     /// Let a launch of the same app take its window alone.
@@ -269,12 +269,12 @@ impl Catch {
     /// The first window the app made that it couldn't describe as it
     /// showed, which a launch's catch would have taken.
     pub(crate) fn undescribed(&self) -> Option<Undescribed> {
-        *self.target().undescribed.locked()
+        *self.target().undescribed.lock()
     }
 
     /// The window id of the last window taken, if any.
     pub(crate) fn taken(&self) -> Option<u32> {
-        *self.target().taken.locked()
+        *self.target().taken.lock()
     }
 
     /// Shared pause flag so an off-thread New Window press can unpause right
@@ -294,7 +294,7 @@ impl Catch {
             let target = self.target();
             target.paused.store(true, Ordering::Release);
             let (lock_flag, cvar) = &*target.stopped;
-            *lock_flag.locked() = true;
+            *lock_flag.lock() = true;
             cvar.notify_all();
         }
         let (observer, target) = (self.observer as usize, self.target as usize);
@@ -303,7 +303,7 @@ impl Catch {
         lease.run(move || {
             // SAFETY: this runs on the app's worker, `stop` took `self` so nothing else will tear this pair down or touch the target.
             let boxed = unsafe { tear_down(observer, target) };
-            let followers = std::mem::take(&mut *boxed.followers.locked());
+            let followers = std::mem::take(&mut *boxed.followers.lock());
             drop(boxed);
             // `stop` may have been dropped before the teardown ran, which
             // leaves nobody to tell.
@@ -362,8 +362,8 @@ unsafe fn tear_down(observer: usize, target: usize) -> Box<Target> {
 }
 
 fn note_undescribed(target: &Target, window: &AXUIElement) {
-    let mut undescribed = target.undescribed.locked();
-    let mut left = target.left.locked();
+    let mut undescribed = target.undescribed.lock();
+    let mut left = target.left.lock();
     if undescribed.is_none() {
         let (keeps, after) = agent_screen_model::launch::keep_undescribed(
             target.kept.load(Ordering::Relaxed),
@@ -447,7 +447,7 @@ extern "C" fn created(
                     ax::window_id(window)
                 );
                 if let Some(id) = ax::window_id(window) {
-                    target.skipped.locked().push(id);
+                    target.skipped.lock().push(id);
                 }
                 return;
             }
@@ -458,7 +458,7 @@ extern "C" fn created(
                     ax::window_id(window)
                 );
                 if let Some(id) = ax::window_id(window) {
-                    target.undecided.locked().push(id);
+                    target.undecided.lock().push(id);
                     if ax::frame(window).is_some_and(|f| target.bounds.contains(f.mid())) {
                         crate::mac::claims::claim(id, target.display);
                     }
@@ -470,7 +470,7 @@ extern "C" fn created(
     // A window that doesn't name its document yet may be the file's: look
     // again when its title changes, as it does once the file loads.
     if let Some(document) = &target.document {
-        if target.taken.locked().is_some() {
+        if target.taken.lock().is_some() {
             return;
         }
         match ax::document_path(window) {
@@ -485,8 +485,8 @@ extern "C" fn created(
             }
         }
     }
-    let (taken, left) = take(*target.left.locked());
-    *target.left.locked() = left;
+    let (taken, left) = take(*target.left.lock());
+    *target.left.lock() = left;
     if !taken {
         log::info!(
             "catch: pid {} made another window, {:?}, after the one Agent Screen asked for; left where it is",
@@ -495,7 +495,7 @@ extern "C" fn created(
         );
         return;
     }
-    *target.taken.locked() = ax::window_id(window);
+    *target.taken.lock() = ax::window_id(window);
     let moved = ax::move_element_into(window, target.bounds).is_ok();
     log::debug!("catch: a new window, moved onto the display: {moved}");
     // AeroSpace registers the window a moment later, in the user's focused
@@ -513,7 +513,7 @@ extern "C" fn created(
         screen,
         Arc::clone(&target.stopped),
     ) {
-        let mut followers = target.followers.locked();
+        let mut followers = target.followers.lock();
         followers.retain(|h| !h.is_finished());
         followers.push(handle);
     }
@@ -529,7 +529,7 @@ fn follow_aerospace_unless(
     screen: String,
     stopped: Arc<(Mutex<bool>, Condvar)>,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let is_stopped = |signal: &(Mutex<bool>, Condvar)| *signal.0.locked();
+    let is_stopped = |signal: &(Mutex<bool>, Condvar)| *signal.0.lock();
     let id = target.window_id;
     // With ignored-monitors, AeroSpace leaves the window alone.
     if is_stopped(&stopped) || crate::mac::aerospace::ignores_now() {
@@ -546,7 +546,7 @@ fn follow_aerospace_unless(
                     let check = Arc::clone(&stopped);
                     if let Err(error) =
                         windows::place_for_agent_if(target, display, Some(&screen), move || {
-                            !*check.0.locked()
+                            !*check.0.lock()
                         })
                     {
                         log::debug!("catch: moving window {id} after AeroSpace: {error}");
@@ -555,11 +555,10 @@ fn follow_aerospace_unless(
                 log::debug!("catch: AeroSpace first had window {id} on {monitor}");
                 return;
             }
-            let guard = stopped.0.locked();
-            let (guard, _) = stopped
+            let mut guard = stopped.0.lock();
+            stopped
                 .1
-                .wait_timeout_while(guard, std::time::Duration::from_millis(wait), |s| !*s)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .wait_while_for(&mut guard, |s| !*s, std::time::Duration::from_millis(wait));
             if *guard {
                 return;
             }

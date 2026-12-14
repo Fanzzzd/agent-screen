@@ -55,7 +55,7 @@ pub(crate) use windows::strays::catch_again;
 type Params = Map<String, Value>;
 
 struct CallGuard {
-    dropped: std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+    dropped: std::sync::Arc<parking_lot::Mutex<Vec<(String, u64)>>>,
     started_at: Instant,
     key: String,
     finished: bool,
@@ -75,11 +75,8 @@ impl CallGuard {
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
-        if !self.finished
-            && !self.key.is_empty()
-            && let Ok(mut g) = self.dropped.lock()
-        {
-            g.push((
+        if !self.finished && !self.key.is_empty() {
+            self.dropped.lock().push((
                 std::mem::take(&mut self.key),
                 crate::num::millis(self.started_at.elapsed()),
             ));

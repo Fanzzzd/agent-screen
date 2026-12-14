@@ -554,8 +554,8 @@ pub(crate) fn evacuate_window_to_user(
 }
 
 pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
-    static BACKOFF: std::sync::LazyLock<std::sync::Mutex<HashMap<u32, (u32, Instant)>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    static BACKOFF: std::sync::LazyLock<parking_lot::Mutex<HashMap<u32, (u32, Instant)>>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
     let now = Instant::now();
     let mut present = HashSet::new();
     for &spare in spares {
@@ -564,17 +564,16 @@ pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
             present.insert(wid);
             let skip = BACKOFF
                 .lock()
-                .ok()
-                .and_then(|g| g.get(&wid).copied())
+                .get(&wid)
+                .copied()
                 .is_some_and(|(_, retry_at)| retry_at > now);
             if skip {
                 continue;
             }
             if evacuate_window_to_user(window.target, &window.app, spare, "spare") {
-                if let Ok(mut g) = BACKOFF.lock() {
-                    g.remove(&wid);
-                }
-            } else if let Ok(mut g) = BACKOFF.lock() {
+                BACKOFF.lock().remove(&wid);
+            } else {
+                let mut g = BACKOFF.lock();
                 let failures = g.get(&wid).map_or(0, |(f, _)| *f).saturating_add(1);
                 let secs = 2u64.saturating_pow(failures.min(5)).min(60);
                 g.insert(wid, (failures, now + Duration::from_secs(secs)));
@@ -587,7 +586,5 @@ pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
             }
         }
     }
-    if let Ok(mut g) = BACKOFF.lock() {
-        g.retain(|wid, _| present.contains(wid));
-    }
+    BACKOFF.lock().retain(|wid, _| present.contains(wid));
 }

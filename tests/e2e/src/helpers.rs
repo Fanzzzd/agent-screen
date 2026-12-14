@@ -2,16 +2,16 @@
 //! inspection, display bounds, Field/Electron fixtures, and loopback HTTP
 //! servers for browser tests.
 
-use crate::LockExt as _;
 use crate::{
     Control, Rect, Value, cut, fixture, instance, json, out, probe, sh, sh_lenient, sleep_ms,
     windows_of,
 };
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[repr(C)]
@@ -273,26 +273,9 @@ pub fn open_field_bg(env: &[String], marker: &str) -> Result<u64> {
 
 /// Percent-decode a URL query component (`+` -> space, `%XX` -> byte).
 pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-            }
-            b'+' => out.push(b' '),
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    percent_encoding::percent_decode_str(&s.replace('+', " "))
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// Bind `127.0.0.1:0` and spawn a thread running `handle` for each incoming connection.
@@ -348,7 +331,7 @@ pub fn serve_agent_page(agent_page: &'static str, log: Arc<Mutex<Vec<String>>>) 
         let body = match path.split_once('?') {
             Some(("/log", query)) => {
                 let event = query.strip_prefix("e=").unwrap_or_default();
-                log.locked().push(percent_decode(event));
+                log.lock().push(percent_decode(event));
                 ""
             }
             _ if path == "/agent" => agent_page,
@@ -363,7 +346,7 @@ pub fn seen_event(log: &Arc<Mutex<Vec<String>>>, from: usize, event: &str, ms: u
     let started = Instant::now();
     loop {
         if log
-            .locked()
+            .lock()
             .get(from..)
             .unwrap_or_default()
             .iter()
@@ -380,12 +363,12 @@ pub fn seen_event(log: &Arc<Mutex<Vec<String>>>, from: usize, event: &str, ms: u
 
 /// Slice of events appended to `log` starting at `from`.
 pub fn since_events(log: &Arc<Mutex<Vec<String>>>, from: usize) -> Vec<String> {
-    log.locked().get(from..).unwrap_or_default().to_vec()
+    log.lock().get(from..).unwrap_or_default().to_vec()
 }
 
 /// Current length of an event log.
 pub fn mark_log<T>(log: &Arc<Mutex<Vec<T>>>) -> usize {
-    log.locked().len()
+    log.lock().len()
 }
 
 /// Format a control-socket reply for test diagnostics.

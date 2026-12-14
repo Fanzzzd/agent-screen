@@ -8,7 +8,6 @@
 
 use crate::core::Core;
 use crate::model::{DEFAULT_SIZE, DisplayId, GivenBack, Home, Origin, WindowTarget};
-use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::transit::{AfterSend, InTransit, Source, after_send};
 use agent_screen_store::records::Transit as Setting;
 use gpui::{AsyncApp, Entity};
@@ -204,27 +203,27 @@ fn test_fault() -> Result<(), String> {
 
 /// Last Viewer input timestamp on the Transit Display, mirrored for off-thread
 /// move-lane `user_window_allowed_now` checks (#414).
-static LAST_VIEWER_INPUT: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
+static LAST_VIEWER_INPUT: parking_lot::Mutex<Option<std::time::Instant>> =
+    parking_lot::Mutex::new(None);
 
 /// Whether the Transit Display has seen user Viewer input within
 /// `VIEWER_IN_USE_MS`, readable off-thread inside a move lane (#414).
 pub(crate) fn viewer_in_use_now() -> bool {
-    LAST_VIEWER_INPUT.locked().is_some_and(|at| {
+    LAST_VIEWER_INPUT.lock().is_some_and(|at| {
         at.elapsed().as_millis() < u128::from(agent_screen_model::transit::VIEWER_IN_USE_MS)
     })
 }
 
 /// Clear mirrored Viewer input when the Transit Display closes (#414).
 pub(crate) fn clear_viewer_input() {
-    *LAST_VIEWER_INPUT.locked() = None;
+    *LAST_VIEWER_INPUT.lock() = None;
 }
 
 /// The user's input on display `id` in the Viewer: a window on the Transit
 /// Display is In Use for a while after it (rule 6).
 pub(crate) fn viewer_input(core: &mut Core, id: DisplayId) {
     if core.displays.transit.display == Some(id) {
-        *LAST_VIEWER_INPUT.locked() = Some(std::time::Instant::now());
+        *LAST_VIEWER_INPUT.lock() = Some(std::time::Instant::now());
         let now = core.elapsed_ms();
         core.displays.transit.viewer_input(now);
     }

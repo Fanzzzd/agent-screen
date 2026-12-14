@@ -5,7 +5,6 @@ use super::super::windows::opened::{adopt_opened, last_look, latest_action, same
 use crate::core::Core;
 use crate::mac::windows;
 use crate::model::{DEFAULT_SIZE, DisplayId};
-use agent_screen_model::sync::LockExt as _;
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
@@ -104,8 +103,8 @@ pub(in crate::control::agent) fn watch_for_changes(
     crate::control::ui_bridge::stream_want(id, "agent-warm", 30, px, cx);
     crate::control::ui_bridge::stream_want(id, "agent", 30, px, cx);
     let at = Instant::now();
-    ACTION_BASE.locked().insert(id, at);
-    AGENT_COUNT_AT.locked().insert(id, at);
+    ACTION_BASE.lock().insert(id, at);
+    AGENT_COUNT_AT.lock().insert(id, at);
     // Safety valve if an action is sent without a follow-up `wait_until_still`
     // (for example, direct control-socket `click`): stop CPU luma scanning
     // after 2 s once no settle wait or in-flight press check holds counting,
@@ -113,12 +112,12 @@ pub(in crate::control::agent) fn watch_for_changes(
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let still_same = AGENT_COUNT_AT.locked().get(&id).copied() == Some(at);
+            let still_same = AGENT_COUNT_AT.lock().get(&id).copied() == Some(at);
             match safety_timer_step(still_same, count_holds(id)) {
                 SafetyTimerStep::Superseded => break,
                 SafetyTimerStep::KeepWaiting => {}
                 SafetyTimerStep::StopCounting => {
-                    AGENT_COUNT_AT.locked().remove(&id);
+                    AGENT_COUNT_AT.lock().remove(&id);
                     crate::control::ui_bridge::stream_want(id, "agent", 0, (0, 0), cx);
                     break;
                 }
@@ -140,7 +139,7 @@ pub(in crate::control) struct ChangeCountHold {
 
 impl Drop for ChangeCountHold {
     fn drop(&mut self) {
-        let mut map = AGENT_COUNT_HOLDS.locked();
+        let mut map = AGENT_COUNT_HOLDS.lock();
         let next = map.get(&self.id).copied().unwrap_or(1).saturating_sub(1);
         if next == 0 {
             map.remove(&self.id);
@@ -151,13 +150,13 @@ impl Drop for ChangeCountHold {
 }
 
 pub(in crate::control) fn hold_change_counting(id: DisplayId) -> ChangeCountHold {
-    let mut map = AGENT_COUNT_HOLDS.locked();
+    let mut map = AGENT_COUNT_HOLDS.lock();
     *map.entry(id).or_default() += 1;
     ChangeCountHold { id }
 }
 
 pub(in crate::control::agent) fn count_holds(id: DisplayId) -> usize {
-    AGENT_COUNT_HOLDS.locked().get(&id).copied().unwrap_or(0)
+    AGENT_COUNT_HOLDS.lock().get(&id).copied().unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,12 +186,12 @@ fn keep_counting(id: DisplayId, cx: &mut AsyncApp) {
         return;
     }
     let wanted = Instant::now();
-    AGENT_ACTIVE.locked().insert(id, wanted);
+    AGENT_ACTIVE.lock().insert(id, wanted);
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor()
             .timer(Duration::from_secs(30))
             .await;
-        let mut active = AGENT_ACTIVE.locked();
+        let mut active = AGENT_ACTIVE.lock();
         if active.get(&id).copied() == Some(wanted) {
             active.remove(&id);
             drop(active);
@@ -222,7 +221,7 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
     // changed, the wait lasts half a second from the action, then until
     // the display has been still for 120 ms.
     let since = ACTION_BASE
-        .locked()
+        .lock()
         .remove(&id)
         .filter(|at| at.elapsed() < Duration::from_secs(5))
         .unwrap_or(start);
@@ -254,7 +253,7 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
         .await;
     drop(hold);
     if count_holds(id) == 0 {
-        AGENT_COUNT_AT.locked().remove(&id);
+        AGENT_COUNT_AT.lock().remove(&id);
         crate::control::ui_bridge::stream_want(id, "agent", 0, (0, 0), cx);
     }
     keep_counting(id, cx);
@@ -264,14 +263,14 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
 /// holds created or dropped on background threads stay visible to main-thread
 /// timers without count drift).
 static AGENT_ACTIVE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<DisplayId, Instant>>,
+    parking_lot::Mutex<std::collections::HashMap<DisplayId, Instant>>,
 > = std::sync::LazyLock::new(Default::default);
 static ACTION_BASE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<DisplayId, Instant>>,
+    parking_lot::Mutex<std::collections::HashMap<DisplayId, Instant>>,
 > = std::sync::LazyLock::new(Default::default);
 static AGENT_COUNT_AT: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<DisplayId, Instant>>,
+    parking_lot::Mutex<std::collections::HashMap<DisplayId, Instant>>,
 > = std::sync::LazyLock::new(Default::default);
 static AGENT_COUNT_HOLDS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<DisplayId, usize>>,
+    parking_lot::Mutex<std::collections::HashMap<DisplayId, usize>>,
 > = std::sync::LazyLock::new(Default::default);

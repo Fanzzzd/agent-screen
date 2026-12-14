@@ -88,14 +88,6 @@ fn runs_on_other_macos_builds_or_scales_do_not_compare() {
     assert!(a.incomparable(&one_x).unwrap().contains("scales differ"));
 }
 
-fn temp_dir(name: &str) -> std::path::PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("agent-screen-visual-{name}-{}", std::process::id()));
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn manifest_of(dir: &Path, files: &[(&str, &[u8])]) -> Manifest {
     let mut manifest = Manifest {
         macos_build: "25C56".into(),
@@ -144,23 +136,21 @@ fn only_catalog_shaped_names_are_shot_files() {
 
 #[test]
 fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
-    let dir = temp_dir("verify");
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let manifest = manifest_of(
-        &dir,
+        dir,
         &[("a.en.light.png", b"one"), ("a.en.dark.png", b"two")],
     );
     // Files that aren't PNGs aren't the run's business.
     std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
-    manifest.write(&dir).unwrap();
-    let read = Manifest::read(&dir).unwrap();
+    manifest.write(dir).unwrap();
+    let read = Manifest::read(dir).unwrap();
     assert_eq!(read, manifest);
-    read.verify(&dir).unwrap();
-    assert_eq!(
-        png_files(&dir).unwrap(),
-        ["a.en.dark.png", "a.en.light.png"]
-    );
+    read.verify(dir).unwrap();
+    assert_eq!(png_files(dir).unwrap(), ["a.en.dark.png", "a.en.light.png"]);
     // No temporary file is left beside it.
-    let left: Vec<String> = std::fs::read_dir(&dir)
+    let left: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -170,44 +160,43 @@ fn a_manifest_verifies_every_listed_file_and_refuses_unlisted_pngs() {
 
     // A corrupted picture.
     std::fs::write(dir.join("a.en.dark.png"), b"changed").unwrap();
-    let e = read.verify(&dir).unwrap_err().to_string();
+    let e = read.verify(dir).unwrap_err().to_string();
     assert!(e.contains("a.en.dark.png: sha256"), "{e}");
     // A missing one.
     std::fs::remove_file(dir.join("a.en.dark.png")).unwrap();
-    let e = read.verify(&dir).unwrap_err().to_string();
+    let e = read.verify(dir).unwrap_err().to_string();
     assert!(e.contains("a.en.dark.png:"), "{e}");
     // One on disk the manifest doesn't list.
-    let dir2 = temp_dir("verify-extra");
-    let m2 = manifest_of(&dir2, &[("a.en.light.png", b"one")]);
+    let tmp2 = tempfile::tempdir().unwrap();
+    let dir2 = tmp2.path();
+    let m2 = manifest_of(dir2, &[("a.en.light.png", b"one")]);
     std::fs::write(dir2.join("b.en.light.png"), b"stray").unwrap();
-    let e = m2.verify(&dir2).unwrap_err().to_string();
+    let e = m2.verify(dir2).unwrap_err().to_string();
     assert!(
         e.contains("b.en.light.png: on disk but not in the manifest"),
         "{e}"
     );
     // Any other PNG, shot-shaped or not.
-    let dir3 = temp_dir("verify-extra-png");
-    let m4 = manifest_of(&dir3, &[("a.en.light.png", b"one")]);
-    m4.verify(&dir3).unwrap();
+    let tmp3 = tempfile::tempdir().unwrap();
+    let dir3 = tmp3.path();
+    let m4 = manifest_of(dir3, &[("a.en.light.png", b"one")]);
+    m4.verify(dir3).unwrap();
     std::fs::write(dir3.join("extra.png"), b"stray").unwrap();
-    let e = m4.verify(&dir3).unwrap_err().to_string();
+    let e = m4.verify(dir3).unwrap_err().to_string();
     assert!(
         e.contains("extra.png: on disk but not in the manifest"),
         "{e}"
     );
-    std::fs::remove_dir_all(&dir3).ok();
     // A name that could reach outside the folder.
     let mut m3 = m2;
     m3.files
         .insert("../x.en.light.png".into(), Entry::default());
     assert!(
-        m3.verify(&dir2)
+        m3.verify(dir2)
             .unwrap_err()
             .to_string()
             .contains("not a shot file name")
     );
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::remove_dir_all(&dir2).ok();
 }
 
 fn row(file: &str, status: Status) -> Row {

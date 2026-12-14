@@ -6,11 +6,11 @@
 //! a slow app holds up only its own catches.
 
 use agent_screen_model::catch_workers::{Assigned, Workers};
-use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::CFString;
+use parking_lot::Mutex;
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -113,7 +113,7 @@ impl Worker {
     }
 
     fn send(&self, job: Job) {
-        let sent = self.jobs.locked().send(job);
+        let sent = self.jobs.lock().send(job);
         if sent.is_err() {
             log::warn!("catch: worker {} has ended", self.id);
             return;
@@ -143,7 +143,7 @@ pub(super) struct Lease {
 
 /// A place for a catch of `pid` on its app's worker, started if none runs.
 pub(super) fn lease(pid: i32) -> Option<Lease> {
-    let mut dispatch = DISPATCH.locked();
+    let mut dispatch = DISPATCH.lock();
     let worker = match dispatch.0.assign(pid) {
         Assigned::Existing(id) => dispatch.1.iter().find(|w| w.id == id).cloned(),
         Assigned::New(id) => {
@@ -189,7 +189,7 @@ impl Drop for Lease {
     /// among them, when this was its last catch.
     fn drop(&mut self) {
         let ended = {
-            let mut dispatch = DISPATCH.locked();
+            let mut dispatch = DISPATCH.lock();
             dispatch.0.release(self.pid).and_then(|id| {
                 let at = dispatch.1.iter().position(|w| w.id == id)?;
                 Some(dispatch.1.remove(at))

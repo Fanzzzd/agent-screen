@@ -41,10 +41,10 @@
 //!
 //! Makes 1 display.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
@@ -254,7 +254,7 @@ fn serve(log: Log) -> Result<u16> {
                         .map(decode)
                         .unwrap_or_default()
                 };
-                log.locked().push((field("w"), field("e")));
+                log.lock().push((field("w"), field("e")));
                 (String::new(), "text/plain")
             }
             _ => (String::new(), "text/plain"),
@@ -264,7 +264,7 @@ fn serve(log: Log) -> Result<u16> {
 }
 
 fn events(log: &Log, page: &str, from: usize) -> Vec<String> {
-    log.locked()
+    log.lock()
         .iter()
         .skip(from)
         .filter(|(p, _)| p == page)

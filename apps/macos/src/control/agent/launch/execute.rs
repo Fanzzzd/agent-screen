@@ -1,11 +1,9 @@
 //! Starts or finds the target process and arms its window catch.
 
-use super::{LaunchAttempt, Start};
-use agent_screen_model::sync::LockExt as _;
-
 use super::open_window::open_window;
 use super::running::{note_launching, spawn_piped_browser, unclaim_and_already_running};
 use super::watch::LATE_WINDOW_WAIT;
+use super::{LaunchAttempt, Start};
 use super::{Launched, already_running, open_in_background, user_key_window};
 use crate::control::off;
 use crate::control::server::ControlError;
@@ -542,8 +540,8 @@ fn pid_poller(
     path: &std::path::Path,
     only: Option<i32>,
 ) -> impl Fn() -> Vec<i32> + Clone + Send + 'static {
-    let watch = std::sync::Arc::new(std::sync::Mutex::new(app::ProcessWatch::new(path, only)));
-    move || watch.locked().poll_running_pids()
+    let watch = std::sync::Arc::new(parking_lot::Mutex::new(app::ProcessWatch::new(path, only)));
+    move || watch.lock().poll_running_pids()
 }
 
 struct Opened {

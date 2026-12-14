@@ -1,6 +1,6 @@
 use super::ffi::{application, element_attribute, elements_attribute, string_attribute};
 use super::focus::{
-    AttachedSheet, FocusedElementOwner, ResetOnDrop, resolve_focused_window_or_sheet,
+    AttachedSheet, FocusedElementOwner, resolve_focused_window_or_sheet,
     strict_enclosing_window_id_walk, strict_owner_walk,
 };
 use super::menus::{Cancel, cancel_walk, collect_new_window_entries, shortcut};
@@ -290,7 +290,7 @@ mod focus_tests {
     }
 
     fn early(resets: &Cell<u32>, bail: bool) -> Option<u32> {
-        let _reset = ResetOnDrop(|| resets.set(resets.get() + 1));
+        scopeguard::defer! { resets.set(resets.get() + 1); }
         if bail {
             return None;
         }
@@ -310,7 +310,7 @@ mod focus_tests {
     fn timeout_guard_runs_on_panic() {
         let resets = Cell::new(0);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _reset = ResetOnDrop(|| resets.set(resets.get() + 1));
+            scopeguard::defer! { resets.set(resets.get() + 1); }
             panic!("unwinds");
         }));
         assert!(caught.is_err());

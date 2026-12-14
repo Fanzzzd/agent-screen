@@ -18,15 +18,15 @@ use agent_screen_mcp::AppLink;
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
-use agent_screen_model::sync::LockExt as _;
 use futures::channel::{mpsc, oneshot};
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
@@ -252,7 +252,7 @@ pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
                 .collect(),
         })
         .collect();
-    let mut seen = seen.locked();
+    let mut seen = seen.lock();
     if *seen != live {
         ledger.sync(&live);
         *seen = live;
@@ -329,8 +329,8 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
     Ok(rx)
 }
 
-fn lock_peers(shared: &Shared) -> std::sync::MutexGuard<'_, HashMap<u64, Peer>> {
-    shared.peers.locked()
+fn lock_peers(shared: &Shared) -> parking_lot::MutexGuard<'_, HashMap<u64, Peer>> {
+    shared.peers.lock()
 }
 
 /// End the MCP processes on the socket whose client exited, and log each

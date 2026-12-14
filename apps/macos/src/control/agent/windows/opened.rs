@@ -7,7 +7,6 @@ use crate::core::Core;
 use crate::mac::{cg, windows};
 use crate::model::{DisplayId, Rect};
 use agent_screen_model::new_window;
-use agent_screen_model::sync::LockExt as _;
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ thread_local! {
 
 /// What an action's readings off the main thread have seen, shared with
 /// the looks on it.
-type Readings = std::sync::Arc<std::sync::Mutex<new_window::LateScan>>;
+type Readings = std::sync::Arc<parking_lot::Mutex<new_window::LateScan>>;
 
 /// A display's latest agent action and what it may have opened.
 struct Acted {
@@ -43,7 +42,7 @@ struct Acted {
 /// reading is dated right after the ids are read, where they are read, so
 /// a busy main thread neither delays a reading nor dates it late.
 fn read_windows(acted: Instant, cx: &AsyncApp) -> (Readings, gpui::Task<()>) {
-    let readings = Readings::new(std::sync::Mutex::new(new_window::LateScan::new(acted)));
+    let readings = Readings::new(parking_lot::Mutex::new(new_window::LateScan::new(acted)));
     let seen = readings.clone();
     let executor = cx.background_executor().clone();
     let reader = cx.background_executor().spawn(async move {
@@ -53,7 +52,7 @@ fn read_windows(acted: Instant, cx: &AsyncApp) -> (Readings, gpui::Task<()>) {
             // deadline isn't taken as seen before it.
             let read = Instant::now();
             let next = {
-                let mut scan = seen.locked();
+                let mut scan = seen.lock();
                 scan.observe(read, shown);
                 scan.next_reading(read)
             };
@@ -159,7 +158,7 @@ pub(in crate::control::agent) async fn adopt_opened(
         let mut b = b.borrow_mut();
         let a = b.get_mut(&id).filter(|a| a.scan.acted() == acted)?;
         a.scan.observe(read, shown.iter().copied());
-        a.scan.absorb(&a.readings.locked());
+        a.scan.absorb(&a.readings.lock());
         Some(a.scan.clone())
     }) else {
         return;

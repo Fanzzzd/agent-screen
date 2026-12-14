@@ -16,10 +16,11 @@
 //! HID events for about 12 s: keep your hands off while the sign says so.
 //! Skips with `E2E_ABORT_ON_INPUT=1`, since its own posts hide yours.
 
+use parking_lot::Mutex;
 use std::io::Write;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -211,9 +212,7 @@ impl Toucher {
                     // The sign doesn't count the script's own input as yours.
                     own_input_now();
                     touch()?;
-                    *last
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = SystemTime::now();
+                    *last.lock() = SystemTime::now();
                     sleep_ms(TOUCH_EVERY_MS);
                 }
                 Ok(())
@@ -260,10 +259,7 @@ fn test() -> Result<()> {
     let busy_ms = started.elapsed().as_millis();
     let made_while_busy = spares_made(from);
     toucher.stop()?;
-    let stopped = *toucher
-        .last
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stopped = *toucher.last.lock();
     // A tap that went down would leave the tidy on the system's idle timer,
     // which the posts reset too: only a watching observer makes this a test
     // of it.

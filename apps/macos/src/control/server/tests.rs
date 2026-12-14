@@ -23,27 +23,27 @@ struct FakeProcesses(Arc<Fake>);
 
 impl Processes for FakeProcesses {
     fn parent(&self, _: i32) -> Option<i32> {
-        *self.0.parent.lock().unwrap()
+        *self.0.parent.lock()
     }
     fn executable(&self, _: i32) -> Option<PathBuf> {
         Some("/Applications/Agent Screen.app/Contents/MacOS/AgentScreen".into())
     }
     fn arguments(&self, _: i32) -> Option<Vec<String>> {
-        Some(self.0.arguments.lock().unwrap().clone())
+        Some(self.0.arguments.lock().clone())
     }
     fn version(&self, _: i32) -> Option<u32> {
-        *self.0.version.lock().unwrap()
+        *self.0.version.lock()
     }
     fn terminate(&self, pid: i32) -> bool {
-        self.0.ended.lock().unwrap().push(pid);
+        self.0.ended.lock().push(pid);
         true
     }
 }
 
 fn orphan(arguments: &[&str]) -> Arc<Fake> {
     let fake = Arc::new(Fake::default());
-    *fake.parent.lock().unwrap() = Some(1);
-    *fake.arguments.lock().unwrap() = arguments.iter().map(ToString::to_string).collect();
+    *fake.parent.lock() = Some(1);
+    *fake.arguments.lock() = arguments.iter().map(ToString::to_string).collect();
     fake
 }
 
@@ -303,24 +303,24 @@ fn the_sweep_ends_only_an_mcp_peer_launchd_adopted_and_still_the_same_process() 
         let me = crate::num::own_pid();
         let fake = orphan(&["AgentScreen", "mcp", "--v1"]);
         // The test process's own pid version, as its socket reports it.
-        *fake.version.lock().unwrap() = crate::mac::app::pid_version(me);
-        assert!(fake.version.lock().unwrap().is_some());
+        *fake.version.lock() = crate::mac::app::pid_version(me);
+        assert!(fake.version.lock().is_some());
         let (shared, _events) = shared(&fake, Ledger::default());
 
         // Another launch of the app looks for a running one and says
         // nothing: never a peer, never swept.
         let (_probe_lines, _probe) = connect(&shared);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(shared.peers.lock().unwrap().is_empty());
+        assert!(shared.peers.lock().is_empty());
         sweep_orphans(&shared);
-        assert!(fake.ended.lock().unwrap().is_empty());
+        assert!(fake.ended.lock().is_empty());
 
         // A v1 MCP process says what it wants: a peer, and an orphan.
         let (_lines, mut writer) = connect(&shared);
         send(&mut writer, json!({ "id": 1, "method": "listDisplays" })).await;
-        assert!(until(|| fake.ended.lock().unwrap().contains(&me)).await);
+        assert!(until(|| fake.ended.lock().contains(&me)).await);
         // The sweep ends the process before it drops the peer.
-        assert!(until(|| shared.peers.lock().unwrap().is_empty()).await);
+        assert!(until(|| shared.peers.lock().is_empty()).await);
 
         // The same peer, read again with another command line or with
         // its pid given to another process, stays.
@@ -328,17 +328,17 @@ fn the_sweep_ends_only_an_mcp_peer_launchd_adopted_and_still_the_same_process() 
             pid: 500,
             version: Some(9),
         };
-        shared.peers.lock().unwrap().insert(90, peer);
-        *fake.version.lock().unwrap() = Some(9);
-        *fake.arguments.lock().unwrap() = vec!["AgentScreen".into()];
+        shared.peers.lock().insert(90, peer);
+        *fake.version.lock() = Some(9);
+        *fake.arguments.lock() = vec!["AgentScreen".into()];
         sweep_orphans(&shared);
-        *fake.arguments.lock().unwrap() = vec!["AgentScreen".into(), "mcp".into()];
-        *fake.version.lock().unwrap() = Some(10);
+        *fake.arguments.lock() = vec!["AgentScreen".into(), "mcp".into()];
+        *fake.version.lock() = Some(10);
         sweep_orphans(&shared);
-        assert!(!fake.ended.lock().unwrap().contains(&500));
-        *fake.version.lock().unwrap() = Some(9);
+        assert!(!fake.ended.lock().contains(&500));
+        *fake.version.lock() = Some(9);
         sweep_orphans(&shared);
-        assert!(fake.ended.lock().unwrap().contains(&500));
+        assert!(fake.ended.lock().contains(&500));
     });
 }
 
@@ -347,7 +347,7 @@ fn a_v1_peer_leaves_at_its_end_with_a_reply_pending() {
     runtime().block_on(async {
         let fake = orphan(&["AgentScreen", "mcp", "--v1"]);
         // Its client runs.
-        *fake.parent.lock().unwrap() = Some(4242);
+        *fake.parent.lock() = Some(4242);
         let (shared, mut events) = shared(&fake, Ledger::default());
         let (_lines, mut writer) = connect(&shared);
         send(
@@ -356,10 +356,10 @@ fn a_v1_peer_leaves_at_its_end_with_a_reply_pending() {
         )
         .await;
         let (_, _, _held) = request(&mut events).await;
-        assert_eq!(shared.peers.lock().unwrap().len(), 1);
+        assert_eq!(shared.peers.lock().len(), 1);
         drop(writer);
-        assert!(until(|| shared.peers.lock().unwrap().is_empty()).await);
-        assert!(fake.ended.lock().unwrap().is_empty());
+        assert!(until(|| shared.peers.lock().is_empty()).await);
+        assert!(fake.ended.lock().is_empty());
     });
 }
 
@@ -377,6 +377,6 @@ fn another_users_connection_is_refused() {
         let (mut lines, mut writer) = connect(&shared);
         writer.write_all(&hello("conn-u")).await.ok();
         assert_eq!(next(&mut lines).await, None);
-        assert!(shared.peers.lock().unwrap().is_empty());
+        assert!(shared.peers.lock().is_empty());
     });
 }

@@ -4,7 +4,6 @@ use agent_screen_model::connect_policy::{
     self, EXTEND, Extend, Holder, PolicyHold, PolicySystem, Release,
 };
 use agent_screen_model::landing::{self, BadUnits, CreationGuard, Now, Outcome, RecentMirrors};
-use agent_screen_model::sync::LockExt as _;
 use std::ffi::c_void;
 
 /// SkyLight's calls for WindowServer's default with a new set of displays
@@ -180,11 +179,7 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
 /// How many `Extending` of this process are live. The record holds the
 /// process once, from the first to the last: a display released while
 /// another is made holds it too.
-#[expect(
-    clippy::mutex_atomic,
-    reason = "mutex serializes extend/restore policy I/O across threads, not just the refcount"
-)]
-static HOLDS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static HOLDS: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
 
 /// Have WindowServer extend the desktop onto a new set of displays, not
 /// mirror the user's displays onto it, until the returned value drops
@@ -195,7 +190,7 @@ pub(crate) fn extend_new_displays() -> Extending {
     if std::env::var_os("AGENTSCREEN_KEEP_CONNECT_POLICY").is_some() {
         return Extending(false);
     }
-    let mut holds = HOLDS.locked();
+    let mut holds = HOLDS.lock();
     if *holds > 0 {
         *holds += 1;
         return Extending(true);
@@ -232,7 +227,7 @@ fn hold_extend() -> bool {
 /// another thread's `Extending` still holds it, and later displays would
 /// only count on it (#288). Hold it again while any does.
 pub(crate) fn hold_again_after_panic() {
-    let holds = HOLDS.locked();
+    let holds = HOLDS.lock();
     if *holds > 0 && !hold_extend() {
         log::warn!("couldn't hold the extend policy again after a panic");
     }
@@ -243,7 +238,7 @@ impl Drop for Extending {
         if !self.0 {
             return;
         }
-        let mut holds = HOLDS.locked();
+        let mut holds = HOLDS.lock();
         *holds = holds.saturating_sub(1);
         if *holds == 0
             && let Some(me) = this_holder()
@@ -266,7 +261,7 @@ pub(crate) fn restore_connect_policy() {
 /// held it. What this misses, and an abort or kill, the next start or the
 /// next display restores.
 pub(crate) fn restore_connect_policy_after_panic() {
-    let holding = HOLDS.try_lock().is_ok_and(|holds| *holds > 0);
+    let holding = HOLDS.try_lock().is_some_and(|holds| *holds > 0);
     if holding && let Some(me) = this_holder() {
         end_policy_hold(Some(&me), false);
     }
@@ -291,7 +286,7 @@ fn end_policy_hold(me: Option<&Holder>, wait: bool) {
 
 /// How this process's last new displays ended. Mirrors this instance
 /// recorded before a restart come from its file at each decision.
-static GUARD: std::sync::Mutex<CreationGuard> = std::sync::Mutex::new(CreationGuard::new());
+static GUARD: parking_lot::Mutex<CreationGuard> = parking_lot::Mutex::new(CreationGuard::new());
 
 /// Run `job` on the instance's `bad-units` record (ADR 0035): one per
 /// instance, so a test instance's refusal doesn't refuse the user's
@@ -342,7 +337,7 @@ pub(super) fn wall() -> u64 {
 pub(crate) fn paused_by_mirror() -> bool {
     let now = now();
     with_bad_units(|file| {
-        let guard = GUARD.locked();
+        let guard = GUARD.lock();
         (guard.paused_by_mirror(&file, &now), None)
     })
 }
@@ -350,7 +345,7 @@ pub(crate) fn paused_by_mirror() -> bool {
 /// The user's Allow New Displays: forget where displays landed on their
 /// screen, in this instance.
 pub(crate) fn allow_new_displays() {
-    GUARD.locked().clear_bad_units();
+    GUARD.lock().clear_bad_units();
     with_bad_units(|_| ((), Some(BadUnits::new())));
     crate::state::store().update(|_: RecentMirrors| ((), Some(RecentMirrors::new())));
     crate::lifecycle::line("new displays allowed again by the user");
@@ -361,7 +356,7 @@ pub(crate) fn allow_new_displays() {
 #[cfg(debug_assertions)]
 pub(crate) fn debug_pause_new_displays() {
     let now = now();
-    GUARD.locked().record(
+    GUARD.lock().record(
         Outcome::Mirrored {
             unit: now.next_unit,
             online: now.online,
@@ -378,13 +373,13 @@ pub(crate) fn debug_pause_new_displays() {
 pub(crate) fn creation_refusal() -> Option<String> {
     let now = now();
     with_bad_units(|file| {
-        let guard = GUARD.locked();
+        let guard = GUARD.lock();
         (guard.refusal(&file, &now), None)
     })
 }
 
 pub(super) fn record(outcome: Outcome) {
-    GUARD.locked().record(outcome, session());
+    GUARD.lock().record(outcome, session());
     if let Outcome::Mirrored { unit, online, at } = outcome {
         crate::lifecycle::line(&format!(
             "landed on the user's screen: unit {unit} with {online} displays online; no display is made while either repeats, for 30 min"

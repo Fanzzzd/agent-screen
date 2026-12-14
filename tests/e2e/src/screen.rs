@@ -1,4 +1,3 @@
-use crate::LockExt as _;
 use crate::{
     Rect, check, command, debug_app, env_is, hide_sign, out, probe, root, script_name, sh,
     sleep_ms, tool,
@@ -12,7 +11,7 @@ use std::time::Instant;
 
 /// tools/sighting.swift, watching the user's displays for the test's windows
 /// while `run` runs the script.
-static SIGHTING: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+static SIGHTING: parking_lot::Mutex<Option<std::process::Child>> = parking_lot::Mutex::new(None);
 
 /// When the watch began: sightings count their times from it.
 static SIGHTING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -20,7 +19,7 @@ static SIGHTING_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new()
 /// What a script lets show on the user's screen: an owner ("" for any),
 /// how long each of its windows may show there, in ms, and from when, in
 /// ms since the watch began.
-static ALLOWED: std::sync::Mutex<Vec<(String, u64, i64)>> = std::sync::Mutex::new(Vec::new());
+static ALLOWED: parking_lot::Mutex<Vec<(String, u64, i64)>> = parking_lot::Mutex::new(Vec::new());
 
 /// Let `owner`'s windows ("" for any process of the test) that first show
 /// from now on stay on the user's screen for up to `ms` each, for the
@@ -33,7 +32,7 @@ pub fn allow_on_your_screen(owner: &str, ms: u64, why: &str) {
     let from = SIGHTING_SINCE.get().map_or(0, |since| {
         i64::try_from(since.elapsed().as_millis()).unwrap_or(i64::MAX)
     });
-    ALLOWED.locked().push((owner.to_string(), ms, from));
+    ALLOWED.lock().push((owner.to_string(), ms, from));
 }
 
 /// A window of the test's that showed on the user's screen.
@@ -125,7 +124,7 @@ pub(crate) fn start_sighting() {
     });
     match started {
         Ok(child) => {
-            *SIGHTING.locked() = Some(child);
+            *SIGHTING.lock() = Some(child);
         }
         Err(e) => crate::e2e_println!("not watching your screen: {e:#}"),
     }
@@ -165,7 +164,7 @@ fn judge_sightings<'a>(
 /// Stop watching and check that nothing the test started showed on the
 /// user's screen, past what the script allowed. False when something did.
 pub(crate) fn finish_sighting() -> bool {
-    let Some(mut child) = SIGHTING.locked().take() else {
+    let Some(mut child) = SIGHTING.lock().take() else {
         return true;
     };
     drop(child.stdin.take());
@@ -178,7 +177,7 @@ pub(crate) fn finish_sighting() -> bool {
         text.as_bytes(),
     )
     .ok();
-    let allowed = ALLOWED.locked().clone();
+    let allowed = ALLOWED.lock().clone();
     let seen: Vec<Sighting> = text
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())

@@ -1,7 +1,6 @@
 use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
-use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::CGEvent;
 use std::sync::atomic::Ordering;
@@ -333,7 +332,7 @@ pub(crate) fn debug_forward(
     let others_before = others(crate::mac::cg::on_screen_frames());
     let front = crate::mac::app::frontmost_pid();
     let start = std::time::Instant::now();
-    let moved = std::sync::Mutex::new((None::<u64>, 0_u32));
+    let moved = parking_lot::Mutex::new((None::<u64>, 0_u32));
     let watcher = std::sync::atomic::AtomicBool::new(true);
     let (came, ready_at, moved_after) = thread::scope(|scope| {
         scope.spawn(|| {
@@ -341,7 +340,7 @@ pub(crate) fn debug_forward(
             while watcher.load(Ordering::Relaxed) {
                 let off = crate::mac::cg::window_bounds(target.window_id) != before;
                 if off && !away {
-                    let mut m = moved.locked();
+                    let mut m = moved.lock();
                     m.0.get_or_insert_with(|| crate::num::elapsed_ms(start));
                     m.1 += 1;
                 }
@@ -371,7 +370,7 @@ pub(crate) fn debug_forward(
     if let Some(front) = front.filter(|&p| p != target.pid) {
         write_front(front);
     }
-    let (moved_at, trips) = *moved.locked();
+    let (moved_at, trips) = *moved.lock();
     Ok(serde_json::json!({
         "before": before.map(|r| [r.x, r.y, r.width, r.height]),
         "after": after.map(|r| [r.x, r.y, r.width, r.height]),

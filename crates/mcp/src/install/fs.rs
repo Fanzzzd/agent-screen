@@ -60,34 +60,28 @@ pub(super) fn write(path: &Path, before: Option<&str>, text: &str) -> Result<Wri
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let temp = dir.join(format!(".{name}.agent-screen-{}.tmp", std::process::id()));
-    let result = (|| {
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!(".{name}.agent-screen-"))
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(fail)?;
+    {
         use std::io::Write;
-        let mut file = std::fs::File::create(&temp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            temp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(fail)?;
         }
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = result {
-        std::fs::remove_file(&temp).ok();
-        return Err(fail(e));
+        temp.write_all(text.as_bytes()).map_err(fail)?;
+        temp.as_file().sync_all().map_err(fail)?;
     }
-    let now = read(&target).inspect_err(|_| {
-        std::fs::remove_file(&temp).ok();
-    })?;
+    let now = read(&target)?;
     if now.as_deref() != before {
-        std::fs::remove_file(&temp).ok();
         return Ok(Written::Changed);
     }
-    std::fs::rename(&temp, &target).map_err(|e| {
-        std::fs::remove_file(&temp).ok();
-        fail(e)
-    })?;
+    temp.persist(&target).map_err(|e| fail(e.error))?;
     Ok(Written::Done)
 }
 
@@ -102,19 +96,12 @@ pub(super) enum Written {
 mod tests {
     use super::*;
 
-    fn dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("agent-screen-fs-{name}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[cfg(unix)]
     #[test]
     fn keeps_the_mode_and_writes_through_a_link_to_a_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = dir("link");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let real = dir.join("dotfiles/settings.json");
         std::fs::create_dir_all(real.parent().unwrap()).unwrap();
         std::fs::write(&real, "{}").unwrap();
@@ -133,25 +120,25 @@ mod tests {
         );
         let leftovers = std::fs::read_dir(real.parent().unwrap()).unwrap().count();
         assert_eq!(leftovers, 1, "no temporary file stays");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn refuses_a_link_to_a_folder_or_nowhere() {
-        let dir = dir("badlink");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let link = dir.join("a.json");
         std::os::unix::fs::symlink(dir.join("missing"), &link).unwrap();
         assert!(write(&link, None, "{}").is_err());
         let to_dir = dir.join("b.json");
-        std::os::unix::fs::symlink(&dir, &to_dir).unwrap();
+        std::os::unix::fs::symlink(dir, &to_dir).unwrap();
         assert!(write(&to_dir, None, "{}").is_err());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn writes_nothing_when_the_file_changed_meanwhile() {
-        let dir = dir("race");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         let path = dir.join("c.json");
         std::fs::write(&path, "theirs").unwrap();
         assert_eq!(write(&path, Some("mine"), "new"), Ok(Written::Changed));
@@ -166,6 +153,5 @@ mod tests {
                 0o600
             );
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

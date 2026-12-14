@@ -12,8 +12,7 @@ use agent_screen_model::menu_guard::{
     after_close, close_poll, closes, step, watch_after_timeout, watching,
 };
 use agent_screen_model::open_menu::MENU_LAYER;
-use agent_screen_model::sync::LockExt as _;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -41,8 +40,8 @@ static GUARDING: Mutex<Guarding> = Mutex::new(Guarding {
     worker: None,
 });
 
-fn lock() -> std::sync::MutexGuard<'static, Guarding> {
-    GUARDING.locked()
+fn lock() -> parking_lot::MutexGuard<'static, Guarding> {
+    GUARDING.lock()
 }
 
 /// The guard's last list showed an agent's menu. A hold that ends by its
@@ -60,7 +59,7 @@ pub(crate) fn menu_listed() -> bool {
 /// menu or updating its watch, the usual timed look still sees the
 /// input count. An early notification stays pending until the park.
 pub(crate) fn input_held() {
-    if let Ok(guarding) = GUARDING.try_lock()
+    if let Some(guarding) = GUARDING.try_lock()
         && guarding.opening.is_none()
         && let Some(worker) = &guarding.worker
     {

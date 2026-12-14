@@ -19,11 +19,11 @@
 //! starts first on a throwaway profile, on the display. Makes 2 displays,
 //! the stage and the Agent Display.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use agent_screen_tests::{
     Control, agents_profile_dir, bounds_of as bounds, check, cut, e2e_eprintln, e2e_main,
@@ -96,7 +96,7 @@ impl Watch {
             while !s.load(Ordering::SeqCst) {
                 let now = frame_of(pid, window);
                 if last != Some(now) {
-                    v.locked().push((began.elapsed().as_millis(), now));
+                    v.lock().push((began.elapsed().as_millis(), now));
                     last = Some(now);
                 }
                 sleep_ms(50);
@@ -114,7 +114,7 @@ impl Watch {
         if let Some(t) = self.thread.take() {
             t.join().ok();
         }
-        self.seen.locked().clone()
+        self.seen.lock().clone()
     }
 }
 

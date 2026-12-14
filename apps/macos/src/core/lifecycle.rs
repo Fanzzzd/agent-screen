@@ -5,7 +5,6 @@ use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::input::Forwarder;
 use crate::mac::windows;
 use crate::model::{DisplayId, Displays, EndReason, Owner, WindowId, WindowTarget};
-use agent_screen_model::sync::LockExt as _;
 use gpui::Context;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -709,15 +708,15 @@ fn stop_recording(id: DisplayId, cx: &mut Context<Core>) {
 /// Bounded O(1) wake signal for event-driven observers. Pushing into a
 /// bounded channel with `try_send` coalesces notifications while active so
 /// memory never grows between idle drains.
-pub(crate) struct WakeTx(std::sync::Mutex<futures::channel::mpsc::Sender<()>>);
+pub(crate) struct WakeTx(parking_lot::Mutex<futures::channel::mpsc::Sender<()>>);
 
 impl WakeTx {
     pub(crate) fn notify(&self) {
-        self.0.locked().try_send(()).ok();
+        self.0.lock().try_send(()).ok();
     }
 }
 
 pub(crate) fn wake_channel() -> (WakeTx, futures::channel::mpsc::Receiver<()>) {
     let (tx, rx) = futures::channel::mpsc::channel(1);
-    (WakeTx(std::sync::Mutex::new(tx)), rx)
+    (WakeTx(parking_lot::Mutex::new(tx)), rx)
 }

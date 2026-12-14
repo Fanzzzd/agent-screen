@@ -37,9 +37,7 @@ const HOME_BINS: [&str; 7] = [
 impl Env {
     /// This process's home and variables.
     pub fn current() -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        let home = dirs::home_dir().unwrap_or_default();
         let vars = VARS
             .iter()
             .filter_map(|k| Some((k.to_string(), std::env::var_os(k)?)))

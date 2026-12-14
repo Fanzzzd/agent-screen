@@ -19,15 +19,15 @@ use agent_screen_model::hold_takeover::{
 use agent_screen_model::key_hold::{
     Destination, End, KeyHold, Kind, MAX_HOLD_MS, Seen, Verdict, destination, sent_on_discard,
 };
-use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventTapProxy, CGEventType,
 };
+use parking_lot::Mutex;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Marks the keys this module sends on: "ASKH".
@@ -108,7 +108,7 @@ pub(crate) struct Stats {
 static LAST: Mutex<Option<Stats>> = Mutex::new(None);
 
 pub(crate) fn last() -> Option<Stats> {
-    *LAST.locked()
+    *LAST.lock()
 }
 
 struct Tap(CFRetained<CFMachPort>);
@@ -138,14 +138,14 @@ impl Hold {
     /// hold or the time limit.
     pub(crate) fn holding(&self) -> bool {
         matches!(
-            &*STATE.locked(),
+            &*STATE.lock(),
             State::Holding { id, .. } if *id == self.id
         )
     }
 
     /// What it holds, for an owner that ends it itself.
     pub(crate) fn status(&self) -> Status {
-        match &*STATE.locked() {
+        match &*STATE.lock() {
             State::Holding {
                 id, hold, asked, ..
             } if *id == self.id => Status::Holding {
@@ -168,7 +168,7 @@ impl Hold {
 pub(crate) fn holds(id: u64) -> bool {
     matches!(
         &*STATE
-            .locked(),
+            .lock(),
         State::Holding { id: current, .. } if *current == id
     )
 }
@@ -177,7 +177,7 @@ pub(crate) fn holds(id: u64) -> bool {
 /// launch's, beside which a yielding one can't start.
 pub(crate) fn other_holding() -> bool {
     matches!(
-        &*STATE.locked(),
+        &*STATE.lock(),
         State::Holding {
             yielding: false,
             ..
@@ -253,7 +253,7 @@ fn begin(
     let tap = TAP.get_or_init(install).as_ref()?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     {
-        let mut state = STATE.locked();
+        let mut state = STATE.lock();
         let mut hold = match also {
             Some(other) => KeyHold::new(app).also(other),
             None => KeyHold::new(app),
@@ -358,7 +358,7 @@ fn end_after(id: u64, wait: Duration, why: End) -> bool {
 /// when the hold had ended already, or another call ended it first.
 pub(crate) fn finish(id: u64, why: End) -> bool {
     let (user, app) = {
-        let mut state = STATE.locked();
+        let mut state = STATE.lock();
         match &mut *state {
             // The menu guard's hold took nothing: there is no window to
             // make key, nor input to send, when the front moved on.
@@ -411,7 +411,7 @@ pub(crate) fn finish(id: u64, why: End) -> bool {
             || super::input::front() == Some(app),
         ),
     };
-    let mut state = STATE.locked();
+    let mut state = STATE.lock();
     if !matches!(&*state, State::Holding { id: current, .. } if *current == id) {
         return false;
     }
@@ -497,7 +497,7 @@ fn send_on(held: &[(Kind, Held)], why: End, started: Instant, to: Destination, m
         (_, true) => log::warn!("key hold: ended before the hand-back: {stats:?}"),
         (_, false) => log::warn!("key hold: no safe destination for held key downs: {stats:?}"),
     }
-    *LAST.locked() = Some(stats);
+    *LAST.lock() = Some(stats);
 }
 
 fn spawn_named(name: &str, work: impl FnOnce() + Send + 'static) {
@@ -514,7 +514,7 @@ fn end_drain_later() {
 }
 
 fn end_drain() {
-    let mut state = STATE.locked();
+    let mut state = STATE.lock();
     if matches!(*state, State::Draining { until, .. } if Instant::now() >= until) {
         *state = State::Idle;
         if let Some(Some(tap)) = TAP.get() {
@@ -596,7 +596,7 @@ unsafe extern "C-unwind" fn seen(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        let holding = !matches!(*STATE.locked(), State::Idle);
+        let holding = !matches!(*STATE.lock(), State::Idle);
         if holding && let Some(Some(tap)) = TAP.get() {
             CGEvent::tap_enable(&tap.0, true);
         }
@@ -606,7 +606,7 @@ unsafe extern "C-unwind" fn seen(
     let cg = unsafe { event.as_ref() };
     let mark = CGEvent::integer_value_field(Some(cg), CGEventField::EventSourceUserData);
     let ours = super::real_input::is_agent_screen_tag(mark);
-    let mut state = STATE.locked();
+    let mut state = STATE.lock();
     match &mut *state {
         State::Idle => event.as_ptr(),
         State::Draining { until, replay } => {

@@ -32,10 +32,10 @@
 //!
 //! Makes 1 display.
 
-use agent_screen_model::sync::LockExt as _;
+use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
@@ -209,13 +209,13 @@ fn serve(log: Log) -> Result<u16> {
 }
 
 fn note(log: &Log, page: &str, event: &str) {
-    log.locked()
+    log.lock()
         .push((page.to_string(), event.to_string(), Instant::now()));
 }
 
 /// What `page` reported from entry `from` on.
 fn events(log: &Log, page: &str, from: usize) -> Vec<String> {
-    log.locked()
+    log.lock()
         .iter()
         .skip(from)
         .filter(|(p, _, _)| p == page)
@@ -417,7 +417,7 @@ fn test(
     // loading: every call hands focus back as it ends, so a hand-back only
     // after the call's own wait for the page would come after the image.
     let launch_events: Vec<(String, String, Instant)> = {
-        let all = log.locked();
+        let all = log.lock();
         all.iter().skip(launch_mark).cloned().collect()
     };
     let at = |page: &str, event: &str, after: usize| {
@@ -481,7 +481,7 @@ fn test(
                 .saturating_add(500),
         );
     let reached = {
-        let all = log.locked();
+        let all = log.lock();
         all.iter()
             .skip(launch_mark)
             .filter(|(p, e, t)| p == "user" && e == "key" && *t <= until)

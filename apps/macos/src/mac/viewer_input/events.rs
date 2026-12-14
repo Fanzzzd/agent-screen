@@ -14,7 +14,6 @@ use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::mac::input::{Button, Forwarder};
 use crate::mac::native::Native;
 use crate::mac::{cg, click_diagnostics as diagnostics, menubar_height, native};
-use agent_screen_model::sync::LockExt as _;
 use agent_screen_model::viewer_keys;
 use agent_screen_model::viewer_keys::{Route, Secrecy, Source};
 use objc2::MainThreadMarker;
@@ -180,7 +179,7 @@ pub(super) fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     // unrelated local mouse-up never cancels a live Viewer drag or menu press.
     if is_release(event.r#type()) {
         if !handled {
-            let epoch = PRIVATE_GATE.locked().epoch;
+            let epoch = PRIVATE_GATE.lock().epoch;
             release_lost_press_matching(epoch, event_button(event));
         } else {
             drop_list_hold();

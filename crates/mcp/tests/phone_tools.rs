@@ -7,8 +7,9 @@
 use agent_screen_mcp::AppLink;
 use agent_screen_mcp::endpoint::{Reader, Writer};
 use agent_screen_mcp::host::{self, Client};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const PHONE: u64 = 0x7E00_0000;
@@ -24,10 +25,7 @@ fn fake_phone_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
                 let request: Value =
                     serde_json::from_str(&line).expect("the host writes JSON lines");
                 let method = request["method"].as_str().expect("a request has a method");
-                requests
-                    .lock()
-                    .expect("the request log lock is not poisoned")
-                    .push(request.clone());
+                requests.lock().push(request.clone());
                 let result = match method {
                     "useDisplay" => json!({
                         "displayId": PHONE,
@@ -224,9 +222,7 @@ async fn a_phone_goes_through_use_display_and_the_display_tools() {
     drop(client_writes);
     server.await.unwrap();
 
-    let requests = requests
-        .lock()
-        .expect("the request log lock is not poisoned");
+    let requests = requests.lock();
     let used = requests
         .iter()
         .find(|r| r["method"] == "useDisplay")

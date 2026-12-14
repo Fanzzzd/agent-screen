@@ -3,165 +3,143 @@
 //! `run` reads its sign and its build from it, and a unit test fails when a
 //! file in `src/bin` has no entry or an entry has no file.
 
-/// A part of Agent Screen a script covers, in CONTEXT.md's words. A change
-/// to the app maps to areas (`select::PATHS`), and areas map to scripts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Area {
-    ViewerInput,
-    InputMethod,
-    AgentInput,
-    InputQueue,
-    Displays,
-    Windows,
-    WindowAccess,
-    Takeover,
-    Autonomy,
-    Peek,
-    Viewer,
-    Elements,
-    Browser,
-    Screenshots,
-    Phones,
-    Recording,
-    Settings,
-    Release,
-    Performance,
-}
+mod labels {
+    use std::str::FromStr as _;
+    use strum::{EnumString, IntoStaticStr, VariantArray};
 
-impl Area {
-    pub const ALL: &[Self] = &[
-        Self::ViewerInput,
-        Self::InputMethod,
-        Self::AgentInput,
-        Self::InputQueue,
-        Self::Displays,
-        Self::Windows,
-        Self::WindowAccess,
-        Self::Takeover,
-        Self::Autonomy,
-        Self::Peek,
-        Self::Viewer,
-        Self::Elements,
-        Self::Browser,
-        Self::Screenshots,
-        Self::Phones,
-        Self::Recording,
-        Self::Settings,
-        Self::Release,
-        Self::Performance,
-    ];
+    /// A part of Agent Screen a script covers, in CONTEXT.md's words. A change
+    /// to the app maps to areas (`select::PATHS`), and areas map to scripts.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        EnumString,
+        IntoStaticStr,
+        VariantArray,
+    )]
+    #[strum(serialize_all = "kebab-case")]
+    pub enum Area {
+        ViewerInput,
+        InputMethod,
+        AgentInput,
+        InputQueue,
+        Displays,
+        Windows,
+        WindowAccess,
+        Takeover,
+        Autonomy,
+        Peek,
+        Viewer,
+        Elements,
+        Browser,
+        Screenshots,
+        Phones,
+        Recording,
+        Settings,
+        Release,
+        Performance,
+    }
 
-    /// The name `--area` takes and the docs' headings use.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ViewerInput => "viewer-input",
-            Self::InputMethod => "input-method",
-            Self::AgentInput => "agent-input",
-            Self::InputQueue => "input-queue",
-            Self::Displays => "displays",
-            Self::Windows => "windows",
-            Self::WindowAccess => "window-access",
-            Self::Takeover => "takeover",
-            Self::Autonomy => "autonomy",
-            Self::Peek => "peek",
-            Self::Viewer => "viewer",
-            Self::Elements => "elements",
-            Self::Browser => "browser",
-            Self::Screenshots => "screenshots",
-            Self::Phones => "phones",
-            Self::Recording => "recording",
-            Self::Settings => "settings",
-            Self::Release => "release",
-            Self::Performance => "performance",
+    impl Area {
+        pub const ALL: &[Self] = <Self as VariantArray>::VARIANTS;
+
+        /// The name `--area` takes and the docs' headings use.
+        pub fn name(self) -> &'static str {
+            self.into()
+        }
+
+        pub fn about(self) -> &'static str {
+            match self {
+                Self::ViewerInput => "the user's clicks, keys, drags and scrolls in the Viewer",
+                Self::InputMethod => {
+                    "composing with an input method in the Viewer, and the agent's Keyboard Borrow"
+                }
+                Self::AgentInput => {
+                    "the agent's clicks, keys, typing and scrolls, sent in the background"
+                }
+                Self::InputQueue => {
+                    "Input Requests, the Input Queue, Input Grants and Input Loans, which use the user's real pointer"
+                }
+                Self::Displays => {
+                    "an Agent Display's life, from creation and parking to spares and review"
+                }
+                Self::Windows => "Placement, launch_app, and whose a new window is",
+                Self::WindowAccess => "Window Requests, Handovers and Window Authorization",
+                Self::Takeover => {
+                    "Takeover, Help Requests, Control Requests and conversation control"
+                }
+                Self::Autonomy => "Autonomy Modes, In Use, At Rest and Stop",
+                Self::Peek => "Peek and the menu bar icon",
+                Self::Viewer => "the Viewer's picture, header and Agent Pointer",
+                Self::Elements => {
+                    "get_window_state and act_on_element on menus, selects and controls"
+                }
+                Self::Browser => "web pages in Chrome, Safari and Electron, and the DevTools pipe",
+                Self::Screenshots => "the agent's screenshots",
+                Self::Phones => {
+                    "connected Phone Screens through use_display, their tiles, Viewer and Takeover"
+                }
+                Self::Recording => "a Recording's video, sound and timeline",
+                Self::Settings => "the Settings window and permission setup",
+                Self::Release => "self-update and the release bundle",
+                Self::Performance => "what displays, launches and input cost, in numbers",
+            }
+        }
+
+        pub fn named(name: &str) -> Option<Self> {
+            Self::from_str(name).ok()
         }
     }
 
-    pub fn about(self) -> &'static str {
-        match self {
-            Self::ViewerInput => "the user's clicks, keys, drags and scrolls in the Viewer",
-            Self::InputMethod => {
-                "composing with an input method in the Viewer, and the agent's Keyboard Borrow"
-            }
-            Self::AgentInput => {
-                "the agent's clicks, keys, typing and scrolls, sent in the background"
-            }
-            Self::InputQueue => {
-                "Input Requests, the Input Queue, Input Grants and Input Loans, which use the user's real pointer"
-            }
-            Self::Displays => {
-                "an Agent Display's life, from creation and parking to spares and review"
-            }
-            Self::Windows => "Placement, launch_app, and whose a new window is",
-            Self::WindowAccess => "Window Requests, Handovers and Window Authorization",
-            Self::Takeover => "Takeover, Help Requests, Control Requests and conversation control",
-            Self::Autonomy => "Autonomy Modes, In Use, At Rest and Stop",
-            Self::Peek => "Peek and the menu bar icon",
-            Self::Viewer => "the Viewer's picture, header and Agent Pointer",
-            Self::Elements => "get_window_state and act_on_element on menus, selects and controls",
-            Self::Browser => "web pages in Chrome, Safari and Electron, and the DevTools pipe",
-            Self::Screenshots => "the agent's screenshots",
-            Self::Phones => {
-                "connected Phone Screens through use_display, their tiles, Viewer and Takeover"
-            }
-            Self::Recording => "a Recording's video, sound and timeline",
-            Self::Settings => "the Settings window and permission setup",
-            Self::Release => "self-update and the release bundle",
-            Self::Performance => "what displays, launches and input cost, in numbers",
+    /// When `suite` runs a script.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, IntoStaticStr)]
+    #[strum(serialize_all = "kebab-case")]
+    pub enum Tier {
+        /// The small set that gives fast confidence across every area.
+        Core,
+        /// Every script `suite` runs; the core tier is part of it.
+        Full,
+        /// Never run by `suite`: a tool, a measurement or recorder with no
+        /// checks, or a script with needs of its own, which `note` names.
+        Manual,
+    }
+
+    impl Tier {
+        pub fn name(self) -> &'static str {
+            self.into()
         }
     }
 
-    pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|a| a.name() == name)
+    /// How a script drives the path it checks. It takes the first that fits.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
+    #[strum(serialize_all = "kebab-case")]
+    pub enum Drive {
+        /// Real HID events, or a real input method, on the path it checks:
+        /// what the user's hands and the system do. Other steps of the script
+        /// may still go through a debug method.
+        Real,
+        /// A debug control method plays the user's part, so the code between
+        /// the user's hand and that method never runs, and a pass says nothing
+        /// about it (#117).
+        Hook,
+        /// Only what an agent sends, over the control socket or MCP. For an
+        /// agent's tools this is the real path.
+        Agent,
     }
-}
 
-/// When `suite` runs a script.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tier {
-    /// The small set that gives fast confidence across every area.
-    Core,
-    /// Every script `suite` runs; the core tier is part of it.
-    Full,
-    /// Never run by `suite`: a tool, a measurement or recorder with no
-    /// checks, or a script with needs of its own, which `note` names.
-    Manual,
-}
-
-impl Tier {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Core => "core",
-            Self::Full => "full",
-            Self::Manual => "manual",
+    impl Drive {
+        pub fn name(self) -> &'static str {
+            self.into()
         }
     }
 }
 
-/// How a script drives the path it checks. It takes the first that fits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Drive {
-    /// Real HID events, or a real input method, on the path it checks:
-    /// what the user's hands and the system do. Other steps of the script
-    /// may still go through a debug method.
-    Real,
-    /// A debug control method plays the user's part, so the code between
-    /// the user's hand and that method never runs, and a pass says nothing
-    /// about it (#117).
-    Hook,
-    /// Only what an agent sends, over the control socket or MCP. For an
-    /// agent's tools this is the real path.
-    Agent,
-}
-
-impl Drive {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Real => "real",
-            Self::Hook => "hook",
-            Self::Agent => "agent",
-        }
-    }
-}
+pub use labels::{Area, Drive, Tier};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Script {

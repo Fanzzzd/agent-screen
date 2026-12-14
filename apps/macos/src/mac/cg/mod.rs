@@ -244,12 +244,12 @@ pub(crate) fn window_display_role(id: DisplayId) -> crate::model::DisplayRole {
 }
 
 #[cfg(debug_assertions)]
-static DEBUG_USER_STAGE: std::sync::Mutex<Option<(DisplayId, u64)>> = std::sync::Mutex::new(None);
+static DEBUG_USER_STAGE: parking_lot::Mutex<Option<(DisplayId, u64)>> =
+    parking_lot::Mutex::new(None);
 
 #[cfg(debug_assertions)]
-fn debug_user_stage_slot() -> std::sync::MutexGuard<'static, Option<(DisplayId, u64)>> {
-    use agent_screen_model::sync::LockExt as _;
-    DEBUG_USER_STAGE.locked()
+fn debug_user_stage_slot() -> parking_lot::MutexGuard<'static, Option<(DisplayId, u64)>> {
+    DEBUG_USER_STAGE.lock()
 }
 
 #[cfg(debug_assertions)]
@@ -613,12 +613,12 @@ mod stage_tests {
         debug_user_stage(7, 11);
         clear_user_stage(8);
         clear_user_stage_connection(12);
-        assert_eq!(*DEBUG_USER_STAGE.lock().unwrap(), Some((7, 11)));
+        assert_eq!(*DEBUG_USER_STAGE.lock(), Some((7, 11)));
         clear_user_stage(7);
-        assert_eq!(*DEBUG_USER_STAGE.lock().unwrap(), None);
+        assert_eq!(*DEBUG_USER_STAGE.lock(), None);
         debug_user_stage(7, 11);
         clear_user_stage_connection(11);
-        assert_eq!(*DEBUG_USER_STAGE.lock().unwrap(), None);
+        assert_eq!(*DEBUG_USER_STAGE.lock(), None);
     }
 
     #[test]

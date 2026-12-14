@@ -5,11 +5,10 @@ mod tap;
 use super::{Held, NEXT, Queued, State, state};
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::key_hold::{Armed, ArmedEvent, ArmedVerdict, Kind};
-use agent_screen_model::sync::LockExt as _;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{CGEvent, CGEventType};
+use parking_lot::{Mutex, MutexGuard};
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -25,7 +24,7 @@ impl Drop for TestGuard {
 }
 
 fn serial() -> TestGuard {
-    let lock = TEST_LOCK.locked();
+    let lock = TEST_LOCK.lock();
     reset_test_state();
     TestGuard { _lock: lock }
 }
