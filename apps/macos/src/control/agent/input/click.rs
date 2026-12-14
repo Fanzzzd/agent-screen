@@ -44,7 +44,7 @@ pub(in crate::control::agent) async fn click_action(
     let modifiers = modifiers(p)?;
     let count = p.int("count").unwrap_or(1);
     let binding = display_binding(core, id, cx);
-    let call = ClickCall {
+    let mut call = ClickCall {
         core,
         connection,
         id,
@@ -54,12 +54,15 @@ pub(in crate::control::agent) async fn click_action(
         count,
         modifiers,
         initial,
-        forwarder: core.update(cx, |c, _| c.forwarder(id)),
+        forwarder: None,
     };
     if binding.kind == crate::model::DisplayKind::User {
         return call.on_user_display(&binding, cx).await;
     }
     outside_menu_bar(id, point)?;
+    // A User Display's click goes through the Input Queue: only an Agent
+    // Display's needs the forwarder and its threads.
+    call.forwarder = Some(core.update(cx, |c, _| c.forwarder(id)));
     // The pop-up the agent's screenshot showed at the point, if the click
     // is aimed at one: no press goes anywhere else (#348).
     let aim = aimed_popup(p);
@@ -127,7 +130,8 @@ struct ClickCall<'a> {
     count: i64,
     modifiers: crate::keychord::Modifiers,
     initial: Option<(crate::model::DisplayKind, u64)>,
-    forwarder: crate::mac::input::Forwarder,
+    /// Set once the click is known to post on an Agent Display.
+    forwarder: Option<crate::mac::input::Forwarder>,
 }
 
 impl ClickCall<'_> {
@@ -142,9 +146,15 @@ impl ClickCall<'_> {
         })
     }
 
+    fn forwarder(&self) -> Result<&crate::mac::input::Forwarder, ControlError> {
+        self.forwarder
+            .as_ref()
+            .ok_or_else(|| ControlError::failed("the click has no input route on this display"))
+    }
+
     fn still_acting(&self, cx: &AsyncApp) -> Result<(), ControlError> {
         self.ensure_same_live(cx)?;
-        if self.forwarder.agent_stopped() {
+        if self.forwarder()?.agent_stopped() {
             return Err(stopped_input(self.id, "the click", false));
         }
         Ok(())
@@ -244,7 +254,7 @@ impl ClickCall<'_> {
         let (core, id, point, count) = (self.core, self.id, self.point, self.count);
         let plain = self.modifiers == crate::keychord::Modifiers::default();
         let left = self.button == Button::Left;
-        let forwarder = &self.forwarder;
+        let forwarder = self.forwarder()?;
         let (front, focused) = shared_app::front(target, cx).await;
         // With focus unknown, only an app with a window on the
         // user's screens may have theirs focused.
@@ -312,7 +322,7 @@ impl ClickCall<'_> {
         cx: &mut AsyncApp,
     ) -> Result<Arm, ControlError> {
         let (core, id, point, count, p) = (self.core, self.id, self.point, self.count, self.p);
-        let forwarder = &self.forwarder;
+        let forwarder = self.forwarder()?;
         self.still_acting(cx)?;
         let _ = show_pointer(core, id, point, true, cx);
         // A queued element click checks the user's focus again as it goes out.

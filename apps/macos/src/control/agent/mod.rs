@@ -6,6 +6,7 @@ mod dispatch;
 mod displays;
 mod elements;
 mod input;
+mod int_gate;
 mod launch;
 mod queue;
 mod screenshot;
@@ -95,6 +96,10 @@ pub(crate) async fn handle(
 ) -> Reply {
     // Agent Screen's own, never a caller's to set.
     p.remove(AIMED_POPUP);
+    // A malformed integer fails here, before any method reads it as absent.
+    if let Some(error) = int_gate::malformed_int(&p) {
+        return Err(error);
+    }
     if let Some(done) = on_phone(&core, connection, method, &p, cx).await {
         return done;
     }
@@ -618,25 +623,10 @@ impl Args<'_> {
     pub(super) fn number(&self, key: &str) -> Option<f64> {
         self.0.get(key)?.as_f64()
     }
+    /// `None` when the key is absent or not a whole number; `handle`'s
+    /// `int_gate` has refused a fractional one already.
     pub(super) fn int(&self, key: &str) -> Option<i64> {
-        let value = self.0.get(key)?;
-        value.as_i64().or_else(|| {
-            // Integers a double holds exactly, matching `crates/mcp/src/tools/args.rs`:
-            // whole numbers like `3.0` work, while fractional values like `7.8` are
-            // rejected instead of silently rounding onto another live target.
-            const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
-            value
-                .as_f64()
-                .filter(|f| f.fract() == 0.0 && f.abs() <= EXACT)
-                .map(|f| {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "a whole number within 2^53 fits an i64"
-                    )]
-                    let whole = f as i64;
-                    whole
-                })
-        })
+        int_gate::whole(self.0.get(key)?)
     }
     pub(super) fn bool(&self, key: &str) -> Option<bool> {
         self.0.get(key)?.as_bool()
