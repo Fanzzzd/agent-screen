@@ -32,9 +32,16 @@ pub(crate) fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
     // a line across the whole window. Borderless, the frame draws nothing.
     // The new frame takes first responder from GPUI's view, which then
     // gets no keys: give it back.
-    let responder = window.firstResponder();
-    window.setStyleMask(window.styleMask() & !NSWindowStyleMask::Titled);
-    window.makeFirstResponder(responder.as_deref());
+    // Callers hold GPUI's `App` while they set a window up, and the frame
+    // change calls GPUI's resize callback, which needs the `App` and then
+    // only logs "RefCell already borrowed". On the next turn of the run
+    // loop the callback finds it free.
+    let titled = window.retain();
+    later(move || {
+        let responder = titled.firstResponder();
+        titled.setStyleMask(titled.styleMask() & !NSWindowStyleMask::Titled);
+        titled.makeFirstResponder(responder.as_deref());
+    });
     let first = MARGINS.with(|m| {
         let mut m = m.borrow_mut();
         m.push((window.retain(), margin));
@@ -99,24 +106,36 @@ pub(crate) fn follow_pointer(at: NSPoint) {
     // A press keeps its window: a drag in the Viewer's picture that leaves
     // the card still ends there.
     let pressed = NSEvent::pressedMouseButtons() != 0;
-    MARGINS.with(|m| {
-        for (window, margin) in m.borrow().iter() {
-            if !window.isVisible() {
-                continue;
-            }
-            let content = inset(window.frame(), *margin);
-            let over = at.x >= content.origin.x
-                && at.x <= content.origin.x + content.size.width
-                && at.y >= content.origin.y
-                && at.y <= content.origin.y + content.size.height;
-            if pressed && !over && !window.ignoresMouseEvents() {
-                continue;
-            }
-            if window.ignoresMouseEvents() == over {
-                window.setIgnoresMouseEvents(!over);
-            }
+    // A copy, so no AppKit call below runs with `MARGINS` borrowed: one
+    // that calls back into `own_shadow` or `margin` would find it taken.
+    let windows = MARGINS.with(|m| m.borrow().clone());
+    for (window, margin) in windows {
+        if !window.isVisible() {
+            continue;
         }
-    });
+        let over = contains(inset(window.frame(), margin), at);
+        if let Some(ignore) = ignore_mouse(over, pressed, window.ignoresMouseEvents()) {
+            window.setIgnoresMouseEvents(ignore);
+        }
+    }
+}
+
+/// Whether `at` is in `rect`, edges included.
+fn contains(rect: NSRect, at: NSPoint) -> bool {
+    at.x >= rect.origin.x
+        && at.x <= rect.origin.x + rect.size.width
+        && at.y >= rect.origin.y
+        && at.y <= rect.origin.y + rect.size.height
+}
+
+/// What a window with a margin sets `ignoresMouseEvents` to, or none to
+/// leave it: it takes mouse events only with the pointer `over` its
+/// content, except that a press keeps the window that has it.
+fn ignore_mouse(over: bool, pressed: bool, ignoring: bool) -> Option<bool> {
+    if pressed && !over && !ignoring {
+        return None;
+    }
+    (ignoring == over).then_some(!over)
 }
 // MARK: Windows
 
@@ -588,4 +607,33 @@ pub(crate) fn post_click(window: &NSWindow, (x, y): (f64, f64)) -> Result<(), St
         app.postEvent_atStart(&event, false);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_takes_the_pointer_and_the_margin_passes_it_on() {
+        let content = inset(
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 80.0)),
+            [10.0, 20.0, 30.0, 40.0],
+        );
+        assert!(contains(content, NSPoint::new(20.0, 30.0)));
+        assert!(contains(content, NSPoint::new(60.0, 70.0)));
+        assert!(!contains(content, NSPoint::new(19.0, 50.0)));
+        assert!(!contains(content, NSPoint::new(50.0, 71.0)));
+
+        // Over the content, a window that ignores the mouse takes it.
+        assert_eq!(ignore_mouse(true, false, true), Some(false));
+        // Over the margin, one that takes it lets it pass.
+        assert_eq!(ignore_mouse(false, false, false), Some(true));
+        // Already right: nothing to set.
+        assert_eq!(ignore_mouse(true, false, false), None);
+        assert_eq!(ignore_mouse(false, false, true), None);
+        // A drag that leaves the content keeps its window.
+        assert_eq!(ignore_mouse(false, true, false), None);
+        // A press from elsewhere that comes over the content takes it.
+        assert_eq!(ignore_mouse(true, true, true), Some(false));
+    }
 }
