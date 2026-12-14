@@ -27,10 +27,12 @@ pub(crate) fn location() -> Location {
     location::classify(&bundle, &home, instance)
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub(crate) enum MoveError {
     /// The destination has an Agent Screen already: ask before replacing.
+    #[error("Agent Screen already exists at {}", .0.display())]
     Exists(PathBuf),
+    #[error("{0}")]
     Failed(String),
 }
 

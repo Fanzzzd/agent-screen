@@ -356,9 +356,12 @@ pub(crate) fn takes_text(field: &Element, target: WindowTarget) -> bool {
 /// `Refused` means the app rejected the write before mutating (safe to retry);
 /// `Unverified` means the app accepted the write or returned an error after
 /// attempting it, so the caller must check focus and must not retry blindly.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum WriteError {
+    #[error("stopped by display takeover")]
     Stopped,
+    #[error("write refused: {0}")]
     Refused(String),
+    #[error("write unverified: {0}")]
     Unverified(String),
 }

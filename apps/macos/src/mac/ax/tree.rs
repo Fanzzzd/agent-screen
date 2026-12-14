@@ -169,8 +169,11 @@ unsafe impl Send for Snapshot {}
 /// tool clicks in.
 /// `origin` is the display's top-left corner; `scale` turns its points
 /// into screenshot pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum SnapshotError {
+    #[error("window unavailable to Accessibility")]
     WindowUnavailable,
+    #[error("requested root element unavailable")]
     RootUnavailable,
 }
 

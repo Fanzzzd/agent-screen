@@ -152,6 +152,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -186,6 +187,7 @@ dependencies = [
  "serde_path_to_error",
  "strum",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "toml_edit 0.25.15+spec-1.1.0",
  "url",
@@ -216,6 +218,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

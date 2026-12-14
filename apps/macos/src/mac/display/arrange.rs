@@ -161,13 +161,16 @@ pub(super) fn tuck_away_restoring(
 }
 
 /// Why the user's arrangement from the Displays window didn't apply.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ArrangeError {
     /// macOS refused the display configuration, with its `CGError`.
+    #[error("macOS refused the display configuration (CGError {0})")]
     Refused(i32),
     /// A display to move is no longer online, or is no user display.
+    #[error("display list changed during arrangement")]
     Changed,
     /// macOS took the configuration but put display `id` elsewhere.
+    #[error("macOS placed display {0} elsewhere")]
     Moved(u32),
 }
 

@@ -263,8 +263,8 @@ fn map_ended_with_app(
     ledger: &Ledger,
 ) -> control::ControlError {
     if let Some(id) = display
-        && error.code != "unavailable"
-        && !(error.code == "ended" && error.current_run)
+        && error.code_kind() != control::ErrorCode::Unavailable
+        && !(error.code_kind() == control::ErrorCode::Ended && error.current_run)
         && let Some(kind) = ledger.ended_with_app(id.cast_unsigned(), session_key)
     {
         tools::ended_with_app(id, kind)

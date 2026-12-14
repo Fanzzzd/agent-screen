@@ -451,12 +451,15 @@ async fn report_context(control: &Control, session: &Session) -> Result<Object, 
     control
         .call("reportContext", json!({ "sessionKey": session.key }))
         .await
-        .map_err(|error| match error.code.as_str() {
-            "invalid" if error.message.contains("unknown method") => ControlError::new(
-                "unsupported",
-                "the running Agent Screen app is older than report_issue. Ask the user to update Agent Screen, or collect get_diagnostics for a manual report",
-            ),
-            _ => error,
+        .map_err(|error| {
+            if error.is_unknown_method() {
+                ControlError::new(
+                    "unsupported",
+                    "the running Agent Screen app is older than report_issue. Ask the user to update Agent Screen, or collect get_diagnostics for a manual report",
+                )
+            } else {
+                error
+            }
         })
 }
 

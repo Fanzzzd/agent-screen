@@ -6,28 +6,17 @@ use agent_screen_model::bring_out::{AppState, Undo};
 use objc2_application_services::AXUIElement;
 
 /// Why putting a window back into the Dock did not fully succeed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum PutBackError {
     /// Accessibility couldn't reach the window.
+    #[error("its window is gone, or on a Space Accessibility can't reach")]
     Unavailable,
     /// The window did not minimize; it stays on the Agent Display.
+    #[error("it didn't go back into the Dock")]
     NotMinimized,
     /// The window minimized into the Dock, but restoring its old frame failed.
+    #[error("it went back into the Dock, but its old frame couldn't be restored")]
     FrameNotRestored,
-}
-
-impl std::fmt::Display for PutBackError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unavailable => {
-                f.write_str("its window is gone, or on a Space Accessibility can't reach")
-            }
-            Self::NotMinimized => f.write_str("it didn't go back into the Dock"),
-            Self::FrameNotRestored => {
-                f.write_str("it went back into the Dock, but its old frame couldn't be restored")
-            }
-        }
-    }
 }
 
 pub(super) struct UndoOutcome {

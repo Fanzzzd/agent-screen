@@ -11,38 +11,31 @@ use crate::model::{Rect, WindowTarget};
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFRetained, CFString, CGPoint, CGSize};
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum MoveError {
+    #[error("no such window")]
     NoWindow,
+    #[error("the app rejected the change")]
     Rejected,
     /// macOS reports the screen as locked, so Accessibility refuses window
     /// queries and moves (#423).
+    #[error("the screen is locked; unlock the Mac and retry")]
     ScreenLocked,
     /// The screen is unlocked, yet macOS `notifyd` lock-shield flags are stuck
     /// non-zero (for example after a WindowServer restart while locked), so
     /// AppKit Accessibility refuses to vend or move windows until the Mac is
     /// locked and unlocked once (#423).
+    #[error(
+        "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility"
+    )]
     LockShieldStuck,
     /// The display ended or entered Takeover before the AX write ran.
+    #[error("the display ended")]
     Cancelled,
     /// Sent off the Agent Displays, the window is still on one. It stays
     /// claimed there.
+    #[error("the window is still on an Agent Display")]
     StillOnAgentDisplay,
-}
-
-impl std::fmt::Display for MoveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::NoWindow => "no such window",
-            Self::Rejected => "the app rejected the change",
-            Self::ScreenLocked => "the screen is locked; unlock the Mac and retry",
-            Self::LockShieldStuck => {
-                "macOS Accessibility is blocked by a stuck lock-screen shield while unlocked (often after a WindowServer restart); lock and unlock the Mac once (Control-Command-Q) to restore Accessibility"
-            }
-            Self::Cancelled => "the display ended",
-            Self::StillOnAgentDisplay => "the window is still on an Agent Display",
-        })
-    }
 }
 
 impl MoveError {
@@ -299,9 +292,11 @@ pub(crate) fn set_frame_asked_if(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ReparkMoveError {
+    #[error("repark frame write timed out")]
     TimedOut,
+    #[error("repark frame write failed")]
     Failed,
 }
 

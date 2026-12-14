@@ -27,6 +27,7 @@ jiff = { version = "1", default-features = false, features = ["std", "tz-system"
 parking_lot.workspace = true
 plist.workspace = true
 scopeguard = "1"
+thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 log.workspace = true
 regex.workspace = true
