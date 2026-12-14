@@ -17,7 +17,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Rect, capture, document_text, e2e_println, json, open_stage, out, probe,
+    Control, Rect, capture, card_rect, document_text, e2e_println, json, open_stage, out, probe,
     quit_discarding, quoted, root, run, running, sh_lenient, skip, sleep_ms, start_test_app,
     stop_test_app, tool, type_in_viewer, wait_for_unlocked,
 };
@@ -130,7 +130,8 @@ fn record(
     let viewer = control.call("debugViewer", json!({}))?;
     let frame: Rect = serde_json::from_value(viewer["frame"].clone())?;
     let image: Rect = serde_json::from_value(viewer["image"].clone())?;
-    let [fx, fy, fw, _] = frame;
+    // The Viewer's card, its window less the shadow's margin.
+    let [fx, fy, fw, _] = card_rect(frame);
     let [ix, iy, iw, ih] = image;
 
     // The user's notes float over the lower right of the agent's screen.

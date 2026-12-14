@@ -10,8 +10,8 @@
 use std::process::{Command, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, Rect, allow_on_your_screen, check, document_text, e2e_main, e2e_println, json,
-    open_stage, probe, quit_discarding, quoted, run, running, skip, sleep_ms, start_test_app,
+    Control, Rect, allow_on_your_screen, card_rect, check, document_text, e2e_main, e2e_println,
+    json, open_stage, probe, quit_discarding, quoted, run, running, skip, sleep_ms, start_test_app,
     stop_test_app, type_in_viewer, wait_for_unlocked, wait_gone,
 };
 use anyhow::{Context, Result};
@@ -163,7 +163,10 @@ fn check_viewer_on_stage(control: &Control) -> Result<Rect> {
         main.first().copied().unwrap_or(f64::NAN),
         main.get(1).copied().unwrap_or(f64::NAN),
     );
-    let on_main = fx < mw && fx + fw > 0.0 && fy < mh && fy + fh > 0.0;
+    // The card, not its window's clear margin, which may reach past the
+    // stage's edge.
+    let [cx, cy, cw, ch] = card_rect([fx, fy, fw, fh]);
+    let on_main = cx < mw && cx + cw > 0.0 && cy < mh && cy + ch > 0.0;
     check(
         "the Viewer opens on the stage, not the user's screen",
         !on_main,

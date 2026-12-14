@@ -25,6 +25,20 @@ pub fn card_margin() -> [f64; 4] {
     agent_screen_model::elevation::FLOATING.margin()
 }
 
+/// The card in a floating panel's window, as x, y, width and height from
+/// the window's: the window less `card_margin()`. `debugViewer`'s
+/// `frame` is the Viewer's whole window.
+#[must_use]
+pub fn card_rect([x, y, width, height]: Rect) -> Rect {
+    let [top, left, bottom, right] = card_margin();
+    [
+        x + left,
+        y + top,
+        width - left - right,
+        height - top - bottom,
+    ]
+}
+
 impl Frame {
     /// The card in this window: the window less `card_margin()`.
     #[must_use]
