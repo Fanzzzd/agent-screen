@@ -148,3 +148,40 @@ fn a_miss_leaves_a_newer_turn_of_the_window_alone() {
     assert!(!d.turns.forget_unseen(123, look));
     assert_eq!(in_line(&d), vec![9]);
 }
+
+#[test]
+fn a_placement_that_starts_before_anyone_waits_still_blocks_lookups() {
+    let mut d = sessions();
+    d.add(
+        10,
+        "d10".into(),
+        (800.0, 600.0),
+        Some(owner("holder", "Claude Code", "Watch WeCom", 1)),
+        (),
+    );
+    // No turn yet: the placement starts, then display 8 joins the line.
+    let moved = d.move_between(7, 10, wecom(), true).unwrap();
+    d.turn_join(123, 10, 30, "WeCom", 8, 100);
+    assert_eq!(
+        d.turns.look_start(123),
+        None,
+        "the window may be off screen"
+    );
+    d.placed(&moved);
+    assert!(d.turns.look_start(123).is_some());
+}
+
+#[test]
+fn a_placement_outlives_a_pruned_turn() {
+    let mut d = waiting();
+    let moved = d.move_between(7, 10, wecom(), true).unwrap();
+    // Display 8's place expires and the plain turn goes.
+    d.turns.leave_call(123, 8, 200);
+    d.turns.prune(200 + PLACE_MS + 1);
+    assert!(d.turns.slot(123).is_none());
+    // A new line starts while the placement still runs.
+    d.turn_join(123, 10, 30, "WeCom", 9, 300 + PLACE_MS);
+    assert_eq!(d.turns.look_start(123), None);
+    d.placed(&moved);
+    assert!(d.turns.look_start(123).is_some());
+}

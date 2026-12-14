@@ -133,9 +133,7 @@ impl<H> Displays<H> {
     /// The window `move_between` moved landed on `to`, or the placement
     /// ended without `undo_move`: window lookups may start again (#501).
     pub fn placed(&mut self, moved: &Moved) {
-        if let Some(token) = moved.placing {
-            self.turns.placed(moved.target.window_id, token);
-        }
+        self.turns.placed(moved.target.window_id, moved.placing);
     }
 
     /// Whether the user took window `window` back or made it, on `from`, `to`,

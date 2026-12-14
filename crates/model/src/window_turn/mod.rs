@@ -334,9 +334,6 @@ pub struct Slot {
     /// spans a move can miss a window that was off screen for it (#501,
     /// #502).
     moves: u64,
-    /// The token of the placement between one session's displays that
-    /// runs now (`Turns::placing_within`), until it lands or rolls back.
-    placing: Option<u64>,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
@@ -361,7 +358,6 @@ impl Slot {
             moving_short_visit: false,
             move_token: None,
             moves: 0,
-            placing: None,
             from_key: None,
         }
     }
@@ -375,7 +371,6 @@ impl Slot {
             && self.from_key.is_none()
             && self.waiters.is_empty()
             && !self.moving
-            && self.placing.is_none()
     }
 
     /// Remaining seconds until the holder's yield promise matures, if any (#412).

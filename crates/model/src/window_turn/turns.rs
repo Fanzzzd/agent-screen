@@ -22,6 +22,11 @@ pub struct Turns {
     /// (`front_queue::look_kept`) invalidate only when a Window Turn crossed
     /// that display while probing (#412).
     move_epochs: BTreeMap<DisplayId, u64>,
+    /// Windows a placement between one session's displays moves now, with
+    /// its token (`Turns::placing_within`), until it lands or rolls back.
+    /// Kept apart from the slots so a turn that starts or ends meanwhile
+    /// still sees the placement (#501).
+    placing: BTreeMap<WindowId, u64>,
 }
 
 /// What a window lookup saw of a window's turn when it started
@@ -587,30 +592,21 @@ impl Turns {
     }
 
     /// Like [`Self::moved_within`], for a placement that starts now: until
-    /// [`Self::placed`] with the token returned, no window lookup starts
-    /// (#501). `None` if `from` doesn't hold the window's turn.
-    pub fn placing_within(
-        &mut self,
-        window: WindowId,
-        from: DisplayId,
-        to: DisplayId,
-    ) -> Option<u64> {
+    /// [`Self::placed`] with the token returned, no window lookup for the
+    /// window starts (#501), whether or not it has a turn yet.
+    pub fn placing_within(&mut self, window: WindowId, from: DisplayId, to: DisplayId) -> u64 {
+        self.moved_within(window, from, to);
         self.next_move_token += 1;
         let token = self.next_move_token;
-        let slot = self.slots.get_mut(&window).filter(|s| s.holder == from)?;
-        slot.holder = to;
-        slot.moves += 1;
-        slot.placing = Some(token);
-        Some(token)
+        self.placing.insert(window, token);
+        token
     }
 
     /// The placement `token` landed or rolled back. A newer placement's
     /// mark stays.
     pub fn placed(&mut self, window: WindowId, token: u64) {
-        if let Some(slot) = self.slots.get_mut(&window)
-            && slot.placing == Some(token)
-        {
-            slot.placing = None;
+        if self.placing.get(&window) == Some(&token) {
+            self.placing.remove(&window);
         }
     }
 
@@ -618,13 +614,13 @@ impl Turns {
     /// ends for a miss to count. `None` while the window moves or is being
     /// placed, as it may be off screen (#501, #502), or when it has no turn.
     pub fn look_start(&self, window: WindowId) -> Option<Look> {
-        self.slots
-            .get(&window)
-            .filter(|s| !s.moving && s.placing.is_none())
-            .map(|s| Look {
-                slot_id: s.slot_id,
-                moves: s.moves,
-            })
+        if self.placing.contains_key(&window) {
+            return None;
+        }
+        self.slots.get(&window).filter(|s| !s.moving).map(|s| Look {
+            slot_id: s.slot_id,
+            moves: s.moves,
+        })
     }
 
     /// The lookup `look` didn't find `window`: it closed. Forget its turn
