@@ -586,9 +586,13 @@ async fn app_methods(
             Ok(json!({ "override": crate::mac::activity::overridden() }))
         }
         // The e2e instance only: Window Turn's idle line, shortened for a
-        // script, and every window's turn, visit and line (ADR 0030).
+        // script, failures for the mover's next moves (`failMoves`, 0 to
+        // 10), and every window's turn, visit and line (ADR 0030).
         "debugTurn" => {
             let idle = p.int("idleMs").map(cast::ms);
+            if let Some(n) = p.int("failMoves") {
+                crate::control::turn::fail_moves(u32::try_from(n.clamp(0, 10)).unwrap_or(0));
+            }
             Ok(core.update(cx, |c, _| {
                 if let Some(ms) = idle {
                     c.displays.turns.idle_ms = ms;

@@ -20,7 +20,8 @@ use std::time::Instant;
 mod delivery;
 
 pub(super) use delivery::{
-    HOLDER_ENDED, NOT_DUE, PROTECTED, ensure_mover, inputs_done, take_turn, user_move,
+    HOLDER_ENDED, NOT_DUE, PROTECTED, ensure_mover, fail_moves, inputs_done, pending,
+    take_failed_move, take_turn, user_move,
 };
 
 /// A call dropped before [`CallTurn::end`]: its display, window, kind and

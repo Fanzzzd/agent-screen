@@ -251,6 +251,7 @@ async fn via_window_turn(
             cx.notify();
             Ok(seq)
         })?;
+        let started = std::time::Instant::now();
         match crate::control::turn::take_turn(
             core,
             id,
@@ -292,6 +293,14 @@ async fn via_window_turn(
                         )));
                     }
                 };
+                // The card waits only what the call has left: the timeout
+                // does not start again, and past it the call answers as any
+                // timeout does (#509).
+                let Some(left) =
+                    window_turn::wait::left_secs(timeout, started.elapsed().as_secs_f64())
+                else {
+                    return Err(expired(core, id, initial, seq, &app, target.window_id, cx));
+                };
                 request_window(
                     core,
                     id,
@@ -300,7 +309,7 @@ async fn via_window_turn(
                     current,
                     Some(crate::autonomy::CardNote::Protected(app.clone())),
                     Some(seq),
-                    timeout,
+                    Some(left),
                     intent,
                     cx,
                 )
@@ -331,6 +340,36 @@ async fn via_window_turn(
         }
     };
     Ok((reply, false))
+}
+
+/// What a call answers whose time ran out before the Protected App card
+/// could open (#509): a display that ended or asked for another window
+/// meanwhile says that, in `wake`'s order as the turn loop's; otherwise
+/// `window_pending`.
+fn expired(
+    core: &Entity<Core>,
+    id: DisplayId,
+    initial: Option<(crate::model::DisplayKind, u64)>,
+    seq: u64,
+    app: &str,
+    w: u32,
+    cx: &mut AsyncApp,
+) -> ControlError {
+    use window_turn::wait::{Seen, Wake, wake};
+    let seen = core.read_with(cx, |c, _| Seen {
+        live: initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)),
+        superseded: !c.is_current_window_request(id, seq),
+        known: true,
+        due: true,
+        ..Seen::default()
+    });
+    match wake(seen) {
+        Wake::Ended => core.read_with(cx, |c, _| ended_during_lifetime_in(c, id, initial)),
+        Wake::Replaced => ControlError::failed(format!(
+            "your request for the {app} window was withdrawn: you asked for another window"
+        )),
+        _ => crate::control::turn::pending(core, app, w, id, true, cx),
+    }
 }
 
 async fn take_review_by_mode(

@@ -42,6 +42,7 @@ use std::fmt::Write as _;
 mod displays;
 mod entries;
 mod turns;
+pub mod wait;
 
 pub use turns::{Look, Saved, Turns, avail, avail_with_promise};
 

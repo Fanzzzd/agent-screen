@@ -173,6 +173,17 @@ impl<H> Displays<H> {
         }
     }
 
+    /// Display `id`'s waiting call for `window` has it: its turn says so,
+    /// and no move of it runs. A record alone proves nothing: a move puts
+    /// it on the display before the window lands, and a Take Back can drop
+    /// the turn mid-move. With no turn left the call answers that, and
+    /// its repeat finds the window wherever it is (#513).
+    pub fn turn_landed(&self, window: WindowId, id: DisplayId) -> bool {
+        self.turns
+            .slot(window)
+            .is_some_and(|s| s.holder == id && !s.moving)
+    }
+
     /// Rule 15: the windows display `id` has that go on by turn, not home
     /// or closed, when it ends: to the session it took them from, or to a
     /// session waiting. Dismissing it leaves them out, and so do the
