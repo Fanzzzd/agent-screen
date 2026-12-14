@@ -31,7 +31,14 @@ impl<H> Displays<H> {
             Some(s) => Some(s.holder),
             None => self.recorded_display_of(window),
         };
-        match holder {
+        // A window that left on its own is on the user's screen (ADR
+        // 0018): no display has it to say its turn.
+        let left = |d: DisplayId| {
+            self.get(d)
+                .and_then(|d| d.records.get(&window))
+                .is_some_and(|r| r.left)
+        };
+        match holder.filter(|&d| !left(d)) {
             Some(holder) if holder == id => Ok(()),
             Some(holder) => Err(NoSay::Elsewhere {
                 holder,

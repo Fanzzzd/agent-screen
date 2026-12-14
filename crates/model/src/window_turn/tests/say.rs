@@ -163,3 +163,17 @@ fn while_it_moves_nobody_but_the_session_it_is_away_from_has_a_say() {
     d.finish_transfer(&moved);
     assert_eq!(d.turn_say(9, 123), Ok(()));
 }
+
+#[test]
+fn a_window_that_left_for_the_users_screen_names_no_display() {
+    let mut d = with_second_display();
+    d.mark_left_on(7, 123, true);
+    assert_eq!(d.turn_say(8, 123), Err(NoSay::Nowhere));
+    assert_eq!(d.turn_say(7, 123), Err(NoSay::Nowhere));
+    // With a turn too: the display it left has nothing to say it on.
+    let mut d = visiting_the_second_display();
+    d.mark_left_on(10, 123, true);
+    assert_eq!(d.turn_say(8, 123), Err(NoSay::Nowhere));
+    let message = NoSay::Nowhere.message(123, 8);
+    assert!(!message.contains("display 10"), "{message}");
+}
