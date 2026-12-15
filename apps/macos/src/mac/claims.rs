@@ -10,7 +10,7 @@
 use agent_screen_model::claims::{
     AfterLeaving, Claims, MoveClaim, MoveFor, Publication, after_leaving, move_claim,
 };
-use agent_screen_model::stranding::{Held, Screen, Strandings, stranded};
+use agent_screen_model::stranding::{Held, Strandings, stranded};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
@@ -139,28 +139,6 @@ impl Drop for Moving {
     }
 }
 
-/// The active displays by their hardware role, and AeroSpace's closet as
-/// a region that is no user's screen (`DisplayRole::Closet`): a window on
-/// a user display that overlaps it keeps its claim, and nothing returns
-/// there.
-pub(crate) fn screens() -> Vec<Screen> {
-    let closets = super::cg::online()
-        .into_iter()
-        .filter(|&id| super::cg::is_closet(id));
-    super::cg::active_displays()
-        .into_iter()
-        .chain(closets)
-        .map(|id| {
-            let (vendor, model) = super::cg::vendor_model(id);
-            Screen {
-                id,
-                bounds: super::cg::display_bounds(id),
-                role: crate::model::DisplayRole::from_hardware(vendor, model, false),
-            }
-        })
-        .collect()
-}
-
 /// Release the claims of windows that sit on one of the user's displays
 /// while the Agent Display they are claimed for is still online, as after
 /// a window was given back while an Agent Display was the main display.
@@ -189,7 +167,7 @@ pub(crate) fn heal(held: &Held) {
         STRANDINGS.lock().reset();
         return;
     }
-    let screens = screens();
+    let screens = super::cg::screens();
     // The claims, with their generations and moves, before the frames.
     let before = CLAIMS.lock().desired().clone();
     let frames = super::cg::window_frames(&claimed);

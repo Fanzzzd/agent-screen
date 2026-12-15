@@ -96,22 +96,34 @@ pub fn stranded(
         .collect()
 }
 
-/// Where a window of the user's app that opened on an Agent Display goes
-/// back to, decided when it opens: the first of `home` (the user's screen
-/// its watch noted), `user_screen` (the display `cg::user_screen` picks
-/// now) and the other user displays in `screens` whose middle is on a user
-/// display and on no Agent Display or closet. None while there is none:
-/// after a reconfiguration `home` may be an Agent Display's place, and
-/// moving the window there would claim it.
-pub fn return_area(home: Rect, screens: &[Screen], user_screen: Option<Rect>) -> Option<Rect> {
-    let users = screens
-        .iter()
-        .filter(|s| s.role == DisplayRole::User)
-        .map(|s| s.bounds);
-    std::iter::once(home)
-        .chain(user_screen)
-        .chain(users)
-        .find(|area| users_only_at(area.mid(), screens))
+/// The user display a window going back to the user goes to, for every
+/// return: a give-back, an evacuated stray, a caught window of the user's
+/// app, a reopened window, a macOS prompt. The first of: the user display
+/// at `prefer` (where the window came from), the `main` display, then the
+/// other user displays, whose point (`prefer`, else the display's middle)
+/// is on a user display and on no Agent Display or closet. None while
+/// there is none, as with the lid closed and an Agent Display made main:
+/// the window waits where it is. A window sent onto an Agent Display that
+/// way would be claimed there.
+pub fn return_screen(prefer: Option<(f64, f64)>, main: u32, screens: &[Screen]) -> Option<Screen> {
+    let user = |s: &&Screen| s.role == DisplayRole::User;
+    let clear = |s: &&Screen| users_only_at(s.bounds.mid(), screens);
+    let at = prefer.and_then(|point| {
+        screens
+            .iter()
+            .filter(user)
+            .find(|s| s.bounds.contains(point))
+            .filter(|_| users_only_at(point, screens))
+    });
+    at.or_else(|| {
+        screens
+            .iter()
+            .filter(user)
+            .filter(clear)
+            .find(|s| s.id == main)
+    })
+    .or_else(|| screens.iter().filter(user).find(clear))
+    .copied()
 }
 
 /// Whether `point` is on a display of the user's and on no Agent Display

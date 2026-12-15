@@ -309,11 +309,11 @@ pub(crate) fn return_reopened_if(
             return confirmed_on_user_display(target) && still_ours();
         }
         // Never onto an Agent Display macOS made main, and never claimed.
-        let Some(screen) = cg::user_screen() else {
+        let Some(screen) = cg::return_screen(None) else {
             return false;
         };
         let _returning = crate::mac::claims::returning();
-        if let Err(error) = ax::move_into_if(target, cg::display_bounds(screen), &still_ours) {
+        if let Err(error) = ax::move_into_if(target, screen.bounds, &still_ours) {
             tracing::debug!("return reopened: move to the user's screen: {error:?}");
         }
         !physically_on_display(from_display, target)

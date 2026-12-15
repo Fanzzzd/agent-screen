@@ -369,15 +369,12 @@ impl Shell {
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
         let main_name = main_screen_name();
         // The app's new windows go to the screen this window came from.
-        let screen = home
-            .as_ref()
-            .and_then(|h| {
-                crate::mac::cg::active_displays()
-                    .into_iter()
-                    .map(crate::mac::cg::display_bounds)
-                    .find(|b| b.contains(h.frame.mid()))
-            })
-            .unwrap_or_else(|| crate::mac::cg::display_bounds(crate::mac::cg::main_display()));
+        // The catch picks again when a window opens (`cg::return_screen`).
+        let screen = crate::mac::cg::return_screen(home.as_ref().map(|h| h.frame.mid()))
+            .map_or_else(
+                || crate::mac::cg::display_bounds(crate::mac::cg::main_display()),
+                |s| s.bounds,
+            );
         cx.spawn(async move |this, cx| {
             // After the agent's input already queued for the display.
             forwarder.forget_target(target).await;

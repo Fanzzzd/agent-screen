@@ -198,7 +198,7 @@ pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome
 
 /// A window returns to where it came from when we know that, otherwise to
 /// the main display, or another of the user's displays while an Agent
-/// Display is main (`cg::user_screen`). True once it is off every Agent
+/// Display is main (`cg::return_screen`). True once it is off every Agent
 /// Display; a window that isn't stays claimed where it is. Blocking.
 pub(crate) fn give_back(
     target: WindowTarget,
@@ -306,10 +306,8 @@ pub(crate) fn give_back(
         }
         // Its screen may have gone since, as when a monitor is unplugged,
         // and an Agent Display may sit where it was, as when the lid closed.
-        let screen_there = cg::active_displays()
-            .into_iter()
-            .filter(|&d| !cg::is_agent_screen(d))
-            .any(|d| cg::display_bounds(d).contains(home.frame.mid()));
+        let mid = home.frame.mid();
+        let screen_there = cg::return_screen(Some(mid)).is_some_and(|s| s.bounds.contains(mid));
         // One an agent recovered from another macOS Space, and not
         // AeroSpace's to file, goes back to that Space with its frame
         // (#413), while it is still one of the user's desktops.
@@ -334,12 +332,12 @@ pub(crate) fn give_back(
 }
 
 /// A window with no home left to go to: to the user's screen
-/// (`cg::user_screen`), and released once it is off every Agent Display.
+/// (`cg::return_screen`), and released once it is off every Agent Display.
 /// While no display of the user's is active it stays where it is. Blocking.
 fn to_user_screen(target: WindowTarget, main_name: Option<&str>) -> bool {
     let window = target.window_id;
     let main = cg::main_display();
-    let Some(screen) = cg::user_screen() else {
+    let Some(screen) = cg::return_screen(None).map(|s| s.id) else {
         tracing::info!(
             "window {window} not returned yet: no display of the user's is active, and main display {main} is an Agent Display"
         );

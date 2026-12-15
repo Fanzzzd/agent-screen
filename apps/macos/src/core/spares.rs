@@ -579,7 +579,7 @@ pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
     let stage = crate::mac::cg::user_stage().is_some();
     #[cfg(not(debug_assertions))]
     let stage = false;
-    if !stage && crate::mac::cg::user_screen().is_none() {
+    if !stage && crate::mac::cg::return_screen(None).is_none() {
         return;
     }
     let now = Instant::now();

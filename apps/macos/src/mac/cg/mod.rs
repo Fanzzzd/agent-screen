@@ -318,22 +318,32 @@ pub(crate) fn main_display() -> DisplayId {
     CGMainDisplayID()
 }
 
-/// The display a window going back to the user goes to without a home:
-/// the main display while it is the user's, else another active display of
-/// the user's. None while only Agent Displays are active, as with the lid
-/// closed and an Agent Display made main (`give_back_display`).
-pub(crate) fn user_screen() -> Option<DisplayId> {
-    let active: Vec<_> = active_displays()
+/// The active displays by their hardware role, and AeroSpace's closet as
+/// a region that is no user's screen (`DisplayRole::Closet`). Blocking.
+pub(crate) fn screens() -> Vec<agent_screen_model::stranding::Screen> {
+    let closets = online().into_iter().filter(|&id| is_closet(id));
+    active_displays()
         .into_iter()
-        .map(|d| {
-            let (vendor, model) = vendor_model(d);
-            (
-                d,
-                crate::model::DisplayRole::from_hardware(vendor, model, false),
-            )
+        .chain(closets)
+        .map(|id| {
+            let (vendor, model) = vendor_model(id);
+            agent_screen_model::stranding::Screen {
+                id,
+                bounds: display_bounds(id),
+                role: crate::model::DisplayRole::from_hardware(vendor, model, false),
+            }
         })
-        .collect();
-    agent_screen_model::claims::give_back_display(main_display(), &active)
+        .collect()
+}
+
+/// The user display a window going back to the user goes to, the one at
+/// `prefer` first (`stranding::return_screen`). Every return asks here.
+/// None while no user display is clear, as with the lid closed and an
+/// Agent Display made main. Blocking.
+pub(crate) fn return_screen(
+    prefer: Option<(f64, f64)>,
+) -> Option<agent_screen_model::stranding::Screen> {
+    agent_screen_model::stranding::return_screen(prefer, main_display(), &screens())
 }
 
 /// Whether one of the user's own displays is awake. While all of them

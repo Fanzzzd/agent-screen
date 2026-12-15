@@ -7,7 +7,7 @@
 //! where its app put it once it has taken it back before, so a window
 //! released while still on an Agent Display can stay there, out of sight.
 
-use crate::model::{DisplayRole, Rect};
+use crate::model::Rect;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -233,21 +233,6 @@ pub fn move_claim(purpose: MoveFor, onto_claimed: bool) -> MoveClaim {
     }
 }
 
-/// The display a window going back to the user goes to when it has no
-/// home to go to: the main display while it is one of the user's, else the
-/// first of the user's `active` displays. None while no user display is
-/// active, as with the lid closed: macOS made an Agent Display the main
-/// display, and the window waits where it is until a user display is back.
-pub fn give_back_display(main: u32, active: &[(u32, DisplayRole)]) -> Option<u32> {
-    let user = |&&(_, role): &&(u32, DisplayRole)| role == DisplayRole::User;
-    active
-        .iter()
-        .filter(user)
-        .find(|&&(display, _)| display == main)
-        .or_else(|| active.iter().find(user))
-        .map(|&(display, _)| display)
-}
-
 /// Desired claims survive a failed publication. Only `published` describes
 /// the last successful file, so even an idempotent later operation retries
 /// while desired state and that snapshot differ.
@@ -344,23 +329,6 @@ mod tests {
         assert_eq!(move_claim(MoveFor::User, false), MoveClaim::Leave);
         // Main was spare 736: giving a user window back there claimed it.
         assert_eq!(move_claim(MoveFor::User, true), MoveClaim::Refuse);
-    }
-
-    #[test]
-    fn a_give_back_skips_an_agent_display_that_became_main() {
-        use DisplayRole::{Agent, User};
-        // The built-in is main.
-        assert_eq!(give_back_display(1, &[(1, User), (736, Agent)]), Some(1));
-        // The lid closed: spare 736 is main and no user display is active.
-        assert_eq!(give_back_display(736, &[(736, Agent), (737, Agent)]), None);
-        assert_eq!(give_back_display(736, &[]), None);
-        // An external monitor stayed: it takes the window, not main.
-        assert_eq!(
-            give_back_display(736, &[(736, Agent), (2, User), (3, User)]),
-            Some(2)
-        );
-        // A user display that is main wins over an earlier one in the list.
-        assert_eq!(give_back_display(3, &[(2, User), (3, User)]), Some(3));
     }
 
     #[test]

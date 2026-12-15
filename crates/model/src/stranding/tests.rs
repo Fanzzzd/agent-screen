@@ -362,34 +362,6 @@ fn a_claim_published_before_a_delayed_write_keeps_it_past_the_grace() {
 }
 
 #[test]
-fn a_returning_window_goes_to_a_user_display_that_is_still_one() {
-    let built_in = rect(0.0, 0.0, 1512.0, 982.0);
-    let external = rect(1512.0, 0.0, 1920.0, 1080.0);
-    let users = [screen(1, built_in, User), screen(2, external, User)];
-    assert_eq!(
-        return_area(built_in, &users, Some(external)),
-        Some(built_in)
-    );
-    // The lid closed: a spare moved to 0,0 where the built-in was.
-    let spare_at_origin = [
-        screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent),
-        screen(2, external, User),
-    ];
-    assert_eq!(
-        return_area(built_in, &spare_at_origin, Some(external)),
-        Some(external)
-    );
-    // Only Agent Displays: the window stays where it opened.
-    let only_spares = [screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent)];
-    assert_eq!(return_area(built_in, &only_spares, None), None);
-    // The noted screen is gone altogether.
-    assert_eq!(
-        return_area(built_in, &[screen(2, external, User)], Some(external)),
-        Some(external)
-    );
-}
-
-#[test]
 fn held_reads_records_and_the_transit_display_from_real_displays() {
     use crate::model::{Origin, WindowTarget};
     use crate::transit::InTransit;
@@ -442,39 +414,80 @@ fn held_reads_records_and_the_transit_display_from_real_displays() {
     assert!(due.contains(&153_103));
 }
 
-#[test]
-fn the_closet_is_never_where_a_window_returns() {
-    let external = rect(1512.0, 0.0, 1920.0, 1080.0);
-    let home = rect(0.0, 0.0, 1512.0, 982.0);
-    let screens = [
-        screen(1, home, User),
-        screen(3, rect(0.0, 0.0, 800.0, 600.0), Closet),
-        screen(2, external, User),
-    ];
-    // The closet overlaps the noted screen's middle: back to the user's
-    // screen instead.
-    assert_eq!(return_area(home, &screens, Some(external)), Some(external));
+fn returns_to(prefer: Option<(f64, f64)>, main: u32, screens: &[Screen]) -> Option<u32> {
+    return_screen(prefer, main, screens).map(|s| s.id)
 }
 
 #[test]
-fn a_fallback_on_the_closet_is_passed_over() {
+fn a_give_back_skips_an_agent_display_that_became_main() {
     let built_in = rect(0.0, 0.0, 1512.0, 982.0);
     let external = rect(1512.0, 0.0, 1920.0, 1080.0);
+    let spare = rect(5000.0, 0.0, 1280.0, 800.0);
+    // The built-in is main.
+    let both = [screen(1, built_in, User), screen(736, spare, Agent)];
+    assert_eq!(returns_to(None, 1, &both), Some(1));
+    // The lid closed: spare 736 is main and no user display is active.
+    let spares = [screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent)];
+    assert_eq!(returns_to(None, 736, &spares), None);
+    assert_eq!(returns_to(None, 736, &[]), None);
+    // An external monitor stayed: it takes the window.
+    let with_external = [
+        screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent),
+        screen(2, external, User),
+    ];
+    assert_eq!(returns_to(None, 736, &with_external), Some(2));
+    // A user display that is main wins over an earlier one in the list.
+    let users = [screen(2, external, User), screen(1, built_in, User)];
+    assert_eq!(returns_to(None, 1, &users), Some(1));
+}
+
+#[test]
+fn an_agent_display_main_and_a_closet_on_the_first_user_display() {
+    let first = rect(0.0, 0.0, 1512.0, 982.0);
+    let second = rect(1512.0, 0.0, 1920.0, 1080.0);
+    let main_spare = screen(736, rect(-1280.0, 0.0, 1280.0, 800.0), Agent);
+    let closet = screen(3, rect(500.0, 300.0, 800.0, 600.0), Closet);
     let screens = [
+        main_spare,
+        screen(1, first, User),
+        closet,
+        screen(2, second, User),
+    ];
+    // The first user display's middle is on the closet: the second takes it.
+    assert_eq!(returns_to(None, 736, &screens), Some(2));
+    // None clear: the window stays.
+    let none_clear = [main_spare, screen(1, first, User), closet];
+    assert_eq!(returns_to(None, 736, &none_clear), None);
+}
+
+#[test]
+fn a_return_goes_where_the_window_came_from_while_that_is_clear() {
+    let built_in = rect(0.0, 0.0, 1512.0, 982.0);
+    let external = rect(1512.0, 0.0, 1920.0, 1080.0);
+    let came_from = (2000.0, 500.0);
+    let users = [screen(1, built_in, User), screen(2, external, User)];
+    assert_eq!(returns_to(Some(came_from), 1, &users), Some(2));
+    // A spare sits where the built-in was: its point is no user's place.
+    let spare_at_origin = [
+        screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent),
+        screen(2, external, User),
+    ];
+    assert_eq!(
+        returns_to(Some((100.0, 100.0)), 736, &spare_at_origin),
+        Some(2)
+    );
+    // The closet overlaps the point: the main display takes it.
+    let closet = [
+        screen(1, built_in, User),
+        screen(3, rect(1800.0, 300.0, 800.0, 600.0), Closet),
+        screen(2, external, User),
+    ];
+    assert_eq!(returns_to(Some(came_from), 1, &closet), Some(1));
+    // The built-in is main but the closet covers its middle: the external.
+    let covered = [
         screen(1, built_in, User),
         screen(3, rect(0.0, 0.0, 800.0, 600.0), Closet),
         screen(2, external, User),
     ];
-    // The built-in is main, so `cg::user_screen` picks it, and the closet
-    // overlaps its middle: the external display takes the window.
-    assert_eq!(
-        return_area(built_in, &screens, Some(built_in)),
-        Some(external)
-    );
-    // With no user display clear of the closet, the window stays.
-    let only = [
-        screen(1, built_in, User),
-        screen(3, rect(0.0, 0.0, 800.0, 600.0), Closet),
-    ];
-    assert_eq!(return_area(built_in, &only, Some(built_in)), None);
+    assert_eq!(returns_to(Some((100.0, 100.0)), 1, &covered), Some(2));
 }
