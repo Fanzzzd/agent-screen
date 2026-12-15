@@ -69,9 +69,11 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         shown.is_some(),
         json!(shown).to_string(),
     );
-    if let Some(w) = card_window_of(pid, 320.0) {
-        check_card_drawn("a Help Request", "helpcard-window", &w);
-    }
+    check_card_drawn(
+        "a Help Request",
+        "helpcard-window",
+        card_window_of(pid, 320.0).as_ref(),
+    );
     if let Some(s) = shown {
         let file = capture("helpcard", [s.x, s.y, s.width, s.height])?;
         e2e_println!("     card: {}", file.display());
@@ -108,9 +110,11 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
     let viewer_window = windows_of(pid)
         .into_iter()
         .find(|w| w.card().width > 400.0 && w.layer > 0);
-    if let Some(w) = &viewer_window {
-        check_card_drawn("the Viewer", "helpcard-viewer-window", w);
-    }
+    check_card_drawn(
+        "the Viewer",
+        "helpcard-viewer-window",
+        viewer_window.as_ref(),
+    );
     if let Some(v) = viewer_window.as_ref().map(Frame::card) {
         let file = capture("viewer-header", [v.x, v.y, v.width, 60.0])?;
         e2e_println!("     header: {}", file.display());
@@ -178,13 +182,11 @@ fn window_request(control: &Control, pid: u32, display_id: u64) -> Result<()> {
             shown.is_some(),
             json!(shown).to_string(),
         );
-        if let Some(w) = &window {
-            check_card_drawn(
-                &format!("a Window Request for {app}"),
-                &format!("windowrequest-{lang}-{name}-window"),
-                w,
-            );
-        }
+        check_card_drawn(
+            &format!("a Window Request for {app}"),
+            &format!("windowrequest-{lang}-{name}-window"),
+            window.as_ref(),
+        );
         if let Some(s) = shown {
             let file = capture(
                 &format!("windowrequest-{lang}-{name}"),

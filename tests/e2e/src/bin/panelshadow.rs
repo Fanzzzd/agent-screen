@@ -98,11 +98,12 @@ fn test() -> Result<()> {
                     && (w.height - f[3]).abs() < 1.0
             }) || (window.is_none() && !before.contains(&w.id) && w.layer > 0)
         });
-        // The Input Bar draws nothing without a display to name; `glow`
-        // captures it on one.
+        // The Input Bar draws nothing without a display to name, so it is
+        // neither captured nor checked for drawing here; `glow` captures
+        // it on one.
         let shown = shown.filter(|_| name != "bar");
-        if let Some(w) = &shown {
-            check_card_drawn(name, &format!("panelshadow-{name}-drawn"), w);
+        if name != "bar" {
+            check_card_drawn(name, &format!("panelshadow-{name}-drawn"), shown.as_ref());
         }
         match shown {
             Some(w) => e2e_println!(
