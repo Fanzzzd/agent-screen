@@ -4,7 +4,7 @@ use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::direct_input::{EndpointPids, TargetExpectation, verify_execution};
 use agent_screen_model::real_click;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[expect(
     clippy::too_many_arguments,
@@ -38,6 +38,8 @@ pub(super) fn execute_direct_element(
                 .err()
             })
             && !real_input::touched()
+            && ok.load(Ordering::SeqCst)
+            && crate::autonomy::user_displays()
     };
     match action {
         "scroll_into_view" => settled(

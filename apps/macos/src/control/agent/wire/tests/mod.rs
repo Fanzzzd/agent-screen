@@ -758,4 +758,18 @@ fn drag_params_rejects_unknown_button_and_parses_explicit_button() {
             "invalid"
         );
     }
+
+    let non_string_click = json!({"button": 123});
+    assert_eq!(
+        click_params(&Args(non_string_click.as_object().unwrap()))
+            .unwrap_err()
+            .code,
+        "invalid"
+    );
+    assert_eq!(
+        phone_click_params(&Args(non_string_click.as_object().unwrap()))
+            .unwrap_err()
+            .code,
+        "invalid"
+    );
 }
