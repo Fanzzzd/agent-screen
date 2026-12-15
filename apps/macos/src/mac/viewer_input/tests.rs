@@ -1,4 +1,4 @@
-use super::events::remote_point;
+use super::events::{press_point, remote_point};
 use super::ime_bridge::caret_on_image;
 use super::release::{
     DroppedKey, ReleasePlan, apply_layout_plan, apply_show_plan, cancel,
@@ -77,13 +77,19 @@ mod click_diagnostics_tests {
     fn rejected_mapping_keeps_the_click_id_without_a_bounds_query() {
         let click = Click::when(true);
         let point = (0.0, 600.0);
+        let picture = Picture {
+            window: 7,
+            display: 66,
+            height: 530.,
+            content: CONTENT,
+            bounds: Rect::new(10., 20., 1280., 900.),
+        };
         let rows = diagnostics::tests::capture(|| {
             diagnostics::within(click, Phase::Down, || {
                 assert!(
-                    remote_point(
+                    press_point(
+                        picture,
                         point,
-                        530.0,
-                        CONTENT,
                         false,
                         || panic!("rejected point queried CG bounds"),
                         |b, g| metadata(point, b, g)
@@ -93,10 +99,9 @@ mod click_diagnostics_tests {
             });
             diagnostics::within(click, Phase::Up, || {
                 assert!(
-                    remote_point(
+                    press_point(
+                        picture,
                         point,
-                        530.0,
-                        CONTENT,
                         true,
                         || Rect::new(4288.0, -2340.0, 1280.0, 900.0),
                         |b, g| metadata(point, b, g)

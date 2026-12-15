@@ -5,12 +5,13 @@ use super::mouse::PointerSource;
 use super::probe::{Probe, inspect_loop};
 use super::routing::hits;
 use super::worker::Worker;
+use crate::mac::cg;
 use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::mac::viewer_input::GESTURE;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
-use agent_screen_model::viewer_gesture::Post;
+use agent_screen_model::viewer_gesture::{Post, global};
 use agent_screen_model::viewer_keys::Secrecy;
 use agent_screen_model::viewer_press::Phase as Step;
 use futures::channel::oneshot;
@@ -123,6 +124,56 @@ pub(super) fn keys_target_now(focused: Option<WindowTarget>, within: Rect) -> Op
         })
 }
 
+impl Worker {
+    /// Cancellation still owes a posted up and the delayed escape watch.
+    /// Only a stationary title-bar grab would invent a new click.
+    fn finish_viewer_press(
+        &mut self,
+        post: Post,
+        at: (f64, f64),
+        button: Button,
+        clicks: i64,
+        flags: CGEventFlags,
+        cancelled: bool,
+    ) {
+        self.drag_guard = None;
+        let grab = self.grab.take();
+        let press = self.pressed.take();
+        match grab {
+            Some(grab) if post.moved => {
+                if std::mem::take(&mut self.grab_watch) {
+                    grab.restore_to(at);
+                    keep_on_display(grab, at, true);
+                } else {
+                    grab.drag_to(at);
+                }
+            }
+            Some(_) if cancelled => {}
+            Some(grab) => {
+                // A stationary title-bar press becomes a click on release.
+                self.mouse_down(
+                    grab.from(),
+                    button,
+                    clicks,
+                    flags,
+                    PointerSource::Release(post.token),
+                );
+                if self.posted_for(post.token) {
+                    self.mouse_up(grab.from(), button, clicks, flags);
+                }
+            }
+            None => {
+                if self.posted_for(post.token) {
+                    self.mouse_up(at, button, clicks, flags);
+                }
+                if let Some(press) = press {
+                    keep_on_display(press, at, post.moved);
+                }
+            }
+        }
+    }
+}
+
 impl Forwarder {
     /// Whether the user is in control and the agent's input stops.
     pub(crate) fn agent_stopped(&self) -> bool {
@@ -198,10 +249,17 @@ impl Forwarder {
         flags: CGEventFlags,
         trace: Option<Click>,
     ) {
-        if post.phase == Step::Down {
-            self.probe.0.lock().press(post.at);
+        if post.phase == Step::Down
+            && let Some(at) = global(post.at, cg::display_bounds(post.display))
+        {
+            self.probe.0.lock().press(at);
         }
         self.send(move |w| {
+            let locate = |point| global(point, cg::display_bounds(post.display));
+            let point = locate(post.at);
+            if point.is_none() && post.phase != Step::Up {
+                return;
+            }
             let cancelled = {
                 let mut g = GESTURE.lock();
                 let cancelled = !g.live(post.token);
@@ -215,7 +273,16 @@ impl Forwarder {
                 1 => Button::Right,
                 _ => Button::Middle,
             };
-            let at = post.at;
+            // An offline display has no origin. Only finish an existing
+            // delivery, at its last known point, never at the main origin.
+            let Some(at) = point
+                .or_else(|| w.posted.as_ref().map(|p| p.at))
+                .or_else(|| w.grab.as_ref().map(crate::mac::windows::Grab::from))
+            else {
+                w.drag_guard = None;
+                w.pressed = None;
+                return;
+            };
             let source = PointerSource::Press(post.token);
             match post.phase {
                 Step::Down => diagnostics::within(trace, Phase::Down, || {
@@ -248,14 +315,24 @@ impl Forwarder {
                     {
                         w.drag_guard = Some(ViewerDragGuard::new(press.target.window_id));
                     }
-                    w.mouse_dragged_while(at, button, flags, || source.allowed());
+                    w.drag_steps(
+                        post.from,
+                        post.at,
+                        button,
+                        flags,
+                        || source.allowed(),
+                        locate,
+                    );
                     if post.moved
                         && let Some(press) = w.pressed
                         && w.last_escape_check
                             .is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
                     {
                         w.last_escape_check = Some(Instant::now());
-                        if press.left_display() && source.allowed() {
+                        if press.left_display()
+                            && source.allowed()
+                            && let Some(at) = locate(post.at)
+                        {
                             w.mouse_up(at, button, 1, flags);
                             press.restore_to(at);
                             w.pressed = None;
@@ -265,46 +342,14 @@ impl Forwarder {
                     }
                 }
                 Step::Up => diagnostics::within(trace, Phase::Up, || {
-                    w.drag_guard = None;
-                    let grab = w.grab.take();
-                    let press = w.pressed.take();
-                    if cancelled {
-                        if w.posted_for(post.token) {
-                            w.mouse_up(at, button, clicks, flags);
-                        }
-                        return;
-                    }
-                    match grab {
-                        Some(grab) if post.moved => {
-                            if std::mem::take(&mut w.grab_watch) {
-                                grab.restore_to(at);
-                                keep_on_display(grab, at, true);
-                            } else {
-                                grab.drag_to(at);
-                            }
-                        }
-                        Some(grab) => {
-                            // A stationary title-bar press becomes a click on release.
-                            w.mouse_down(
-                                grab.from(),
-                                button,
-                                clicks,
-                                flags,
-                                PointerSource::Release(post.token),
-                            );
-                            if w.posted_for(post.token) {
-                                w.mouse_up(grab.from(), button, clicks, flags);
-                            }
-                        }
-                        None => {
-                            if w.posted_for(post.token) {
-                                w.mouse_up(at, button, clicks, flags);
-                            }
-                            if let Some(press) = press {
-                                keep_on_display(press, at, post.moved);
-                            }
-                        }
-                    }
+                    w.finish_viewer_press(
+                        post,
+                        at,
+                        button,
+                        clicks,
+                        flags,
+                        cancelled || point.is_none(),
+                    );
                 }),
             }
         });

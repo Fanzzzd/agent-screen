@@ -12,7 +12,7 @@ use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::mac::input::Forwarder;
 use crate::mac::native::Native;
 use crate::mac::{cg, click_diagnostics as diagnostics, menubar_height, native};
-use agent_screen_model::viewer_gesture::{Admission, Post};
+use agent_screen_model::viewer_gesture::{Admission, Picture, global};
 use agent_screen_model::viewer_keys;
 use agent_screen_model::viewer_keys::{Route, Secrecy, Source};
 use objc2::MainThreadMarker;
@@ -155,7 +155,10 @@ pub(super) fn handle_admitted(
 
 fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>) -> bool {
     let receipt = taken.or_else(|| admission(event, mtm));
-    let target = receipt.and_then(|a| a.picture.map(local(event), false));
+    let target = receipt.and_then(|a| {
+        let at = a.picture.map_local(local(event), false)?;
+        global(at, cg::display_bounds(a.picture.display))
+    });
     if receipt.is_some()
         && objc2_app_kit::NSApplication::sharedApplication(mtm)
             .modalWindow()
@@ -383,7 +386,7 @@ fn mouse_down(
         return false;
     }
     let click = Click::begin();
-    let Some(at) = a.picture.map(local(event), false) else {
+    let Some((at, bounds)) = trace_mapping(click, Phase::Down, a, event, view, s) else {
         return false;
     };
     if s.gesture.lock().held().is_some() {
@@ -406,7 +409,7 @@ fn mouse_down(
     }
     // The menu bar strip: only a click that opens a menu takes
     // the display over, which the shell decides.
-    if a.button == 0 && at.1 - a.picture.bounds.y < menubar_height(display) {
+    if a.button == 0 && at.1 - bounds.y < menubar_height(display) {
         native::send(Native::MenuBarClick {
             display,
             x: event.locationInWindow().x,
@@ -420,13 +423,12 @@ fn mouse_down(
         s.front_after_release = None;
         return true;
     };
-    trace_mapping(click, Phase::Down, a, post, event, view, s);
     // A click commits a composition, where the keys went, before
     // the focus moves.
     if MARKED.with(|m| m.borrow().is_some())
         && let Some(text) = take_for_commit()
     {
-        forwarder.text(text, a.picture.bounds);
+        forwarder.text(text, bounds);
     }
     // The user's first input takes the display over from its agent.
     touched(s);
@@ -438,36 +440,56 @@ fn mouse_down(
     true
 }
 
+/// Emit rejected downs too. Off-picture points need no display query.
+pub(super) fn press_point(
+    picture: Picture,
+    point: (f64, f64),
+    clamp: bool,
+    live: impl FnOnce() -> crate::model::Rect,
+    metadata: impl FnOnce(Option<crate::model::Rect>, Option<(f64, f64)>) -> ClickEvent,
+) -> Option<((f64, f64), crate::model::Rect)> {
+    let local = picture.map_local(point, clamp);
+    let bounds = local.map(|_| live());
+    let mapped = local.zip(bounds).and_then(|(at, area)| global(at, area));
+    diagnostics::emit(|| metadata(bounds, mapped));
+    mapped.zip(bounds)
+}
+
 fn trace_mapping(
     click: Option<Click>,
     phase: Phase,
     receipt: Admission,
-    post: Post,
     event: &NSEvent,
     view: &Viewer,
     s: &State,
-) {
+) -> Option<((f64, f64), crate::model::Rect)> {
     diagnostics::within(click, phase, || {
-        diagnostics::emit(|| {
-            let frame = view.window.frame();
-            let (x, y) = local(event);
-            ClickEvent::Mapping {
-                display: receipt.picture.display,
-                window_frame: [
-                    frame.origin.x,
-                    frame.origin.y,
-                    frame.size.width,
-                    frame.size.height,
-                ],
-                frame_pixels: s.frame_pixels,
-                content: receipt.picture.content,
-                view_height: receipt.picture.height,
-                point: [x, y],
-                display_bounds: Some(receipt.picture.bounds),
-                global: Some(post.at),
-            }
-        });
-    });
+        press_point(
+            receipt.picture,
+            local(event),
+            matches!(phase, Phase::Up),
+            || cg::display_bounds(receipt.picture.display),
+            |bounds, mapped| {
+                let frame = view.window.frame();
+                let (x, y) = local(event);
+                ClickEvent::Mapping {
+                    display: receipt.picture.display,
+                    window_frame: [
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.size.width,
+                        frame.size.height,
+                    ],
+                    frame_pixels: s.frame_pixels,
+                    content: receipt.picture.content,
+                    view_height: receipt.picture.height,
+                    point: [x, y],
+                    display_bounds: bounds,
+                    global: mapped,
+                }
+            },
+        )
+    })
 }
 
 fn motion(s: &mut State, event: &NSEvent, view: &Viewer, a: Admission, up: bool) -> bool {
@@ -480,7 +502,7 @@ fn motion(s: &mut State, event: &NSEvent, view: &Viewer, a: Admission, up: bool)
         return true;
     }
     let click = s.click.take();
-    trace_mapping(click, Phase::Up, a, post, event, view, s);
+    trace_mapping(click, Phase::Up, a, event, view, s);
     view.forwarder
         .viewer_post(post, event.clickCount() as i64, flags(event), click);
     if let Some(after) = s.front_after_release.take() {

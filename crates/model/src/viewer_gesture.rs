@@ -4,6 +4,7 @@
 //! queued when the worker starts its down.
 use crate::model::Rect;
 use crate::viewer_press::{MenuPress, MenuTake, Phase, map_viewer_point, normalize_viewer_point};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 type Point = (f64, f64);
@@ -18,12 +19,17 @@ pub struct Picture {
 }
 
 impl Picture {
-    pub fn map(self, local: Point, clamp: bool) -> Option<Point> {
+    pub fn map_local(self, local: Point, clamp: bool) -> Option<Point> {
         map_viewer_point(
             normalize_viewer_point(local, self.height, self.content, clamp)?,
-            self.bounds,
+            Rect::new(0., 0., self.bounds.width, self.bounds.height),
         )
     }
+}
+
+/// Freeze the picture's scale, but follow its display when it moves (ADR 0018).
+pub fn global(local: Point, bounds: Rect) -> Option<Point> {
+    (bounds.width >= 1. && bounds.height >= 1.).then_some((bounds.x + local.0, bounds.y + local.1))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +60,9 @@ impl Admission {
 pub struct Post {
     pub token: Token,
     pub button: i64,
+    pub display: u32,
+    /// Display-local points, including the start of an eased drag.
+    pub from: Point,
     pub at: Point,
     pub phase: Phase,
     pub moved: bool,
@@ -69,7 +78,6 @@ pub enum Cancel {
 
 struct Press {
     admission: Admission,
-    down: Point,
     last: Post,
 }
 
@@ -88,6 +96,8 @@ pub struct ViewerGesture {
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
     captured: [Option<Admission>; 3],
+    // Receipts whose up was lost, until the main queue reaches recovery.
+    interrupted: VecDeque<[Option<Token>; 3]>,
     press: Option<Press>,
     menu: MenuPress,
     jobs: Vec<Delivery>,
@@ -114,6 +124,7 @@ impl ViewerGesture {
     pub fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.captured.fill(None);
+        self.interrupted.clear();
         self.menu.lost_release(None);
         for job in &mut self.jobs {
             job.cancelled = true;
@@ -124,7 +135,21 @@ impl ViewerGesture {
         if self.captured.iter().all(Option::is_none) {
             return None;
         }
-        self.invalidate();
+        // Unlike handback, losing the tap says nothing about completed
+        // clicks still waiting on the main queue or the display worker.
+        let lost = core::mem::take(&mut self.captured);
+        for receipt in lost.iter().flatten() {
+            if self
+                .press
+                .as_ref()
+                .is_some_and(|p| p.last.token == receipt.token)
+                && let Some(job) = self.jobs.iter_mut().find(|j| j.token == receipt.token)
+            {
+                job.cancelled = true;
+            }
+            self.menu.lost_release(Some(receipt.button));
+        }
+        self.interrupted.push_back(lost.map(|a| a.map(|r| r.token)));
         Some(self.epoch)
     }
 
@@ -175,6 +200,10 @@ impl ViewerGesture {
 
     pub fn current(&self, token: Token) -> bool {
         self.epoch == token.epoch
+            && !self
+                .interrupted
+                .iter()
+                .any(|batch| batch.contains(&Some(token)))
     }
 
     pub fn down(&mut self, receipt: Admission, local: Point) -> Option<Post> {
@@ -184,18 +213,19 @@ impl ViewerGesture {
         {
             return None;
         }
-        let at = receipt.picture.map(local, false)?;
+        let at = receipt.picture.map_local(local, false)?;
         self.last_down = receipt.token.serial;
         let post = Post {
             token: receipt.token,
             button: receipt.button,
+            display: receipt.picture.display,
+            from: at,
             at,
             phase: Phase::Down,
             moved: false,
         };
         self.press = Some(Press {
             admission: receipt,
-            down: at,
             last: post,
         });
         self.jobs.push(Delivery {
@@ -212,16 +242,19 @@ impl ViewerGesture {
     }
 
     pub fn motion(&mut self, token: Token, local: Point, up: bool) -> Option<Post> {
+        if !self.current(token) {
+            return None;
+        }
         let press = self.press.as_mut()?;
-        if token != press.last.token || token.epoch != self.epoch {
+        if token != press.last.token {
             return None;
         }
         let at = press
             .admission
             .picture
-            .map(local, true)
+            .map_local(local, true)
             .unwrap_or(press.last.at);
-        let (dx, dy) = (at.0 - press.down.0, at.1 - press.down.1);
+        let (dx, dy) = (at.0 - press.last.from.0, at.1 - press.last.from.1);
         press.last.moved |= !up && dx * dx + dy * dy >= 9.;
         press.last.at = at;
         press.last.phase = if up { Phase::Up } else { Phase::Drag };
@@ -232,8 +265,8 @@ impl ViewerGesture {
         Some(post)
     }
 
-    /// Filter delayed tap recovery by epoch and button. A fresh down that
-    /// beat the deferred cleanup belongs to the next generation.
+    /// The main queue processes one batch per disable. A later loss must
+    /// not discard a complete click queued between the two callbacks.
     pub fn cancel(&mut self, cause: Cancel) -> Option<Post> {
         match cause {
             Cancel::Missed(button) => {
@@ -242,10 +275,19 @@ impl ViewerGesture {
                     return None;
                 }
             }
-            // The tap cleared its own menu when it invalidated the epoch.
-            // A menu pressed since then belongs to a different event.
-            Cancel::TapDisabled if self.current(self.press.as_ref()?.last.token) => return None,
-            Cancel::TapDisabled => {}
+            Cancel::TapDisabled => {
+                let batch = self.interrupted.pop_front()?;
+                let lost = self
+                    .press
+                    .as_ref()
+                    .is_some_and(|p| batch.contains(&Some(p.last.token)));
+                for token in batch.into_iter().flatten() {
+                    self.last_down = self.last_down.max(token.serial);
+                }
+                if !lost {
+                    return None;
+                }
+            }
             Cancel::Modal | Cancel::Reset => self.menu.lost_release(None),
         }
         let mut up = self.press.take()?.last;
@@ -324,9 +366,9 @@ mod tests {
             false,
         );
         let down = g.down(a, a.local((30., 50.))).unwrap();
-        assert_eq!(down.at, (510., 120.));
+        assert_eq!(down.at, (10., 20.));
         let drag = g.motion(a.token, (130., 170.), false).unwrap();
-        assert_eq!(drag.at, (600., 100.));
+        assert_eq!(drag.at, (100., 0.));
         assert!(g.motion(a.token, (10., 80.), false).unwrap().moved);
         let up = g.motion(a.token, (10., 80.), true).unwrap();
         assert!(g.cancel(Cancel::Reset).is_none());
@@ -335,6 +377,69 @@ mod tests {
         assert!(g.dispatch(up));
         assert!(!g.dispatch(up));
         assert!(!g.dispatch(drag));
+    }
+
+    #[test]
+    fn moving_the_display_rebases_queued_steps_without_changing_slop_or_scale() {
+        let (mut g, a) = captured();
+        let down = g.down(a, (10., 80.)).unwrap();
+        assert_eq!(global(down.at, PICTURE.bounds), Some((510., 120.)));
+        let drag = g.motion(a.token, (11., 80.), false).unwrap();
+        let shifted = Rect::new(-800., 300., 201., 201.);
+        g.layout(
+            Some(Picture {
+                bounds: shifted,
+                ..PICTURE
+            }),
+            false,
+        );
+        assert_eq!(global(drag.from, shifted), Some((-790., 320.)));
+        assert_eq!(global(drag.at, shifted), Some((-789., 320.)));
+        let up = g.motion(a.token, (12., 80.), true).unwrap();
+        assert!(!up.moved);
+        assert_eq!(global(up.at, shifted), Some((-788., 320.)));
+        assert_eq!(global(up.at, Rect::default()), None);
+    }
+
+    #[test]
+    fn tap_loss_during_second_click_preserves_the_first_queued_click() {
+        let (mut g, a) = captured();
+        let first = g.down(a, (1., 1.)).unwrap();
+        g.follow(0, true).unwrap();
+        let up = g.motion(a.token, (1., 1.), true).unwrap();
+        let b = g
+            .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
+            .unwrap();
+        let second = g.down(b, (1., 1.)).unwrap();
+        g.disable().unwrap();
+        let cancel = g.cancel(Cancel::TapDisabled).unwrap();
+        assert!(g.live(first.token));
+        assert!(g.dispatch(first));
+        assert!(g.dispatch(up));
+        assert!(g.current(first.token));
+        assert!(!g.dispatch(second));
+        assert!(!g.dispatch(cancel));
+    }
+
+    #[test]
+    fn queued_main_thread_click_between_two_tap_losses_survives_both() {
+        let (mut g, _) = captured();
+        g.disable().unwrap();
+        let middle = g
+            .capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+            .unwrap();
+        g.follow(0, true).unwrap();
+        let last = g
+            .capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+            .unwrap();
+        g.disable().unwrap();
+        assert!(g.cancel(Cancel::TapDisabled).is_none());
+        let down = g.down(middle, (1., 1.)).unwrap();
+        let up = g.motion(middle.token, (1., 1.), true).unwrap();
+        assert!(g.down(last, (1., 1.)).is_none());
+        assert!(g.cancel(Cancel::TapDisabled).is_none());
+        assert!(g.dispatch(down));
+        assert!(g.dispatch(up));
     }
 
     #[test]

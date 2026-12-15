@@ -381,8 +381,25 @@ impl Worker {
         flags: CGEventFlags,
         allowed: impl Fn() -> bool,
     ) -> bool {
+        let Some(from) = self.posted.as_ref().map(|g| g.at) else {
+            return false;
+        };
+        self.drag_steps(from, to, button, flags, allowed, Some)
+    }
+
+    /// Viewer easing stays display-local even if the display moves during
+    /// an App Turn wait or between two steps. Agent drags use global points.
+    pub(super) fn drag_steps(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+        button: Button,
+        flags: CGEventFlags,
+        allowed: impl Fn() -> bool,
+        global: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    ) -> bool {
         let Some(g) = &self.posted else { return false };
-        let (from, first) = (g.at, !g.moved);
+        let first = !g.moved;
         let (target, group) = (g.target, g.group);
         if !crate::mac::app_turn::take_while(target.pid, What::Pointer, &allowed) {
             return false;
@@ -391,6 +408,9 @@ impl Worker {
             if !allowed() {
                 return false;
             }
+            let Some(at) = global(at) else {
+                return false;
+            };
             let Some(event) =
                 self.mouse_event(button.dragged(), at, target, button, 1, group, flags)
             else {
