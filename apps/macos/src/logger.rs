@@ -230,16 +230,7 @@ pub(crate) fn debug_switch() -> bool {
 /// `~/Library/Logs/Agent Screen/app.log`, `app-NAME.log` for a test
 /// instance.
 pub(crate) fn debug_file_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let name = match agent_screen_mcp::endpoint::instance() {
-        Some(instance) => format!("app-{instance}.log"),
-        None => "app.log".into(),
-    };
-    Some(
-        std::path::PathBuf::from(home)
-            .join("Library/Logs/Agent Screen")
-            .join(name),
-    )
+    lifecycle::log_file("app")
 }
 
 /// An append-only file that moves to `.old` past `limit`, checked between

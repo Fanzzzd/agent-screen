@@ -45,16 +45,18 @@ pub(in crate::control) struct ClickParams {
     pub(in crate::control) real_input: bool,
 }
 
+fn parse_button(p: &Args<'_>) -> Result<Button, ControlError> {
+    match p.raw().get("button") {
+        None | Some(Value::Null) => Ok(Button::Left),
+        Some(Value::String(name)) => Button::parse(name)
+            .ok_or_else(|| ControlError::invalid(format!("unknown button {name}"))),
+        Some(other) => Err(ControlError::invalid(format!("unknown button {other}"))),
+    }
+}
+
 pub(in crate::control) fn click_params(p: &Args<'_>) -> Result<ClickParams, ControlError> {
-    let button =
-        Button::parse(p.string("button").as_deref().unwrap_or("left")).ok_or_else(|| {
-            ControlError::invalid(format!(
-                "unknown button {}",
-                p.string("button").unwrap_or_default()
-            ))
-        })?;
     Ok(ClickParams {
-        button,
+        button: parse_button(p)?,
         modifiers: modifiers(p)?,
         count: p.int("count").unwrap_or(1),
         real_input: p.flag("realInput"),
@@ -80,14 +82,11 @@ pub(in crate::control) fn phone_click_params(p: &Args<'_>) -> Result<ClickParams
     click_params(p)
 }
 
-pub(in crate::control) fn drag_button_or_left(p: &Args<'_>) -> Button {
-    Button::parse(p.string("button").as_deref().unwrap_or("left")).unwrap_or(Button::Left)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::control) struct DragParams {
     pub(in crate::control) from: (f64, f64),
     pub(in crate::control) to: (f64, f64),
+    pub(in crate::control) button: Button,
     pub(in crate::control) modifiers: Modifiers,
     pub(in crate::control) real_input: bool,
 }
@@ -96,6 +95,7 @@ pub(in crate::control) fn drag_params(p: &Args<'_>) -> Result<DragParams, Contro
     Ok(DragParams {
         from: (p.require("fromX")?, p.require("fromY")?),
         to: (p.require("toX")?, p.require("toY")?),
+        button: parse_button(p)?,
         modifiers: modifiers(p)?,
         real_input: p.flag("realInput"),
     })

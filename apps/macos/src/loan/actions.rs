@@ -10,15 +10,6 @@ use std::time::Duration;
 
 const OWN_UI: &str = "cannot send input to Agent Screen's own window";
 
-/// Whether one of Agent Screen's own windows, such as Settings or the Help
-/// Card, is on top at `at`. The scene a real click checks leaves them out,
-/// so a press or release there is refused here, in every mode, Unrestricted
-/// too: an agent never answers Agent Screen's own controls.
-/// A drag image floating over one of them doesn't hide it.
-fn own_ui_at(at: (f64, f64)) -> bool {
-    cg::own_ui_at(at)
-}
-
 fn approved_pid(click: &Click, user_allowed: bool, pid: i32) -> bool {
     user_allowed
         && (pid == click.target.pid
@@ -63,7 +54,7 @@ fn click_veto(click: &Click, user_allowed: bool, at: (f64, f64)) -> Option<&'sta
     if !input::aimed_press_reaches(click.aim, at) {
         return Some(AIM_GONE);
     }
-    if own_ui_at(at) {
+    if cg::own_ui_at(at) {
         return Some(OWN_UI);
     }
     let menu_target = click.menu.map(|(m, _)| m);
@@ -213,7 +204,7 @@ pub(super) fn execute_menu_item(
                     Some("the display geometry changed")
                 } else if protected(item.target.pid) {
                     Some("the app is protected and requires per-request approval")
-                } else if own_ui_at(at) {
+                } else if cg::own_ui_at(at) {
                     Some(OWN_UI)
                 } else if cg::user_display_hit_at(at).is_some_and(|hit| {
                     hit.target.pid != item.target.pid && protected(hit.target.pid)
@@ -323,8 +314,8 @@ pub(super) fn execute_drag(
             containment_ok(display, area, ok, || {
                 if at == plan.from && !input::aimed_press_reaches(plan.aim, at) {
                     Some(AIM_GONE)
-                } else if own_ui_at(at)
-                    || (at == plan.from && plan.to != plan.from && own_ui_at(plan.to))
+                } else if cg::own_ui_at(at)
+                    || (at == plan.from && plan.to != plan.from && cg::own_ui_at(plan.to))
                 {
                     Some(OWN_UI)
                 } else if scene.frame(plan.target.window_id) != Some(frame) {
@@ -408,7 +399,7 @@ fn find_safe_release(
     };
     let scene = sight.look(source, drop, search_area);
     let unsafe_in = |sc: &input::DragScene, p: (f64, f64)| {
-        own_ui_at(p)
+        cg::own_ui_at(p)
             || sc.raw_hit_pids(p).is_some_and(|(tp, hp)| {
                 unapproved_protected(tp) || (hp != tp && unapproved_protected(hp))
             })

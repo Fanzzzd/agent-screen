@@ -1,15 +1,17 @@
 //! Makes a Window Request and interprets its answer.
 
 use super::super::displays::lifetime::{ended_during_lifetime, ended_during_lifetime_in};
-use super::current_window::{Now, where_now, window_autonomy_state};
+use super::current_window::{
+    Now, WindowReading, read_window_activity, where_now, window_subject, window_timed_out,
+};
 use super::handover::hand_over;
 use super::mode_grant::after_mode_grant;
-use super::request::{card_note, transit_in_use};
+use super::request::card_note;
 use super::transfer::transfer_window_with_seq;
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
-use crate::mac::{app, windows};
+use crate::mac::windows;
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::access::Authority;
 use agent_screen_model::held::Held;
@@ -71,11 +73,7 @@ async fn after_hand_over(
     };
     let still_current =
         |cx: &AsyncApp| core.read_with(cx, |c, _| c.is_current_window_request(id, seq));
-    let replaced_err = || {
-        ControlError::failed(format!(
-            "your request for the {app} window was withdrawn: you asked for another window"
-        ))
-    };
+    let replaced_err = || super::withdrawn_error(app);
     if !still_current(cx) {
         return Err(replaced_err());
     }
@@ -148,16 +146,7 @@ struct Ask<'a> {
     seconds: f64,
     until: Instant,
     crossing: autonomy::Crossing,
-    review_held: bool,
     live_held: bool,
-}
-
-#[derive(Clone)]
-struct Reading {
-    bundle: Option<String>,
-    hands: agent_screen_model::user_activity::Hands,
-    in_use: bool,
-    pressed: bool,
 }
 
 enum Open {
@@ -219,50 +208,18 @@ impl Ask<'_> {
     }
 
     fn withdrawn(&self) -> ControlError {
-        ControlError::failed(format!(
-            "your request for the {} window was withdrawn: you asked for another window",
-            self.app
-        ))
+        super::withdrawn_error(&self.app)
     }
 
-    async fn read(&self, cx: &mut AsyncApp) -> Reading {
-        let target = self.target;
-        let check_activity = self.held.is_none();
-        off(cx, move || {
-            let bundle = app::bundle_id(target.pid);
-            let hands = crate::mac::activity::hands();
-            let (in_use, pressed) = if check_activity {
-                (
-                    crate::mac::activity::in_use(target.window_id),
-                    crate::mac::activity::pressed_on(target.window_id),
-                )
-            } else {
-                (false, false)
-            };
-            Reading {
-                bundle,
-                hands,
-                in_use,
-                pressed,
-            }
-        })
-        .await
+    async fn read(&self, cx: &mut AsyncApp) -> WindowReading {
+        read_window_activity(self.target, self.held.is_none(), cx).await
     }
 
-    fn subject(&self, c: &Core, reading: &Reading) -> autonomy::Subject {
-        autonomy::Subject {
-            protected: c.autonomy.protected(reading.bundle.as_deref()),
-            kept: c.autonomy.kept.contains(self.target.window_id),
-            in_use: if self.held.is_none() {
-                transit_in_use(c, self.target.window_id).unwrap_or(reading.in_use)
-            } else {
-                false
-            },
-            pressed: reading.pressed,
-        }
+    fn subject(&self, c: &Core, reading: &WindowReading) -> autonomy::Subject {
+        window_subject(c, self.target, reading, self.held.is_none())
     }
 
-    fn live_hands(reading: &Reading) -> agent_screen_model::user_activity::Hands {
+    fn live_hands(reading: &WindowReading) -> agent_screen_model::user_activity::Hands {
         let mut hands = reading.hands;
         hands.unrestricted = crate::autonomy::unrestricted();
         hands
@@ -288,7 +245,7 @@ impl Ask<'_> {
         &self,
         c: &mut Core,
         cx: &mut gpui::Context<Core>,
-        reading: &Reading,
+        reading: &WindowReading,
         named: NamedWindow,
     ) -> Result<Open, ControlError> {
         let (id, initial, app) = (self.id, self.initial, &self.app);
@@ -356,7 +313,6 @@ impl Ask<'_> {
     ) -> Result<Waited, ControlError> {
         let mut answer = answer.fuse();
         let mut mode_watch = mode_watch.fuse();
-        let mut mode_watch_closed = false;
         loop {
             let now = Instant::now();
             let poll_due = watch_unlock.then(|| {
@@ -368,17 +324,10 @@ impl Ask<'_> {
             let timer = cx
                 .background_executor()
                 .timer(next_wake.saturating_duration_since(now));
-            let event = if mode_watch_closed {
-                futures::select_biased! {
-                    res = answer => WaitEvent::Answered(res.unwrap_or(Resolution::Ended)),
-                    () = FutureExt::fuse(timer) => if is_poll { WaitEvent::PollUnlock } else { WaitEvent::Timeout },
-                }
-            } else {
-                futures::select_biased! {
-                    res = answer => WaitEvent::Answered(res.unwrap_or(Resolution::Ended)),
-                    woken = mode_watch => WaitEvent::ModeChanged(woken.is_ok()),
-                    () = FutureExt::fuse(timer) => if is_poll { WaitEvent::PollUnlock } else { WaitEvent::Timeout },
-                }
+            let event = futures::select_biased! {
+                res = answer => WaitEvent::Answered(res.unwrap_or(Resolution::Ended)),
+                woken = mode_watch => WaitEvent::ModeChanged(woken.is_ok()),
+                () = FutureExt::fuse(timer) => if is_poll { WaitEvent::PollUnlock } else { WaitEvent::Timeout },
             };
             match event {
                 WaitEvent::Answered(res) => return Ok(Waited::Resolved(res)),
@@ -401,7 +350,7 @@ impl Ask<'_> {
                     };
                     return Ok(Waited::Resolved(resolution));
                 }
-                WaitEvent::ModeChanged(false) => mode_watch_closed = true,
+                WaitEvent::ModeChanged(false) => {}
                 WaitEvent::ModeChanged(true) | WaitEvent::PollUnlock => {
                     if matches!(event, WaitEvent::ModeChanged(true)) {
                         // Re-arm before awaiting off-thread reads so back-to-back
@@ -471,7 +420,7 @@ impl Ask<'_> {
         &self,
         c: &mut Core,
         cx: &mut gpui::Context<Core>,
-        reading: &Reading,
+        reading: &WindowReading,
         request: agent_screen_model::request::RequestId,
     ) -> WakeAction {
         let live_mode = crate::autonomy::mode();
@@ -564,24 +513,7 @@ impl Ask<'_> {
                 )))
             }
             (Resolution::TimedOut, _) => {
-                let (mode, subject, hands) =
-                    window_autonomy_state(core, target, self.held.is_none(), cx).await;
-                let reason = if self.held.is_some()
-                    && !self.review_held
-                    && subject.protected
-                    && !hands.unrestricted
-                {
-                    Some(autonomy::AskReason::ProtectedApp)
-                } else {
-                    autonomy::ask_reason(mode, self.crossing, subject, &hands)
-                };
-                Err(ControlError::failed(held::timed_out_message_with(
-                    app,
-                    self.seconds,
-                    self.held.as_ref(),
-                    mode,
-                    reason,
-                )))
+                Err(window_timed_out(core, target, app, self.seconds, self.held.as_ref(), cx).await)
             }
             (Resolution::Replaced, _) => Err(self.withdrawn()),
             _ => Err(self.ended(cx)),
@@ -671,7 +603,6 @@ pub(in crate::control::agent) async fn ask_window(
         seq,
         seconds,
         until: Instant::now() + Duration::from_secs_f64(seconds),
-        review_held,
     };
     let reading = ask.read(cx).await;
     let opened = core.update(cx, |c, cx| ask.open(c, cx, &reading, named))?;

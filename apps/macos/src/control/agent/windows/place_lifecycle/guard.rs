@@ -70,22 +70,33 @@ struct Guard {
 }
 
 impl Guard {
-    fn still_ours(&self, c: &Core) -> bool {
+    /// Whether this window is still recorded on the same live display for this
+    /// placement, and whether the display is currently in Takeover. Checks
+    /// display record ownership before touching reopen state (#413).
+    fn ownership(&self, c: &Core) -> (bool, bool) {
         let (target, id) = (self.target, self.id);
-        self.request_seq
-            .is_none_or(|s| c.is_current_window_request(id, s))
-            && c.displays.get(id).is_some_and(|d| {
-                (d.kind, d.lifetime) == self.initial
-                    && d.is_live()
-                    && !d.takeover
-                    && !d.is_handing_over(target.window_id)
-                    && d.records.contains_key(&target.window_id)
-                    && d.record_serial(target.window_id) == self.expected_serial
-                    && !d.returned.contains(&target.window_id)
-            })
-            && self
-                .reopen_token
-                .is_none_or(|tok| reopened_can_return(target, tok))
+        if self
+            .request_seq
+            .is_some_and(|s| !c.is_current_window_request(id, s))
+        {
+            return (false, false);
+        }
+        c.displays.get(id).map_or((false, false), |d| {
+            let live = (d.kind, d.lifetime) == self.initial
+                && d.is_live()
+                && !d.is_handing_over(target.window_id)
+                && d.records.contains_key(&target.window_id)
+                && d.record_serial(target.window_id) == self.expected_serial
+                && !d.returned.contains(&target.window_id)
+                && self
+                    .reopen_token
+                    .is_none_or(|tok| reopened_can_return(target, tok));
+            (live, d.takeover)
+        })
+    }
+
+    fn still_ours(&self, c: &Core) -> bool {
+        matches!(self.ownership(c), (true, false))
     }
 
     async fn watch(&self, cx: &mut AsyncApp) {
@@ -117,27 +128,10 @@ impl Guard {
     }
 
     async fn look(&self, cx: &mut AsyncApp) -> Look {
-        let (target, id) = (self.target, self.id);
-        let (request_seq, reopen_token) = (self.request_seq, self.reopen_token);
-        let (initial, expected_serial) = (self.initial, self.expected_serial);
+        let (target, reopen_token) = (self.target, self.reopen_token);
         // Ended, replaced, taken back by the user, superseded by a newer
-        // placement/Hand Over, or closed: no longer ours to keep. Check
-        // display record ownership FIRST before touching reopen state (#413).
-        let (same_live_recorded, in_takeover) = self.core.read_with(cx, |c, _| {
-            if request_seq.is_some_and(|s| !c.is_current_window_request(id, s)) {
-                return (false, false);
-            }
-            c.displays.get(id).map_or((false, false), |d| {
-                let live = (d.kind, d.lifetime) == initial
-                    && d.is_live()
-                    && !d.is_handing_over(target.window_id)
-                    && d.records.contains_key(&target.window_id)
-                    && d.record_serial(target.window_id) == expected_serial
-                    && !d.returned.contains(&target.window_id);
-                let live = live && reopen_token.is_none_or(|tok| reopened_can_return(target, tok));
-                (live, d.takeover)
-            })
-        });
+        // placement/Hand Over, or closed: no longer ours to keep.
+        let (same_live_recorded, in_takeover) = self.core.read_with(cx, |c, _| self.ownership(c));
         if !same_live_recorded {
             return Look::Over;
         }

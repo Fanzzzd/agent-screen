@@ -11,8 +11,8 @@ use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, forwarder_stopped};
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
 use super::{
-    Arm, GRAB, HOLDS, Hold, drag_to, ensure_still_acting, global, guard_agent_point,
-    live_generation, outside_menu_bar, show_pointer, stopped_input, title_bar_for,
+    Arm, GRAB, HOLDS, drag_to, ensure_still_acting, global, guard_agent_point, live_generation,
+    outside_menu_bar, show_pointer, stopped_input, title_bar_for,
 };
 use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
@@ -36,6 +36,7 @@ pub(in crate::control::agent) async fn drag_action(
     let super::super::wire::DragParams {
         from: (from_x, from_y),
         to: (to_x, to_y),
+        button,
         modifiers,
         real_input,
     } = super::super::wire::drag_params(p)?;
@@ -48,6 +49,7 @@ pub(in crate::control::agent) async fn drag_action(
         p,
         from,
         to,
+        button,
         modifiers,
     };
     let binding = display_binding(core, id, cx);
@@ -78,6 +80,7 @@ struct DragCall<'a> {
     p: &'a Args<'a>,
     from: (f64, f64),
     to: (f64, f64),
+    button: Button,
     modifiers: crate::keychord::Modifiers,
 }
 
@@ -110,7 +113,7 @@ impl DragCall<'_> {
             self.modifiers,
         );
         live_user_display_guard(core, binding, cx)?;
-        let button = super::super::wire::drag_button_or_left(p);
+        let button = self.button;
         let target_pid = hit_user_display_at(from, cx).await?;
         // Also reject dragging onto Agent Screen's own UI at enqueue time.
         let _ = hit_user_display_at(to, cx).await?;
@@ -329,8 +332,7 @@ pub(in crate::control::agent) async fn mouse_button_action(
     }
     // A press in a web page goes through the app's DevTools pipe,
     // and so do the moves and the release after it (#37, ADR 0010).
-    let held = HOLDS.with(|h| h.borrow_mut().remove(&id));
-    if let Some(Hold::Pipe(drag)) = held {
+    if let Some(drag) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
         if down {
             off(cx, move || drag.cancel()).await;
         } else {
@@ -455,7 +457,7 @@ impl PipePress<'_> {
                     off(cx, move || drag.cancel()).await;
                     return Err(err);
                 }
-                HOLDS.with(|h| h.borrow_mut().insert(id, Hold::Pipe(drag)));
+                HOLDS.with(|h| h.borrow_mut().insert(id, drag));
                 return Ok(Some(Arm::Early(reply(json!({ "windowId": window })))));
             }
             Route::Unmapped(why) => return Err(unmapped(&why)),

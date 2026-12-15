@@ -119,17 +119,11 @@ pub(crate) fn choose<S: AsRef<str>>(preferred: &[S]) -> Lang {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn preferred_languages() -> Vec<String> {
     objc2_foundation::NSLocale::preferredLanguages()
         .iter()
         .map(|l| l.to_string())
         .collect()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn preferred_languages() -> Vec<String> {
-    Vec::new()
 }
 
 /// One of the two forms of a fixed string.

@@ -9,8 +9,8 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::DisplayId;
 use agent_screen_model::autonomy;
-use agent_screen_model::input_queue::Action;
-use gpui::{AsyncApp, Entity, WeakEntity};
+use agent_screen_model::input_queue::{Action, Owner, Plan, RequestId};
+use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -30,19 +30,125 @@ pub(in crate::control) fn resolve_queue_intent(
     (resolved_purpose, resolved_expect)
 }
 
+/// Submit a real-input plan and attach any per-call or display-level intent.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "submits an Input Queue request with explicit owner, plan, and optional intent"
+)]
+pub(super) fn submit_with_intent(
+    c: &mut Core,
+    id: DisplayId,
+    owner: &Owner,
+    operation: String,
+    reason: String,
+    plan: Option<Plan>,
+    purpose: Option<&str>,
+    expect_secs: Option<u64>,
+    cx: &mut Context<Core>,
+) -> Result<RequestId, String> {
+    let req = c
+        .input_queue
+        .submit(owner.clone(), operation, reason, plan)?;
+    let (eff_purpose, eff_expect) = resolve_queue_intent(c, id, purpose, expect_secs);
+    if eff_purpose.is_some() || eff_expect.is_some() {
+        c.input_queue
+            .set_intent(owner, req, eff_purpose.as_deref(), eff_expect);
+    }
+    cx.notify();
+    Ok(req)
+}
+
+/// Wait on an already-submitted request whose own submit counted it as a waiter.
+pub(super) async fn wait_submitted_request(
+    core: &Entity<Core>,
+    connection: u64,
+    id: DisplayId,
+    owner: &Owner,
+    request: RequestId,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    let registered = core.read_with(cx, |c, _| c.input_queue.counts_submitter(request));
+    wait_for_queue_request(
+        core,
+        connection,
+        id,
+        owner,
+        Some(request),
+        true,
+        registered,
+        60.0,
+        cx,
+    )
+    .await
+}
+
 pub(super) async fn input_queue_action(
     core: &Entity<Core>,
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    input_queue_action_as(core, connection, p, false, cx).await
+    let id = display(core, p, true, cx)?;
+    let owner = core
+        .read_with(cx, |c, _| c.input_queue.owner(id, connection))
+        .map_err(ControlError::invalid)?;
+    let params = super::wire::input_queue_params(p)?;
+    let action = params.action;
+    let wait_for = apply_action(core, id, &owner, &params, cx)?;
+    if let Some(request) = wait_for {
+        core.read_with(cx, |c, _| c.input_queue.request_for(&owner, request))
+            .map_err(ControlError::invalid)?;
+        if matches!(action, Action::Wait(_))
+            && (params.purpose.is_some() || params.expect_secs.is_some())
+        {
+            core.update(cx, |c, cx| {
+                if c.input_queue.set_intent(
+                    &owner,
+                    request,
+                    params.purpose.as_deref(),
+                    params.expect_secs,
+                ) {
+                    cx.notify();
+                }
+            });
+        }
+    }
+    // A front request runs once its app leaves the front, while a call
+    // waits for it: this one.
+    if let Action::Wait(request) = action
+        && core.read_with(cx, |c, _| c.input_queue.front(request).is_some())
+    {
+        return crate::control::front_queue::wait(core, connection, id, request, cx).await;
+    }
+    // A wait on a drag makes it runnable again: its result comes back here.
+    // The call is one of the request's waiters until it leaves, however it
+    // leaves (#342).
+    let registered = match action {
+        Action::Wait(request) => core.update(cx, |c, _| c.input_queue.attach(request)),
+        Action::Request => {
+            wait_for.is_some_and(|r| core.read_with(cx, |c, _| c.input_queue.counts_submitter(r)))
+        }
+        _ => false,
+    };
+    let waits = matches!(action, Action::Request | Action::Wait(_));
+    wait_for_queue_request(
+        core,
+        connection,
+        id,
+        &owner,
+        wait_for,
+        waits,
+        registered,
+        params.timeout,
+        cx,
+    )
+    .await
 }
 
 fn apply_action(
     core: &Entity<Core>,
     id: DisplayId,
-    owner: &agent_screen_model::input_queue::Owner,
+    owner: &Owner,
     params: &super::wire::InputQueueParams,
     cx: &mut AsyncApp,
 ) -> Result<Option<u64>, ControlError> {
@@ -110,68 +216,26 @@ fn apply_action(
     })
 }
 
-/// `input_queue_action` for a call that already counts as one of its
-/// request's waiters (`counted`): the `real_input` call that submitted it.
-/// An agent's `input_queue wait` adds a waiter, and its timeout takes only
-/// that one away (#342).
-pub(super) async fn input_queue_action_as(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "polls one Input Queue request until terminal or deadline"
+)]
+async fn wait_for_queue_request(
     core: &Entity<Core>,
     connection: u64,
-    p: &Args<'_>,
-    counted: bool,
+    id: DisplayId,
+    owner: &Owner,
+    wait_for: Option<RequestId>,
+    waits: bool,
+    registered: bool,
+    timeout: f64,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let id = display(core, p, true, cx)?;
-    let owner = core
-        .read_with(cx, |c, _| c.input_queue.owner(id, connection))
-        .map_err(ControlError::invalid)?;
-    let params = super::wire::input_queue_params(p)?;
-    let action = params.action;
-    let wait_for = apply_action(core, id, &owner, &params, cx)?;
-    if let Some(request) = wait_for {
-        core.read_with(cx, |c, _| c.input_queue.request_for(&owner, request))
-            .map_err(ControlError::invalid)?;
-        if matches!(action, Action::Wait(_))
-            && (params.purpose.is_some() || params.expect_secs.is_some())
-        {
-            core.update(cx, |c, cx| {
-                if c.input_queue.set_intent(
-                    &owner,
-                    request,
-                    params.purpose.as_deref(),
-                    params.expect_secs,
-                ) {
-                    cx.notify();
-                }
-            });
-        }
-    }
-    // A front request runs once its app leaves the front, while a call
-    // waits for it: this one.
-    if let Action::Wait(request) = action
-        && core.read_with(cx, |c, _| c.input_queue.front(request).is_some())
-    {
-        return crate::control::front_queue::wait(core, connection, id, request, cx).await;
-    }
-    // A wait on a drag makes it runnable again: its result comes back here.
-    // The call is one of the request's waiters until it leaves, however it
-    // leaves (#342).
-    let registered = match action {
-        Action::Wait(request) if !counted => core.update(cx, |c, _| c.input_queue.attach(request)),
-        // An internal caller's own submit counted it.
-        Action::Wait(request) => core.read_with(cx, |c, _| c.input_queue.counts_submitter(request)),
-        Action::Request => {
-            wait_for.is_some_and(|r| core.read_with(cx, |c, _| c.input_queue.counts_submitter(r)))
-        }
-        _ => false,
-    };
     let mut waiter = Waiter {
         core: core.downgrade(),
         cx: cx.clone(),
         request: wait_for.filter(|_| registered),
     };
-    let waits = matches!(action, Action::Request | Action::Wait(_));
-    let timeout = params.timeout;
     let until = Instant::now() + Duration::from_secs_f64(timeout);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {
@@ -182,7 +246,7 @@ pub(super) async fn input_queue_action_as(
             if !c
                 .input_queue
                 .owner(id, connection)
-                .is_ok_and(|current| current == owner)
+                .is_ok_and(|current| &current == owner)
             {
                 return Err(ControlError::failed(
                     "the input request's display lifetime ended; any running drag is stopping. Inspect its result before retrying",
@@ -204,7 +268,7 @@ pub(super) async fn input_queue_action_as(
             // After a detach, so a call that leaves reads what it left.
             let state = c
                 .input_queue
-                .status_with_queue(&c.displays, &owner, wait_for, paused);
+                .status_with_queue(&c.displays, owner, wait_for, paused);
             if changed {
                 cx.notify();
             }
@@ -227,7 +291,7 @@ pub(super) async fn input_queue_action_as(
 struct Waiter {
     core: WeakEntity<Core>,
     cx: AsyncApp,
-    request: Option<agent_screen_model::input_queue::RequestId>,
+    request: Option<RequestId>,
 }
 
 impl Drop for Waiter {

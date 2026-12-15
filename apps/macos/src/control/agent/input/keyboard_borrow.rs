@@ -5,6 +5,7 @@ use super::keyboard::{app_busy, app_turn, keys_allowed, no_keyboard_target};
 use super::stopped_input;
 use crate::control::off;
 use crate::control::server::ControlError;
+use crate::control::ui_bridge::sync_glow;
 use crate::core::Core;
 use crate::keychord::KeyChord;
 use crate::mac::{app, cg};
@@ -350,10 +351,4 @@ async fn borrow_wait(mode: autonomy::Mode, cx: &mut AsyncApp) -> bool {
             .timer(Duration::from_millis(WAITING_SAMPLE_MS))
             .await;
     }
-}
-
-/// Show the Red Glow as the facts now call for, at once. Whether every
-/// user screen shows it; false without a UI.
-pub(crate) fn sync_glow(cx: &mut AsyncApp) -> bool {
-    crate::control::ui_bridge::sync_glow(cx)
 }

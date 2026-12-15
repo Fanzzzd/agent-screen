@@ -1,6 +1,6 @@
 //! Opens a window in a running app, including background reopen.
 
-use super::{LaunchAttempt, PendingWindow, Start, execute::OpenOutcome};
+use super::{LaunchAttempt, PendingWindow, execute::OpenOutcome};
 
 use super::super::input::keyboard::app_turn;
 use super::super::windows::recovery::{Recovery, probe_windowless, recover_onto};
@@ -11,7 +11,7 @@ use super::running::{
     start_key_hold,
 };
 use super::settle::settle_window;
-use super::{Launched, held_turn, open_in_background, windows_away};
+use super::{Launched, held_turn, windows_away};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -318,26 +318,7 @@ async fn open_url_in_window(
     if let Some(c) = catch.as_ref() {
         c.pause(false);
     }
-    let opened = match open_in_background(
-        path.clone(),
-        Some(url.to_string()),
-        false,
-        &Start::default(),
-        cx,
-    )
-    .await
-    {
-        Some(outcome) => {
-            cx.background_executor()
-                .spawn(async move {
-                    outcome
-                        .recv_timeout(Duration::from_secs(10))
-                        .unwrap_or(false)
-                })
-                .await
-        }
-        None => false,
-    };
+    let opened = super::open_url_in_background(path.clone(), url.to_string(), cx).await;
     // Give the catch time to place a new window the URL opens.
     cx.background_executor()
         .timer(Duration::from_millis(500))

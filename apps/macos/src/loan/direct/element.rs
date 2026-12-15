@@ -4,7 +4,7 @@ use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::direct_input::{EndpointPids, TargetExpectation, verify_execution};
 use agent_screen_model::real_click;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 #[expect(
     clippy::too_many_arguments,
@@ -38,13 +38,10 @@ pub(super) fn execute_direct_element(
                 .err()
             })
             && !real_input::touched()
-            && ok.load(Ordering::SeqCst)
-            && crate::autonomy::user_displays()
     };
     match action {
         "scroll_into_view" => settled(
             ax::try_action_if(element, "AXScrollToVisible", reverify_ax),
-            aborted,
             "the element cannot scroll into view",
         ),
         "focus" => settled(
@@ -54,7 +51,6 @@ pub(super) fn execute_direct_element(
                 objc2_core_foundation::CFBoolean::new(true),
                 reverify_ax,
             ),
-            aborted,
             "the element cannot take focus",
         ),
         "increment" | "decrement" => {
@@ -65,7 +61,6 @@ pub(super) fn execute_direct_element(
             };
             settled(
                 ax::perform_if(element, ax_name, reverify_ax),
-                aborted,
                 "Accessibility did not confirm the element action",
             )
         }
@@ -85,7 +80,6 @@ pub(super) fn execute_direct_element(
                     &objc2_core_foundation::CFString::from_str(text),
                     reverify_ax,
                 ),
-                aborted,
                 REFUSED,
             )
         }
@@ -105,7 +99,6 @@ pub(super) fn execute_direct_element(
                     &objc2_core_foundation::CFString::from_str(text),
                     reverify_ax,
                 ),
-                aborted,
                 REFUSED,
             )
         }
@@ -147,11 +140,7 @@ fn aborted() -> Outcome {
     }
 }
 
-fn settled(
-    result: Option<bool>,
-    aborted: impl FnOnce() -> Outcome,
-    refused: &'static str,
-) -> Outcome {
+fn settled(result: Option<bool>, refused: &'static str) -> Outcome {
     match result {
         None => aborted(),
         Some(true) => Outcome::Done,

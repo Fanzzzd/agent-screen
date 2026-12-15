@@ -21,12 +21,12 @@ use objc2::MainThreadMarker;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-pub(super) async fn create_display(
+async fn create_display(
     core: &Entity<Core>,
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Value, ControlError> {
+) -> Result<(DisplayId, Value), ControlError> {
     let params = super::wire::create_display_params(p)?;
     if core.read_with(cx, |c, _| c.closed.contains(&connection)) {
         return Err(ControlError::failed("the connection closed"));
@@ -118,7 +118,7 @@ pub(super) async fn create_display(
         drop(made);
         return Ok(existing);
     }
-    let reply = core
+    let (id, reply) = core
         .update(cx, |c, cx| {
             let id = c.adopt(made?, name, (width, height), Some(owner), cx)?;
             adopt_orphans(c, &key, id, &orphans);
@@ -129,7 +129,7 @@ pub(super) async fn create_display(
                         "sizes run from 640×480 to 2560×1600; made it {width}×{height}"
                     ));
                 }
-                reply
+                (id, reply)
             })
         })
         .ok_or_else(|| {
@@ -139,10 +139,6 @@ pub(super) async fn create_display(
         })?;
     // Answer once the display is where it stays, so a first screenshot
     // shows only the display.
-    let id = reply["displayId"]
-        .as_u64()
-        .and_then(|v| DisplayId::try_from(v).ok())
-        .unwrap_or_default();
     let created = started.elapsed().as_millis();
     // Windows macOS put back on the display, of apps adopted above: claimed
     // before AeroSpace takes them for the user's, a second after they show.
@@ -161,7 +157,7 @@ pub(super) async fn create_display(
         "createDisplay {id}: created {created} ms, parked {tucked} ms, clear of the user's workspaces {} ms",
         started.elapsed().as_millis()
     );
-    Ok(reply)
+    Ok((id, reply))
 }
 
 async fn claim_adopted_windows(core: &Entity<Core>, id: DisplayId, cx: &mut AsyncApp) {
@@ -301,21 +297,21 @@ fn restore_turns(core: &Entity<Core>, id: DisplayId, p: &Args, cx: &mut AsyncApp
 /// createDisplay without `new` for a session with a live display: its
 /// latest, which adopts the session's orphans, with a note naming the
 /// session's displays when it has several. None when it has none.
-pub(super) fn reuse(
+fn reuse(
     core: &Entity<Core>,
     connection: u64,
     key: &str,
     orphans: &[Orphans],
     asked: (Option<f64>, Option<f64>),
     cx: &mut AsyncApp,
-) -> Option<Value> {
-    let (mut existing, (w, h)) = core.update(cx, |c, cx| {
+) -> Option<(DisplayId, Value)> {
+    let (id, mut existing, (w, h)) = core.update(cx, |c, cx| {
         let now_ms = c.elapsed_ms();
         let id = c.reuse_session_display(connection, key, now_ms)?;
         adopt_orphans(c, key, id, orphans);
         cx.notify();
         let d = c.displays.get(id)?;
-        Some((describe(d, true), (d.width, d.height)))
+        Some((id, describe(d, true), (d.width, d.height)))
     })?;
     let mut notes = Vec::new();
     if asked.0.is_some_and(|a| (a.round() - w).abs() >= 0.5)
@@ -325,10 +321,6 @@ pub(super) fn reuse(
             "this session already has a {w}×{h} display, reused as is; end_display first for another size, or pass new: true for another display"
         ));
     }
-    let id = existing["displayId"]
-        .as_u64()
-        .and_then(|v| DisplayId::try_from(v).ok())
-        .unwrap_or_default();
     if let Some(several) = core.read_with(cx, |c, _| session_displays(c, key, id)) {
         existing["displays"] = several.0;
         notes.push(several.1);
@@ -336,7 +328,7 @@ pub(super) fn reuse(
     if !notes.is_empty() {
         existing["note"] = json!(notes.join(". "));
     }
-    Some(existing)
+    Some((id, existing))
 }
 
 /// The session's live displays and a note naming them, when it has more
@@ -404,10 +396,8 @@ pub(super) async fn create(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let mut reply = create_display(core, connection, p, cx).await?;
-    if let Some(id) = reply["displayId"].as_u64() {
-        restore_turns(core, DisplayId::try_from(id).unwrap_or_default(), p, cx);
-    }
+    let (id, mut reply) = create_display(core, connection, p, cx).await?;
+    restore_turns(core, id, p, cx);
     reply["autonomyMode"] = json!(crate::autonomy::mode().as_str());
     Ok(reply)
 }

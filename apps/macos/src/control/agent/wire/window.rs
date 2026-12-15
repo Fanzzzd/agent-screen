@@ -214,9 +214,7 @@ pub(in crate::control) fn set_disposition_params(
     p: &Args<'_>,
 ) -> Result<SetDispositionParams, ControlError> {
     if !has_disposition(p) {
-        if crate::control::turn::turn_arg(p.raw())?.is_none()
-            && crate::control::turn::purpose_arg(p.raw())?.is_none()
-        {
+        if super::turn_arg(p)?.is_none() && super::purpose_arg(p)?.is_none() {
             return Err(ControlError::invalid(
                 "disposition, turn, or purpose is required",
             ));

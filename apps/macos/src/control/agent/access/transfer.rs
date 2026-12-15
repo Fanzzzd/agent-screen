@@ -160,14 +160,16 @@ pub(in crate::control::agent) async fn transfer_window_inner(
     };
     let from_lifetime = begun.moved.from_lifetime;
     let (ended_err, kick_turn, release_from) = core.update(cx, |c, cx| xfer.commit(c, cx, begun));
-    xfer.release_holder(from_lifetime, release_from, cx);
+    if release_from {
+        xfer.stop_holders_input(from_lifetime, false, cx);
+    }
     if kick_turn {
         crate::control::turn::kick(core, cx);
     }
     if let Some(err) = ended_err {
         return Err(err);
     }
-    xfer.stop_holders_input(from_lifetime, cx);
+    xfer.stop_holders_input(from_lifetime, true, cx);
     tracing::info!(
         "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
         why.as_str()
@@ -231,23 +233,7 @@ struct Begun {
 }
 
 impl Xfer<'_> {
-    fn release_holder(&self, from_lifetime: u64, release_from: bool, cx: &mut AsyncApp) {
-        let Self { core, from, w, .. } = *self;
-        if release_from {
-            release_hold_on(from, w);
-            core.update(cx, |c, cx| {
-                if c.displays
-                    .get(from)
-                    .is_some_and(|d| d.lifetime == from_lifetime)
-                {
-                    let _ = c.input_queue.window_given(from, w);
-                    cx.notify();
-                }
-            });
-        }
-    }
-
-    fn stop_holders_input(&self, from_lifetime: u64, cx: &mut AsyncApp) {
+    fn stop_holders_input(&self, from_lifetime: u64, log: bool, cx: &mut AsyncApp) {
         let Self { core, from, w, .. } = *self;
         // The window is the asker's now: the original holder's drag in it, held or
         // queued, stops, as it would act on the window on the asker's display.
@@ -271,7 +257,7 @@ impl Xfer<'_> {
                 cx.notify();
                 stopped
             });
-            if stopped > 0 {
+            if log && stopped > 0 {
                 tracing::info!(
                     "display {from}: {stopped} input request(s) on window {w} stopped, the window went to another session"
                 );
@@ -381,9 +367,7 @@ impl Xfer<'_> {
             return Err(ended_during_lifetime_in(c, to, to_initial));
         }
         if request_seq.is_some_and(|seq| !c.is_current_window_request(to, seq)) {
-            return Err(ControlError::failed(format!(
-                "your request for the {app} window was withdrawn: you asked for another window"
-            )));
+            return Err(super::withdrawn_error(app));
         }
         if let Some((bundle, hands)) = auto_check {
             let live_mode = crate::autonomy::mode();

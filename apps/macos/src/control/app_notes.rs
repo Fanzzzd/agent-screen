@@ -63,28 +63,26 @@ pub(super) fn handle(method: ControlMethod, p: &Args<'_>) -> Result<(Value, bool
                 reset_defaults: reset,
             } = wire::app_notes_delete_params(p)?;
             if let Some(id) = target_bundle {
-                let removed = crate::app_notes::change(|notes| {
-                    Ok(if reset {
+                let removed = crate::app_notes::update(|notes| {
+                    if reset {
                         notes.reset(&id)
                     } else {
                         notes.delete(&id)
-                    })
-                })
-                .unwrap_or(false);
+                    }
+                });
                 let mut reply = json!({ "bundleId": id, "removed": removed });
                 if let Some(note) = crate::app_notes::get(&id) {
                     reply["now"] = note.to_json();
                 }
                 reply
             } else {
-                let cleared = crate::app_notes::change(|notes| {
+                let cleared = crate::app_notes::update(|notes| {
                     let count = notes.clear_learned();
                     if reset {
                         notes.reset_all();
                     }
-                    Ok(count)
-                })
-                .unwrap_or(0);
+                    count
+                });
                 json!({ "cleared": cleared, "resetDefaults": reset })
             }
         }

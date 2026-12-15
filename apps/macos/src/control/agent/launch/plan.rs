@@ -137,8 +137,9 @@ pub(in crate::control::agent) fn record_refusal(
     profile: &std::path::Path,
     made_profile: bool,
 ) {
-    use agent_screen_model::agent_browser::with_refusal;
-    if let (Some((file, _)), Some(id)) = (refusal(path, profile), app::bundle_id_at(path)) {
+    use agent_screen_model::agent_browser::{REFUSALS, with_refusal};
+    if let (Some(dir), Some(id)) = (profile.parent(), app::bundle_id_at(path)) {
+        let file = dir.join(REFUSALS);
         let version = app::bundle_version_at(path).unwrap_or_default();
         let record = fs_err::read_to_string(&file).unwrap_or_default();
         if let Err(e) = fs_err::write(&file, with_refusal(&record, &id, &version)) {

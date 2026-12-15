@@ -147,7 +147,20 @@ pub(in crate::control::agent) async fn take_held(
             reply.insert("by".into(), json!("chat"));
             reply
         }
-        _ if yolo => take_review_by_mode(core, id, initial, &window, &held, mode, cx).await?,
+        _ if yolo => {
+            take_review_by_mode(
+                core,
+                id,
+                initial,
+                window.target,
+                &window.app,
+                &held,
+                mode,
+                None,
+                cx,
+            )
+            .await?
+        }
         _ if review || subject.protected => {
             let note = if review {
                 card_note(
@@ -365,24 +378,26 @@ fn expired(
     });
     match wake(seen) {
         Wake::Ended => core.read_with(cx, |c, _| ended_during_lifetime_in(c, id, initial)),
-        Wake::Replaced => ControlError::failed(format!(
-            "your request for the {app} window was withdrawn: you asked for another window"
-        )),
+        Wake::Replaced => super::withdrawn_error(app),
         _ => crate::control::turn::pending(core, app, w, id, true, cx),
     }
 }
 
-async fn take_review_by_mode(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mode-granted review transfer threads display, holder, window, and optional request seq"
+)]
+pub(super) async fn take_review_by_mode(
     core: &Entity<Core>,
     id: DisplayId,
     initial: Option<(crate::model::DisplayKind, u64)>,
-    window: &windows::Window,
+    target: WindowTarget,
+    app: &str,
     held: &Held,
     mode: autonomy::Mode,
+    seq: Option<u64>,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let target = window.target;
-    let app = window.app.as_str();
     let mut reply = transfer_window_inner(
         core,
         held.display,
@@ -394,7 +409,7 @@ async fn take_review_by_mode(
         window_turn::Why::User,
         None,
         true,
-        None,
+        seq,
         cx,
     )
     .await?;

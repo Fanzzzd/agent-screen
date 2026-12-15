@@ -399,13 +399,13 @@ async fn place_on_display(
     // Whether the user stepped in, by the promoted token while it
     // is still tracked, or by what settling found before it let
     // the token go: a user-taken answer, or a Kept Window.
-    let user_took = placed.as_ref().is_err_and(|e| {
-        e.message == REOPEN_USER_TAKEN_MSG
-            || e.message.starts_with("the user activated or interacted")
-    }) || off(cx, move || {
-        reopened_user_took_for(target, Some(token)) || windows::is_users(target.window_id)
-    })
-    .await;
+    let user_took = placed
+        .as_ref()
+        .is_err_and(|e| e.message == REOPEN_USER_TAKEN_MSG)
+        || off(cx, move || {
+            reopened_user_took_for(target, Some(token)) || windows::is_users(target.window_id)
+        })
+        .await;
     // An app that shows its reopened window may activate itself,
     // as WeChat does, whether or not the window reached the
     // display: the user's front app comes back unless the user

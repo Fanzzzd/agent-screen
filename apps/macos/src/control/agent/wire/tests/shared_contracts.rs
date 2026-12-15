@@ -7,9 +7,9 @@ use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::access::INSTRUCTION_CHARS;
 use serde_json::json;
 
-fn params(value: serde_json::Value) -> Params {
+fn params(value: Value) -> Params {
     match value {
-        serde_json::Value::Object(map) => map,
+        Value::Object(map) => map,
         other => panic!("expected JSON object, got {other}"),
     }
 }

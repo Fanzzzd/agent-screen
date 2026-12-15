@@ -3,7 +3,7 @@
 use super::plan::{PageWindow, new_window_in};
 use super::watch::{ASKED_WINDOW_WAIT, LATE_WINDOW_WAIT};
 use super::{AgentsInstance, Start};
-use super::{Launched, already_running, hold_launch_for_tests, open_in_background, shows_url};
+use super::{Launched, already_running, hold_launch_for_tests, open_url_in_background, shows_url};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -283,9 +283,6 @@ pub(super) async fn request_running_window(
     catch_pause: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     cx: &mut AsyncApp,
 ) -> Result<Option<(String, PageWindow)>, RunningWindowStop> {
-    // An app that has just started may not have its menus yet.
-    let mut asked = ax::NewWindow::NotReady;
-    let mut pipe_page = None;
     // The agents' instance gets its window, and the URL in it, through
     // its pipe, never through its menus or LaunchServices (ADR 0022).
     if let Some(agents) = agents.cloned() {
@@ -295,34 +292,25 @@ pub(super) async fn request_running_window(
             let agents = agents.clone();
             off(cx, move || new_window_in(&agents, url.as_deref(), bounds)).await
         };
-        let failed = match opened {
+        let page = match opened {
             Ok((_, PageWindow::Frameless)) => {
-                match into_display_window(id, agents.pid, url_for_page.clone(), bounds, cx).await {
-                    Ok(()) => {
-                        asked = ax::NewWindow::Pressed;
-                        pipe_page = Some((String::new(), PageWindow::Frameless));
-                        None
-                    }
-                    Err(e) => Some(e),
-                }
+                into_display_window(id, agents.pid, url_for_page, bounds, cx)
+                    .await
+                    .map(|()| (String::new(), PageWindow::Frameless))
             }
-            Ok(page) => {
-                asked = ax::NewWindow::Pressed;
-                pipe_page = Some(page);
-                None
-            }
-            Err(e) => Some(e),
+            Ok(page) => Ok(page),
+            Err(e) => Err(e),
         };
-        if let Some(e) = failed {
-            return Err(RunningWindowStop::Failed(ControlError::failed(format!(
+        return match page {
+            Ok(page) => Ok(Some(page)),
+            Err(e) => Err(RunningWindowStop::Failed(ControlError::failed(format!(
                 "the agents' {name} {e}"
-            ))));
-        }
+            )))),
+        };
     }
+    // An app that has just started may not have its menus yet.
+    let mut asked = ax::NewWindow::NotReady;
     for _ in 0..10 {
-        if agents.is_some() {
-            break;
-        }
         asked = press_new_window(pid, catch_pause.clone(), cx).await;
         if asked != ax::NewWindow::NotReady {
             break;
@@ -372,7 +360,7 @@ pub(super) async fn request_running_window(
     }
     match missing {
         Some(reason) => Err(RunningWindowStop::Missing(reason)),
-        None => Ok(pipe_page),
+        None => Ok(None),
     }
 }
 
@@ -418,26 +406,7 @@ pub(in crate::control::agent) async fn open_url_in_new_window(
             tracing::debug!("launch: URL through the address field: {in_field}");
             Some(
                 in_field
-                    || match open_in_background(
-                        path.to_path_buf(),
-                        Some(target.to_string()),
-                        false,
-                        &Start::default(),
-                        cx,
-                    )
-                    .await
-                    {
-                        Some(outcome) => {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    outcome
-                                        .recv_timeout(Duration::from_secs(10))
-                                        .unwrap_or(false)
-                                })
-                                .await
-                        }
-                        None => false,
-                    },
+                    || open_url_in_background(path.to_path_buf(), target.to_string(), cx).await,
             )
         }
         None => None,

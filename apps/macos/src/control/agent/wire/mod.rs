@@ -19,6 +19,8 @@ use super::Params;
 use super::int_gate;
 use crate::control::server::{ControlError, cast};
 use crate::model::DisplayId;
+use agent_screen_model::window_turn::{self, Promise, Turn};
+use serde_json::Value;
 
 pub(in crate::control) use display::{
     CreateDisplayParams, UsePhoneParams, UseScreenParams, create_display_params, region_arg,
@@ -26,11 +28,10 @@ pub(in crate::control) use display::{
 };
 pub(in crate::control) use input::{
     ClickParams, DragParams, HoldKeyParams, InputQueueParams, KeyParams, MouseButtonParams,
-    ScrollParams, TypeParams, aimed_popup_value, click_params, drag_button_or_left,
-    drag_origin_hint, drag_params, front_queue_operation, front_queue_params, hold_key_params,
-    input_queue_params, key_params, key_text, modifiers, mouse_button_params, phone_click_params,
-    point_hint, point_xy, popup_click_or_drag_point, popup_hold_next, popup_point, scroll_params,
-    type_params,
+    ScrollParams, TypeParams, aimed_popup_value, click_params, drag_origin_hint, drag_params,
+    front_queue_operation, front_queue_params, hold_key_params, input_queue_params, key_params,
+    key_text, modifiers, mouse_button_params, phone_click_params, point_hint, point_xy,
+    popup_click_or_drag_point, popup_hold_next, popup_point, scroll_params, type_params,
 };
 pub(in crate::control) use report::{
     AppNotesDeleteParams, AppNotesSetParams, app_notes_delete_params, app_notes_get_params,
@@ -119,11 +120,87 @@ pub(in crate::control) fn has_phone_arg(p: &Args<'_>) -> bool {
     p.string("phone").is_some()
 }
 
+pub(in crate::control) fn turn_arg(p: &Args<'_>) -> Result<Option<Turn>, ControlError> {
+    match p.raw().get("turn") {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_str()
+            .and_then(Turn::parse)
+            .map(Some)
+            .ok_or_else(|| ControlError::invalid("turn must be use, free or done")),
+    }
+}
+
+pub(in crate::control) fn purpose_arg(p: &Args<'_>) -> Result<Option<String>, ControlError> {
+    let Some(raw) = p.raw().get("purpose") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let text = raw
+        .as_str()
+        .ok_or_else(|| ControlError::invalid("purpose must be a string"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > window_turn::PURPOSE_MAX {
+        return Err(ControlError::invalid(format!(
+            "purpose must be at most {} characters",
+            window_turn::PURPOSE_MAX
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn negotiation_secs(p: &Args<'_>, key: &str) -> Result<Option<u64>, ControlError> {
+    match p.raw().get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let secs = raw.as_u64().ok_or_else(|| {
+                ControlError::invalid(format!("{key} must be a positive integer"))
+            })?;
+            window_turn::clean_expect_secs(secs)
+                .map(Some)
+                .ok_or_else(|| {
+                    ControlError::invalid(format!(
+                        "{key} must be between 1 and {}",
+                        window_turn::MAX_NEGOTIATION_SECS
+                    ))
+                })
+        }
+    }
+}
+
+pub(in crate::control) fn expect_seconds_arg(p: &Args<'_>) -> Result<Option<u64>, ControlError> {
+    negotiation_secs(p, "expectSeconds")
+}
+
+pub(in crate::control) fn promise_arg(
+    p: &Args<'_>,
+    turn: Option<Turn>,
+) -> Result<Promise, ControlError> {
+    let in_seconds = negotiation_secs(p, "inSeconds")?;
+    let at_step_end = match p.raw().get("atStepEnd") {
+        None | Some(Value::Null) => false,
+        Some(raw) => raw
+            .as_bool()
+            .ok_or_else(|| ControlError::invalid("atStepEnd must be a boolean"))?,
+    };
+    if (in_seconds.is_some() || at_step_end) && turn != Some(Turn::Free) {
+        return Err(ControlError::invalid(
+            "inSeconds and atStepEnd require turn free",
+        ));
+    }
+    Ok(Promise {
+        in_seconds,
+        at_step_end,
+    })
+}
+
 pub(in crate::control) fn turn_intent_arg(
     p: &Args<'_>,
 ) -> Result<(Option<String>, Option<u64>), ControlError> {
-    Ok((
-        crate::control::turn::purpose_arg(p.raw())?,
-        crate::control::turn::expect_seconds_arg(p.raw())?,
-    ))
+    Ok((purpose_arg(p)?, expect_seconds_arg(p)?))
 }

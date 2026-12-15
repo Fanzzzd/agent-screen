@@ -323,7 +323,7 @@ fn keep(waited: Duration, report: &str) {
     let Some(folder) = crate::lifecycle::folder() else {
         return;
     };
-    let stamp = crate::lifecycle::stamp().replace([' ', ':'], "-");
+    let stamp = crate::lifecycle::now().replace([' ', ':'], "-");
     let file = folder.join(format!("hang {stamp}.txt"));
     if let Err(error) = fs_err::write(
         &file,

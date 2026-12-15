@@ -20,7 +20,7 @@ fn observe_direct(
     target_window: Option<WindowTarget>,
     need_focus: bool,
 ) -> LiveObservation {
-    let me = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+    let me = crate::num::own_pid();
     let (screen_locked, system_prompt, mut secure_input) = crate::mac::activity::live_guards();
     let front_pid = crate::mac::app::frontmost_pid();
     // A focused password field counts as Secure Input for keyboard steps:
@@ -30,6 +30,14 @@ fn observe_direct(
     }
     let front_self_ui = front_pid == Some(me);
     let front_protected = front_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
+    let hit_at = |at: (f64, f64)| match cg::user_display_hit_at(at) {
+        Some(hit) if hit.owner_known => {
+            let (pids, protected) = resolve_user_display_target(at, hit.target);
+            (Some(pids), protected, hit.is_self_ui, false)
+        }
+        Some(_) => (None, front_protected, front_self_ui, true),
+        None => (None, false, false, true),
+    };
     let (hit_pids, hit_protected, hit_self_ui, hit_unverified) = if let Some(target) = target_window
     {
         let on_screen = windows::on_user_display(display)
@@ -43,28 +51,12 @@ fn observe_direct(
             false,
         )
     } else if let Some(at) = point {
-        match cg::user_display_hit_at(at) {
-            Some(hit) if hit.owner_known => {
-                let (pids, protected) = resolve_user_display_target(at, hit.target);
-                (Some(pids), protected, hit.is_self_ui, false)
-            }
-            Some(_) => (None, front_protected, front_self_ui, true),
-            None => (None, false, false, true),
-        }
+        hit_at(at)
     } else {
         (None, false, false, false)
     };
-    let (to_hit_pids, to_hit_protected, to_hit_self_ui, to_hit_unverified) = match to_point {
-        Some(at) => match cg::user_display_hit_at(at) {
-            Some(hit) if hit.owner_known => {
-                let (pids, protected) = resolve_user_display_target(at, hit.target);
-                (Some(pids), protected, hit.is_self_ui, false)
-            }
-            Some(_) => (None, front_protected, front_self_ui, true),
-            None => (None, false, false, true),
-        },
-        None => (None, false, false, false),
-    };
+    let (to_hit_pids, to_hit_protected, to_hit_self_ui, to_hit_unverified) =
+        to_point.map_or((None, false, false, false), hit_at);
     // Require a confirmed AX focused window ID whose geometry belongs to this
     // User Display under the canonical arrangement rule (never guess from
     // window stacking order or pass on a 1-pixel edge overlap). Only queried
@@ -121,21 +113,9 @@ fn direct_containment_ok(
     ok: &AtomicBool,
     check: impl FnOnce() -> Option<&'static str>,
 ) -> bool {
-    let check_live = || {
-        if !ok.load(Ordering::SeqCst) {
-            return Some("the loan was cancelled");
-        }
+    containment_ok(display, area, ok, || {
         if !crate::autonomy::user_displays() {
             return Some("access to the user's screens was turned off");
-        }
-        if cg::display_bounds(display) != area {
-            return Some("the display geometry changed");
-        }
-        None
-    };
-    containment_ok(display, area, ok, || {
-        if let Some(why) = check_live() {
-            return Some(why);
         }
         let (locked, prompt, secure) = crate::mac::activity::live_guards();
         if locked {
@@ -153,7 +133,16 @@ fn direct_containment_ok(
         }
         // Re-verify cancellation, access toggle, and display geometry after
         // `check()` (which may have performed blocking AX/CG queries).
-        check_live()
+        if !ok.load(Ordering::SeqCst) {
+            return Some("the loan was cancelled");
+        }
+        if !crate::autonomy::user_displays() {
+            return Some("access to the user's screens was turned off");
+        }
+        if cg::display_bounds(display) != area {
+            return Some("the display geometry changed");
+        }
+        None
     })
 }
 

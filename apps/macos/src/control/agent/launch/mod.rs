@@ -197,7 +197,13 @@ pub(super) async fn open_in_background(
             // `open` returns once the app has finished starting, a second
             // or more; the caller watches for the process meanwhile, and
             // hears whether `open` succeeded when it ends.
-            let mut child = open.spawn().ok()?;
+            let mut child = match open.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    tracing::warn!("open spawn failed for {}: {error}", app.display());
+                    return None;
+                }
+            };
             let (done, outcome) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let ok = child.wait().is_ok_and(|s| s.success());
@@ -210,6 +216,25 @@ pub(super) async fn open_in_background(
             Some(outcome)
         })
         .await
+}
+
+pub(super) async fn open_url_in_background(
+    path: std::path::PathBuf,
+    url: String,
+    cx: &mut AsyncApp,
+) -> bool {
+    match open_in_background(path, Some(url), false, &Start::default(), cx).await {
+        Some(outcome) => {
+            cx.background_executor()
+                .spawn(async move {
+                    outcome
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap_or(false)
+                })
+                .await
+        }
+        None => false,
+    }
 }
 
 /// Wait, at most 10 s, until the browser window's page has loaded. A

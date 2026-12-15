@@ -8,7 +8,6 @@ use super::*;
 use crate::control::agent::Params;
 use crate::control::agent::launch::Start;
 use crate::control::agent::screenshot::zoom_region;
-use crate::control::turn::{expect_seconds_arg, promise_arg, purpose_arg, turn_arg};
 use crate::mac::input::Button;
 use crate::model::{Disposition, FrameRequest};
 use agent_screen_mcp::ledger::SavedTurn;
@@ -28,6 +27,7 @@ use agent_screen_model::session::Orphans;
 use agent_screen_model::watch;
 use agent_screen_model::window_turn::{Promise, Turn};
 use serde::Serialize;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -176,10 +176,10 @@ fn click_and_move_requests_decode_real_input_and_modifiers() {
     assert!(parsed_click.modifiers.command && parsed_click.modifiers.shift);
     assert!(parsed_click.real_input);
     assert_eq!(
-        purpose_arg(&click).unwrap().as_deref(),
+        purpose_arg(&Args(&click)).unwrap().as_deref(),
         Some("open context menu")
     );
-    assert_eq!(expect_seconds_arg(&click).unwrap(), Some(10));
+    assert_eq!(expect_seconds_arg(&Args(&click)).unwrap(), Some(10));
     assert!(
         crate::control::front_queue::operation(ControlMethod::Click, &Args(&click))
             .starts_with("click ")
@@ -194,8 +194,11 @@ fn click_and_move_requests_decode_real_input_and_modifiers() {
     });
     assert_eq!(display_id_arg(&Args(&moved)).unwrap(), 7);
     assert_eq!(point_xy(&Args(&moved)).unwrap(), (15.0, 25.0));
-    assert_eq!(purpose_arg(&moved).unwrap().as_deref(), Some("hover"));
-    assert_eq!(expect_seconds_arg(&moved).unwrap(), Some(5));
+    assert_eq!(
+        purpose_arg(&Args(&moved)).unwrap().as_deref(),
+        Some("hover")
+    );
+    assert_eq!(expect_seconds_arg(&Args(&moved)).unwrap(), Some(5));
 }
 
 #[test]
@@ -217,8 +220,11 @@ fn drag_button_and_scroll_requests_decode_real_input_and_modifiers() {
     assert_eq!(parsed_drag.to, (110.0, 220.0));
     assert!(parsed_drag.modifiers.shift && parsed_drag.modifiers.alt);
     assert!(parsed_drag.real_input);
-    assert_eq!(purpose_arg(&drag).unwrap().as_deref(), Some("resize card"));
-    assert_eq!(expect_seconds_arg(&drag).unwrap(), Some(15));
+    assert_eq!(
+        purpose_arg(&Args(&drag)).unwrap().as_deref(),
+        Some("resize card")
+    );
+    assert_eq!(expect_seconds_arg(&Args(&drag)).unwrap(), Some(15));
 
     let button = wire(&MouseButtonRequest {
         display_id: 7,
@@ -234,8 +240,11 @@ fn drag_button_and_scroll_requests_decode_real_input_and_modifiers() {
     assert_eq!(parsed_button.point, Some((33.0, 44.0)));
     assert!(parsed_button.modifiers.control);
     assert!(parsed_button.real_input);
-    assert_eq!(purpose_arg(&button).unwrap().as_deref(), Some("start drag"));
-    assert_eq!(expect_seconds_arg(&button).unwrap(), Some(12));
+    assert_eq!(
+        purpose_arg(&Args(&button)).unwrap().as_deref(),
+        Some("start drag")
+    );
+    assert_eq!(expect_seconds_arg(&Args(&button)).unwrap(), Some(12));
 
     let scroll = wire(&ScrollRequest {
         display_id: 7,
@@ -253,10 +262,10 @@ fn drag_button_and_scroll_requests_decode_real_input_and_modifiers() {
     assert_eq!(parsed_scroll.delta, (-1.0, 5.0));
     assert!(parsed_scroll.modifiers.command);
     assert_eq!(
-        purpose_arg(&scroll).unwrap().as_deref(),
+        purpose_arg(&Args(&scroll)).unwrap().as_deref(),
         Some("zoom canvas")
     );
-    assert_eq!(expect_seconds_arg(&scroll).unwrap(), Some(8));
+    assert_eq!(expect_seconds_arg(&Args(&scroll)).unwrap(), Some(8));
 }
 
 #[test]
@@ -277,8 +286,11 @@ fn keyboard_requests_decode_ime_and_hold_through_production_parsers() {
         parsed_type.input_source.as_deref(),
         Some("com.apple.keylayout.ABC")
     );
-    assert_eq!(purpose_arg(&typed).unwrap().as_deref(), Some("enter query"));
-    assert_eq!(expect_seconds_arg(&typed).unwrap(), Some(6));
+    assert_eq!(
+        purpose_arg(&Args(&typed)).unwrap().as_deref(),
+        Some("enter query")
+    );
+    assert_eq!(expect_seconds_arg(&Args(&typed)).unwrap(), Some(6));
 
     let key = wire(&KeyRequest {
         display_id: 7,
@@ -298,10 +310,10 @@ fn keyboard_requests_decode_ime_and_hold_through_production_parsers() {
         Some("com.apple.keylayout.ABC")
     );
     assert_eq!(
-        purpose_arg(&key).unwrap().as_deref(),
+        purpose_arg(&Args(&key)).unwrap().as_deref(),
         Some("focus address bar")
     );
-    assert_eq!(expect_seconds_arg(&key).unwrap(), Some(4));
+    assert_eq!(expect_seconds_arg(&Args(&key)).unwrap(), Some(4));
 
     let hold = wire(&HoldKeyRequest {
         display_id: 7,
@@ -314,8 +326,11 @@ fn keyboard_requests_decode_ime_and_hold_through_production_parsers() {
     let parsed_hold = hold_key_params(&Args(&hold)).unwrap();
     assert_eq!(parsed_hold.keys, "space");
     assert_eq!(parsed_hold.seconds.to_bits(), 1.5_f64.to_bits());
-    assert_eq!(purpose_arg(&hold).unwrap().as_deref(), Some("pan canvas"));
-    assert_eq!(expect_seconds_arg(&hold).unwrap(), Some(3));
+    assert_eq!(
+        purpose_arg(&Args(&hold)).unwrap().as_deref(),
+        Some("pan canvas")
+    );
+    assert_eq!(expect_seconds_arg(&Args(&hold)).unwrap(), Some(3));
 }
 
 #[test]
@@ -404,11 +419,14 @@ fn access_and_disposition_requests_decode_through_production_parsers() {
     });
     assert_eq!(display_id_arg(&Args(&disp)).unwrap(), 7);
     assert_eq!(disposition_arg(&Args(&disp)).unwrap(), Disposition::Keep);
-    let turn = turn_arg(&disp).unwrap();
+    let turn = turn_arg(&Args(&disp)).unwrap();
     assert_eq!(turn, Some(Turn::Free));
-    assert_eq!(purpose_arg(&disp).unwrap().as_deref(), Some("editing"));
     assert_eq!(
-        promise_arg(&disp, turn).unwrap(),
+        purpose_arg(&Args(&disp)).unwrap().as_deref(),
+        Some("editing")
+    );
+    assert_eq!(
+        promise_arg(&Args(&disp), turn).unwrap(),
         Promise {
             in_seconds: Some(30),
             at_step_end: true,
@@ -457,10 +475,10 @@ fn element_and_watch_requests_decode_through_production_parsers() {
         Some(true)
     );
     assert_eq!(
-        purpose_arg(&elem).unwrap().as_deref(),
+        purpose_arg(&Args(&elem)).unwrap().as_deref(),
         Some("submit dialog")
     );
-    assert_eq!(expect_seconds_arg(&elem).unwrap(), Some(10));
+    assert_eq!(expect_seconds_arg(&Args(&elem)).unwrap(), Some(10));
 
     let wait = wire(&WaitForChangeRequest {
         display_id: 7,
@@ -692,4 +710,52 @@ fn report_and_app_notes_requests_decode_through_production_parsers() {
             reset_defaults: true,
         }
     );
+}
+
+#[test]
+fn turn_arg_rejects_non_string_values_and_allows_absent_or_null() {
+    for valid in [json!({}), json!({"turn": null})] {
+        let map = valid.as_object().unwrap();
+        assert_eq!(turn_arg(&Args(map)).unwrap(), None);
+    }
+    for invalid in [
+        json!({"turn": 123}),
+        json!({"turn": true}),
+        json!({"turn": ["mine"]}),
+        json!({"turn": "unknown"}),
+    ] {
+        let map = invalid.as_object().unwrap();
+        assert_eq!(turn_arg(&Args(map)).unwrap_err().code, "invalid");
+    }
+}
+
+#[test]
+fn drag_params_rejects_unknown_button_and_parses_explicit_button() {
+    let base = json!({"fromX": 1.0, "fromY": 2.0, "toX": 3.0, "toY": 4.0});
+    assert_eq!(
+        drag_params(&Args(base.as_object().unwrap()))
+            .unwrap()
+            .button,
+        Button::Left
+    );
+
+    let right = json!({"fromX": 1.0, "fromY": 2.0, "toX": 3.0, "toY": 4.0, "button": "right"});
+    assert_eq!(
+        drag_params(&Args(right.as_object().unwrap()))
+            .unwrap()
+            .button,
+        Button::Right
+    );
+
+    for invalid in [
+        json!({"fromX": 1.0, "fromY": 2.0, "toX": 3.0, "toY": 4.0, "button": "side"}),
+        json!({"fromX": 1.0, "fromY": 2.0, "toX": 3.0, "toY": 4.0, "button": 123}),
+    ] {
+        assert_eq!(
+            drag_params(&Args(invalid.as_object().unwrap()))
+                .unwrap_err()
+                .code,
+            "invalid"
+        );
+    }
 }

@@ -136,17 +136,6 @@ impl Act<'_> {
         ))
     }
 
-    async fn off_main(
-        &self,
-        cx: &mut AsyncApp,
-        work: Box<dyn FnOnce(&ax::Element) -> bool + Send>,
-    ) -> bool {
-        let element = ax::Sendable(self.element.clone());
-        cx.background_executor()
-            .spawn(async move { work(element.get()) })
-            .await
-    }
-
     async fn perform(&self, name: &'static str, cx: &mut AsyncApp) -> Result<bool, ControlError> {
         if self.forwarder.agent_stopped() {
             return Err(self.stopped_before());
@@ -157,23 +146,20 @@ impl Act<'_> {
         let stop_check = self.forwarder.clone();
         let pid = self.window.pid;
         let opens_menu = self.opens_menu;
-        let done = self
-            .off_main(
-                cx,
-                Box::new(move |e| {
-                    if stop_check.agent_stopped() {
-                        return false;
-                    }
-                    ax::try_action_if(e, name, || {
-                        if opens_menu && !stop_check.agent_stopped() {
-                            crate::mac::menu_guard::before_menu(pid);
-                        }
-                        !stop_check.agent_stopped()
-                    })
-                    .unwrap_or(false)
-                }),
-            )
-            .await;
+        let item = ax::Sendable(self.element.clone());
+        let done = off(cx, move || {
+            if stop_check.agent_stopped() {
+                return false;
+            }
+            ax::try_action_if(item.get(), name, || {
+                if opens_menu && !stop_check.agent_stopped() {
+                    crate::mac::menu_guard::before_menu(pid);
+                }
+                !stop_check.agent_stopped()
+            })
+            .unwrap_or(false)
+        })
+        .await;
         if self.forwarder.agent_stopped() {
             return Err(if done {
                 self.stopped_after()
@@ -250,12 +236,11 @@ impl Act<'_> {
         let window = self.window;
         // Dia answers AXPress with success on an element that lists
         // none and does nothing (#219): such a press is a click.
-        let listed = self
-            .off_main(
-                cx,
-                Box::new(|e| ax::actions(e).iter().any(|a| a == "AXPress")),
-            )
-            .await;
+        let item = ax::Sendable(self.element.clone());
+        let listed = off(cx, move || {
+            ax::actions(item.get()).iter().any(|a| a == "AXPress")
+        })
+        .await;
         let (front, _) = shared_app::front(window, cx).await;
         let user_window = !listed
             && front == Front::FocusUnknown

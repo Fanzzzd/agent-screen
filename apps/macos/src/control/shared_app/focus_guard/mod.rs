@@ -305,28 +305,22 @@ impl FocusGuard {
             return Err(stopped_err());
         }
         self.remember(known_stolen, known_ambiguous);
-        match outcome {
+        let outcome = match outcome {
             Ok(Some(new_user_window)) => {
                 self.current_user_window
                     .store(new_user_window, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
             Ok(None) => return Ok(()),
-            Err(
-                FocusOutcome::Stolen { user_window, .. } | FocusOutcome::Unknown { user_window },
-            ) => {
-                self.current_user_window
-                    .store(user_window, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let Err(outcome) = outcome else {
-            return Ok(());
+            Err(outcome) => outcome,
         };
         let reported_user = match outcome {
             FocusOutcome::Stolen { user_window, .. } | FocusOutcome::Unknown { user_window } => {
                 user_window
             }
         };
+        self.current_user_window
+            .store(reported_user, std::sync::atomic::Ordering::Relaxed);
         let current_beside = Beside {
             focused: reported_user,
             ..self.beside
@@ -393,51 +387,33 @@ fn classify_focus(
     if now == agent_target || agent_host == Some(now) {
         return FocusStatus::Stolen(now);
     }
-    match placement {
-        WindowPlacement::AgentDisplay => FocusStatus::Stolen(now),
-        WindowPlacement::UserDisplay { standard } => {
-            if now_in_user_windows_before {
-                match user_activity {
-                    UserActivity::ActedDuringRead => FocusStatus::Unknown,
-                    UserActivity::IdleThroughout | UserActivity::ActedBefore => {
-                        FocusStatus::UserSwitched(now)
-                    }
-                }
-            } else {
-                // Any brand-new standard (or unknown-subrole) window on the
-                // user's display after user input since capture is strictly
-                // ambiguous between a user's `Cmd+N` and an agent-opened
-                // window coinciding with earlier user input (e.g. typing or
-                // clicking another window): `CGEventSourceSecondsSinceLastEventType`
-                // cannot tell which key/click happened or whether it opened the
-                // window. Returning `Unknown` neither silently adopts an
-                // agent-opened window as `UserSwitched` nor raises an older
-                // window over the user's `Cmd+N` window.
-                match (standard, user_activity) {
-                    (Some(false), _) => FocusStatus::Stolen(now),
-                    (Some(true) | None, UserActivity::IdleThroughout) => FocusStatus::Stolen(now),
-                    (
-                        Some(true) | None,
-                        UserActivity::ActedBefore | UserActivity::ActedDuringRead,
-                    ) => FocusStatus::Unknown,
-                }
+    let standard = match placement {
+        WindowPlacement::AgentDisplay => return FocusStatus::Stolen(now),
+        WindowPlacement::UserDisplay { standard } => standard,
+        WindowPlacement::Unlisted => None,
+    };
+    if now_in_user_windows_before {
+        match user_activity {
+            UserActivity::ActedDuringRead => FocusStatus::Unknown,
+            UserActivity::IdleThroughout | UserActivity::ActedBefore => {
+                FocusStatus::UserSwitched(now)
             }
         }
-        WindowPlacement::Unlisted => {
-            if now_in_user_windows_before {
-                match user_activity {
-                    UserActivity::ActedDuringRead => FocusStatus::Unknown,
-                    UserActivity::IdleThroughout | UserActivity::ActedBefore => {
-                        FocusStatus::UserSwitched(now)
-                    }
-                }
-            } else {
-                match user_activity {
-                    UserActivity::IdleThroughout => FocusStatus::Stolen(now),
-                    UserActivity::ActedBefore | UserActivity::ActedDuringRead => {
-                        FocusStatus::Unknown
-                    }
-                }
+    } else {
+        // Any brand-new standard (or unknown-subrole) window on the user's
+        // display after user input since capture is strictly ambiguous between
+        // a user's `Cmd+N` and an agent-opened window coinciding with earlier
+        // user input (e.g. typing or clicking another window):
+        // `CGEventSourceSecondsSinceLastEventType` cannot tell which key/click
+        // happened or whether it opened the window. Returning `Unknown` neither
+        // silently adopts an agent-opened window as `UserSwitched` nor raises
+        // an older window over the user's `Cmd+N` window.
+        match (standard, user_activity) {
+            (Some(false), _) | (Some(true) | None, UserActivity::IdleThroughout) => {
+                FocusStatus::Stolen(now)
+            }
+            (Some(true) | None, UserActivity::ActedBefore | UserActivity::ActedDuringRead) => {
+                FocusStatus::Unknown
             }
         }
     }

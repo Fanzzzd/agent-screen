@@ -5,7 +5,17 @@ use super::super::input::drag_route::modifier_bits;
 use super::super::input::popups::{Aimed, aimed_at, forget_shown, popup_closed};
 use super::super::input::show_pointer;
 use super::super::{Args, reply};
-use super::{input_queue_action_as, interrupted_note, mode_note, resolve_queue_intent};
+use super::{interrupted_note, mode_note, submit_with_intent, wait_submitted_request};
+
+pub(in crate::control::agent) fn click_verb_label(verb: real_click::Verb) -> &'static str {
+    match verb {
+        real_click::Verb::Click => "Click",
+        real_click::Verb::DoubleClick => "Double-click",
+        real_click::Verb::TripleClick => "Triple-click",
+        real_click::Verb::RightClick => "Right-click",
+        real_click::Verb::MiddleClick => "Middle-click",
+    }
+}
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
@@ -88,31 +98,20 @@ pub(in crate::control::agent) async fn queued_drag(
         .map_err(ControlError::invalid)?;
     let request = core
         .update(cx, |c, cx| {
-            let req = c.input_queue.submit(
-                owner.clone(),
+            submit_with_intent(
+                c,
+                id,
+                &owner,
                 operation,
                 reason,
                 plan.map(agent_screen_model::input_queue::Plan::Drag),
-            )?;
-            let (eff_purpose, eff_expect) =
-                resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
-            if eff_purpose.is_some() || eff_expect.is_some() {
-                c.input_queue
-                    .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
-            }
-            cx.notify();
-            Ok::<_, String>(req)
+                purpose.as_deref(),
+                expect_secs,
+                cx,
+            )
         })
         .map_err(ControlError::invalid)?;
-    let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
-    let state = input_queue_action_as(
-        core,
-        connection,
-        &Args::new(params.as_object().expect("queue params")),
-        true,
-        cx,
-    )
-    .await?;
+    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
     let r = &state["requests"][0];
     match r["state"].as_str() {
         Some("completed") => {
@@ -193,13 +192,7 @@ pub(in crate::control::agent) async fn queued_click(
     let area = plan.area;
     let target = plan.target;
     let (x, y) = real_click::display_point(at, area);
-    let verb = match click.verb() {
-        real_click::Verb::Click => "Click",
-        real_click::Verb::DoubleClick => "Double-click",
-        real_click::Verb::TripleClick => "Triple-click",
-        real_click::Verb::RightClick => "Right-click",
-        real_click::Verb::MiddleClick => "Middle-click",
-    };
+    let verb = click_verb_label(click.verb());
     let reason = format!(
         "{verb} at ({x}, {y}) in {} with the user's pointer",
         plan.app
@@ -219,33 +212,21 @@ pub(in crate::control::agent) async fn queued_click(
             asked_ms: c.input_queue.now(),
             ..plan
         };
-        let request = c
-            .input_queue
-            .submit(
-                owner.clone(),
-                operation,
-                reason,
-                Some(agent_screen_model::input_queue::Plan::Click(plan)),
-            )
-            .map_err(ControlError::invalid)?;
-        let (eff_purpose, eff_expect) =
-            resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
-        if eff_purpose.is_some() || eff_expect.is_some() {
-            c.input_queue
-                .set_intent(&owner, request, eff_purpose.as_deref(), eff_expect);
-        }
-        cx.notify();
+        let request = submit_with_intent(
+            c,
+            id,
+            &owner,
+            operation,
+            reason,
+            Some(agent_screen_model::input_queue::Plan::Click(plan)),
+            purpose.as_deref(),
+            expect_secs,
+            cx,
+        )
+        .map_err(ControlError::invalid)?;
         Ok((owner, request))
     })?;
-    let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
-    let state = input_queue_action_as(
-        core,
-        connection,
-        &Args::new(params.as_object().expect("queue params")),
-        true,
-        cx,
-    )
-    .await?;
+    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
     let r = &state["requests"][0];
     let ran = click_ran(r, &state, verb, (x, y))?;
     // The session is done with the user's pointer unless it has more
@@ -506,31 +487,20 @@ pub(in crate::control::agent) async fn queued_menu_press(
         .map_err(ControlError::invalid)?;
     let request = core
         .update(cx, |c, cx| {
-            let req = c.input_queue.submit(
-                owner.clone(),
+            submit_with_intent(
+                c,
+                id,
+                &owner,
                 operation,
                 reason,
                 Some(agent_screen_model::input_queue::Plan::MenuItem(item)),
-            )?;
-            let (eff_purpose, eff_expect) =
-                resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
-            if eff_purpose.is_some() || eff_expect.is_some() {
-                c.input_queue
-                    .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
-            }
-            cx.notify();
-            Ok::<_, String>(req)
+                purpose.as_deref(),
+                expect_secs,
+                cx,
+            )
         })
         .map_err(ControlError::invalid)?;
-    let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
-    let state = input_queue_action_as(
-        core,
-        connection,
-        &Args::new(params.as_object().expect("queue params")),
-        true,
-        cx,
-    )
-    .await?;
+    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
     let r = &state["requests"][0];
     let ran = match r["state"].as_str() {
         Some("completed") => true,

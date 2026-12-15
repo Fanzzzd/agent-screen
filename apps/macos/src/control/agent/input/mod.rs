@@ -243,15 +243,10 @@ pub(super) async fn drag_to(grab: Grab, to: (f64, f64), cx: &mut AsyncApp) -> bo
         .await
 }
 
-/// A drag an agent holds on a display across calls, from `left_mouse_down`
-/// to `left_mouse_up`, in a web page.
-pub(super) enum Hold {
-    /// Through the app's DevTools pipe.
-    Pipe(devtools::Drag),
-}
-
 thread_local! {
-    static HOLDS: std::cell::RefCell<std::collections::HashMap<DisplayId, Hold>> =
+    /// A drag an agent holds on a display across calls, from `left_mouse_down`
+    /// to `left_mouse_up`, in a web page through the app's DevTools pipe.
+    static HOLDS: std::cell::RefCell<std::collections::HashMap<DisplayId, devtools::Drag>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -263,7 +258,7 @@ pub(super) fn forget_grab(id: DisplayId) {
 
 pub(crate) fn release_hold(id: DisplayId) {
     forget_grab(id);
-    if let Some(Hold::Pipe(drag)) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
+    if let Some(drag) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
         std::thread::spawn(move || drag.cancel());
     }
 }
@@ -274,7 +269,7 @@ pub(super) fn release_hold_on(id: DisplayId, window: u32) {
     let in_window = HOLDS.with(|h| {
         h.borrow()
             .get(&id)
-            .is_some_and(|Hold::Pipe(drag)| drag.window() == window)
+            .is_some_and(|drag| drag.window() == window)
     });
     if in_window {
         release_hold(id);
@@ -375,10 +370,6 @@ pub(super) fn show_pointer(
     })
 }
 
-pub(super) fn modifiers(p: &Args) -> Result<crate::keychord::Modifiers, ControlError> {
-    super::wire::modifiers(p)
-}
-
 /// The user took over display `id` while the agent's input waited to go
 /// out, so the rest of it never went (#287, ADR 0004). `some` when part of
 /// it went out before.
@@ -408,7 +399,7 @@ pub(super) async fn move_pointer(
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
-        let modifiers = modifiers(p)?;
+        let modifiers = super::wire::modifiers(p)?;
         let target_pid = hit_user_display_at(point, cx).await?;
         let area = cg::display_bounds(id);
         let (x, y) = real_click::display_point(point, area);
@@ -435,42 +426,38 @@ pub(super) async fn move_pointer(
         drag_to(grab, point, cx).await;
         return Ok(Arm::Early(reply(json!({}))));
     }
-    match HOLDS.with(|h| h.borrow_mut().remove(&id)) {
-        Some(Hold::Pipe(drag)) => {
-            let generation = live_generation(core, id, cx);
-            if forwarder_stopped(core, id, cx) {
-                off(cx, move || drag.cancel()).await;
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {id}, which let go of the button where it was. Call wait_for_control to wait until they hand it back."
-                )));
-            }
-            show_pointer(core, id, point, false, cx);
-            let mut drag = drag;
-            let (drag, moved) = off(cx, move || {
-                let moved = drag.move_to(point);
-                (drag, moved)
-            })
-            .await;
-            if let Err(e) = moved {
-                off(cx, move || drag.cancel()).await;
-                return Err(ControlError::failed(format!(
-                    "the move didn't reach the page, so the button was let go: {e}"
-                )));
-            }
-            if let Err(err) = ensure_still_acting(
-                core,
-                id,
-                generation,
-                "during the move; the button was let go",
-                cx,
-            ) {
-                off(cx, move || drag.cancel()).await;
-                return Err(err);
-            }
-            HOLDS.with(|h| h.borrow_mut().insert(id, Hold::Pipe(drag)));
-            return Ok(Arm::Early(reply(json!({}))));
+    if let Some(mut drag) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
+        let generation = live_generation(core, id, cx);
+        if forwarder_stopped(core, id, cx) {
+            off(cx, move || drag.cancel()).await;
+            return Err(ControlError::takeover(format!(
+                "the user took over display {id}, which let go of the button where it was. Call wait_for_control to wait until they hand it back."
+            )));
         }
-        None => {}
+        show_pointer(core, id, point, false, cx);
+        let (drag, moved) = off(cx, move || {
+            let moved = drag.move_to(point);
+            (drag, moved)
+        })
+        .await;
+        if let Err(e) = moved {
+            off(cx, move || drag.cancel()).await;
+            return Err(ControlError::failed(format!(
+                "the move didn't reach the page, so the button was let go: {e}"
+            )));
+        }
+        if let Err(err) = ensure_still_acting(
+            core,
+            id,
+            generation,
+            "during the move; the button was let go",
+            cx,
+        ) {
+            off(cx, move || drag.cancel()).await;
+            return Err(err);
+        }
+        HOLDS.with(|h| h.borrow_mut().insert(id, drag));
+        return Ok(Arm::Early(reply(json!({}))));
     }
     guard_agent_point(core, id, point, cx).await?;
     let forwarder = show_pointer(core, id, point, false, cx);

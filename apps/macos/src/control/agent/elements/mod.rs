@@ -361,22 +361,31 @@ async fn menu_bar_items(
     }))
 }
 
-async fn read_text(element: &ax::Element, cx: &mut AsyncApp) -> Reply {
+pub(super) async fn read_element_text(
+    element: &ax::Element,
+    cx: &mut AsyncApp,
+) -> (Option<String>, Option<String>) {
     let item = ax::Sendable(element.clone());
-    let (value, selected) = cx
-        .background_executor()
-        .spawn(async move {
-            let e = item.get();
-            (
-                ax::string_attribute(e, "AXValue"),
-                ax::string_attribute(e, "AXSelectedText"),
-            )
-        })
-        .await;
+    off(cx, move || {
+        let e = item.get();
+        (
+            ax::string_attribute(e, "AXValue"),
+            ax::string_attribute(e, "AXSelectedText"),
+        )
+    })
+    .await
+}
+
+pub(super) fn format_read_text(value: Option<&str>, selected: Option<&str>) -> Reply {
     if value.is_none() && selected.is_none() {
         return Err(ControlError::not_found("the element has no text to read"));
     }
     reply(json!({ "text": value, "selected": selected.filter(|s| !s.is_empty()) }))
+}
+
+async fn read_text(element: &ax::Element, cx: &mut AsyncApp) -> Reply {
+    let (value, selected) = read_element_text(element, cx).await;
+    format_read_text(value.as_deref(), selected.as_deref())
 }
 
 async fn before_action(

@@ -254,11 +254,7 @@ impl Waiter {
     }
 }
 
-fn withdrawn_error(app: &str) -> ControlError {
-    ControlError::failed(format!(
-        "your request for the {app} window was withdrawn: you asked for another window"
-    ))
-}
+use crate::control::agent::withdrawn_error;
 
 /// Another display of this session took the call's place (#500).
 fn replaced_by_error(app: &str, w: u32, to: DisplayId) -> ControlError {

@@ -31,6 +31,21 @@ pub(crate) const DIAGNOSED_ENDS: usize = 8;
 /// hangs.
 static ENDS: Mutex<VecDeque<Ending>> = Mutex::new(VecDeque::new());
 
+/// `~/Library/Logs/Agent Screen/{stem}.log`, or `{stem}-NAME.log` for a test
+/// instance.
+pub(crate) fn log_file(stem: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let name = match agent_screen_mcp::endpoint::instance() {
+        Some(instance) => format!("{stem}-{instance}.log"),
+        None => format!("{stem}.log"),
+    };
+    Some(
+        PathBuf::from(home)
+            .join("Library/Logs/Agent Screen")
+            .join(name),
+    )
+}
+
 fn path() -> Option<PathBuf> {
     // Unit tests never write the user's log: the orphan sweep's test once
     // left 32 fake "ended orphaned MCP process" lines in it.
@@ -41,23 +56,12 @@ fn path() -> Option<PathBuf> {
                 .join("displays.log"),
         );
     }
-    let home = std::env::var_os("HOME")?;
-    let name = match agent_screen_mcp::endpoint::instance() {
-        Some(instance) => format!("displays-{instance}.log"),
-        None => "displays.log".into(),
-    };
-    Some(
-        PathBuf::from(home)
-            .join("Library/Logs/Agent Screen")
-            .join(name),
-    )
+    log_file("displays")
 }
 
-/// One line: local time, the event, the display, its unit number, size and
-/// position, and `detail`.
-pub(crate) fn note(event: &str, id: DisplayId, detail: &str) {
+fn format_note(event: &str, id: DisplayId, detail: &str) -> String {
     let bounds = crate::mac::cg::display_bounds(id);
-    let line = format!(
+    format!(
         "{} {event} display={id} unit={} at={},{} size={}x{} {detail}\n",
         now(),
         crate::mac::cg::unit_number(id),
@@ -65,8 +69,13 @@ pub(crate) fn note(event: &str, id: DisplayId, detail: &str) {
         bounds.y,
         bounds.width,
         bounds.height,
-    );
-    append(&line);
+    )
+}
+
+/// One line: local time, the event, the display, its unit number, size and
+/// position, and `detail`.
+pub(crate) fn note(event: &str, id: DisplayId, detail: &str) {
+    append(&format_note(event, id, detail));
 }
 
 /// Display `id` ended: one line, in this file and the app's log, with the
@@ -150,11 +159,6 @@ pub(crate) fn folder() -> Option<PathBuf> {
     path()?.parent().map(PathBuf::from)
 }
 
-/// The time as log lines show it.
-pub(crate) fn stamp() -> String {
-    now()
-}
-
 /// One line that isn't about one display: local time and `text`.
 pub(crate) fn line(text: &str) {
     append(&format!("{} {text}\n", now()));
@@ -168,17 +172,7 @@ pub(crate) fn critical_line(text: &str) {
 
 /// Like [`note`], guaranteed not to be dropped if the queue is saturated.
 pub(crate) fn critical_note(event: &str, id: DisplayId, detail: &str) {
-    let bounds = crate::mac::cg::display_bounds(id);
-    let line = format!(
-        "{} {event} display={id} unit={} at={},{} size={}x{} {detail}\n",
-        now(),
-        crate::mac::cg::unit_number(id),
-        bounds.x,
-        bounds.y,
-        bounds.width,
-        bounds.height,
-    );
-    append_critical(&line);
+    append_critical(&format_note(event, id, detail));
 }
 
 /// Normal lines waiting for the writer thread. Past this, non-critical lines
