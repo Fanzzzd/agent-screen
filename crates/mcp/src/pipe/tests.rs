@@ -210,7 +210,7 @@ async fn a_restarted_app_gets_the_handshake_again_and_requests_in_flight_fail() 
 /// deterministically proves the connection is marked closed.
 struct DropSignalReader<R> {
     inner: R,
-    on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+    on_drop: Option<oneshot::Sender<()>>,
 }
 
 impl<R> Drop for DropSignalReader<R> {
@@ -237,8 +237,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for DropSignalReader<R> {
 struct PauseOnReplayWrite<W> {
     inner: W,
     seen_hello: bool,
-    on_replay: Option<tokio::sync::oneshot::Sender<()>>,
-    wait_closed: Option<tokio::sync::oneshot::Receiver<()>>,
+    on_replay: Option<oneshot::Sender<()>>,
+    wait_closed: Option<oneshot::Receiver<()>>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for PauseOnReplayWrite<W> {
@@ -284,9 +284,9 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for PauseOnReplayWrite<W> {
 /// reply (not `MAY_HAVE_RUN`), and the next request recovers cleanly.
 #[tokio::test]
 async fn a_request_whose_retry_connection_also_closes_is_still_answered() {
-    let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel();
-    let (retry_done_tx, retry_done_rx) = tokio::sync::oneshot::channel();
-    let (retry_replay_tx, retry_replay_rx) = tokio::sync::oneshot::channel();
+    let (first_done_tx, first_done_rx) = oneshot::channel();
+    let (retry_done_tx, retry_done_rx) = oneshot::channel();
+    let (retry_replay_tx, retry_replay_rx) = oneshot::channel();
     let (conn_tx, mut accepted): (UnboundedSender<DuplexStream>, _) = unbounded_channel();
 
     let state = Arc::new(Mutex::new((
@@ -551,7 +551,7 @@ async fn stopping_the_pipe_aborts_its_forwarder_task() {
     let (client_end, pipe_end) = duplex(1 << 16);
     let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
     let (accepted_tx, mut accepted_rx) = unbounded_channel();
-    let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+    let (drop_tx, drop_rx) = oneshot::channel();
     let drop_tx = Arc::new(Mutex::new(Some(drop_tx)));
     let connect = move || {
         let accepted_tx = accepted_tx.clone();
@@ -601,7 +601,7 @@ async fn write_error_with_delayed_eof_and_immediate_stdin_close_still_fails_requ
     struct FailAfterHello<W> {
         inner: W,
         seen_hello: bool,
-        on_fail: Option<tokio::sync::oneshot::Sender<()>>,
+        on_fail: Option<oneshot::Sender<()>>,
     }
     impl<W: AsyncWrite + Unpin> AsyncWrite for FailAfterHello<W> {
         fn poll_write(
@@ -635,7 +635,7 @@ async fn write_error_with_delayed_eof_and_immediate_stdin_close_still_fails_requ
     let (client_end, pipe_end) = duplex(1 << 16);
     let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
     let (accepted_tx, mut accepted_rx) = unbounded_channel();
-    let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+    let (failed_tx, failed_rx) = oneshot::channel();
     let failed_tx = Arc::new(Mutex::new(Some(failed_tx)));
     let connect = move || {
         let accepted_tx = accepted_tx.clone();
@@ -691,4 +691,86 @@ async fn write_error_with_delayed_eof_and_immediate_stdin_close_still_fails_requ
         .expect("pipe finishes cleanly")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn truncated_eof_fragment_is_discarded_while_complete_final_object_forwards() {
+    let (mut client, mut accepted, _task) = start(Arc::default());
+    client
+        .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .await;
+    let mut app = FakeApp::accept(&mut accepted).await;
+    app.hello().await;
+    assert_eq!(app.next().await["id"], 1);
+    app.out
+        .write_all(br#"{"jsonrpc":"2.0","id":1,"result":{"data":"abc"#)
+        .await
+        .unwrap();
+    drop(app);
+    // Only the clean JSON-RPC error arrives; the broken fragment is dropped.
+    let err = client.next().await;
+    assert_eq!(err["id"], 1);
+    assert_eq!(err["error"]["code"], -32000);
+
+    // A complete JSON object without a trailing newline at EOF still forwards.
+    client
+        .send(json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+        .await;
+    let mut app = FakeApp::accept(&mut accepted).await;
+    app.hello().await;
+    assert_eq!(app.next().await["id"], 2);
+    app.out
+        .write_all(br#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#)
+        .await
+        .unwrap();
+    drop(app);
+    let ok = client.next().await;
+    assert_eq!(ok["id"], 2);
+    assert_eq!(ok["result"]["ok"], true);
+}
+
+#[tokio::test]
+async fn client_request_using_replay_id_succeeds_on_ordinary_and_resumed_connections() {
+    let (mut client, mut accepted, _task) = start(Arc::default());
+    client.send(initialize()).await;
+    let mut app = FakeApp::accept(&mut accepted).await;
+    app.hello().await;
+    assert_eq!(app.next().await["method"], "initialize");
+    app.send(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+        .await;
+    assert_eq!(client.next().await["id"], 1);
+
+    // Ordinary connection (no replay pending): client id equal to REPLAY_ID forwards.
+    client
+        .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "method": "ping" }))
+        .await;
+    assert_eq!(app.next().await["id"], REPLAY_ID);
+    app.send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "result": { "seq": 1 } }))
+        .await;
+    let reply = client.next().await;
+    assert_eq!(reply["id"], REPLAY_ID);
+    assert_eq!(reply["result"]["seq"], 1);
+
+    // Resumed connection: pipe waits for its replay reply before forwarding
+    // the colliding client request, then forwards the client's own reply.
+    drop(app);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "method": "ping" }))
+        .await;
+    let mut resumed = FakeApp::accept(&mut accepted).await;
+    assert!(resumed.hello().await.resumed);
+    assert_eq!(resumed.next().await["method"], "initialize");
+    resumed
+        .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "result": { "replay": true } }))
+        .await;
+    let forwarded = resumed.next().await;
+    assert_eq!(forwarded["method"], "ping");
+    assert_eq!(forwarded["id"], REPLAY_ID);
+    resumed
+        .send(json!({ "jsonrpc": "2.0", "id": REPLAY_ID, "result": { "seq": 2 } }))
+        .await;
+    let reply2 = client.next().await;
+    assert_eq!(reply2["id"], REPLAY_ID);
+    assert_eq!(reply2["result"]["seq"], 2);
 }

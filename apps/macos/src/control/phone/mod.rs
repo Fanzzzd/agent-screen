@@ -11,6 +11,8 @@
 mod actions;
 mod elements;
 mod takeover;
+#[cfg(test)]
+mod tests;
 
 use super::agent::Args;
 use super::agent::wire::{self, UsePhoneParams};
@@ -587,7 +589,12 @@ fn noted(output: ActionOutput) -> Value {
     out
 }
 
-async fn screenshot(
+/// Capture a phone screenshot and re-verify ownership and attachment
+/// generation. Ownership/lifetime errors are returned in the outer `Err`;
+/// ordinary device capture failures while still attached are returned in the
+/// inner `Ok(Err(_))` so callers with an optional image (`windowState`) can
+/// omit the image without masking detach or owner-change errors.
+async fn capture_screenshot(
     core: &Entity<Core>,
     connection: u64,
     handle: DisplayId,
@@ -595,21 +602,24 @@ async fn screenshot(
     attachment_id: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Value, ControlError> {
+) -> Result<Result<Value, String>, ControlError> {
     let target = info.clone();
-    let (shot, decoded) = off(cx, move || {
+    let captured = off(cx, move || {
         let shot = phone::capture(&target)?;
         let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
             .ok()
             .map(|(pb, _, _)| phone::stream::SendPixelBuffer(pb));
         Ok::<_, String>((shot, decoded))
     })
-    .await
-    .map_err(ControlError::failed)?;
+    .await;
     let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;
     if now_att != attachment_id {
         return Err(ended(handle, EndReason::Finished, true));
     }
+    let (shot, decoded) = match captured {
+        Ok(ok) => ok,
+        Err(err) => return Ok(Err(err)),
+    };
     core.update(cx, |c, cx| {
         c.phones
             .update_screen_size(&info.id, (shot.width, shot.height));
@@ -620,12 +630,26 @@ async fn screenshot(
     if let Some(pb) = decoded {
         push_decoded_frame_to_ui(info.id.clone(), pb, cx);
     }
-    Ok(json!({
+    Ok(Ok(json!({
         "data": data,
         "mimeType": "image/png",
         "width": width,
         "height": height,
-    }))
+    })))
+}
+
+async fn screenshot(
+    core: &Entity<Core>,
+    connection: u64,
+    handle: DisplayId,
+    info: &PhoneInfo,
+    attachment_id: u64,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Value, ControlError> {
+    capture_screenshot(core, connection, handle, info, attachment_id, p, cx)
+        .await?
+        .map_err(ControlError::failed)
 }
 
 /// A display method on a phone handle (ADR 0033).

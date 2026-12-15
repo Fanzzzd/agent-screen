@@ -1,8 +1,23 @@
-# A window another session holds goes to a new session only on the user's word
+# Another session's window
+
+Superseded in part, 2026-12-15, by [ADR 0030](0030-sessions-take-turns-at-a-window.md). A window a live Agent Session holds moves by Window Turn; where "The original decision" below sends it to the card, ADR 0030 rules instead. The old title, "A window another session holds goes to a new session only on the user's word", stated that rule. The record still rules a Review Display's window, a Protected App's window, a display no session holds and the user's words. "Which rule applies" says which rule covers a window.
 
 Amended, 2026-12-11: a window on a live Agent Display no session holds, such as one the user made with Peek's +, is the user's window, as on their screen. `place_window` takes it by the Autonomy Mode or asks on the card, and never tells the agent to ask the user. See "A display no session holds" below.
 
 Amended, 2026-12-03, by [ADR 0030](0030-sessions-take-turns-at-a-window.md): a window a live session holds now moves by Window Turn, with no card, in every Autonomy Mode. This record still covers a Review Display's window, a Protected App's window and the user's words naming the app. The holder hears of a move in `turns`, not in `given`.
+
+## Which rule applies (2026-12-15)
+
+`place_window` reads where the window is (`held::Place`, `take_held`). When the user answers a card, Agent Screen reads it again (`where_now`), and the fresh reading decides by the same rule:
+
+- On a live session's display, or on the user's screen while a live display of that session records it or started its app: Window Turn, with no card, in every Autonomy Mode (ADR 0030). A Takeover of the holder's display or its Disconnect Grace makes the asker wait. A Protected App's window is the exception: the card names the holder, unless No restrictions is on ([ADR 0032](0032-user-displays-and-unrestricted-mode.md)), and then it goes by turn.
+- On a Review Display: the Review rule of [ADR 0025](0025-autonomy-modes.md). Ask and Auto open the card, and YOLO moves it, unless it is a Protected App's or a Kept Window and No restrictions is off: then the card asks in YOLO too. No mode moves it while the screen is locked (`autonomy::decide`). Hand Over takes it out of review.
+- On a live Agent Display no session holds: the user-window rule of ADR 0025, as on the user's screen. The take is a Handover whose home stays that display (below).
+- The user's words naming the app move a held window at once, after an input call in flight ends, and it does not come back (ADR 0030).
+
+Where a card applies, Hand Over still checks the holder again when the user answers, and a Takeover of the holder's display doesn't stop it.
+
+## The original decision (2026-11-14)
 
 `place_window` used to refuse a window on another Agent Session's display, saying other agent sessions held it. One session needed WeChat while another session's display had it. It could only message the other session and ask it to let go, and neither agent could tell whether the user wanted that. Moving the window without the user is ruled out: from the window alone, Agent Screen can't tell whether the holder is still working in it.
 
