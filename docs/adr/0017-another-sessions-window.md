@@ -8,10 +8,10 @@ Amended, 2026-12-03, by [ADR 0030](0030-sessions-take-turns-at-a-window.md): a w
 
 ## Which rule applies (2026-12-15)
 
-`place_window` reads where the window is once (`held::Place`), and the same reading decides at the card's answer and at the move (`take_held`):
+`place_window` reads where the window is (`held::Place`, `take_held`). When the user answers a card, Agent Screen reads it again (`where_now`), and the fresh reading decides by the same rule:
 
 - On a live session's display, or on the user's screen while a live display of that session records it or started its app: Window Turn, with no card, in every Autonomy Mode (ADR 0030). A Takeover of the holder's display or its Disconnect Grace makes the asker wait. A Protected App's window is the exception: the card names the holder, unless No restrictions is on ([ADR 0032](0032-user-displays-and-unrestricted-mode.md)), and then it goes by turn.
-- On a Review Display: the Review rule of [ADR 0025](0025-autonomy-modes.md). Ask and Auto open the card, YOLO moves it, and Hand Over takes it out of review.
+- On a Review Display: the Review rule of [ADR 0025](0025-autonomy-modes.md). Ask and Auto open the card, and YOLO moves it, unless it is a Protected App's or a Kept Window and No restrictions is off: then the card asks in YOLO too. No mode moves it while the screen is locked (`autonomy::decide`). Hand Over takes it out of review.
 - On a live Agent Display no session holds: the user-window rule of ADR 0025, as on the user's screen. The take is a Handover whose home stays that display (below).
 - The user's words naming the app move a held window at once, after an input call in flight ends, and it does not come back (ADR 0030).
 

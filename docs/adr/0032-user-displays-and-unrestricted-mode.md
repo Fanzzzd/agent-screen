@@ -38,13 +38,13 @@ macOS itself enforces TCC and WindowServer restrictions on certain privileged pr
 
 ## Which check decides (2026-12-15)
 
-An action on a User Display meets these checks in order, and the first that refuses or asks decides:
+An action on a User Display passes three stages. Approval happens before verification, so an approved action can still fail when it runs.
 
-1. Admission: Allow agents on your screens is on (else `"disabled"`), and the display supports the operation (`display_policy::admit`).
-2. Refusals nothing lifts: a locked screen, Agent Screen's own windows, a changed display geometry, and a target that changed while the action waited. Stop and the Red Glow apply in every mode.
-3. With No restrictions off: a target in a Protected App, a drag's destination included, or a macOS prompt on screen needs the user's Allow on that action's own card, in every mode (`direct_input::needs_user_allow`). Secure Input, password fields and targets whose app can't be verified are refused, Allow or not.
-4. The Autonomy Mode: Ask asks on the card, Auto runs At Rest and stops at the user's touch, YOLO runs. No restrictions lifts step 3 only, so Ask still asks.
-5. The grant's close: when every loan in it was direct, the user did not touch, and the armed hold kept no keys, focus and the pointer stay where the action left them (`autonomy::grant_close_for_grant`). Otherwise the grant restores them (ADR 0025).
+1. Admission, when the call arrives: Allow agents on your screens is on (else `"disabled"`), and the display supports the operation (`display_policy::admit`).
+2. Approval, when the request enters the queue (`direct_input::needs_user_allow`). With No restrictions off, a target in a Protected App, a drag's destination included, or a macOS prompt on screen needs the user's Allow on that action's own card, in every mode. Everything else follows the Autonomy Mode: Ask asks on the card, Auto runs At Rest and stops at the user's touch, YOLO runs. No restrictions lifts the Allow-only rule, so Ask still asks.
+3. Verification, just before the action fires and per step (`direct_input::verify_execution`). It refuses whatever the approval: a locked screen, Agent Screen's own windows, a changed display geometry, and a target that changed while the action waited. With No restrictions off it also refuses Secure Input, password fields and targets whose app can't be verified, and a Protected App or a macOS prompt the user did not allow on this action's card. Stop and the Red Glow apply in every mode.
+
+At the grant's close, focus and the pointer stay where the action left them when every loan in it was direct, the user did not touch, and the armed hold kept no keys (`autonomy::grant_close_for_grant`). A grant the user opened with Allow and then ended by touching the mouse or keyboard restores nothing either (ADR 0013, `Queue::user_input`). Any other grant restores them (ADR 0025).
 
 ## Considered options
 
