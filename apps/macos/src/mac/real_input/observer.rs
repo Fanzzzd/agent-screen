@@ -14,10 +14,6 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
-pub(super) static ARMED: AtomicBool = AtomicBool::new(false);
-
-pub(super) static TOUCHED: AtomicBool = AtomicBool::new(false);
-
 /// A monotonic token representing one uninterrupted span of observer
 /// watching. Any tap disable, recovery, or debug-down transition produces a
 /// new token so callers comparing two tokens never miss an outage in between.
@@ -389,7 +385,7 @@ fn notify_user_took_input() {
 
 fn observer_disabled() {
     OBSERVER.disable();
-    if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
+    if super::turn::touch() {
         notify_user_took_input();
     }
 }
@@ -495,7 +491,7 @@ pub(crate) fn user_event_at(kind: CGEventType, button_number: i64, timestamp: u6
 /// Called outside `armed_hold`'s state lock after `held_user_buttons` already
 /// ran inside it.
 pub(crate) fn note_user_touch(kind: CGEventType) {
-    if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
+    if super::turn::touch() {
         // Which input it was: a grant that ends "at the user's touch" says
         // what touched it.
         tracing::info!("input queue: the user's input ({}) ends the grant", kind.0);

@@ -234,7 +234,10 @@ fn start_id_inner(mode: Mode, borrow: bool) -> Option<u64> {
     start_id_with(
         mode,
         borrow,
-        || {
+        |id| {
+            if !super::real_input::start_hold(id, borrow) {
+                return false;
+            }
             CGEvent::tap_enable(&tap.0, true);
             CGEvent::tap_is_enabled(&tap.0)
         },
@@ -245,7 +248,7 @@ fn start_id_inner(mode: Mode, borrow: bool) -> Option<u64> {
 fn start_id_with(
     mode: Mode,
     borrow: bool,
-    enable_and_check: impl FnOnce() -> bool,
+    enable_and_check: impl FnOnce(u64) -> bool,
     disable: impl FnOnce(),
 ) -> Option<u64> {
     let mut s = state();
@@ -270,7 +273,8 @@ fn start_id_with(
     // nothing holds the user's keys, and the mode opens no grant (#342).
     // Checking under `STATE` keeps `hold_active` and `seen` from observing a
     // half-armed hold or racing with tap enable/disable.
-    if !enable_and_check() {
+    if !enable_and_check(id) {
+        super::real_input::drained(id);
         *s = State::Idle;
         disable();
         drop(s);
@@ -528,7 +532,8 @@ pub(crate) fn disarm_if_empty() -> bool {
             }
             true
         }
-        State::Armed { held, .. } if held.is_empty() => {
+        State::Armed { id, held, .. } if held.is_empty() => {
+            super::real_input::drained(*id);
             *s = State::Idle;
             if let Some(tap) = TAP.get() {
                 CGEvent::tap_enable(&tap.0, false);

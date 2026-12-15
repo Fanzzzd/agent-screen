@@ -47,26 +47,7 @@ impl Shell {
             return;
         }
         let approval = self.core.read(cx).input_queue.queue.approval();
-        cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_executor()
-                .spawn(async { crate::mac::real_input::save() })
-                .await;
-            this.update(cx, |shell, cx| {
-                let granted = shell.core.update(cx, |core, cx| {
-                    let granted = core.input_queue.approve_hands(id, approval);
-                    cx.notify();
-                    granted
-                });
-                if granted {
-                    shell.real_saved.get_or_insert(saved);
-                }
-                shell.drive_queue(cx);
-                shell.sync_card(cx);
-            })
-            .ok();
-        })
-        .detach();
+        Self::approve_input(approval, Some(id), cx);
     }
 
     /// Show the Input Bar while a grant or a Keyboard Borrow lasts, at the
@@ -150,24 +131,46 @@ impl Shell {
         // Accessibility for its windows, which can take seconds while that
         // app is busy (#287). A grant arms only after the user has been
         // idle a second, so waiting for it changes no order.
+        Self::approve_input(approval, None, cx);
+    }
+
+    fn approve_input(approval: u64, hands: Option<DisplayId>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let saved = cx
-                .background_executor()
-                .spawn(async { crate::mac::real_input::save() })
-                .await;
-            this.update(cx, |shell, cx| {
-                let granted = shell.core.update(cx, |core, cx| {
-                    let granted = core.input_queue.approve(approval);
-                    cx.notify();
-                    granted
-                });
-                if granted {
-                    shell.real_saved.get_or_insert(saved);
+            loop {
+                let saved = cx
+                    .background_executor()
+                    .spawn(async { crate::mac::real_input::save() })
+                    .await;
+                let retry = this
+                    .update(cx, |shell, cx| {
+                        if saved.is_none() && shell.real_saved.is_none() {
+                            // A borrow or another pending approval owns the turn.
+                            // Keep the original card serial through the wait.
+                            return shell.core.read(cx).input_queue.queue.approval() == approval;
+                        }
+                        let granted = shell.core.update(cx, |core, cx| {
+                            let granted = match hands {
+                                Some(id) => core.input_queue.approve_hands(id, approval),
+                                None => core.input_queue.approve(approval),
+                            };
+                            cx.notify();
+                            granted
+                        });
+                        if granted && let Some(saved) = saved {
+                            shell.real_saved.get_or_insert(saved);
+                        }
+                        shell.drive_queue(cx);
+                        shell.sync_card(cx);
+                        false
+                    })
+                    .unwrap_or(false);
+                if !retry {
+                    break;
                 }
-                shell.drive_queue(cx);
-                shell.sync_card(cx);
-            })
-            .ok();
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
         })
         .detach();
     }
@@ -231,7 +234,6 @@ impl Shell {
         if !granted {
             self.sync_glow(cx);
             self.sync_bar(false, cx);
-            real_input::arm(false);
             // A disabled observer revoked the previous grant. Restore the
             // tap only after its loan and cleanup have both finished; the
             // waiting requests still need a fresh Allow.
@@ -283,7 +285,11 @@ impl Shell {
                 );
                 return;
             }
-            real_input::arm(true);
+            let Some(saved) = &self.real_saved else {
+                self.revoke_input(cx);
+                return;
+            };
+            saved.arm();
         }
         // In YOLO, once the user's first input is held, no further loan
         // starts: the running one has its grace, then the grant ends.
@@ -370,7 +376,6 @@ impl Shell {
         let cleaned = move |shell: &mut Self, cx: &mut Context<Self>| {
             shell.restoring = false;
             shell.sync_glow(cx);
-            real_input::arm(false);
             shell.core.update(cx, |core, cx| {
                 core.input_queue.ended(end);
                 cx.notify();
@@ -391,7 +396,7 @@ impl Shell {
         let started = Instant::now();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .spawn(async move { real_input::restore(saved) })
+                .spawn(async move { real_input::restore(&saved) })
                 .await;
             this.update(cx, |shell, cx| {
                 shell.glow.restored(Some(started.elapsed()));
@@ -467,9 +472,7 @@ impl Shell {
                         Ok(turns) => turns,
                         Err(outcome) => return (outcome, None),
                     };
-                    if detach && !real_input::associate_mouse(false) {
-                        tracing::warn!("autonomy: the mouse couldn't be detached for the loan");
-                    }
+                    let _detached = detach.then(real_input::detach_mouse).flatten();
                     let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                     let outcome = crate::loan::execute(display, plan, &ok, user_allowed);
                     drop(turns);
@@ -479,9 +482,6 @@ impl Shell {
                             crate::mac::popups::opened_by_click(display, pid, &before, &ok)
                                 .map(|popup| (pid, popup, before))
                         });
-                    if detach {
-                        real_input::associate_mouse(true);
-                    }
                     (outcome, popup)
                 })
                 .await;

@@ -1,0 +1,142 @@
+use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, watching};
+use agent_screen_model::pointer_turn::{PointerTurn, Session};
+use objc2_core_foundation::CGPoint;
+use parking_lot::Mutex;
+use std::sync::LazyLock;
+
+pub(super) static TURN: LazyLock<Mutex<PointerTurn>> = LazyLock::new(Mutex::default);
+
+pub(super) fn return_pointer(home: (f64, f64)) {
+    // SAFETY: the displaced holder supplied a global point. TURN excludes a new placement.
+    unsafe { CGWarpMouseCursorPosition(CGPoint::new(home.0, home.1)) };
+}
+
+pub(crate) fn armed() -> bool {
+    TURN.lock().armed()
+}
+pub(crate) fn touched() -> bool {
+    TURN.lock().touched() || !watching()
+}
+pub(super) fn touch() -> bool {
+    TURN.lock().touch()
+}
+pub(crate) fn holding(pid: i32) -> bool {
+    TURN.lock().holding(pid)
+}
+
+pub(crate) fn start_hold(id: u64, borrow: bool) -> bool {
+    TURN.lock().hold(id, borrow)
+}
+pub(crate) fn drained(id: u64) {
+    TURN.lock().drained(id);
+}
+
+pub(crate) struct SessionTurn;
+impl Drop for SessionTurn {
+    fn drop(&mut self) {
+        TURN.lock().finish();
+    }
+}
+
+pub(crate) fn keyboard_borrow() -> Option<SessionTurn> {
+    session(Session::KeyboardBorrow)
+}
+
+pub(super) fn session(kind: Session) -> Option<SessionTurn> {
+    let mut turn = TURN.lock();
+    if let Some(home) = turn.start(kind)?.return_to {
+        return_pointer(home);
+    }
+    Some(SessionTurn)
+}
+
+pub(crate) struct Detached;
+impl Drop for Detached {
+    fn drop(&mut self) {
+        let mut turn = TURN.lock();
+        if !associate() {
+            turn.reconnecting();
+            tracing::warn!("input queue: retrying mouse association in the background");
+            std::thread::spawn(|| {
+                recover_mouse(&TURN, associate, || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                });
+            });
+        } else {
+            turn.attached();
+        }
+    }
+}
+
+fn associate() -> bool {
+    // SAFETY: reconnect the session mouse under TURN, excluding other holders.
+    unsafe { CGAssociateMouseAndMouseCursorPosition(true) == 0 }
+}
+
+// The cursor guard sleeps indefinitely on physical-only configurations.
+// Only Detached can start recovery, and another detach waits for success.
+fn recover_mouse(turn: &Mutex<PointerTurn>, mut connect: impl FnMut() -> bool, wait: impl Fn()) {
+    loop {
+        wait();
+        let mut turn = turn.lock();
+        if connect() {
+            turn.attached();
+            return;
+        }
+    }
+}
+
+pub(crate) fn detach_mouse() -> Option<Detached> {
+    let mut turn = TURN.lock();
+    if !turn.detach() {
+        return None;
+    }
+    // SAFETY: detach only inside an armed grant, paired with Detached::drop.
+    if unsafe { CGAssociateMouseAndMouseCursorPosition(false) } != 0 {
+        turn.attached();
+        tracing::warn!("autonomy: the mouse couldn't be detached for the loan");
+        return None;
+    }
+    Some(Detached)
+}
+
+pub(crate) fn try_cursor_guard_turn<R>(at: (f64, f64), f: impl FnOnce() -> R) -> Option<R> {
+    let turn = TURN.try_lock()?;
+    turn.guards(at).then(f)
+}
+
+pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce((f64, f64)) -> Option<R>) -> Option<R> {
+    let turn = TURN.lock();
+    let at = super::cursor_location()?;
+    if turn.guards(at) { f(at) } else { None }
+}
+
+#[test]
+fn physical_only_recovery_retries_without_a_cursor_guard_or_another_grant() {
+    let turn = Mutex::new(PointerTurn::default());
+    let (grant, _) = turn.lock().save((5., 6.)).unwrap();
+    turn.lock().arm(grant);
+    assert!(turn.lock().detach());
+    turn.lock().reconnecting();
+    turn.lock().end(grant);
+    let mut attempts = 0;
+    recover_mouse(
+        &turn,
+        || {
+            attempts += 1;
+            attempts == 4
+        },
+        || {
+            assert!(
+                turn.try_lock()
+                    .unwrap()
+                    .start(Session::KeyboardBorrow)
+                    .is_none()
+            );
+        },
+    );
+    assert_eq!(attempts, 4);
+    assert!(turn.lock().start(Session::KeyboardBorrow).is_some());
+    turn.lock().finish();
+    assert!(turn.lock().save((5., 6.)).is_some());
+}

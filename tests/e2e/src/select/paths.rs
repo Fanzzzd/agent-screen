@@ -227,6 +227,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/placement/**", &[Windows]),
     ("crates/model/src/popup_hold/**", &[InputQueue, AgentInput]),
     ("crates/model/src/pointer_geometry.rs", &[Viewer]),
+    (
+        "crates/model/src/pointer_turn.rs",
+        &[InputQueue, Autonomy, InputMethod, Displays],
+    ),
     ("crates/model/src/real_click/**", &[InputQueue]),
     ("crates/model/src/real_drag.rs", &[InputQueue]),
     ("crates/model/src/regather/**", &[Displays, Windows]),

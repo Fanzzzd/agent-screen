@@ -1,6 +1,8 @@
-use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, touched};
+use super::turn::{TURN, return_pointer};
+use super::{CGWarpMouseCursorPosition, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
+use agent_screen_model::pointer_turn::Grant;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::CGEvent;
 use std::sync::atomic::Ordering;
@@ -9,9 +11,9 @@ use std::time::Duration;
 
 /// The pointer, front app and its focused window at grant start, to put
 /// back when it ends normally.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct Saved {
-    pub pointer: (f64, f64),
+    grant: Grant,
     pub front: Option<i32>,
     /// The front app's focused window. A loan in the same app, as the
     /// agent's Chrome window beside the user's, makes its own window main,
@@ -22,10 +24,30 @@ pub(crate) struct Saved {
     pub main: Option<u32>,
 }
 
-pub(crate) fn save() -> Saved {
-    let pointer = CGEvent::new(None)
-        .map(|e| CGEvent::location(Some(&e)))
-        .map_or((0.0, 0.0), |p| (p.x, p.y));
+impl Drop for Saved {
+    fn drop(&mut self) {
+        TURN.lock().end(self.grant);
+    }
+}
+
+impl Saved {
+    pub(crate) fn arm(&self) {
+        TURN.lock().arm(self.grant);
+    }
+    pub(crate) fn pointer(&self) -> Option<(f64, f64)> {
+        TURN.lock().saved_position(self.grant)
+    }
+}
+
+pub(crate) fn save() -> Option<Saved> {
+    let grant = {
+        let mut turn = TURN.lock();
+        let (grant, home) = turn.save(cursor_location()?)?;
+        if let Some(home) = home {
+            return_pointer(home);
+        }
+        grant
+    };
     let front = crate::mac::app::frontmost_pid();
     let theirs = front.filter(|&p| p != crate::num::own_pid());
     let window = theirs.and_then(crate::mac::ax::focused_window_id);
@@ -35,12 +57,12 @@ pub(crate) fn save() -> Saved {
         unsafe { app.set_messaging_timeout(0.1) };
         crate::mac::ax::window_id(&*crate::mac::ax::element_attribute(&app, "AXMainWindow")?)
     });
-    Saved {
-        pointer,
+    Some(Saved {
+        grant,
         front,
         window,
         main,
-    }
+    })
 }
 
 /// After the front app changes back, before held keys go out to it.
@@ -48,8 +70,8 @@ const REPLAY_SETTLE: Duration = Duration::from_millis(200);
 
 /// Put the pointer and front app back. Not after the user took control:
 /// that would undo what they just did.
-pub(crate) fn restore(saved: Saved) {
-    restore_with(saved, touched);
+pub(crate) fn restore(saved: &Saved) {
+    restore_with(saved, false, touched);
 }
 
 /// Put them back after a grant the Autonomy Mode opened, touched or not:
@@ -57,9 +79,11 @@ pub(crate) fn restore(saved: Saved) {
 /// pointer, front app and window are back (ADR 0025). Whether their
 /// focused window is key again: their app in front, and that window
 /// focused in it. Without both, the held key downs are dropped.
-pub(crate) fn restore_by_mode(saved: Saved) -> bool {
+pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     let before = crate::mac::app::frontmost_pid();
-    restore_with(saved, || false);
+    if !restore_with(saved, true, || false) {
+        return false;
+    }
     let Some(front) = saved.front else {
         return true;
     };
@@ -87,7 +111,7 @@ pub(crate) fn restore_by_mode(saved: Saved) -> bool {
 /// Whether `saved`'s front app and focused window are still in front, so
 /// what an armed hold kept may go out with nothing put back: the grant
 /// ended before any loan moved them (#342).
-pub(crate) fn still_front(saved: Saved) -> bool {
+pub(crate) fn still_front(saved: &Saved) -> bool {
     let Some(front) = saved.front else {
         return false;
     };
@@ -109,19 +133,22 @@ pub(crate) fn cursor_location() -> Option<(f64, f64)> {
     })
 }
 
-fn restore_with(saved: Saved, touched: fn() -> bool) {
+fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> bool {
     let now = CGEvent::new(None).map(|e| CGEvent::location(Some(&e)));
     tracing::info!(
         "input queue: restoring the pointer and front app; pointer at {:?}",
         now.map(|p| (p.x, p.y))
     );
     if touched() {
-        return;
+        return false;
     }
-    // SAFETY: both calls take plain values and only move and reattach the cursor, as the loan's end must (ADR 0025).
-    unsafe {
-        CGWarpMouseCursorPosition(CGPoint::new(saved.pointer.0, saved.pointer.1));
-        CGAssociateMouseAndMouseCursorPosition(true);
+    {
+        let turn = TURN.lock();
+        let Some(point) = turn.restore(saved.grant, by_mode) else {
+            return false;
+        };
+        // SAFETY: this grant still owns the saved global point under TURN.
+        unsafe { CGWarpMouseCursorPosition(CGPoint::new(point.0, point.1)) };
     }
     if !touched()
         && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())
@@ -159,6 +186,7 @@ fn restore_with(saved: Saved, touched: fn() -> bool) {
         // the loan's app; the user's touch stops the wait.
         crate::mac::ime::return_front_unless(front, touched);
     }
+    true
 }
 
 /// While AeroSpace runs: how long after a loan's AX writes it keeps

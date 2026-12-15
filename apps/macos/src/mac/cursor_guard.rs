@@ -17,7 +17,7 @@
 //!   fallback cadence while any guarded display is online (catching programmatic
 //!   warps such as AeroSpace's `CGWarpMouseCursorPosition` or `move-mouse`, and
 //!   working even without Accessibility or while the main run loop stalls).
-//!   Before warping, the worker re-reads live CoreGraphics display bounds and
+//!   Before warping, the worker refreshes display bounds, reads live
 //!   cursor coordinates inside `real_input::with_cursor_guard_turn` and verifies
 //!   no display reconfiguration intervened, then sleeps with zero wakeups when
 //!   no guarded display is online.
@@ -357,7 +357,7 @@ unsafe extern "C-unwind" fn cursor_event_seen(
     let loc = CGEvent::location(Some(cg_event));
     let at = (loc.x, loc.y);
     let mut wake_worker = false;
-    let _ = super::real_input::try_cursor_guard_turn(|| {
+    let _ = super::real_input::try_cursor_guard_turn(at, || {
         let Some(mut state) = SHARED.state.try_lock() else {
             return;
         };
@@ -490,48 +490,39 @@ fn check_and_pull_back(
     from_tap: bool,
 ) -> Option<(f64, f64)> {
     let initial = cg::display_change_state();
-    if super::real_input::in_use()
-        || initial.reconfiguring
-        || initial.generation != layout_generation
-    {
+    if initial.reconfiguring || initial.generation != layout_generation {
         return None;
     }
-    let event = CGEvent::new(None)?;
-    let loc = CGEvent::location(Some(&event));
-    let at = (loc.x, loc.y);
-    match layout.decide(at, last_good) {
+    let first = super::real_input::with_cursor_guard_turn(|at| Some(layout.decide(at, last_good)))?;
+    match first {
         Decision::Keep { last_good } => Some(last_good),
         Decision::Ignore => None,
-        Decision::PullBack { .. } => super::real_input::with_cursor_guard_turn(|| {
-            // Refresh live bounds BEFORE reading the live cursor so a user who
-            // moved back onto a visible screen during `read_layout` is observed
-            // on the visible screen and never warped.
+        Decision::PullBack { .. } => {
             let live_layout = read_layout(owned_virtual);
-            let live_event = CGEvent::new(None)?;
-            let live_loc = CGEvent::location(Some(&live_event));
-            let live_at = (live_loc.x, live_loc.y);
-            let current = cg::display_change_state();
-            if !geometry_unchanged(layout, &live_layout, layout_generation, current) {
-                return None;
-            }
-            match live_layout.decide(live_at, last_good) {
-                Decision::Keep { last_good } => Some(last_good),
-                Decision::Ignore => None,
-                Decision::PullBack { to } => {
-                    let final_state = cg::display_change_state();
-                    if final_state.reconfiguring || final_state.generation != layout_generation {
-                        return None;
-                    }
-                    CGWarpMouseCursorPosition(CGPoint::new(to.0, to.1));
-                    CGAssociateMouseAndMouseCursorPosition(true);
-                    tracing::debug!(
-                        "cursor pulled back from {live_at:?} to {to:?} (tap={from_tap})"
-                    );
-                    Some(to)
+            super::real_input::with_cursor_guard_turn(|live_at| {
+                let current = cg::display_change_state();
+                if !geometry_unchanged(layout, &live_layout, layout_generation, current) {
+                    return None;
                 }
-            }
-        })
-        .flatten(),
+                match live_layout.decide(live_at, last_good) {
+                    Decision::Keep { last_good } => Some(last_good),
+                    Decision::Ignore => None,
+                    Decision::PullBack { to } => {
+                        let final_state = cg::display_change_state();
+                        if final_state.reconfiguring || final_state.generation != layout_generation
+                        {
+                            return None;
+                        }
+                        CGWarpMouseCursorPosition(CGPoint::new(to.0, to.1));
+                        CGAssociateMouseAndMouseCursorPosition(true);
+                        tracing::debug!(
+                            "cursor pulled back from {live_at:?} to {to:?} (tap={from_tap})"
+                        );
+                        Some(to)
+                    }
+                }
+            })
+        }
     }
 }
 
@@ -680,30 +671,5 @@ mod tests {
             7,
             change(7, true)
         ));
-    }
-
-    #[test]
-    fn cursor_guard_turns_stand_down_while_input_loan_armed() {
-        crate::mac::real_input::arm(false);
-        assert_eq!(
-            crate::mac::real_input::with_cursor_guard_turn(|| 42),
-            Some(42)
-        );
-        assert_eq!(
-            crate::mac::real_input::try_cursor_guard_turn(|| 42),
-            Some(42)
-        );
-        crate::mac::real_input::arm(true);
-        assert_eq!(crate::mac::real_input::with_cursor_guard_turn(|| 42), None);
-        assert_eq!(crate::mac::real_input::try_cursor_guard_turn(|| 42), None);
-        crate::mac::real_input::arm(false);
-        assert_eq!(
-            crate::mac::real_input::with_cursor_guard_turn(|| 42),
-            Some(42)
-        );
-        assert_eq!(
-            crate::mac::real_input::try_cursor_guard_turn(|| 42),
-            Some(42)
-        );
     }
 }
