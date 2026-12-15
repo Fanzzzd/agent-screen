@@ -68,6 +68,48 @@ fn control_method_catalog_snapshot_matches() {
 }
 
 #[test]
+fn control_method_app_predicates_match_expected_sets() {
+    let wide: Vec<&str> = ControlMethod::iter()
+        .filter(|m| m.is_display_wide())
+        .map(Into::into)
+        .collect();
+    assert_eq!(
+        wide,
+        vec![
+            "settle",
+            "screenshot",
+            "click",
+            "mouseDown",
+            "mouseUp",
+            "move",
+            "drag",
+            "scroll",
+            "type",
+            "key",
+            "holdKey",
+            "listWindows",
+        ]
+    );
+    assert!(ControlMethod::parse("zoom").is_none());
+    assert!(!ControlMethod::ResetPermissions.needs_permissions());
+    assert!(ControlMethod::CreateDisplay.needs_permissions());
+    assert!(ControlMethod::Click.waits_for_menu_close());
+    assert!(ControlMethod::Drag.checks_aimed_popup());
+    assert!(!ControlMethod::Type.checks_aimed_popup());
+    assert!(ControlMethod::Click.clears_shown_popups_on_ok());
+    assert!(!ControlMethod::Screenshot.clears_shown_popups_on_ok());
+    assert!(!ControlMethod::Move.clears_shown_popups_on_ok());
+    assert!(ControlMethod::LaunchApp.focuses_target_window());
+    assert!(ControlMethod::WindowAccess.is_recorded_action());
+    assert_eq!(ControlMethod::Click.front_queue_verb(), "Click");
+    assert_eq!(ControlMethod::Key.front_queue_verb(), "Keys");
+    assert_eq!(ControlMethod::Type.front_queue_verb(), "Typing");
+    assert_eq!(ControlMethod::Type.menu_closed_action(), "typing");
+    assert_eq!(ControlMethod::Key.menu_closed_action(), "key");
+    assert_eq!(ControlMethod::Click.menu_closed_action(), "click");
+}
+
+#[test]
 fn display_requests_serialize_to_expected_wire_json() {
     let sample = serde_json::json!({
         "createDisplay": CreateDisplayRequest {

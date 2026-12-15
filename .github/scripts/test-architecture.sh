@@ -37,7 +37,7 @@ metadata() { # <package json>...
 }
 
 good_crates() {
-  metadata "$(pkg agent-screen-model futures serde serde_json thiserror rustc-hash hex smol_str gpui_shared_string)" \
+  metadata "$(pkg agent-screen-model futures-channel serde serde_json thiserror rustc-hash hex smol_str gpui_shared_string)" \
     "$(pkg agent-screen-store agent-screen-model)" \
     "$(pkg agent-screen-mcp agent-screen-model agent-screen-store tokio)" \
     "$(pkg agent-screen agent-screen-model gpui objc2)"
@@ -56,7 +56,7 @@ expect "allowed crate and module edges pass; comments ignored" pass run
 metadata "$(pkg agent-screen-model agent-screen-store)"
 expect "model depending on store fails" fail run
 for bad in rusqlite tokio rustix async-fs smol libsqlite3-sys tracing objc \
-  memmap2 libloading blocking futures-executor which winreg \
+  memmap2 libloading blocking futures futures-executor which winreg \
   getrandom num_cpus console anstyle-wincon \
   apple-cf apple-metal cgl raw-window-metal; do
   metadata "$(pkg agent-screen-model "$bad")"

@@ -48,7 +48,7 @@ fn left_ask(d: &Displays<()>) -> bool {
         .is_some_and(|(_, left)| left)
 }
 
-fn waiter(d: &mut Displays<()>) -> futures::channel::oneshot::Receiver<crate::request::Woken> {
+fn waiter(d: &mut Displays<()>) -> futures_channel::oneshot::Receiver<crate::request::Woken> {
     let Wait::Later(rx) = d.wait_for_control(7) else {
         panic!("a Takeover waits");
     };

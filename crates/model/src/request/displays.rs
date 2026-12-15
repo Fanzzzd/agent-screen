@@ -4,7 +4,7 @@ use super::{
 };
 use crate::held::Held;
 use crate::model::{Display, DisplayId, Displays};
-use futures::channel::oneshot;
+use futures_channel::oneshot;
 
 impl<H> Display<H> {
     /// The request the card asks about on this display, if it is live.

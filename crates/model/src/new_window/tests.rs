@@ -278,6 +278,10 @@ fn a_slow_lookup_does_not_move_a_press_before_the_action() {
     assert!(!adopts(acted, look, &[at(200)]));
     assert!(!adopts(acted, look, &[at(4500)]));
     // The verdict depends on the instants alone, not on when it's asked.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test confirms adopts depends only on passed Instant arguments, not wall time"
+    )]
     std::thread::sleep(Duration::from_millis(5));
     assert!(!adopts(acted, look, &[at(200)]));
     assert!(adopts(

@@ -16,7 +16,7 @@ pub mod report;
 mod session;
 mod tools;
 
-pub use control::AppLink;
+pub use control::{AbortOnDrop, Abortable, AppLink};
 pub use session::ClientEnv;
 
 /// Run the pipe until the client closes stdin or the parent exits.

@@ -7,6 +7,7 @@ use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{cg, windows};
 use crate::model::DisplayId;
+use agent_screen_mcp::protocol::ControlMethod;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -92,17 +93,17 @@ pub(in crate::control::agent) fn pointer_point(
 fn press_point(
     core: &Entity<Core>,
     id: DisplayId,
-    method: &str,
+    method: ControlMethod,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Option<(f64, f64)> {
     let (x, y) = match method {
-        "drag" => (p.number("fromX"), p.number("fromY")),
+        ControlMethod::Drag => (p.number("fromX"), p.number("fromY")),
         _ => (p.number("x"), p.number("y")),
     };
     match (x, y) {
         (Some(x), Some(y)) => global(core, id, x, y, cx).ok(),
-        _ if method == "mouseDown" => pointer_point(core, id, cx),
+        _ if method == ControlMethod::MouseDown => pointer_point(core, id, cx),
         _ => None,
     }
 }
@@ -203,7 +204,7 @@ pub(in crate::control::agent) const TYPED_UNDER_HOLD: &str = "The app stays in f
 /// land on the page under it instead (#48, #79).
 async fn menu_still_open(
     id: DisplayId,
-    method: &str,
+    method: ControlMethod,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let seen = MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default());
@@ -216,11 +217,7 @@ async fn menu_still_open(
     }
     let open = agent_screen_model::open_menu::open(&listed);
     MENUS.with(|m| m.borrow_mut().insert(id, open));
-    let action = match method {
-        "type" => "typing",
-        "key" => "key",
-        _ => "click",
-    };
+    let action = method.menu_closed_action();
     Err(ControlError::failed(format!(
         "{} macOS closes an app's open menu at the user's next click or key anywhere, on their own screen too. For a pop-up button or a web page's select, call act_on_element set_value with the item's exact full title: it chooses the item with the menu closed. Otherwise take a screenshot, open the menu again and choose its item in the next call, with act_on_element press on the item or a click on it",
         menu_closed(id, action)
@@ -245,7 +242,7 @@ fn menu_closed(id: DisplayId, action: &str) -> String {
 pub(in crate::control::agent) async fn popup_still_open(
     core: &Entity<Core>,
     id: DisplayId,
-    method: &str,
+    method: ControlMethod,
     p: &Params,
     cx: &mut AsyncApp,
 ) -> Result<Option<Aimed>, ControlError> {
@@ -293,7 +290,7 @@ pub(in crate::control::agent) fn add_popup_note(id: DisplayId, result: &mut Valu
 pub(in crate::control::agent) async fn finish_menu_close(
     core: &Entity<Core>,
     id: DisplayId,
-    method: &str,
+    method: ControlMethod,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let closed = CLOSED.with(|m| m.borrow_mut().remove(&id).unwrap_or_default());
@@ -311,42 +308,24 @@ pub(in crate::control::agent) fn remember_shot(id: DisplayId, shot: Shot) {
 
 pub(in crate::control::agent) async fn update_menus(
     id: DisplayId,
-    method: &str,
+    method: Option<ControlMethod>,
     seen: Vec<u32>,
     held: bool,
     reply: &mut Reply,
     cx: &mut AsyncApp,
 ) {
-    if !matches!(
-        method,
-        "screenshot"
-            | "windowState"
-            | "listWindows"
-            | "click"
-            | "mouseDown"
-            | "mouseUp"
-            | "move"
-            | "drag"
-            | "scroll"
-            | "key"
-            | "holdKey"
-            | "type"
-            | "elementAction"
-    ) {
+    let Some(m) = method.filter(|m| m.updates_menus()) else {
         return;
-    }
+    };
     // An input may have chosen an item of a menu open before it, which
     // stays on screen a moment (#276). Other calls change no menu.
-    let chooses = matches!(
-        method,
-        "click" | "mouseUp" | "drag" | "key" | "holdKey" | "type" | "elementAction"
-    );
+    let chooses = m.chooses_menu_item();
     let waited = !chooses || reply.is_err();
     let before = seen.clone();
     // A screenshot's pop-ups were read as it was taken: what it shows,
     // not what is left once a grant has put the user's front app back
     // (#348).
-    let shot = (method == "screenshot")
+    let shot = (m == ControlMethod::Screenshot)
         .then(|| SHOT.with(|s| s.borrow_mut().remove(&id)))
         .flatten();
     let menus = match shot {
@@ -358,17 +337,12 @@ pub(in crate::control::agent) async fn update_menus(
     };
     // The agent's own input may have closed the pop-ups it saw, and a
     // pointer move may not: a hover opens a submenu.
-    if reply.is_ok()
-        && !matches!(
-            method,
-            "screenshot" | "windowState" | "listWindows" | "move"
-        )
-    {
+    if reply.is_ok() && m.clears_shown_popups_on_ok() {
         SHOWN.with(|m| m.borrow_mut().remove(&id));
     }
     // Under a pop-up's hold, typing is meant for the field the real
     // click focused, as a search box whose results the pop-up shows.
-    if method == "type"
+    if m == ControlMethod::Type
         && !held
         && agent_screen_model::open_menu::typed_into_menu(&seen, &menus)
         && let Ok(object) = reply

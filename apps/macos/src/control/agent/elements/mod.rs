@@ -566,7 +566,7 @@ impl MenuAsk<'_> {
             crate::control::front_queue::queue_if_blocked(
                 core,
                 connection,
-                "click",
+                agent_screen_mcp::protocol::ControlMethod::Click,
                 &Args(&params),
                 Err(refused),
                 Some(element_operation(p)),

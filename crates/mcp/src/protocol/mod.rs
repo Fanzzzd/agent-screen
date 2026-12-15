@@ -1,8 +1,10 @@
 //! Shared ADR 0005 control-socket protocol methods and typed request payloads.
 //!
-//! Both the MCP host (`crates/mcp`) and the menu bar app (`apps/macos`) route
-//! and serialize through these definitions so method names and wire keys stay
-//! locked at compile time.
+//! The MCP host (`crates/mcp`) serializes every production request through these
+//! typed definitions, and the menu bar app (`apps/macos`) parses and routes
+//! production methods through [`ControlMethod`] and its predicates, backed by
+//! cross-side wire tests pinning app-side parameter reads against serialized
+//! request structs.
 
 pub mod requests;
 
@@ -139,6 +141,160 @@ impl ControlMethod {
     /// existing `displayId`.
     pub const fn is_display_creation(self) -> bool {
         matches!(self, Self::CreateDisplay | Self::UseDisplay)
+    }
+
+    /// True when the action may focus the agent's window in a shared app so key
+    /// focus is returned to the user's window afterward.
+    pub const fn focuses_target_window(self) -> bool {
+        matches!(
+            self,
+            Self::Click
+                | Self::Drag
+                | Self::MouseUp
+                | Self::Scroll
+                | Self::ElementAction
+                | Self::LaunchApp
+        )
+    }
+
+    /// True when the call's reply covers every window on the display rather than
+    /// a single named `windowId` (ADR 0030).
+    pub const fn is_display_wide(self) -> bool {
+        matches!(
+            self,
+            Self::Click
+                | Self::MouseDown
+                | Self::MouseUp
+                | Self::Move
+                | Self::Drag
+                | Self::Scroll
+                | Self::Key
+                | Self::HoldKey
+                | Self::Type
+                | Self::Screenshot
+                | Self::Settle
+                | Self::ListWindows
+        )
+    }
+
+    /// True when a display recording includes this action in its timeline.
+    pub const fn is_recorded_action(self) -> bool {
+        matches!(
+            self,
+            Self::Click
+                | Self::MouseDown
+                | Self::MouseUp
+                | Self::Move
+                | Self::Drag
+                | Self::Scroll
+                | Self::Type
+                | Self::Key
+                | Self::HoldKey
+                | Self::ElementAction
+                | Self::LaunchApp
+                | Self::PlaceWindow
+                | Self::RequestHelp
+                | Self::WithdrawHelp
+                | Self::RequestControl
+                | Self::WithdrawControlRequest
+                | Self::WindowAccess
+        )
+    }
+
+    /// True for methods that see or drive the display and therefore require
+    /// Screen Recording / Accessibility permissions.
+    pub const fn needs_permissions(self) -> bool {
+        !matches!(
+            self,
+            Self::EndDisplay
+                | Self::RequestHelp
+                | Self::RequestControl
+                | Self::WithdrawControlRequest
+                | Self::WaitForControl
+                | Self::SetDisposition
+                | Self::WindowAccess
+                | Self::ListWindows
+                | Self::AgentReady
+                | Self::ReportContext
+                | Self::FileReport
+                | Self::InputQueue
+                | Self::CancelWaitForChange
+                | Self::ResetPermissions
+        )
+    }
+
+    /// True when the call refreshes the display's tracked open menus afterward.
+    pub const fn updates_menus(self) -> bool {
+        matches!(
+            self,
+            Self::Screenshot
+                | Self::WindowState
+                | Self::ListWindows
+                | Self::Click
+                | Self::MouseDown
+                | Self::MouseUp
+                | Self::Move
+                | Self::Drag
+                | Self::Scroll
+                | Self::Key
+                | Self::HoldKey
+                | Self::Type
+                | Self::ElementAction
+        )
+    }
+
+    /// True when the call may choose an item from an open menu so menu fade-out
+    /// is tracked (#276).
+    pub const fn chooses_menu_item(self) -> bool {
+        matches!(
+            self,
+            Self::Click
+                | Self::MouseUp
+                | Self::Drag
+                | Self::Key
+                | Self::HoldKey
+                | Self::Type
+                | Self::ElementAction
+        )
+    }
+
+    /// True when a successful call invalidates cached pop-up menu snapshots.
+    pub const fn clears_shown_popups_on_ok(self) -> bool {
+        self.updates_menus()
+            && !matches!(
+                self,
+                Self::Screenshot | Self::WindowState | Self::ListWindows | Self::Move
+            )
+    }
+
+    /// True when the call waits for a recently closed menu to finish fading out
+    /// before sending input.
+    pub const fn waits_for_menu_close(self) -> bool {
+        matches!(self, Self::Click | Self::MouseDown | Self::Key | Self::Type)
+    }
+
+    /// True when the press point is checked against previously seen transient
+    /// pop-ups before sending input (#348).
+    pub const fn checks_aimed_popup(self) -> bool {
+        matches!(self, Self::Click | Self::MouseDown | Self::Drag)
+    }
+
+    /// Human-readable verb shown in an Input Queue front-wait reason.
+    pub const fn front_queue_verb(self) -> &'static str {
+        match self {
+            Self::Click => "Click",
+            Self::Key => "Keys",
+            _ => "Typing",
+        }
+    }
+
+    /// Action noun used in a closed-menu refusal message.
+    pub const fn menu_closed_action(self) -> &'static str {
+        match self {
+            Self::Type => "typing",
+            Self::Key => "key",
+            _ => "click",
+        }
     }
 }
 

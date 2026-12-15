@@ -468,10 +468,7 @@ mod tests {
     use super::*;
 
     fn hex(text: &str) -> String {
-        text.bytes()
-            .flat_map(|b| [b >> 4, b & 0xf])
-            .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
-            .collect()
+        hex::encode(text)
     }
 
     fn plist(strings: &[&str]) -> String {

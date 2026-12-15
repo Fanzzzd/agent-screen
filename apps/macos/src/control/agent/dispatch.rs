@@ -139,7 +139,7 @@ async fn admit(
         });
         (id, binding, ending)
     });
-    if needs_permissions(method) {
+    if needs_permissions(method, parsed) {
         permitted(cx).await?;
         if cx
             .background_executor()
@@ -264,7 +264,7 @@ async fn before_action(
         let op = if m == ControlMethod::ElementAction {
             element_operation(p)
         } else {
-            crate::control::front_queue::operation(m.as_ref(), p)
+            crate::control::front_queue::operation(m, p)
         };
         if let Some(reply) =
             crate::control::front_queue::rejoin(core, connection, id, &op, p, cx).await
@@ -311,13 +311,7 @@ async fn route_acting(
             };
             let first = finish_arm(first, refresh_acted);
             crate::control::front_queue::queue_if_blocked(
-                core,
-                connection,
-                method.as_ref(),
-                p,
-                first,
-                None,
-                cx,
+                core, connection, method, p, first, None, cx,
             )
             .await
         }

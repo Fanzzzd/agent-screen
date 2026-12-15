@@ -489,3 +489,28 @@ async fn redacted_report_json_matches_snapshot() {
         "###);
     });
 }
+
+#[test]
+fn report_issue_steps_accepts_inline_call_objects_while_keeping_string_schema() {
+    let args = json!({
+        "title": "click ignored",
+        "steps": [
+            "opened Calculator",
+            { "tool": "computer", "arguments": { "action": "left_click", "display_id": 7 }, "result": "ok" }
+        ],
+        "expected": "button pressed",
+        "actual": "nothing happened"
+    });
+    let parsed: crate::tools::ReportIssueParams =
+        serde_json::from_value(args).expect("steps accepts both notes and call objects");
+    let draft = parsed.into_draft().expect("valid draft");
+    assert_eq!(draft.steps.len(), 2);
+    assert!(matches!(
+        draft.steps[0],
+        agent_screen_model::report::Step::Note(_)
+    ));
+    assert!(matches!(
+        draft.steps[1],
+        agent_screen_model::report::Step::Call { ref tool, .. } if tool == "computer"
+    ));
+}

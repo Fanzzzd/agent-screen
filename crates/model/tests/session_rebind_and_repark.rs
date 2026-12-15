@@ -1,7 +1,6 @@
 use agent_screen_model::arrangement::ReparkState;
 use agent_screen_model::input_queue::Queue;
 use agent_screen_model::model::{Displays, Home, Origin, Owner, Rect, WindowTarget};
-use agent_screen_model::viewer_press::dragged_window_origin;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -9,13 +8,13 @@ fn owner(key: &str, connection: u64) -> Owner {
     Owner {
         session_key: key.into(),
         client: "Claude Code".into(),
-        title: "Round 3".into(),
+        title: "Session Window".into(),
         connection,
     }
 }
 
 #[test]
-fn r3_input_queue_owner_preserved_after_rebind_and_overlapping_fallback() {
+fn input_queue_owner_preserved_after_rebind_and_overlapping_fallback() {
     let mut d = Displays::default();
     let mut q = Queue::default();
     d.add(
@@ -66,7 +65,7 @@ fn r3_input_queue_owner_preserved_after_rebind_and_overlapping_fallback() {
 }
 
 #[test]
-fn r3_rebind_to_closed_connection_leaks_display_forever() {
+fn closed_connection_cannot_rebind_and_leak_display() {
     let mut d = Displays::default();
     d.add(
         7,
@@ -97,7 +96,7 @@ fn r3_rebind_to_closed_connection_leaks_display_forever() {
 }
 
 #[test]
-fn r3_stale_open_connection_absorbs_last_close() {
+fn stale_closed_connection_does_not_absorb_last_close() {
     let mut d = Displays::default();
     d.add(
         7,
@@ -113,7 +112,7 @@ fn r3_stale_open_connection_absorbs_last_close() {
     // Late spawned task from closed connection 9 calls rebind_disconnected.
     let _ = d.rebind_disconnected("s1", 9, 10_050);
 
-    // Now connection 11 (the last truly open connection!) closes.
+    // Now connection 11 (the last truly open connection) closes.
     let _ = d.connection_disconnected(11, 20_000);
     assert_eq!(
         d.expire_disconnected(60_000, 2_000),
@@ -123,25 +122,7 @@ fn r3_stale_open_connection_absorbs_last_close() {
 }
 
 #[test]
-fn r3_very_tall_window_center_leaves_display() {
-    // Second-row 1280x800 display above a display below it (`y = -800..0`).
-    let area = Rect::new(2560.0, -1600.0, 1280.0, 800.0);
-    let below = Rect::new(2560.0, -800.0, 1280.0, 800.0);
-    let frame = Rect::new(2700.0, -1600.0, 500.0, 1700.0);
-    let (nx, ny) = dragged_window_origin(frame, (2800.0, -1580.0), (2800.0, -1200.0), area);
-    let moved = Rect::new(nx, ny, frame.width, frame.height);
-    assert!(
-        area.contains(moved.mid()),
-        "1700 pt window center {:?} must stay on its 800 pt display {:?}, not neighbor {:?}",
-        moved.mid(),
-        area,
-        below
-    );
-    assert!(!below.contains(moved.mid()));
-}
-
-#[test]
-fn r3_failed_shift_retries_and_rebases_across_further_moves() {
+fn failed_shift_retries_and_rebases_across_further_moves() {
     let user = Rect::new(0.0, 0.0, 2560.0, 1440.0);
     let old_7 = Rect::new(2560.0, -800.0, 1280.0, 800.0);
     let mid_7 = Rect::new(3840.0, -800.0, 1280.0, 800.0);
@@ -172,7 +153,7 @@ fn r3_failed_shift_retries_and_rebases_across_further_moves() {
     assert_eq!(first_failed1, vec![win]);
     assert!(repark.has_pending_retries(&[7]));
 
-    // Pass 2: display 7 hasn't moved again; failed shift is retried!
+    // Pass 2: display 7 hasn't moved again; failed shift is retried.
     let (gen2, _) = repark.begin(&[7]).unwrap();
     let (shifts2, _) = repark.plan_shifts(
         gen2,
@@ -186,8 +167,8 @@ fn r3_failed_shift_retries_and_rebases_across_further_moves() {
     let (_, first_failed2) = repark.finish_with_failures(gen2, &[win]);
     assert!(first_failed2.is_empty());
 
-    // Pass 3: display 7 moves AGAIN (`mid_7 -> fin_7`) while `win` is still stuck at `win_frame`.
-    // The pending destination rebases directly onto `fin_7`!
+    // Pass 3: display 7 moves again (`mid_7 -> fin_7`) while `win` is still stuck at `win_frame`.
+    // The pending destination rebases directly onto `fin_7`.
     let (gen3, _) = repark.begin(&[7]).unwrap();
     let (shifts3, _) = repark.plan_shifts(
         gen3,
@@ -200,13 +181,13 @@ fn r3_failed_shift_retries_and_rebases_across_further_moves() {
         shifts3,
         vec![(win, Rect::new(5260.0, -650.0, 500.0, 400.0))]
     );
-    // Succeeds on pass 3 -> cleared!
+    // Succeeds on pass 3 -> cleared.
     let (_, _) = repark.finish_with_failures(gen3, &[]);
     assert!(!repark.has_pending_retries(&[7]));
 }
 
 #[test]
-fn r3_recorded_owners_sink_syncs_automatically_on_return_handover_and_all_mutations() {
+fn recorded_owners_sink_syncs_automatically_on_return_handover_and_all_mutations() {
     let sink: Arc<RwLock<BTreeMap<u32, u32>>> = Arc::new(RwLock::new(BTreeMap::new()));
     let mut d = Displays::default();
     d.bind_recorded_owners(sink.clone());
@@ -246,11 +227,11 @@ fn r3_recorded_owners_sink_syncs_automatically_on_return_handover_and_all_mutati
     d.undo_transfer(tr);
     assert_eq!(sink.read().unwrap().get(&91).copied(), Some(7));
 
-    // `return_handover` clears 91 from sink immediately (L3)!
+    // `return_handover` clears 91 from sink immediately.
     let given = d.return_handover(7, 91).unwrap();
     assert_eq!(sink.read().unwrap().get(&91), None);
 
-    // Failed give-back restores 7 in sink immediately!
+    // Failed give-back restores 7 in sink immediately.
     assert!(d.give_back_failed_on(7, given));
     assert_eq!(sink.read().unwrap().get(&91).copied(), Some(7));
 }

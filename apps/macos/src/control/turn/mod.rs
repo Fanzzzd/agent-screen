@@ -11,6 +11,7 @@ use super::server::ControlError;
 use crate::core::Core;
 use crate::mac::windows;
 use crate::model::DisplayId;
+use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::window_turn::{self, Call, Intent, Promise, Turn};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
@@ -35,43 +36,30 @@ thread_local! {
 }
 
 /// What `method` does to the window or display it names.
-pub(super) fn call_kind(method: &str) -> Option<Call> {
-    match method {
-        "click" | "mouseDown" | "mouseUp" | "move" | "drag" | "scroll" | "key" | "holdKey"
-        | "type" | "elementAction" => Some(Call::Input),
-        "screenshot" | "windowState" => Some(Call::Read),
-        "waitForChange" => Some(Call::Wait),
+pub(super) fn call_kind(method: Option<ControlMethod>) -> Option<Call> {
+    match method? {
+        ControlMethod::Click
+        | ControlMethod::MouseDown
+        | ControlMethod::MouseUp
+        | ControlMethod::Move
+        | ControlMethod::Drag
+        | ControlMethod::Scroll
+        | ControlMethod::Key
+        | ControlMethod::HoldKey
+        | ControlMethod::Type
+        | ControlMethod::ElementAction => Some(Call::Input),
+        ControlMethod::Screenshot | ControlMethod::WindowState => Some(Call::Read),
+        ControlMethod::WaitForChange => Some(Call::Wait),
         _ => None,
     }
 }
 
-/// The calls whose reply covers every window of the display: the rest name
-/// one window, or none.
-fn display_wide(method: &str) -> bool {
-    matches!(
-        method,
-        "click"
-            | "mouseDown"
-            | "mouseUp"
-            | "move"
-            | "drag"
-            | "scroll"
-            | "key"
-            | "holdKey"
-            | "type"
-            | "screenshot"
-            | "settle"
-            | "listWindows"
-            | "zoom"
-    )
-}
-
 /// What a call's reply covers: every window (None), one, or only news
 /// (`Some(0)`, a window id nothing has).
-pub(super) fn reply_scope(method: &str, window: Option<u32>) -> Option<u32> {
+pub(super) fn reply_scope(method: Option<ControlMethod>, window: Option<u32>) -> Option<u32> {
     match window {
         Some(w) => Some(w),
-        None if display_wide(method) => None,
+        None if method.is_some_and(ControlMethod::is_display_wide) => None,
         None => Some(0),
     }
 }

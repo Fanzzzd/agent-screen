@@ -175,11 +175,29 @@ impl ControlError {
 
 type Reply = Result<Object, ControlError>;
 
-pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
+/// Task handle that can be aborted when an [`AbortOnDrop`] guard is dropped.
+pub trait Abortable {
+    fn abort_task(&self);
+}
 
-impl Drop for AbortOnDrop {
+impl Abortable for tokio::task::AbortHandle {
+    fn abort_task(&self) {
+        self.abort();
+    }
+}
+
+impl<T> Abortable for tokio::task::JoinHandle<T> {
+    fn abort_task(&self) {
+        self.abort();
+    }
+}
+
+/// Aborts a spawned Tokio task on drop unless awaited to completion first.
+pub struct AbortOnDrop<H: Abortable>(pub H);
+
+impl<H: Abortable> Drop for AbortOnDrop<H> {
     fn drop(&mut self) {
-        self.0.abort();
+        self.0.abort_task();
     }
 }
 
@@ -187,7 +205,7 @@ struct Connection {
     writer: Mutex<Writer>,
     pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
-    _receive_task: Option<AbortOnDrop>,
+    _receive_task: Option<AbortOnDrop<tokio::task::AbortHandle>>,
 }
 
 /// How `Control` reaches the app.

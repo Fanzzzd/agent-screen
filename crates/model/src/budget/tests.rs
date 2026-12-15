@@ -448,6 +448,10 @@ fn reservations_from_many_threads_all_count_and_all_release() {
     let threads: Vec<_> = (0..10u32)
         .map(|serial| {
             let (making, barrier) = (making.clone(), barrier.clone());
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "unit test verifies Making's concurrent reservation synchronization across threads"
+            )]
             std::thread::spawn(move || {
                 let slot = making.reserve(serial);
                 barrier.wait();
