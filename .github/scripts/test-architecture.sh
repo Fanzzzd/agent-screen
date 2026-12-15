@@ -37,7 +37,7 @@ metadata() { # <package json>...
 }
 
 good_crates() {
-  metadata "$(pkg agent-screen-model futures serde serde_json thiserror rustc-hash hex)" \
+  metadata "$(pkg agent-screen-model futures serde serde_json thiserror rustc-hash hex smol_str gpui_shared_string)" \
     "$(pkg agent-screen-store agent-screen-model)" \
     "$(pkg agent-screen-mcp agent-screen-model agent-screen-store tokio)" \
     "$(pkg agent-screen agent-screen-model gpui objc2)"
@@ -55,14 +55,16 @@ expect "allowed crate and module edges pass; comments ignored" pass run
 
 metadata "$(pkg agent-screen-model agent-screen-store)"
 expect "model depending on store fails" fail run
-for bad in rusqlite tokio rustix async-fs smol libsqlite3-sys tracing objc; do
+for bad in rusqlite tokio rustix async-fs smol libsqlite3-sys tracing objc \
+  memmap2 libloading blocking futures-executor which winreg \
+  apple-cf apple-metal cgl raw-window-metal; do
   metadata "$(pkg agent-screen-model "$bad")"
   expect "model taking forbidden dep $bad fails" fail run
 done
-metadata "$(pkg agent-screen-store agent-screen-model objc2-app-kit)"
-expect "store depending on a macOS binding fails" fail run
-metadata "$(pkg agent-screen-store agent-screen-model objc)"
-expect "store depending on objc fails" fail run
+for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal; do
+  metadata "$(pkg agent-screen-store agent-screen-model "$mac")"
+  expect "store depending on macOS binding $mac fails" fail run
+done
 metadata "$(pkg agent-screen-new)"
 expect "a workspace crate without a rule fails" fail run
 good_crates

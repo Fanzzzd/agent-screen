@@ -69,24 +69,32 @@ CRATE_DEPS: Dict[str, Set[str]] = {
 }
 
 # crates/model holds OS-free domain rules: pure crates (serde, thiserror,
-# rustc-hash, hex, bitflags, strum, ...) are allowed, while OS/syscall/FFI
-# (`*-sys`), I/O, async-runtime, storage, logging, network, and CLI crates
-# are forbidden in normal dependencies.
+# rustc-hash, hex, bitflags, strum, smol_str, ...) are allowed, while
+# OS/syscall/FFI (`*-sys`), I/O, async-runtime, storage, logging, network,
+# GPU/windowing, and CLI crates are forbidden in normal dependencies.
 MODEL_FORBIDDEN_CRATES = re.compile(
-    r"^(.*[-_]sys|libc|rustix|nix|errno|mach2|redox_syscall|windows.*|winapi|"
-    r"fs[-_]err|async-fs|async-io|async-net|async-process|async-signal|"
-    r"async-executor|async-std|async-global-executor|smol|tokio.*|pollster|"
-    r"mio|polling|socket2|dirs|home|tempfile|walkdir|glob|plist|notify.*|"
-    r"fsevent.*|signal-hook.*|ctrlc|sysinfo|sys-locale|rusqlite|rsqlite-vfs|"
-    r"sqlite.*|sqlx.*|sled|redb|reqwest|hyper.*|tungstenite|rmcp|clap.*|"
-    r"log|zlog|tracing.*|ztracing.*|env_logger|fern|slog.*)$"
+    r"^(.*[-_]sys|libc|rustix|nix|errno|mach2|redox_syscall|redox_users|"
+    r"libredox|ntapi|windows.*|winapi.*|winreg|wio|uds_windows|wasi.*|"
+    r"android_system_properties|hermit-abi|fs[-_]err|dunce|same-file|dirs|"
+    r"home|tempfile|walkdir|glob|plist|memmap2|libloading|dlib|which|"
+    r"notify.*|fsevent.*|signal-hook.*|ctrlc|sysinfo|sys-locale|"
+    r"iana-time-zone.*|web-time|tauri-winrt-notification|oo7|ashpd|zbus.*|"
+    r"atspi.*|accesskit_(macos|unix|windows|atspi_common)|x11|xcb|wayland.*|"
+    r"dwrote|calloop|async-(fs|io|net|process|signal|executor|std|"
+    r"global-executor)|smol|tokio.*|pollster|blocking|futures-executor|"
+    r"scheduler|mio|polling|socket2|rusqlite|rsqlite-vfs|sqlite.*|sqlx.*|"
+    r"sled|redb|reqwest|hyper.*|http_client|tungstenite|rmcp|clap.*|log|"
+    r"zlog|tracing.*|ztracing.*|env_logger|fern|slog.*|wgpu.*|ash|glow|"
+    r"khronos-egl|raw-window-handle|winit.*)$"
 )
 
 PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp"}
 MACOS_CRATES = re.compile(
     r"^(objc.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-text.*|"
-    r"core-video.*|core-media.*|dispatch2?|screencapturekit.*|gpui.*|metal.*|"
-    r"io-surface|mach2|accesskit_macos)$"
+    r"core-video.*|core-media.*|dispatch2?|screencapturekit.*|gpui|"
+    r"gpui_(apple|linux|macos|macros|platform|util|web|wgpu|windows)|metal.*|"
+    r"io-surface|mach2|accesskit_macos|apple-.*|cgl|raw-window-metal|"
+    r"zed-.*|wgpu-core-deps-apple)$"
 )
 
 APP_SRC = "apps/macos/src"
