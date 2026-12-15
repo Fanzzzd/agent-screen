@@ -186,13 +186,9 @@ fn bench_front_window(t: WindowTarget, mid: (f64, f64)) {
             std::hint::black_box(cg::routing_window_bounds(missing));
         },
     );
-    time(
-        "cg::above(window, at) (OnScreenAboveWindow)",
-        rounds(),
-        || {
-            std::hint::black_box(cg::above(t.window_id, mid));
-        },
-    );
+    time("cg::viewer_window (OnScreenAboveWindow)", rounds(), || {
+        std::hint::black_box(cg::viewer_window(t.window_id, Some(mid)));
+    });
     time("cg::spaces(id) (SkyLight)", rounds(), || {
         std::hint::black_box(cg::spaces(t.window_id));
     });

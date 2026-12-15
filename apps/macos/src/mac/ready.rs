@@ -4,40 +4,11 @@
 
 use std::sync::mpsc;
 
-/// The tap thread's end: signals once, at the latest when dropped, as
-/// when the thread returns early because the tap could not be made.
-pub(crate) struct Ready(Option<mpsc::SyncSender<()>>);
-
-impl Ready {
-    pub(crate) fn signal(&mut self) {
-        if let Some(tx) = self.0.take() {
-            // The installer stops waiting once it gives up; nobody then needs this.
-            tx.send(()).ok();
-        }
+/// Dropping the sender on any setup failure also releases the installer.
+pub(crate) fn wait(made: &mpsc::Receiver<()>, what: &str) {
+    if made.recv().is_err() {
+        tracing::warn!("{what}: the tap thread ended before it reported");
     }
-}
-
-impl Drop for Ready {
-    fn drop(&mut self) {
-        self.signal();
-    }
-}
-
-/// The installer's end.
-pub(crate) struct Made(mpsc::Receiver<()>);
-
-impl Made {
-    /// Wait for the tap thread's signal. `what` names the tap in the log.
-    pub(crate) fn wait(self, what: &str) {
-        if self.0.recv().is_err() {
-            tracing::warn!("{what}: the tap thread ended before it reported");
-        }
-    }
-}
-
-pub(crate) fn channel() -> (Ready, Made) {
-    let (tx, rx) = mpsc::sync_channel::<()>(1);
-    (Ready(Some(tx)), Made(rx))
 }
 
 /// The private press's tap (ADR 0014), by name in `order`.
@@ -51,8 +22,9 @@ pub(crate) const PASSTHROUGH: &str = "passthrough";
 static ORDER: parking_lot::Mutex<Vec<&'static str>> = parking_lot::Mutex::new(Vec::new());
 
 /// The tap `name` registered, once its thread made and enabled it.
-pub(crate) fn registered(name: &'static str) {
+pub(crate) fn registered(name: &'static str, ready: &mpsc::Sender<()>) {
     ORDER.lock().push(name);
+    ready.send(()).ok();
 }
 
 /// The head taps by name, in the order they registered.
@@ -72,9 +44,9 @@ pub(crate) fn runs_before(first: &str, then: &str) -> Option<bool> {
 mod tests {
     #[test]
     fn the_tap_registered_last_runs_first() {
-        super::registered("test first");
+        super::registered("test first", &std::sync::mpsc::channel().0);
         assert_eq!(super::runs_before("test second", "test first"), None);
-        super::registered("test second");
+        super::registered("test second", &std::sync::mpsc::channel().0);
         assert_eq!(super::runs_before("test second", "test first"), Some(true));
         assert_eq!(super::runs_before("test first", "test second"), Some(false));
         assert_eq!(super::runs_before("test first", "test never"), None);

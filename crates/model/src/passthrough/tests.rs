@@ -15,10 +15,7 @@ fn ok(holder: Holder) -> Conditions {
     Conditions {
         display: 7,
         holder,
-        input_grant: false,
-        keyboard_borrow: false,
-        button_held: false,
-        screen_locked: false,
+        seen: Seen::default(),
     }
 }
 
@@ -43,6 +40,45 @@ fn the_menu_strip_stays_with_the_viewer_without_rescaling_the_image() {
             Err(Refusal::NotOnPicture)
         );
     }
+}
+
+#[test]
+fn a_paint_cannot_override_a_modal_or_a_hand_back() {
+    let g = geometry(0.5);
+    let p = Picture {
+        window: 9,
+        frame: g.picture,
+        content: [0., 0., 800., 500.],
+        display: 7,
+        blocked: false,
+        menu_height: 24.,
+    };
+    let mut viewer = Viewer::default();
+    let on = on_at(Point::new(300., 400.), &g);
+    viewer.publish(State::Off, [(7, Holder::Takeover)].into());
+    viewer.paint(State::Off, Some(p), false, |_| DISPLAY);
+    assert_eq!(viewer.candidate(None), Some(p));
+    viewer.block(Blocker::Modal, true);
+    viewer.block(Blocker::GiveMenu, true);
+    viewer.block(Blocker::GiveMenu, false);
+    assert_eq!(
+        viewer.paint(on, Some(p), false, |_| DISPLAY),
+        Some(Leave::NotOperable)
+    );
+    assert_eq!(viewer.candidate(Some(Input::Press)), None);
+    viewer.block(Blocker::Modal, false);
+    assert_eq!(viewer.hand_back(on, 7), Some(Leave::TakeoverEnded));
+    viewer.paint(State::Off, Some(p), false, |_| DISPLAY);
+    assert_eq!(viewer.candidate(Some(Input::Press)), None);
+    viewer.publish(State::Off, [(7, Holder::Live)].into());
+    assert_eq!(viewer.candidate(None), None);
+    assert_eq!(viewer.candidate(Some(Input::Press)), Some(p));
+    assert_eq!(viewer.publish(on, [(7, Holder::Live)].into()), None);
+    viewer.publish(on, [(7, Holder::Takeover)].into());
+    assert_eq!(
+        viewer.publish(on, [(7, Holder::Live)].into()),
+        Some(Leave::TakeoverEnded)
+    );
 }
 
 fn drawn(s: &State) -> Point {
@@ -108,19 +144,19 @@ fn enters_only_when_every_condition_holds() {
         c
     };
     assert_eq!(
-        refused(with(|c| c.input_grant = true), p),
+        refused(with(|c| c.seen.grant = true), p),
         Refusal::InputGrant
     );
     assert_eq!(
-        refused(with(|c| c.keyboard_borrow = true), p),
+        refused(with(|c| c.seen.borrow = true), p),
         Refusal::KeyboardBorrow
     );
     assert_eq!(
-        refused(with(|c| c.button_held = true), p),
+        refused(with(|c| c.seen.held = true), p),
         Refusal::ButtonHeld
     );
     assert_eq!(
-        refused(with(|c| c.screen_locked = true), p),
+        refused(with(|c| c.seen.locked = true), p),
         Refusal::ScreenLocked
     );
     for holder in [Holder::Takeover, Holder::Manual, Holder::Review] {
@@ -280,7 +316,7 @@ fn a_press_enters_only_when_every_condition_holds() {
     let g = geometry(0.5);
     let p = Point::new(300.0, 400.0);
     let mut c = ok(Holder::Live);
-    c.input_grant = true;
+    c.seen.grant = true;
     let mut s = State::Off;
     assert_eq!(s.input(Input::Press, p, &g, &c), Err(Refusal::InputGrant));
     assert_eq!(

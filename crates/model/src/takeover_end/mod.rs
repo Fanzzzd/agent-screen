@@ -214,30 +214,19 @@ impl Watch {
         };
     }
 
-    /// The user's input on the display: whatever signal there was is gone,
-    /// and the quiet starts over.
+    /// Delayed Viewer reports guard resume, but only a focused app can
+    /// receive fresh keys after the Viewer leaves.
     pub fn input(&mut self, at: Instant) {
-        self.last_input = Some(self.last_input.map_or(at, |t| t.max(at)));
-        // Input that drains after the Viewer left was on its way before:
-        // it counts for the touch guard, but withdraws neither the
-        // departure's signal nor a Keep.
-        if self.away_since.is_some() {
-            return;
-        }
-        self.fresh_input(at);
+        self.activity(at, self.away_since.is_none());
     }
 
-    /// A focused app can still receive native keys after the Viewer left.
-    /// Use the HID time, since focus resolution can outlast the switch.
     pub fn native_key(&mut self, at: Instant) {
-        self.last_input = Some(self.last_input.map_or(at, |t| t.max(at)));
-        if self.away_since.is_none_or(|left| at > left) {
-            self.fresh_input(at);
-        }
+        self.activity(at, self.away_since.is_none_or(|left| at > left));
     }
 
-    fn fresh_input(&mut self, at: Instant) {
-        if self.kept_at.is_some_and(|kept| at <= kept) {
+    fn activity(&mut self, at: Instant, confirmed: bool) {
+        self.last_input = Some(self.last_input.map_or(at, |t| t.max(at)));
+        if !confirmed || self.kept_at.is_some_and(|kept| at <= kept) {
             return;
         }
         self.quiet_since = Some(self.quiet_since.map_or(at, |t| t.max(at)));
@@ -397,6 +386,37 @@ pub enum Step {
     TimedOut,
 }
 
+/// Input observed at the HID tap. Until a key resolves it can belong to
+/// any display. A failed lookup guards resume without withdrawing Keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeInput {
+    Pointer { display: DisplayId, held: bool },
+    Key(DisplayId),
+    UnresolvedKey,
+}
+
+#[derive(Default)]
+pub struct Pending(crate::host::HashMap<Option<DisplayId>, usize>);
+
+impl Pending {
+    pub fn begin(&mut self, display: Option<DisplayId>) {
+        *self.0.entry(display).or_default() += 1;
+    }
+
+    pub fn finish(&mut self, display: Option<DisplayId>) {
+        if let Some(n) = self.0.get_mut(&display) {
+            *n -= 1;
+            if *n == 0 {
+                self.0.remove(&display);
+            }
+        }
+    }
+
+    pub fn resolved(&self, display: DisplayId) -> bool {
+        !self.0.contains_key(&None) && !self.0.contains_key(&Some(display))
+    }
+}
+
 impl<H> Displays<H> {
     fn in_takeover(&mut self, id: DisplayId) -> Option<&mut Display<H>> {
         self.get_mut(id).filter(|d| d.takeover && d.is_live())
@@ -419,19 +439,25 @@ impl<H> Displays<H> {
         }
     }
 
-    pub fn note_native_key(&mut self, id: DisplayId, at: Instant) {
-        if let Some(w) = self.watched(id) {
-            w.native_key(at);
-        }
-    }
-
-    /// Failed focus lookup: the user may be typing into any live Takeover.
-    /// Extend the touch guard without attributing input or withdrawing Keep.
-    pub fn guard_unresolved_key(&mut self, at: Instant) {
-        for display in &mut self.list {
-            if display.takeover && display.is_live() {
-                let last = &mut display.takeover_watch.last_input;
-                *last = Some(last.map_or(at, |prior| prior.max(at)));
+    pub fn native_input(&mut self, input: NativeInput, at: Instant) -> Option<DisplayId> {
+        match input {
+            NativeInput::Pointer { display, held } => {
+                self.note_takeover_press(display, at, held);
+                Some(display)
+            }
+            NativeInput::Key(id) => {
+                if let Some(w) = self.watched(id) {
+                    w.native_key(at);
+                }
+                Some(id)
+            }
+            NativeInput::UnresolvedKey => {
+                for d in &mut self.list {
+                    if d.takeover && d.is_live() {
+                        d.takeover_watch.activity(at, false);
+                    }
+                }
+                None
             }
         }
     }

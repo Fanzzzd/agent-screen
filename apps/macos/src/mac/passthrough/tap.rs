@@ -19,11 +19,6 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// How old the picture's window bounds may be when a move could enter.
-/// The Viewer moves without a repaint, as its open animation's last steps
-/// do, and the picture published at the last paint is then stale.
-const FRAME_EVERY: Duration = Duration::from_millis(100);
-
 /// The tap, to enable it again after macOS disables it.
 struct Tap(CFRetained<CFMachPort>);
 
@@ -60,7 +55,7 @@ pub(super) fn install() {
         CGEventType::FlagsChanged,
     ];
     let mask = kinds.iter().fold(0, |mask, kind| mask | (1_u64 << kind.0));
-    let (mut ready, made) = crate::mac::ready::channel();
+    let (ready, made) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("passthrough".into())
         .spawn(move || {
@@ -91,12 +86,11 @@ pub(super) fn install() {
                 return;
             }
             tracing::info!("passthrough: on");
-            crate::mac::ready::registered(crate::mac::ready::PASSTHROUGH);
-            ready.signal();
+            crate::mac::ready::registered(crate::mac::ready::PASSTHROUGH, &ready);
             CFRunLoop::run();
         });
     match spawned {
-        Ok(_) => made.wait("passthrough"),
+        Ok(_) => crate::mac::ready::wait(&made, "passthrough"),
         Err(error) => tracing::warn!("passthrough: no tap thread: {error}"),
     }
 }
@@ -137,16 +131,17 @@ unsafe extern "C-unwind" fn seen(
         note_key(tapped);
         return event.as_ptr();
     }
-    let (state, picture, _pending) = reserve_pointer(&shared(), kind);
+    let input = entry_input(kind);
+    let (state, picture, _pending) = reserve_pointer(&shared(), kind, input);
     if let State::On { drawn, .. } = state {
         // Read outside both locks, even when the main thread hasn't
         // published a move yet. Never send a stale hidden cursor point.
         let frame = picture
-            .filter(|_| is_entry_input(kind))
+            .filter(|_| input.is_some())
             .map(|p| (p, obstruction(p.window, drawn)));
         locked(|s, os| {
             if let Some((old, hit)) = frame {
-                check_target(os, s, old, &hit);
+                check_target(os, s, old, hit);
             }
             if !s.state.is_on() {
                 os.set_location(cg, drawn);
@@ -155,14 +150,14 @@ unsafe extern "C-unwind" fn seen(
             match s.geometry() {
                 Some(g) => {
                     let effects = on_event(os, s, kind, cg, &g, tapped);
-                    apply(os, s, &effects, Some(cg), tapped, false);
+                    apply(os, s, &effects, Some(cg), tapped);
                 }
                 None => end_locked(os, s, Leave::ViewerCollapsed),
             }
         });
         return event.as_ptr();
     }
-    match picture.and_then(|old| off_event(kind, cg, tapped, old)) {
+    match picture.and_then(|old| off_event(kind, cg, tapped, old, input)) {
         Some(true) => std::ptr::null_mut(),
         Some(false) | None => event.as_ptr(),
     }
@@ -173,100 +168,61 @@ unsafe extern "C-unwind" fn seen(
 pub(super) fn reserve_pointer(
     s: &Shared,
     kind: CGEventType,
+    input: Option<Input>,
 ) -> (State, Option<Picture>, Option<PendingInput>) {
-    let display = s.state.display().or_else(|| {
-        if kind == CGEventType::MouseMoved || is_entry_input(kind) {
-            s.picture.map(|p| p.display)
-        } else {
-            None
+    let picture = match s.state {
+        State::On { .. } => s.viewer.picture(),
+        State::Off if kind == CGEventType::MouseMoved || input.is_some() => {
+            s.viewer.candidate(input)
         }
-    });
-    (s.state, s.picture, display.map(PendingInput::pointer))
+        State::Off => None,
+    };
+    let display = s.state.display().or_else(|| picture.map(|p| p.display));
+    (
+        s.state,
+        picture,
+        display.map(|id| PendingInput::begin(Some(id))),
+    )
 }
 
 pub(super) fn check_target(
     os: &mut impl Os,
     s: &mut Shared,
     old: Picture,
-    hit: &Result<Rect, String>,
+    hit: Result<Rect, &str>,
 ) {
-    if !s.blockers.is_empty()
-        || s.picture
+    if !s.viewer.holder().operable()
+        || s.viewer
+            .picture()
             .is_none_or(|p| p.window != old.window || p.display != old.display)
     {
         end_locked(os, s, Leave::NotOperable);
         return;
     }
     match hit {
-        Ok(frame) => super::publish::refresh_bounds(os, s, old, Some(*frame), false),
+        Ok(frame) => super::publish::refresh_bounds(os, s, old, Some(frame), false),
         Err(_) => end_locked(os, s, Leave::NotOperable),
     }
 }
 
-fn is_entry_input(kind: CGEventType) -> bool {
+fn entry_input(kind: CGEventType) -> Option<Input> {
     use CGEventType as T;
-    matches!(
-        kind,
-        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown | T::ScrollWheel
-    )
+    match kind {
+        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => Some(Input::Press),
+        T::ScrollWheel => Some(Input::Scroll),
+        _ => None,
+    }
 }
 
-/// Read the Viewer window's bounds again while Off, for a press or scroll
-/// at once and for a move at most every `FRAME_EVERY`: the picture the
-/// main thread published at its last paint is stale once the Viewer moved
-/// without repainting, and a press on the real picture then went by.
-/// Outside the lock: the window list call asks WindowServer.
-fn refresh_frame(old: Picture, entry: bool) {
-    {
-        let s = shared();
-        if s.state.is_on() || s.picture != Some(old) {
-            return;
-        }
-        if !entry && s.frame_read.is_some_and(|t| t.elapsed() < FRAME_EVERY) {
-            return;
-        }
+/// One snapshot supplies both the frame and hit test. WindowServer runs
+/// outside the pointer turn and the shared lock.
+fn obstruction(window: u32, at: Point) -> Result<Rect, &'static str> {
+    match crate::mac::cg::viewer_window(window, Some((at.x, at.y))) {
+        None => Err("Viewer not on screen"),
+        Some((_, _, true)) => Err("menu open"),
+        Some((_, true, _)) => Err("window covers the picture"),
+        Some((frame, false, false)) => Ok(frame),
     }
-    let bounds = crate::mac::cg::viewer_bounds(old.window);
-    locked(|s, os| {
-        s.frame_read = Some(Instant::now());
-        super::publish::refresh_bounds(os, s, old, bounds, false);
-    });
-}
-
-/// What keeps a press or move on the picture from entering: a window over
-/// the point, or an open menu, which closes on a press anywhere and takes
-/// it. Agent Screen's own windows at the Red Glow's level and above let
-/// clicks through; its own panels at the pop-up menu level (Peek, the
-/// cards) are no menu, and keep the press only where they cover it.
-fn obstruction(window: u32, at: Point) -> Result<Rect, String> {
-    let me = crate::num::own_pid();
-    let Some((frame, above)) = crate::mac::cg::over(window) else {
-        return Err("the Viewer's window is not on screen".into());
-    };
-    for w in above {
-        if w.pid == me && w.layer >= crate::mac::native::BORDER_LEVEL as i64 {
-            continue;
-        }
-        if w.alpha <= 0.0 {
-            continue;
-        }
-        let menu = w.layer == crate::mac::native::LEVEL_POP_UP_MENU as i64
-            && !w.on_agent_screen
-            && w.pid != me;
-        let covers = w.bounds.contains((at.x, at.y));
-        if menu || covers {
-            let what = if menu {
-                "a menu is open:"
-            } else {
-                "a window covers it:"
-            };
-            return Err(format!(
-                "{what} {} (pid {}, window {}, layer {}, {:?})",
-                w.owner, w.pid, w.id, w.layer, w.bounds
-            ));
-        }
-    }
-    Ok(frame)
 }
 
 fn input_name(input: Option<Input>) -> &'static str {
@@ -297,59 +253,23 @@ fn declined(s: &mut Shared, input: Option<Input>, at: Point, why: &str) {
     );
 }
 
-/// While Off, under the lock: whether the event could enter at all, and
-/// the Viewer's window to look above if so.
-fn candidate(s: &mut Shared, input: Option<Input>, at: Point) -> Option<Picture> {
-    let g = s.geometry()?;
-    if !rules::on_picture(at, g.picture) {
-        // A press near the picture that misses it says where the picture
-        // was taken to be, in case it was stale.
-        let p = g.picture;
-        let near = Rect::new(p.x - 300.0, p.y - 300.0, p.width + 600.0, p.height + 600.0);
-        if input == Some(Input::Press) && near.contains((at.x, at.y)) {
-            declined(s, input, at, &format!("not on the picture {p:?}"));
-        }
-        return None;
-    }
-    let holder = s.holder();
-    // Hover never enters a live display; a refused holder never enters:
-    // skip the window list call for both.
-    if input.is_none() && holder == rules::Holder::Live {
-        return None;
-    }
-    if !holder.operable() {
-        declined(s, input, at, &format!("the display is {holder:?}"));
-        return None;
-    }
-    s.picture
-}
-
-/// While Off: the move that enters, or the press or scroll that enters a
-/// live display: whether to swallow the original. None lets the
-/// event go on untouched. The window list, lock and button reads happen
-/// outside the lock, so the main thread never waits on WindowServer.
-fn off_event(kind: CGEventType, cg: &CGEvent, tapped: Instant, old: Picture) -> Option<bool> {
-    use CGEventType as T;
-    let input = match kind {
-        T::MouseMoved => None,
-        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => Some(Input::Press),
-        T::ScrollWheel => Some(Input::Scroll),
-        _ => return None,
-    };
-    refresh_frame(old, input.is_some());
+/// The first snapshot reserves this display. Admission below rejects
+/// changes during the query and uses the frame returned with the hit.
+fn off_event(
+    kind: CGEventType,
+    cg: &CGEvent,
+    tapped: Instant,
+    picture: Picture,
+    input: Option<Input>,
+) -> Option<bool> {
     let at = CGEvent::location(Some(cg));
     let at = Point::new(at.x, at.y);
-    let picture = candidate(&mut shared(), input, at)?;
-    if (picture.display, picture.window) != (old.display, old.window) {
+    let frame = obstruction(picture.window, at)
+        .map_err(|why| declined(&mut shared(), input, at, why))
+        .ok()?;
+    if !frame.contains((at.x, at.y)) {
         return None;
     }
-    let frame = obstruction(picture.window, at)
-        .map_err(|why| {
-            declined(&mut shared(), input, at, &why);
-        })
-        .ok()?;
-    // Another button already down: the observer runs after this tap, so
-    // this press isn't counted yet.
     let entry = Entry {
         input,
         at,
@@ -384,12 +304,12 @@ pub(super) fn try_enter(
     cg: &CGEvent,
     tapped: Instant,
 ) -> Option<bool> {
-    if s.state.is_on() || s.needs_recovery() || s.picture != Some(e.picture) {
+    if s.state.is_on() || s.needs_recovery() || s.viewer.picture() != Some(e.picture) {
         return None;
     }
     super::publish::refresh_bounds(os, s, e.picture, Some(e.frame), false);
     let g = s.geometry()?;
-    let holder = s.holder();
+    let holder = s.viewer.holder();
     if e.input == Some(Input::Scroll) && !scroll_moves(cg) {
         return None;
     }
@@ -399,7 +319,11 @@ pub(super) fn try_enter(
         borrow: os.borrowing(),
         locked: e.locked,
     };
-    let c = s.conditions(seen)?;
+    let c = rules::Conditions {
+        display: e.picture.display,
+        holder,
+        seen,
+    };
     let mut next = s.state;
     let decided = match e.input {
         None => next.enter(e.at, &g, &c),
@@ -424,7 +348,7 @@ pub(super) fn try_enter(
     s.state = next;
     s.reporter.leave();
     let event = copy.as_deref().unwrap_or(cg);
-    if apply(os, s, &effects, Some(event), tapped, true) == Applied::EntryFailed {
+    if apply(os, s, &effects, Some(event), tapped) == Applied::EntryFailed {
         declined(s, e.input, e.at, "macOS refused the cursor transition");
         return None;
     }
@@ -460,8 +384,6 @@ fn note_enter(
     at: Point,
     g: &Geometry,
 ) {
-    s.entered = Some(holder);
-    s.saw_takeover = holder == rules::Holder::Takeover;
     s.stats.enters += 1;
     s.stats.awaiting_enter_layer = true;
     s.stats.enter_layer = None;
@@ -494,7 +416,7 @@ pub(super) fn on_event(
     let State::On { drawn, display } = s.state else {
         return Vec::new();
     };
-    if is_entry_input(kind) && !rules::on_picture(drawn, g.picture) {
+    if entry_input(kind).is_some() && !rules::on_picture(drawn, g.picture) {
         end_locked(os, s, Leave::ViewerCollapsed);
         return vec![Effect::SetEventLocation(drawn)];
     }
@@ -514,7 +436,7 @@ pub(super) fn on_event(
                 s.stats.delta.1 += delta.y;
             } else {
                 let after = Point::new(drawn.x + delta.x, drawn.y + delta.y);
-                note_leave(os, s, Leave::Exited, Some(display), after, &effects);
+                note_leave(os, s, Leave::Exited, display, after, &effects);
             }
             effects
         }
@@ -529,7 +451,7 @@ pub(super) fn on_event(
             }
             let released = s.state.release(g);
             if !s.state.is_on() {
-                note_leave(os, s, Leave::Exited, Some(display), drawn, &released);
+                note_leave(os, s, Leave::Exited, display, drawn, &released);
             }
             effects.extend(released);
             effects

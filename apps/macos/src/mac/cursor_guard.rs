@@ -197,7 +197,7 @@ pub(crate) fn install_tap() {
         let mask = kinds
             .iter()
             .fold(0_u64, |mask, kind| mask | (1_u64 << kind.0));
-        let (mut ready, made) = super::ready::channel();
+        let (ready, made) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("cursor-guard-tap".into())
             .spawn(move || {
@@ -228,12 +228,11 @@ pub(crate) fn install_tap() {
                 if TAP.set(GuardTap(tap)).is_err() {
                     tracing::warn!("cursor guard: a tap was already installed");
                 }
-                super::ready::registered("cursor guard");
-                ready.signal();
+                super::ready::registered("cursor guard", &ready);
                 CFRunLoop::run();
             });
         match spawned {
-            Ok(_) => made.wait("cursor guard"),
+            Ok(_) => crate::mac::ready::wait(&made, "cursor guard"),
             Err(error) => {
                 tracing::warn!("cursor guard: HID tap unavailable: {error}");
             }

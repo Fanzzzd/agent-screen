@@ -140,10 +140,9 @@ pub(super) fn pointer_report(
     held: bool,
     at: Instant,
 ) -> crate::mac::native::Native {
-    crate::mac::native::Native::PassthroughPointer {
-        display,
+    crate::mac::native::Native::Passthrough {
+        input: agent_screen_model::takeover_end::NativeInput::Pointer { display, held },
         at,
-        held,
-        pending: std::sync::Arc::new(super::PendingInput::pointer(display)),
+        pending: std::sync::Arc::new(super::PendingInput::begin(Some(display))),
     }
 }

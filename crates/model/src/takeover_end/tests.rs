@@ -2,6 +2,21 @@ use super::*;
 use crate::model::Owner;
 use crate::request::{Answer, ControlAsk, Wait};
 
+#[test]
+fn focus_blocks_every_display_and_pointer_reports_only_their_own() {
+    let mut pending = Pending::default();
+    pending.begin(Some(7));
+    pending.begin(Some(7));
+    pending.begin(None);
+    pending.finish(Some(7));
+    assert!(!pending.resolved(8));
+    pending.finish(None);
+    assert!(pending.resolved(8));
+    assert!(!pending.resolved(7));
+    pending.finish(Some(7));
+    assert!(pending.resolved(7));
+}
+
 fn displays() -> Displays<()> {
     let mut d = Displays::default();
     let owner = Owner {
@@ -62,14 +77,14 @@ fn an_unresolved_key_guards_resume_without_undoing_keep() {
     d.begin_takeover(7);
     d.note_viewer_left(7, t, Departure::Switched);
     let id = d.done_signal(7, t).expect("departure").id;
-    d.guard_unresolved_key(t + secs(7));
+    d.native_input(NativeInput::UnresolvedKey, t + secs(7));
     assert!(matches!(
         d.agent_resume(7, id, t + secs(8)),
         Err(Refused::RecentInput(_))
     ));
     d.answer(7, Kind::Control, None, Answer::KeepControl(t + secs(9)))
         .unwrap();
-    d.guard_unresolved_key(t + secs(10));
+    d.native_input(NativeInput::UnresolvedKey, t + secs(10));
     let later = t + secs(10) + IDLE_DONE;
     assert_eq!(d.done_signal(7, later), None);
     assert_eq!(d.agent_resume(7, id, later), Err(Refused::Kept));
@@ -82,10 +97,10 @@ fn native_typing_after_a_switch_withdraws_the_signal_but_delayed_reports_do_not(
     let t = crate::test_instant();
     d.note_viewer_left(7, t + secs(1), Departure::Switched);
     let old = d.done_signal(7, t + secs(1)).expect("switch");
-    d.note_native_key(7, t);
+    d.native_input(NativeInput::Key(7), t);
     d.note_takeover_press(7, t + secs(2), true);
     assert_eq!(d.done_signal(7, t + secs(2)), Some(old));
-    d.note_native_key(7, t + secs(3));
+    d.native_input(NativeInput::Key(7), t + secs(3));
     assert_eq!(d.done_signal(7, t + secs(9)), None);
     assert!(matches!(
         d.agent_resume(7, old.id, t + secs(9)),
@@ -287,7 +302,7 @@ fn a_key_before_keep_resolved_afterward_does_not_restart_idle() {
     d.answer(7, Kind::Control, None, Answer::KeepControl(kept))
         .unwrap();
     for at in [t + secs(1), kept] {
-        d.note_native_key(7, at);
+        d.native_input(NativeInput::Key(7), at);
         assert_eq!(d.done_signal(7, kept + IDLE_DONE), None);
         assert_eq!(
             d.agent_resume(7, old.id, kept + IDLE_DONE),
@@ -295,7 +310,7 @@ fn a_key_before_keep_resolved_afterward_does_not_restart_idle() {
         );
     }
     let fresh = kept + secs(1);
-    d.note_native_key(7, fresh);
+    d.native_input(NativeInput::Key(7), fresh);
     assert_eq!(
         d.done_signal(7, fresh + IDLE_DONE).map(|s| s.signal),
         Some(Signal::Idle)

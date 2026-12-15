@@ -201,7 +201,7 @@ pub(crate) fn install_private_press() {
         .iter()
         .chain(&keys)
         .fold(0, |mask, kind| mask | (1_u64 << kind.0));
-    let (mut ready, made) = crate::mac::ready::channel();
+    let (ready, made) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("private-press".into())
         .spawn(move || {
@@ -233,15 +233,14 @@ pub(crate) fn install_private_press() {
             if PRIVATE_TAP.set(PrivateTap(tap)).is_err() {
                 tracing::debug!("viewer: the private press tap was already set");
             }
-            crate::mac::ready::registered(crate::mac::ready::PRIVATE_PRESS);
-            ready.signal();
+            crate::mac::ready::registered(crate::mac::ready::PRIVATE_PRESS, &ready);
             CFRunLoop::run();
         });
     // Registered, or failed, before Viewer Passthrough inserts its own tap
     // ahead of it (ADR 0029): one registered after would run first and
     // take the first press on a live display's picture.
     match spawned {
-        Ok(_) => made.wait("viewer: private press"),
+        Ok(_) => crate::mac::ready::wait(&made, "viewer: private press"),
         Err(error) => tracing::warn!("viewer: private press unavailable: {error}"),
     }
 }
@@ -469,7 +468,7 @@ fn wait_for_presses() {
 /// Viewer's picture with nothing over it, and no menu is open: an open menu
 /// closes on a press anywhere and takes it.
 fn point_on_picture(window: u32, [cx, cy, cw, ch]: [f64; 4], at: (f64, f64)) -> bool {
-    let Some((bounds, covered, menu)) = cg::above(window, at) else {
+    let Some((bounds, covered, menu)) = cg::viewer_window(window, Some(at)) else {
         return false;
     };
     let picture = crate::model::Rect {

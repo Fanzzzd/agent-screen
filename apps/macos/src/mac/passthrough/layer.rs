@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-/// Above the Red Glow and the Input Bar, so `cg::above` never takes it
+/// Above the Red Glow and the Input Bar, so `cg::viewer_window` never takes it
 /// for a window over the picture.
 const LEVEL: isize = crate::mac::native::BORDER_LEVEL + 10;
 

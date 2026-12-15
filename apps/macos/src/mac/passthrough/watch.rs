@@ -8,7 +8,6 @@ use super::heard::resolve_press;
 use super::os::Os;
 use super::{Picture, Seen, Shared, WAKE, shared};
 use crate::model::Rect;
-use agent_screen_model::passthrough::Leave;
 use std::time::Duration;
 
 /// How often the watch looks while it has something to do.
@@ -21,11 +20,16 @@ pub(super) fn run() {
             while !s.state.is_on() && !s.needs_recovery() && s.pressed.is_none() {
                 WAKE.wait(&mut s);
             }
-            s.picture
+            s.viewer.picture()
         };
         std::thread::sleep(WATCH_EVERY);
         resolve_press();
-        let bounds = picture.map(|p| (p, crate::mac::cg::viewer_bounds(p.window)));
+        let bounds = picture.map(|p| {
+            (
+                p,
+                crate::mac::cg::viewer_window(p.window, None).map(|hit| hit.0),
+            )
+        });
         let held = crate::mac::real_input::user_button_down();
         let borrow = crate::mac::ime::borrowing();
         let locked = crate::mac::cg::screen_locked();
@@ -52,16 +56,7 @@ pub(super) fn tick(
         recover(os, s);
         return;
     }
-    let why = if seen.grant {
-        Some(Leave::InputGrant)
-    } else if seen.borrow {
-        Some(Leave::KeyboardBorrow)
-    } else if seen.locked {
-        Some(Leave::ScreenLocked)
-    } else {
-        None
-    };
-    if let Some(why) = why {
+    if let Some(why) = seen.interruption() {
         end_locked(os, s, why);
         return;
     }

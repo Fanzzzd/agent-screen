@@ -7,7 +7,7 @@
 //! cursor shows again.
 
 use super::os::Os;
-use super::{GUARD, Shared, Stats, locked};
+use super::{Shared, Stats, locked};
 use crate::mac::real_input::Associated;
 use agent_screen_model::passthrough::{Effect, Leave, Point, State};
 use objc2_core_graphics::CGEvent;
@@ -29,16 +29,15 @@ pub(super) enum Applied {
 }
 
 /// Interpret the model's effects in order. `event` is the tapped event,
-/// None for a forced end, which has no event to stamp. `entering`: these
-/// are an entry's, which a refusal undoes.
+/// None for a forced end. Only entry detaches the mouse.
 pub(super) fn apply(
     os: &mut impl Os,
     s: &mut Shared,
     effects: &[Effect],
     event: Option<&CGEvent>,
     tapped: Instant,
-    entering: bool,
 ) -> Applied {
+    let entering = matches!(effects.first(), Some(Effect::Disassociate));
     let mut warped = None;
     let mut applied = Applied::Done;
     for effect in effects {
@@ -118,7 +117,6 @@ pub(super) fn apply(
     if applied == Applied::EntryFailed {
         undo_entry(os, s, event, tapped);
     }
-    GUARD.lock().on = s.state.display();
     if s.needs_recovery() {
         super::WAKE.notify_all();
     }
@@ -140,7 +138,7 @@ fn undo_entry(os: &mut impl Os, s: &mut Shared, event: Option<&CGEvent>, tapped:
     if let Some(event) = event {
         os.set_location(event, drawn);
     }
-    apply(os, s, &effects, None, tapped, false);
+    apply(os, s, &effects, None, tapped);
 }
 
 /// Attach the mouse again, unless a leave's warp is still to land: the
@@ -227,7 +225,7 @@ pub(super) fn note_leave(
     os: &mut impl Os,
     s: &mut Shared,
     why: Leave,
-    display: Option<crate::model::DisplayId>,
+    display: crate::model::DisplayId,
     drawn: Point,
     effects: &[Effect],
 ) {
@@ -242,14 +240,12 @@ pub(super) fn note_leave(
         "ms": crate::mac::activity::now_ms(),
     });
     tracing::info!("passthrough: off ({why:?}) at {warp:?}");
-    GUARD.lock().last_leave = display.map(|id| (Instant::now(), id, warp.unwrap_or(drawn)));
+    s.last_leave = Some((Instant::now(), display, warp.unwrap_or(drawn)));
     s.stats.leaves.push(leave);
     if s.stats.leaves.len() > 32 {
         s.stats.leaves.remove(0);
     }
-    s.entered = None;
-    s.saw_takeover = false;
-    if let (Some(display), Some(held)) = (display, s.reporter.leave()) {
+    if let Some(held) = s.reporter.leave() {
         os.report(display, held, Instant::now());
     }
 }
@@ -262,8 +258,8 @@ pub(super) fn end_locked(os: &mut impl Os, s: &mut Shared, why: Leave) {
     };
     let g = s.last_geometry();
     let effects = s.state.end(why, &g);
-    note_leave(os, s, why, Some(display), drawn, &effects);
-    apply(os, s, &effects, None, Instant::now(), false);
+    note_leave(os, s, why, display, drawn, &effects);
+    apply(os, s, &effects, None, Instant::now());
 }
 
 /// End Passthrough for `why`, from any thread: `debugPassthroughEnd`

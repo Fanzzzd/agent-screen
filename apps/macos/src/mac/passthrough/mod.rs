@@ -1,36 +1,6 @@
-//! Viewer Passthrough (ADR 0029), on unless `AGENTSCREEN_NO_PASSTHROUGH=1`
-//! at launch. Off, the Viewer forwards input as `viewer_input` does.
-//!
-//! While the user's pointer is over the Viewer's picture of a display they
-//! may operate, the real pointer is on that display at the matching point.
-//! `agent_screen_model::passthrough` decides; this module interprets its
-//! effects:
-//!
-//! - a HID event tap on its own thread, inserted after the private press's
-//!   so it runs first, moves `drawn` by each event's delta and stamps the
-//!   event with the display point (`tap`);
-//! - the warp, associate, hide and show calls (`effects`);
-//! - the cursor layer, a click-through panel above the Viewer that draws
-//!   the system cursor's own image at `drawn`, on the main thread
-//!   (`layer`);
-//! - a watch that ends Passthrough when its conditions go while no event
-//!   comes (Input Grant, Keyboard Borrow, lock, the Viewer moving under a
-//!   drag), retries what macOS refused at a leave, and finds the app a
-//!   press reached (`watch`);
-//! - what a Takeover's watch for Done Signals hears: presses, motion and
-//!   keys, with the buttons held (`heard`).
-//!
-//! The main thread publishes where the picture is and who holds each
-//! display (`publish`); the tap reads them under one lock. Every leave,
-//! forced or not, goes through the model's `end`, so the pointer comes
-//! back the same way. When Passthrough can't enter (a sheet, an Input
-//! Grant, a Keyboard Borrow, a lock, another button held), the event goes
-//! on untouched and the Viewer's synthetic path takes it.
-//!
-//! Locks: `real_input::pointer_turn` first, then `SHARED`, then `GUARD`.
-//! Every step that may apply effects holds the turn, so an Input Loan
-//! never starts between Passthrough's check and its warp, and the loan's
-//! start ends Passthrough in the same turn.
+//! Viewer Passthrough (ADR 0029). The model owns admission, geometry and
+//! transitions. The HID tap and watch take the pointer turn before SHARED
+//! for every OS effect. The cursor guard only tries the lock.
 
 mod debug;
 mod effects;
@@ -57,11 +27,10 @@ use self::os::Real;
 use crate::mac::real_input::{PointerTurn, pointer_turn};
 use crate::model::{DisplayId, Rect};
 use agent_screen_model::passthrough::{
-    Conditions, Geometry, Holder, Leave, Point, Reporter, State,
+    Blocker, Geometry, Leave, Picture, Point, Reporter, Seen, State, Viewer,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -74,40 +43,6 @@ const STILL_THERE: Duration = Duration::from_secs(2);
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("AGENTSCREEN_NO_PASSTHROUGH").as_deref() != Ok("1"))
-}
-
-/// Where the Viewer shows a display, as the main thread last saw it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Picture {
-    window: u32,
-    /// The Viewer window's bounds in global top-left points.
-    frame: Rect,
-    /// The picture in points from the window's top-left corner.
-    content: [f64; 4],
-    /// In display points, measured by AppKit on the main thread.
-    menu_height: f64,
-    display: DisplayId,
-    /// A sheet covers the picture.
-    blocked: bool,
-}
-
-impl Picture {
-    fn native_geometry(&self, display: Rect) -> Geometry {
-        Geometry {
-            picture: self.rect(),
-            display,
-        }
-        .below_menu(self.menu_height)
-    }
-
-    fn rect(&self) -> Rect {
-        Rect::new(
-            self.frame.x + self.content[0],
-            self.frame.y + self.content[1],
-            self.content[2],
-            self.content[3],
-        )
-    }
 }
 
 #[derive(Default)]
@@ -148,23 +83,10 @@ struct Activated {
     pid: i32,
 }
 
-bitflags::bitflags! {
-    /// Either surface can remain open when the other closes.
-    struct Blockers: u8 {
-        const GIVE_MENU = 1;
-        const MODAL = 2;
-    }
-}
-
 struct Shared {
-    picture: Option<Picture>,
-    blockers: Blockers,
-    displays: HashMap<DisplayId, Holder>,
+    viewer: Viewer,
     state: State,
-    /// The holder when Passthrough came on, and whether a Takeover has
-    /// shown since: a live display enters before Core starts its Takeover.
-    entered: Option<Holder>,
-    saw_takeover: bool,
+    last_leave: Option<(Instant, DisplayId, Point)>,
     hidden: bool,
     disassociated: bool,
     /// A leave's warp macOS refused: retried by the watch, with the mouse
@@ -178,8 +100,6 @@ struct Shared {
     reporter: Reporter,
     pressed: Option<Press>,
     activated: Option<Activated>,
-    /// When the picture's window bounds were last read.
-    frame_read: Option<Instant>,
     /// When a move that could enter was last declined in the log.
     declined_noted: Option<Instant>,
     /// A display's bounds, `cg::display_bounds` but in tests.
@@ -190,12 +110,9 @@ struct Shared {
 impl Shared {
     fn new() -> Self {
         Self {
-            picture: None,
-            blockers: Blockers::empty(),
-            displays: HashMap::new(),
+            viewer: Viewer::default(),
             state: State::Off,
-            entered: None,
-            saw_takeover: false,
+            last_leave: None,
             hidden: false,
             disassociated: false,
             pending_warp: None,
@@ -204,7 +121,6 @@ impl Shared {
             reporter: Reporter::default(),
             pressed: None,
             activated: None,
-            frame_read: None,
             declined_noted: None,
             bounds: super::cg::display_bounds,
             stats: Stats::default(),
@@ -219,25 +135,10 @@ impl Shared {
 
 static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| Mutex::new(Shared::new()));
 
-/// What the cursor guard asks of Passthrough, apart from `SHARED`, which
-/// the tap holds across a window list call: the guard's own tap never
-/// waits for that.
-#[derive(Clone, Copy)]
-struct GuardView {
-    on: Option<DisplayId>,
-    /// When and where the last leave put the pointer back.
-    last_leave: Option<(Instant, DisplayId, Point)>,
-}
-
-static GUARD: Mutex<GuardView> = Mutex::new(GuardView {
-    on: None,
-    last_leave: None,
-});
-
 /// The Viewer's Give menu opened or closed.
 pub(crate) fn set_viewer_menu(open: bool) {
     if enabled() {
-        locked(|s, os| s.set_blocker(os, Blockers::GIVE_MENU, open));
+        locked(|s, os| s.set_blocker(os, Blocker::GiveMenu, open));
     }
 }
 
@@ -245,7 +146,7 @@ pub(crate) fn set_viewer_menu(open: bool) {
 /// it leaves the picture exposed. The outermost Modal owns this interval.
 pub(crate) fn set_modal(open: bool) {
     if enabled() {
-        locked(|s, os| s.set_blocker(os, Blockers::MODAL, open));
+        locked(|s, os| s.set_blocker(os, Blocker::Modal, open));
     }
 }
 
@@ -266,7 +167,7 @@ fn locked<R>(f: impl FnOnce(&mut Shared, &mut Real<'_>) -> R) -> R {
 
 impl Shared {
     fn geometry(&self) -> Option<Geometry> {
-        let picture = self.picture?;
+        let picture = self.viewer.picture()?;
         Some(picture.native_geometry((self.bounds)(picture.display)))
     }
 
@@ -278,54 +179,11 @@ impl Shared {
         })
     }
 
-    fn set_blocker(&mut self, os: &mut impl os::Os, blocker: Blockers, open: bool) {
-        self.blockers.set(blocker, open);
-        if open {
-            end_locked(os, self, Leave::NotOperable);
+    fn set_blocker(&mut self, os: &mut impl os::Os, blocker: Blocker, open: bool) {
+        if let Some(why) = self.viewer.block(blocker, open) {
+            end_locked(os, self, why);
         }
     }
-
-    fn holder(&self) -> Holder {
-        let Some(picture) = self.picture else {
-            return Holder::Blocked;
-        };
-        if picture.blocked || !self.blockers.is_empty() {
-            return Holder::Blocked;
-        }
-        self.displays
-            .get(&picture.display)
-            .copied()
-            .unwrap_or(Holder::Blocked)
-    }
-
-    fn conditions(&self, seen: Seen) -> Option<Conditions> {
-        let picture = self.picture?;
-        Some(Conditions {
-            display: picture.display,
-            holder: self.holder(),
-            input_grant: seen.grant,
-            keyboard_borrow: seen.borrow,
-            button_held: seen.held,
-            screen_locked: seen.locked,
-        })
-    }
-}
-
-/// What the tap or the watch read outside `SHARED`, apart from the turn's
-/// own `grant`, read under it.
-#[derive(Clone, Copy, Debug, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts of the moment"
-)]
-struct Seen {
-    /// A button of the user's was down before this event.
-    held: bool,
-    grant: bool,
-    /// A Keyboard Borrow on any display: the keyboard and the front app
-    /// are the whole Mac's.
-    borrow: bool,
-    locked: bool,
 }
 
 /// Install the tap and the watch, once Accessibility is on, after the
@@ -469,23 +327,22 @@ pub(crate) fn guard(at: (f64, f64), sampled: Instant) -> Option<Guard> {
     if !enabled() {
         return None;
     }
-    let view = *GUARD.lock();
-    guard_sample(view, at, sampled, super::cg::display_bounds)
+    // A busy turn must finish before the guard can safely pull back.
+    let Some(s) = SHARED.try_lock() else {
+        return Some(Guard::Hold);
+    };
+    guard_sample(&s, at, sampled)
 }
 
-fn guard_sample(
-    view: GuardView,
-    at: (f64, f64),
-    sampled: Instant,
-    bounds: fn(DisplayId) -> Rect,
-) -> Option<Guard> {
-    if let Some(display) = view.on
-        && bounds(display).contains(at)
+fn guard_sample(s: &Shared, at: (f64, f64), sampled: Instant) -> Option<Guard> {
+    if s.state
+        .display()
+        .is_some_and(|id| (s.bounds)(id).contains(at))
     {
         return Some(Guard::Hold);
     }
-    match view.last_leave {
-        Some((when, display, back)) if sampled < when && bounds(display).contains(at) => {
+    match s.last_leave {
+        Some((when, id, back)) if sampled < when && (s.bounds)(id).contains(at) => {
             Some(Guard::Left((back.x, back.y)))
         }
         _ => None,

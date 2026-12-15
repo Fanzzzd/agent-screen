@@ -122,16 +122,9 @@ pub(crate) enum Native {
         display: u32,
         held: bool,
     },
-    PassthroughKey {
-        /// None when focus could not be read. Only the resume guard applies.
-        display: Option<u32>,
+    Passthrough {
+        input: agent_screen_model::takeover_end::NativeInput,
         at: std::time::Instant,
-        pending: std::sync::Arc<super::passthrough::PendingInput>,
-    },
-    PassthroughPointer {
-        display: u32,
-        at: std::time::Instant,
-        held: bool,
         pending: std::sync::Arc<super::passthrough::PendingInput>,
     },
     /// A left click on the menu bar strip of the display image, `x` in

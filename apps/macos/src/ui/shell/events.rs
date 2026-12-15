@@ -84,29 +84,10 @@ impl Shell {
                 self.core
                     .update(cx, |core, _| core.viewer_input(display, held));
             }
-            Native::PassthroughPointer {
-                display,
-                at,
-                held,
-                pending,
-            } => {
+            Native::Passthrough { input, at, pending } => {
                 self.core.update(cx, |core, _| {
-                    core.displays.note_takeover_press(display, at, held);
-                    crate::transit::viewer_input(core, display);
-                });
-                drop(pending);
-            }
-            Native::PassthroughKey {
-                display,
-                at,
-                pending,
-            } => {
-                self.core.update(cx, |core, _| {
-                    if let Some(display) = display {
-                        core.displays.note_native_key(display, at);
+                    if let Some(display) = core.displays.native_input(input, at) {
                         crate::transit::viewer_input(core, display);
-                    } else {
-                        core.displays.guard_unresolved_key(at);
                     }
                 });
                 drop(pending);

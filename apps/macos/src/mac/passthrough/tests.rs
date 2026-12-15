@@ -36,8 +36,8 @@ fn picture() -> Picture {
 pub(super) fn shared_with(holder: Holder) -> Shared {
     let mut s = Shared::new();
     s.bounds = bounds;
-    s.picture = Some(picture());
-    s.displays.insert(D, holder);
+    s.viewer.publish(s.state, [(D, holder)].into());
+    s.viewer.paint(s.state, Some(picture()), false, bounds);
     s
 }
 
@@ -148,7 +148,7 @@ fn entry(input: Option<Input>, at: Point) -> Entry {
 /// Hover onto the picture at `at` of a display the user operates.
 fn hover_in(os: &mut Fake, s: &mut Shared, at: Point) -> Option<bool> {
     let event = mouse(CGEventType::MouseMoved, (at.x, at.y));
-    let picture = s.picture?;
+    let picture = s.viewer.picture()?;
     let hover = Entry {
         picture,
         frame: picture.frame,
@@ -377,14 +377,7 @@ fn a_mode_opened_grant_during_hover_saves_and_restores_the_drawn_pointer() {
         &g,
         Instant::now(),
     );
-    super::effects::apply(
-        &mut os,
-        &mut s,
-        &effects,
-        Some(&moved),
-        Instant::now(),
-        false,
-    );
+    super::effects::apply(&mut os, &mut s, &effects, Some(&moved), Instant::now());
     let hidden = s.display_point.expect("the cursor is on the display");
     assert!(bounds(D).contains((hidden.x, hidden.y)));
     // Auto saves where the user sees the pointer, not the hidden cursor.
@@ -580,8 +573,19 @@ fn typing_into_a_while_hovering_review_b_withdraws_the_idle_signal_on_a() {
             Rect::new(5000.0, 0.0, 1600.0, 1000.0)
         }
     };
-    s.displays.insert(other, Holder::Review);
-    s.picture.as_mut().expect("picture").display = other;
+    s.viewer.publish(
+        s.state,
+        [(D, Holder::Takeover), (other, Holder::Review)].into(),
+    );
+    s.viewer.paint(
+        s.state,
+        Some(Picture {
+            display: other,
+            ..picture()
+        }),
+        false,
+        s.bounds,
+    );
     hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("hover B");
     assert_eq!(s.state.display(), Some(other));
     for i in 0..25 {
@@ -613,7 +617,7 @@ fn moving_or_shrinking_the_picture_away_ends_hover_at_the_drawn_point() {
         let mut s = shared_with(Holder::Manual);
         let mut os = Fake::default();
         hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("entered");
-        let mut p = s.picture.expect("picture");
+        let mut p = s.viewer.picture().expect("picture");
         if shrink {
             p.content[2] = 100.0;
         } else {
@@ -631,7 +635,7 @@ fn watch_detects_a_move_or_resize_before_the_next_paint() {
         let mut s = shared_with(Holder::Review);
         let mut os = Fake::default();
         hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("entered");
-        let p = s.picture.expect("picture");
+        let p = s.viewer.picture().expect("picture");
         let mut frame = p.frame;
         if shrink {
             frame.width = 100.0;
@@ -668,8 +672,9 @@ fn hand_back_blocks_hover_and_press_until_core_publishes() {
     let mut os = Fake::default();
     let at = Point::new(300.0, 400.0);
     hover_in(&mut os, &mut s, at).expect("entered");
-    super::publish::hand_back(&mut os, &mut s, D);
-    assert_eq!(s.holder(), Holder::Blocked);
+    let why = s.viewer.hand_back(s.state, D).expect("end");
+    end_locked(&mut os, &mut s, why);
+    assert_eq!(s.viewer.holder(), Holder::Blocked);
     os.log.clear();
     assert_eq!(hover_in(&mut os, &mut s, at), None);
     let event = mouse(CGEventType::LeftMouseDown, (at.x, at.y));
@@ -685,7 +690,7 @@ fn hand_back_blocks_hover_and_press_until_core_publishes() {
         None
     );
     assert!(!s.state.is_on() && os.log.is_empty());
-    s.displays.insert(D, Holder::Live);
+    s.viewer.publish(s.state, [(D, Holder::Live)].into());
     assert_eq!(hover_in(&mut os, &mut s, at), None);
 }
 

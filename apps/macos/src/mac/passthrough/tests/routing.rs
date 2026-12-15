@@ -1,5 +1,5 @@
 use super::*;
-use crate::mac::passthrough::{Guard, GuardView, guard_sample, tap};
+use crate::mac::passthrough::{Blocker, Guard, guard_sample, tap};
 use objc2_core_graphics::CGScrollEventUnit;
 
 #[test]
@@ -14,12 +14,12 @@ fn moving_into_the_drawn_menu_returns_the_next_press_to_the_viewer() {
     CGEvent::set_double_value_field(Some(&moved), CGEventField::MouseEventDeltaY, -3.0);
     let now = Instant::now();
     let effects = on_event(&mut os, &mut s, CGEventType::MouseMoved, &moved, &g, now);
-    super::super::effects::apply(&mut os, &mut s, &effects, Some(&moved), now, false);
+    super::super::effects::apply(&mut os, &mut s, &effects, Some(&moved), now);
     assert!(!s.state.is_on());
     assert!(has(&os, "warp 300,231"));
     let down = mouse(CGEventType::LeftMouseDown, (at.x, at.y));
     for holder in [Holder::Live, Holder::Takeover] {
-        s.displays.insert(D, holder);
+        s.viewer.publish(s.state, [(D, holder)].into());
         assert_eq!(
             try_enter(
                 &mut os,
@@ -58,7 +58,10 @@ fn the_obstruction_snapshot_decides_entry_after_the_viewer_moves() {
             try_enter(&mut os, &mut s, &candidate, kind, &event, Instant::now()),
             None
         );
-        assert_eq!(s.picture.expect("new frame").frame, candidate.frame);
+        assert_eq!(
+            s.viewer.picture().expect("new frame").frame,
+            candidate.frame
+        );
         assert!(!s.state.is_on() && os.log.is_empty());
     }
 }
@@ -71,8 +74,9 @@ fn a_new_picture_in_the_same_window_invalidates_the_lookup() {
     let old = entry(Some(Input::Press), at);
     let mut next = old.picture;
     next.display += 1;
-    s.displays.insert(next.display, Holder::Review);
-    s.picture = Some(next);
+    s.viewer
+        .publish(s.state, [(next.display, Holder::Review)].into());
+    s.viewer.paint(s.state, Some(next), false, bounds);
     let down = mouse(CGEventType::LeftMouseDown, (at.x, at.y));
     assert_eq!(
         try_enter(
@@ -85,23 +89,22 @@ fn a_new_picture_in_the_same_window_invalidates_the_lookup() {
         ),
         None
     );
-    assert_eq!(s.picture, Some(next));
+    assert_eq!(s.viewer.picture(), Some(next));
     assert!(os.log.is_empty());
 }
 
 #[test]
 fn a_modal_ends_hover_and_blocks_the_exposed_picture_until_close() {
-    use crate::mac::passthrough::Blockers;
     let mut s = shared_with(Holder::Takeover);
     let mut os = Fake::default();
     let at = Point::new(300.0, 400.0);
     hover_in(&mut os, &mut s, at).expect("hover");
     let old = entry(Some(Input::Press), at);
-    s.set_blocker(&mut os, Blockers::MODAL, true);
+    s.set_blocker(&mut os, Blocker::Modal, true);
     assert!(!s.state.is_on() && has(&os, "warp 300,400"));
     os.log.clear();
-    s.set_blocker(&mut os, Blockers::GIVE_MENU, true);
-    s.set_blocker(&mut os, Blockers::GIVE_MENU, false);
+    s.set_blocker(&mut os, Blocker::GiveMenu, true);
+    s.set_blocker(&mut os, Blocker::GiveMenu, false);
     let down = mouse(CGEventType::LeftMouseDown, (at.x, at.y));
     assert_eq!(
         try_enter(
@@ -116,7 +119,7 @@ fn a_modal_ends_hover_and_blocks_the_exposed_picture_until_close() {
     );
     assert_eq!(hover_in(&mut os, &mut s, at), None);
     assert!(os.log.is_empty() && os.delivered_stopped.is_empty());
-    s.set_blocker(&mut os, Blockers::MODAL, false);
+    s.set_blocker(&mut os, Blocker::Modal, false);
     hover_in(&mut os, &mut s, at).expect("hover after close");
 }
 
@@ -160,9 +163,9 @@ fn a_card_or_menu_appearing_after_hover_returns_input_to_the_visible_point() {
         let mut s = shared_with(Holder::Review);
         let mut os = Fake::default();
         hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("entered");
-        let old = s.picture.expect("picture");
+        let old = s.viewer.picture().expect("picture");
         os.log.clear();
-        tap::check_target(&mut os, &mut s, old, &Err(why.into()));
+        tap::check_target(&mut os, &mut s, old, Err(why));
         assert!(!s.state.is_on());
         assert!(has(&os, "warp 300,400"));
         assert!(os.delivered_stopped.is_empty());
@@ -175,11 +178,9 @@ fn only_a_sample_from_before_leave_on_the_departed_display_is_stale() {
     let sampled = Instant::now();
     let left = sampled + Duration::from_millis(1);
     let fresh = left + Duration::from_millis(1);
-    let view = GuardView {
-        on: None,
-        last_leave: Some((left, D, Point::new(100.0, 200.0))),
-    };
-    let classify = |at, time| guard_sample(view, at, time, bounds);
+    let mut s = shared_with(Holder::Takeover);
+    s.last_leave = Some((left, D, Point::new(100.0, 200.0)));
+    let classify = |at, time| guard_sample(&s, at, time);
     assert!(matches!(
         classify((3100.0, 80.0), sampled),
         Some(Guard::Left(_))

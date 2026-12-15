@@ -7,6 +7,7 @@ use super::os::Os;
 use super::{Activated, Press, STILL_THERE, Shared, WAKE, enabled, shared};
 use crate::model::DisplayId;
 use agent_screen_model::passthrough::{Activity, Holder, Point, State};
+use agent_screen_model::takeover_end::{NativeInput, Pending};
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
 use std::sync::{Arc, LazyLock, OnceLock, mpsc};
 use std::time::Instant;
@@ -58,50 +59,28 @@ pub(super) fn heard(os: &mut impl Os, s: &mut Shared, activity: Activity, now: I
     }
 }
 
-/// A key can belong to any display until focus resolves. A pointer event
-/// only blocks its own display. Resume and registration share this lock.
-#[derive(Default)]
-struct Pending {
-    keys: usize,
-    pointers: std::collections::HashMap<DisplayId, usize>,
-}
-
+/// Hold the same lock across the resume decision and the model transition.
 static PENDING: LazyLock<parking_lot::Mutex<Pending>> = LazyLock::new(Default::default);
 
 #[derive(Debug)]
 pub(crate) struct PendingInput(Option<DisplayId>);
 
 impl PendingInput {
-    fn key() -> Arc<Self> {
-        PENDING.lock().keys += 1;
-        Arc::new(Self(None))
-    }
-
-    pub(super) fn pointer(display: DisplayId) -> Self {
-        *PENDING.lock().pointers.entry(display).or_default() += 1;
-        Self(Some(display))
+    pub(super) fn begin(display: Option<DisplayId>) -> Self {
+        PENDING.lock().begin(display);
+        Self(display)
     }
 }
 
 impl Drop for PendingInput {
     fn drop(&mut self) {
-        let mut pending = PENDING.lock();
-        if let Some(display) = self.0 {
-            if let Some(count) = pending.pointers.get_mut(&display) {
-                *count -= 1;
-                if *count == 0 {
-                    pending.pointers.remove(&display);
-                }
-            }
-        } else {
-            pending.keys -= 1;
-        }
+        PENDING.lock().finish(self.0);
     }
 }
 
 pub(crate) fn with_resolved_input<T>(display: DisplayId, resume: impl FnOnce() -> T) -> Option<T> {
     let pending = PENDING.lock();
-    (pending.keys == 0 && !pending.pointers.contains_key(&display)).then(resume)
+    pending.resolved(display).then(resume)
 }
 
 struct Key {
@@ -146,22 +125,18 @@ pub(super) fn install_keys() {
 
 fn report_key(event: Key, focused: Focus) {
     let Key { at, pending, .. } = event;
-    let display = match key(&shared(), focused) {
-        KeyTarget::Display(id) => Some(id),
+    let input = match key(&shared(), focused) {
+        KeyTarget::Display(id) => NativeInput::Key(id),
         KeyTarget::Elsewhere => return,
-        KeyTarget::Unknown => None,
+        KeyTarget::Unknown => NativeInput::UnresolvedKey,
     };
     crate::mac::native::main_async(move || {
-        crate::mac::native::send(crate::mac::native::Native::PassthroughKey {
-            display,
-            at,
-            pending,
-        });
+        crate::mac::native::send(crate::mac::native::Native::Passthrough { input, at, pending });
     });
 }
 
 pub(super) fn note_key(at: Instant) {
-    let pending = PendingInput::key();
+    let pending = Arc::new(PendingInput::begin(None));
     let Some(pid) = crate::mac::input::front() else {
         return;
     };
@@ -170,7 +145,7 @@ pub(super) fn note_key(at: Instant) {
     }
     {
         let s = shared();
-        if !s.displays.values().any(|h| *h == Holder::Takeover) && s.entered != Some(Holder::Live) {
+        if !s.viewer.displays().values().any(|h| *h == Holder::Takeover) && !s.state.is_on() {
             return;
         }
     }
@@ -204,7 +179,8 @@ pub(super) enum KeyTarget {
 pub(super) fn key(s: &Shared, focused: Focus) -> KeyTarget {
     match focused {
         Focus::Window(mid) => s
-            .displays
+            .viewer
+            .displays()
             .keys()
             .copied()
             .find(|&id| (s.bounds)(id).contains(mid))
@@ -276,23 +252,26 @@ mod tests {
     #[test]
     fn the_first_press_blocks_resume_while_window_server_is_still_answering() {
         let _test = TEST_INPUT.lock();
-        let mut s = super::super::tests::shared_with(Holder::Takeover);
-        let display = s.picture.expect("viewer").display;
+        let s = super::super::tests::shared_with(Holder::Takeover);
+        let display = s.viewer.picture().expect("viewer").display;
         let mut watch = Watch::default();
         let t = Instant::now();
         watch.input(t);
         let now = t + IDLE_DONE;
         let id = watch.current(now).expect("idle").id;
         assert_eq!(s.state, State::Off);
-        let (_, old, pending) = super::super::tap::reserve_pointer(&s, CGEventType::LeftMouseDown);
-        assert_eq!(old, s.picture);
+        let (_, old, pending) = super::super::tap::reserve_pointer(
+            &s,
+            CGEventType::LeftMouseDown,
+            Some(agent_screen_model::passthrough::Input::Press),
+        );
+        assert_eq!(old, s.viewer.picture());
         // Pause before the first frame lookup returns, while Core tries
         // to resume the idle display on another thread.
         let attempt = || with_resolved_input(display, || watch.may_resume(id, now));
         std::thread::scope(|scope| {
             assert_eq!(scope.spawn(attempt).join().expect("resume"), None);
         });
-        s.picture = None;
         drop(pending);
         assert!(attempt().is_some_and(|result| result.is_ok()));
     }
@@ -307,15 +286,17 @@ mod tests {
             let at = t + IDLE_DONE;
             let id = watch.current(at).expect("idle").id;
             assert!(watch.may_resume(id, at).is_ok());
-            let tapped = PendingInput::pointer(901);
+            let tapped = PendingInput::begin(Some(901));
             assert_eq!(with_resolved_input(901, || watch.may_resume(id, at)), None);
             let queued = super::super::os::pointer_report(901, held, at);
             drop(tapped);
             // The app has received the input. Core has not run yet.
             assert_eq!(with_resolved_input(901, || watch.may_resume(id, at)), None);
             assert_eq!(with_resolved_input(902, || 1), Some(1));
-            let crate::mac::native::Native::PassthroughPointer {
-                at, held, pending, ..
+            let crate::mac::native::Native::Passthrough {
+                at,
+                input: NativeInput::Pointer { held, .. },
+                pending,
             } = queued
             else {
                 unreachable!("pointer report")
@@ -340,8 +321,8 @@ mod tests {
         let at = left + Duration::from_secs(1);
         let later = at + Duration::from_secs(6);
         assert!(watch.may_resume(id, later).is_ok());
-        let focus = PendingInput::key();
-        let next = PendingInput::key();
+        let focus = PendingInput::begin(None);
+        let next = PendingInput::begin(None);
         assert_eq!(
             with_resolved_input(888, || watch.may_resume(id, later)),
             None

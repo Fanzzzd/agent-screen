@@ -370,22 +370,6 @@ pub(crate) fn is_remote_view_service(pid: i32) -> bool {
     remote
 }
 
-/// The Viewer's own window is deliberately absent from `window_list_where`.
-/// Query only this window and check its owner before using the frame.
-pub(crate) fn viewer_bounds(window: u32) -> Option<Rect> {
-    let mut frame = None;
-    list_raw(
-        CGWindowListOption::OptionIncludingWindow,
-        window,
-        |pid, id, _, bounds, _| {
-            if id == window && pid == own_pid() {
-                frame = Some(bounds);
-            }
-        },
-    );
-    frame
-}
-
 /// Another process's window bounds, while it exists.
 pub(crate) fn window_bounds(window_id: u32) -> Option<Rect> {
     window_bounds_using(window_id, None, |options, relative| {
@@ -434,90 +418,37 @@ pub(in crate::mac) fn window_bounds_using(
         })
 }
 
-/// What a press at `at`, in global top-left points, meets on `window`:
-/// None when the window is not on screen, else its bounds, whether a
-/// visible window above it covers the point, and whether a menu is open
-/// above it on the user's screens. A menu on an Agent Display, which the
-/// window may show, doesn't count. Any thread; one window list call.
-pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
+/// One WindowServer snapshot for both Viewer taps and the watch. Without
+/// a point only the Viewer itself is requested. Unlike `window_list_where`,
+/// this includes our own window and verifies its owner.
+pub(crate) fn viewer_window(window: u32, at: Option<(f64, f64)>) -> Option<(Rect, bool, bool)> {
     let me = own_pid();
-    let agent_screens: Vec<Rect> = active_displays()
-        .into_iter()
-        .filter(|&id| window_display_role(id) == crate::model::DisplayRole::Agent)
-        .map(display_bounds)
-        .collect();
-    let mut bounds = None;
+    let mut frame = None;
     let (mut covered, mut menu) = (false, false);
-    list_raw(
-        CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::OptionIncludingWindow,
-        window,
-        |pid, id, layer, b, info| {
-            if id == window {
-                bounds = Some(b);
-                return;
-            }
-            // Agent Screen's Red Glow lets every click through, and the
-            // Input Bar just above it is no window of the user's.
-            if pid == me && layer >= crate::mac::native::BORDER_LEVEL as i64 {
-                return;
-            }
-            let alpha = alpha_of(info);
-            if alpha <= 0.0 {
-                return;
-            }
-            menu |= layer == crate::mac::native::LEVEL_POP_UP_MENU as i64
-                && !agent_screens.iter().any(|s| s.contains(b.mid()));
-            covered |= b.contains(at);
-        },
-    );
-    bounds.map(|b| (b, covered, menu))
-}
-
-/// One on-screen window above another, as `over` lists it.
-#[derive(Clone, Debug)]
-pub(crate) struct Over {
-    pub(crate) pid: i32,
-    pub(crate) id: u32,
-    pub(crate) layer: i64,
-    pub(crate) bounds: Rect,
-    pub(crate) alpha: f64,
-    pub(crate) owner: String,
-    /// Its middle is on an Agent Display.
-    pub(crate) on_agent_screen: bool,
-}
-
-/// `window`'s bounds and the on-screen windows above it, front to back,
-/// with what `above` decides from: Viewer Passthrough decides from them
-/// itself and says which window kept a press. Any thread; one window
-/// list call.
-pub(crate) fn over(window: u32) -> Option<(Rect, Vec<Over>)> {
-    let agent_screens: Vec<Rect> = active_displays()
-        .into_iter()
-        .filter(|&id| window_display_role(id) == crate::model::DisplayRole::Agent)
-        .map(display_bounds)
-        .collect();
-    let mut bounds = None;
-    let mut above = Vec::new();
-    list_raw(
-        CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::OptionIncludingWindow,
-        window,
-        |pid, id, layer, b, info| {
-            if id == window {
-                bounds = Some(b);
-                return;
-            }
-            above.push(Over {
-                pid,
-                id,
-                layer,
-                bounds: b,
-                alpha: alpha_of(info),
-                owner: owner_of(info),
-                on_agent_screen: agent_screens.iter().any(|s| s.contains(b.mid())),
+    let mut options = CGWindowListOption::OptionIncludingWindow;
+    if at.is_some() {
+        options |= CGWindowListOption::OptionOnScreenAboveWindow;
+    }
+    list_raw(options, window, |pid, id, layer, b, info| {
+        if id == window {
+            frame = (pid == me).then_some(b);
+            return;
+        }
+        let Some(at) = at else { return };
+        if (pid == me && layer >= crate::mac::native::BORDER_LEVEL as i64) || alpha_of(info) <= 0.0
+        {
+            return;
+        }
+        covered |= b.contains(at);
+        // Our pop-up level panels only take presses inside their bounds.
+        if pid != me && layer == crate::mac::native::LEVEL_POP_UP_MENU as i64 {
+            menu |= !active_displays().into_iter().any(|d| {
+                window_display_role(d) == crate::model::DisplayRole::Agent
+                    && display_bounds(d).contains(b.mid())
             });
-        },
-    );
-    bounds.map(|b| (b, above))
+        }
+    });
+    frame.map(|bounds| (bounds, covered, menu))
 }
 
 fn window_list(options: CGWindowListOption) -> Vec<WindowInfo> {

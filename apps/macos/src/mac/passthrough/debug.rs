@@ -39,8 +39,10 @@ fn quantile(sorted: &[f64], q: f64) -> Option<f64> {
 /// `debugPassthrough`: the state, what the layer drew, and the measures
 /// since the last `reset`.
 pub(crate) fn debug(action: Option<&str>) -> Value {
-    let picture = shared().picture;
-    let viewer_frame = picture.and_then(|p| crate::mac::cg::viewer_bounds(p.window));
+    let picture = shared().viewer.picture();
+    let viewer_frame = picture
+        .and_then(|p| crate::mac::cg::viewer_window(p.window, None))
+        .map(|hit| hit.0);
     let mut s = shared();
     if action == Some("reset") {
         let since = match s.state {
@@ -53,9 +55,10 @@ pub(crate) fn debug(action: Option<&str>) -> Value {
             ..Stats::default()
         };
     }
-    let display_bounds = s.picture.map(|p| (s.bounds)(p.display));
+    let display_bounds = s.viewer.picture().map(|p| (s.bounds)(p.display));
     let native = s
-        .picture
+        .viewer
+        .picture()
         .zip(display_bounds)
         .map(|(p, d)| p.native_geometry(d));
     let drawn = match s.state {
@@ -73,7 +76,7 @@ pub(crate) fn debug(action: Option<&str>) -> Value {
                 "bounds": rect_json(crate::mac::cg::display_bounds(id)),
                 "closet": crate::mac::cg::is_closet(id),
                 "agent": crate::mac::cg::is_agent_screen(id),
-                "ours": s.displays.contains_key(&id),
+                "ours": s.viewer.displays().contains_key(&id),
             })
         })
         .collect();
@@ -89,10 +92,10 @@ pub(crate) fn debug(action: Option<&str>) -> Value {
         "aheadOfPrivatePress": super::ahead_of_private_press(),
         "state": if s.state.is_on() { "on" } else { "off" },
         "display": s.state.display(),
-        "holder": format!("{:?}", s.holder()),
+        "holder": format!("{:?}", s.viewer.holder()),
         "drawn": drawn.map(point_json),
         "displayPoint": s.display_point.map(point_json),
-        "picture": s.picture.map(|p| rect_json(p.rect())),
+        "picture": s.viewer.picture().map(|p| rect_json(p.rect())),
         "viewerFrame": viewer_frame.map(rect_json),
         "nativePicture": native.map(|g| rect_json(g.picture)),
         "nativeBounds": native.map(|g| rect_json(g.display)),

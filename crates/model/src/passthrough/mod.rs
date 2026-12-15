@@ -21,7 +21,9 @@ use crate::model::{DisplayId, Rect};
 use crate::prelude::*;
 
 mod report;
+mod viewer;
 pub use report::{Activity, REPORT_EVERY, Reporter};
+pub use viewer::{Blocker, Picture, Viewer};
 
 /// A point in global screen points.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -98,6 +100,10 @@ pub enum Holder {
 }
 
 impl Holder {
+    fn accepts(self, input: Option<Input>) -> bool {
+        self.operable() && (self != Self::Live || input.is_some())
+    }
+
     pub fn operable(self) -> bool {
         !matches!(self, Self::Blocked)
     }
@@ -119,19 +125,38 @@ impl Holder {
     }
 }
 
-/// What the macOS side knows when the pointer moves onto the picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts of the pointer's surroundings"
-)]
 pub struct Conditions {
     pub display: DisplayId,
     pub holder: Holder,
-    pub input_grant: bool,
-    pub keyboard_borrow: bool,
-    pub button_held: bool,
-    pub screen_locked: bool,
+    pub seen: Seen,
+}
+
+/// Independent facts sampled by either the tap or the watch.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the moment"
+)]
+pub struct Seen {
+    pub held: bool,
+    pub grant: bool,
+    pub borrow: bool,
+    pub locked: bool,
+}
+
+impl Seen {
+    pub fn interruption(self) -> Option<Leave> {
+        if self.grant {
+            Some(Leave::InputGrant)
+        } else if self.borrow {
+            Some(Leave::KeyboardBorrow)
+        } else if self.locked {
+            Some(Leave::ScreenLocked)
+        } else {
+            None
+        }
+    }
 }
 
 /// The user's input that enters a live display: a press or a scroll on
@@ -314,7 +339,7 @@ impl State {
     /// enters, starts the Takeover of a live display, and delivers the
     /// input at the display point. The tap swallows the original event,
     /// so `Deliver` is its only copy and no event location is set.
-    /// `c.button_held` is whether a button was down before this press.
+    /// `c.seen.held` is whether a button was down before this press.
     pub fn input(
         &mut self,
         input: Input,
@@ -346,16 +371,16 @@ impl State {
         if !c.holder.operable() {
             return Err(Refusal::NotOperable);
         }
-        if c.input_grant {
+        if c.seen.grant {
             return Err(Refusal::InputGrant);
         }
-        if c.keyboard_borrow {
+        if c.seen.borrow {
             return Err(Refusal::KeyboardBorrow);
         }
-        if c.button_held {
+        if c.seen.held {
             return Err(Refusal::ButtonHeld);
         }
-        if c.screen_locked {
+        if c.seen.locked {
             return Err(Refusal::ScreenLocked);
         }
         Ok(())
