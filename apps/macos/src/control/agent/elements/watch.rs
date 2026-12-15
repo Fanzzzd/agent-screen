@@ -8,10 +8,9 @@ use super::super::user_display::{
     DisplayBinding, authorize_user_display_pid_read, display_binding,
     verify_user_display_window_read,
 };
-use super::{read_root, read_scope, window_on};
+use super::{read_root, window_on};
 use crate::control::off;
 use crate::control::server::ControlError;
-use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::{ax, cg, windows};
 use crate::model::{DisplayId, EndReason, WindowTarget};
@@ -104,7 +103,7 @@ pub(in crate::control::agent) async fn wait_for_change(
     let cancelled = || ControlError::failed("the wait was cancelled");
     // Registered before anything waits, so a cancel can't slip in first.
     // Without a wait id, from an older MCP, nothing cancels it.
-    let key = p.int("waitId").map(|wait| (connection, cast::id64(wait)));
+    let key = super::super::wire::wait_id_arg(p).map(|wait| (connection, wait));
     let (_never, idle) = futures::channel::oneshot::channel();
     let mut cancel = match key {
         Some(key) => register_wait(key).ok_or_else(cancelled)?,
@@ -112,13 +111,17 @@ pub(in crate::control::agent) async fn wait_for_change(
     }
     .fuse();
     let _waiting = Waiting(key);
-    let scope = read_scope(p)?;
-    let conditions = watch::Conditions::from_json(p.0.get("conditions").unwrap_or(&Value::Null))
-        .map_err(ControlError::invalid)?;
-    let timeout = watch::timeout(p.number("timeoutSeconds")).map_err(ControlError::invalid)?;
+    let super::super::wire::WaitForChangeParams {
+        window_id: away_window,
+        scope,
+        conditions,
+        timeout,
+        baseline: baseline_tree,
+        baseline_truncated,
+    } = super::super::wire::wait_for_change_params(p)?;
     let id = display(core, p, true, cx)?;
     // A window away on a visit: wait until it is back (ADR 0030).
-    if let Some(w) = p.int("windowId").map(cast::id32)
+    if let Some(w) = away_window
         && away_from(core, id, w, cx)
     {
         return wait_back(core, id, w, timeout, &mut cancel, cx).await;
@@ -138,13 +141,10 @@ pub(in crate::control::agent) async fn wait_for_change(
     // The agent's tree names numbers of this app run only if it read the
     // window since the app started.
     let numbered = core.read_with(cx, |c, _| c.elements.contains_key(&(id, target.window_id)));
-    let baseline = p
-        .string("baseline")
-        .filter(|_| numbered)
-        .map(|tree| watch::Read {
-            tree,
-            truncated: p.flag("baselineTruncated"),
-        });
+    let baseline = baseline_tree.filter(|_| numbered).map(|tree| watch::Read {
+        tree,
+        truncated: baseline_truncated,
+    });
     let mut progress = Progress {
         from_agent: baseline.is_some(),
         watch: watch::Watch::new(conditions, baseline),
@@ -446,9 +446,7 @@ pub(in crate::control::agent) fn cancel_wait_for_change(
     connection: u64,
     p: &Args<'_>,
 ) -> Result<Value, ControlError> {
-    let wait = p
-        .int("waitId")
-        .ok_or_else(|| ControlError::invalid("waitId is required"))?;
-    cancel_wait((connection, cast::id64(wait)));
+    let wait = super::super::wire::cancel_wait_params(p)?;
+    cancel_wait((connection, wait));
     Ok(json!({ "cancelled": true }))
 }

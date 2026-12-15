@@ -205,7 +205,7 @@ fn the_mode_hooks_keep_asks_decisions_and_a_mode_grant_restores() {
     assert!(input.hands_line(1), "the preview shows the line");
     input.hands_preview.clear();
     let req = front(
-        "click",
+        FrontMethod::Click,
         serde_json::json!({ "displayId": 1, "x": 10, "y": 20 }),
         42,
         "Dia",

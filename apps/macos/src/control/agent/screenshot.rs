@@ -8,7 +8,6 @@ use super::user_display::{display_binding, display_size, live_user_display_guard
 use super::windows::strays::add_strayed;
 use crate::control::server::ControlError;
 use crate::core::Core;
-use crate::mac::screenshot::Format;
 use crate::mac::{screenshot as capture, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, shot_scale};
 use base64::Engine;
@@ -136,14 +135,18 @@ pub(super) async fn settle_screenshot(
     // strayed or were given away, as a screenshot would. Only when
     // asked: the news is told once, and other callers read it later.
     let mut result = json!({});
-    if p.flag("news") {
+    if super::wire::screenshot_params(p).news {
         add_strayed(core, id, &mut result, cx);
         add_popup_note(id, &mut result);
     }
     Ok(result)
 }
 
-fn zoom_region(p: &Args<'_>, scale: f64, pixels: (f64, f64)) -> Result<Option<Rect>, ControlError> {
+pub(super) fn zoom_region(
+    p: &Args<'_>,
+    scale: f64,
+    pixels: (f64, f64),
+) -> Result<Option<Rect>, ControlError> {
     Ok(match p.0.get("region").and_then(Value::as_array) {
         Some(r) => {
             let [x0, y0, x1, y1] = r.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..]
@@ -178,12 +181,9 @@ pub(super) async fn screenshot(
     let id = display(core, p, false, cx)?;
     let binding = display_binding(core, id, cx);
     let size = display_size(core, id, cx);
-    let format = if p.string("format").as_deref() == Some("png") {
-        Format::Png
-    } else {
-        Format::Jpeg
-    };
-    if p.flag("settle") {
+    let opts = super::wire::screenshot_params(p);
+    let format = opts.format;
+    if opts.settle {
         settle_display(core, id, size, cx).await;
     }
     if binding.kind == crate::model::DisplayKind::User {

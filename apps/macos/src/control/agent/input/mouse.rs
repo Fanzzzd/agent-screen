@@ -12,7 +12,7 @@ use super::keyboard::{app_busy, forwarder_stopped};
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
 use super::{
     Arm, GRAB, HOLDS, Hold, drag_to, ensure_still_acting, global, guard_agent_point,
-    live_generation, modifiers, outside_menu_bar, show_pointer, stopped_input, title_bar_for,
+    live_generation, outside_menu_bar, show_pointer, stopped_input, title_bar_for,
 };
 use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
@@ -33,8 +33,14 @@ pub(in crate::control::agent) async fn drag_action(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
-    let from = global(core, id, p.require("fromX")?, p.require("fromY")?, cx)?;
-    let to = global(core, id, p.require("toX")?, p.require("toY")?, cx)?;
+    let super::super::wire::DragParams {
+        from: (from_x, from_y),
+        to: (to_x, to_y),
+        modifiers,
+        real_input,
+    } = super::super::wire::drag_params(p)?;
+    let from = global(core, id, from_x, from_y, cx)?;
+    let to = global(core, id, to_x, to_y, cx)?;
     let call = DragCall {
         core,
         connection,
@@ -42,7 +48,7 @@ pub(in crate::control::agent) async fn drag_action(
         p,
         from,
         to,
-        modifiers: modifiers(p)?,
+        modifiers,
     };
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
@@ -54,7 +60,7 @@ pub(in crate::control::agent) async fn drag_action(
     // The pop-up the agent's screenshot showed at the drag's start, if it
     // is aimed at one: no route presses anything else (#348).
     let aim = aimed_popup(p);
-    if p.flag("realInput") {
+    if real_input {
         return Ok(Arm::Early(
             call.queue("Requested real-input retry", aim, cx).await,
         ));
@@ -279,6 +285,11 @@ pub(in crate::control::agent) async fn mouse_button_action(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
+    let super::super::wire::MouseButtonParams {
+        point: asked_point,
+        modifiers,
+        real_input,
+    } = super::super::wire::mouse_button_params(p)?;
     let generation = live_generation(core, id, cx);
     // The pop-up the agent's screenshot showed where the press goes, if it
     // is aimed at one: no route presses anything else (#348).
@@ -286,9 +297,9 @@ pub(in crate::control::agent) async fn mouse_button_action(
     let aimed = (aim, p);
     // Without a point the button acts where the Agent Pointer is. A press
     // aimed at a pop-up goes where `handle` looked for it.
-    let point = match (aim, p.number("x"), p.number("y")) {
-        (Some(aim), ..) => aim.at,
-        (None, Some(x), Some(y)) => global(core, id, x, y, cx)?,
+    let point = match (aim, asked_point) {
+        (Some(aim), _) => aim.at,
+        (None, Some((x, y))) => global(core, id, x, y, cx)?,
         _ => pointer_point(core, id, cx)
             .ok_or_else(|| ControlError::invalid("no pointer position yet; give a coordinate"))?,
     };
@@ -313,7 +324,6 @@ pub(in crate::control::agent) async fn mouse_button_action(
             json!({ "windowId": grab.target.window_id }),
         )));
     }
-    let modifiers = modifiers(p)?;
     if down {
         ensure_still_acting(core, id, generation, "before the press started", cx)?;
     }
@@ -327,7 +337,7 @@ pub(in crate::control::agent) async fn mouse_button_action(
             return release_pipe(core, id, point, drag, cx).await;
         }
     }
-    if down && p.flag("realInput") {
+    if down && real_input {
         return Ok(Arm::Early(
             queued_drag(
                 core,

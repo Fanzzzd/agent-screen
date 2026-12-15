@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use agent_screen_mcp::diagnostics::control_reply;
+use agent_screen_mcp::protocol::ControlMethod;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -90,7 +91,7 @@ async fn cli_and_current_mcp_share_reports_without_creating_a_display() {
             let mut lines = BufReader::new(r).lines();
             let line = lines.next_line().await.unwrap().unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "getDiagnostics");
+            assert_eq!(request["method"], ControlMethod::GetDiagnostics.as_ref());
             assert_eq!(request["params"], json!({}));
             let reply = control_reply(
                 request["id"].clone(),
@@ -213,7 +214,7 @@ async fn legacy_and_timeout_diagnostics_leave_the_existing_mcp_transport_open() 
             let request: Value =
                 serde_json::from_str(&diagnostic_lines.next_line().await.unwrap().unwrap())
                     .unwrap();
-            assert_eq!(request["method"], "getDiagnostics");
+            assert_eq!(request["method"], ControlMethod::GetDiagnostics.as_ref());
             if status == "legacy" {
                 let legacy = json!({"id":request["id"],"error":{"code":"invalid","message":"unknown method getDiagnostics"}});
                 diagnostic_writer

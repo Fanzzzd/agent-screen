@@ -1,7 +1,7 @@
 use super::status::peer_label;
 use super::{
-    Direct, DirectAction, Front, InputQueue, OPERATION_CHARS, Outcome, Plan, REASON_CHARS,
-    WAITING_LINE_MS, compact_front_operation, compact_front_operation_owned,
+    Direct, DirectAction, Front, FrontMethod, InputQueue, OPERATION_CHARS, Outcome, Plan,
+    REASON_CHARS, WAITING_LINE_MS, compact_front_operation, compact_front_operation_owned,
 };
 use crate::front_hold;
 use crate::input_queue::{EnqueueError, Owner, RequestId, Status};
@@ -352,7 +352,7 @@ impl InputQueue {
         self.fronts.insert(
             id,
             Front {
-                method: "click".into(),
+                method: FrontMethod::Click,
                 params: json!({}),
                 pid: 0,
                 app,

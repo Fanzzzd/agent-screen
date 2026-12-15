@@ -36,8 +36,9 @@ pub(super) async fn window_state_action(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let scope = read_scope(p)?;
-    let want_image = p.0.get("image") != Some(&Value::Bool(false));
+    let super::wire::WindowStateParams {
+        scope, want_image, ..
+    } = super::wire::window_state_params(p)?;
     let id = display(core, p, false, cx)?;
     let binding = display_binding(core, id, cx);
     let window = window_on(core, id, p, cx).await?;
@@ -173,11 +174,12 @@ pub(super) async fn element_action(
     }
     // Validate the requested result root before any action occurs.
     read_root(core, id, window.target, scope.root, cx).await?;
-    let index = p
-        .int("element")
-        .ok_or_else(|| ControlError::invalid("element is required"))?;
+    let super::wire::ElementActionBody {
+        element: index,
+        action,
+        value: body_value,
+    } = super::wire::element_action_body(p)?;
     let element = numbered_element(core, id, window.target, index, cx).await?;
-    let action = p.string("action").unwrap_or_else(|| "press".into());
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
         return Ok(Arm::Early(
@@ -190,7 +192,7 @@ pub(super) async fn element_action(
                 cast::id64(index),
                 &action,
                 &element,
-                p.string("value"),
+                body_value,
                 cx,
             )
             .await,
@@ -377,7 +379,7 @@ async fn read_text(element: &ax::Element, cx: &mut AsyncApp) -> Reply {
     reply(json!({ "text": value, "selected": selected.filter(|s| !s.is_empty()) }))
 }
 
-fn real_input_param(p: &Args<'_>, action: &str) -> Result<Option<bool>, ControlError> {
+pub(super) fn real_input_param(p: &Args<'_>, action: &str) -> Result<Option<bool>, ControlError> {
     let real_input = match p.0.get("realInput") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(value)) => Some(*value),
@@ -566,7 +568,7 @@ impl MenuAsk<'_> {
             crate::control::front_queue::queue_if_blocked(
                 core,
                 connection,
-                agent_screen_mcp::protocol::ControlMethod::Click,
+                agent_screen_model::input_queue::FrontMethod::Click,
                 &Args(&params),
                 Err(refused),
                 Some(element_operation(p)),

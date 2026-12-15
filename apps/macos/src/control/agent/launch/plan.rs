@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 impl Start {
-    pub(super) fn parse(p: &Args) -> Result<Self, ControlError> {
+    pub(in crate::control::agent) fn parse(p: &Args) -> Result<Self, ControlError> {
         let arguments = match p.0.get("arguments") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items

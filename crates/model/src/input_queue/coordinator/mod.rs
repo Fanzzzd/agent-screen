@@ -128,13 +128,21 @@ pub struct InputQueue {
 /// its error's code and message.
 pub(super) type Outcome = Result<serde_json::Map<String, Value>, (&'static str, String)>;
 
+/// The three front-queueable background actions (`click`, `type`, `key`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrontMethod {
+    Click,
+    Type,
+    Key,
+}
+
 /// An action refused only because the user's window of the target app has
 /// focus, to run through the background route once that app is no longer
-/// in front: the control method and its parameters, as the agent sent
+/// in front: the typed front action and its parameters, as the agent sent
 /// them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Front {
-    pub method: String,
+    pub method: FrontMethod,
     pub params: Value,
     /// The app whose front state holds it, and its name.
     pub pid: i32,

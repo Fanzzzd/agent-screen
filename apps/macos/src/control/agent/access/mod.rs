@@ -178,33 +178,20 @@ pub(super) async fn window_access(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
-    let action = p
-        .string("action")
-        .ok_or_else(|| ControlError::invalid("action is required"))?;
-    let words = p
-        .string("userInstruction")
-        .map(|w| access::user_instruction(&w))
-        .transpose()
-        .map_err(ControlError::invalid)?;
-    let all = p.flag("all");
-    let apps: Vec<String> =
-        p.0.get("apps")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-    let ask = AccessAsk {
-        core,
-        id,
-        p,
+    let super::wire::WindowAccessParams {
+        action,
         words,
         all,
         apps,
+        window_id,
+    } = super::wire::window_access_params(p)?;
+    let ask = AccessAsk {
+        core,
+        id,
+        words,
+        all,
+        apps,
+        window_id,
         action: &action,
     };
     let extra = match action.as_str() {
@@ -228,10 +215,10 @@ pub(super) async fn window_access(
 struct AccessAsk<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    p: &'a Args<'a>,
     words: Option<String>,
     all: bool,
     apps: Vec<String>,
+    window_id: Option<i64>,
     action: &'a str,
 }
 
@@ -355,11 +342,15 @@ impl AccessAsk<'_> {
 
     async fn give_back(&self, cx: &mut AsyncApp) -> Result<Map<String, Value>, ControlError> {
         let Self {
-            core, id, p, all, ..
+            core,
+            id,
+            window_id,
+            all,
+            ..
         } = *self;
         let mut extra = Map::new();
         let words = self.need_words()?;
-        let wanted: Vec<u32> = match p.int("windowId") {
+        let wanted: Vec<u32> = match window_id {
             Some(w) if !all => vec![cast::id32(w)],
             None if all => core.read_with(cx, |c, _| {
                 c.displays

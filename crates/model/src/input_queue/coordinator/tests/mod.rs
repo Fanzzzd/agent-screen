@@ -190,9 +190,9 @@ fn plan(x: f64) -> Plan {
     drag_plan(7, x)
 }
 
-fn front(method: &str, params: Value, pid: i32, app: &str) -> Front {
+fn front(method: FrontMethod, params: Value, pid: i32, app: &str) -> Front {
     Front {
-        method: method.into(),
+        method,
         params,
         pid,
         app: app.into(),

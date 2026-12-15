@@ -15,6 +15,7 @@ mod takeover;
 mod tests;
 mod user_display;
 mod windows;
+pub(super) mod wire;
 
 use self::dispatch::handle_one;
 use self::displays::lifetime::ended_error;
@@ -148,7 +149,7 @@ pub(crate) async fn handle(
     let call_turn = turn_call
         .map(|(id, call)| crate::control::turn::CallTurn::start(&core, id, turn_window, call, cx));
     if let Some(id) = shown {
-        before_input(&core, id, method, parsed, user_disp, &mut p, cx).await?;
+        before_input(&core, id, parsed, user_disp, &mut p, cx).await?;
     }
     // The pop-up that holds the session's grant open on this display, for
     // this input to end (ADR 0028).
@@ -163,8 +164,9 @@ pub(crate) async fn handle(
     });
     // What this input does to a held pop-up: typing keeps the hold
     // (`popup_hold::Next`).
+    let display_op = parsed.and_then(ControlMethod::display_op);
     let next = agent_screen_model::popup_hold::Next::of(
-        method,
+        display_op,
         p.get("keys").and_then(Value::as_str),
         p.get("text").and_then(Value::as_str),
     );
@@ -216,7 +218,7 @@ pub(crate) async fn handle(
     // (`Queue::next_input`). Run or cut short, it may have closed the
     // pop-up itself.
     if let Some(request) = held
-        && agent_screen_model::popup_hold::is_next_input(method)
+        && display_op.is_some_and(agent_screen_model::popup_hold::is_next_input)
     {
         end_popup_hold(&core, request, next, &mut reply, cx).await;
     }
@@ -401,7 +403,6 @@ async fn note_turn_after(
 async fn before_input(
     core: &Entity<Core>,
     id: DisplayId,
-    method: &str,
     parsed: Option<ControlMethod>,
     user_disp: bool,
     p: &mut Params,
@@ -428,7 +429,9 @@ async fn before_input(
     }
     // A pop-up an earlier click opened may close by this input: the
     // watches of those clicks end here (ADR 0028).
-    if agent_screen_model::popup_hold::is_next_input(method)
+    if parsed
+        .and_then(ControlMethod::display_op)
+        .is_some_and(agent_screen_model::popup_hold::is_next_input)
         || matches!(parsed, Some(ControlMethod::MouseDown | ControlMethod::Move))
     {
         crate::mac::popups::acted(id);
@@ -452,9 +455,17 @@ async fn on_phone(
     let id = cast::display_id(Args(p).int("displayId")?);
     let phone = crate::control::phone::phone_for(core, id, cx)?;
     Some(
-        crate::control::phone::on_display(core, connection, method, id, &phone, &Args(p), cx)
-            .await
-            .and_then(reply),
+        crate::control::phone::on_display(
+            core,
+            connection,
+            (method, parsed),
+            id,
+            &phone,
+            &Args(p),
+            cx,
+        )
+        .await
+        .and_then(reply),
     )
 }
 
@@ -544,7 +555,7 @@ pub(super) fn usable(
     connection: u64,
     p: &Args<'_>,
     id: DisplayId,
-    method: &str,
+    method: Option<ControlMethod>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let named = p.string("sessionKey").filter(|k| !k.is_empty());
@@ -559,7 +570,7 @@ pub(super) fn usable(
         // An ended display says why to anyone, so an agent whose client
         // restarted its MCP server learns its earlier session ended (#326).
         if let Some(reason) = d.ended
-            && (!own || !matches!(method, "endDisplay" | "waitForControl"))
+            && (!own || !method.is_some_and(ControlMethod::allowed_on_ended_display))
         {
             return Err(ended_error(id, d.kind, reason, own));
         }

@@ -46,10 +46,11 @@ pub(super) enum Arm {
 pub(in crate::control) async fn replay(
     core: &Entity<Core>,
     connection: u64,
-    method: &str,
+    method: agent_screen_model::input_queue::FrontMethod,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
+    use agent_screen_model::input_queue::FrontMethod;
     let acted = p.int("displayId").map(cast::display_id);
     let refresh = || {
         if let Some(id) = acted {
@@ -58,18 +59,17 @@ pub(in crate::control) async fn replay(
     };
     match method {
         // Boxed: a click with real_input waits in the Input Queue too.
-        "click" => finish_arm(
+        FrontMethod::Click => finish_arm(
             Box::pin(click_action(core, connection, p, cx)).await,
             refresh,
         ),
-        "type" => finish_arm(
+        FrontMethod::Type => finish_arm(
             Box::pin(type_action(core, connection, p, cx)).await,
             refresh,
         ),
-        "key" => finish_arm(Box::pin(key_action(core, connection, p, cx)).await, refresh),
-        other => Err(ControlError::invalid(format!(
-            "{other} can't wait in the queue"
-        ))),
+        FrontMethod::Key => {
+            finish_arm(Box::pin(key_action(core, connection, p, cx)).await, refresh)
+        }
     }
 }
 
@@ -303,7 +303,8 @@ pub(in crate::control) async fn target(
     cx: &mut AsyncApp,
 ) -> Result<(DisplayId, (f64, f64)), ControlError> {
     let id = input_display(core, p, cx).await?;
-    Ok((id, global(core, id, p.require("x")?, p.require("y")?, cx)?))
+    let (x, y) = super::wire::point_xy(p)?;
+    Ok((id, global(core, id, x, y, cx)?))
 }
 
 /// Screenshot pixel → global point. Agents aim in the screenshot, which is
@@ -542,11 +543,7 @@ pub(super) async fn scroll(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let (id, point) = target(core, p, cx).await?;
-    let delta = (
-        p.number("deltaX").unwrap_or(0.0),
-        p.number("deltaY").unwrap_or(0.0),
-    );
-    let modifiers = modifiers(p)?;
+    let super::wire::ScrollParams { delta, modifiers } = super::wire::scroll_params(p)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;

@@ -43,18 +43,19 @@ fn apply_action(
     core: &Entity<Core>,
     id: DisplayId,
     owner: &agent_screen_model::input_queue::Owner,
-    action: Action,
-    p: &Args<'_>,
-    (purpose, expect_secs): (Option<&str>, Option<u64>),
+    params: &super::wire::InputQueueParams,
     cx: &mut AsyncApp,
 ) -> Result<Option<u64>, ControlError> {
-    Ok(match action {
+    let (purpose, expect_secs) = (params.purpose.as_deref(), params.expect_secs);
+    Ok(match params.action {
         Action::Request => {
-            let operation = p
-                .string("operation")
+            let operation = params
+                .operation
+                .clone()
                 .ok_or_else(|| ControlError::invalid("operation is required"))?;
-            let reason = p
-                .string("reason")
+            let reason = params
+                .reason
+                .clone()
                 .ok_or_else(|| ControlError::invalid("reason is required"))?;
             Some(
                 core.update(cx, |c, cx| {
@@ -83,14 +84,14 @@ fn apply_action(
             Some(request)
         }
         Action::Defer(request) => {
-            let after = p
-                .string("after")
-                .filter(|s| !s.trim().is_empty())
+            let after = params
+                .after
+                .as_deref()
                 .ok_or_else(|| ControlError::invalid("after peer label is required for defer"))?;
             core.update(cx, |c, cx| {
                 let result = c
                     .input_queue
-                    .defer_after(&c.displays, owner, request, &after);
+                    .defer_after(&c.displays, owner, request, after);
                 cx.notify();
                 result
             })
@@ -124,41 +125,22 @@ pub(super) async fn input_queue_action_as(
     let owner = core
         .read_with(cx, |c, _| c.input_queue.owner(id, connection))
         .map_err(ControlError::invalid)?;
-    let request = p
-        .int("requestId")
-        .map(|id| {
-            u64::try_from(id)
-                .ok()
-                .filter(|id| *id != 0)
-                .ok_or_else(|| ControlError::invalid("requestId must be a positive integer"))
-        })
-        .transpose()?;
-    // Checked before any change: done forgets results, so a request id
-    // with it would fail after the session's requests were already gone.
-    let action = Action::parse(
-        &p.string("action").unwrap_or_else(|| "status".into()),
-        request,
-    )
-    .map_err(ControlError::invalid)?;
-    let purpose = crate::control::turn::purpose_arg(p.0)?;
-    let expect_secs = crate::control::turn::expect_seconds_arg(p.0)?;
-    let wait_for = apply_action(
-        core,
-        id,
-        &owner,
-        action,
-        p,
-        (purpose.as_deref(), expect_secs),
-        cx,
-    )?;
+    let params = super::wire::input_queue_params(p)?;
+    let action = params.action;
+    let wait_for = apply_action(core, id, &owner, &params, cx)?;
     if let Some(request) = wait_for {
         core.read_with(cx, |c, _| c.input_queue.request_for(&owner, request))
             .map_err(ControlError::invalid)?;
-        if matches!(action, Action::Wait(_)) && (purpose.is_some() || expect_secs.is_some()) {
+        if matches!(action, Action::Wait(_))
+            && (params.purpose.is_some() || params.expect_secs.is_some())
+        {
             core.update(cx, |c, cx| {
-                if c.input_queue
-                    .set_intent(&owner, request, purpose.as_deref(), expect_secs)
-                {
+                if c.input_queue.set_intent(
+                    &owner,
+                    request,
+                    params.purpose.as_deref(),
+                    params.expect_secs,
+                ) {
                     cx.notify();
                 }
             });
@@ -189,11 +171,7 @@ pub(super) async fn input_queue_action_as(
         request: wait_for.filter(|_| registered),
     };
     let waits = matches!(action, Action::Request | Action::Wait(_));
-    let timeout = if waits {
-        p.number("timeout").unwrap_or(60.0).clamp(0.0, 60.0)
-    } else {
-        0.0
-    };
+    let timeout = params.timeout;
     let until = Instant::now() + Duration::from_secs_f64(timeout);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {

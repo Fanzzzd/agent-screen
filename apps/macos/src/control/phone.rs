@@ -14,6 +14,7 @@ use super::server::ControlError;
 use crate::core::Core;
 use crate::model::{DisplayId, DisplayKind, EndReason, Owner};
 use crate::phone::{self, ActionKind, ActionOutput, ActionRequest};
+use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::access;
 use agent_screen_model::display_policy::{ControlOp, admit};
 use agent_screen_model::phone::{
@@ -199,9 +200,19 @@ pub(super) async fn use_phone(
     if core.read_with(cx, |c, _| c.closed.contains(&connection)) {
         return Err(ControlError::failed("the connection closed"));
     }
-    let selector = p.string("phone").unwrap_or_default();
+    let super::agent::wire::UsePhoneParams {
+        selector,
+        session_key: explicit_session,
+        client,
+        title,
+        user_instruction,
+        purpose,
+        expect_secs,
+        reason,
+        timeout_secs,
+    } = super::agent::wire::use_phone_params(p)?;
     let caller_key = session_key(core, connection, p, cx);
-    if let Some(key) = p.string("sessionKey").filter(|s| !s.is_empty()) {
+    if let Some(key) = explicit_session {
         core.update(cx, |c, _| {
             c.sessions.insert(connection, key);
         });
@@ -214,30 +225,6 @@ pub(super) async fn use_phone(
         c.sync_phones(discovered, cx);
     });
     let phones = phones_json(core, cx);
-
-    let client = p
-        .string("client")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Agent".into());
-    let title = p
-        .string("title")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Phone".into());
-    // The user's words as the agent relayed them replace the confirmation
-    // click (ADR 0033), checked like every other user_instruction.
-    let user_instruction = p
-        .string("userInstruction")
-        .map(|w| access::user_instruction(&w))
-        .transpose()
-        .map_err(ControlError::invalid)?;
-    let purpose = super::turn::purpose_arg(p.0)?;
-    let expect_secs = super::turn::expect_seconds_arg(p.0)?;
-    let reason = p
-        .string("reason")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| purpose.clone());
-    let timeout_secs = p.number("timeoutSeconds").unwrap_or(60.0).clamp(5.0, 300.0);
 
     let target: PhoneInfo = core
         .read_with(cx, |c, _| {
@@ -601,19 +588,17 @@ async fn screenshot(
     }))
 }
 
-/// A display method on a phone handle (ADR 0033). The display policy
-/// table decides which methods a phone takes; each maps onto the phone's
-/// touch, key, tree, app and Takeover operations.
+/// A display method on a phone handle (ADR 0033).
 pub(super) async fn on_display(
     core: &Entity<Core>,
     connection: u64,
-    method: &str,
+    (method, parsed): (&str, Option<ControlMethod>),
     handle: DisplayId,
     phone_id: &str,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let op = ControlOp::from_method(method).ok_or_else(|| {
+    let op = parsed.and_then(ControlMethod::display_op).ok_or_else(|| {
         ControlError::invalid(format!("{method} doesn't apply to a phone display"))
     })?;
     admit(DisplayKind::Phone, op).map_err(ControlError::invalid)?;

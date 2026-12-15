@@ -496,7 +496,7 @@ fn long_front_operations_with_same_prefix_never_collide() {
         &owner,
         &op1,
         "Typing",
-        front("type", serde_json::json!({}), 100, "Notes"),
+        front(FrontMethod::Type, serde_json::json!({}), 100, "Notes"),
     );
     assert_eq!(input.retry_front(&owner, &op1), Some(req1));
     assert_eq!(input.retry_front(&owner, &op2), None);
