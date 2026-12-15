@@ -233,7 +233,8 @@ pub fn aim_holds(aim: &Aim, at: (f64, f64), now: &[Listed]) -> bool {
 /// pop-up the agent's last screenshot showed (`aimed_popup`) that is no
 /// longer at the point (`aim_holds`), where it would land on the window
 /// under it.
-pub fn click_may_go(shown: &[Listed], at: (f64, f64), now: &[Listed]) -> bool {
+#[cfg(test)]
+fn click_may_go(shown: &[Listed], at: (f64, f64), now: &[Listed]) -> bool {
     aimed_popup(shown, at).is_none_or(|aim| aim_holds(&aim, at, now))
 }
 

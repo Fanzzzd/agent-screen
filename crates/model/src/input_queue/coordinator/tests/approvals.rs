@@ -304,7 +304,7 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
     assert!(input.start_loan().is_none());
     assert!(input.asks(id));
     // The user's Allow covers this very request.
-    assert!(input.queue.allow(input.queue.approval(), input.now()));
+    assert!(input.approve(input.queue.approval()));
     assert!(input.queue.request(id).unwrap().approved);
     run_loan(&mut input, id);
 }

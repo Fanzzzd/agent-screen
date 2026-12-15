@@ -377,11 +377,6 @@ impl AppNotes {
         self.learned.len()
     }
 
-    /// Whether any built-in note is deleted.
-    pub fn any_dismissed(&self) -> bool {
-        !self.dismissed.is_empty()
-    }
-
     pub fn to_json(&self) -> Value {
         json!({
             "v": 1,
@@ -518,7 +513,7 @@ mod tests {
         notes.set("a.b", "tip").unwrap();
         assert_eq!(notes.clear_learned(), 1);
         assert_eq!(notes.get(WECHAT), None);
-        assert!(notes.any_dismissed());
+        assert!(!notes.dismissed.is_empty());
         notes.reset_all();
         assert_eq!(notes.get(WECHAT).unwrap().source, Source::BuiltIn);
         assert_eq!(notes, AppNotes::default());

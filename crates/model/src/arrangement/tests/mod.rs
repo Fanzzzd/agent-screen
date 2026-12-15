@@ -14,6 +14,21 @@ const R: Side = Side::Right;
 
 const L: Side = Side::Left;
 
+/// The edge of all non-Fixed displays' bounding box opposite `side` belongs to
+/// a user display (ADR 0026).
+fn outer_edge_is_users(screens: &[Screen], side: Side) -> bool {
+    let edge = |s: &Screen| match side {
+        Side::Left => s.rect.max_x(),
+        Side::Right => -s.rect.x,
+    };
+    let counted = screens.iter().filter(|s| s.role != Role::Fixed);
+    let users = counted.clone().filter(|s| s.role == Role::User).map(edge);
+    match users.reduce(f64::max) {
+        Some(user) => counted.map(edge).all(|e| e <= user),
+        None => false,
+    }
+}
+
 fn user(id: u32, x: f64, y: f64, w: f64, h: f64) -> Screen {
     Screen {
         id,

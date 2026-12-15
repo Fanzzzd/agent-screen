@@ -498,12 +498,12 @@ fn a_hold_its_display_or_session_ends_takes_the_grant_with_it() {
 #[test]
 fn allow_makes_a_held_grant_the_users_and_ends_the_hold() {
     let (mut q, click) = held();
-    let drag = add(&mut q, "b", 2, "drag", 200);
+    let bank = protected(&mut q, "b", 2, 200);
     assert!(q.allow(q.approval(), 300));
     assert_eq!(q.popup_hold(), None);
     assert!(!q.release_popup(click, 350));
     // The user's grant runs what it admits.
-    assert_eq!(q.start(400), Some(drag));
+    assert_eq!(q.start(400), Some(bank));
 }
 
 #[test]

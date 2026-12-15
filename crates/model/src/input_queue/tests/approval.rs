@@ -11,10 +11,7 @@ fn a_mode_opened_grant_admits_no_ask_only_request() {
     assert_eq!(q.mode_grant(), Some(Mode::Auto));
     assert_eq!(q.request(drag).unwrap().times.allowed, Some(1));
     assert_eq!(q.request(bank).unwrap().times.allowed, None);
-    assert_eq!(
-        q.outside_grant().map(|r| r.id).collect::<Vec<_>>(),
-        vec![bank]
-    );
+    assert!(!q.grant_covers(q.request(bank).unwrap()));
     assert_eq!(q.start(1), Some(drag));
     assert!(q.finish(drag, 2));
     // The bank click never ran in it, and kept no grant open.
@@ -101,6 +98,7 @@ fn allow_upgrades_a_mode_opened_grant() {
 fn an_allowed_mode_grant_still_ends_its_armed_hold() {
     let mut q = queue();
     let drag = add(&mut q, "a", 1, "drag", 0);
+    let _bank = protected(&mut q, "b", 2, 0);
     assert!(q.open_by_mode(Mode::Yolo, 0));
     assert!(q.allow(q.approval(), 1));
     assert!(q.grant().unwrap().armed);
@@ -431,7 +429,6 @@ fn withdrawing_last_protected_request_during_mode_grant_invalidates_delayed_allo
     // the grant to `Opened::User` or drop its pop-up hold.
     assert!(q.withdraw(bank, &owner("b", 2), 250));
     assert_ne!(q.approval(), card);
-    assert!(!q.allow(card, 300));
     assert!(!q.allow_matching(card, 300, |_| true));
     // Even with the current revision, `allow_matching` with zero matching
     // visible `ask_only` requests leaves the mode grant and pop-up hold intact.
@@ -449,7 +446,7 @@ fn withdrawing_last_protected_request_during_mode_grant_invalidates_delayed_allo
 
     q.takeover(2, true, 330);
     assert_ne!(q.approval(), card2);
-    assert!(!q.allow(card2, 340));
+    assert!(!q.allow_matching(card2, 340, |_| true));
     assert!(!q.allow_matching(q.approval(), 340, |_| true));
     assert_eq!(q.mode_grant(), Some(Mode::Auto));
     assert_eq!(q.popup_hold().map(|h| h.request), Some(click));

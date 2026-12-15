@@ -5,7 +5,7 @@
 //! call it makes anyway: [`Turn::Use`] (the default), [`Turn::Free`] (not
 //! using it now, others may take it between its steps; it comes back) or
 //! [`Turn::Done`] (finished with it). Its calls on the window count as use
-//! ([`Usage`]). [`avail`] turns the two into what a session that asks with
+//! ([`Usage`]). [`avail_with_promise`] turns the two into what a session that asks with
 //! `place_window` may do: wait ([`Avail::Busy`], [`Avail::User`]), take it
 //! for a visit that ends back with the holder ([`Avail::Visit`]), or take
 //! it for good ([`Avail::Keep`]). [`crate::model::Displays::turn_next`] picks where the
@@ -38,7 +38,7 @@ use crate::model::{DisplayId, Record, WindowId};
 #[cfg(not(test))]
 use crate::prelude::*;
 use crate::session::Liveness;
-use core::fmt::Write as _;
+use serde::Serialize;
 use serde_json::Value;
 
 mod displays;
@@ -46,7 +46,7 @@ mod entries;
 mod turns;
 pub mod wait;
 
-pub use turns::{Look, Saved, Turns, avail, avail_with_promise};
+pub use turns::{Look, Saved, Turns, avail_with_promise};
 
 /// A holder with no call on a window for this long has stopped using it.
 pub const IDLE_MS: u64 = 30_000;
@@ -116,18 +116,16 @@ impl Intent {
             expect_secs: expect_secs.and_then(clean_expect_secs),
         }
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.purpose.is_none() && self.expect_secs.is_none()
-    }
 }
 
 /// Compact representation of the first waiter's intent on the holder's `turns`
 /// entry (`want: {peer, purpose?, s?}`) (#412).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Want {
     pub peer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<u64>,
 }
 
@@ -335,7 +333,7 @@ pub struct Slot {
     pub waiters: Vec<Waiter>,
     /// A move runs: one at a time per window.
     pub moving: bool,
-    /// Destination display of the active move, when known (`turn_transfer`).
+    /// Destination display of the active move, when known (`turn_transfer_on_review`).
     pub moving_to: Option<DisplayId>,
     /// Whether the active move's destination waiter was a short visit when the
     /// transfer started, preserved even if `display_ended` removes the waiter
@@ -404,7 +402,8 @@ impl Slot {
 }
 
 /// What just happened to a window, from the reader's side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Ev {
     /// It arrived.
     Got,
@@ -416,19 +415,9 @@ pub enum Ev {
     Left,
 }
 
-impl Ev {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Got => "got",
-            Self::Went => "went",
-            Self::Back => "back",
-            Self::Left => "left",
-        }
-    }
-}
-
 /// Why it moved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Why {
     /// Its holder made no call on it for [`IDLE_MS`].
     Idle,
@@ -549,7 +538,8 @@ impl NoSay {
 }
 
 /// How the reader stands to the window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum St {
     Use,
     Free,
@@ -561,18 +551,6 @@ pub enum St {
 }
 
 impl St {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Use => "use",
-            Self::Free => "free",
-            Self::Done => "done",
-            Self::Away => "away",
-            Self::Wait => "wait",
-            Self::Held => "held",
-            Self::Gone => "gone",
-        }
-    }
-
     fn of(turn: Turn) -> Self {
         match turn {
             Turn::Use => Self::Use,
@@ -583,7 +561,8 @@ impl St {
 }
 
 /// What the holder is doing with it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Pst {
     Use,
     Idle,
@@ -592,37 +571,43 @@ pub enum Pst {
     User,
 }
 
-impl Pst {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Use => "use",
-            Self::Idle => "idle",
-            Self::Free => "free",
-            Self::Done => "done",
-            Self::User => "user",
-        }
-    }
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
-/// One window, as the reader sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One window, as the reader sees it. Field order fixes wire key order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Entry {
     pub w: WindowId,
     pub app: String,
     pub st: St,
+    #[serde(skip_serializing_if = "is_zero")]
     pub n: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pst: Option<Pst>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub s: Option<u64>,
-    pub from: Option<String>,
-    pub ev: Option<Ev>,
-    pub why: Option<Why>,
     /// Holder's declared purpose (shown to waiting/checking sessions, #412).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     /// Holder's promised yield ETA in seconds (shown to waiting/checking sessions, #412).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eta: Option<u64>,
     /// First waiter's declared intent (shown to the holder, #412).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub want: Option<Want>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ev: Option<Ev>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<Why>,
 }
 
 impl Entry {
@@ -635,66 +620,13 @@ impl Entry {
             peer: None,
             pst: None,
             s: None,
-            from: None,
-            ev: None,
-            why: None,
             purpose: None,
             eta: None,
             want: None,
+            from: None,
+            ev: None,
+            why: None,
         }
-    }
-
-    /// The entry as compact JSON, keys in their fixed order.
-    pub fn json(&self) -> String {
-        let text = |s: &str| Value::String(s.to_string()).to_string();
-        let mut out = format!(
-            r#"{{"w":{},"app":{},"st":"{}""#,
-            self.w,
-            text(&self.app),
-            self.st.as_str()
-        );
-        if self.n > 0 {
-            write!(out, r#","n":{}"#, self.n).expect("writing to a String cannot fail");
-        }
-        if let Some(peer) = &self.peer {
-            write!(out, r#","peer":{}"#, text(peer)).expect("writing to a String cannot fail");
-        }
-        if let Some(pst) = self.pst {
-            write!(out, r#","pst":"{}""#, pst.as_str()).expect("writing to a String cannot fail");
-        }
-        if let Some(s) = self.s {
-            write!(out, r#","s":{s}"#).expect("writing to a String cannot fail");
-        }
-        if let Some(purpose) = &self.purpose {
-            write!(out, r#","purpose":{}"#, text(purpose))
-                .expect("writing to a String cannot fail");
-        }
-        if let Some(eta) = self.eta {
-            write!(out, r#","eta":{eta}"#).expect("writing to a String cannot fail");
-        }
-        if let Some(want) = &self.want {
-            write!(out, r#","want":{{"peer":{}"#, text(&want.peer))
-                .expect("writing to a String cannot fail");
-            if let Some(purpose) = &want.purpose {
-                write!(out, r#","purpose":{}"#, text(purpose))
-                    .expect("writing to a String cannot fail");
-            }
-            if let Some(s) = want.s {
-                write!(out, r#","s":{s}"#).expect("writing to a String cannot fail");
-            }
-            out.push('}');
-        }
-        if let Some(from) = &self.from {
-            write!(out, r#","from":{}"#, text(from)).expect("writing to a String cannot fail");
-        }
-        if let Some(ev) = self.ev {
-            write!(out, r#","ev":"{}""#, ev.as_str()).expect("writing to a String cannot fail");
-        }
-        if let Some(why) = self.why {
-            write!(out, r#","why":"{}""#, why.as_str()).expect("writing to a String cannot fail");
-        }
-        out.push('}');
-        out
     }
 
     /// The fixed note that goes with `ev`, if any.
@@ -713,7 +645,7 @@ impl Entry {
 
 /// The `turns` array, for an object reply's `turns` key.
 pub fn value(entries: &[Entry]) -> Value {
-    serde_json::from_str(&array(entries)).unwrap_or(Value::Null)
+    serde_json::to_value(entries).expect("Entry serializes to JSON")
 }
 
 /// Entries `later` read after `earlier`, into one list: a later entry for
@@ -737,12 +669,10 @@ pub fn merge(earlier: &mut Vec<Entry>, later: &[Entry]) {
 
 /// The `turns` line for a reply made of text, or an error's text.
 pub fn line(entries: &[Entry]) -> String {
-    format!("turns: {}", array(entries))
-}
-
-fn array(entries: &[Entry]) -> String {
-    let items: Vec<String> = entries.iter().map(Entry::json).collect();
-    format!("[{}]", items.join(","))
+    format!(
+        "turns: {}",
+        serde_json::to_string(entries).expect("Entry serializes to JSON")
+    )
 }
 
 /// The notes of entries that carry `ev`, joined.

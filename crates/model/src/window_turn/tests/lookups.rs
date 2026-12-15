@@ -97,7 +97,7 @@ fn an_older_placements_end_leaves_a_newer_one_placing() {
 #[test]
 fn no_lookup_starts_while_the_mover_moves_the_window() {
     let mut d = waiting();
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 200).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 200).unwrap();
     assert_eq!(
         d.turns.look_start(123),
         None,
@@ -112,7 +112,7 @@ fn no_lookup_starts_while_the_mover_moves_the_window() {
 fn a_move_that_fails_during_a_lookup_keeps_the_turn_for_its_rollback() {
     let mut d = waiting();
     let look = d.turns.look_start(123).unwrap();
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 200).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 200).unwrap();
     let tok = moved.move_token.unwrap();
     // The lookup ends while the window is off screen: no forget.
     assert!(!d.turns.forget_unseen(123, look));
@@ -132,7 +132,7 @@ fn a_move_that_fails_during_a_lookup_keeps_the_turn_for_its_rollback() {
 fn a_move_that_starts_and_ends_during_a_lookup_keeps_the_turn() {
     let mut d = waiting();
     let look = d.turns.look_start(123).unwrap();
-    let tok = d.turns.start_moving(123).unwrap();
+    let tok = d.turns.start_moving_to(123, 8).unwrap();
     d.turns.stop_moving(123, tok);
     assert!(!d.turns.forget_unseen(123, look));
     assert!(d.turns.slot(123).is_some());
@@ -176,7 +176,7 @@ fn a_placement_outlives_a_pruned_turn() {
     let mut d = waiting();
     let moved = d.move_between(7, 10, wecom(), true).unwrap();
     // Display 8's place expires and the plain turn goes.
-    d.turns.leave_call(123, 8, 200);
+    leave_waiter(&mut d.turns, 123, 8, 200);
     d.turns.prune(200 + PLACE_MS + 1);
     assert!(d.turns.slot(123).is_none());
     // A new line starts while the placement still runs.

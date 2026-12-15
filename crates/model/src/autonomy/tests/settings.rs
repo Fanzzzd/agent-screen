@@ -121,7 +121,7 @@ fn a_kept_window_is_released_by_the_users_own_handover_and_by_closing() {
     assert!(!kept.contains(7));
     kept.closed(8);
     assert!(!kept.contains(8));
-    kept.retain_open(&BTreeSet::new());
+    kept.closed(9);
     assert!(!kept.contains(9));
     assert_eq!(kept.ids().count(), 0);
 }

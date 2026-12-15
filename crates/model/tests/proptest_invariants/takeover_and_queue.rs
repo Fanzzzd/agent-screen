@@ -323,7 +323,7 @@ proptest! {
                     let op_name = format!("op-{token}");
                     let reason = format!("reason-{token}");
                     let res = match kind {
-                        0 => q.enqueue(owner, op_name, reason, now),
+                        0 => q.enqueue_for(owner, op_name, reason, false, now),
                         1 => q.enqueue_for(owner, op_name, reason, true, now),
                         2 => q.enqueue_each(owner, op_name, reason, now),
                         _ => q.enqueue_front(owner, op_name, reason, now),
@@ -334,7 +334,7 @@ proptest! {
                 }
                 QueueOp::Allow { stale_offset } => {
                     let rev = q.approval().saturating_sub(u64::from(stale_offset));
-                    let ok = q.allow(rev, now);
+                    let ok = q.allow_matching(rev, now, |_| true);
                     if stale_offset > 0 && rev != q.approval() {
                         prop_assert!(!ok, "stale approval revision {rev} succeeded");
                     }
@@ -388,7 +388,7 @@ proptest! {
                 }
                 QueueOp::Decline => {
                     let rev = q.approval();
-                    q.decline(rev, now);
+                    q.decline_matching(rev, now, |_| true);
                 }
                 QueueOp::UserInput => q.user_input(),
                 QueueOp::Stop => q.stop(),

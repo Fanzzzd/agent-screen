@@ -6,7 +6,7 @@ use agent_screen_model::model::Rect;
 use agent_screen_model::phone_tree;
 use agent_screen_model::tree::{changes, cut_depth};
 use agent_screen_model::typing::{landed, landed_in, typed_text};
-use agent_screen_model::web_preview::{PreviewToken, TOKEN_BYTES, TOKEN_HEX_LEN};
+use agent_screen_model::web_preview::{PreviewToken, TOKEN_HEX_LEN};
 use pretty_assertions::assert_eq as pretty_assert_eq;
 use proptest::prelude::*;
 use std::time::Duration;
@@ -301,7 +301,6 @@ proptest! {
         prop_assert_eq!(hex.len(), TOKEN_HEX_LEN);
         prop_assert!(hex.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
         prop_assert_eq!(PreviewToken::parse(&hex), Some(token));
-        prop_assert_eq!(token.as_bytes().len(), TOKEN_BYTES);
         let upper = hex.to_ascii_uppercase();
         if upper != hex {
             prop_assert_eq!(PreviewToken::parse(&upper), None);

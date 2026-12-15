@@ -112,7 +112,7 @@ impl InputQueue {
 
     /// The session sent an input to the display whose pop-up real click
     /// `request` opened: from now on the pop-up may have closed by it.
-    pub fn popup_acted(&mut self, request: RequestId) {
+    fn popup_acted(&mut self, request: RequestId) {
         if let Some(held) = self.held.as_mut().filter(|held| held.request == request) {
             held.acted = true;
         }

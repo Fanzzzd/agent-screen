@@ -58,6 +58,7 @@ impl Timeline {
             return Self::unavailable(Support::TooLarge);
         }
         let mut result = Self::unavailable(Support::Legacy);
+        let mut saw_legacy = false;
         let mut invalid = false;
         let mut end_required = false;
         let mut ended = false;
@@ -154,10 +155,18 @@ impl Timeline {
                         click: value["click"] == true,
                     });
                 }
-                _ => {} // Old actions remain readable but are never replayed.
+                None if value["action"].is_string() => {
+                    // Old action sidecars and v1 action notes remain readable
+                    // without replaying pointer coordinates.
+                    saw_legacy = true;
+                }
+                _ => {
+                    invalid = true;
+                }
             }
         }
-        if invalid || (end_required && !ended) {
+        if invalid || (end_required && !ended) || (result.support == Support::Legacy && !saw_legacy)
+        {
             return Self::unavailable(Support::Invalid);
         }
         result.events.sort_by(|a, b| a.time.total_cmp(&b.time));
@@ -524,6 +533,16 @@ mod tests {
     #[test]
     fn old_and_missing_sidecars_do_not_invent_pointer_coordinates() {
         assert_eq!(Timeline::parse(None).support, Support::Missing);
+        assert_eq!(Timeline::parse(Some("")).support, Support::Invalid);
+        assert_eq!(Timeline::parse(Some("   \n\t")).support, Support::Invalid);
+        assert_eq!(
+            Timeline::parse(Some(r#"{"foo":"bar"}"#)).support,
+            Support::Invalid
+        );
+        assert_eq!(
+            Timeline::parse(Some(r#"{"event":"unknown"}"#)).support,
+            Support::Invalid
+        );
         let old = Timeline::parse(Some(r#"{"action":"click","x":500,"y":200,"t":1}"#));
         assert_eq!(old.support, Support::Legacy);
         assert!(old.sample(2.0, true).is_none());

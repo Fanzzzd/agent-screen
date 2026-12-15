@@ -28,18 +28,6 @@ pub(super) fn facing(screens: &[Screen], side: Side) -> Vec<Screen> {
         .collect()
 }
 
-/// The corner Agent Screen's displays grow from on `side`: the top corner
-/// of the outermost user display there, the topmost one when several end
-/// at the same x. Every user display ends at or inside it, and none of
-/// those ending there reaches above it.
-pub fn corner(screens: &[Screen], side: Side) -> Option<(f64, f64)> {
-    let (x, y) = corner_right(&facing(screens, side))?;
-    Some(match side {
-        Side::Right => (x, y),
-        Side::Left => (flip(x, 0.), y),
-    })
-}
-
 /// Where each of Agent Screen's displays goes on `side`, as origins. Empty
 /// when the user has no display of their own to arrange around. `Right` is
 /// `plan_right`; `Left` is its mirror image.
@@ -68,24 +56,6 @@ pub fn out_of_the_way(rect: &Rect, screens: &[Screen], side: Side) -> bool {
     match side {
         Side::Right => out_of_the_way_right(rect, screens),
         Side::Left => out_of_the_way_right(&mirror(rect), &facing(screens, side)),
-    }
-}
-
-/// The invariant `Side` exists for: the edge of all displays' bounding box
-/// opposite `side` belongs to a user display, so Universal Control attaches
-/// a Mac linked on that side to the user's display, not an Agent Display.
-/// Fixed displays are left out: another instance parks by its own setting,
-/// and `AeroSpace` places its closet. False without a user display.
-pub fn outer_edge_is_users(screens: &[Screen], side: Side) -> bool {
-    let edge = |s: &Screen| match side {
-        Side::Left => s.rect.max_x(),
-        Side::Right => -s.rect.x,
-    };
-    let counted = screens.iter().filter(|s| s.role != Role::Fixed);
-    let users = counted.clone().filter(|s| s.role == Role::User).map(edge);
-    match users.reduce(f64::max) {
-        Some(user) => counted.map(edge).all(|e| e <= user),
-        None => false,
     }
 }
 

@@ -1,5 +1,9 @@
 use super::*;
 
+fn no_window(id: i64, sighting: &WindowSighting) -> String {
+    no_window_named(id, sighting, None)
+}
+
 #[test]
 fn the_system_window_note_names_the_window_and_request_help() {
     let note = system_window_note(5, "Problem Reporter");

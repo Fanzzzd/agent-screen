@@ -283,8 +283,8 @@ impl Turns {
 
     /// Ensure a turn slot exists for `window` held by `holder` without touching
     /// `waiters` or rotating any in-flight waiter's `call_token` (used when
-    /// `turn_transfer` starts a move for a waiter that already called `join`,
-    /// or for a return move where `to` is not a waiter).
+    /// `turn_transfer_on_review` starts a move for a waiter that already called
+    /// `join_with_intent`, or for a return move where `to` is not a waiter).
     pub fn ensure_slot(&mut self, window: WindowId, holder: DisplayId, pid: i32, app: &str) {
         let next_slot_id = &mut self.next_slot_id;
         let slot = self.slots.entry(window).or_insert_with(|| {
@@ -300,26 +300,13 @@ impl Turns {
     }
 
     /// Display `waiter` asks for `window`, which `holder` has: a place in
-    /// line, first come first served, one per session (rule 8). Returns a
-    /// monotonic call token so only this wait/transfer's cleanup can clear
-    /// its `in_flight` flag (`leave_call_token`).
-    pub fn join(
-        &mut self,
-        window: WindowId,
-        holder: DisplayId,
-        pid: i32,
-        app: &str,
-        waiter: DisplayId,
-        now_ms: u64,
-    ) -> u64 {
-        self.join_with_intent(window, holder, pid, app, waiter, Intent::default(), now_ms)
-    }
-
-    /// Like [`Turns::join`], storing the asking session's structured [`Intent`]
-    /// (`purpose`, `expect_secs`) (#412).
+    /// line, first come first served, one per session (rule 8), storing the
+    /// asking session's structured [`Intent`] (`purpose`, `expect_secs`, #412).
+    /// Returns a monotonic call token so only this wait/transfer's cleanup can
+    /// clear its `in_flight` flag (`leave_call_token`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors join with structured asker intent"
+        reason = "takes window, holder, waiter, structured intent, and clock"
     )]
     pub fn join_with_intent(
         &mut self,
@@ -370,18 +357,6 @@ impl Turns {
             }),
         }
         call_token
-    }
-
-    /// The waiter's call returned: its place is kept for [`super::PLACE_MS`].
-    pub fn leave_call(&mut self, window: WindowId, waiter: DisplayId, now_ms: u64) {
-        if let Some(w) = self
-            .slots
-            .get_mut(&window)
-            .and_then(|s| s.waiters.iter_mut().find(|w| w.display == waiter))
-        {
-            w.in_flight = false;
-            w.last_call_ms = now_ms;
-        }
     }
 
     /// Mark `waiter` inactive ONLY if its active `call_token` still matches
@@ -465,38 +440,10 @@ impl Turns {
             .retain(|w, slot| !slot.is_plain() || heard.contains(w));
     }
 
-    /// A move of the window starts, or stopped without happening.
-    pub fn set_moving(&mut self, window: WindowId, moving: bool) {
-        if let Some(slot) = self.slots.get_mut(&window) {
-            slot.moving = moving;
-            if moving {
-                slot.moves += 1;
-            } else {
-                slot.moving_to = None;
-                slot.moving_short_visit = false;
-                slot.move_token = None;
-            }
-        }
-    }
-
-    /// Mark `window` as moving and return a unique token so only this transfer's
-    /// cleanup can clear its `moving` flag.
-    pub fn start_moving(&mut self, window: WindowId) -> Option<u64> {
-        self.start_moving_inner(window, None)
-    }
-
-    /// Like [`Self::start_moving`], recording the destination display `to` so
-    /// incoming transfers block overlapping input replay on `to` (#412).
+    /// Mark `window` as moving to `to` and return a unique token so only this
+    /// transfer's cleanup can clear its `moving` flag. Recording `to` also
+    /// blocks overlapping input replay on `to` (#412).
     pub fn start_moving_to(&mut self, window: WindowId, to: DisplayId) -> Option<u64> {
-        self.start_moving_inner(window, Some(to))
-    }
-
-    pub(super) fn bump_move_epoch(&mut self, display: DisplayId) {
-        let entry = self.move_epochs.entry(display).or_insert(0);
-        *entry += 1;
-    }
-
-    fn start_moving_inner(&mut self, window: WindowId, to: Option<DisplayId>) -> Option<u64> {
         let holder = self.slots.get(&window)?.holder;
         self.next_move_token += 1;
         let token = self.next_move_token;
@@ -504,19 +451,21 @@ impl Turns {
             let slot = self.slots.get_mut(&window)?;
             slot.moving = true;
             slot.moves += 1;
-            slot.moving_to = to;
-            slot.moving_short_visit = to.is_some_and(|dest| {
-                slot.waiters
-                    .iter()
-                    .any(|w| w.display == dest && w.is_short_visit())
-            });
+            slot.moving_to = Some(to);
+            slot.moving_short_visit = slot
+                .waiters
+                .iter()
+                .any(|w| w.display == to && w.is_short_visit());
             slot.move_token = Some(token);
         }
         self.bump_move_epoch(holder);
-        if let Some(dest) = to {
-            self.bump_move_epoch(dest);
-        }
+        self.bump_move_epoch(to);
         Some(token)
+    }
+
+    pub(super) fn bump_move_epoch(&mut self, display: DisplayId) {
+        let entry = self.move_epochs.entry(display).or_insert(0);
+        *entry += 1;
     }
 
     /// Monotonic Window Turn movement epoch for `display` (bumped on every
@@ -668,21 +617,9 @@ impl Turns {
     }
 }
 
-/// Rules 2 to 6, 19: what the holder's turn and calls leave to a taker.
+/// Rules 2 to 6, 19: what the holder's turn, calls, and structured yield
+/// promise (`yield_at_ms` or `at_step_end`, #412) leave to a taker.
 /// `released`: a call carried `turn: "free"` after the last input.
-pub fn avail(
-    turn: Turn,
-    u: &Usage,
-    released: bool,
-    holder: Holder,
-    idle_ms: u64,
-    now_ms: u64,
-) -> Avail {
-    avail_with_promise(turn, u, released, None, false, holder, idle_ms, now_ms)
-}
-
-/// Like [`avail`], honoring a holder's structured yield promise (`yield_at_ms`
-/// or `at_step_end`) (#412).
 #[expect(
     clippy::too_many_arguments,
     reason = "pure turn-availability rule takes all slot and promise inputs explicitly"

@@ -361,7 +361,7 @@ fn a_mark_dropped_mid_regather_can_be_made_again() {
 }
 
 /// A placement that fails puts the mark back on the record
-/// (`Displays::restore_record_on`): the window is left alone again,
+/// (`Displays::restore_record_on_if`): the window is left alone again,
 /// though this regather saw it unmarked and off for a look.
 #[test]
 fn a_mark_put_back_mid_regather_is_heeded_at_the_next_look() {

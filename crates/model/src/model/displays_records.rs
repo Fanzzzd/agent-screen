@@ -190,16 +190,10 @@ impl<H> Displays<H> {
         })
     }
 
-    /// A placement of `window` on `id` failed: put its record back as it
-    /// was before, `record`. A mark a regather put on the record while the
-    /// placement ran stays: the window left on its own meanwhile, and that
-    /// regather may be over.
-    pub fn restore_record_on(&mut self, id: DisplayId, window: WindowId, record: Option<Record>) {
-        self.restore_record_on_if(id, window, None, record);
-    }
-
-    /// Like `restore_record_on`, but refuses to overwrite a record whose
-    /// serial changed or that has a Hand Over in flight (#413).
+    /// A placement of `window` on `id` failed: put its record back as it was
+    /// before (`record`), keeping any `left` mark set by a regather while the
+    /// placement ran, and refusing to overwrite a record whose serial changed
+    /// or that has a Hand Over in flight (#413).
     pub fn restore_record_on_if(
         &mut self,
         id: DisplayId,

@@ -190,11 +190,6 @@ impl Holder {
     }
 }
 
-/// The `not_found` message for window `id`.
-pub fn no_window(id: i64, sighting: &WindowSighting) -> String {
-    no_window_named(id, sighting, None)
-}
-
 /// The `not_found` message for window `id`, naming `holder_label` when a
 /// single holding display is known (#189).
 pub fn no_window_named(id: i64, sighting: &WindowSighting, holder_label: Option<&str>) -> String {

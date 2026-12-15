@@ -229,11 +229,10 @@ fn a_failed_read_of_the_serials_is_never_kept_as_empty() {
     // The read fails: this lease picks from nothing and keeps nothing.
     let first = book.lease(|| Err(()), 10_001, &none, (1200, 750), 2);
     assert_eq!(first, 10_001);
-    assert!(!book.is_loaded());
+    assert!(!book.load(|| Err(())));
     // The next lease reads again and finds the size's serial.
     let again = book.lease(|| Ok::<_, ()>(Some(stored)), 10_001, &none, (1200, 750), 3);
     assert_eq!(again, 10_002);
-    assert!(book.is_loaded());
     // Read once: later leases never load.
     let later = book.lease(
         || -> Result<_, ()> { panic!("read again") },
@@ -249,5 +248,5 @@ fn a_failed_read_of_the_serials_is_never_kept_as_empty() {
         fresh.lease(|| Ok::<_, ()>(None), 10_001, &none, (800, 600), 5),
         10_001
     );
-    assert!(fresh.is_loaded());
+    assert!(fresh.load(|| -> Result<_, ()> { panic!("read again") }));
 }

@@ -268,9 +268,9 @@ fn a_window_taken_back_on_one_display_is_no_stray_of_the_session() {
     );
     // A failed move putting its record back doesn't make it the
     // agent's again on either display.
-    d.restore_record_on(8, 1, record.clone());
+    d.restore_record_on_if(8, 1, None, record.clone());
     assert!(!d.get(8).unwrap().records.contains_key(&1));
-    d.restore_record_on(7, 1, record);
+    d.restore_record_on_if(7, 1, None, record);
     assert!(!d.get(7).unwrap().records.contains_key(&1));
 
     // Explicit user Hand Over clears the session's stale take-back mark.
@@ -324,7 +324,7 @@ fn review_display_take_back_and_third_sibling_return_cover_whole_session() {
     d.undo_move(moved);
     assert!(!d.get(7).unwrap().records.contains_key(&1));
     assert!(!d.get(8).unwrap().records.contains_key(&1));
-    d.restore_record_on(7, 1, rec);
+    d.restore_record_on_if(7, 1, None, rec);
     assert!(!d.get(7).unwrap().records.contains_key(&1));
 
     // A third live display's Take Back blocks move_between on the other two.
@@ -433,7 +433,7 @@ fn a_window_that_left_on_its_own_stays_marked_until_placed_again() {
     let before = d.get(7).unwrap().records.get(&1).cloned();
     d.claim_on(7, launched(1), Origin::Placed, None);
     assert!(!left(&d, 7, 1), "placed again");
-    d.restore_record_on(7, 1, before);
+    d.restore_record_on_if(7, 1, None, before);
     assert!(left(&d, 7, 1), "it didn't stay: away as before");
 
     // A Handover placed again keeps its record and loses the mark.
@@ -463,7 +463,7 @@ fn a_mark_made_while_a_placement_ran_outlasts_its_failure() {
     assert!(before.as_ref().is_some_and(|r| !r.left));
     d.claim_on(7, launched(1), Origin::Placed, None);
     d.mark_left_on(7, 1, true);
-    d.restore_record_on(7, 1, before);
+    d.restore_record_on_if(7, 1, None, before);
     let record = &d.get(7).unwrap().records[&1];
     assert!(record.left, "the regather's mark stays");
     assert!(record.origin == Origin::Launched, "the record from before");
@@ -471,7 +471,7 @@ fn a_mark_made_while_a_placement_ran_outlasts_its_failure() {
     // A window with no record before has none after, mark or not.
     d.claim_on(7, launched(3), Origin::Placed, None);
     d.mark_left_on(7, 3, true);
-    d.restore_record_on(7, 3, None);
+    d.restore_record_on_if(7, 3, None, None);
     assert!(!d.get(7).unwrap().records.contains_key(&3));
 }
 

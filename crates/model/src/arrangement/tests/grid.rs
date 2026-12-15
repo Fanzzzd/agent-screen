@@ -372,7 +372,6 @@ fn one_display_touches_the_users_only_at_the_top_left_corner() {
     let mut s = desk();
     s.push(ours(10, 1, 1280., 800.));
     // The built-in display is leftmost; its top-left corner is 0,0.
-    assert_eq!(corner(&s, L), Some((0., 0.)));
     assert_eq!(plan(&s, L), vec![(10, (-1280., -800.))]);
     let r = Rect::new(-1280., -800., 1280., 800.);
     assert!(out_of_the_way(&r, &s, L));

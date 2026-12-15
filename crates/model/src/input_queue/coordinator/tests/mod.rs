@@ -157,6 +157,13 @@ fn expire(input: &mut InputQueue) {
     settle(input);
 }
 
+impl InputQueue {
+    fn status(&self, owner: &Owner, request_id: Option<RequestId>, paused: bool) -> Value {
+        let displays = model::Displays::<()>::default();
+        self.status_with_queue(&displays, owner, request_id, paused)
+    }
+}
+
 fn req_status(input: &InputQueue, who: &Owner, id: RequestId) -> Value {
     input.status(who, Some(id), false)["requests"][0].clone()
 }

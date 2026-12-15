@@ -13,7 +13,7 @@ use crate::autonomy::Busy;
 use crate::model::WindowId;
 #[cfg(not(test))]
 use crate::prelude::*;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 
 /// A window is In Use until this long after its last use.
 pub const WINDOW_QUIET_MS: u64 = 120_000;
@@ -304,11 +304,6 @@ impl Tracker {
         self.hold_ended = Some(now_ms);
     }
 
-    /// Forget the windows that closed.
-    pub fn forget_closed(&mut self, open: &BTreeSet<WindowId>) {
-        self.used.retain(|w, _| open.contains(w));
-    }
-
     /// The last sample.
     pub fn last(&self) -> &Sample {
         &self.last
@@ -528,16 +523,6 @@ mod tests {
         assert!(!t.in_use(4, 300_000));
         assert_eq!(t.unused_ms(3, 300_000), Some(50_000));
         assert!(!t.in_use(5, 300_000));
-    }
-
-    #[test]
-    fn closed_windows_are_forgotten() {
-        let mut t = Tracker::default();
-        t.pressed(1, 10);
-        t.pressed(2, 10);
-        t.forget_closed(&[2].into());
-        assert_eq!(t.unused_ms(1, 20), None);
-        assert_eq!(t.unused_ms(2, 20), Some(10));
     }
 
     #[test]

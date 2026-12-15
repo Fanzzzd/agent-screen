@@ -253,22 +253,10 @@ impl<H> Displays<H> {
     }
 
     /// The move of `target` from display `from` to `to` starts (rules 9,
-    /// 20, 22): [`Displays::transfer`] first, which refuses unless `from`
-    /// holds the window, then the move's turn, so a refused move leaves no
-    /// slot behind. Every move has a turn, so both sides hear it.
-    pub fn turn_transfer(
-        &mut self,
-        from: DisplayId,
-        to: DisplayId,
-        target: WindowTarget,
-        app: &str,
-        now_ms: u64,
-    ) -> Result<Transfer, String> {
-        self.turn_transfer_on_review(from, to, target, app, now_ms, false)
-    }
-
-    /// Like [`Displays::turn_transfer`], allowing reclamation of a window
-    /// verified physically stranded on an ended Review Display (#414).
+    /// 20, 22): [`Displays::transfer`] first (or
+    /// [`Displays::transfer_stranded_on_review`] when `stranded_review` is
+    /// true, #414), then the move's turn, so a refused move leaves no slot
+    /// behind. Every move has a turn, so both sides hear it.
     pub fn turn_transfer_on_review(
         &mut self,
         from: DisplayId,
@@ -529,37 +517,9 @@ impl<H> Displays<H> {
         {
             return false;
         }
-        self.turn_moved_inner(window, to, why, record, now_ms, from_lifetime);
-        true
-    }
-
-    /// The window moved to `to` (rules 1, 9, 10, 11, 17): `to` has it at
-    /// `use`, or at the turn it left with when it came back. A visit
-    /// records the session it goes back to, once; `record` is that
-    /// session's record of it before the move. Both sides hear it once.
-    pub fn turn_moved(
-        &mut self,
-        window: WindowId,
-        to: DisplayId,
-        why: Why,
-        record: Option<Record>,
-        now_ms: u64,
-    ) {
-        self.turn_moved_inner(window, to, why, record, now_ms, None);
-    }
-
-    fn turn_moved_inner(
-        &mut self,
-        window: WindowId,
-        to: DisplayId,
-        why: Why,
-        record: Option<Record>,
-        now_ms: u64,
-        from_lifetime: Option<u64>,
-    ) {
         let to_peer = self.peer_of(to);
         let Some(slot) = self.turns.slots.get(&window) else {
-            return;
+            return true;
         };
         let prev = slot.holder;
         let prev_live = self
@@ -649,11 +609,6 @@ impl<H> Displays<H> {
                 s: went.then_some(0),
             });
         }
-    }
-
-    /// The record display `from` had of the window before a visit, which
-    /// it gets back when the window returns.
-    pub fn turn_record(&self, window: WindowId) -> Option<Record> {
-        self.turns.slot(window)?.away.as_ref()?.record.clone()
+        true
     }
 }
