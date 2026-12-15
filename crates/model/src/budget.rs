@@ -6,10 +6,14 @@
 //! `BUDGET_MS`.
 
 use crate::arrangement::OldSide;
+use crate::host::Instant;
+use crate::host::Mutex;
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::sync::LockExt as _;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use core::time::Duration;
 
 /// The longest an answer to `WindowServer`'s color request may take, against
 /// its 50 ms limit (ADR 0009).
@@ -377,7 +381,7 @@ impl Making {
         self.held().len()
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
+    fn held(&self) -> crate::host::MutexGuard<'_, Vec<u32>> {
         self.0.locked()
     }
 }

@@ -4,7 +4,7 @@
 //! platform reads the clock, the idle timer and the input observer and
 //! feeds them in; nothing here reads the OS.
 
-use std::time::Duration;
+use core::time::Duration;
 
 /// The most keys one borrow takes.
 pub const MAX_BORROW_KEYS: usize = 250;

@@ -100,6 +100,25 @@ MACOS_CRATES = re.compile(
     r"zed-.*|wgpu-core-deps-apple)$"
 )
 
+MODEL_SRC = "crates/model/src"
+MODEL_NO_STD_ATTR = re.compile(r"#!\[\s*cfg_attr\(\s*not\(\s*test\s*\)\s*,\s*no_std\s*\)\s*\]")
+EXTERN_STD = re.compile(r"\b(?:(pub(?:\([^)]*\))?)\s+)?extern\s+crate\s+std\b")
+HOST_USE_SINGLE = re.compile(r"^pub\(crate\)\s+use\s+(std::[A-Za-z0-9_:]+)$")
+HOST_USE_GROUP = re.compile(r"^pub\(crate\)\s+use\s+(std::[A-Za-z0-9_:]+)::\{([^}]+)\}$")
+ALLOWED_HOST_STD_ITEMS = frozenset({
+    "std::collections::HashMap",
+    "std::collections::HashSet",
+    "std::ffi::OsStr",
+    "std::path::Component",
+    "std::path::Path",
+    "std::path::PathBuf",
+    "std::sync::Mutex",
+    "std::sync::MutexGuard",
+    "std::sync::PoisonError",
+    "std::sync::RwLock",
+    "std::time::Instant",
+})
+
 APP_SRC = "apps/macos/src"
 
 # Module -> modules it must not name. A module is a top-level folder or a
@@ -254,6 +273,80 @@ def check_model_transitive(meta: Dict[str, Any]) -> List[str]:
     return errors
 
 
+def check_host_facade(host_path: Path, host_rel: str) -> List[str]:
+    """Ensure `crates/model/src/host.rs` contains only private `extern crate std` and allowlisted re-exports."""
+    if not host_path.is_file():
+        return []
+    errors: List[str] = []
+    # Strip line/doc comments and collapse whitespace to parse semicolon-delimited items.
+    cleaned = " ".join(
+        strip_comment(line).strip() for line in host_path.read_text().splitlines()
+    ).strip()
+    if not cleaned:
+        return errors
+    if not cleaned.endswith(";"):
+        return [f"{host_rel}: only `extern crate std;` and allowlisted `pub(crate) use std::...;` items are permitted ({SCRIPT})"]
+    for raw_stmt in cleaned[:-1].split(";"):
+        stmt = " ".join(raw_stmt.split())
+        if not stmt:
+            continue
+        if stmt == "extern crate std":
+            continue
+        m_single = HOST_USE_SINGLE.match(stmt)
+        if m_single:
+            item = m_single.group(1)
+            if item not in ALLOWED_HOST_STD_ITEMS:
+                errors.append(f"{host_rel}: disallowed std facade export `{item}` ({SCRIPT})")
+            continue
+        m_group = HOST_USE_GROUP.match(stmt)
+        if m_group:
+            prefix = m_group.group(1)
+            names = [part.strip() for part in m_group.group(2).split(",") if part.strip()]
+            if not names:
+                errors.append(f"{host_rel}: empty std facade import `{stmt}` ({SCRIPT})")
+                continue
+            for name in names:
+                item = f"{prefix}::{name}"
+                if item not in ALLOWED_HOST_STD_ITEMS:
+                    errors.append(f"{host_rel}: disallowed std facade export `{item}` ({SCRIPT})")
+            continue
+        errors.append(
+            f"{host_rel}: unexpected item `{stmt}` in std facade (only `extern crate std;` and allowlisted `pub(crate) use std::...;` are permitted) ({SCRIPT})"
+        )
+    return errors
+
+
+def check_model_no_std(root: Path) -> List[str]:
+    """Enforce `#![cfg_attr(not(test), no_std)]` and a single private `extern crate std` facade."""
+    src = root / MODEL_SRC
+    lib = src / "lib.rs"
+    if not lib.is_file():
+        return []
+    errors: List[str] = []
+    lib_text = "\n".join(strip_comment(line) for line in lib.read_text().splitlines())
+    if not MODEL_NO_STD_ATTR.search(lib_text):
+        errors.append(
+            f"{MODEL_SRC}/lib.rs must declare `#![cfg_attr(not(test), no_std)]` ({SCRIPT})"
+        )
+    host_rel = f"{MODEL_SRC}/host.rs"
+    for path in sorted(src.rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        for lineno, raw in enumerate(path.read_text().splitlines(), 1):
+            m = EXTERN_STD.search(strip_comment(raw))
+            if not m:
+                continue
+            if rel != host_rel:
+                errors.append(
+                    f"{rel}:{lineno}: `extern crate std` is only allowed privately in {host_rel} ({SCRIPT})"
+                )
+            elif m.group(1) is not None:
+                errors.append(
+                    f"{rel}:{lineno}: `extern crate std` in {host_rel} must be private ({SCRIPT})"
+                )
+    errors.extend(check_host_facade(src / "host.rs", host_rel))
+    return errors
+
+
 def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
     if metadata is not None:
         raw = metadata.read_text()
@@ -311,7 +404,7 @@ def main() -> int:
     root = args.root.resolve()
     ratchet_path = args.ratchet or (root / ".config/architecture-ratchet.txt")
     ratchet, parse_errors = load_ratchet(ratchet_path)
-    crate_errors = check_crates(root, args.metadata)
+    crate_errors = check_crates(root, args.metadata) + check_model_no_std(root)
     if args.base_ratchet is not None:
         base, base_errors = load_ratchet(args.base_ratchet)
         parse_errors += base_errors + check_base(ratchet, base)

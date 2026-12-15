@@ -16,7 +16,9 @@
 //! own display.
 
 use crate::model::DisplayId;
-use std::collections::BTreeMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
 /// How long a call waits for another display's turn at the same process.
 pub const WAIT_MS: u64 = 15_000;

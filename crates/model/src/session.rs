@@ -13,7 +13,9 @@
 
 use crate::access::Access;
 use crate::model::DisplayId;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 /// The most live Agent Displays one session may use at once. Every new
 /// display makes `WindowServer` reconfigure each screen, and dozens in a few

@@ -9,6 +9,8 @@
 //! where in that page the point is, and when a drag has no way through.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Messages on the pipe are JSON, each followed by a NUL byte. Take every
 /// whole message out of `buffer`, leaving the start of the next.
@@ -16,7 +18,7 @@ pub fn take_messages(buffer: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut messages = Vec::new();
     while let Some(end) = buffer.iter().position(|&b| b == 0) {
         let rest = buffer.split_off(end + 1);
-        let mut message = std::mem::replace(buffer, rest);
+        let mut message = core::mem::replace(buffer, rest);
         message.pop();
         if !message.is_empty() {
             messages.push(message);

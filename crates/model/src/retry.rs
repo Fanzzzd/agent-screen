@@ -9,8 +9,8 @@
 //! `MAX_DELAY_MS` apart. Each try moves displays, which every app on the
 //! Mac handles, so one that keeps failing tries only every few minutes.
 
+use core::hash::Hash;
 use rustc_hash::FxHashMap;
-use std::hash::Hash;
 
 /// The wait after the first failure; it doubles after each next one.
 pub const FIRST_DELAY_MS: u64 = 500;

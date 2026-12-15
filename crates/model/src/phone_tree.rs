@@ -1,13 +1,13 @@
-//! Normalized mobile UI hierarchy parser for Android (`uiautomator` XML) and
-//! iOS (WebDriverAgent `XCUIElementType*` XML). Pure Rust, zero OS calls.
+//! Android (`uiautomator`) and iOS (`XCUIElementType*`) UI tree parser. Pure Rust, zero OS calls.
 
-use std::collections::HashMap;
+use crate::host::HashMap;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// One node in a phone's UI accessibility tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhoneNode {
-    /// Assigned 1-based handle for interactive/labeled elements, matching
-    /// `act_on_element(element: N)` on a phone display.
+    /// 1-based handle for interactive/labeled elements (`act_on_element`).
     pub number: Option<usize>,
     /// Short readable role: `button`, `text_field`, `text`, `switch`, etc.
     pub role: String,
@@ -566,7 +566,7 @@ fn parse_xml_elements(input: &str) -> Result<Vec<XmlElement>, String> {
         // Closing tag `</tag>`
         if bytes[pos] == b'/' {
             if let Some(end) = bytes[pos..].iter().position(|&b| b == b'>') {
-                let tag = std::str::from_utf8(&bytes[pos + 1..pos + end])
+                let tag = core::str::from_utf8(&bytes[pos + 1..pos + end])
                     .unwrap_or("")
                     .trim();
                 pos += end + 1;
@@ -594,7 +594,7 @@ fn parse_xml_elements(input: &str) -> Result<Vec<XmlElement>, String> {
         {
             pos += 1;
         }
-        let tag = std::str::from_utf8(&bytes[tag_start..pos])
+        let tag = core::str::from_utf8(&bytes[tag_start..pos])
             .unwrap_or("")
             .to_string();
         if tag.is_empty() {
@@ -630,7 +630,7 @@ fn parse_xml_elements(input: &str) -> Result<Vec<XmlElement>, String> {
             {
                 pos += 1;
             }
-            let name = std::str::from_utf8(&bytes[name_start..pos])
+            let name = core::str::from_utf8(&bytes[name_start..pos])
                 .unwrap_or("")
                 .to_string();
             while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
@@ -648,7 +648,7 @@ fn parse_xml_elements(input: &str) -> Result<Vec<XmlElement>, String> {
                     while pos < bytes.len() && bytes[pos] != quote {
                         pos += 1;
                     }
-                    let raw_val = std::str::from_utf8(&bytes[val_start..pos]).unwrap_or("");
+                    let raw_val = core::str::from_utf8(&bytes[val_start..pos]).unwrap_or("");
                     if pos < bytes.len() {
                         pos += 1;
                     }

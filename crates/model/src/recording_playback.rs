@@ -1,5 +1,7 @@
 //! Local recording timelines. Pure media-time sampling, never input replay.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EVENTS: usize = 100_000;
 
@@ -287,7 +289,7 @@ impl Scrub {
             return Vec::new();
         };
         let mut commands = vec![ScrubCommand::Seek(at)];
-        if std::mem::take(&mut self.resume) {
+        if core::mem::take(&mut self.resume) {
             commands.push(ScrubCommand::Play);
         }
         commands
@@ -691,7 +693,7 @@ mod capture_tests {
             width: 1280.0,
             height: 800.0,
         };
-        let takeover = std::cell::Cell::new(true);
+        let takeover = core::cell::Cell::new(true);
         // Control can return while asynchronous recording startup runs.
         takeover.set(false);
         assert!(

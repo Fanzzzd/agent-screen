@@ -2,7 +2,9 @@ use super::{Direct, DirectAction, HeldPopup, InputQueue, Plan};
 use crate::input_queue::{GrantEnd, Owner, RequestId, Status};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
-use std::sync::atomic::Ordering;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::sync::atomic::Ordering;
 
 impl InputQueue {
     /// The loan `id` of `owner` ran, and its call read how it ended. The
@@ -371,7 +373,7 @@ impl InputQueue {
     /// read once when ending a mode-opened grant so focus stays where the
     /// agent clicked on the user's screen (ADR 0032).
     pub fn take_ended_only_direct(&mut self) -> bool {
-        std::mem::take(&mut self.ended_only_direct)
+        core::mem::take(&mut self.ended_only_direct)
     }
 
     /// The loans this grant started, oldest first: the last one may still

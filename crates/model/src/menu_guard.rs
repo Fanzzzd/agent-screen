@@ -28,7 +28,7 @@
 //! moment and a Space swipe of the user's look the same, and either way
 //! the menu takes the new front app's keys.
 
-use std::time::Duration;
+use core::time::Duration;
 
 /// How long after the agent's last input to an app a menu it opened may
 /// take to show.

@@ -15,6 +15,8 @@
 
 use crate::model::Rect;
 use crate::placement::PutAway;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The window server's layer for status items (`kCGStatusWindowLevel`).
 pub const STATUS_LAYER: i64 = 25;

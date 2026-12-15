@@ -1,6 +1,6 @@
 //! Locking that survives a poisoned mutex.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use crate::host::{Mutex, MutexGuard, PoisonError};
 
 /// A lock that keeps working after a thread panicked while holding it.
 ///

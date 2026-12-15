@@ -5,7 +5,9 @@
 //! parent of every app `LaunchServices` starts, with exactly the arguments
 //! asked for.
 
-use std::path::{Path, PathBuf};
+use crate::host::{Path, PathBuf};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 use crate::model::Rect;
 
@@ -45,7 +47,7 @@ pub fn answers_launch(
 /// a window it already has (#309). The system sends the URL to the app's
 /// front window. The app must have at least one window, and this display
 /// must hold them all, including minimized, hidden and other-Space windows.
-pub fn url_into_held_window(app_windows: &[u32], held: &std::collections::HashSet<u32>) -> bool {
+pub fn url_into_held_window(app_windows: &[u32], held: &crate::host::HashSet<u32>) -> bool {
     !app_windows.is_empty() && app_windows.iter().all(|w| held.contains(w))
 }
 
@@ -123,7 +125,7 @@ pub struct Windowless {
     /// another Space, which a reopen would show on the user's screen.
     pub may_reopen: bool,
     /// Off-screen windows a reopen may show again, which then answer it.
-    pub reshow: std::collections::HashSet<u32>,
+    pub reshow: crate::host::HashSet<u32>,
 }
 
 /// Sort a running app's windows into what `launch_app` and `place_window`
@@ -143,7 +145,7 @@ pub fn windowless(windows: &[AppWindow]) -> Windowless {
     }
     let mut listed: Vec<(u8, u32)> = Vec::new();
     let mut unlisted = Vec::new();
-    let mut reshow = std::collections::HashSet::new();
+    let mut reshow = crate::host::HashSet::new();
     for w in windows {
         let Some(why) = w.away else { continue };
         match (w.ax, why) {
@@ -354,7 +356,7 @@ pub fn find_app(app: &str, home: &str, lookup: &impl AppLookup) -> Option<PathBu
 /// A file URL for an absolute path, as a browser takes it in its address
 /// field: everything but unreserved characters and `/` percent-encoded.
 pub fn file_url(path: &str) -> String {
-    use std::fmt::Write as _;
+    use core::fmt::Write as _;
 
     let mut url = String::from("file://");
     for byte in path.bytes() {

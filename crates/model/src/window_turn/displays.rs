@@ -5,6 +5,8 @@ use super::{
 };
 use crate::held::Transfer;
 use crate::model::{Displays, Disposition, WindowTarget};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl<H> Displays<H> {
     /// Display `id`'s label for `peer` and `from`.
@@ -384,7 +386,7 @@ impl<H> Displays<H> {
                     return true;
                 }
                 w.display = waiter;
-                std::mem::replace(&mut first, false)
+                core::mem::replace(&mut first, false)
             });
         }
         self.turns

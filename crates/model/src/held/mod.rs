@@ -13,6 +13,8 @@
 //! stays for a Review Display's window and a Protected App.
 
 use crate::model::{Display, DisplayId, Displays, Origin, Record, WindowTarget};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Who holds a window another session asks for, as the Window Request
 /// names it.

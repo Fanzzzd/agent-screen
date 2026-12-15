@@ -2,6 +2,8 @@ use super::{EXECUTOR_AVAILABLE, InputQueue};
 use crate::input_queue::{Owner, RequestId, Status};
 use crate::model::{DisplayId, Displays};
 use crate::popup_hold;
+#[cfg(not(test))]
+use crate::prelude::*;
 use serde_json::{Value, json};
 
 const LAPSED_NEXT: &str = "The user allowed this request, but the approval ended before it ran and they will not be asked about it again. Waiting or retrying the same operation returns at once. Make a new request to ask again, use a background alternative or request_help, then withdraw this one.";

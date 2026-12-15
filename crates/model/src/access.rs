@@ -8,7 +8,9 @@
 //! without a Window Request, while the user isn't in control.
 
 use crate::model::WindowId;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 /// The longest instruction kept, in characters.
 pub const INSTRUCTION_CHARS: usize = 300;

@@ -2,8 +2,10 @@
 //! read-only loopback web preview. Nothing here touches the OS or sockets.
 
 use crate::model::DisplayId;
-use std::collections::BTreeMap;
-use std::fmt;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
+use core::fmt;
 
 pub const MAX_PREVIEW_WIDTH: u32 = 1280;
 pub const TOKEN_BYTES: usize = 16;

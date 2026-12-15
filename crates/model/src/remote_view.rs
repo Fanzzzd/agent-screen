@@ -2,6 +2,8 @@
 //! file panel at the same frame, or a popover's content inside its frame
 //! (#306).
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Frame slack for the exact match, and for each edge of an inset one.
 pub const EXACT_SLACK: f64 = 1.0;

@@ -6,6 +6,8 @@
 
 use crate::arrangement::Side;
 use crate::model::{DisplayId, Rect};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// What a display is to the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

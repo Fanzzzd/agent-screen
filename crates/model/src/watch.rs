@@ -3,9 +3,11 @@
 //! reads the tree. Trees are `get_window_state`'s text form; `tree::changes`
 //! makes the + / ~ / - list.
 
+use crate::host::{HashMap, HashSet};
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::time::Duration;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 /// Seconds a wait lasts when the agent gives none: long enough for a page
 /// load or a sent message to settle, short enough that a wait for the wrong

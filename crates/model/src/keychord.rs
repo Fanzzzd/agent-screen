@@ -2,6 +2,8 @@
 //! "ctrl+c" or "cmd+shift+t", the syntax computer-use models already emit.
 //! Key codes are macOS virtual key codes (US ANSI).
 
+#[cfg(not(test))]
+use crate::prelude::*;
 #[expect(clippy::struct_excessive_bools, reason = "one flag per modifier key")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Modifiers {

@@ -35,9 +35,11 @@
 //! `turns: [...]` line ([`line`]).
 
 use crate::model::{DisplayId, Record, WindowId};
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::session::Liveness;
+use core::fmt::Write as _;
 use serde_json::Value;
-use std::fmt::Write as _;
 
 mod displays;
 mod entries;

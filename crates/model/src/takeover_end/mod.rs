@@ -35,10 +35,13 @@
 //! - Resume. On the id the agent heard, past the guard, with no press
 //!   held, and never after Keep without fresh input.
 
+use crate::host::Instant;
 use crate::model::{Display, DisplayId, Displays};
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::request::{Ask, Effect, Kind, Resolution};
-use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use alloc::collections::VecDeque;
+use core::time::Duration;
 
 /// Quiet on the display, after the user's input there, that counts as a
 /// Done Signal.

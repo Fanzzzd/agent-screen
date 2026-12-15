@@ -12,7 +12,7 @@
 //! Times are readings of one monotonic clock, as durations since any fixed
 //! start, so tests can drive the pacing with a clock of their own.
 
-use std::time::Duration;
+use core::time::Duration;
 
 /// The longest gap between two keys of a title, from one key going out to
 /// the next. `UCTypeSelect` keeps a search going 1 s after a key and ends it

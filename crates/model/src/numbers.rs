@@ -5,8 +5,10 @@
 //! names the same element or none, never a different one: an agent acting
 //! on a number from before a dialog opened can't press the wrong button.
 
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::hash::Hash;
 use rustc_hash::FxHashMap;
-use std::hash::Hash;
 
 #[derive(Debug)]
 pub struct Numbers<E> {
@@ -29,7 +31,7 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
     /// Number a new snapshot of the whole window, in walk order. Elements
     /// no longer in the window lose their numbers for good.
     pub fn renumber(&mut self, snapshot: Vec<E>) -> Vec<usize> {
-        let mut before = std::mem::take(&mut self.known);
+        let mut before = core::mem::take(&mut self.known);
         self.elements.clear();
         snapshot
             .into_iter()

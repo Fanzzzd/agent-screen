@@ -155,6 +155,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/clippy.toml", &[]),
     ("crates/model/examples/**", &[InputQueue]),
     ("crates/model/src/lib.rs", &[]),
+    ("crates/model/src/host.rs", &[]),
+    ("crates/model/src/prelude.rs", &[]),
     ("crates/model/src/model/**", &[]),
     ("crates/model/src/diagnostics.rs", &[]),
     ("crates/model/src/access.rs", &[WindowAccess]),

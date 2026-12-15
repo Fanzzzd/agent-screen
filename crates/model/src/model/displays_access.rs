@@ -1,5 +1,7 @@
 use super::{AgentPointer, DisplayId, Displays, WindowTarget};
 use crate::access::{Access, Authority, Refusal};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl<H> Displays<H> {
     /// The Window Access of the session using display `id`, which covers

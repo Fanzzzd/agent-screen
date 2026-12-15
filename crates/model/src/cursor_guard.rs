@@ -7,6 +7,8 @@
 //! remembering a Hidden Display or `AeroSpace`'s closet as a safe return point.
 
 use crate::model::{DisplayId, Rect};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// How the cursor guard treats an active display.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

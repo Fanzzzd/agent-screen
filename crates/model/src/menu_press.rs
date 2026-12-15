@@ -7,6 +7,8 @@
 //! the user's pointer, so it goes through the Input Queue.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// How a press on a menu item goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

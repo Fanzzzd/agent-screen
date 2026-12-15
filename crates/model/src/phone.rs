@@ -1,11 +1,11 @@
-//! Connected phone screens: discovery metadata, session ownership, access
-//! approval under Autonomy Mode, Takeover, coordinate mapping, and key/gesture
-//! rules. Nothing here touches the OS.
+//! Connected phone screens: discovery, session ownership, Autonomy Mode,
+//! Takeover, coordinates, and key/gesture rules. Pure Rust, zero OS calls.
 
-use crate::autonomy::Mode;
-use crate::model::Owner;
+#[cfg(not(test))]
+use crate::prelude::*;
+use crate::{autonomy::Mode, model::Owner};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Canonical identifier for a connected phone or mobile simulator.
 pub type PhoneId = String;
@@ -2489,7 +2489,7 @@ pub fn is_leftover_tunnel(record: &TunnelRecord, ps_out: &str) -> bool {
 /// multiple devices, or a departing UDID not in `connected_udids` must not
 /// use a shared port.
 pub fn allow_shared_wda_port(
-    connected_udids: &std::collections::BTreeSet<String>,
+    connected_udids: &alloc::collections::BTreeSet<String>,
     udid: &str,
 ) -> bool {
     connected_udids.len() == 1 && connected_udids.contains(udid)
@@ -2497,9 +2497,9 @@ pub fn allow_shared_wda_port(
 
 /// Client timeout for one `/wda/keys` POST: 10 s plus 1 s per 10 characters,
 /// capped at 120 s, so long text isn't retried while WDA is still typing.
-pub fn wda_type_timeout(char_count: usize) -> std::time::Duration {
+pub fn wda_type_timeout(char_count: usize) -> core::time::Duration {
     let secs = (10 + char_count / 10).min(120);
-    std::time::Duration::from_secs(secs as u64)
+    core::time::Duration::from_secs(secs as u64)
 }
 
 /// Longest side of an iPhone USB MJPEG frame for Peek and the cards.

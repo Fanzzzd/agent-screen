@@ -4,6 +4,8 @@ use super::{
 };
 use crate::held::Held;
 use crate::model::{Display, DisplayId, Displays};
+#[cfg(not(test))]
+use crate::prelude::*;
 use futures_channel::oneshot;
 
 impl<H> Display<H> {

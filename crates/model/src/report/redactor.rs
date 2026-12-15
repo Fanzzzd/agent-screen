@@ -1,3 +1,5 @@
+#[cfg(not(test))]
+use crate::prelude::*;
 use serde_json::{Map, Value, json};
 
 // MARK: Redaction
@@ -133,7 +135,7 @@ impl Redactor {
             .iter()
             .filter(|w| w.chars().all(cjk))
             .map(ToString::to_string);
-        self.with(std::iter::once(name.to_string()).chain(cjk_words), PRIVATE)
+        self.with(core::iter::once(name.to_string()).chain(cjk_words), PRIVATE)
     }
 
     /// Other text that is the user's: a task title, a folder, a name.
@@ -155,7 +157,7 @@ impl Redactor {
                 .map(|s| (s, marker)),
         );
         self.secrets
-            .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+            .sort_by_key(|(s, _)| core::cmp::Reverse(s.len()));
         self.secrets.dedup_by(|a, b| a.0 == b.0);
         self
     }
@@ -572,7 +574,7 @@ fn classify(core: &str) -> Option<&'static str> {
 /// character that isn't a letter or digit, as in "key:ghp_…" or
 /// "(sk-…)": a known prefix, an AWS access key id, a JSON Web Token.
 fn secret(core: &str) -> bool {
-    let starts = std::iter::once(0).chain(
+    let starts = core::iter::once(0).chain(
         core.char_indices()
             .filter(|(_, c)| !c.is_alphanumeric())
             .map(|(i, c)| i + c.len_utf8()),

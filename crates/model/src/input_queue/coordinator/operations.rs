@@ -6,8 +6,10 @@ use super::{
 use crate::front_hold;
 use crate::input_queue::{EnqueueError, Owner, RequestId, Status};
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeSet;
 use serde_json::json;
-use std::collections::BTreeSet;
 
 fn trim_owned(mut text: String) -> String {
     text.truncate(text.trim_end().len());
@@ -48,7 +50,7 @@ impl InputQueue {
     /// Drain `DirectAction::Element` stash tokens whose plans were retired
     /// so the macOS loan module can drop their `AXUIElement` references.
     pub fn drain_retired_element_tokens(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.retired_element_tokens)
+        core::mem::take(&mut self.retired_element_tokens)
     }
 
     /// The front request a retry of `operation` by `owner` joins
@@ -117,10 +119,10 @@ impl InputQueue {
         // only asks, and must not hold a grant.
         match plan {
             Some(plan) => match self.plans.entry(id) {
-                std::collections::btree_map::Entry::Vacant(e) => {
+                alloc::collections::btree_map::Entry::Vacant(e) => {
                     e.insert(plan);
                 }
-                std::collections::btree_map::Entry::Occupied(_) => {
+                alloc::collections::btree_map::Entry::Occupied(_) => {
                     if let Plan::Direct(Direct {
                         action: DirectAction::Element { token, .. },
                         ..
@@ -465,7 +467,7 @@ impl InputQueue {
         });
         let keep = waiting && (running || !expired);
         if !keep
-            && std::mem::take(registered)
+            && core::mem::take(registered)
             && let Some(r) = id
         {
             self.detach(r);

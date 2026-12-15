@@ -8,6 +8,8 @@
 //! shows an app or raises a window (ADR 0001).
 
 use crate::placement::PutAway;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presence {

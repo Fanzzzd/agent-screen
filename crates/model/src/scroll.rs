@@ -4,6 +4,8 @@
 //! on each axis so virtualized lists advance by every requested click instead
 //! of clamping to one page.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// Lines in one wheel event, at most: 200 px in Chrome, under a page of
 /// any list worth scrolling.
 pub const WHEEL_LINES: i32 = 5;

@@ -8,6 +8,8 @@
 
 use crate::bring_out::Refusal;
 use crate::placement::PutAway;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Where one of the user's windows is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

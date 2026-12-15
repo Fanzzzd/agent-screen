@@ -10,9 +10,11 @@
 //! another or presses Stop.
 
 use crate::model::WindowId;
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::user_activity::Hands;
+use alloc::collections::BTreeSet;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Mode {

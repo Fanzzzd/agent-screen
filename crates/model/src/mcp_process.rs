@@ -2,7 +2,9 @@
 //! client is gone. A process whose parent still runs is never touched,
 //! however long it has been idle.
 
-use std::path::Path;
+use crate::host::Path;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// A process on a control connection that said it is an MCP server, as
 /// macOS reports it now. A field is `None` when it can't be read.

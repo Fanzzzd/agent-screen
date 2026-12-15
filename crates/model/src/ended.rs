@@ -13,7 +13,9 @@
 //! connection. [`Endings`] keeps the reason and the owner's session key
 //! for the last [`KEEP`] ends.
 
-use std::collections::VecDeque;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::VecDeque;
 
 use crate::model::{DisplayId, DisplayKind, EndReason};
 

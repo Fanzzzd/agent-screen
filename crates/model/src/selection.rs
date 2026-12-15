@@ -6,6 +6,8 @@
 //! controls with the same role take the same route.
 
 use crate::devtools::Engine;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueRoute {

@@ -8,7 +8,9 @@
 //! private `DevTools` pipe (ADR 0010). Its profile persists, so a sign-in the
 //! user does there once carries over to later sessions.
 
-use std::path::{Path, PathBuf};
+use crate::host::{Path, PathBuf};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The folder in Agent Screen's support folder that holds the agents'
 /// browser profiles, one per browser.

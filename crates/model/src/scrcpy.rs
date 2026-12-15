@@ -3,6 +3,8 @@
 //! headers, H.264 Annex B to AVCC framing for VideoToolbox, and the control
 //! messages that inject touches, keys, scrolls and text.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The server version the client names on its command line. The server
 /// refuses to start for any other.
 pub const SERVER_VERSION: &str = "5.0.1";
@@ -315,7 +317,7 @@ pub fn to_video_position(point: (f64, f64), source: (u32, u32), video: (u32, u32
     let (vw, vh) = (video.0.max(1), video.1.max(1));
     let (mut sw, mut sh) = (source.0.max(1), source.1.max(1));
     if (sw > sh) != (vw > vh) && sw != sh && vw != vh {
-        std::mem::swap(&mut sw, &mut sh);
+        core::mem::swap(&mut sw, &mut sh);
     }
     let x = (point.0 * vw as f64 / sw as f64).round();
     let y = (point.1 * vh as f64 / sh as f64).round();

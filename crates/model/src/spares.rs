@@ -8,6 +8,8 @@
 //! forcing a throwaway filler display and extra `WindowServer` reconfigurations.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Facts about one spare display, gathered on the caller's side.
 #[derive(Clone, Copy, Debug, PartialEq)]

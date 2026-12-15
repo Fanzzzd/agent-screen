@@ -13,6 +13,8 @@
 //! otherwise discarded. Losing what the user typed beats sending it to an
 //! agent.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The longest input is held, in ms, whatever happens to the hand-back.
 pub const MAX_HOLD_MS: u64 = 3000;
 
@@ -211,7 +213,7 @@ impl<E> KeyHold<E> {
     /// agent's menu it guarded may still take it.
     #[must_use]
     pub fn take_over(mut self, old: &mut Self) -> Self {
-        let pressed = std::mem::take(&mut old.pressed);
+        let pressed = core::mem::take(&mut old.pressed);
         let mut held = old.release(End::HandedBack);
         held.append(&mut self.held);
         self.held = held;
@@ -227,7 +229,7 @@ impl<E> KeyHold<E> {
             self.ended = Some(why);
         }
         self.pressed.clear();
-        std::mem::take(&mut self.held)
+        core::mem::take(&mut self.held)
     }
 }
 

@@ -2,6 +2,8 @@ use super::{
     DisplayId, Displays, EndReason, GivenBack, Home, Origin, Rect, Ticket, WindowId, WindowTarget,
 };
 use crate::access::{Authority, Refusal};
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::request::NamedWindow;
 
 impl<H> Displays<H> {

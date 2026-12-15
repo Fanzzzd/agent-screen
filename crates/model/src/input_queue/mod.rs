@@ -5,8 +5,10 @@
 
 use crate::autonomy::Mode;
 use crate::model::DisplayId;
+#[cfg(not(test))]
+use crate::prelude::*;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod coordinator;
 mod enqueue;

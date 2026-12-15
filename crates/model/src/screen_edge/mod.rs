@@ -25,6 +25,8 @@
 //! that fits a top corner's middle, Apple's curve reaches the side sooner
 //! than the glass does and runs 0.5 px past the glass's edge there.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 pub type Point = (f64, f64);
 
 /// One corner's rounding, in the panel's own pixels, so it holds in every
@@ -63,11 +65,11 @@ impl Corner {
         let smooth = self.smoothing.clamp(0.0, 1.0);
         let reach = (1.0 + smooth) * radius;
         // The arc's sweep, and its chord along each axis.
-        let arc = std::f64::consts::FRAC_PI_2 * (1.0 - smooth);
-        let chord = (arc / 2.0).sin() * radius * std::f64::consts::SQRT_2;
+        let arc = core::f64::consts::FRAC_PI_2 * (1.0 - smooth);
+        let chord = (arc / 2.0).sin() * radius * core::f64::consts::SQRT_2;
         // The easing curve's last leg, which meets the arc on its tangent.
-        let alpha = (std::f64::consts::FRAC_PI_2 - arc) / 2.0;
-        let beta = std::f64::consts::FRAC_PI_4 * smooth;
+        let alpha = (core::f64::consts::FRAC_PI_2 - arc) / 2.0;
+        let beta = core::f64::consts::FRAC_PI_4 * smooth;
         let ease = radius * (alpha / 2.0).tan() * beta.cos();
         let lift = ease * beta.tan();
         let step = (reach - chord - ease - lift) / 3.0;
@@ -240,7 +242,7 @@ impl Outline {
     /// control points and end. Each curve lies within the hull of its
     /// points, so a region holding them all holds the outline.
     pub fn points(&self) -> impl Iterator<Item = Point> + '_ {
-        std::iter::once(self.start).chain(self.segments.iter().flat_map(|s| match *s {
+        core::iter::once(self.start).chain(self.segments.iter().flat_map(|s| match *s {
             Segment::Line(p) => vec![p],
             Segment::Curve(a, b, p) => vec![a, b, p],
         }))

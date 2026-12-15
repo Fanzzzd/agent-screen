@@ -6,6 +6,8 @@
 //! through the Input Queue like a drag, and only once the user allows it.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// How long a loan holds each press, and waits after each release, in ms.
 pub const HOLD_MS: u64 = 50;
@@ -16,8 +18,8 @@ const _: () = assert!(HOLD_MS + GAP_MS < 150);
 
 /// How long a loan waits for its app to take `AXFrontmost` before it
 /// activates the app, and how long it then waits for the activation.
-pub const FRONT_WRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
-pub const FRONT_ACTIVATE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+pub const FRONT_WRITE_WAIT: core::time::Duration = core::time::Duration::from_millis(200);
+pub const FRONT_ACTIVATE_WAIT: core::time::Duration = core::time::Duration::from_secs(1);
 
 /// What a loan does while its app is not in front yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +33,7 @@ pub enum ForwardStep {
 
 /// The loan's step `elapsed` after its `AXFrontmost` write, with the app still
 /// behind; `activated` says whether it activated the app already.
-pub fn forward_step(elapsed: std::time::Duration, activated: bool) -> ForwardStep {
+pub fn forward_step(elapsed: core::time::Duration, activated: bool) -> ForwardStep {
     if !activated {
         if elapsed > FRONT_WRITE_WAIT {
             ForwardStep::Activate

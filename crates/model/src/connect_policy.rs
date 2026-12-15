@@ -10,6 +10,8 @@
 //! record of who holds it and what to restore is kept on disk
 //! (`PolicyHold`), and stored before the policy is set (`extend`).
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The policy that extends the desktop onto a new display.
 pub const EXTEND: i32 = 0;
 

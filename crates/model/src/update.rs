@@ -19,6 +19,8 @@
 //!    and below that patch's release, and later nightlies rank above
 //!    earlier ones, as Sparkle compares them.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// How often Sparkle checks the feed while the app runs: every 4 hours.
 /// A release then reaches a user who keeps the app running within half a
 /// working day, where the daily check took up to a day, and the feed is
