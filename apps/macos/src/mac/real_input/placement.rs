@@ -111,17 +111,17 @@ pub(crate) fn post_viewer(
                 super::release_log::placed(post.token, serial, now);
                 let ms = CAP.load(Ordering::Relaxed);
                 if ms == 0 || !schedule(serial, Duration::from_millis(ms), Timer::Release) {
-                    restore(&mut turn, serial, (0., 0.));
+                    restore(&mut turn, serial);
                 }
             } else if !continuing && !schedule(serial, Duration::from_nanos(STALE_NS), Timer::Drag)
             {
                 gesture.stop_tracking(post.token);
-                restore(&mut turn, serial, (0., 0.));
+                restore(&mut turn, serial);
             }
             return true;
         }
         if continuing {
-            restore(&mut turn, serial, (0., 0.));
+            restore(&mut turn, serial);
         } else {
             turn.released(serial, None);
         }
@@ -170,7 +170,7 @@ fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
                 Timer::Retry if !turn.recovery(serial, false) => return,
                 Timer::Retry | Timer::Release => {}
             }
-            restore(&mut turn, serial, (0., 0.));
+            restore(&mut turn, serial);
         })
         .is_ok()
 }
@@ -184,8 +184,8 @@ pub(crate) fn stop_tracking(token: Token) {
     }
 }
 
-fn restore(turn: &mut PointerTurn, serial: ReleasePointer, delta: Point) -> Option<Point> {
-    let home = turn.return_point(serial, delta)?;
+fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
+    let home = turn.return_point(serial)?;
     if !turn.recovery(serial, true) {
         return Some(home);
     }
@@ -221,7 +221,7 @@ pub(super) fn for_loan() -> parking_lot::MutexGuard<'static, PointerTurn> {
 }
 
 pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
-    restore(turn, turn.placement()?, (0., 0.))
+    restore(turn, turn.placement()?)
 }
 
 /// Invalidate even a queued up before the tap tests the next press.
@@ -235,12 +235,12 @@ pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: u64, at: Point) -
             Some(home)
         }
         PointerAction::Remap(home) => Some(home),
-        PointerAction::Interrupt(delta) => {
+        PointerAction::Interrupt(home) => {
             if let Some(token) = turn.held() {
                 gesture.stop_tracking(token);
             }
-            let serial = turn.placement()?;
-            restore(&mut turn, serial, delta)
+            preempt(&mut turn);
+            Some(home)
         }
     }
 }

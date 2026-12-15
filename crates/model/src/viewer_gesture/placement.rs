@@ -143,7 +143,7 @@ mod tests {
         );
         assert!(turn.track(id, a.token, 16, true));
         assert_eq!(turn.expiry(id), None);
-        assert_eq!(turn.return_point(id, (0., 0.)), Some((13., 8.)));
+        assert_eq!(turn.return_point(id), Some((13., 8.)));
         turn.released(id, Some(18));
         assert!(!turn.track(id, a.token, 19, false));
     }
