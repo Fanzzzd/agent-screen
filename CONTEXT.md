@@ -170,7 +170,7 @@ The user's pointer and keyboard, untouched for 5 seconds, with no button held, n
 _Avoid_: idle (a Spare and a grant are also called idle), away
 
 **Protected App** (受保护的 app):
-An app no Autonomy Mode acts on by itself: System Settings, Keychain Access, Passwords, password managers, the app an agent's client runs in, and any app the user adds. Its windows and real input in them need the user's own answer in every mode.
+An app no Autonomy Mode acts on by itself: System Settings, Keychain Access, Passwords, password managers, the app an agent's client runs in, and any app the user adds. Its windows and real input in them need the user's own answer in every mode, unless the user turned on No restrictions (ADR 0032).
 _Avoid_: blocked app, sensitive app, denylist
 
 **Kept Window** (留下的窗口):
