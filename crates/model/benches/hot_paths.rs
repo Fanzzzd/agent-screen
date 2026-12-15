@@ -2,7 +2,7 @@ use agent_screen_model::arrangement::{Role, Screen, Side, plan};
 use agent_screen_model::keychord::KeyChord;
 use agent_screen_model::model::Rect;
 use agent_screen_model::numbers::Numbers;
-use agent_screen_model::tree::{changes, cut_depth};
+use agent_screen_model::tree::changes;
 use agent_screen_model::typing::landed_in;
 use std::fmt::Write as _;
 
@@ -35,12 +35,6 @@ fn tree_changes_200_elements(bencher: divan::Bencher<'_, '_>) {
     let before = synthetic_tree(200, None);
     let after = synthetic_tree(200, Some(17));
     bencher.bench_local(|| changes(divan::black_box(&before), divan::black_box(&after)));
-}
-
-#[divan::bench]
-fn tree_cut_depth_200_elements(bencher: divan::Bencher<'_, '_>) {
-    let tree = synthetic_tree(200, None);
-    bencher.bench_local(|| cut_depth(divan::black_box(&tree), divan::black_box(2)));
 }
 
 #[divan::bench]

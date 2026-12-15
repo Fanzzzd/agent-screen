@@ -33,12 +33,11 @@ fn state(before: Option<&str>, tree: &str) -> WindowState {
         window: 7,
         root: None,
         depth_limited: false,
-        app_cut: false,
         header: "Window 7: {} 3 elements.".into(),
         strayed: String::new(),
         tree: tree.into(),
         before: before.map(String::from),
-        image: json!({ "type": "image", "data": "AAAA" }),
+        image: Some(json!({ "type": "image", "data": "AAAA" })),
         app_note: None,
     }
 }
@@ -48,29 +47,15 @@ fn first_text(content: &[Value]) -> &str {
 }
 
 #[test]
-fn window_state_cuts_at_max_depth_and_says_so() {
-    let tree = "[0] group \"A\"\n  [1] button \"B\"\n[2] button \"C\"";
-    let full = state(None, tree).content(None);
-    assert!(first_text(&full).ends_with(tree));
-    assert!(!first_text(&full).contains("left out"));
-    let cut = state(None, tree).content(Some(0));
-    let text = first_text(&cut);
-    assert!(text.contains("  … 1 more inside\n[2]"), "{text}");
-    assert!(text.contains("larger max_depth"), "{text}");
-    assert_eq!(cut[1]["type"], "image");
-    // Deep enough for the whole tree: no note.
-    assert!(!first_text(&state(None, tree).content(Some(3))).contains("left out"));
-}
-
-#[test]
 fn a_tree_the_app_cut_keeps_its_marks() {
     let tree = "[0] group \"List\"\n  … more inside: 800 children not read\n[1] group \"Pane\"\n  … more inside: 1 child not read";
     let mut cut = state(None, tree);
-    cut.app_cut = true;
     cut.depth_limited = true;
-    let text = first_text(&cut.content(Some(0))).to_string();
+    let content = cut.content(Some(0));
+    let text = first_text(&content).to_string();
     assert!(text.ends_with(tree), "{text}");
     assert!(text.contains("Deeper elements were not read"), "{text}");
+    assert_eq!(content[1]["type"], "image");
 }
 
 #[test]
@@ -204,13 +189,6 @@ fn wait_output_summarizes_a_timeout_and_says_why_nothing_could_fire() {
     ] {
         assert!(wait_output(3, 5, None, &reply(outcome)).starts_with(start));
     }
-    let closed = wait_output(
-        3,
-        5,
-        None,
-        &reply(json!({ "outcome": "displayEnded", "closedByUser": true })),
-    );
-    assert!(closed.contains("the user closed display 3"), "{closed}");
     // An app that says why: the agent reads its words.
     let why = wait_output(
         3,

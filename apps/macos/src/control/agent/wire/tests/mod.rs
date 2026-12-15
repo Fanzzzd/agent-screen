@@ -19,8 +19,9 @@ use agent_screen_mcp::protocol::{
     FollowUpRequest, HoldKeyRequest, InputQueueRequest, KeyRequest, LaunchAppRequest,
     ListWindowsRequest, MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest,
     RequestControlRequest, RequestHelpRequest, ScrollRequest, SetDispositionRequest, TypeRequest,
-    UsePhoneDisplayRequest, UseScreenDisplayRequest, WaitForChangeRequest, WaitForControlRequest,
-    WindowAccessRequest, WindowStateRequest, ZoomScreenshotRequest,
+    UsePhoneDisplayRequest, UseScreenDisplayRequest, WaitConditionsRequest,
+    WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest, WindowAccessRequest,
+    WindowStateRequest, ZoomScreenshotRequest,
 };
 use agent_screen_model::input_queue::Action;
 use agent_screen_model::report::{self, Via};
@@ -51,7 +52,6 @@ fn create_and_display_only_requests_decode_through_production_parsers() {
         width: Some(1440),
         height: Some(900),
         new: true,
-        adopt: Some(vec![101]),
         adopt_groups: Some(vec![AdoptGroup {
             display: 3,
             pids: vec![101, 202],
@@ -467,7 +467,14 @@ fn element_and_watch_requests_decode_through_production_parsers() {
         window_id: 42,
         root: Some(1),
         max_depth: Some(2),
-        conditions: serde_json::json!({ "appears": { "text": "Done" }, "changed": true }),
+        conditions: WaitConditionsRequest {
+            changed: Some(true),
+            appears: Some(WaitElementMatchRequest {
+                role: None,
+                text: Some("Done".into()),
+            }),
+            disappears: None,
+        },
         timeout_seconds: 10.0,
         baseline: Some("[1] button \"Save\"".into()),
         baseline_truncated: true,

@@ -1,7 +1,7 @@
 use super::args::{duration, parse_expect_seconds, require_coordinate, require_text};
 use super::schema::computer::{ComputerActionParam, ComputerParams, ScrollDirectionParam};
 use super::windows::strayed_note;
-use super::{image, text};
+use super::{reply_image, text};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
     ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, FollowUpRequest, HoldKeyRequest,
@@ -262,16 +262,16 @@ impl<'a> Request<'a> {
                 },
             )
             .await?;
-        let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
-        Ok(Step::Reply(vec![
-            text(format!(
-                "{}×{} zoom of region {region_json} on display {display}. Its pixels are not screen coordinates.{}",
-                get("width"),
-                get("height"),
-                strayed_note(&shot)
-            )),
-            image(&get("data"), &get("mimeType")),
-        ]))
+        let width = shot.get("width").unwrap_or(&Value::Null);
+        let height = shot.get("height").unwrap_or(&Value::Null);
+        let mut content = vec![text(format!(
+            "{width}×{height} zoom of region {region_json} on display {display}. Its pixels are not screen coordinates.{}",
+            strayed_note(&shot)
+        ))];
+        if let Some(img) = reply_image(&shot) {
+            content.push(img);
+        }
+        Ok(Step::Reply(content))
     }
 
     async fn cursor_position(&self) -> Result<Step, ControlError> {
@@ -417,13 +417,10 @@ impl<'a> Request<'a> {
                 return Ok(vec![text(header)]);
             }
         };
-        let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
         let mut header = if self.want_shot {
-            format!(
-                "{}×{} screenshot of display {display}.",
-                get("width"),
-                get("height")
-            )
+            let width = shot.get("width").unwrap_or(&Value::Null);
+            let height = shot.get("height").unwrap_or(&Value::Null);
+            format!("{width}×{height} screenshot of display {display}.")
         } else {
             format!("Done on display {display}, without a screenshot.")
         };
@@ -433,10 +430,13 @@ impl<'a> Request<'a> {
         // What the click showed about its app's pop-ups: one that closed at
         // once because the app works in the background (ADR 0028).
         add_note(&mut header, shot.get("popupNote").and_then(Value::as_str));
-        if !self.want_shot {
-            return Ok(vec![text(header)]);
+        let mut content = vec![text(header)];
+        if self.want_shot
+            && let Some(img) = reply_image(&shot)
+        {
+            content.push(img);
         }
-        Ok(vec![text(header), image(&get("data"), &get("mimeType"))])
+        Ok(content)
     }
 }
 

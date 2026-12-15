@@ -6,15 +6,15 @@ use super::schema::elements::{
 };
 use super::schema::parameters::tree_scope;
 use super::windows::strayed_note;
-use super::{Cancelled, Output, image, text};
+use super::{Cancelled, Output, reply_image, text};
 use crate::control::{Control, ControlError, ErrorCode, Object};
 use crate::protocol::{
     CancelWaitForChangeRequest, ControlMethod, DisplayOnlyRequest, ElementActionRequest,
-    WaitForChangeRequest, WindowStateRequest,
+    WaitConditionsRequest, WaitElementMatchRequest, WaitForChangeRequest, WindowStateRequest,
 };
 use crate::session::Session;
 use agent_screen_model::tree::Scope;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fmt::Write as _;
 
 pub(super) async fn get_window_state(
@@ -49,13 +49,21 @@ pub(super) async fn wait_for_change(
     let display = p.display_id.0;
     let window = p.window_id.0;
     let scope = tree_scope(p.root, p.max_depth);
-    let conditions = json!({
-        "changed": p.changed,
-        "appears": p.appears,
-        "disappears": p.disappears,
-    });
+    let conditions = WaitConditionsRequest {
+        changed: p.changed,
+        appears: p.appears.map(|m| WaitElementMatchRequest {
+            role: m.role,
+            text: m.text,
+        }),
+        disappears: p.disappears.map(|m| WaitElementMatchRequest {
+            role: m.role,
+            text: m.text,
+        }),
+    };
+    let conditions_json = serde_json::to_value(&conditions).expect("conditions");
     // The app checks the same rules, before it reads anything.
-    agent_screen_model::watch::Conditions::from_json(&conditions).map_err(ControlError::invalid)?;
+    agent_screen_model::watch::Conditions::from_json(&conditions_json)
+        .map_err(ControlError::invalid)?;
     let timeout =
         agent_screen_model::watch::timeout(p.timeout_seconds).map_err(ControlError::invalid)?;
     let wait = NEXT_WAIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -72,10 +80,9 @@ pub(super) async fn wait_for_change(
         wait_id: wait,
     };
     let call = control.call(ControlMethod::WaitForChange, &wait_request);
-    // The client cancelled the call: stop the app's reads too. An
-    // older app doesn't know the method; its wait ends at the timeout.
+    // The client cancelled the call: stop the app's reads too.
     let reply = tokio::select! {
-        reply = call => reply,
+        reply = call => reply?,
         () = cancelled => {
             control
                 .call_open(
@@ -87,16 +94,6 @@ pub(super) async fn wait_for_change(
             return Err(ControlError::new("failed", "the call was cancelled"));
         }
     };
-    let reply = reply.map_err(|error| {
-        if error.is_unknown_method() {
-            ControlError::new(
-                "failed",
-                "this Agent Screen app predates wait_for_change; update Agent Screen",
-            )
-        } else {
-            error
-        }
-    })?;
     // The tree becomes the one the agent got only if it saw every
     // change; otherwise the next comparison still shows the rest.
     let fired = reply.get("outcome").and_then(Value::as_str) == Some("fired");
@@ -126,11 +123,6 @@ pub(super) async fn act_on_element(
         return Err(ControlError::invalid(
             "real_input applies to press on a menu item of an Electron app's menu bar",
         ));
-    }
-    // A legacy app ignores unknown parameters. Confirm support and
-    // the root before even an action with an early text/menu reply.
-    if scope.root.is_some() {
-        window_state_reply(control, display, window, scope, false).await?;
     }
     let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
     let reply = control
@@ -251,11 +243,11 @@ async fn read_after_action(
                     .await
                 {
                     Ok(shot) => {
-                        let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
-                        Ok(Output::Content(vec![
-                            text(closed_window_text(window, &list, &shot)),
-                            image(&get("data"), &get("mimeType")),
-                        ]))
+                        let mut content = vec![text(closed_window_text(window, &list, &shot))];
+                        if let Some(img) = reply_image(&shot) {
+                            content.push(img);
+                        }
+                        Ok(Output::Content(content))
                     }
                     Err(err) => Ok(Output::Content(vec![text(format!(
                         "Done; the action closed window {window}. Windows on the display now: {}{} Taking a follow-up screenshot failed: {}. Do not repeat the action; check with computer(screenshot).",
@@ -301,49 +293,39 @@ pub(super) struct WindowState {
     pub(super) window: i64,
     pub(super) root: Option<usize>,
     pub(super) depth_limited: bool,
-    /// The app applied `max_depth` itself and marked its cuts; an older app
-    /// read past it, so the MCP cuts the tree.
-    pub(super) app_cut: bool,
     /// The window and its element count.
     pub(super) header: String,
     pub(super) strayed: String,
     pub(super) tree: String,
     pub(super) before: Option<String>,
-    pub(super) image: Value,
+    pub(super) image: Option<Value>,
     /// The window's App Note, as the app sent it (ADR 0037).
     pub(super) app_note: Option<Value>,
 }
 
 impl WindowState {
-    /// The tree as text, cut at `depth`, then the window image.
+    /// The tree as text, then the window image when requested.
     pub(super) fn content(&self, depth: Option<usize>) -> Vec<Value> {
-        let full = self.tree.as_str();
-        let cut = depth
-            .filter(|_| !self.app_cut)
-            .map(|d| agent_screen_model::tree::cut_depth(full, d));
-        let note = match (&cut, depth) {
-            (_, Some(d)) if self.depth_limited => format!(
+        let note = match depth {
+            Some(d) if self.depth_limited => format!(
                 " Deeper elements were not read; use a larger max_depth than {d}, or omit it, to read them."
-            ),
-            (Some(cut), Some(d)) if cut != full => format!(
-                " Elements deeper than {d} levels are left out; call get_window_state with a larger max_depth, or none, to see them."
             ),
             _ => String::new(),
         };
-        let tree = cut.as_deref().unwrap_or(full);
-        let pictured = self.has_image();
+        let pictured = self.image.is_some();
         let mut content = vec![text(format!(
-            "{} \"at (x,y)\" is an element's center in screenshot pixels, where the computer tool clicks{}.{note}{}\n\n{tree}",
+            "{} \"at (x,y)\" is an element's center in screenshot pixels, where the computer tool clicks{}.{note}{}\n\n{}",
             self.header,
             if pictured {
                 "; the image shows just this window"
             } else {
                 ""
             },
-            self.strayed
+            self.strayed,
+            self.tree
         ))];
-        if pictured {
-            content.push(self.image.clone());
+        if let Some(img) = &self.image {
+            content.push(img.clone());
         }
         content
     }
@@ -370,15 +352,10 @@ impl WindowState {
             ),
         };
         let mut content = vec![text(body)];
-        if self.has_image() {
-            content.push(self.image.clone());
+        if let Some(img) = &self.image {
+            content.push(img.clone());
         }
         content
-    }
-
-    /// Whether the app sent the window image: not when asked to leave it out.
-    fn has_image(&self) -> bool {
-        self.image["data"].is_string()
     }
 }
 
@@ -469,9 +446,6 @@ pub(super) fn wait_output(
         {
             format!("display_ended after {waited} s: {why}.")
         }
-        Some("displayEnded") if reply.get("closedByUser") == Some(&Value::Bool(true)) => format!(
-            "display_ended after {waited} s: the user closed display {display}, so stop working on screen. Ask the user before you call create_display again."
-        ),
         Some("displayEnded") => format!(
             "display_ended after {waited} s: display {display} has ended. Call create_display for a new one."
         ),
@@ -571,13 +545,13 @@ impl Wait<'_> {
     }
 }
 
-async fn window_state_reply(
+async fn window_state(
     control: &Control,
     display: i64,
     window: i64,
     scope: Scope,
-    image: bool,
-) -> Result<Object, ControlError> {
+    want_image: bool,
+) -> Result<WindowState, ControlError> {
     let state = control
         .call(
             ControlMethod::WindowState,
@@ -586,33 +560,12 @@ async fn window_state_reply(
                 window_id: window,
                 root: scope.root,
                 max_depth: scope.max_depth,
-                image: (!image).then_some(false),
+                image: (!want_image).then_some(false),
             },
         )
         .await?;
-    if scope.root.is_some() && state.get("root") != Some(&json!(scope.root)) {
-        return Err(ControlError::new(
-            "failed",
-            "the app did not confirm the requested subtree root; update Agent Screen before using root",
-        ));
-    }
-    Ok(state)
-}
-
-async fn window_state(
-    control: &Control,
-    display: i64,
-    window: i64,
-    scope: Scope,
-    want_image: bool,
-) -> Result<WindowState, ControlError> {
-    let state = window_state_reply(control, display, window, scope, want_image).await?;
-    let get = |key: &str| state.get(key).cloned().unwrap_or(Value::Null);
-    let truncated = if get("truncated") == Value::Bool(true) {
-        " (truncated)"
-    } else {
-        ""
-    };
+    let is_truncated = state.get("truncated") == Some(&Value::Bool(true));
+    let truncated = if is_truncated { " (truncated)" } else { "" };
     let tree = state
         .get("tree")
         .and_then(Value::as_str)
@@ -622,33 +575,19 @@ async fn window_state(
         .root
         .map(|root| format!(" Subtree root [{root}]."))
         .unwrap_or_default();
-    // An app older than root and max_depth ignores both and reads the
-    // whole budget; only the MCP's cut hides the deeper lines.
-    let old_app = if scope.max_depth.is_some() && state.get("depthLimited").is_none() {
-        " This Agent Screen app predates max_depth's traversal limit, so a long list can still use up the read; update Agent Screen."
-    } else {
-        ""
-    };
+    let window_label = state.get("window").unwrap_or(&Value::Null);
+    let elements = state.get("elements").unwrap_or(&Value::Null);
     Ok(WindowState {
         window,
         root: scope.root,
-        depth_limited: get("depthLimited") == Value::Bool(true),
-        app_cut: state.contains_key("depthLimited"),
+        depth_limited: state.get("depthLimited") == Some(&Value::Bool(true)),
         header: format!(
-            "Window {window}: {} {} elements{truncated}.{root_note}{old_app}",
-            get("window"),
-            get("elements")
+            "Window {window}: {window_label} {elements} elements{truncated}.{root_note}"
         ),
         strayed: strayed_note(&state),
-        before: control.swap_tree(
-            display,
-            window,
-            scope,
-            tree.clone(),
-            get("truncated") == Value::Bool(true),
-        ),
+        before: control.swap_tree(display, window, scope, tree.clone(), is_truncated),
         tree,
-        image: image(&get("data"), &get("mimeType")),
+        image: reply_image(&state),
         app_note: state.get("appNote").cloned(),
     })
 }

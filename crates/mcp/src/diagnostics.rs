@@ -397,13 +397,12 @@ async fn request(reader: Reader, mut writer: Writer) -> Result<AppReport, AppSta
         return Err(AppStatus::Malformed);
     }
     if let Some(error) = reply.get("error") {
-        let unknown_current = format!("unknown method {method}");
         return Err(
             if error.get("code").and_then(Value::as_str) == Some("invalid")
                 && error
                     .get("message")
                     .and_then(Value::as_str)
-                    .is_some_and(|m| m == "unknown method getDiagnostics" || m == unknown_current)
+                    .is_some_and(|m| m == "unknown method getDiagnostics")
             {
                 AppStatus::Unsupported
             } else {

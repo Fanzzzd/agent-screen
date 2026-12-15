@@ -355,7 +355,14 @@ pub async fn run(
     cancelled: crate::tools::Cancelled,
 ) -> Result<Value, ControlError> {
     let draft = crate::tools::decode::<crate::tools::ReportIssueParams>(args)?.into_draft()?;
-    let context = report_context(control, session).await?;
+    let context = control
+        .call(
+            ControlMethod::ReportContext,
+            &ReportContextRequest {
+                session_key: session.key.clone(),
+            },
+        )
+        .await?;
     let Prepared {
         mut report,
         version,
@@ -446,27 +453,6 @@ pub async fn run(
         result["issue"] = json!({ "number": number, "url": url });
     }
     Ok(finish(result))
-}
-
-async fn report_context(control: &Control, session: &Session) -> Result<Object, ControlError> {
-    control
-        .call(
-            ControlMethod::ReportContext,
-            &ReportContextRequest {
-                session_key: session.key.clone(),
-            },
-        )
-        .await
-        .map_err(|error| {
-            if error.is_unknown_method() {
-                ControlError::new(
-                    "unsupported",
-                    "the running Agent Screen app is older than report_issue. Ask the user to update Agent Screen, or collect get_diagnostics for a manual report",
-                )
-            } else {
-                error
-            }
-        })
 }
 
 struct Prepared {

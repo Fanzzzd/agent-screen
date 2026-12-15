@@ -333,8 +333,8 @@ pub fn languages() -> BTreeSet<String> {
 /// One run. Needs root and the lock.
 pub fn run(keep: &BTreeSet<String>) -> Result<Report, String> {
     let online = online()?;
-    let (registry, _, _, _, _) = read()?;
-    let bytes_before = fs_err::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
+    let (registry, before, _, _, _) = read()?;
+    let bytes_before = before.size;
     let plan = policy::plan(&registry, &online, keep).map_err(|e| e.0)?;
     let mut report = Report {
         records_before: plan.records,
@@ -360,7 +360,7 @@ pub fn run(keep: &BTreeSet<String>) -> Result<Report, String> {
             .map_err(|e| e.0)?
             .records;
         if !policy::trim_names(&mut registry, &languages) {
-            report.bytes_after = fs_err::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
+            report.bytes_after = was.size;
             return Ok(report);
         }
         if write_over(&registry, was, uid, gid, mode)? {
@@ -368,9 +368,9 @@ pub fn run(keep: &BTreeSet<String>) -> Result<Report, String> {
             // colorsyncd keeps the registry in memory too; see that it
             // didn't write its copy back over this one.
             std::thread::sleep(SETTLE);
-            let (mut after, _, _, _, _) = read()?;
+            let (mut after, after_stamp, _, _, _) = read()?;
             report.kept = !policy::trim_names(&mut after, &languages);
-            report.bytes_after = fs_err::metadata(REGISTRY).map(|m| m.len()).unwrap_or(0);
+            report.bytes_after = after_stamp.size;
             return Ok(report);
         }
         std::thread::sleep(SETTLE);

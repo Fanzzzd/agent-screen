@@ -2,7 +2,7 @@ use super::args::parse_user_instruction;
 use super::schema::input_queue::{
     ControlOwnerParam, RequestControlParams, RequestHelpParams, WaitForControlParams,
 };
-use super::{Output, image};
+use super::{Output, reply_image};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
     AnswerHelpRequest, ControlMethod, DisplayOnlyRequest, RequestControlRequest,
@@ -155,8 +155,7 @@ pub(super) async fn request_control(
             },
         )
         .await?;
-    // An app built before ADR 0027 reads resume as a Control Request.
-    if asked.get("resumed").is_some() {
+    if resume.is_some() {
         return Ok(Output::Object(resumed_output(&asked)));
     }
     let (mut out, shot) =
@@ -192,13 +191,9 @@ pub(super) async fn wait_for_control(
     let out = describe_wait(&reply);
     // A look that failed still leaves the news.
     let shot = (out.get("state").and_then(Value::as_str) == Some("user_may_be_done"))
-        .then(|| reply.get("screenshot"))
+        .then(|| reply.get("screenshot").and_then(Value::as_object))
         .flatten()
-        .filter(|shot| shot.get("data").is_some_and(Value::is_string))
-        .map(|shot| {
-            let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
-            image(&get("data"), &get("mimeType"))
-        });
+        .and_then(reply_image);
     Ok((out, shot))
 }
 
@@ -321,27 +316,15 @@ pub(super) fn describe_wait(reply: &Object) -> Value {
     out
 }
 
-/// The reply's resolution and the request it names. An app built before
-/// resolutions answers with `outcome` and two flags only.
+/// The reply's resolution and the request it names.
 fn resolution(reply: &Object) -> (&str, Option<&str>) {
-    if let Some(resolution) = reply.get("resolution").and_then(Value::as_str) {
-        return (resolution, reply.get("request").and_then(Value::as_str));
-    }
-    let flag = |key: &str| reply.get(key) == Some(&Value::Bool(true));
-    let request = if flag("controlAsked") {
-        Some("control")
-    } else if flag("helpOpen") {
-        Some("help")
-    } else {
-        None
-    };
-    match reply.get("outcome").and_then(Value::as_str) {
-        Some("returned") => ("handedBack", None),
-        Some("kept") => ("kept", Some("control")),
-        Some("timedOut") => ("timedOut", request),
-        Some("closedByUser") => ("closedByUser", None),
-        _ => ("ended", None),
-    }
+    (
+        reply
+            .get("resolution")
+            .and_then(Value::as_str)
+            .unwrap_or("ended"),
+        reply.get("request").and_then(Value::as_str),
+    )
 }
 
 fn wait_outcome(reply: &Object, resolution: &str, request: Option<&str>) -> Value {

@@ -342,28 +342,18 @@ impl FileSealer {
     /// is none, and write it back when `job` says so. None when the file
     /// can't be read, made or written.
     fn with<T>(&self, job: impl FnOnce(&mut KeyState) -> (T, bool)) -> Option<T> {
-        use fs_err::os::unix::fs::OpenOptionsExt;
-        let dir = self.path.parent()?;
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .ok()?;
-        }
         let mut lock_name = self.path.file_name()?.to_os_string();
         lock_name.push(".lock");
-        let lock = fs_err::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.path.with_file_name(lock_name))
-            .ok()?
-            .into_file();
-        lock.lock().ok()?;
+        let _lock = match crate::part::lock_file(
+            &self.path.with_file_name(lock_name),
+            crate::part::Lock::Exclusive,
+        ) {
+            Ok(lock) => lock,
+            Err(error) => {
+                tracing::warn!("seal: {} lock: {error}", self.path.display());
+                return None;
+            }
+        };
         let (mut state, made) = match fs_err::read(&self.path) {
             Ok(text) => {
                 if let Some(state) = KeyState::from_json(&text) {

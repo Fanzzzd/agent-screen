@@ -6,7 +6,6 @@
 
 use crate::ledger::SavedTurn;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Request carrying only `displayId` (`endDisplay`, `recordStart`, `recordStop`,
@@ -62,7 +61,6 @@ pub struct CreateDisplayRequest {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub new: bool,
-    pub adopt: Option<Vec<i64>>,
     pub adopt_groups: Option<Vec<AdoptGroup>>,
     pub turns: Option<Vec<SavedTurn>>,
 }
@@ -336,6 +334,26 @@ pub struct ElementActionRequest {
     pub expect_seconds: Option<u64>,
 }
 
+/// Element predicate inside [`WaitConditionsRequest`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitElementMatchRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Typed watch conditions for `waitForChange`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitConditionsRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub appears: Option<WaitElementMatchRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disappears: Option<WaitElementMatchRequest>,
+}
+
 /// Request for `waitForChange`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -344,7 +362,7 @@ pub struct WaitForChangeRequest {
     pub window_id: i64,
     pub root: Option<usize>,
     pub max_depth: Option<usize>,
-    pub conditions: Value,
+    pub conditions: WaitConditionsRequest,
     pub timeout_seconds: f64,
     pub baseline: Option<String>,
     pub baseline_truncated: bool,

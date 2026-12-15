@@ -28,77 +28,24 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) type Object = Map<String, Value>;
 
-/// Typed control-socket error code exchanged over ADR 0005.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Control-socket error codes dispatched on by `crates/mcp` (ADR 0005).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorCode {
-    Invalid,
     NotFound,
     OffScreen,
     Ended,
-    FrontBlocked,
-    Takeover,
-    AppBusy,
-    InputPending,
     Unavailable,
-    Failed,
-    Away,
-    Unsupported,
-    WindowPending,
-    Blocked,
-    Locked,
-    Permission,
-    Disabled,
-    WindowInUse,
-    /// Forward-compatible code emitted by a newer app build.
-    Other(String),
+    Other,
 }
 
 impl ErrorCode {
     pub fn parse(code: &str) -> Self {
         match code {
-            "invalid" => Self::Invalid,
             "not_found" => Self::NotFound,
             "off_screen" => Self::OffScreen,
             "ended" => Self::Ended,
-            "front_blocked" => Self::FrontBlocked,
-            "takeover" => Self::Takeover,
-            "app_busy" => Self::AppBusy,
-            "input_pending" => Self::InputPending,
             "unavailable" => Self::Unavailable,
-            "failed" => Self::Failed,
-            "away" => Self::Away,
-            "unsupported" => Self::Unsupported,
-            "window_pending" => Self::WindowPending,
-            "blocked" => Self::Blocked,
-            "locked" => Self::Locked,
-            "permission" => Self::Permission,
-            "disabled" => Self::Disabled,
-            "window_in_use" => Self::WindowInUse,
-            other => Self::Other(other.to_string()),
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Invalid => "invalid",
-            Self::NotFound => "not_found",
-            Self::OffScreen => "off_screen",
-            Self::Ended => "ended",
-            Self::FrontBlocked => "front_blocked",
-            Self::Takeover => "takeover",
-            Self::AppBusy => "app_busy",
-            Self::InputPending => "input_pending",
-            Self::Unavailable => "unavailable",
-            Self::Failed => "failed",
-            Self::Away => "away",
-            Self::Unsupported => "unsupported",
-            Self::WindowPending => "window_pending",
-            Self::Blocked => "blocked",
-            Self::Locked => "locked",
-            Self::Permission => "permission",
-            Self::Disabled => "disabled",
-            Self::WindowInUse => "window_in_use",
-            Self::Other(s) => s.as_str(),
+            _ => Self::Other,
         }
     }
 }
@@ -162,14 +109,6 @@ impl ControlError {
 
     pub fn code_kind(&self) -> ErrorCode {
         ErrorCode::parse(&self.code)
-    }
-
-    /// True when an older app rejected a method it predates (wired as
-    /// `"invalid"` with `"unknown method ..."` or `"unknown_method"`).
-    pub fn is_unknown_method(&self) -> bool {
-        self.code == "unknown_method"
-            || (self.code_kind() == ErrorCode::Invalid
-                && self.message.starts_with("unknown method"))
     }
 }
 
@@ -719,7 +658,10 @@ async fn receive(
             .with_queue(error.get("queue").and_then(Value::as_array).cloned())
             .with_turns_of(error)),
             (Some(Value::Object(result)), None) => Ok(result.clone()),
-            _ => Ok(Object::new()),
+            _ => Err(ControlError::new(
+                "failed",
+                "malformed reply from Agent Screen",
+            )),
         };
         settle.send(outcome).ok();
     }

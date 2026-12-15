@@ -8,7 +8,7 @@ use crate::part::now_ms;
 
 /// The schema this version writes. Later versions only add to it, so an
 /// older app reads a newer database.
-pub const VERSION: i64 = 1;
+const VERSION: i64 = 1;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS record (
     key TEXT PRIMARY KEY,

@@ -1,7 +1,7 @@
 use super::args;
 use crate::control::Object;
 use crate::tools::args::decode;
-use crate::tools::displays::{end_output, end_reply_output, needs_newer_app};
+use crate::tools::displays::{end_output, end_reply_output};
 use crate::tools::windows::{
     access_output, disposition_output, launch_output, place_output, window_access_params,
 };
@@ -459,28 +459,6 @@ fn access_output_passes_the_status_through() {
     assert_eq!(out["stuck"], json!([4]));
     assert!(out["note"].as_str().unwrap().contains("didn't leave"));
     assert!(out.get("warning").is_none(), "said once, in the note");
-}
-
-#[test]
-fn new_against_an_app_without_multi_display_is_an_error() {
-    let reply = |reused: bool, able: bool| -> Object {
-        let mut reply = json!({ "displayId": 7, "reused": reused });
-        if able {
-            reply["multiDisplay"] = json!(true);
-        }
-        reply.as_object().unwrap().clone()
-    };
-    let error = needs_newer_app(true, &reply(true, false)).unwrap();
-    assert!(
-        error.message.contains("update Agent Screen"),
-        "{}",
-        error.message
-    );
-    assert!(error.message.contains("display 7"), "{}", error.message);
-    // The old app made a first display: that is what new asked for.
-    assert!(needs_newer_app(true, &reply(false, false)).is_none());
-    assert!(needs_newer_app(true, &reply(true, true)).is_none());
-    assert!(needs_newer_app(false, &reply(true, false)).is_none());
 }
 
 #[test]

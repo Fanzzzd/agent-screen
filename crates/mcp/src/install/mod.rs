@@ -461,16 +461,6 @@ pub fn status(exe: &Path, env: &Env) -> Vec<Status> {
         .collect()
 }
 
-/// The names of the clients whose config runs `exe`. An entry for another
-/// copy, moved or deleted since, doesn't count.
-pub fn registered(exe: &Path) -> Vec<&'static str> {
-    status(exe, &Env::current())
-        .into_iter()
-        .filter(|s| s.state == State::Connected)
-        .map(|s| s.client.name)
-        .collect()
-}
-
 /// Edit `client`'s config with `edit`, reading it again when the client
 /// saved it meanwhile.
 fn edit(
@@ -483,15 +473,6 @@ fn edit(
     for _ in 0..3 {
         let before = fs::read(&config)?;
         let text = before.as_deref().unwrap_or_default();
-        if let Some(e) = before
-            .as_deref()
-            .and_then(|t| match client.state_of(t, "") {
-                State::InvalidConfig(e) => Some(e),
-                _ => None,
-            })
-        {
-            return Err(format!("{} was left as it is: {e}", config.display()));
-        }
         let after =
             edit(text).map_err(|e| format!("{} was left as it is: {e}", config.display()))?;
         if after == text {

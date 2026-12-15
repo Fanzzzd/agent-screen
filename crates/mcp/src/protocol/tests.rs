@@ -160,7 +160,6 @@ fn display_requests_serialize_to_expected_wire_json() {
             width: Some(1280),
             height: Some(800),
             new: false,
-            adopt: Some(vec![101]),
             adopt_groups: Some(vec![AdoptGroup { display: 3, pids: vec![101] }]),
             turns: None,
         },
@@ -192,9 +191,6 @@ fn display_requests_serialize_to_expected_wire_json() {
         insta::assert_json_snapshot!(sample, @r###"
         {
           "createDisplay": {
-            "adopt": [
-              101
-            ],
             "adoptGroups": [
               {
                 "display": 3,
@@ -389,7 +385,10 @@ fn keyboard_and_element_requests_serialize_to_expected_wire_json() {
             window_id: 12,
             root: None,
             max_depth: Some(2),
-            conditions: serde_json::json!({ "changed": true }),
+            conditions: WaitConditionsRequest {
+                changed: Some(true),
+                ..WaitConditionsRequest::default()
+            },
             timeout_seconds: 30.0,
             baseline: Some("[1] button".into()),
             baseline_truncated: false,

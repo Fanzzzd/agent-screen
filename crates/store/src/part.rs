@@ -216,13 +216,9 @@ impl Part {
         };
         // Shared with every other opener, so none opens the file while a
         // process sets it aside; dropped before `recover` takes it alone.
-        let opened = match file_lock(path, Lock::Shared) {
-            Ok(_lock) => open_retrying(path, legacy, false),
-            Err(LockError::Busy) => Err(Failure::Other(
-                "another process is still recovering it".into(),
-            )),
-            Err(error) => Err(Failure::Other(error.to_string())),
-        };
+        let opened = file_lock(path, Lock::Shared)
+            .map_err(Failure::from)
+            .and_then(|_lock| open_retrying(path, legacy, false));
         match opened {
             Ok(conn) => Opened {
                 conn,
@@ -286,9 +282,13 @@ impl Part {
             (None, Some(path)) => {
                 // Shared with openers, never beside a recovery. The lock
                 // file is made only beside a database that exists.
-                let Ok(_lock) = file_lock(path, Lock::Shared) else {
-                    dump.health = Health::Unreadable;
-                    return dump;
+                let _lock = match file_lock(path, Lock::Shared) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        tracing::warn!("store: {} dump: {error}", path.display());
+                        dump.health = Health::Unreadable;
+                        return dump;
+                    }
                 };
                 (
                     Health::Ok,
@@ -394,7 +394,7 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lock {
+pub(crate) enum Lock {
     /// Opening the database: any number of processes at once.
     Shared,
     /// Setting it aside and making it anew: one process, and no opener.
@@ -402,7 +402,7 @@ enum Lock {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum LockError {
+pub(crate) enum LockError {
     /// The lock file couldn't be created or opened, such as in a state folder
     /// that isn't a directory.
     #[error("could not open recovery lock: {0}")]
@@ -418,18 +418,20 @@ enum LockError {
     Busy,
 }
 
-/// A `flock` on `<name>.recover.lock` beside `path`, held until the file
-/// drops: shared around an ordinary open, exclusive around recovery, so no
-/// process opens the database, or makes its `-wal` and `-shm` again,
-/// while another sets it aside.
-fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
+impl From<LockError> for Failure {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::Busy => Self::Other("another process is still recovering it".into()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+/// Acquire a bounded `flock` on `lock_path` (mode 0600 inside a mode 0700
+/// parent directory), held until the returned file drops.
+pub(crate) fn lock_file(lock_path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
     use fs_err::os::unix::fs::OpenOptionsExt;
-    let mut name = path
-        .file_name()
-        .ok_or(LockError::MissingName)?
-        .to_os_string();
-    name.push(".recover.lock");
-    if let Some(dir) = path.parent()
+    if let Some(dir) = lock_path.parent()
         && let Err(error) = make_private_dir(dir)
     {
         tracing::warn!("store: make {} private: {error}", dir.display());
@@ -440,7 +442,7 @@ fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(path.with_file_name(name))
+        .open(lock_path)
         .map_err(LockError::Open)?
         .into_file();
     let deadline = Instant::now() + RECOVER_WAIT;
@@ -460,6 +462,19 @@ fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
     }
 }
 
+/// A `flock` on `<name>.recover.lock` beside `path`, held until the file
+/// drops: shared around an ordinary open, exclusive around recovery, so no
+/// process opens the database, or makes its `-wal` and `-shm` again,
+/// while another sets it aside.
+fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
+    let mut name = path
+        .file_name()
+        .ok_or(LockError::MissingName)?
+        .to_os_string();
+    name.push(".recover.lock");
+    lock_file(&path.with_file_name(name), lock)
+}
+
 /// How long a read waits for SQLite, which in WAL only waits while another
 /// connection sets the WAL index up.
 const READ_BUSY: Duration = Duration::from_millis(100);
@@ -467,15 +482,7 @@ const READ_BUSY: Duration = Duration::from_millis(100);
 /// A connection for reads to the database at `path`, open already: never
 /// made here, and asked to write nothing.
 fn open_reader(path: &Path) -> Result<Connection, Failure> {
-    let _lock = match file_lock(path, Lock::Shared) {
-        Ok(lock) => lock,
-        Err(LockError::Busy) => {
-            return Err(Failure::Other(
-                "another process is still recovering it".into(),
-            ));
-        }
-        Err(error) => return Err(Failure::Other(error.to_string())),
-    };
+    let _lock = file_lock(path, Lock::Shared)?;
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,

@@ -133,10 +133,8 @@ struct Saved {
 }
 
 /// The `ledger` record: the last run's displays and when it wrote them.
-/// `ledger.json` of earlier versions held the bare list, with no time: the
-/// store imports it with the file's modification time as `savedMs`, so a
-/// file from before the Mac booted stays stale. A bare list read anyway
-/// has no time and is read as current.
+/// `ledger.json` of earlier versions is wrapped with its mtime on import
+/// (`crates/store/src/migration.rs`), so pre-boot ledgers always stay stale.
 #[derive(Default)]
 struct Saving {
     saved_ms: Option<u64>,
@@ -147,12 +145,6 @@ impl Record for Saving {
     const KEY: &'static str = "ledger";
     const SCOPE: Scope = Scope::Instance;
     fn decode(text: &str) -> Option<Self> {
-        if let Ok(displays) = serde_json::from_str::<Vec<Saved>>(text) {
-            return Some(Self {
-                saved_ms: None,
-                displays,
-            });
-        }
         let value: serde_json::Value = serde_json::from_str(text).ok()?;
         Some(Self {
             saved_ms: value.get("savedMs").and_then(serde_json::Value::as_u64),

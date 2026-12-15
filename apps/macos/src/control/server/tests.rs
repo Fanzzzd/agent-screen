@@ -279,7 +279,7 @@ fn a_session_adopts_only_apps_whose_pid_still_has_the_same_process() {
             params["adoptGroups"],
             json!([{ "display": 3, "pids": [100] }])
         );
-        assert_eq!(params["adopt"], json!([100]));
+        assert!(!params.contains_key("adopt"));
     });
 }
 
