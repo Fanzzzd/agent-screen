@@ -109,7 +109,6 @@ pub enum PointerInput {
     Motion(Point),
     Down,
     Scroll,
-    Cancel,
     Other,
 }
 
@@ -117,7 +116,7 @@ impl PointerInput {
     pub fn return_delta(self) -> Option<Point> {
         match self {
             Self::Motion(delta) if delta != (0., 0.) => Some(delta),
-            Self::Down | Self::Scroll | Self::Cancel => Some((0., 0.)),
+            Self::Down | Self::Scroll => Some((0., 0.)),
             Self::Motion(_) | Self::Other => None,
         }
     }

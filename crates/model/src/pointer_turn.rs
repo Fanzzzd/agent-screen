@@ -18,7 +18,16 @@ pub enum Session {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReleasePointer(u64);
 
+#[derive(Clone, Copy)]
+pub enum Pause {
+    Lock = 1,
+    Sleep = 2,
+    SwitchedOut = 4,
+}
+
 struct Placement {
+    began: u64,
+    recovering: bool,
     display: Rect,
     home: Point,
     serial: ReleasePointer,
@@ -40,6 +49,8 @@ pub struct PointerTurn {
     hold: Option<u64>,
     mouse: Mouse,
     viewer: Option<Placement>,
+    returned: Option<(Placement, u64)>,
+    pauses: u8,
     // None before arming and after disarming, Some(true) after first touch.
     touched: Option<bool>,
 }
@@ -73,13 +84,23 @@ impl PointerTurn {
             && self.viewer.as_ref().is_none_or(|p| !p.display.contains(at))
     }
 
-    pub fn place(&mut self, display: Rect, home: Point) -> Option<ReleasePointer> {
-        if !self.available() {
+    pub fn pause(&mut self, why: Pause, active: bool) {
+        if active {
+            self.pauses |= why as u8;
+        } else {
+            self.pauses &= !(why as u8);
+        }
+    }
+
+    pub fn place(&mut self, display: Rect, home: Point, began: u64) -> Option<ReleasePointer> {
+        if self.pauses != 0 || !self.available() {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
         let serial = ReleasePointer(self.generation);
         self.viewer = Some(Placement {
+            began,
+            recovering: false,
             display,
             home,
             serial,
@@ -100,10 +121,36 @@ impl PointerTurn {
         Some(p.home)
     }
 
-    pub fn released(&mut self, serial: ReleasePointer) {
-        if self.placement() == Some(serial) {
-            self.viewer = None;
+    /// Only the first failure arms recovery. Its callback consumes the
+    /// reservation before trying again. The original deadline cannot do so.
+    pub fn recovery(&mut self, serial: ReleasePointer, pending: bool) -> bool {
+        let Some(p) = self.viewer.as_mut().filter(|p| p.serial == serial) else {
+            return false;
+        };
+        core::mem::replace(&mut p.recovering, pending) != pending
+    }
+
+    pub fn released(&mut self, serial: ReleasePointer, ended: Option<u64>) {
+        if self.placement() != Some(serial) {
+            return;
         }
+        // A refused initial warp frees the turn without overwriting
+        // the previous successful return's coordinates.
+        if let Some(completed) = self.viewer.take().zip(ended) {
+            self.returned = Some(completed);
+        }
+    }
+
+    /// A queued HID event may still carry the hidden display's point
+    /// after the timer returned the pointer. Never warp again for it.
+    pub fn delayed_input(&mut self, timestamp: u64, at: Point, delta: Point) -> Option<Point> {
+        let (p, end) = self.returned.as_mut()?;
+        if !(p.began..=*end).contains(&timestamp) || !p.display.contains(at) {
+            return None;
+        }
+        p.home.0 += delta.0;
+        p.home.1 += delta.1;
+        Some(p.home)
     }
 
     /// A grant must first return any placement under the same turn.
@@ -230,15 +277,65 @@ mod tests {
     };
 
     #[test]
+    fn deadline_before_tap_still_retargets_the_second_down() {
+        let mut turn = PointerTurn::default();
+        let id = turn.place(SCREEN, HOME, 10).unwrap();
+        turn.released(id, Some(20));
+        let target = (15., 15.);
+        let refused = turn.place(SCREEN, HOME, 21).unwrap();
+        turn.released(refused, None);
+        assert_eq!(turn.delayed_input(9, target, (0., 0.)), None);
+        assert_eq!(turn.delayed_input(12, HOME, (0., 0.)), None);
+        assert_eq!(turn.delayed_input(15, target, (0., 0.)), Some(HOME));
+        assert_eq!(turn.delayed_input(18, target, (2., 1.)), Some((3., 3.)));
+        assert_eq!(turn.delayed_input(20, target, (0., 0.)), Some((3., 3.)));
+        assert_eq!(turn.delayed_input(21, target, (0., 0.)), None);
+        assert_eq!(turn.placement(), None);
+    }
+
+    #[test]
+    fn recovery_has_one_timer_and_keeps_motion_until_success() {
+        let mut turn = PointerTurn::default();
+        let id = turn.place(SCREEN, HOME, 10).unwrap();
+        for _ in 0..3 {
+            assert!(turn.recovery(id, true));
+            for _ in 0..4 {
+                assert!(turn.return_point(id, (1., -1.)).is_some());
+                assert!(!turn.recovery(id, true));
+                assert!(turn.save(HOME).is_none());
+            }
+            assert!(turn.recovery(id, false));
+        }
+        assert_eq!(turn.return_point(id, (0., 0.)), Some((13., -10.)));
+        turn.released(id, Some(20));
+        assert!(!turn.recovery(id, true));
+        assert!(turn.save(HOME).is_some());
+    }
+
+    #[test]
+    fn each_session_pause_must_end_before_placement() {
+        let mut turn = PointerTurn::default();
+        for why in [Pause::Sleep, Pause::SwitchedOut, Pause::Lock] {
+            turn.pause(why, true);
+            assert!(turn.place(SCREEN, HOME, 10).is_none());
+        }
+        for why in [Pause::Lock, Pause::Sleep, Pause::SwitchedOut] {
+            assert!(turn.place(SCREEN, HOME, 10).is_none());
+            turn.pause(why, false);
+        }
+        assert!(turn.place(SCREEN, HOME, 10).is_some());
+    }
+
+    #[test]
     fn grant_preempts_only_after_return_and_stale_releases_cannot_warp() {
         let mut turns = PointerTurn::default();
-        let viewer = turns.place(SCREEN, HOME).unwrap();
+        let viewer = turns.place(SCREEN, HOME, 10).unwrap();
         assert!(!turns.guards((11., 11.)));
         assert!(turns.guards((111., 11.)));
         assert!(turns.save((11., 11.)).is_none());
         let home = turns.return_point(viewer, (0., 0.)).unwrap();
         assert_eq!(home, HOME);
-        turns.released(viewer);
+        turns.released(viewer, Some(20));
         let grant = turns.save(home).unwrap();
         assert_eq!(turns.restore(grant, false), Some(HOME));
         turns.end(grant);
@@ -254,7 +351,7 @@ mod tests {
         let grant = turns.save(HOME).unwrap();
         assert!(turns.guards((11., 11.)));
         assert!(turns.save(HOME).is_none());
-        assert!(turns.place(SCREEN, HOME).is_none());
+        assert!(turns.place(SCREEN, HOME, 10).is_none());
         assert!(turns.start(Session::KeyboardBorrow).is_none());
         turns.arm(grant);
         assert!(!turns.guards((11., 11.)));
@@ -265,17 +362,17 @@ mod tests {
     #[test]
     fn borrow_returns_a_placement_before_taking_the_session() {
         let mut turns = PointerTurn::default();
-        let viewer = turns.place(SCREEN, HOME).unwrap();
+        let viewer = turns.place(SCREEN, HOME, 10).unwrap();
         assert!(turns.start(Session::KeyboardBorrow).is_none());
         assert_eq!(turns.return_point(viewer, (3., -1.)), Some((4., 1.)));
         assert_eq!(turns.return_point(viewer, (0., 0.)), Some((4., 1.)));
-        turns.released(viewer);
+        turns.released(viewer, Some(20));
         turns.start(Session::KeyboardBorrow).unwrap();
-        assert!(turns.place(SCREEN, HOME).is_none());
+        assert!(turns.place(SCREEN, HOME, 10).is_none());
         turns.finish();
-        let next = turns.place(SCREEN, HOME).unwrap();
+        let next = turns.place(SCREEN, HOME, 10).unwrap();
         assert_eq!(turns.return_point(viewer, (1., 1.)), None);
-        turns.released(viewer);
+        turns.released(viewer, Some(20));
         assert_eq!(turns.placement(), Some(next));
     }
 

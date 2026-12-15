@@ -722,7 +722,7 @@ The control socket accepts these methods in debug builds. `crates/model/src/debu
 
 | Method | Arguments and result |
 | --- | --- |
-| `debugReleasePointer` | Debug e2e only. Set `ms` from 0 to 120 for the Viewer chat list measurement. Zero returns immediately after posting. Placement stays off until configured. |
+| `debugReleasePointer` | Debug e2e only. Set `ms` from 0 to 120 for the Viewer chat list measurement. Zero returns immediately after posting. Placement stays off until configured. Each call returns and clears the last 128 private left clicks in `samples`. Each sample gives HID down and up, post, placement and return times in uptime nanoseconds. |
 | `debugTakeover` | `displayId` and `active` begin or end a Takeover. |
 | `debugDoneSignal` | The user's input on `displayId` during a Takeover, as the Viewer reports it to the Done Signal watch (ADR 0027): `signal` `input` notes input `agoMs` ago, and `press` and `release` note a press going down or up then. Returns the signal that stands now in `current`, its `signalId`, and whether a press is `held`. The Viewer leaving or coming back goes through `debugShow` `viewer` and `collapse`. |
 | `debugShow` | `surface` selects an action from the list below. Supply `displayId` where the action needs one. |

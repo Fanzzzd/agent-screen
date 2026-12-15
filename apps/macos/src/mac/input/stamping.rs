@@ -151,13 +151,16 @@ fn send_event(event: &CGEvent, pid: i32, authenticate: bool) {
 /// that changes the URL then kills the page's renderer. AppKit reads an
 /// event with a time at the window location `stamp_routing` sets.
 pub(super) fn stamp_time(event: &CGEvent) {
+    CGEvent::set_timestamp(Some(event), uptime_ns());
+}
+
+pub(crate) fn uptime_ns() -> u64 {
     unsafe extern "C" {
         fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
     }
     // Nanoseconds of uptime, which AppKit reads as the event's time.
     // SAFETY: `CLOCK_UPTIME_RAW` is a valid clock id, and the call takes no pointers; it returns 0 only if the clock id were invalid.
-    let now = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
-    CGEvent::set_timestamp(Some(event), now);
+    unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
 }
 
 /// Construct scroll metadata without posting it or reading any app state.

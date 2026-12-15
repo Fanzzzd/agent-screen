@@ -284,8 +284,8 @@ async fn space_methods(
         }
         "debugReleasePointer" => {
             let ms = cast::ms(required!(p.require_int("ms")).clamp(0, 120));
-            let downs = crate::mac::real_input::set_release_cap(ms);
-            Ok(json!({ "ms": ms, "downsDuringHold": downs }))
+            let samples = crate::mac::real_input::set_release_cap(ms);
+            Ok(json!({ "ms": ms, "samples": samples }))
         }
         "debugViewerInput" => debug_viewer_input(p, cx).await,
         // Test hook: the front app's focused window reads as unknown, as

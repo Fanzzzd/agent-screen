@@ -13,7 +13,9 @@ use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
 use agent_screen_model::viewer_gesture::{GrabProgress, Post, Token, global};
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
+use objc2_core_graphics::{
+    CGEvent, CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -254,6 +256,13 @@ impl Worker {
         }
         if !post_now_if(&down, target.pid, false, || source.allowed()) {
             return false;
+        }
+        if let PointerSource::Press(token) = source {
+            crate::mac::real_input::release_log::posted(
+                token,
+                true,
+                CGEvent::timestamp(Some(&down)),
+            );
         }
         self.posted = Some(PostedDown {
             target,
@@ -503,12 +512,20 @@ impl Worker {
         let retryable = g.press.split();
         let sent = release_button(&mut self.posted, |press| {
             let Some(event) = event else { return false };
-            if let Some(post) = viewer.filter(|p| GESTURE.lock().release_pending(p.token)) {
+            let posted = if let Some(post) = viewer.filter(|p| GESTURE.lock().release_pending(p.token)) {
                 super::stamping::viewer_release(&event, press.target.pid, post);
                 true
             } else {
                 deliver_if(&event, press.target.pid, false, || true)
+            };
+            if let Press::Viewer(token) = press.press {
+                crate::mac::real_input::release_log::posted(
+                    token,
+                    false,
+                    CGEvent::timestamp(Some(&event)),
+                );
             }
+            posted
         });
         if !retryable {
             self.posted = None;

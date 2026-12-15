@@ -56,7 +56,7 @@ final class Row: NSView {
 
   override func mouseDown(with event: NSEvent) {
     pressed = true
-    list?.downs.append(["row": name, "clickCount": event.clickCount, "post": event.timestamp])
+    list?.downs.append(["row": name, "clickCount": event.clickCount, "postNs": UInt64((event.timestamp * 1e9).rounded())])
     list?.save()
   }
 
@@ -68,7 +68,7 @@ final class Row: NSView {
     let real = pointerInside(pointer)
     list?.ups.append([
       "row": name, "eventInside": eventInside, "pointerInside": real, "pointer": pointerTopLeft(pointer),
-      "post": event.timestamp, "delayMs": delay,
+      "postNs": UInt64((event.timestamp * 1e9).rounded()), "delayMs": delay,
     ])
     if real {
       list?.select(name)

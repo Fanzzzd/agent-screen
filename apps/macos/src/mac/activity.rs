@@ -570,27 +570,46 @@ fn display_sleep_pids() -> BTreeSet<i32> {
 /// mode, so a grant the user approved in Ask ends too.
 pub(crate) fn watch_session() {
     use super::native::{Native, send};
+    use agent_screen_model::pointer_turn::Pause;
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
     use std::ptr::NonNull;
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
-    for (name, why) in [
-        (
-            // SAFETY: an AppKit constant that is initialised when the framework loads and never mutated.
-            unsafe { objc2_app_kit::NSWorkspaceWillSleepNotification },
-            "the Mac is going to sleep",
-        ),
-        (
-            // SAFETY: an AppKit constant that is initialised when the framework loads and never mutated.
-            unsafe { objc2_app_kit::NSWorkspaceSessionDidResignActiveNotification },
-            "the session was switched out",
-        ),
-    ] {
-        let block =
-            RcBlock::new(move |_: NonNull<NSNotification>| send(Native::SessionPaused(why)));
-        // SAFETY: the block takes the notification pointer AppKit passes and captures only `why`, a `'static` str; AppKit copies the block.
+    // SAFETY: these AppKit notification names are immutable framework constants.
+    let changes = unsafe {
+        [
+            (
+                objc2_app_kit::NSWorkspaceWillSleepNotification,
+                Pause::Sleep,
+                Some("the Mac is going to sleep"),
+            ),
+            (
+                objc2_app_kit::NSWorkspaceDidWakeNotification,
+                Pause::Sleep,
+                None,
+            ),
+            (
+                objc2_app_kit::NSWorkspaceSessionDidResignActiveNotification,
+                Pause::SwitchedOut,
+                Some("the session was switched out"),
+            ),
+            (
+                objc2_app_kit::NSWorkspaceSessionDidBecomeActiveNotification,
+                Pause::SwitchedOut,
+                None,
+            ),
+        ]
+    };
+    for (name, reason, why) in changes {
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            super::real_input::session_pause(reason, why.is_some());
+            if let Some(why) = why {
+                send(Native::SessionPaused(why));
+            }
+        });
+        // SAFETY: the center copies the notification block, which captures only values with static lifetime.
         let observer = unsafe {
             workspace.addObserverForName_object_queue_usingBlock(
                 Some(name),
@@ -603,20 +622,27 @@ pub(crate) fn watch_session() {
         super::native::keep(observer);
     }
     let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
-    let locked = NSString::from_str("com.apple.screenIsLocked");
-    let block = RcBlock::new(|_: NonNull<NSNotification>| {
-        super::real_input::cancel_release();
-        send(Native::SessionPaused("the screen locked"));
-    });
-    // SAFETY: the block takes the notification pointer the center passes and captures nothing; the center copies the block.
-    let observer = unsafe {
-        distributed.addObserverForName_object_queue_usingBlock(
-            Some(&locked),
-            None,
-            Some(&NSOperationQueue::mainQueue()),
-            &block,
-        )
-    };
-    let observer: Retained<AnyObject> = observer.into();
-    super::native::keep(observer);
+    for (name, locked) in [
+        ("com.apple.screenIsLocked", true),
+        ("com.apple.screenIsUnlocked", false),
+    ] {
+        let name = NSString::from_str(name);
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            super::real_input::session_pause(Pause::Lock, locked);
+            if locked {
+                send(Native::SessionPaused("the screen locked"));
+            }
+        });
+        // SAFETY: the center copies the notification block, which captures only a bool.
+        let observer = unsafe {
+            distributed.addObserverForName_object_queue_usingBlock(
+                Some(&name),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &block,
+            )
+        };
+        let observer: Retained<AnyObject> = observer.into();
+        super::native::keep(observer);
+    }
 }

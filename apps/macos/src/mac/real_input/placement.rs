@@ -3,10 +3,11 @@
 use super::turn::{TURN, warp};
 use crate::mac::{
     activity, cg,
+    input::uptime_ns,
     viewer_input::{GESTURE, private_press},
 };
 use agent_screen_model::{
-    pointer_turn::{PointerTurn, ReleasePointer},
+    pointer_turn::{Pause, PointerTurn, ReleasePointer},
     viewer_gesture::{PointerInput, Post, Token, global},
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
@@ -22,16 +23,15 @@ type Point = (f64, f64);
 // Until measured, placement only runs in an explicitly configured e2e instance.
 // Zero is a real sample: return immediately after posting.
 static CAP: AtomicU64 = AtomicU64::new(u64::MAX);
-static DOWNS_DURING_HOLD: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn set_release_cap(ms: u64) -> u64 {
+pub(crate) fn set_release_cap(ms: u64) -> serde_json::Value {
     CAP.store(ms, Ordering::Relaxed);
-    DOWNS_DURING_HOLD.swap(0, Ordering::Relaxed)
+    super::release_log::take()
 }
 
 pub(crate) fn post_release(post: Post, point: CGPoint, send: impl FnOnce()) {
     let cap = CAP.load(Ordering::Relaxed);
-    if cap == u64::MAX || !private_press() || activity::locked_now() {
+    if cap == u64::MAX || !private_press() || activity::session_pause().is_some() {
         return send();
     }
     let Some(home) = cursor::show(post.token) else {
@@ -45,17 +45,20 @@ pub(crate) fn post_release(post: Post, point: CGPoint, send: impl FnOnce()) {
         && global(post.at, bounds) == Some(at)
         && bounds.contains(at)
         && super::cursor_location() == Some(home)
-        && let Some(serial) = turn.place(bounds, home)
     {
-        gesture.interrupt_release();
-        if warp(at) {
-            send();
-            if cap == 0 || !schedule(serial, cap) {
-                restore(&mut turn, serial, (0., 0.));
+        let began = uptime_ns();
+        if let Some(serial) = turn.place(bounds, home, began) {
+            gesture.interrupt_release();
+            if warp(at) {
+                send();
+                super::release_log::placed(post.token, serial, began);
+                if cap == 0 || !schedule(serial, cap, false) {
+                    restore(&mut turn, serial, (0., 0.));
+                }
+                return;
             }
-            return;
+            turn.released(serial, None);
         }
-        turn.released(serial);
     }
     drop(turn);
     drop(gesture);
@@ -63,31 +66,46 @@ pub(crate) fn post_release(post: Post, point: CGPoint, send: impl FnOnce()) {
     send();
 }
 
-fn schedule(serial: ReleasePointer, ms: u64) -> bool {
+fn schedule(serial: ReleasePointer, ms: u64, retry: bool) -> bool {
     let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::High,
     ));
     let when = DispatchTime::try_from(Duration::from_millis(ms)).unwrap_or(DispatchTime::NOW);
     queue
         .after(when, move || {
-            restore(&mut TURN.lock(), serial, (0., 0.));
+            let mut turn = TURN.lock();
+            if !retry || turn.recovery(serial, false) {
+                restore(&mut turn, serial, (0., 0.));
+            }
         })
         .is_ok()
 }
 
 fn restore(turn: &mut PointerTurn, serial: ReleasePointer, delta: Point) -> Option<Point> {
     let home = turn.return_point(serial, delta)?;
+    if !turn.recovery(serial, true) {
+        return Some(home);
+    }
     if warp(home) {
-        turn.released(serial);
+        let end = uptime_ns();
+        turn.released(serial, Some(end));
+        super::release_log::returned(serial, end);
         cursor::hide();
-    } else if !schedule(serial, 16) {
+    } else if !schedule(serial, 16, true) {
+        turn.recovery(serial, false);
         tracing::error!("viewer: could not schedule pointer recovery");
     }
     Some(home)
 }
 
 pub(crate) fn cancel_release() {
-    interrupt_viewer(PointerInput::Cancel);
+    GESTURE.lock().interrupt_release();
+    preempt(&mut TURN.lock());
+}
+
+pub(crate) fn session_pause(reason: Pause, paused: bool) {
+    TURN.lock().pause(reason, paused);
+    cancel_release();
 }
 
 pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
@@ -95,7 +113,7 @@ pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
 }
 
 /// Invalidate even a queued up before the tap tests the next press.
-pub(crate) fn interrupt_viewer(input: PointerInput) -> Option<Point> {
+pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: u64, at: Point) -> Option<Point> {
     let delta = input.return_delta()?;
     if CAP.load(Ordering::Relaxed) == u64::MAX {
         return None;
@@ -103,9 +121,9 @@ pub(crate) fn interrupt_viewer(input: PointerInput) -> Option<Point> {
     let mut gesture = GESTURE.lock();
     gesture.interrupt_release();
     let mut turn = TURN.lock();
-    let serial = turn.placement()?;
-    if matches!(input, PointerInput::Down) {
-        DOWNS_DURING_HOLD.fetch_add(1, Ordering::Relaxed);
+    if let Some(home) = turn.delayed_input(timestamp, at, delta) {
+        return Some(home);
     }
+    let serial = turn.placement()?;
     restore(&mut turn, serial, delta)
 }

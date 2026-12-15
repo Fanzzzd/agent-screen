@@ -34,6 +34,7 @@ pub(crate) use routing::{
 mod tests;
 
 use self::stamping::stamp_time;
+pub(crate) use self::stamping::uptime_ns;
 use crate::keychord::{KeyChord, Modifiers};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::shared_app::{ClickEnd, click_end};

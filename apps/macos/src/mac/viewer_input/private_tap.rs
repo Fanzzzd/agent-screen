@@ -277,6 +277,9 @@ unsafe extern "C-unwind" fn private_press_seen(
         return event.as_ptr();
     };
     let timestamp = CGEvent::timestamp(Some(cg));
+    if matches!(kind, CGEventType::LeftMouseDown | CGEventType::LeftMouseUp) {
+        crate::mac::real_input::release_log::hid(admission.token, press.down, timestamp);
+    }
     // Inform `real_input` right here with the button number and HID timestamp
     // before swallowing, so stale drops never hide a release and older passed
     // events on the passive observer thread never clobber newer presses.
@@ -319,7 +322,12 @@ fn restore_before_input(
         T::ScrollWheel => PointerInput::Scroll,
         _ => PointerInput::Other,
     };
-    if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(input) {
+    let at = CGEvent::location(Some(event));
+    if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(
+        input,
+        CGEvent::timestamp(Some(event)),
+        (at.x, at.y),
+    ) {
         CGEvent::set_location(Some(event), objc2_core_foundation::CGPoint::new(x, y));
     }
 }

@@ -39,6 +39,61 @@ fn main() -> ExitCode {
     })
 }
 
+// Join by the worker's stamp, never by list index: a missing AppKit
+// delivery must not shift every following double or triple click.
+fn delivered<'a>(events: &'a Value, stamp: &Value) -> Option<&'a Value> {
+    let ns = stamp.as_u64()?;
+    events.as_array()?.iter().find(|event| {
+        event["postNs"]
+            .as_u64()
+            .is_some_and(|at| at.abs_diff(ns) < 1000)
+    })
+}
+
+fn report_hand(log: &Value, samples: &[Value]) {
+    for (i, sample) in samples.iter().enumerate() {
+        let down = delivered(&log["downs"], &sample["postedDown"]);
+        let up = delivered(&log["ups"], &sample["postedUp"]);
+        let count = down.map_or(Value::Null, |d| d["clickCount"].clone());
+        let previous = i.checked_sub(1).map(|j| &samples[j]);
+        let gap = previous
+            .and_then(|p| gap_before(p, sample["down"].as_u64()?))
+            .unwrap_or_default();
+        let up = up.unwrap_or(&Value::Null);
+        e2e_println!("clickCount={count} previous={gap} timestampsNs={sample} up={up}");
+    }
+    e2e_println!("AppKit downs {} ups {}", log["downs"], log["ups"]);
+}
+
+fn gap_before(previous: &Value, down: u64) -> Option<Value> {
+    let since = |ns: u64| (i128::from(down) - i128::from(ns)) / 1000;
+    let during = previous["placed"]
+        .as_u64()
+        .zip(previous["returned"].as_u64())
+        .map(|(start, end)| (start..=end).contains(&down));
+    Some(json!({"hidUpToDownUs":since(previous["up"].as_u64()?),
+        "postToDownUs":previous["postedUp"].as_u64().map(since),"duringPlacement":during}))
+}
+
+#[test]
+fn physical_gap_survives_late_delivery_and_a_missing_appkit_down() {
+    let prev = json!({"up":10_000,"postedUp":30_000,"placed":29_000,"returned":42_000});
+    assert_eq!(
+        gap_before(&prev, 20_000),
+        Some(json!({"hidUpToDownUs":10,"postToDownUs":-10,"duringPlacement":false}))
+    );
+    assert_eq!(
+        gap_before(&prev, 40_000),
+        Some(json!({"hidUpToDownUs":30,"postToDownUs":10,"duringPlacement":true}))
+    );
+    let downs = json!([{"postNs":40_001,"clickCount":2}]);
+    assert!(delivered(&downs, &json!(20_000)).is_none());
+    assert_eq!(
+        delivered(&downs, &json!(40_000)).map(|v| &v["clickCount"]),
+        Some(&json!(2))
+    );
+}
+
 struct List {
     control: Control,
     id: u64,
@@ -86,11 +141,9 @@ impl List {
             sleep_ms(20_000);
             let log = self.read()?;
             let stats = self.control.call("debugReleasePointer", json!({"ms":ms}))?;
-            e2e_println!(
-                "downs {}\nups {}\nreturns on down {}",
-                log["downs"],
-                log["ups"],
-                stats["downsDuringHold"]
+            report_hand(
+                &log,
+                stats["samples"].as_array().context("missing HID samples")?,
             );
             return Ok(());
         }
