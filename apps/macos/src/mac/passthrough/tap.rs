@@ -2,7 +2,7 @@
 //! Keys pass untouched; the Takeover's watch hears of them (`heard`).
 
 use super::effects::{Applied, apply, end_locked, note_leave, point_json};
-use super::heard::{activity, heard, key};
+use super::heard::{activity, heard, note_key};
 use super::os::{OWN_TAG, Os};
 use super::{Seen, Shared, WAKE, locked, shared};
 use crate::model::Rect;
@@ -101,6 +101,10 @@ pub(super) fn install() {
     }
 }
 
+pub(super) fn disabled(os: &mut impl Os, s: &mut Shared) {
+    end_locked(os, s, Leave::TapDisabled);
+}
+
 unsafe extern "C-unwind" fn seen(
     _proxy: CGEventTapProxy,
     kind: CGEventType,
@@ -112,6 +116,7 @@ unsafe extern "C-unwind" fn seen(
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
         log::warn!("passthrough: tap disabled ({kind:?}); enabling it again");
+        locked(|s, os| disabled(os, s));
         if let Some(tap) = TAP.get() {
             CGEvent::tap_enable(&tap.0, true);
         }
@@ -129,19 +134,28 @@ unsafe extern "C-unwind" fn seen(
         CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
     ) {
         // Only a report: no turn, so typing never waits on a loan's start.
-        let front = crate::mac::input::front();
-        if let Some((display, held)) = key(&mut shared(), front, tapped) {
-            super::os::report(display, held);
-        }
+        note_key(tapped);
         return event.as_ptr();
     }
     // Only this thread enters: Off now stays Off until it does, so a move
     // far from the picture takes no turn.
-    let was_on = shared().state.is_on();
-    let on = was_on
-        && locked(|s, os| {
+    let (state, picture) = {
+        let s = shared();
+        (s.state, s.picture)
+    };
+    if let State::On { drawn, .. } = state {
+        // Read outside both locks, even when the main thread hasn't
+        // published a move yet. Never send a stale hidden cursor point.
+        let frame = picture
+            .filter(|_| is_entry_input(kind))
+            .map(|p| (p, crate::mac::cg::window_bounds(p.window)));
+        locked(|s, os| {
+            if let Some((old, bounds)) = frame {
+                super::publish::refresh_bounds(os, s, old, bounds, false);
+            }
             if !s.state.is_on() {
-                return false;
+                os.set_location(cg, drawn);
+                return;
             }
             match s.geometry() {
                 Some(g) => {
@@ -150,9 +164,7 @@ unsafe extern "C-unwind" fn seen(
                 }
                 None => end_locked(os, s, Leave::ViewerCollapsed),
             }
-            true
         });
-    if on {
         return event.as_ptr();
     }
     match off_event(kind, cg, tapped) {
@@ -161,13 +173,21 @@ unsafe extern "C-unwind" fn seen(
     }
 }
 
+fn is_entry_input(kind: CGEventType) -> bool {
+    use CGEventType as T;
+    matches!(
+        kind,
+        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown | T::ScrollWheel
+    )
+}
+
 /// Read the Viewer window's bounds again while Off, for a press or scroll
 /// at once and for a move at most every `FRAME_EVERY`: the picture the
 /// main thread published at its last paint is stale once the Viewer moved
 /// without repainting, and a press on the real picture then went by.
 /// Outside the lock: the window list call asks WindowServer.
 fn refresh_frame(entry: bool) {
-    let window = {
+    let old = {
         let s = shared();
         if s.state.is_on() {
             return;
@@ -178,16 +198,13 @@ fn refresh_frame(entry: bool) {
         if !entry && s.frame_read.is_some_and(|t| t.elapsed() < FRAME_EVERY) {
             return;
         }
-        picture.window
+        picture
     };
-    let bounds = crate::mac::cg::window_bounds(window);
-    let mut s = shared();
-    s.frame_read = Some(Instant::now());
-    if let (Some(bounds), Some(picture)) = (bounds, s.picture.as_mut())
-        && picture.window == window
-    {
-        picture.frame = bounds;
-    }
+    let bounds = crate::mac::cg::window_bounds(old.window);
+    locked(|s, os| {
+        s.frame_read = Some(Instant::now());
+        super::publish::refresh_bounds(os, s, old, bounds, false);
+    });
 }
 
 /// What keeps a press or move on the picture from entering: a window over
@@ -351,9 +368,10 @@ pub(super) fn try_enter(
         locked: e.locked,
     };
     let c = s.conditions(seen)?;
+    let mut next = s.state;
     let decided = match e.input {
-        None => s.state.enter(e.at, &g, &c),
-        Some(input) => s.state.input(input, e.at, &g, &c),
+        None => next.enter(e.at, &g, &c),
+        Some(input) => next.input(input, e.at, &g, &c),
     };
     let effects = match decided {
         Ok(effects) => effects,
@@ -362,8 +380,19 @@ pub(super) fn try_enter(
             return None;
         }
     };
+    let copy = if e.input.is_some() {
+        let Some(copy) = os.copy_event(cg) else {
+            declined(s, e.input, e.at, "could not copy the entering event");
+            return None;
+        };
+        Some(copy)
+    } else {
+        None
+    };
+    s.state = next;
     s.reporter.leave();
-    if apply(os, s, &effects, Some(cg), tapped, true) == Applied::EntryFailed {
+    let event = copy.as_deref().unwrap_or(cg);
+    if apply(os, s, &effects, Some(event), tapped, true) == Applied::EntryFailed {
         declined(s, e.input, e.at, "macOS refused the cursor transition");
         return None;
     }
@@ -415,6 +444,10 @@ pub(super) fn on_event(
     let State::On { drawn, display } = s.state else {
         return Vec::new();
     };
+    if is_entry_input(kind) && !rules::on_picture(drawn, g.picture) {
+        end_locked(os, s, Leave::ViewerCollapsed);
+        return vec![Effect::SetEventLocation(drawn)];
+    }
     if let Some(activity) = activity(kind, cg) {
         if matches!(activity, agent_screen_model::passthrough::Activity::Down(_)) {
             s.display_point = Some(rules::map(drawn, g));

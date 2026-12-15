@@ -5,7 +5,7 @@ use super::layer;
 use crate::mac::real_input::{Associated, PointerTurn};
 use crate::model::DisplayId;
 use agent_screen_model::passthrough::Point;
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventTapLocation, CGEventType, CGMouseButton};
 use std::time::Instant;
 
@@ -38,7 +38,11 @@ pub(super) trait Os {
     /// Tell Core the user took `display` over, on the main thread.
     fn start_takeover(&mut self, display: DisplayId);
     fn set_location(&mut self, event: &CGEvent, p: Point);
-    /// Post a copy of the tapped press or scroll at `p`.
+    /// Allocate before entry so a failed copy leaves the original untouched.
+    fn copy_event(&self, event: &CGEvent) -> Option<CFRetained<CGEvent>> {
+        CGEvent::new_copy(Some(event))
+    }
+    /// Post the prepared press or scroll at `p`.
     fn deliver(&mut self, event: &CGEvent, p: Point);
     /// Post a mouse move at `p`, marked `MOVE_TAG`.
     fn post_move(&mut self, p: Point);
@@ -100,13 +104,10 @@ impl Os for Real<'_> {
         CGEvent::set_location(Some(event), CGPoint::new(p.x, p.y));
     }
 
-    fn deliver(&mut self, event: &CGEvent, p: Point) {
-        let Some(copy) = CGEvent::new_copy(Some(event)) else {
-            return;
-        };
-        CGEvent::set_location(Some(&copy), CGPoint::new(p.x, p.y));
-        CGEvent::set_integer_value_field(Some(&copy), CGEventField::EventSourceUserData, OWN_TAG);
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&copy));
+    fn deliver(&mut self, copy: &CGEvent, p: Point) {
+        CGEvent::set_location(Some(copy), CGPoint::new(p.x, p.y));
+        CGEvent::set_integer_value_field(Some(copy), CGEventField::EventSourceUserData, OWN_TAG);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(copy));
     }
 
     fn post_move(&mut self, p: Point) {

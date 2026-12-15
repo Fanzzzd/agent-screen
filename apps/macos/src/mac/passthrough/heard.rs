@@ -6,8 +6,9 @@
 use super::os::Os;
 use super::{Activated, Press, STILL_THERE, Shared, WAKE, enabled, shared};
 use crate::model::DisplayId;
-use agent_screen_model::passthrough::{Activity, Point, State};
+use agent_screen_model::passthrough::{Activity, Holder, Point, State};
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
+use std::sync::{OnceLock, mpsc};
 use std::time::Instant;
 
 /// The activity a tapped event is, None for one the watch ignores.
@@ -57,18 +58,77 @@ pub(super) fn heard(os: &mut impl Os, s: &mut Shared, activity: Activity, now: I
     }
 }
 
-/// A key of the user's, which Passthrough lets through: on while the
-/// pointer is on a display, else to the display whose app the user's last
-/// press reached, while that app is still in front and takes the keys.
-/// The Viewer forwards none of them, so the watch hears them here.
-pub(super) fn key(s: &mut Shared, front: Option<i32>, now: Instant) -> Option<(DisplayId, bool)> {
-    let display = s.state.display().or_else(|| typing_to(s, front))?;
-    Some((display, s.reporter.note(Activity::Key, now)?))
+/// AX can take 100 ms. Keep it off the tap and the pointer recovery
+/// thread. Coalesce bursts, passing only the front PID and time.
+static KEYS: OnceLock<mpsc::SyncSender<(i32, Instant)>> = OnceLock::new();
+
+pub(super) fn install_keys() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("passthrough-keys".into())
+        .spawn(move || {
+            while let Ok((pid, at)) = rx.recv() {
+                resolve_press();
+                let focused = crate::mac::ax::focused_window_id(pid)
+                    .and_then(crate::mac::cg::window_bounds)
+                    .map(|frame| frame.mid());
+                let mut s = shared();
+                if let Some((display, held)) = key(&mut s, Some(pid), focused, at) {
+                    super::os::report(display, held);
+                }
+            }
+        });
+    match worker {
+        Ok(_) => {
+            KEYS.set(tx).ok();
+        }
+        Err(error) => log::warn!("passthrough: no keyboard focus worker: {error}"),
+    }
 }
 
-fn typing_to(s: &Shared, front: Option<i32>) -> Option<DisplayId> {
-    let a = s.activated?;
-    (front == Some(a.pid) && s.displays.contains_key(&a.display)).then_some(a.display)
+pub(super) fn note_key(at: Instant) {
+    let Some(pid) = crate::mac::input::front() else {
+        return;
+    };
+    if pid == crate::num::own_pid() {
+        return;
+    }
+    let mut s = shared();
+    if !s.displays.values().any(|h| *h == Holder::Takeover) && s.entered != Some(Holder::Live) {
+        return;
+    }
+    if let Some(tx) = KEYS.get() {
+        tx.try_send((pid, at)).ok();
+    } else if let Some((display, held)) = key(&mut s, Some(pid), None, at) {
+        super::os::report(display, held);
+    }
+}
+
+/// A focused window wins even when the same process owns windows on
+/// several displays. Only fall back to its last click if AX has no frame.
+pub(super) fn key(
+    s: &mut Shared,
+    front: Option<i32>,
+    focused: Option<(f64, f64)>,
+    now: Instant,
+) -> Option<(DisplayId, bool)> {
+    let pid = front?;
+    let display = if let Some(mid) = focused {
+        s.displays
+            .keys()
+            .copied()
+            .find(|&id| (s.bounds)(id).contains(mid))?
+    } else {
+        let a = s.activated?;
+        (pid == a.pid && s.displays.contains_key(&a.display)).then_some(a.display)?
+    };
+    // A different picture's motion and buttons never affect the keyboard.
+    let held = if s.state.display() == Some(display) {
+        s.reporter.note(Activity::Key, now)?
+    } else {
+        false
+    };
+    Some((display, held))
 }
 
 /// The topmost window's app at `point` on the display, Agent Screen's own

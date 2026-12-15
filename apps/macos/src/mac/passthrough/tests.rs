@@ -34,13 +34,18 @@ fn shared_with(holder: Holder) -> Shared {
     s
 }
 
+enum EntryFailure {
+    Detach,
+    Copy,
+}
+
 #[derive(Default)]
 struct Fake {
     log: Vec<String>,
-    /// How many of the next warps, detaches and attaches macOS refuses.
+    /// How many of the next warps and attaches macOS refuses.
     refuse_warps: u32,
-    refuse_detach: bool,
     refuse_attach: u32,
+    refuse: Option<EntryFailure>,
     loan: bool,
     borrowing: bool,
     reports: Vec<(DisplayId, bool)>,
@@ -61,7 +66,7 @@ impl Os for Fake {
     fn associate(&mut self, connected: bool) -> Associated {
         self.log
             .push(if connected { "attach" } else { "detach" }.into());
-        if !connected && self.refuse_detach {
+        if !connected && matches!(self.refuse, Some(EntryFailure::Detach)) {
             return Associated::Failed;
         }
         if connected && self.refuse_attach > 0 {
@@ -91,6 +96,12 @@ impl Os for Fake {
     }
     fn set_location(&mut self, _: &CGEvent, p: Point) {
         self.log.push(format!("location {},{}", p.x, p.y));
+    }
+    fn copy_event(&self, event: &CGEvent) -> Option<CFRetained<CGEvent>> {
+        if matches!(self.refuse, Some(EntryFailure::Copy)) {
+            return None;
+        }
+        CGEvent::new_copy(Some(event))
     }
     fn deliver(&mut self, _: &CGEvent, p: Point) {
         self.log.push(format!("deliver {},{}", p.x, p.y));
@@ -192,7 +203,7 @@ fn a_failed_live_press_warp_falls_back_without_taking_over() {
 fn an_entry_whose_detach_is_refused_never_warps_or_delivers() {
     let mut s = shared_with(Holder::Live);
     let mut os = Fake {
-        refuse_detach: true,
+        refuse: Some(EntryFailure::Detach),
         ..Fake::default()
     };
     let at = Point::new(300.0, 400.0);
@@ -503,21 +514,212 @@ fn keys_reach_the_watch_of_the_display_the_user_typed_into() {
         display: D,
         pid: 42,
     });
-    os.reports.extend(key(&mut s, Some(42), t));
+    os.reports.extend(key(&mut s, Some(42), None, t));
     assert_eq!(os.reports, vec![(D, false)]);
     // Another app in front takes the keys: nothing to hear.
     os.reports
-        .extend(key(&mut s, Some(43), t + Duration::from_millis(200)));
+        .extend(key(&mut s, Some(43), None, t + Duration::from_millis(200)));
     assert_eq!(os.reports.len(), 1);
-    // On, every key counts for the display the pointer is on, throttled.
+    // Hover gives no keyboard focus. Only the focused app's keys count.
     hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("entered");
     os.reports.clear();
+    assert_eq!(
+        key(&mut s, None, None, t + Duration::from_millis(300)),
+        None
+    );
     os.reports
-        .extend(key(&mut s, None, t + Duration::from_millis(400)));
+        .extend(key(&mut s, Some(42), None, t + Duration::from_millis(400)));
     os.reports
-        .extend(key(&mut s, None, t + Duration::from_millis(420)));
+        .extend(key(&mut s, Some(42), None, t + Duration::from_millis(420)));
     os.reports
-        .extend(key(&mut s, None, t + Duration::from_millis(520)));
+        .extend(key(&mut s, Some(42), None, t + Duration::from_millis(520)));
     assert_eq!(os.reports, vec![(D, false), (D, false)]);
     assert!(matches!(s.state, State::On { .. }));
+}
+
+#[test]
+fn disabling_the_tap_during_a_drag_forgets_a_missed_release() {
+    use agent_screen_model::takeover_end::{IDLE_DONE, Watch};
+    let mut s = shared_with(Holder::Takeover);
+    let mut os = Fake::default();
+    let at = Point::new(300.0, 400.0);
+    hover_in(&mut os, &mut s, at).expect("entered");
+    let t = Instant::now();
+    heard(&mut os, &mut s, Activity::Down(0), t);
+    assert!(s.reporter.held());
+    super::tap::disabled(&mut os, &mut s);
+    assert!(!s.state.is_on() && !s.reporter.held());
+    assert_eq!(os.reports.last(), Some(&(D, false)));
+    let mut watch = Watch::default();
+    for (_, held) in os.reports.iter().copied() {
+        watch.press(t, held);
+    }
+    assert!(watch.current(t + IDLE_DONE).is_some());
+    // No Up arrives. The next ordinary motion can cross the edge.
+    hover_in(&mut os, &mut s, at).expect("re-entered");
+    let event = mouse(CGEventType::MouseMoved, (50.0, 400.0));
+    CGEvent::set_double_value_field(Some(&event), CGEventField::MouseEventDeltaX, -250.0);
+    let g = s.geometry().expect("picture");
+    on_event(&mut os, &mut s, CGEventType::MouseMoved, &event, &g, t);
+    assert!(!s.state.is_on());
+}
+
+#[test]
+fn typing_into_a_while_hovering_review_b_withdraws_the_idle_signal_on_a() {
+    use agent_screen_model::takeover_end::{IDLE_DONE, Watch};
+    let mut s = shared_with(Holder::Takeover);
+    let mut os = Fake::default();
+    let t = Instant::now();
+    s.activated = Some(Activated {
+        at: t,
+        display: D,
+        pid: 42,
+    });
+    let mut a = Watch::default();
+    a.press(t, false);
+    let quiet = t + IDLE_DONE;
+    assert!(a.current(quiet).is_some());
+    let other = D + 1;
+    s.bounds = |id| {
+        if id == D {
+            bounds(id)
+        } else {
+            Rect::new(5000.0, 0.0, 1600.0, 1000.0)
+        }
+    };
+    s.displays.insert(other, Holder::Review);
+    s.picture.as_mut().expect("picture").display = other;
+    hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("hover B");
+    assert_eq!(s.state.display(), Some(other));
+    for i in 0..25 {
+        let now = quiet + Duration::from_secs(i);
+        heard(&mut os, &mut s, Activity::Motion, now);
+        let (display, held) =
+            key(&mut s, Some(42), Some((3300.0, 400.0)), now).expect("A hears its key");
+        assert_eq!((display, held), (D, false));
+        a.press(now, held);
+        assert!(a.current(now).is_none());
+    }
+    assert!(os.reports.iter().all(|(d, _)| *d == other));
+    // The same process can have a different window on the user's screen.
+    assert_eq!(key(&mut s, Some(42), Some((200.0, 100.0)), quiet), None);
+    // The focused window also wins when the last click was on B.
+    s.activated.as_mut().expect("last click").display = other;
+    assert_eq!(
+        key(&mut s, Some(42), Some((3300.0, 400.0)), quiet),
+        Some((D, false))
+    );
+}
+
+#[test]
+fn moving_or_shrinking_the_picture_away_ends_hover_at_the_drawn_point() {
+    for shrink in [true, false] {
+        let mut s = shared_with(Holder::Manual);
+        let mut os = Fake::default();
+        hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("entered");
+        let mut p = s.picture.expect("picture");
+        if shrink {
+            p.content[2] = 100.0;
+        } else {
+            p.frame.x += 300.0;
+        }
+        super::publish::replace_picture(&mut os, &mut s, Some(p), false);
+        assert!(!s.state.is_on());
+        assert!(has(&os, "warp 300,400"));
+    }
+}
+
+#[test]
+fn watch_detects_a_move_or_resize_before_the_next_paint() {
+    for shrink in [true, false] {
+        let mut s = shared_with(Holder::Review);
+        let mut os = Fake::default();
+        hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("entered");
+        let p = s.picture.expect("picture");
+        let mut frame = p.frame;
+        if shrink {
+            frame.width = 100.0;
+        } else {
+            frame.y += 300.0;
+        }
+        tick(&mut os, &mut s, Seen::default(), Some((p, Some(frame))));
+        assert!(!s.state.is_on());
+        assert!(has(&os, "warp 300,400"));
+    }
+}
+
+#[test]
+fn a_press_or_scroll_outside_the_new_picture_never_hits_the_display_edge() {
+    use agent_screen_model::passthrough::Effect;
+    for kind in [CGEventType::LeftMouseDown, CGEventType::ScrollWheel] {
+        let mut s = shared_with(Holder::Takeover);
+        let mut os = Fake::default();
+        let at = Point::new(300.0, 400.0);
+        hover_in(&mut os, &mut s, at).expect("entered");
+        let mut g = s.geometry().expect("picture");
+        g.picture.width = 100.0;
+        let event = mouse(CGEventType::LeftMouseDown, (3400.0, 360.0));
+        let effects = on_event(&mut os, &mut s, kind, &event, &g, Instant::now());
+        assert_eq!(effects, [Effect::SetEventLocation(at)]);
+        assert!(!s.state.is_on() && s.pressed.is_none());
+        assert!(os.delivered_stopped.is_empty());
+    }
+}
+
+#[test]
+fn hand_back_blocks_hover_and_press_until_core_publishes() {
+    let mut s = shared_with(Holder::Takeover);
+    let mut os = Fake::default();
+    let at = Point::new(300.0, 400.0);
+    hover_in(&mut os, &mut s, at).expect("entered");
+    super::publish::hand_back(&mut os, &mut s, D);
+    assert_eq!(s.holder(), Holder::Blocked);
+    os.log.clear();
+    assert_eq!(hover_in(&mut os, &mut s, at), None);
+    let event = mouse(CGEventType::LeftMouseDown, (at.x, at.y));
+    assert_eq!(
+        try_enter(
+            &mut os,
+            &mut s,
+            &entry(Some(Input::Press), at),
+            CGEventType::LeftMouseDown,
+            &event,
+            Instant::now()
+        ),
+        None
+    );
+    assert!(!s.state.is_on() && os.log.is_empty());
+    s.displays.insert(D, Holder::Live);
+    assert_eq!(hover_in(&mut os, &mut s, at), None);
+}
+
+#[test]
+fn a_failed_copy_leaves_press_and_scroll_for_the_synthetic_viewer() {
+    for (input, kind) in [
+        (Input::Press, CGEventType::LeftMouseDown),
+        (Input::Scroll, CGEventType::ScrollWheel),
+    ] {
+        let mut s = shared_with(Holder::Live);
+        let mut os = Fake {
+            refuse: Some(EntryFailure::Copy),
+            ..Fake::default()
+        };
+        let at = Point::new(300.0, 400.0);
+        let event = mouse(CGEventType::LeftMouseDown, (at.x, at.y));
+        assert_eq!(
+            try_enter(
+                &mut os,
+                &mut s,
+                &entry(Some(input), at),
+                kind,
+                &event,
+                Instant::now()
+            ),
+            None
+        );
+        assert!(!s.state.is_on() && !s.needs_recovery());
+        assert_eq!(s.stats.enters, 0);
+        assert!(os.log.is_empty() && os.main_queue.is_empty() && os.reports.is_empty());
+        assert!(os.delivered_stopped.is_empty());
+    }
 }

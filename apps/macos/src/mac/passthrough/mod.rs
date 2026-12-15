@@ -81,7 +81,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Where the Viewer shows a display, as the main thread last saw it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Picture {
     window: u32,
     /// The Viewer window's bounds in global top-left points.
@@ -315,6 +315,7 @@ pub(crate) fn install() {
     // A warp holds back local mouse events for 0.25 s by default.
     #[expect(deprecated, reason = "the only call that sets the warp's suppression")]
     let _ = objc2_core_graphics::CGSetLocalEventsSuppressionInterval(0.0);
+    heard::install_keys();
     tap::install();
     match ahead_of_private_press() {
         Some(true) => {}

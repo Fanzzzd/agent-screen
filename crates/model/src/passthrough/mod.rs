@@ -155,6 +155,8 @@ pub enum Leave {
     InputGrant,
     KeyboardBorrow,
     ScreenLocked,
+    /// Button releases may have passed unseen while the HID tap was off.
+    TapDisabled,
     /// macOS refused the entry's association or warp: the entry is undone
     /// and the event goes on as if Passthrough had never come on.
     EntryFailed,

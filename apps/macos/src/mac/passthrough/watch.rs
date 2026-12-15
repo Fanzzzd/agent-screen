@@ -6,7 +6,7 @@
 use super::effects::{end_locked, recover};
 use super::heard::resolve_press;
 use super::os::Os;
-use super::{Seen, Shared, WAKE, shared};
+use super::{Picture, Seen, Shared, WAKE, shared};
 use crate::model::Rect;
 use agent_screen_model::passthrough::Leave;
 use std::time::Duration;
@@ -16,16 +16,16 @@ const WATCH_EVERY: Duration = Duration::from_millis(50);
 
 pub(super) fn run() {
     loop {
-        let window = {
+        let picture = {
             let mut s = shared();
             while !s.state.is_on() && !s.needs_recovery() && s.pressed.is_none() {
                 WAKE.wait(&mut s);
             }
-            s.picture.map(|p| p.window)
+            s.picture
         };
         std::thread::sleep(WATCH_EVERY);
         resolve_press();
-        let bounds = window.and_then(crate::mac::cg::window_bounds);
+        let bounds = picture.map(|p| (p, crate::mac::cg::window_bounds(p.window)));
         let held = crate::mac::real_input::user_button_down();
         let borrow = crate::mac::ime::borrowing();
         let locked = crate::mac::cg::screen_locked();
@@ -42,7 +42,12 @@ pub(super) fn run() {
 }
 
 /// One look, with the turn held and the lock taken.
-pub(super) fn tick(os: &mut impl Os, s: &mut Shared, seen: Seen, bounds: Option<Rect>) {
+pub(super) fn tick(
+    os: &mut impl Os,
+    s: &mut Shared,
+    seen: Seen,
+    bounds: Option<(Picture, Option<Rect>)>,
+) {
     if !s.state.is_on() {
         recover(os, s);
         return;
@@ -60,16 +65,7 @@ pub(super) fn tick(os: &mut impl Os, s: &mut Shared, seen: Seen, bounds: Option<
         end_locked(os, s, why);
         return;
     }
-    if let (Some(bounds), Some(picture)) = (bounds, s.picture.as_mut()) {
-        let moved = (bounds.x, bounds.y) != (picture.frame.x, picture.frame.y);
-        picture.frame = Rect::new(
-            bounds.x,
-            bounds.y,
-            picture.frame.width,
-            picture.frame.height,
-        );
-        if moved && seen.held {
-            end_locked(os, s, Leave::ViewerCollapsed);
-        }
+    if let Some((picture, bounds)) = bounds {
+        super::publish::refresh_bounds(os, s, picture, bounds, seen.held);
     }
 }

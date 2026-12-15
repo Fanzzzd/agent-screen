@@ -4,7 +4,7 @@
 use super::effects::end_locked;
 use super::{Picture, enabled, locked, shared};
 use crate::model::{DisplayId, Rect};
-use agent_screen_model::passthrough::{Holder, Leave};
+use agent_screen_model::passthrough::{Holder, Leave, State, on_picture};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -60,25 +60,25 @@ pub(crate) fn publish_picture(
 
 /// The Viewer's picture is now `picture`: a change that rules Passthrough
 /// out ends it, by the picture the pointer was on.
-fn replace_picture(
+pub(super) fn replace_picture(
     os: &mut impl super::os::Os,
     s: &mut super::Shared,
     picture: Option<Picture>,
     held: bool,
 ) {
-    if s.state.is_on() {
-        let on = s.state.display();
+    if let State::On { display, drawn } = s.state {
         let moved = s.picture.zip(picture).is_some_and(|(a, b)| {
             let (a, b) = (a.rect(), b.rect());
             (a.x, a.y, a.width, a.height) != (b.x, b.y, b.width, b.height)
         });
         let why = match picture {
             None => Some(Leave::ViewerCollapsed),
-            Some(p) if Some(p.display) != on => Some(Leave::ViewerSwitched),
+            Some(p) if p.display != display => Some(Leave::ViewerSwitched),
             Some(p) if p.blocked => Some(Leave::NotOperable),
+            Some(p) if !on_picture(drawn, p.rect()) => Some(Leave::ViewerCollapsed),
             // A release must not land off a picture that moved under the
             // drag (the model's `release`).
-            Some(_) if moved && held => Some(Leave::ViewerCollapsed),
+            Some(_) if moved && (held || s.reporter.held()) => Some(Leave::ViewerCollapsed),
             _ => None,
         };
         if let Some(why) = why {
@@ -87,6 +87,26 @@ fn replace_picture(
         }
     }
     s.picture = picture;
+}
+
+/// WindowServer can see the Viewer move before the next paint. A resize
+/// needs a fresh content rectangle from the Viewer before we can map it.
+pub(super) fn refresh_bounds(
+    os: &mut impl super::os::Os,
+    s: &mut super::Shared,
+    old: Picture,
+    bounds: Option<Rect>,
+    held: bool,
+) {
+    if s.picture != Some(old) {
+        return;
+    }
+    let picture = bounds.and_then(|frame| {
+        ((frame.width - old.frame.width).abs() < 1.0
+            && (frame.height - old.frame.height).abs() < 1.0)
+            .then_some(Picture { frame, ..old })
+    });
+    replace_picture(os, s, picture, held);
 }
 
 /// Who holds each Agent Display, from the shell's observer of Core: Live,
@@ -135,9 +155,13 @@ pub(crate) fn takeover_ended(display: DisplayId) {
     if !enabled() {
         return;
     }
-    locked(|s, os| {
-        if s.state.display() == Some(display) {
-            end_locked(os, s, Leave::TakeoverEnded);
-        }
-    });
+    locked(|s, os| hand_back(os, s, display));
+}
+
+pub(super) fn hand_back(os: &mut impl super::os::Os, s: &mut super::Shared, display: DisplayId) {
+    // Block both hover and press until Core publishes the new holder.
+    s.displays.remove(&display);
+    if s.state.display() == Some(display) {
+        end_locked(os, s, Leave::TakeoverEnded);
+    }
 }
