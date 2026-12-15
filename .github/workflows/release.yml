@@ -10,8 +10,11 @@
 # release that failed partway.
 #
 # A release ships only code that ran as a nightly for 2 hours first
-# (ADR 0012, Promotion): the decide job runs check-promoted.sh. "skip_soak",
-# for a security fix, drops the 2 hours but still needs the nightly.
+# (ADR 0012, Promotion). The release pull request is a nightly's commit plus
+# knope's release commit; the decide job finds that head
+# (release-commit.sh), checks it with check-promoted.sh, and the build and
+# publish jobs check it out, so knope tags it. "skip_soak", for a security
+# fix, drops the 2 hours but still needs the nightly.
 #
 # Secrets, in the `release` environment, which the owner limits to main:
 # - DEVELOPER_ID_P12_BASE64, DEVELOPER_ID_P12_PASSWORD: the Developer ID
@@ -59,8 +62,12 @@ jobs:
     permissions:
       contents: read
       actions: read
+      # release-commit.sh asks which pull request merged the version.
+      pull-requests: read
     outputs:
       release: ${{ steps.decide.outputs.decision == 'release' }}
+      commit: ${{ steps.source.outputs.commit }}
+      ref: ${{ steps.source.outputs.ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,26 +80,41 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
         run: .github/scripts/release-decision.sh "$EVENT" "$BEFORE"
-      # The release pull request's CI runs the same check, so it shows
-      # there before the merge.
-      - name: Did this code run as a nightly first?
-        if: >-
-          steps.decide.outputs.decision == 'release' &&
-          (github.event_name != 'workflow_dispatch' || inputs.publish)
+      # A release builds and tags the release pull request's head, a
+      # nightly's commit plus knope's release commit, not the squash on
+      # main, which also holds what main gained since that nightly
+      # (release-commit.sh). The release pull request's CI runs the same
+      # promotion check, so it shows there before the merge. A dry run
+      # builds main's head and publishes nothing.
+      - name: Which commit does this release build, and did it run as a nightly first?
+        id: source
+        if: steps.decide.outputs.decision == 'release'
         env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
           SKIP_SOAK: ${{ inputs.skip_soak }}
           VERSION: ${{ steps.decide.outputs.version }}
         run: |
           set -euo pipefail
-          # Finishing a release that knope already tagged ships nothing new.
-          if git rev-parse -q --verify "refs/tags/v$VERSION^{commit}" > /dev/null; then
-            echo "v$VERSION is already tagged."
+          if [[ "$PUBLISH" != true ]]; then
+            echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Finishing a release that knope already tagged ships nothing new:
+          # it builds the tagged commit again.
+          if tagged="$(git rev-parse -q --verify "refs/tags/v$VERSION^{commit}")"; then
+            echo "v$VERSION is already tagged, at $tagged."
+            echo "commit=$tagged" >> "$GITHUB_OUTPUT"
+            echo "ref=refs/tags/v$VERSION" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          .github/scripts/release-commit.sh
+          commit="$(sed -n 's/^commit=//p' "$GITHUB_OUTPUT" | tail -n 1)"
           if [[ "$SKIP_SOAK" == true ]]; then
-            .github/scripts/check-promoted.sh --skip-soak
+            .github/scripts/check-promoted.sh --skip-soak "$commit"
           else
-            .github/scripts/check-promoted.sh
+            .github/scripts/check-promoted.sh "$commit"
           fi
       - name: Did the release of this version publish?
         if: steps.decide.outputs.decision == 'unpublished'
@@ -129,10 +151,16 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # The release pull request's head, or main's for a dry run.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ needs.decide.outputs.ref }}
+      - name: Is this the commit decide checked?
+        env:
+          COMMIT: ${{ needs.decide.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
 
       # Before the slow steps: in November four release attempts failed
       # when notarytool refused the credentials, each after 11 to 16
@@ -238,16 +266,22 @@ jobs:
   publish:
     permissions:
       contents: write
-    needs: build
+    needs: [decide, build]
     if: github.event_name != 'workflow_dispatch' || inputs.publish
     runs-on: ubuntu-latest
     environment: release
     concurrency: release-publish
     timeout-minutes: 15
     steps:
+      # knope tags v<version> at the checked-out commit, the one built.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.1.0  # zizmor: ignore[artipacked] this job pushes with the persisted credentials
         with:
           fetch-depth: 0
+          ref: ${{ needs.decide.outputs.ref }}
+      - name: Is this the commit decide checked?
+        env:
+          COMMIT: ${{ needs.decide.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
