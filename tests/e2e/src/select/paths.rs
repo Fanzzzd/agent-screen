@@ -262,6 +262,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/uc/**", &[Settings]),
     ("crates/model/src/update.rs", &[Displays]),
     ("crates/model/src/user_activity.rs", &[Autonomy]),
+    (
+        "crates/model/src/viewer_gesture.rs",
+        &[ViewerInput, InputMethod],
+    ),
     ("crates/model/src/viewer_press.rs", &[ViewerInput]),
     (
         "crates/model/src/viewer_keys.rs",

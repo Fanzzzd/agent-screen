@@ -193,13 +193,16 @@ impl Forwarder {
                     return Err(PopupClosed);
                 }
                 if hit.is_some()
-                    && let Some(g) = &mut w.gesture
+                    && let Some(g) = &mut w.posted
                 {
                     g.agent = true;
                 }
                 Ok(hit)
             } else {
-                let target = w.gesture.as_ref().map(|g| g.target);
+                let target = w.posted.as_ref().filter(|g| g.agent).map(|g| g.target);
+                if target.is_none() {
+                    return Ok(None);
+                }
                 w.mouse_up(at, Button::Left, 1, flags(m));
                 Ok(target)
             }
@@ -216,7 +219,7 @@ impl Forwarder {
             if !source.allowed() {
                 return Err(Interrupted { sent: false });
             }
-            let sent = if w.gesture.as_ref().is_some_and(|g| g.agent) {
+            let sent = if w.posted.as_ref().is_some_and(|g| g.agent) {
                 w.mouse_dragged_while(to, Button::Left, CGEventFlags::empty(), || source.allowed())
             } else {
                 w.mouse_moved(to, CGEventFlags::empty(), source)

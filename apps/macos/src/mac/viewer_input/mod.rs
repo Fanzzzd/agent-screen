@@ -41,16 +41,20 @@ mod tests;
 
 use self::events::{AfterList, handle};
 use self::ime_bridge::{inspect_for_input_method, next_generation, retag_held};
-use self::private_tap::{PRIVATE_GATE, event_button, publish_picture_and_bump};
+use self::private_tap::{event_button, publish_picture_and_bump};
 use self::release::{
     apply_layout_plan, apply_show_plan, dropped_keys_from, execute_release_plan,
     release_after_takeover, release_lost_press_matching,
 };
 use super::click_diagnostics::Click;
-use super::input::{Button, Forwarder};
+use agent_screen_model::takeover_end::UserInput;
+use agent_screen_model::viewer_gesture::ViewerGesture;
+use parking_lot::Mutex;
+use std::sync::{Arc, LazyLock};
+
+use super::input::Forwarder;
 use super::native;
 use super::native::Native;
-use agent_screen_model::takeover_end::UserInput;
 use agent_screen_model::viewer_keys::{Call, Source};
 use block2::RcBlock;
 use objc2::MainThreadMarker;
@@ -62,31 +66,9 @@ use std::collections::{HashMap, VecDeque};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-/// Exact mouse button identity: `Button` for forwarding plus raw macOS button
-/// number (0 = left, 1 = right, 2 = middle, 3+ = auxiliary) so an unrelated
-/// button release never cancels a live drag or Give-menu dismissal press.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PressedButton {
-    button: Button,
-    number: i64,
-}
-
-impl PressedButton {
-    const LEFT: Self = Self {
-        button: Button::Left,
-        number: 0,
-    };
-    const RIGHT: Self = Self {
-        button: Button::Right,
-        number: 1,
-    };
-    const fn other(number: i64) -> Self {
-        Self {
-            button: Button::Middle,
-            number,
-        }
-    }
-}
+/// One reducer shared by the private tap, main thread and display workers.
+/// Never hold its lock over `AppKit`, `WindowServer` calls or worker waits.
+pub(crate) static GESTURE: LazyLock<Arc<Mutex<ViewerGesture>>> = LazyLock::new(Arc::default);
 
 struct State<F = Forwarder> {
     /// The Viewer's `NSWindow`.
@@ -96,15 +78,7 @@ struct State<F = Forwarder> {
     content: Option<[f64; 4]>,
     /// The Dismissal sheet is up: everything goes to GPUI.
     blocked: bool,
-    /// The button the user pressed on the image, until it comes up.
-    pressed: Option<PressedButton>,
-    /// Private-tap epoch in which `pressed` started, so a deferred tap-disable
-    /// recovery from before an epoch bump never releases a fresh press started
-    /// in the new epoch.
-    pressed_epoch: Option<u64>,
-    /// Last valid global point mapped during the current press or drag, so a
-    /// release after the display goes offline still releases the gesture.
-    last_remote: Option<(f64, f64)>,
+    gesture: Arc<Mutex<ViewerGesture>>,
     click: Option<Click>,
     /// When the press went to a list or panel: Agent Screen takes the
     /// front only after its release, and keys wait until then.
@@ -122,7 +96,7 @@ struct State<F = Forwarder> {
     /// A wait ran out before any lookup answered: keys go as keys until
     /// one does, or the focus may have moved again.
     gave_up: bool,
-    /// The last input a Takeover's watch heard of here: the display and
+    /// The last time a Takeover's watch heard of input here: the display,
     /// whether a press was held (`report_input`).
     reported: Option<(u32, bool)>,
 }
@@ -134,9 +108,7 @@ impl<F> Default for State<F> {
             display: None,
             content: None,
             blocked: false,
-            pressed: None,
-            pressed_epoch: None,
-            last_remote: None,
+            gesture: Arc::default(),
             click: None,
             front_after_release: None,
             frame_pixels: None,
@@ -161,7 +133,7 @@ thread_local! {
 /// The user's input reached the Viewer's display: a Takeover's watch hears
 /// it, with whether a press is still held, so a long drag never reads as
 /// idle (ADR 0027). Every forwarded event, AppKit's or not, and every
-/// change of `pressed` while the Viewer shows the display comes through
+/// change of the held button while the Viewer shows the display comes through
 /// here. When the Viewer stops showing a display, the shell's
 /// `note_viewer_left` ends the hold there instead. The one input source
 /// for Done Signals.
@@ -169,7 +141,7 @@ fn report_input_with<F>(s: &mut State<F>, mut send: impl FnMut(&F, u32, bool)) {
     let Some(display) = s.display.as_ref().map(|(d, _)| *d) else {
         return;
     };
-    let held = s.pressed.is_some();
+    let held = s.gesture.lock().held().is_some();
     s.reported = Some((display, held));
     if let Some((_, forwarder)) = &s.display {
         send(forwarder, display, held);
@@ -223,20 +195,6 @@ fn event_time(event: &NSEvent) -> Instant {
         return now;
     }
     now.checked_sub(Duration::from_secs_f64(age)).unwrap_or(now)
-}
-
-/// The press the user holds on the picture changes: the watch hears it.
-/// Uses the current `Taken.epoch` when dispatching a private-tap event so a
-/// concurrent tap disable between `accept_taken` and `set_pressed` cannot
-/// stamp a pre-disable press with the post-disable epoch.
-fn set_pressed(s: &mut State, pressed: Option<PressedButton>) {
-    s.pressed = pressed;
-    s.pressed_epoch = pressed.map(|_| {
-        TAKEN_EPOCH
-            .with(Cell::get)
-            .unwrap_or_else(|| PRIVATE_GATE.lock().epoch)
-    });
-    report_input(s);
 }
 
 /// A key event waiting for the lookup, with what it was typed with.
@@ -302,7 +260,7 @@ impl Script {
 }
 
 thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::default());
+    static STATE: RefCell<State> = RefCell::new(State { gesture: GESTURE.clone(), ..State::default() });
     /// Handling an event a test made: the Viewer must not take the keyboard.
     static INJECTING: Cell<bool> = const { Cell::new(false) };
     /// Except this one, which takes it as the user's click does.
@@ -513,26 +471,9 @@ pub(crate) fn debug_layout() -> Option<([f64; 4], [f64; 4], bool)> {
 }
 
 thread_local! {
-    /// The Viewer's Give menu, a panel of its own, and the press on the
-    /// picture that closes it (`viewer_press::MenuPress`).
-    static MENU: Cell<agent_screen_model::viewer_press::MenuPress> =
-        Cell::new(agent_screen_model::viewer_press::MenuPress::default());
-    /// Epoch of the `Taken` event currently being dispatched by `private_taken`.
-    static TAKEN_EPOCH: Cell<Option<u64>> = const { Cell::new(None) };
     /// Whether the Viewer was key right before the latest press on it,
     /// which makes it key: until the Give menu reads it.
     static KEY_AT_PRESS: Cell<Option<bool>> = const { Cell::new(None) };
-}
-
-/// End a press on a list's key hold whose release went unhandled: until it
-/// ends, every key on the Mac waits.
-fn drop_list_hold() {
-    let after = STATE.with(|s| {
-        s.try_borrow_mut()
-            .ok()
-            .and_then(|mut s| s.front_after_release.take())
-    });
-    drop(after);
 }
 
 pub(crate) fn install() {
@@ -578,10 +519,10 @@ pub(crate) fn install() {
         let Some(button) = event_button(ev) else {
             return;
         };
-        if private_press() && button.number <= 2 {
+        if private_press() && button <= 2 {
             return;
         }
-        let epoch = PRIVATE_GATE.lock().epoch;
+        let epoch = GESTURE.lock().epoch();
         release_lost_press_matching(epoch, Some(button));
     });
     if let Some(monitor) =

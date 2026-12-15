@@ -1,15 +1,17 @@
 use super::focus::display_of;
 use super::routing::{Hit, hits, is_list, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
-use super::worker::{Gesture, Worker};
+use super::worker::{PostedDown, Worker};
 use super::{Button, SSEventSetWindowLocation, activations, is_front};
 use crate::mac::click_diagnostics::Event as ClickEvent;
+use crate::mac::viewer_input::GESTURE;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, click_diagnostics as diagnostics};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
+use agent_screen_model::viewer_gesture::Token;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +23,8 @@ use std::time::Duration;
 #[derive(Clone, Copy)]
 pub(super) enum PointerSource<'a> {
     Viewer,
+    Press(Token),
+    Release(Token),
     Agent(&'a AtomicBool),
 }
 
@@ -28,6 +32,8 @@ impl PointerSource<'_> {
     pub(super) fn allowed(self) -> bool {
         match self {
             Self::Viewer => true,
+            Self::Press(t) => GESTURE.lock().live(t),
+            Self::Release(t) => GESTURE.lock().current(t),
             Self::Agent(stopped) => !stopped.load(Ordering::Relaxed),
         }
     }
@@ -154,7 +160,7 @@ impl Worker {
                 source.allowed()
             })
         {
-            // No gesture: the release that follows has nothing to send.
+            // No posted: the release that follows has nothing to send.
             tracing::debug!("input: pressed the menu item at {at:?}");
             return Some(target);
         }
@@ -175,7 +181,7 @@ impl Worker {
         // panel is another process's, so there the focus goes as before.
         // Only for the user's press: an agent's click focuses as before, so
         // the user's key window is remembered and handed back.
-        if matches!(source, PointerSource::Viewer)
+        if !matches!(source, PointerSource::Agent(_))
             && hit.target == hit.host
             && is_front(target.pid)
             && is_list(&windows, at)
@@ -241,9 +247,13 @@ impl Worker {
         if !post_now_if(&down, target.pid, false, || source.allowed()) {
             return false;
         }
-        self.gesture = Some(Gesture {
+        self.posted = Some(PostedDown {
             target,
             group,
+            viewer: match source {
+                PointerSource::Press(t) | PointerSource::Release(t) => Some(t),
+                _ => None,
+            },
             agent: false,
             at,
             moved: false,
@@ -291,12 +301,22 @@ impl Worker {
         true
     }
 
+    pub(super) fn posted_for(&self, token: Token) -> bool {
+        self.posted
+            .as_ref()
+            .is_some_and(|p| p.viewer == Some(token))
+    }
+
     /// Hold the window whose title bar the user pressed in the Viewer, to
     /// move it as they drag. The window gets key focus as a click would
     /// give it; nothing is posted until the release.
-    pub(super) fn grab(&mut self, at: (f64, f64), button: Button) -> bool {
+    pub(super) fn grab(
+        &mut self,
+        at: (f64, f64),
+        button: Button,
+        source: PointerSource<'_>,
+    ) -> bool {
         self.grab = None;
-        self.grab_moved = false;
         self.grab_watch = false;
         if button != Button::Left {
             return false;
@@ -319,10 +339,10 @@ impl Worker {
         let Some(grab) = Grab::title_bar(hit.target, hit.bounds, at, display) else {
             return false;
         };
-        if !crate::mac::app_turn::take(hit.target.pid, What::Pointer) {
+        if !crate::mac::app_turn::take_while(hit.target.pid, What::Pointer, || source.allowed()) {
             return false;
         }
-        self.focus_waking(hit.target, false);
+        self.focus_waking_checked(hit.target, false, &|| !source.allowed());
         tracing::debug!(
             "input: holding window {} by its title bar",
             hit.target.window_id
@@ -334,7 +354,7 @@ impl Worker {
     /// Let go of a button an agent left held, where its pointer was, not
     /// where the user now presses: an agent's drag drops where it was.
     pub(super) fn release_agent_button(&mut self) {
-        if let Some(g) = self.gesture.take_if(|g| g.agent) {
+        if let Some(g) = self.posted.take_if(|g| g.agent) {
             self.post(
                 Button::Left.up(),
                 g.at,
@@ -361,7 +381,7 @@ impl Worker {
         flags: CGEventFlags,
         allowed: impl Fn() -> bool,
     ) -> bool {
-        let Some(g) = &self.gesture else { return false };
+        let Some(g) = &self.posted else { return false };
         let (from, first) = (g.at, !g.moved);
         let (target, group) = (g.target, g.group);
         if !crate::mac::app_turn::take_while(target.pid, What::Pointer, &allowed) {
@@ -379,7 +399,7 @@ impl Worker {
             if !post_now_if(&event, target.pid, false, &allowed) {
                 return false;
             }
-            if let Some(g) = &mut self.gesture {
+            if let Some(g) = &mut self.posted {
                 g.at = at;
                 g.moved = true;
             }
@@ -420,7 +440,7 @@ impl Worker {
         clicks: i64,
         flags: CGEventFlags,
     ) {
-        let Some(g) = self.gesture.take() else { return };
+        let Some(g) = self.posted.take() else { return };
         self.post(button.up(), at, g.target, button, clicks, g.group, flags);
     }
 
@@ -430,7 +450,7 @@ impl Worker {
         flags: CGEventFlags,
         source: PointerSource<'_>,
     ) -> bool {
-        if self.gesture.is_some() {
+        if self.posted.is_some() {
             return false;
         }
         let Some(hit) = self.hit(to, false) else {
