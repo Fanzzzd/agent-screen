@@ -528,9 +528,7 @@ pub(crate) fn watch_idle(core: Entity<Core>, cx: &mut App) {
 /// One round of `claims::heal`, off the main thread, with the windows the
 /// displays hold read first: those keep their claims wherever they are.
 pub(crate) async fn heal_claims(core: &Entity<Core>, cx: &mut AsyncApp) {
-    let held = core.read_with(cx, |c, _| {
-        agent_screen_model::stranding::Held::of(&c.displays)
-    });
+    let held = core.update(cx, |c, _| c.held_for_heal());
     cx.background_executor()
         .spawn(async move { crate::mac::claims::heal(&held) })
         .await;

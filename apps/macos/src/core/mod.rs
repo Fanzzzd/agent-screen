@@ -14,6 +14,7 @@ mod lifecycle;
 mod phones;
 mod repark;
 mod spares;
+mod users_windows;
 
 pub(crate) use lifecycle::{WakeTx, wake_channel};
 pub(crate) use repark::{park_fillers, watch_uc};

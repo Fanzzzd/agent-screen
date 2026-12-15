@@ -144,21 +144,20 @@ pub(crate) fn set_element_frame_if(
     if frame.width <= 0.0 || frame.height <= 0.0 {
         return Err(MoveError::Rejected);
     }
+    // The displays may change since `cg::return_to` checked the frame: each
+    // write checks its middle again once it has the App Turn.
+    let guard = || still_valid() && crate::mac::cg::still_clear(frame);
     move_element_with(window, frame, still_valid, || {
-        // The displays may have changed since `cg::return_to` checked it.
-        if !crate::mac::cg::still_clear(frame) {
-            return Err(MoveError::Cancelled);
-        }
-        let at = || set_position_if(window, frame.x, frame.y, still_valid);
+        let at = || set_position_if(window, frame.x, frame.y, guard);
         match at() {
-            None if !still_valid() => return Err(MoveError::Cancelled),
+            None if !guard() => return Err(MoveError::Cancelled),
             None | Some(false) => return Err(MoveError::Rejected),
             Some(true) => {}
         }
         // An app that keeps windows on one screen clamps a size against
         // where the window was: place it again at its size.
-        if (set_size_if(window, frame.width, frame.height, still_valid).is_none() || at().is_none())
-            && !still_valid()
+        if (set_size_if(window, frame.width, frame.height, guard).is_none() || at().is_none())
+            && !guard()
         {
             return Err(MoveError::Cancelled);
         }

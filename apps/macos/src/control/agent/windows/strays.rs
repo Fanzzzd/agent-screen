@@ -310,20 +310,5 @@ pub(in crate::control::agent) fn users_windows(
     c: &mut Core,
     id: DisplayId,
 ) -> std::collections::HashSet<u32> {
-    sync_user_made(c, id);
-    let undecided = c
-        .kept_catches
-        .iter()
-        .filter(|(display, _)| *display == id)
-        .flat_map(|(_, k)| k.undecided());
-    let left = c
-        .left_alone
-        .iter()
-        .filter(|(display, _)| *display == id)
-        .map(|(_, w)| *w);
-    let mut theirs: std::collections::HashSet<u32> = undecided.chain(left).collect();
-    if let Some(d) = c.displays.get(id) {
-        theirs.extend(d.user_made.iter().chain(&d.returned).copied());
-    }
-    theirs
+    c.users_windows(id)
 }

@@ -319,7 +319,7 @@ fn an_app_launch_app_started_holds_its_windows_until_taken_back() {
     let (claims, screens) = incident();
     let held = Held {
         pids: [77].into(),
-        returned: [166_832].into(),
+        users: [166_832].into(),
         ..Held::default()
     };
     // 153103 and 166832 are windows of the started app 77; the user took
@@ -335,6 +335,45 @@ fn an_app_launch_app_started_holds_its_windows_until_taken_back() {
     assert!(held.holds(153_103, 77));
     assert!(!held.holds(166_832, 77));
     assert!(!held.holds(153_103, 78));
+}
+
+#[test]
+fn an_undecided_window_of_a_started_app_back_on_the_built_in_heals() {
+    use crate::model::{Origin, WindowTarget};
+    let (claims, screens) = incident();
+    let mut displays: Displays<()> = Displays::default();
+    displays.add(736, "d736".into(), (1280.0, 800.0), None, ());
+    if let Some(display) = displays.get_mut(736) {
+        display.started.insert(77);
+        display.user_made.insert(2028);
+        // The started app's recorded window keeps its claim.
+        let recorded = WindowTarget {
+            pid: 77,
+            window_id: 166_935,
+        };
+        display.claim(recorded, Origin::Launched, None);
+    }
+    let mut held = Held::of(&displays);
+    // 153103 opened on the Agent Display while neither side acted: the
+    // catch claimed it and left it to the user, undecided. It is recorded
+    // nowhere, and macOS moved it back to the built-in.
+    held.users.insert(153_103);
+    let listed = |w| match w {
+        153_103 | 2028 | 166_832 | 166_935 => Some((77, rect(100.0, 100.0, 400.0, 300.0))),
+        _ => None,
+    };
+    let seen = stranded(&claims, &held, listed, &screens);
+    assert_eq!(ids(&seen), vec![2028, 153_103]);
+    // The started app's other windows are still the agent's.
+    assert!(held.holds(166_832, 77));
+    assert!(held.holds(166_935, 77));
+    let start = crate::test_instant();
+    let mut strandings = Strandings::new();
+    strandings.due(1, &seen, start, GRACE);
+    assert_eq!(
+        ids(&strandings.due(1, &seen, start + GRACE, GRACE)),
+        vec![2028, 153_103]
+    );
 }
 
 #[test]
