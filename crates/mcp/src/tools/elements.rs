@@ -8,7 +8,10 @@ use super::schema::parameters::tree_scope;
 use super::windows::strayed_note;
 use super::{Cancelled, Output, image, text};
 use crate::control::{Control, ControlError, ErrorCode, Object};
-use crate::protocol::{CancelWaitForChangeRequest, ControlMethod, WindowStateRequest};
+use crate::protocol::{
+    CancelWaitForChangeRequest, ControlMethod, DisplayOnlyRequest, ElementActionRequest,
+    WaitForChangeRequest, WindowStateRequest,
+};
 use crate::session::Session;
 use agent_screen_model::tree::Scope;
 use serde_json::{Value, json};
@@ -57,27 +60,25 @@ pub(super) async fn wait_for_change(
         agent_screen_model::watch::timeout(p.timeout_seconds).map_err(ControlError::invalid)?;
     let wait = NEXT_WAIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let baseline = control.last_tree(display, window, scope);
-    let call = control.call(
-        "waitForChange",
-        json!({
-            "displayId": display,
-            "windowId": window,
-            "root": scope.root,
-            "maxDepth": scope.max_depth,
-            "conditions": conditions,
-            "timeoutSeconds": timeout.as_secs_f64(),
-            "baseline": baseline.as_ref().map(|(tree, _)| tree),
-            "baselineTruncated": baseline.as_ref().is_some_and(|(_, cut)| *cut),
-            "waitId": wait,
-        }),
-    );
+    let wait_request = WaitForChangeRequest {
+        display_id: display,
+        window_id: window,
+        root: scope.root,
+        max_depth: scope.max_depth,
+        conditions,
+        timeout_seconds: timeout.as_secs_f64(),
+        baseline: baseline.as_ref().map(|(tree, _)| tree.clone()),
+        baseline_truncated: baseline.as_ref().is_some_and(|(_, cut)| *cut),
+        wait_id: wait,
+    };
+    let call = control.call(ControlMethod::WaitForChange, &wait_request);
     // The client cancelled the call: stop the app's reads too. An
     // older app doesn't know the method; its wait ends at the timeout.
     let reply = tokio::select! {
         reply = call => reply,
         () = cancelled => {
             control
-                .call_open_typed(
+                .call_open(
                     ControlMethod::CancelWaitForChange,
                     &CancelWaitForChangeRequest { wait_id: wait },
                 )
@@ -132,23 +133,23 @@ pub(super) async fn act_on_element(
         window_state_reply(control, display, window, scope, false).await?;
     }
     let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
-    let mut params = json!({
-        "displayId": display,
-        "windowId": window,
-        "element": p.element,
-        "action": p.action,
-        "value": p.value,
-        "realInput": p.real_input,
-        "root": scope.root,
-        "maxDepth": scope.max_depth
-    });
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    let reply = control.call("elementAction", params).await?;
+    let reply = control
+        .call(
+            ControlMethod::ElementAction,
+            &ElementActionRequest {
+                display_id: display,
+                window_id: window,
+                element: p.element,
+                action: p.action.as_ref().to_string(),
+                value: p.value,
+                real_input: p.real_input,
+                root: scope.root,
+                max_depth: scope.max_depth,
+                purpose,
+                expect_seconds,
+            },
+        )
+        .await?;
     if p.action == ElementActionParam::ReadText {
         let field = |key: &str| reply.get(key).and_then(Value::as_str).map(String::from);
         let mut out = String::new();
@@ -177,7 +178,12 @@ pub(super) async fn act_on_element(
     // The window state shows the action's result once the display
     // stops changing. Skip the window picture when result is "none".
     if let Err(error) = control
-        .call("settle", json!({ "displayId": display }))
+        .call(
+            ControlMethod::Settle,
+            &DisplayOnlyRequest {
+                display_id: display,
+            },
+        )
         .await
     {
         return noted(Ok(Output::Content(vec![text(format!(
@@ -227,11 +233,21 @@ async fn read_after_action(
                 && !error.message.contains("to another agent session") =>
         {
             match control
-                .call("listWindows", json!({ "displayId": display }))
+                .call(
+                    ControlMethod::ListWindows,
+                    &DisplayOnlyRequest {
+                        display_id: display,
+                    },
+                )
                 .await
             {
                 Ok(list) => match control
-                    .call("screenshot", json!({ "displayId": display }))
+                    .call(
+                        ControlMethod::Screenshot,
+                        &DisplayOnlyRequest {
+                            display_id: display,
+                        },
+                    )
                     .await
                 {
                     Ok(shot) => {
@@ -563,7 +579,7 @@ async fn window_state_reply(
     image: bool,
 ) -> Result<Object, ControlError> {
     let state = control
-        .call_typed(
+        .call(
             ControlMethod::WindowState,
             &WindowStateRequest {
                 display_id: display,

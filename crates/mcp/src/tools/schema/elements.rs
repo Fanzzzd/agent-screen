@@ -24,8 +24,9 @@ pub(crate) struct GetWindowStateParams {
     pub(crate) at_step_end: Option<AtStepEndParam>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::AsRefStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub(crate) enum ElementActionParam {
     Press,
     Click,

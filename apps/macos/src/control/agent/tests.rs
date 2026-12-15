@@ -148,9 +148,8 @@ mod launch_tests {
 
     #[test]
     fn routes_file_urls() {
-        let dir = std::env::temp_dir().join(format!("agent-screen-route-{}", std::process::id()));
-        fs_err::create_dir_all(&dir).unwrap();
-        let file = dir.join("a b.html");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.html");
         fs_err::write(&file, "x").unwrap();
         let url = format!("file://{}", file.to_string_lossy().replace(' ', "%20"));
         let path = Some(file.to_string_lossy().into_owned());
@@ -178,7 +177,6 @@ mod launch_tests {
             None
         );
         assert_eq!(file_target(None, false).unwrap(), None);
-        fs_err::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

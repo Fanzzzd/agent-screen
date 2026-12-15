@@ -75,10 +75,7 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
                 in_seconds: turn.in_seconds,
                 at_step_end: turn.at_step_end.then_some(true),
             };
-            control
-                .call_typed(ControlMethod::SetDisposition, &req)
-                .await
-                .ok();
+            control.call(ControlMethod::SetDisposition, &req).await.ok();
         }
     }
     outcome

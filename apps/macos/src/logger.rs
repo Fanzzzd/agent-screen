@@ -454,12 +454,8 @@ mod logger_tests {
 
     #[test]
     fn debug_file_copies_lines_and_rotates_between_batches() {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-logger-{}-debug-file",
-            std::process::id()
-        ));
-        fs_err::remove_dir_all(&dir).ok();
-        let path = dir.join("app.log");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
         let mut tee = Tee {
             out: Vec::new(),
             file: Some(DebugFile::with_limit(path.clone(), 16)),
@@ -473,17 +469,12 @@ mod logger_tests {
         let old = fs_err::read_to_string(path.with_extension("old")).unwrap();
         assert_eq!(old, "first line here\nsecond\n");
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "third\n");
-        fs_err::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn debug_file_reopens_after_the_log_is_deleted() {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-logger-{}-deleted-file",
-            std::process::id()
-        ));
-        fs_err::remove_dir_all(&dir).ok();
-        let path = dir.join("app.log");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
         let mut tee = Tee {
             out: Vec::new(),
             file: Some(DebugFile::with_limit(path.clone(), 1024)),
@@ -494,48 +485,37 @@ mod logger_tests {
         tee.write_all(b"after\n").unwrap();
         tee.flush().unwrap();
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "after\n");
-        fs_err::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn debug_file_follows_a_log_moved_and_replaced() {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-logger-{}-replaced-file",
-            std::process::id()
-        ));
-        fs_err::remove_dir_all(&dir).ok();
-        let path = dir.join("app.log");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
         let mut tee = Tee {
             out: Vec::new(),
             file: Some(DebugFile::with_limit(path.clone(), 1024)),
         };
         tee.write_all(b"before\n").unwrap();
         tee.flush().unwrap();
-        let moved = dir.join("moved.log");
+        let moved = dir.path().join("moved.log");
         fs_err::rename(&path, &moved).unwrap();
         fs_err::write(&path, b"").unwrap();
         tee.write_all(b"after\n").unwrap();
         tee.flush().unwrap();
         assert_eq!(fs_err::read_to_string(&moved).unwrap(), "before\n");
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "after\n");
-        fs_err::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn direct_writes_rotate_the_debug_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-screen-logger-{}-direct-file",
-            std::process::id()
-        ));
-        fs_err::remove_dir_all(&dir).ok();
-        let path = dir.join("app.log");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
         for line in ["first line here\n", "second\n", "third\n"] {
             DebugFile::with_limit(path.clone(), 16).write_once(line.as_bytes());
         }
         let old = fs_err::read_to_string(path.with_extension("old")).unwrap();
         assert_eq!(old, "first line here\nsecond\n");
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "third\n");
-        fs_err::remove_dir_all(&dir).ok();
     }
 
     #[test]

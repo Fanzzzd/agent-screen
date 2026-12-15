@@ -15,6 +15,8 @@
 
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
+use crate::protocol::ControlMethod;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -172,7 +174,7 @@ impl ControlError {
 
 type Reply = Result<Object, ControlError>;
 
-struct AbortOnDrop(tokio::task::AbortHandle);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -234,7 +236,7 @@ pub struct Control {
     next_id: AtomicU64,
     /// Sent first on every connection, so an app that starts or restarts
     /// later still hears it.
-    greeting: parking_lot::Mutex<Option<(String, Value)>>,
+    greeting: parking_lot::Mutex<Option<(ControlMethod, Value)>>,
     /// The displays sessions made here and the apps they started, for a
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
@@ -448,14 +450,27 @@ impl Control {
         self.trees.lock().get(&(display, window, scope)).cloned()
     }
 
-    pub async fn call(&self, method: &str, params: Value) -> Result<Object, ControlError> {
+    /// Invoke a production control method with a typed serializable request.
+    pub async fn call<R: Serialize>(
+        &self,
+        method: ControlMethod,
+        params: &R,
+    ) -> Result<Object, ControlError> {
+        let value =
+            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
         let connection = self.open().await?;
-        self.call_on(&connection, method, params).await
+        self.call_on(&connection, method, value).await
     }
 
     /// Call on the open connection only, never starting the app or opening
     /// another: a cancel means nothing to an app that didn't get the call.
-    pub async fn call_open(&self, method: &str, params: Value) -> Result<Object, ControlError> {
+    pub async fn call_open<R: Serialize>(
+        &self,
+        method: ControlMethod,
+        params: &R,
+    ) -> Result<Object, ControlError> {
+        let value =
+            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
         let connection = self
             .connection
             .lock()
@@ -463,35 +478,13 @@ impl Control {
             .clone()
             .filter(|c| c.open.load(Ordering::Relaxed))
             .ok_or_else(|| closed("no open connection"))?;
-        self.call_on(&connection, method, params).await
-    }
-
-    /// Invoke a production control method with a typed serializable request.
-    pub async fn call_typed<R: serde::Serialize>(
-        &self,
-        method: crate::protocol::ControlMethod,
-        params: &R,
-    ) -> Result<Object, ControlError> {
-        let value =
-            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
-        self.call(method.as_ref(), value).await
-    }
-
-    /// Like [`Control::call_open`], using a typed control method and payload.
-    pub async fn call_open_typed<R: serde::Serialize>(
-        &self,
-        method: crate::protocol::ControlMethod,
-        params: &R,
-    ) -> Result<Object, ControlError> {
-        let value =
-            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
-        self.call_open(method.as_ref(), value).await
+        self.call_on(&connection, method, value).await
     }
 
     async fn call_on(
         &self,
         connection: &Connection,
-        method: &str,
+        method: ControlMethod,
         params: Value,
     ) -> Result<Object, ControlError> {
         let params = with_session(params);
@@ -507,8 +500,9 @@ impl Control {
             }
             pending.insert(id, tx);
         }
-        let mut line = serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))
-            .map_err(|e| ControlError::new("failed", e.to_string()))?;
+        let mut line =
+            serde_json::to_vec(&json!({ "id": id, "method": method.as_ref(), "params": params }))
+                .map_err(|e| ControlError::new("failed", e.to_string()))?;
         line.push(b'\n');
         if let Err(error) = connection.writer.lock().await.write_all(&line).await {
             connection.pending.lock().remove(&id);
@@ -533,7 +527,10 @@ impl Control {
     /// look for the app every 2 s while it is down so one that starts or
     /// restarts later hears it too. In-process hosts run inside the app
     /// itself and need no polling task.
-    pub async fn greet(self: &Arc<Self>, method: &str, params: Value) {
+    pub async fn greet<R: Serialize>(self: &Arc<Self>, method: ControlMethod, params: &R) {
+        let Ok(params) = serde_json::to_value(params) else {
+            return;
+        };
         if self.greeting.lock().is_none() && matches!(self.link, AppLink::Socket) {
             let control = Arc::downgrade(self);
             let cancel = self.cancel.clone();
@@ -559,7 +556,7 @@ impl Control {
                 }
             });
         }
-        *self.greeting.lock() = Some((method.into(), params));
+        *self.greeting.lock() = Some((method, params));
         let slot = self.connection.lock().await;
         if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
             self.send_greeting(connection).await;
@@ -577,7 +574,7 @@ impl Control {
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let Ok(mut line) =
-            serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))
+            serde_json::to_vec(&json!({ "id": id, "method": method.as_ref(), "params": params }))
         else {
             return;
         };

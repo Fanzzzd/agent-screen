@@ -191,12 +191,13 @@ fn plugin_listed(installed: &str, settings: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn home(name: &str) -> Env {
-        let dir =
-            std::env::temp_dir().join(format!("agent-screen-skills-{name}-{}", std::process::id()));
-        fs_err::remove_dir_all(&dir).ok();
-        fs_err::create_dir_all(&dir).unwrap();
-        Env::for_home(dir)
+    fn home(name: &str) -> (tempfile::TempDir, Env) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("agent-screen-skills-{name}-"))
+            .tempdir()
+            .unwrap();
+        let env = Env::for_home(dir.path().to_path_buf());
+        (dir, env)
     }
 
     #[test]
@@ -219,7 +220,7 @@ mod tests {
 
     #[test]
     fn writes_the_skill_once_then_finds_it_current() {
-        let env = home("once");
+        let (_dir, env) = home("once");
         let path = env.home.join("skills/agent-screen/SKILL.md");
         assert!(matches!(write(&env, &path), Ok(Skill::Written(_))));
         assert_eq!(fs_err::read_to_string(&path).unwrap(), SKILL);
@@ -241,12 +242,11 @@ mod tests {
             fs_err::read_to_string(elsewhere.join("SKILL.md")).unwrap(),
             "theirs"
         );
-        fs_err::remove_dir_all(&env.home).unwrap();
     }
 
     #[test]
     fn the_shared_copy_serves_codex_and_respects_the_skills_installer() {
-        let env = home("shared");
+        let (_dir, env) = home("shared");
         assert!(
             matches!(write_codex(&env), Ok(Skill::Written(_))),
             "no shared copy yet"
@@ -263,12 +263,11 @@ mod tests {
         assert_eq!(copy_state(&env, &shared(&env)), Copy::Linked);
         assert!(refresh(&env).is_empty());
         assert_eq!(fs_err::read_to_string(shared(&env)).unwrap(), "npx's");
-        fs_err::remove_dir_all(&env.home).unwrap();
     }
 
     #[test]
     fn leaves_every_copy_the_skills_installer_keeps() {
-        let env = home("lock");
+        let (_dir, env) = home("lock");
         for path in [claude(&env), codex(&env)] {
             fs_err::create_dir_all(path.parent().unwrap()).unwrap();
             fs_err::write(&path, "npx's copy").unwrap();
@@ -286,12 +285,11 @@ mod tests {
         for path in [claude(&env), codex(&env)] {
             assert_eq!(fs_err::read_to_string(&path).unwrap(), "npx's copy");
         }
-        fs_err::remove_dir_all(&env.home).unwrap();
     }
 
     #[test]
     fn never_writes_through_a_linked_folder_anywhere_on_the_path() {
-        let env = home("dotfiles");
+        let (_dir, env) = home("dotfiles");
         // A dotfiles manager links ~/.agents itself.
         let dotfiles = env.home.join("dotfiles/agents");
         fs_err::create_dir_all(dotfiles.join("skills/agent-screen")).unwrap();
@@ -317,12 +315,11 @@ mod tests {
         fs_err::remove_dir_all(dotfiles.parent().unwrap().join("agents")).unwrap();
         assert_eq!(write_codex(&env), Ok(Skill::Linked(codex(&env))));
         assert!(!env.home.join("nowhere").exists());
-        fs_err::remove_dir_all(&env.home).unwrap();
     }
 
     #[test]
     fn refreshes_only_older_copies_it_wrote() {
-        let env = home("refresh");
+        let (_dir, env) = home("refresh");
         for path in [claude(&env), shared(&env)] {
             fs_err::create_dir_all(path.parent().unwrap()).unwrap();
             fs_err::write(&path, "older").unwrap();
@@ -331,6 +328,5 @@ mod tests {
         assert_eq!(copy_state(&env, &codex(&env)), Copy::Missing);
         assert_eq!(copy_state(&env, &shared(&env)), Copy::Current);
         assert!(refresh(&env).is_empty());
-        fs_err::remove_dir_all(&env.home).unwrap();
     }
 }

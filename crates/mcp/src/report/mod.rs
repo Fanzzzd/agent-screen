@@ -8,6 +8,7 @@
 //! failure. The relay sender, for a service the owner may run later, is off.
 
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{ControlMethod, FileReportRequest, ReportContextRequest};
 use crate::session::Session;
 use agent_screen_model::report::{self as model, Draft, Facts, Found, Redactor, Report, Verdict};
 use serde_json::{Value, json};
@@ -201,16 +202,16 @@ async fn file_report(
 ) -> Result<(Sent, bool), ControlError> {
     let reply = control
         .call(
-            "fileReport",
-            json!({
-                "sessionKey": out.session_key,
-                "agent": out.agent,
-                "title": out.report.title,
-                "fingerprint": out.report.fingerprint,
-                "url": out.url,
-                "body": out.report.review(),
-                "via": via,
-            }),
+            ControlMethod::FileReport,
+            &FileReportRequest {
+                session_key: out.session_key.clone(),
+                agent: out.agent.clone(),
+                title: out.report.title.clone(),
+                fingerprint: out.report.fingerprint.clone(),
+                url: out.url.clone(),
+                body: out.report.review(),
+                via: via.to_string(),
+            },
         )
         .await?;
     Ok(match reply.get("status").and_then(Value::as_str) {
@@ -449,7 +450,12 @@ pub async fn run(
 
 async fn report_context(control: &Control, session: &Session) -> Result<Object, ControlError> {
     control
-        .call("reportContext", json!({ "sessionKey": session.key }))
+        .call(
+            ControlMethod::ReportContext,
+            &ReportContextRequest {
+                session_key: session.key.clone(),
+            },
+        )
         .await
         .map_err(|error| {
             if error.is_unknown_method() {

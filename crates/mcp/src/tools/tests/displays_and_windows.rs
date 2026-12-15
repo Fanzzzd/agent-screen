@@ -375,7 +375,11 @@ fn coordinate_copy_uses_screenshot_pixels() {
 
 #[test]
 fn grant_and_return_need_the_users_words_and_a_target() {
-    let check = |v: Value| decode(&args(v)).and_then(window_access_params);
+    let check = |v: Value| {
+        decode(&args(v))
+            .and_then(window_access_params)
+            .map(|req| serde_json::to_value(req).unwrap())
+    };
     let words = "你可以用我的 Safari 窗口";
     let err = check(json!({ "display_id": 1, "action": "grant", "apps": ["Safari"] })).unwrap_err();
     assert!(err.message.contains("user_instruction"), "{}", err.message);
