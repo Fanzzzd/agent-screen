@@ -2,8 +2,10 @@
 //! WindowServer draws a panel's shadow and a light outline around its
 //! whole window, so a card that draws its own border showed two outlines.
 //! Each card here, shown with `debugShow`, has no WindowServer shadow
-//! (`native::own_shadow`) and sits in its window with the margin its own
-//! shadow takes. Captures each window alone, shadow included, under
+//! (`native::own_shadow`), sits in its window with the margin its own
+//! shadow takes, and draws: a capture of its window alone is opaque over
+//! the card, which lies whole on a screen below the menu bar (0.1.55's
+//! cards showed clear windows). Captures each window alone, shadow included, under
 //! target/e2e. No display; each card shows on your screen for a moment.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e panelshadow
@@ -11,8 +13,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, card_margin, check, debug_pid, e2e_println, json, out, run_e2e_only, sh,
-    sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, Value, card_margin, check, check_card_drawn, debug_pid, e2e_println, json, out,
+    run_e2e_only, sh, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -23,6 +25,7 @@ const CARDS: &[(&str, &str, &str)] = &[
     ("update-card", "update", "update-card-later"),
     ("report-card", "report", "report-card-later"),
     ("input-bar-keyboard", "bar", "input-bar-stop"),
+    ("add-device", "device", "add-device-close"),
     ("peek", "peek", "hide"),
 ];
 
@@ -98,6 +101,9 @@ fn test() -> Result<()> {
         // The Input Bar draws nothing without a display to name; `glow`
         // captures it on one.
         let shown = shown.filter(|_| name != "bar");
+        if let Some(w) = &shown {
+            check_card_drawn(name, &format!("panelshadow-{name}-drawn"), w);
+        }
         match shown {
             Some(w) => e2e_println!(
                 "     {}",

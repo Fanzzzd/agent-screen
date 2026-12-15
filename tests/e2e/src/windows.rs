@@ -55,6 +55,90 @@ impl Frame {
     }
 }
 
+/// How much of the card in the app's floating panel `window` is drawn: the
+/// share of nearly opaque pixels in a capture of the window alone, over
+/// the card less its rounded corners. A window AppKit shows but GPUI never
+/// drew is clear, 0; a drawn card is 1. The capture goes under target/e2e
+/// as `name`.
+pub fn card_drawn(name: &str, window: &Frame) -> f64 {
+    let Ok(file) = crate::capture_window(name, window.id) else {
+        return 0.0;
+    };
+    let Some(path) = file.to_str() else {
+        return 0.0;
+    };
+    let size: Vec<f64> = probe(&["imagesize", path])
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let Some(&image_width) = size.first() else {
+        return 0.0;
+    };
+    let scale = image_width / window.width;
+    // Clear of the corners' radius and the border's antialiasing.
+    let inset = 16.0;
+    let card = window.card();
+    let rect = [
+        card.x - window.x + inset,
+        card.y - window.y + inset,
+        card.width - 2.0 * inset,
+        card.height - 2.0 * inset,
+    ]
+    .map(|v| (v * scale).round().to_string());
+    probe(&["opaque", path, &rect[0], &rect[1], &rect[2], &rect[3]])
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// Whether `card`, in global points, lies whole on one screen and below
+/// its menu bar: a card that drops from the menu bar icon is under it.
+pub fn on_screen_below_menu_bar(card: &Frame) -> bool {
+    probe(&["screens"])
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .filter_map(|v| v.parse::<f64>().ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|s| s.len() == 8)
+        .any(|s| {
+            let (x, y, w, h, visible_top) = (s[0], s[1], s[2], s[3], s[5]);
+            card.x >= x - 0.5
+                && card.x + card.width <= x + w + 0.5
+                && card.y >= visible_top - 0.5
+                && card.y + card.height <= y + h + 0.5
+        })
+}
+
+/// Check that the card in floating panel `window` is drawn and whole on a
+/// screen below the menu bar, not only that AppKit shows its window: a
+/// card whose window shows clear (0.1.55's Window Request card) fails.
+pub fn check_card_drawn(what: &str, name: &str, window: &Frame) {
+    let drawn = card_drawn(name, window);
+    check(
+        &format!("{what}: its card draws"),
+        drawn > 0.95,
+        format!("{:.0} % of the card opaque", drawn * 100.0),
+    );
+    let card = window.card();
+    check(
+        &format!("{what}: its card is on screen, below the menu bar"),
+        on_screen_below_menu_bar(&card),
+        serde_json::json!(card).to_string(),
+    );
+}
+
+/// The test app's floating panel window whose card is `width` points
+/// wide, as the whole window, margin included.
+pub fn card_window_of(pid: u32, width: f64) -> Option<Frame> {
+    windows_of(pid)
+        .into_iter()
+        .find(|w| w.layer > 0 && same_pt(w.card().width, width))
+}
+
 /// The test app's floating card `width` points wide (the Help Card and
 /// the cards that drop from the menu bar icon are 320), as the card alone,
 /// less the margin its window keeps for the card's shadow.
