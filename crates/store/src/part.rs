@@ -405,16 +405,16 @@ pub(crate) enum Lock {
 pub(crate) enum LockError {
     /// The lock file couldn't be created or opened, such as in a state folder
     /// that isn't a directory.
-    #[error("could not open recovery lock: {0}")]
+    #[error("could not open lock file: {0}")]
     Open(std::io::Error),
     /// The OS refused the `flock` syscall on the opened lock file.
-    #[error("could not acquire recovery lock: {0}")]
+    #[error("could not acquire lock file: {0}")]
     Lock(std::io::Error),
     /// The database path had no filename component.
     #[error("database path has no filename")]
     MissingName,
     /// Another process held it past `RECOVER_WAIT`.
-    #[error("another process held recovery lock past deadline")]
+    #[error("another process held lock file past deadline")]
     Busy,
 }
 
