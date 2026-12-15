@@ -183,8 +183,12 @@ squash="$(git rev-parse HEAD)"
 git push -q origin main
 git push -q origin "$r1:refs/pull/551/head"
 # A run picked the nightly before this merge, and knope pushes after it.
+# A later commit date makes knope's commit differ from the branch's, or
+# git would have nothing to push and run no hook. A global hooksPath, as
+# a runner may set, must not hide the hook.
 git checkout -q --detach "$n1"
-run knope prepare-release
+printf '[core]\n\thooksPath = %s\n' "$tmp/no-hooks" > "$tmp/global-config"
+GIT_CONFIG_GLOBAL="$tmp/global-config" GIT_COMMITTER_DATE="@$((NOW + hour)) +0000" run knope prepare-release
 if [[ "$ran_status" != 0 && "$ran_out" == *"main is at 0.1.55 now, not 0.1.54"* &&
   "$(git rev-parse refs/remotes/origin/release)" == "$r1" ]]; then
   pass "a release merged after the pick stops the push"
@@ -282,6 +286,12 @@ else
 fi
 expect "a run on the same nightly leaves the branch" 0 "already sits on" "$pick" --skip-soak
 expect "--regenerate rebuilds it" 0 "update=true" "$pick" --skip-soak --regenerate
+git checkout -q main
+# knope pushed the skip_soak branch and failed to open the pull request,
+# before any nightly of this version has soaked.
+FAKE_NO_PR=1 expect "a failed skip_soak pull request is rebuilt before any nightly soaks" 0 "commit=$n3" "$pick"
+git checkout -q main
+expect "with its pull request open, nothing soaked leaves it" 0 "already sits on" "$pick"
 
 # A soaked older nightly does not replace the newer one skip_soak chose.
 git checkout -q main

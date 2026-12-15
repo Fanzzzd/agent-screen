@@ -103,19 +103,17 @@ while read -r tag type published commit; do
 done < <(git for-each-ref --sort=-taggerdate \
   --format='%(refname:short) %(objecttype) %(taggerdate:unix) %(*objectname)' refs/tags/nightly-build/)
 
-if [[ -z "$picked" ]]; then
-  echo "No nightly of main since $version has run $((soak / 3600)) h yet.${fresh:+ The newest is $fresh.}"
-  out "update=false"
-  exit 0
+if [[ -n "$picked" ]]; then
+  echo "$picked_tag at $picked is the newest soaked nightly of main since $version."
+  [[ -n "$fresh" ]] && echo "The newer $fresh."
 fi
-echo "$picked_tag at $picked is the newest soaked nightly of main since $version."
-[[ -n "$fresh" ]] && echo "The newer $fresh."
 
 # A newer nightly the branch carries, as --skip-soak leaves it, stays
-# until a newer one soaks, even when the branch is rebuilt.
+# until a newer one soaks, even when the branch is rebuilt, and even when
+# no nightly has soaked yet.
 base="$(git rev-parse -q --verify 'refs/remotes/origin/release^1^{commit}' || true)"
-if [[ -n "$base" && "$base" != "$picked" ]] && git merge-base --is-ancestor "$picked" "$base" &&
-  current "$base"; then
+if [[ -n "$base" && "$base" != "$picked" ]] &&
+  { [[ -z "$picked" ]] || git merge-base --is-ancestor "$picked" "$base"; } && current "$base"; then
   base_tag="$(git for-each-ref --sort=-taggerdate --count=1 --format='%(refname:short)' \
     --points-at "$base" refs/tags/nightly-build/)"
   if [[ -n "$base_tag" ]]; then
@@ -123,6 +121,12 @@ if [[ -n "$base" && "$base" != "$picked" ]] && git merge-base --is-ancestor "$pi
     picked="$base"
     picked_tag="$base_tag"
   fi
+fi
+
+if [[ -z "$picked" ]]; then
+  echo "No nightly of main since $version has run $((soak / 3600)) h yet.${fresh:+ The newest is $fresh.}"
+  out "update=false"
+  exit 0
 fi
 
 if ! git ls-tree --name-only "$picked" .changeset/ | grep -q '\.md$'; then
@@ -155,9 +159,13 @@ fi
 # knope pushes the release branch itself. A release pull request merged
 # since this run read main bumps main's version, and the branch built here
 # would bring an old release back: the hook re-reads main just before the
-# push and refuses it then.
-hook="$(git rev-parse --git-path hooks/pre-push)"
-mkdir -p "$(dirname "$hook")"
+# push and refuses it then. The hook lives in a directory of its own that
+# the repository's config names, so no hooksPath of the runner's global or
+# system config hides it.
+hooks="$(cd "$(git rev-parse --git-dir)" && pwd)/release-hooks"
+mkdir -p "$hooks"
+git config core.hooksPath "$hooks"
+hook="$hooks/pre-push"
 cat > "$hook" << HOOK
 #!/usr/bin/env bash
 set -euo pipefail
