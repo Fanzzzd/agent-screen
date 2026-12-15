@@ -8,6 +8,7 @@ use crate::core::Core;
 use crate::model::{DisplayId, EndReason};
 use crate::phone::{self, ActionKind};
 use agent_screen_model::phone::PhoneInfo;
+use agent_screen_model::phone_tree::PhoneTree;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -82,6 +83,27 @@ pub(super) async fn window_state(
     Ok(out)
 }
 
+/// Validate any requested `root` and look up the target `number` in the
+/// phone's cached element tree before performing an action or `read_text`.
+pub(super) fn resolve_phone_element(
+    tree: &PhoneTree,
+    root: Option<usize>,
+    number: usize,
+) -> Result<&agent_screen_model::phone_tree::PhoneNode, ControlError> {
+    if let Some(root) = root
+        && tree.find(root).is_none()
+    {
+        return Err(ControlError::invalid(format!(
+            "element [{root}] not found in current phone UI tree"
+        )));
+    }
+    tree.find(number).ok_or_else(|| {
+        ControlError::not_found(format!(
+            "element [{number}] is not in the last tree; call get_window_state again"
+        ))
+    })
+}
+
 /// An element action on the last tree `windowState` read: `press`, `click`
 /// and `focus` tap; `double_click` double-taps; `right_click` and `show_menu`
 /// long-press; `set_value` and `insert_text` tap and type; `read_text` reads.
@@ -95,6 +117,7 @@ pub(super) async fn element_action(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     screen_window(wire::window_id_arg(p))?;
+    let scope = wire::read_scope(p)?;
     let wire::ElementActionBody {
         element,
         action,
@@ -108,11 +131,7 @@ pub(super) async fn element_action(
         let tree = c.phone_trees.get(&info.id).ok_or_else(|| {
             ControlError::invalid("no element tree for this phone yet; call get_window_state first")
         })?;
-        let node = tree.find(number).ok_or_else(|| {
-            ControlError::not_found(format!(
-                "element [{number}] is not in the last tree; call get_window_state again"
-            ))
-        })?;
+        let node = resolve_phone_element(tree, scope.root, number)?;
         Ok::<_, ControlError>((node.center(), node.label.clone(), node.value.clone()))
     })?;
     if action == "read_text" {

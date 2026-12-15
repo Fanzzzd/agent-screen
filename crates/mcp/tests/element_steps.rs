@@ -318,15 +318,16 @@ async fn subtree_reads_forward_scope_and_keep_change_baselines_separate() {
     )
     .await;
     // result "none" reads the scoped state too, for its strayed-window
-    // note and its change baseline.
-    assert_eq!(reads, 8);
+    // note and its change baseline; rooted actions no longer run a
+    // redundant preflight windowState before acting.
+    assert_eq!(reads, 6);
 }
 
 #[tokio::test]
-async fn scoped_actions_preflight_legacy_peers_and_keep_success_when_the_root_is_removed() {
-    let (_, legacy_actions, actions) = run_session(
-        (HashSet::<u64>::new(), 0usize, 0usize),
-        |(removed, legacy_actions, actions), method, req| {
+async fn scoped_actions_keep_success_when_the_root_is_removed() {
+    let (_, actions) = run_session(
+        (HashSet::<u64>::new(), 0usize),
+        |(removed, actions), method, req| {
             let p = &req["params"];
             let root = p["root"].as_u64();
             match method {
@@ -334,20 +335,10 @@ async fn scoped_actions_preflight_legacy_peers_and_keep_success_when_the_root_is
                 "windowState" if removed.contains(&root.unwrap()) => {
                     Reply::Err("invalid", "the root element no longer belongs to this window")
                 }
-                // A legacy app ignores root and returns a whole-window tree.
-                "windowState" if root.unwrap() >= 99 => {
-                    Reply::Ok(json!({"tree":"[0] window","elements":1,"data":"","mimeType":"image/png"}))
-                }
                 "windowState" => Reply::Ok(json!({
                     "root": root, "tree": format!("[{}] row", root.unwrap()),
                     "elements": 1, "data": "", "mimeType": "image/png"
                 })),
-                "elementAction" if root.unwrap() >= 99 => {
-                    *legacy_actions += 1;
-                    let key = if p["action"] == "read_text" { "text" } else { "menu" };
-                    let val = if p["action"] == "read_text" { "legacy text" } else { "[5] menuitem" };
-                    Reply::Ok(json!({key: val}))
-                }
                 "elementAction" => {
                     *actions += 1;
                     removed.insert(root.unwrap());
@@ -368,21 +359,10 @@ async fn scoped_actions_preflight_legacy_peers_and_keep_success_when_the_root_is
                 );
                 assert!(reply_text(&reply).starts_with("Done"), "{reply}");
             }
-            for (root, action) in [(99, "press"), (99, "read_text"), (100, "press")] {
-                let reply = mcp.call(
-                    "act_on_element",
-                    &json!({"display_id":7,"window_id":8,"root":root,"element":10,"action":action,"result":"none"}),
-                );
-                assert!(assert_err(&reply).contains("did not confirm"));
-            }
         },
     )
     .await;
     assert_eq!(actions, 3);
-    assert_eq!(
-        legacy_actions, 0,
-        "an unsupported scoped action reached the old app"
-    );
 }
 
 #[tokio::test]

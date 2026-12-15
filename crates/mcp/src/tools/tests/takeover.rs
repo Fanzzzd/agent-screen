@@ -93,15 +93,6 @@ fn a_help_request_says_how_the_user_answered() {
     // In a Takeover the user is still at the display.
     let busy = wait(json!({ "resolution": "timedOut", "request": null }));
     assert!(note(&busy).contains("still operating"), "{busy}");
-
-    // An app built before resolutions still reads right.
-    let old = wait(json!({ "outcome": "timedOut", "helpOpen": true, "controlAsked": false }));
-    assert!(
-        note(&old).contains("hasn't answered your Help Request"),
-        "{old}"
-    );
-    let old = wait(json!({ "outcome": "returned" }));
-    assert!(note(&old).contains("You have control"), "{old}");
 }
 
 #[test]
@@ -347,14 +338,12 @@ async fn a_refused_resume_asks_the_user_nothing() {
     }
 }
 
-/// An app from before ADR 0027 reads resume as a Control Request: the
-/// call waits for the answer as reason does.
 #[tokio::test]
-async fn a_resume_to_an_old_app_waits_as_a_request_does() {
-    let (control, called) = scripted(vec![
-        ("requestControl", Ok(json!({ "requested": true }))),
-        ("waitForControl", Ok(json!({ "resolution": "handedBack" }))),
-    ]);
+async fn resume_never_falls_through_to_wait_for_control() {
+    let (control, called) = scripted(vec![(
+        "requestControl",
+        Ok(json!({ "resumed": false, "refused": "notInTakeover" })),
+    )]);
     let args = json!({ "display_id": 7, "resume": "The inbox shows.", "signal_id": 3 });
     let Output::Object(out) = request_control(decode(args.as_object().unwrap()).unwrap(), &control)
         .await
@@ -363,5 +352,6 @@ async fn a_resume_to_an_old_app_waits_as_a_request_does() {
         panic!("an object");
     };
     assert_eq!(out["control"], "agent", "{out}");
-    assert_eq!(*called.lock(), ["requestControl", "waitForControl"]);
+    assert_eq!(out["resumed"], false);
+    assert_eq!(*called.lock(), ["requestControl"]);
 }

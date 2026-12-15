@@ -38,8 +38,10 @@ pub(crate) fn text(value: impl Into<String>) -> Value {
     json!({ "type": "text", "text": value.into() })
 }
 
-fn image(data: &Value, mime_type: &Value) -> Value {
-    json!({ "type": "image", "data": data, "mimeType": mime_type })
+fn reply_image(reply: &Object) -> Option<Value> {
+    let data = reply.get("data").and_then(Value::as_str)?;
+    let mime_type = reply.get("mimeType").and_then(Value::as_str)?;
+    Some(json!({ "type": "image", "data": data, "mimeType": mime_type }))
 }
 
 /// Resolves when the client cancels the call.

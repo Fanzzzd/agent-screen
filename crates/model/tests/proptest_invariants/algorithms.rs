@@ -4,7 +4,7 @@ use agent_screen_model::budget::{BUDGET_MS, ColorState, MadeLimit};
 use agent_screen_model::keychord::{KeyChord, Modifiers, ParseError};
 use agent_screen_model::model::Rect;
 use agent_screen_model::phone_tree;
-use agent_screen_model::tree::{changes, cut_depth};
+use agent_screen_model::tree::changes;
 use agent_screen_model::typing::{landed, landed_in, typed_text};
 use agent_screen_model::web_preview::{PreviewToken, TOKEN_HEX_LEN};
 use pretty_assertions::assert_eq as pretty_assert_eq;
@@ -308,13 +308,10 @@ proptest! {
     }
 
     #[test]
-    fn tree_diff_is_reflexive_cut_depth_conserves_counts_and_phone_xml_never_panics(
+    fn tree_diff_is_reflexive_and_phone_xml_never_panics(
         lines in prop::collection::vec((0_usize..=5, "[a-z]{1,10}"), 0..=40),
-        depth in 0_usize..=6,
         xml in "\\PC{0,128}",
     ) {
-        let total = lines.len();
-        let max_indent = lines.iter().map(|(indent, _)| *indent).max().unwrap_or(0);
         let tree: String = lines
             .into_iter()
             .enumerate()
@@ -325,27 +322,6 @@ proptest! {
             .collect::<Vec<_>>()
             .join("\n");
         prop_assert_eq!(changes(&tree, &tree), None);
-        let cut = cut_depth(&tree, depth);
-        if depth >= max_indent {
-            prop_assert_eq!(&cut, &tree);
-        }
-        let mut accounted = 0_usize;
-        for line in cut.lines() {
-            let trimmed = line.trim_start();
-            let line_depth = (line.len() - trimmed.len()) / 2;
-            if let Some(rest) = trimmed.strip_prefix("… ") {
-                let hidden: usize = rest
-                    .strip_suffix(" more inside")
-                    .and_then(|n| n.parse().ok())
-                    .unwrap();
-                prop_assert_eq!(line_depth, depth + 1);
-                accounted += hidden;
-            } else {
-                prop_assert!(line_depth <= depth);
-                accounted += 1;
-            }
-        }
-        prop_assert_eq!(accounted, total);
         drop(phone_tree::parse_android_xml(&xml));
         drop(phone_tree::parse_ios_xml(&xml, 3.0));
     }

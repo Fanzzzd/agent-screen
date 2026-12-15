@@ -2,7 +2,7 @@ use super::args::{parse_expect_seconds, parse_purpose, parse_user_instruction};
 use super::schema::displays::{
     CreateDisplayParams, EndDisplayParams, RecordActionParam, RecordDisplayParams, UseDisplayParams,
 };
-use super::{Output, image};
+use super::{Output, reply_image};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
     AdoptGroup, ControlMethod, CreateDisplayRequest, DisplayOnlyRequest, UsePhoneDisplayRequest,
@@ -33,14 +33,6 @@ pub(super) async fn create_display(
             })
             .collect::<Vec<_>>()
     });
-    // The same pids flat, for an app older than ADR 0016, which
-    // reads only `adopt` (ADR 0005).
-    let adopt = orphans.as_ref().map(|groups| {
-        groups
-            .iter()
-            .flat_map(|(_, pids)| pids.clone())
-            .collect::<Vec<_>>()
-    });
     // Its windows' Window Turns from before the restart, whenever there
     // are any (ADR 0030).
     let turns = Some(control.ledger().orphan_turns(&session.key)).filter(|t| !t.is_empty());
@@ -55,7 +47,6 @@ pub(super) async fn create_display(
                 width: p.width,
                 height: p.height,
                 new,
-                adopt,
                 adopt_groups: groups,
                 turns,
             },
@@ -74,9 +65,6 @@ pub(super) async fn create_display(
             &session.key,
             reused,
         );
-    }
-    if let Some(error) = needs_newer_app(new, &reply) {
-        return Err(error);
     }
     let mut out = json!({
         "display_id": reply.get("displayId"),
@@ -267,9 +255,9 @@ async fn use_phone(
             out[key] = value.clone();
         }
     }
-    Ok(match (reply.get("data"), reply.get("mimeType")) {
-        (Some(data), Some(mime)) => Output::ObjectWithImage(out, image(data, mime)),
-        _ => Output::Object(out),
+    Ok(match reply_image(&reply) {
+        Some(img) => Output::ObjectWithImage(out, img),
+        None => Output::Object(out),
     })
 }
 
@@ -379,22 +367,6 @@ pub(super) fn end_output(list: &Object) -> Value {
         note.push_str(" The windows the user handed over go back to them.");
     }
     json!({ "ended": true, "review": review, "returned": returned, "note": note })
-}
-
-/// `create_display`'s note after the app quit and took the session's
-/// display with it.
-/// `new: true` answered by an app older than ADR 0016, which ignores it
-/// and reuses the session's display: say so, rather than hand the agent
-/// the display it already has as if it were another.
-pub(super) fn needs_newer_app(new: bool, reply: &Object) -> Option<ControlError> {
-    let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
-    let able = reply.get("multiDisplay").and_then(Value::as_bool) == Some(true);
-    (new && reused && !able).then(|| {
-        ControlError::new("failed", format!(
-            "the running Agent Screen app is older than this MCP server and can't give a session a second display. Ask the user to update Agent Screen. Until then, keep using display {}",
-            reply.get("displayId").and_then(Value::as_u64).unwrap_or_default()
-        ))
-    })
 }
 
 const RESTARTED: &str = "Agent Screen quit since your last call and restarted; your earlier display ended with it, and macOS moved its windows to the user's screen. Windows of apps you launched there are strays now: list_windows with strays: true, then place_window.";

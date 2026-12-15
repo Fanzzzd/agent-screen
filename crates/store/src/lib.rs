@@ -35,7 +35,6 @@ pub mod records;
 pub mod seal;
 
 pub use dump::{Dump, Row, ScopeDump};
-pub use migration::VERSION;
 pub use seal::{Check, FileSealer, Sealed, Sealer};
 
 use rusqlite::TransactionBehavior;

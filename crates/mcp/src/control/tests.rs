@@ -84,42 +84,51 @@ async fn every_request_names_the_session_of_its_tool_call() {
 }
 
 #[test]
-fn control_error_code_round_trips_and_detects_unknown_method() {
+fn control_error_code_classifies_dispatched_codes() {
     for (raw, expected) in [
-        ("invalid", ErrorCode::Invalid),
         ("not_found", ErrorCode::NotFound),
         ("off_screen", ErrorCode::OffScreen),
         ("ended", ErrorCode::Ended),
-        ("front_blocked", ErrorCode::FrontBlocked),
-        ("takeover", ErrorCode::Takeover),
-        ("app_busy", ErrorCode::AppBusy),
-        ("input_pending", ErrorCode::InputPending),
         ("unavailable", ErrorCode::Unavailable),
-        ("failed", ErrorCode::Failed),
-        ("away", ErrorCode::Away),
-        ("unsupported", ErrorCode::Unsupported),
-        ("window_pending", ErrorCode::WindowPending),
-        ("blocked", ErrorCode::Blocked),
-        ("locked", ErrorCode::Locked),
-        ("permission", ErrorCode::Permission),
-        ("disabled", ErrorCode::Disabled),
-        ("window_in_use", ErrorCode::WindowInUse),
-        ("future_code", ErrorCode::Other("future_code".into())),
+        ("invalid", ErrorCode::Other),
+        ("future_code", ErrorCode::Other),
     ] {
-        let parsed = ErrorCode::parse(raw);
-        assert_eq!(parsed, expected);
-        assert_eq!(parsed.as_str(), raw);
+        assert_eq!(ErrorCode::parse(raw), expected);
     }
 
-    let legacy = ControlError::invalid("unknown method waitForChange");
-    assert!(legacy.is_unknown_method());
-    let future = ControlError::new("unknown_method", "no handler");
-    assert!(future.is_unknown_method());
-    let other_invalid = ControlError::invalid("display_id is required");
-    assert!(!other_invalid.is_unknown_method());
-    // `ControlError` implements `std::error::Error`.
-    let err_ref: &dyn std::error::Error = &legacy;
-    assert_eq!(err_ref.to_string(), "invalid: unknown method waitForChange");
+    let err = ControlError::invalid("display_id is required");
+    let err_ref: &dyn std::error::Error = &err;
+    assert_eq!(err_ref.to_string(), "invalid: display_id is required");
+}
+
+#[tokio::test]
+async fn malformed_control_reply_fails_instead_of_returning_empty_ok() {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let (cr, cw) = tokio::io::split(client);
+    let control = Control::default();
+    *control.connection.lock().await = Some(attach(Box::new(cr), Box::new(cw)));
+    let responder = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut reader = BufReader::new(&mut server);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        let id = req["id"].as_u64().unwrap();
+        server
+            .write_all(format!("{{\"id\":{id},\"result\":123}}\n").as_bytes())
+            .await
+            .unwrap();
+    });
+    let err = control
+        .call(
+            ControlMethod::Settle,
+            &crate::protocol::DisplayOnlyRequest { display_id: 7 },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "failed");
+    assert!(err.message.contains("malformed"), "{}", err.message);
+    responder.await.unwrap();
 }
 
 #[tokio::test]

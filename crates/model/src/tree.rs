@@ -157,39 +157,6 @@ fn number(line: &str) -> Option<usize> {
     rest.split_once(']')?.0.parse().ok()
 }
 
-fn depth(line: &str) -> usize {
-    (line.len() - line.trim_start().len()) / 2
-}
-
-/// The tree without elements nested deeper than `max_depth` levels, 0
-/// being the window's own children. Where elements are left out, a line
-/// says how many, so the agent knows to look deeper.
-pub fn cut_depth(tree: &str, max_depth: usize) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut hidden = 0;
-    let mut hidden_at = 0;
-    let flush = |out: &mut Vec<String>, hidden: &mut usize, at: usize| {
-        if *hidden > 0 {
-            out.push(format!("{}… {} more inside", "  ".repeat(at), hidden));
-            *hidden = 0;
-        }
-    };
-    for line in tree.lines() {
-        let d = depth(line);
-        if d > max_depth {
-            if hidden == 0 {
-                hidden_at = max_depth + 1;
-            }
-            hidden += 1;
-            continue;
-        }
-        flush(&mut out, &mut hidden, hidden_at);
-        out.push(line.to_string());
-    }
-    flush(&mut out, &mut hidden, hidden_at);
-    out.join("\n")
-}
-
 /// What changed from one tree of a window to the next, by element number:
 /// numbers keep naming the same element across trees. New elements and
 /// changed ones show their new line, gone ones their old line. None when
@@ -391,27 +358,6 @@ Menu bar (press a title to list its items):
         });
         assert!(cycle.truncated);
         assert_eq!(cycle.visited, MAX_VISITS);
-    }
-
-    #[test]
-    fn a_depth_cut_keeps_the_top_and_counts_what_it_hides() {
-        insta::assert_snapshot!(cut_depth(TREE, 0), @r###"
-        [0] toolbar
-          … 4 more inside
-        [5] textfield "Search" at (600,20) 200×24
-        Menu bar (press a title to list its items):
-        [6] menubaritem "File"
-        "###);
-        insta::assert_snapshot!(cut_depth(TREE, 1), @r###"
-        [0] toolbar
-          [1] button "Reply" at (40,20) 30×30
-          [2] group "Folders"
-            … 2 more inside
-        [5] textfield "Search" at (600,20) 200×24
-        Menu bar (press a title to list its items):
-        [6] menubaritem "File"
-        "###);
-        assert_eq!(cut_depth(TREE, 5), TREE);
     }
 
     #[test]

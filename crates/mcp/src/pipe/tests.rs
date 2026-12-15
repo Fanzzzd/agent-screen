@@ -485,6 +485,22 @@ async fn an_app_that_wont_start_or_predates_the_pipe_fails_the_request() {
             .unwrap()
             .contains("older than this MCP server")
     );
+
+    // A non-legacy refusal surfaces the app's actual reason instead of TOO_OLD.
+    client.send(initialize()).await;
+    let mut app = FakeApp::accept(&mut accepted).await;
+    assert_eq!(app.next().await["method"], HELLO_METHOD);
+    app.send(
+        json!({ "id": 0, "error": { "code": "invalid", "message": "bad hello: no connection" } }),
+    )
+    .await;
+    let refused = client.next().await;
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bad hello: no connection")
+    );
 }
 
 #[tokio::test]

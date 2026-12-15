@@ -32,7 +32,7 @@ use tokio::task::{JoinHandle, JoinSet};
 pub const PIPE_PROTOCOL_VERSION: u32 = 2;
 
 /// The method of a pipe's first line.
-pub const HELLO_METHOD: &str = "pipe";
+const HELLO_METHOD: &str = "pipe";
 
 /// The id the pipe gives the client's `initialize` when it replays it to a
 /// restarted app; the app's reply to it never reaches the client.
@@ -315,22 +315,12 @@ where
                 match open(&connect, &hello, &to_client, &mut forwarders).await {
                     Ok(mut opened) => {
                         connected_before = true;
-                        if hello.resumed && initialize.is_some() {
-                            // The line about to go is the client's own
-                            // notifications/initialized: send it once.
-                            let notify = initialized
-                                && method.as_deref() != Some("notifications/initialized");
-                            let (done_tx, done_rx) = oneshot::channel();
-                            *opened.replay.lock() = Some(done_tx);
-                            if replay(&mut opened.writer, initialize.as_ref(), notify).await {
-                                opened.replay_done = Some(done_rx);
-                            } else {
-                                // Leave `opened.replay` intact so the abandoned
-                                // connection's forwarder still swallows a late
-                                // synthetic reply if `initialize` was delivered
-                                // before the write failed on `initialized`.
-                                continue;
-                            }
+                        if hello.resumed
+                            && let Some(init) = initialize.as_ref()
+                            && !start_replay(&mut opened, init, initialized, method.as_deref())
+                                .await
+                        {
+                            continue;
                         }
                         pending_sets.retain(|set| set.lock().is_some());
                         pending_sets.push(opened.inflight.clone());
@@ -471,8 +461,20 @@ where
         Ok(_) => return Err(CLOSED.into()),
         Err(_) => return Err(NO_ANSWER.into()),
     }
-    let answer: Value = serde_json::from_str(answer.trim_end()).unwrap_or_default();
+    let Ok(answer) = serde_json::from_str::<Value>(answer.trim_end()) else {
+        return Err("Agent Screen sent a malformed handshake reply.".into());
+    };
     if answer["result"]["version"].as_u64() != Some(u64::from(PIPE_PROTOCOL_VERSION)) {
+        if let Some(error) = answer.get("error") {
+            let code = error.get("code").and_then(Value::as_str);
+            let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+            if code == Some("invalid") && message.starts_with("unknown method") {
+                return Err(TOO_OLD.into());
+            }
+            if !message.is_empty() {
+                return Err(message.to_string());
+            }
+        }
         return Err(TOO_OLD.into());
     }
     let inflight: Inflight = Arc::new(Mutex::new(Some(HashMap::new())));
@@ -491,12 +493,30 @@ where
     })
 }
 
+/// Send the synthetic `initialize` replay on a resumed connection and arm the
+/// per-connection filter. Leaves `opened.replay` intact on write failure so the
+/// abandoned forwarder still swallows any late synthetic reply.
+async fn start_replay(
+    opened: &mut App,
+    initialize: &Value,
+    initialized: bool,
+    current_method: Option<&str>,
+) -> bool {
+    let notify = initialized && current_method != Some("notifications/initialized");
+    let (done_tx, done_rx) = oneshot::channel();
+    *opened.replay.lock() = Some(done_tx);
+    if replay(&mut opened.writer, initialize, notify).await {
+        opened.replay_done = Some(done_rx);
+        true
+    } else {
+        false
+    }
+}
+
 /// The client's handshake again, for a restarted app, under the pipe's own
 /// id. Returns whether the replay write succeeded.
-async fn replay(writer: &mut Writer, initialize: Option<&Value>, initialized: bool) -> bool {
-    let Some(mut initialize) = initialize.cloned() else {
-        return false;
-    };
+async fn replay(writer: &mut Writer, initialize: &Value, initialized: bool) -> bool {
+    let mut initialize = initialize.clone();
     initialize["id"] = json!(REPLAY_ID);
     let mut lines = reply_line(&initialize);
     if initialized {
