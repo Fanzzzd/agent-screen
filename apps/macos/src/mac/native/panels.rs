@@ -1,7 +1,8 @@
 use super::{keep, later, main_runloop};
 use block2::RcBlock;
+use objc2::ffi::object_setClass;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, Message, msg_send, sel};
 use objc2_app_kit::{
     NSAnimationContext, NSApplication, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
@@ -35,7 +36,9 @@ pub(crate) fn own_shadow(window: &NSWindow, margin: [f64; 4]) {
     // Callers hold GPUI's `App` while they set a window up, and the frame
     // change calls GPUI's resize callback, which needs the `App` and then
     // only logs "RefCell already borrowed". On the next turn of the run
-    // loop the callback finds it free.
+    // loop the callback finds it free. Call it before `set_keyable` or
+    // `set_keyable_while_typing`, whose class change must come after this
+    // one (`subclass_later`).
     let titled = window.retain();
     later(move || {
         let responder = titled.firstResponder();
@@ -168,48 +171,66 @@ pub(crate) fn style_panel(window: &NSWindow, level: isize) {
 /// key and main for every window, so each window gets a subclass of its
 /// own class that answers for it. Never main, either way.
 pub(crate) fn set_keyable(window: &NSWindow, keyable: bool) {
-    use objc2::ffi::object_setClass;
-    use objc2::runtime::{AnyClass, Bool, ClassBuilder, Sel};
-    extern "C-unwind" fn yes(_: &AnyObject, _: Sel) -> Bool {
+    extern "C-unwind" fn yes(_: *mut AnyObject, _: Sel) -> Bool {
         // Not while the Help Card gives the keyboard back: AppKit must not
         // hand it to the Viewer instead of the user's app.
         Bool::new(!GIVING_BACK.load(std::sync::atomic::Ordering::Relaxed))
     }
-    extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
-        Bool::NO
+    if keyable {
+        subclass_later(window, "Keyable", yes);
+    } else {
+        subclass_later(window, "Unkeyable", never);
     }
-    let base = window.class();
-    let name = format!(
-        "AgentScreen{}{}",
-        if keyable { "Keyable" } else { "Unkeyable" },
-        base.name().to_string_lossy()
-    );
-    let name = std::ffi::CString::new(name).expect("class name");
-    let class = AnyClass::get(&name).or_else(|| {
-        let mut builder = ClassBuilder::new(&name, base)?;
-        // SAFETY: each implementation is an `extern "C-unwind"` function with the `(id, SEL) ->
-        // BOOL` shape of its selector, and the class is not registered yet.
-        unsafe {
-            builder.add_method(
-                sel!(canBecomeKeyWindow),
-                if keyable { yes } else { no } as extern "C-unwind" fn(_, _) -> _,
-            );
-            builder.add_method(
-                sel!(canBecomeMainWindow),
-                no as extern "C-unwind" fn(_, _) -> _,
-            );
+}
+
+extern "C-unwind" fn never(_: *mut AnyObject, _: Sel) -> Bool {
+    Bool::NO
+}
+
+/// Give `window` a subclass of its class, named `prefix` before it, that
+/// answers `canBecomeKeyWindow` with `can_become_key` and never becomes
+/// main. On the next turn of the main run loop, after the style change
+/// `own_shadow` queued before it: AppKit's title bar observes a titled
+/// window through key-value observing, which a class set over the
+/// window's own loses, and taking the title bar off afterwards throws
+/// `NSRangeException` ("Cannot remove an observer <NSTitlebarView>").
+/// The exception leaves the run loop's queue, and every block queued
+/// behind it goes too: every panel stayed titled, the Help Card and the
+/// Window Request card drew nothing, and the other cards under the menu
+/// bar sat 48 pt low (0.1.55).
+fn subclass_later(
+    window: &NSWindow,
+    prefix: &'static str,
+    can_become_key: extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool,
+) {
+    let window = window.retain();
+    later(move || {
+        let base = window.class();
+        let name = format!("AgentScreen{prefix}{}", base.name().to_string_lossy());
+        let name = std::ffi::CString::new(name).expect("class name");
+        let class = AnyClass::get(&name).or_else(|| {
+            let mut builder = ClassBuilder::new(&name, base)?;
+            // SAFETY: each implementation is an `extern "C-unwind"` function with the `(id, SEL) ->
+            // BOOL` shape of its selector, and the class is not registered yet.
+            unsafe {
+                builder.add_method(sel!(canBecomeKeyWindow), can_become_key);
+                builder.add_method(
+                    sel!(canBecomeMainWindow),
+                    never as extern "C-unwind" fn(_, _) -> _,
+                );
+            }
+            Some(builder.register())
+        });
+        if let Some(class) = class {
+            // SAFETY: `window` is a live `NSWindow`, and `class` subclasses its own class and adds only methods, no ivars, so the object's layout is unchanged.
+            unsafe {
+                object_setClass(
+                    std::ptr::from_ref::<NSWindow>(&window).cast_mut().cast(),
+                    std::ptr::from_ref::<AnyClass>(class).cast(),
+                )
+            };
         }
-        Some(builder.register())
     });
-    if let Some(class) = class {
-        // SAFETY: `window` is a live `NSWindow`, and `class` subclasses its own class and adds only methods, no ivars, so the object's layout is unchanged.
-        unsafe {
-            object_setClass(
-                std::ptr::from_ref::<NSWindow>(window).cast_mut().cast(),
-                std::ptr::from_ref::<AnyClass>(class).cast(),
-            )
-        };
-    }
 }
 
 /// Whether the Help Card may take the keyboard: only while its reply field
@@ -221,42 +242,10 @@ static CARD_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// at no other time, so a click on its buttons leaves the user's app the
 /// keyboard. Never main.
 pub(crate) fn set_keyable_while_typing(window: &NSWindow) {
-    use objc2::ffi::object_setClass;
-    use objc2::runtime::{AnyClass, Bool, ClassBuilder, Sel};
-    extern "C-unwind" fn typing(_: &AnyObject, _: Sel) -> Bool {
+    extern "C-unwind" fn typing(_: *mut AnyObject, _: Sel) -> Bool {
         Bool::new(CARD_KEYS.load(std::sync::atomic::Ordering::Relaxed))
     }
-    extern "C-unwind" fn no(_: &AnyObject, _: Sel) -> Bool {
-        Bool::NO
-    }
-    let base = window.class();
-    let name = format!("AgentScreenTyping{}", base.name().to_string_lossy());
-    let name = std::ffi::CString::new(name).expect("class name");
-    let class = AnyClass::get(&name).or_else(|| {
-        let mut builder = ClassBuilder::new(&name, base)?;
-        // SAFETY: each implementation is an `extern "C-unwind"` function with the `(id, SEL) ->
-        // BOOL` shape of its selector, and the class is not registered yet.
-        unsafe {
-            builder.add_method(
-                sel!(canBecomeKeyWindow),
-                typing as extern "C-unwind" fn(_, _) -> _,
-            );
-            builder.add_method(
-                sel!(canBecomeMainWindow),
-                no as extern "C-unwind" fn(_, _) -> _,
-            );
-        }
-        Some(builder.register())
-    });
-    if let Some(class) = class {
-        // SAFETY: `window` is a live `NSWindow`, and `class` subclasses its own class and adds only methods, no ivars, so the object's layout is unchanged.
-        unsafe {
-            object_setClass(
-                std::ptr::from_ref::<NSWindow>(window).cast_mut().cast(),
-                std::ptr::from_ref::<AnyClass>(class).cast(),
-            )
-        };
-    }
+    subclass_later(window, "Typing", typing);
 }
 
 /// The Help Card's reply field opened (true) or closed.
@@ -319,8 +308,6 @@ thread_local! {
 /// nested run loop inside it, so no GPUI task runs until it is answered.
 /// `hold` therefore does its work right away or on its own thread.
 pub(crate) fn intercept_terminate(mtm: MainThreadMarker, hold: impl Fn() -> bool + 'static) {
-    use objc2::ffi::object_setClass;
-    use objc2::runtime::{AnyClass, ClassBuilder, Sel};
     extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) -> usize {
         let later = ON_TERMINATE.with(|f| f.borrow().as_ref().is_some_and(|hold| hold()));
         // NSTerminateLater or NSTerminateNow

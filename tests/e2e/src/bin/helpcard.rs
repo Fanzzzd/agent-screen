@@ -9,8 +9,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, card_of, check, debug_pid, e2e_eprintln, e2e_println,
-    instance, json, now_ms, run, sleep_ms, start_test_app, windows_of,
+    Control, Frame, McpClient, capture, card_of, card_window_of, check, check_card_drawn,
+    debug_pid, e2e_eprintln, e2e_println, instance, json, now_ms, run, sleep_ms, start_test_app,
+    windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -68,6 +69,9 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         shown.is_some(),
         json!(shown).to_string(),
     );
+    if let Some(w) = card_window_of(pid, 320.0) {
+        check_card_drawn("a Help Request", "helpcard-window", &w);
+    }
     if let Some(s) = shown {
         let file = capture("helpcard", [s.x, s.y, s.width, s.height])?;
         e2e_println!("     card: {}", file.display());
@@ -101,11 +105,13 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         "",
     );
     // The Viewer's card is wider than the 320-pt cards'.
-    let viewer = windows_of(pid)
+    let viewer_window = windows_of(pid)
         .into_iter()
-        .map(|w| w.card())
-        .find(|c| c.width > 400.0 && c.layer > 0);
-    if let Some(v) = viewer {
+        .find(|w| w.card().width > 400.0 && w.layer > 0);
+    if let Some(w) = &viewer_window {
+        check_card_drawn("the Viewer", "helpcard-viewer-window", w);
+    }
+    if let Some(v) = viewer_window.as_ref().map(Frame::card) {
         let file = capture("viewer-header", [v.x, v.y, v.width, 60.0])?;
         e2e_println!("     header: {}", file.display());
     }
@@ -161,16 +167,24 @@ fn window_request(control: &Control, pid: u32, display_id: u64) -> Result<()> {
             "debugShow",
             json!({ "surface": "window-request", "displayId": display_id, "app": app, "title": title }),
         )?;
-        sleep_ms(300);
-        let shown = windows_of(pid)
-            .into_iter()
-            .map(|w| w.card())
-            .find(|c| c.layer > 0 && c.height < 200.0 && c.width < 450.0);
+        sleep_ms(500);
+        let window = windows_of(pid).into_iter().find(|w| {
+            let c = w.card();
+            w.layer > 0 && c.height < 200.0 && c.width < 450.0
+        });
+        let shown = window.as_ref().map(Frame::card);
         check(
             &format!("a Window Request for {app} shows its card"),
             shown.is_some(),
             json!(shown).to_string(),
         );
+        if let Some(w) = &window {
+            check_card_drawn(
+                &format!("a Window Request for {app}"),
+                &format!("windowrequest-{lang}-{name}-window"),
+                w,
+            );
+        }
         if let Some(s) = shown {
             let file = capture(
                 &format!("windowrequest-{lang}-{name}"),
