@@ -69,17 +69,24 @@ CRATE_DEPS: Dict[str, Set[str]] = {
 }
 
 # crates/model holds OS-free domain rules: pure crates (serde, thiserror,
-# rustc-hash, hex, bitflags, strum, ...) are allowed, while OS/IO/async-runtime
-# and storage crates are forbidden in normal dependencies.
+# rustc-hash, hex, bitflags, strum, ...) are allowed, while OS/syscall/FFI
+# (`*-sys`), I/O, async-runtime, storage, logging, network, and CLI crates
+# are forbidden in normal dependencies.
 MODEL_FORBIDDEN_CRATES = re.compile(
-    r"^(tokio.*|fs-err|dirs|libc|rusqlite|tempfile|plist|reqwest|hyper|mio|"
-    r"nix|signal-hook.*|notify|rmcp|tracing-subscriber|tracing-log|log)$"
+    r"^(.*[-_]sys|libc|rustix|nix|errno|mach2|redox_syscall|windows.*|winapi|"
+    r"fs[-_]err|async-fs|async-io|async-net|async-process|async-signal|"
+    r"async-executor|async-std|async-global-executor|smol|tokio.*|pollster|"
+    r"mio|polling|socket2|dirs|home|tempfile|walkdir|glob|plist|notify.*|"
+    r"fsevent.*|signal-hook.*|ctrlc|sysinfo|sys-locale|rusqlite|rsqlite-vfs|"
+    r"sqlite.*|sqlx.*|sled|redb|reqwest|hyper.*|tungstenite|rmcp|clap.*|"
+    r"log|zlog|tracing.*|ztracing.*|env_logger|fern|slog.*)$"
 )
 
 PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp"}
 MACOS_CRATES = re.compile(
-    r"^(objc2.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-video.*|"
-    r"core-media.*|dispatch2?|screencapturekit.*|gpui.*|metal.*|io-surface)$"
+    r"^(objc.*|block2?|cocoa.*|core-foundation.*|core-graphics.*|core-text.*|"
+    r"core-video.*|core-media.*|dispatch2?|screencapturekit.*|gpui.*|metal.*|"
+    r"io-surface|mach2|accesskit_macos)$"
 )
 
 APP_SRC = "apps/macos/src"

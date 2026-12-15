@@ -55,12 +55,14 @@ expect "allowed crate and module edges pass; comments ignored" pass run
 
 metadata "$(pkg agent-screen-model agent-screen-store)"
 expect "model depending on store fails" fail run
-metadata "$(pkg agent-screen-model rusqlite)"
-expect "model taking an OS/storage dependency fails" fail run
-metadata "$(pkg agent-screen-model tokio)"
-expect "model taking an async runtime dependency fails" fail run
+for bad in rusqlite tokio rustix async-fs smol libsqlite3-sys tracing objc; do
+  metadata "$(pkg agent-screen-model "$bad")"
+  expect "model taking forbidden dep $bad fails" fail run
+done
 metadata "$(pkg agent-screen-store agent-screen-model objc2-app-kit)"
 expect "store depending on a macOS binding fails" fail run
+metadata "$(pkg agent-screen-store agent-screen-model objc)"
+expect "store depending on objc fails" fail run
 metadata "$(pkg agent-screen-new)"
 expect "a workspace crate without a rule fails" fail run
 good_crates

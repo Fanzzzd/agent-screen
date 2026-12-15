@@ -19,6 +19,7 @@ use crate::protocol::ControlMethod;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -243,7 +244,7 @@ pub struct Control {
     /// The last element tree each window sent, by display, window and read scope, for
     /// `act_on_element`'s changes and `wait_for_change`, and whether its read
     /// stopped at the element budget.
-    trees: parking_lot::Mutex<FxHashMap<TreeKey, (String, bool)>>,
+    trees: parking_lot::Mutex<HashMap<TreeKey, (String, bool)>>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
     /// Cancels background tasks owned by this `Control` when dropped.

@@ -210,8 +210,18 @@ impl PolicyHold {
 
     /// None for anything but what `to_json` writes.
     pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
         // `Option<i32>` defaults to `None` when absent; require the explicit key.
-        value.get("previous")?;
+        obj.get("previous")?;
+        // Derived `Deserialize` accepts positional arrays for structs; require objects.
+        if !obj
+            .get("holders")?
+            .as_array()?
+            .iter()
+            .all(serde_json::Value::is_object)
+        {
+            return None;
+        }
         serde_json::from_value(value.clone()).ok()
     }
 }
@@ -510,9 +520,16 @@ mod tests {
             PolicyHold::from_json(&serde_json::json!({"previous": "1", "holders": []})),
             None
         );
-        // Holders by pid alone aren't holders.
+        // Holders by pid alone or positional arrays aren't valid holder objects.
         assert_eq!(
             PolicyHold::from_json(&serde_json::json!({"previous": 1, "holders": [7]})),
+            None
+        );
+        assert_eq!(PolicyHold::from_json(&serde_json::json!([1, []])), None);
+        assert_eq!(
+            PolicyHold::from_json(
+                &serde_json::json!({"previous": 1, "holders": [[1, 2, "s", "i"]]})
+            ),
             None
         );
     }
