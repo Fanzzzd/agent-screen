@@ -220,9 +220,9 @@ The pages list the MCP tools and clients by hand, and `published_lists` fails CI
 
 `mcp install` and Settings' Connect write the real clients' configs in your home folder. To try a change by hand, run the CLI with a temporary home, which keeps every config path inside it: `env -i HOME=$(mktemp -d) PATH=/usr/bin:/bin target/debug/AgentScreen mcp install --client cursor,goose`. No e2e script runs either.
 
-### Mutation testing and fuzzing (offline)
+### Offline verification, benchmarks, and analysis
 
-Mutation testing and libFuzzer targets stay outside hot PR CI and run on demand:
+Mutation testing, fuzzing, Miri, microbenchmarks, coverage, and binary-size checks stay outside hot PR CI and run on demand:
 
 ```sh
 # Mutation testing on crates/model (configured in .cargo/mutants.toml; requires cargo-mutants)
@@ -234,6 +234,16 @@ cargo +nightly fuzz run keychord_parse -- -max_total_time=60
 cargo +nightly fuzz run jsonc_parse -- -max_total_time=60
 cargo +nightly fuzz run control_ndjson -- -max_total_time=60
 cargo +nightly fuzz run tree_diff -- -max_total_time=60
+
+# Model microbenchmarks (divan; crates/model/benches/hot_paths.rs)
+pnpm bench:model
+
+# Bounded Miri check on pure-Rust model modules (requires nightly + miri component)
+pnpm check:miri
+
+# Workspace coverage LCOV report (requires cargo-llvm-cov) and release binary crate bloat (requires cargo-bloat)
+pnpm check:cov
+pnpm check:bloat
 ```
 
 End-to-end scripts drive the real app. Each is one file in `tests/e2e/src/bin`, run with `cargo e2e NAME`. `tests/e2e/src/manifest.rs` lists them all: the areas each covers, its tier, how it drives the app, whether you must keep your hands off the Mac while it runs, and the most displays it makes. A unit test fails when a script has no entry there, or when its line below sits under another area than its first.

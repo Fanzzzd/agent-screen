@@ -3,9 +3,8 @@
 //! reads the tree. Trees are `get_window_state`'s text form; `tree::changes`
 //! makes the + / ~ / - list.
 
-use rustc_hash::FxHashSet;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 /// Seconds a wait lasts when the agent gives none: long enough for a page
@@ -339,7 +338,7 @@ fn gained(m: &Match, from: &str, to: &str) -> Vec<String> {
     for hit in &old {
         *had.entry(&hit.key).or_default() += 1;
     }
-    let old_numbers: FxHashSet<usize> = old.iter().filter_map(|h| h.number).collect();
+    let old_numbers: HashSet<usize> = old.iter().filter_map(|h| h.number).collect();
     let mut by_key: HashMap<&str, Vec<&Hit>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for hit in &new {

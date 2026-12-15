@@ -98,6 +98,26 @@ cat > "$tmp/meta.json" <<'JSON'
 }
 JSON
 expect "model dev-dependency pulling libc transitively still passes" pass run
+cat > "$tmp/meta.json" <<'JSON'
+{
+  "workspace_members": ["agent-screen-model#0.1.0"],
+  "packages": [
+    {"id": "agent-screen-model#0.0.1-external", "name": "agent-screen-model", "dependencies": []},
+    {"id": "agent-screen-model#0.1.0", "name": "agent-screen-model", "dependencies": [{"name": "innocent-wrapper", "kind": null}]},
+    {"id": "innocent-wrapper#0.1.0", "name": "innocent-wrapper", "dependencies": [{"name": "libc", "kind": null}]},
+    {"id": "libc#0.2.0", "name": "libc", "dependencies": []}
+  ],
+  "resolve": {
+    "nodes": [
+      {"id": "agent-screen-model#0.0.1-external", "deps": []},
+      {"id": "agent-screen-model#0.1.0", "deps": [{"pkg": "innocent-wrapper#0.1.0", "dep_kinds": [{"kind": null}]}]},
+      {"id": "innocent-wrapper#0.1.0", "deps": [{"pkg": "libc#0.2.0", "dep_kinds": [{"kind": null}]}]},
+      {"id": "libc#0.2.0", "deps": []}
+    ]
+  }
+}
+JSON
+expect "external package with same name cannot shadow workspace model in transitive check" fail run
 for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal; do
   metadata "$(pkg agent-screen-store agent-screen-model "$mac")"
   expect "store depending on macOS binding $mac fails" fail run
