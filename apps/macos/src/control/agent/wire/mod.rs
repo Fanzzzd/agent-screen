@@ -28,8 +28,9 @@ pub(in crate::control) use input::{
     ClickParams, DragParams, HoldKeyParams, InputQueueParams, KeyParams, MouseButtonParams,
     ScrollParams, TypeParams, aimed_popup_value, click_params, drag_button_or_left,
     drag_origin_hint, drag_params, front_queue_operation, front_queue_params, hold_key_params,
-    input_queue_params, key_params, key_text, modifiers, mouse_button_params, point_hint, point_xy,
-    popup_click_or_drag_point, popup_hold_next, popup_point, scroll_params, type_params,
+    input_queue_params, key_params, key_text, modifiers, mouse_button_params, phone_click_params,
+    point_hint, point_xy, popup_click_or_drag_point, popup_hold_next, popup_point, scroll_params,
+    type_params,
 };
 pub(in crate::control) use report::{
     AppNotesDeleteParams, AppNotesSetParams, app_notes_delete_params, app_notes_get_params,
