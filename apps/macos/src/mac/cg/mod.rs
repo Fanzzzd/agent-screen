@@ -352,9 +352,16 @@ pub(crate) fn landed(window: u32) -> bool {
 }
 
 /// [`landed`], asked again every 50 ms for up to 0.5 s, as a claim's
-/// release waits for a move to settle (`claims::is_off`). Blocking.
+/// release waits for a move to settle (`claims::is_off`). On the main
+/// thread it asks once and never waits: only a quit's dismissal returns
+/// windows there, and the quit drops the claim file right after. Blocking.
 pub(crate) fn landed_settled(window: u32) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let budget = if objc2::MainThreadMarker::new().is_some() {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(500)
+    };
+    let deadline = std::time::Instant::now() + budget;
     agent_screen_model::stranding::landed_within(
         || landed(window),
         std::time::Instant::now,

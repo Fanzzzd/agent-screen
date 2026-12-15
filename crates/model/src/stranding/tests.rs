@@ -704,6 +704,15 @@ fn an_interrupted_return_lands_once_an_overlapping_layout_settles() {
     assert!(!landed(at, &overlapping));
     assert!(landed_within(landed_now, now, 500, wait));
     assert_eq!(read.get(), 1, "released on the first retry");
+    // With no budget, as on the main thread, it asks once and never waits.
+    let waited = core::cell::Cell::new(false);
+    assert!(!landed_within(
+        || landed(at, &overlapping),
+        || 0,
+        0,
+        || waited.set(true)
+    ));
+    assert!(!waited.get());
     // Still overlapped at the deadline: not landed, and the claim stays.
     let clock = core::cell::Cell::new(0);
     let always = || landed(at, &overlapping);
