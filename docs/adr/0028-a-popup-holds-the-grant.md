@@ -1,6 +1,6 @@
 # A pop-up a real click opened holds the grant until the agent's next action
 
-Accepted, 2026-12-02. Amends ADR 0025. Amended 2026-12-11: typing keeps the hold.
+Accepted, 2026-12-02. Amends ADR 0025. Amended 2026-12-11: typing keeps the hold. Amended 2026-12-15: no fixed time bounds the front or the queue. One hold ends by the earlier of 20 s after its opening click or the session's last typing (`POPUP_HOLD_CAP_MS`) and 60 s after its opening click (`POPUP_HOLD_MAX_MS`), as `popup_hold::renewed` computes. A `real_input` click that opens a further pop-up begins a new hold with its own deadlines, so the agent's app can stay in front, and another session's loan can wait, across several holds. The Input Bar and the queue's card count down to the current hold's deadline.
 
 Some apps draw their own pop-ups and show them only while the app is in front. WeChat's profile card, its "more" menu and its search results are borderless windows of the app, not AppKit menus. In issue #348 an agent worked in a handed-over WeChat window in Auto. A background click opened no menu, so it made the click with `real_input`. The menu opened. ADR 0025 ends a grant the mode opened "as soon as nothing waits or runs" and always puts the user's front app back, so the menu closed a moment after the reply's screenshot showed it. The agent's next click, aimed at a menu item, selected text in the chat under the menu. It could have pressed a destructive control.
 
@@ -17,7 +17,7 @@ The hold ends at the first of:
 - The session's next input on that display has run: a click, a scroll, a drag or an element action, or Return, Enter, Escape or Tab with no pop-up of the app open after them. Other keys and typed text keep the hold ("Typing keeps the hold" below). A pointer move and a press still held end nothing, since a hover opens a submenu and the release follows. An input that was refused sent nothing and ends nothing. A `real_input` click runs as a new loan in the same grant, and the hold stays on while that loan runs. Its outcome decides (`popup_hold::after_next_input`): a click that opened a pop-up begins a new hold; one that pressed and opened none ends the hold; a loan refused before it pressed sent nothing, and the hold stays until another of these ends it.
 - The pop-up closes.
 - The user touches the mouse or keyboard. Auto's rule is unchanged: the first event ends the grant and the armed hold delivers it. In YOLO the Stop chord and the 1.5 s after the first held event end it, as for a loan.
-- 20 s pass (`POPUP_HOLD_CAP_MS`) since the click or the session's last typing, and 60 s since the click at most (`POPUP_HOLD_MAX_MS`).
+- Its deadline passes: 20 s after its opening click or the session's last typing (`POPUP_HOLD_CAP_MS`), or 60 s after its opening click (`POPUP_HOLD_MAX_MS`), whichever comes first (`popup_hold::renewed`).
 - The session calls `input_queue done`, its display ends or is taken over, or it disconnects.
 
 Then the grant ends and restores the pointer, the front app and its focused window, as ADR 0025 says. Nothing else in ADR 0025 changes.
@@ -75,11 +75,11 @@ The reply to the click that opened the pop-up says the agent may type into the f
 
 ## Consequences
 
-- In Auto and YOLO the agent's app can stay in front for up to 20 s after a real click, with the Red Glow on. The user's first touch still ends it in Auto.
+- In Auto and YOLO the agent's app can stay in front for 20 s after a real click, up to 60 s while the agent types, and longer across holds that further real clicks open, with the Red Glow on. The user's first touch still ends it in Auto.
 - A session that scrolls in the held pop-up ends the hold, and the app may close the pop-up. The next click aimed at it is then refused, and the agent opens it again. Typing keeps the hold, for 60 s after the click at most.
 - A real click that opens nothing takes up to 400 ms longer to give the pointer back, in every mode: the look runs in a grant the user opened too, so the reply can name the pop-up.
-- The Input Bar and the queue's card count a held grant toward 20 s where an idle grant counts toward 30 s.
+- The Input Bar and the queue's card count a held grant down to the hold's deadline, where an idle grant counts toward 30 s.
 - A background click costs one more read of the window list and a watch on the shared thread. Measured 2026-12-02 in the test app at load 25 to 50: 25 ms of processor time when nothing opens (94 looks in 690 ms), 16 ms when a pop-up opens and stays (28 looks), and 5 ms or less when a pop-up came and went or opened off the display, where the watch stops early.
-- Another session's loan waits out a hold, 20 s at most, and runs in a new grant after the front is back.
+- Another session's loan waits out the hold, and every further hold the holding session's real clicks open, then runs in a new grant after the front is back. No fixed time bounds that wait.
 - A click, press or drag aimed at a pop-up costs one read of the window list when the call arrives and one hit test as the press goes out.
 - A `real_input` click the queue refused before it pressed leaves the hold on, so the agent's app stays in front until the cap or another end.
