@@ -304,7 +304,8 @@ pub(super) async fn wait_for_control(
                         };
                         // Told only if it still stands: the user
                         // may have come back meanwhile.
-                        let heard = core.update(cx, |c, _| {
+                        let heard = core.update(cx, |c, cx| {
+                            c.user_input(cx);
                             c.displays
                                 .hear_done_signal(id, found.id, std::time::Instant::now())
                         });

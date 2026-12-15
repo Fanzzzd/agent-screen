@@ -1,10 +1,9 @@
 use super::STATE;
 use super::events::{AfterList, flags};
 use super::private_tap::{PRIVATE_GATE, bump_private_tap, clear_menu_press_matching};
-use super::{Down, Held, PressedButton, State, report_input_with};
+use super::{Down, Held, PressedButton, State, report_input_with, send_input};
 use crate::mac::click_diagnostics::Click;
 use crate::mac::input::{Button, Forwarder};
-use crate::mac::native::Native;
 use crate::mac::{cg, native};
 use objc2_app_kit::{NSEvent, NSEventType};
 use objc2_core_graphics::CGEventFlags;
@@ -159,7 +158,7 @@ pub(super) struct ReleasePlan<F> {
     pub(super) mouse_up: Option<PendingMouseUp<F>>,
     pub(super) key_ups: Vec<(u32, F, u16, u64)>,
     pub(super) flags_changed: Option<(F, u16)>,
-    pub(super) notify: Option<(u32, bool)>,
+    pub(super) notify: Option<(F, u32, bool)>,
     pub(super) after: Option<AfterList>,
     sent_keys: bool,
     had_dropped: bool,
@@ -197,13 +196,15 @@ pub(super) fn plan_release_mouse_matching<F: Clone>(
     }
     let Some(pressed) = s.pressed.take() else {
         // Even if no press is currently tracked, a same-display transition
-        // can leave a cached `reported = (display, true, _)` that must clear.
+        // can leave a cached `reported = (display, true)` that must clear.
         if notify
             && only_button.is_none()
             && let Some((display, _)) = &s.display
-            && s.reported.is_some_and(|(d, held, _)| d == *display && held)
+            && s.reported.is_some_and(|(d, held)| d == *display && held)
         {
-            report_input_with(s, |d, held| plan.notify = Some((d, held)));
+            report_input_with(s, |f, d, held| {
+                plan.notify = Some((f.clone(), d, held));
+            });
         }
         return;
     };
@@ -212,7 +213,9 @@ pub(super) fn plan_release_mouse_matching<F: Clone>(
     let click = s.click.take();
     let after = s.front_after_release.take();
     if notify {
-        report_input_with(s, |d, held| plan.notify = Some((d, held)));
+        report_input_with(s, |f, d, held| {
+            plan.notify = Some((f.clone(), d, held));
+        });
     }
     plan.had_mouse = true;
     plan.clear_menu = Some(only_button.map_or(MenuClear::Any, MenuClear::Only));
@@ -286,8 +289,8 @@ fn plan_release_downs<F: Clone>(s: &mut State<F>, plan: &mut ReleasePlan<F>) {
 /// Execute every side effect of a [`ReleasePlan`] strictly outside `STATE`'s
 /// `RefCell` borrow.
 pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
-    if let Some((display, held)) = plan.notify {
-        native::send(Native::ViewerInput { display, held });
+    if let Some((forwarder, display, held)) = plan.notify {
+        send_input(&forwarder, display, false, held);
     }
     if let Some(up) = plan.mouse_up {
         tracing::debug!(

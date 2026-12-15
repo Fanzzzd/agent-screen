@@ -3,6 +3,7 @@ use super::{
     Unanswered, Wait, Woken, reply_text,
 };
 use crate::held::Held;
+use crate::host::Instant;
 use crate::model::{Display, DisplayId, Displays};
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -234,7 +235,7 @@ impl<H> Displays<H> {
             self.publish_recorded_owners();
             vec![Effect::Takeover {
                 display: id,
-                on: true,
+                takeover: self.takeover(id),
             }]
         } else {
             Vec::new()
@@ -275,7 +276,7 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
         vec![Effect::Takeover {
             display: id,
-            on: false,
+            takeover: self.takeover(id),
         }]
     }
 
@@ -288,13 +289,14 @@ impl<H> Displays<H> {
     /// - Window: Give hands the window over; Keep leaves it theirs.
     ///
     /// A Handover the user makes with Give answers a Help Request too; see
-    /// `commit_hand_over`.
+    /// `commit_hand_over`. `at`: when the user answered.
     pub fn answer(
         &mut self,
         id: DisplayId,
         kind: Kind,
         request: Option<RequestId>,
         answer: Answer,
+        at: Instant,
     ) -> Result<Vec<Effect>, Unanswered> {
         // Another session took the user's window while the card was open.
         let claimed = kind == Kind::Window
@@ -349,7 +351,7 @@ impl<H> Displays<H> {
         // The user keeps control on purpose: no Done Signal issued before
         // it can end the Takeover (ADR 0027).
         if resolution == Resolution::Kept {
-            d.takeover_watch.keep();
+            d.takeover_watch.keep(at);
         }
         d.requests.wake(Woken::of(Some(kind), resolution));
         Ok(Vec::new())

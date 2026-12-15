@@ -185,6 +185,9 @@ impl Shell {
     ) {
         let how = agent_screen_model::takeover_end::Departure::of(by == By::User, switched);
         self.core.update(cx, |core, cx| {
+            // A press still waiting for Core is released by this
+            // departure, so the guard runs from it.
+            core.user_input(cx);
             if core.displays.note_viewer_left(id, Instant::now(), how) {
                 tracing::info!("display {id}: the user left the Viewer in a Takeover; asking them");
                 cx.notify();

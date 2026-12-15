@@ -264,7 +264,7 @@ impl Rig<'_> {
         //    resume while the user holds a press is refused and asks nothing.
         let waiting = self.client.begin(
         "request_help",
-        json!({ "self.display_id": self.display_id, "reason": "Sign in to your account.", "timeout_seconds": 20 }),
+        json!({ "display_id": self.display_id, "reason": "Sign in to your account.", "timeout_seconds": 20 }),
     )?;
         sleep_ms(600);
         self.show("viewer")?;

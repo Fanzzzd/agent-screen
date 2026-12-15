@@ -6,7 +6,8 @@ use super::private_tap::{KeyHold, PRIVATE_GATE, event_button, is_release, menu_t
 use super::release::release_lost_press_matching;
 use super::secure_found;
 use super::{
-    Down, State, Through, drop_list_hold, given_up, note_route, report_input, set_pressed,
+    Down, EVENT_AT, State, Through, drop_list_hold, event_time, given_up, note_route, report_input,
+    set_pressed, touched,
 };
 use super::{INJECTING, KEY_AT_PRESS, MARKED, REPLAYING, ROUTED, STATE, TAKE_KEY};
 use super::{window_at, window_number};
@@ -116,8 +117,16 @@ fn normalized_point(
     agent_screen_model::viewer_press::normalize_viewer_point(at, height, content, clamp)
 }
 
-/// Handle one event; false lets it go on to GPUI.
+/// Handle one event; false lets it go on to GPUI. Input it forwards is
+/// stamped with when the user made it.
 pub(super) fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
+    let outer = EVENT_AT.replace(Some(event_time(event)));
+    let handled = handle_event(event, mtm);
+    EVENT_AT.set(outer);
+    handled
+}
+
+fn handle_event(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     if !REPLAYING.with(Cell::get) {
         // Before AppKit makes the Viewer key for this press.
         if event.r#type() == NSEventType::LeftMouseDown
@@ -343,7 +352,7 @@ fn handle_in(
                 mouse_up(&mut s, event, &view)
             }
             NSEventType::MouseMoved => mouse_moved(&mut s, event, &view),
-            NSEventType::ScrollWheel => scrolled(&s, event, &view),
+            NSEventType::ScrollWheel => scrolled(&mut s, event, &view),
             NSEventType::KeyDown => key_down(&mut s, event, view, after),
             NSEventType::KeyUp => key_up(&mut s, event, &view),
             NSEventType::FlagsChanged => flags_changed(&mut s, event, view, after),
@@ -403,7 +412,7 @@ fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -
         forwarder.text(text, cg::display_bounds(display));
     }
     // The user's first input takes the display over from its agent.
-    native::send(Native::ScreenTouched { display });
+    touched(s);
     crate::mac::catch::agent_acted(display);
     // The focus may move: a new wait may begin.
     s.gave_up = false;
@@ -484,7 +493,7 @@ fn mouse_moved(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
     false
 }
 
-fn scrolled(s: &State, event: &NSEvent, view: &Viewer) -> bool {
+fn scrolled(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
     let Some(at) = view.remote(event, false, s) else {
         return false;
     };
@@ -492,9 +501,7 @@ fn scrolled(s: &State, event: &NSEvent, view: &Viewer) -> bool {
     // events: only a scroll that moves something takes over.
     let moved = event.scrollingDeltaX() != 0.0 || event.scrollingDeltaY() != 0.0;
     if moved && !event.phase().contains(NSEventPhase::MayBegin) {
-        native::send(Native::ScreenTouched {
-            display: view.display,
-        });
+        touched(s);
         crate::mac::catch::agent_acted(view.display);
     }
     view.forwarder.scroll(
@@ -516,7 +523,7 @@ fn key_down(s: &mut State, event: &NSEvent, view: Viewer, after: &mut Option<Aft
         forwarder,
         ..
     } = view;
-    native::send(Native::ScreenTouched { display });
+    touched(s);
     crate::mac::catch::agent_acted(display);
     let press = press_of(event);
     let source = source_now();

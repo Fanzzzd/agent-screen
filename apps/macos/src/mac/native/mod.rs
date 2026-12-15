@@ -112,16 +112,9 @@ pub(crate) enum Native {
         previous: Option<i32>,
         at: std::time::Instant,
     },
-    /// The user clicked, scrolled or typed on the Viewer's display image.
-    ScreenTouched {
-        display: u32,
-    },
-    /// The Viewer forwarded any input to `display`, and a press is `held`
-    /// after it: a Takeover's watch for Done Signals hears it.
-    ViewerInput {
-        display: u32,
-        held: bool,
-    },
+    /// The Viewer forwarded the user's input, which waits for Core in
+    /// `viewer_input::take_input`.
+    UserInput,
     /// A left click on the menu bar strip of the display image, `x` in
     /// Viewer window points from its left edge.
     MenuBarClick {

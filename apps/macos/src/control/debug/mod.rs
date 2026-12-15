@@ -156,11 +156,18 @@ pub(super) async fn handle(
             let at = now.checked_sub(ago).unwrap_or(now);
             core.update(cx, |c, cx| {
                 let d = &mut c.displays;
-                match signal {
-                    "input" => d.note_takeover_input(id, at),
-                    "press" | "release" => d.note_takeover_press(id, at, signal == "press"),
+                let held = match signal {
+                    "input" => d.takeover_press_held(id),
+                    "press" | "release" => signal == "press",
                     _ => return Err(ControlError::invalid("signal is input, press or release")),
-                }
+                };
+                let input = agent_screen_model::takeover_end::UserInput {
+                    at,
+                    epoch: d.takeover(id).epoch,
+                    takes_over: false,
+                    held,
+                };
+                d.user_input(id, input);
                 cx.notify();
                 let current = d.done_signal(id, now);
                 Ok(json!({

@@ -50,6 +50,7 @@ use super::click_diagnostics::Click;
 use super::input::{Button, Forwarder};
 use super::native;
 use super::native::Native;
+use agent_screen_model::takeover_end::UserInput;
 use agent_screen_model::viewer_keys::{Call, Source};
 use block2::RcBlock;
 use objc2::MainThreadMarker;
@@ -121,9 +122,9 @@ struct State<F = Forwarder> {
     /// A wait ran out before any lookup answered: keys go as keys until
     /// one does, or the focus may have moved again.
     gave_up: bool,
-    /// The last time a Takeover's watch heard of input here: the display,
-    /// whether a press was held, and when (`report_input`).
-    reported: Option<(u32, bool, Instant)>,
+    /// The last input a Takeover's watch heard of here: the display and
+    /// whether a press was held (`report_input`).
+    reported: Option<(u32, bool)>,
 }
 
 impl<F> Default for State<F> {
@@ -149,9 +150,13 @@ impl<F> Default for State<F> {
     }
 }
 
-/// How often a stream of motion, scrolls or keys reaches a Takeover's
-/// watch. A press going down or up reaches it at once.
-const REPORT_EVERY: Duration = Duration::from_millis(100);
+thread_local! {
+    /// The user's input the Viewer forwarded that Core hasn't admitted
+    /// yet, in order (`take_input`).
+    static INPUT: RefCell<Vec<(u32, UserInput)>> = const { RefCell::new(Vec::new()) };
+    /// When the user made the event being handled (`handle`).
+    static EVENT_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+}
 
 /// The user's input reached the Viewer's display: a Takeover's watch hears
 /// it, with whether a press is still held, so a long drag never reads as
@@ -160,25 +165,64 @@ const REPORT_EVERY: Duration = Duration::from_millis(100);
 /// here. When the Viewer stops showing a display, the shell's
 /// `note_viewer_left` ends the hold there instead. The one input source
 /// for Done Signals.
-fn report_input_with<F>(s: &mut State<F>, mut send: impl FnMut(u32, bool)) {
+fn report_input_with<F>(s: &mut State<F>, mut send: impl FnMut(&F, u32, bool)) {
     let Some(display) = s.display.as_ref().map(|(d, _)| *d) else {
         return;
     };
     let held = s.pressed.is_some();
-    let now = Instant::now();
-    if s.reported.is_some_and(|(d, h, at)| {
-        d == display && h == held && now.saturating_duration_since(at) < REPORT_EVERY
-    }) {
-        return;
+    s.reported = Some((display, held));
+    if let Some((_, forwarder)) = &s.display {
+        send(forwarder, display, held);
     }
-    s.reported = Some((display, held, now));
-    send(display, held);
 }
 
 fn report_input(s: &mut State) {
-    report_input_with(s, |display, held| {
-        native::send(Native::ViewerInput { display, held });
+    report(s, false);
+}
+
+/// The user's press, scroll or key on the picture: the first takes the
+/// display over.
+fn touched(s: &mut State) {
+    report(s, true);
+}
+
+fn report(s: &mut State, takes_over: bool) {
+    report_input_with(s, |f, display, held| {
+        send_input(f, display, takes_over, held);
     });
+}
+
+/// Queue the user's input on `display` for Core, stamped with when they
+/// made it and the Takeover it was forwarded under, which Core admits in
+/// order before it decides anything on a Takeover. A run of motion keeps
+/// one entry with its latest time (`UserInput::enqueue`).
+fn send_input(forwarder: &Forwarder, display: u32, takes_over: bool, held: bool) {
+    let input = UserInput {
+        at: EVENT_AT.get().unwrap_or_else(Instant::now),
+        epoch: forwarder.takeover_epoch(),
+        takes_over,
+        held,
+    };
+    let first = INPUT.with(|q| UserInput::enqueue(&mut q.borrow_mut(), display, input));
+    if first {
+        native::send(Native::UserInput);
+    }
+}
+
+/// The user's input the Viewer forwarded since the last call, in order.
+pub(crate) fn take_input() -> Vec<(u32, UserInput)> {
+    INPUT.with(RefCell::take)
+}
+
+/// When the user made `event`, on `Instant`'s clock, which AppKit's
+/// uptime timestamp shares; now for an event without one, as a test's.
+fn event_time(event: &NSEvent) -> Instant {
+    let now = Instant::now();
+    let age = objc2_foundation::NSProcessInfo::processInfo().systemUptime() - event.timestamp();
+    if event.timestamp() <= 0.0 || age < 0.0 {
+        return now;
+    }
+    now.checked_sub(Duration::from_secs_f64(age)).unwrap_or(now)
 }
 
 /// The press the user holds on the picture changes: the watch hears it.

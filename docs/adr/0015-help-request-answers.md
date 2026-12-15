@@ -1,5 +1,7 @@
 # A Help Request has four answers, and a Takeover is one of them
 
+Amended 2026-12-15 (#580): during a Takeover, any end of it answers the Help Request as tookOver: the user's hand-back, or the agent's checked resume under ADR 0027, through the same transition. The four answers, and the check of the request the user saw, are unchanged outside a Takeover.
+
 A Help Request used to end only when the user finished a Takeover. Users who had already done the step on their phone, or who only wanted to say which account to use, had to take over the display and hand it back to tell the agent to go on. A user who wanted to give the agent a window had to take over first too.
 
 The user now answers a Help Request in one of four ways, from the Help Card or its notification:

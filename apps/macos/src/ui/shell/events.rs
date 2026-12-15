@@ -76,14 +76,7 @@ impl Shell {
                 self.sync_card(cx);
             }
             Native::NotificationAuth(auth) => self.notification_auth(auth, cx),
-            Native::ScreenTouched { display } => {
-                self.core
-                    .update(cx, |core, cx| core.user_touched(display, cx));
-            }
-            Native::ViewerInput { display, held } => {
-                self.core
-                    .update(cx, |core, _| core.viewer_input(display, held));
-            }
+            Native::UserInput => self.core.update(cx, Core::user_input),
             Native::LauncherTyped => self.launcher_typed(cx),
             Native::Activated { pid, previous, at } => self.activated(pid, previous, at, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
