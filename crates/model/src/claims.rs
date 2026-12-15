@@ -17,6 +17,14 @@ pub struct Claims {
     displays: BTreeSet<u32>,
     /// Each claimed window, by the display it is on or on its way to.
     windows: BTreeMap<u32, u32>,
+    /// Each claimed window's generation, new at every claim, the same
+    /// display again included: a claim that changed since it was looked at
+    /// is not the one looked at (`stranding`).
+    generations: BTreeMap<u32, u64>,
+    next_generation: u64,
+    /// Windows a move of Agent Screen's is taking somewhere now, each with
+    /// how many moves.
+    moving: BTreeMap<u32, usize>,
 }
 
 impl Claims {
@@ -24,6 +32,9 @@ impl Claims {
         Self {
             displays: BTreeSet::new(),
             windows: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            next_generation: 0,
+            moving: BTreeMap::new(),
         }
     }
 
@@ -36,6 +47,8 @@ impl Claims {
         let had = self.displays.remove(&display);
         let before = self.windows.len();
         self.windows.retain(|_, d| *d != display);
+        let windows = &self.windows;
+        self.generations.retain(|w, _| windows.contains_key(w));
         had || self.windows.len() != before
     }
 
@@ -50,7 +63,60 @@ impl Claims {
     /// Claim a window going onto one of the claimed displays. A window going
     /// anywhere else isn't claimed.
     pub fn claim(&mut self, window: u32, display: u32) -> bool {
-        self.displays.contains(&display) && self.windows.insert(window, display) != Some(display)
+        if !self.displays.contains(&display) {
+            return false;
+        }
+        self.next_generation += 1;
+        self.generations.insert(window, self.next_generation);
+        self.windows.insert(window, display) != Some(display)
+    }
+
+    /// A move of a window begins. A claimed window's claim gets a new
+    /// generation, so whatever was read of it before isn't trusted.
+    pub fn begin_move(&mut self, window: u32) {
+        *self.moving.entry(window).or_insert(0) += 1;
+        self.renew(window);
+    }
+
+    /// A move of a window ended, done or not. A claimed window's claim gets
+    /// a new generation: a frame read while it moved is stale.
+    pub fn end_move(&mut self, window: u32) {
+        if let Some(count) = self.moving.get_mut(&window) {
+            *count -= 1;
+            if *count == 0 {
+                self.moving.remove(&window);
+            }
+        }
+        self.renew(window);
+    }
+
+    /// Whether a move of the window is under way.
+    pub fn is_moving(&self, window: u32) -> bool {
+        self.moving.contains_key(&window)
+    }
+
+    fn renew(&mut self, window: u32) {
+        if let Some(generation) = self.generations.get_mut(&window) {
+            self.next_generation += 1;
+            *generation = self.next_generation;
+        }
+    }
+
+    /// The generation of a window's claim, None when it isn't claimed.
+    pub fn generation_of(&self, window: u32) -> Option<u64> {
+        self.generations.get(&window).copied()
+    }
+
+    /// The claimed windows with the display each is claimed for, in id
+    /// order.
+    pub fn windows(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.windows.iter().map(|(&w, &d)| (w, d))
+    }
+
+    /// Release a window's claim only while it is still the claim of
+    /// `generation`: one made again since stays.
+    pub fn release_if(&mut self, window: u32, generation: u64) -> bool {
+        self.generation_of(window) == Some(generation) && self.release(window)
     }
 
     /// The claimed display whose bounds are `target`, among the `online`
@@ -60,6 +126,15 @@ impl Claims {
             .iter()
             .find(|&&(display, bounds)| self.displays.contains(&display) && bounds == target)
             .map(|&(display, _)| display)
+    }
+
+    /// Whether `point` is on a claimed display among the `online` ones: a
+    /// window going back to the user whose frame's middle is there would
+    /// land on an Agent Display, whatever its size.
+    pub fn claimed_at(&self, point: (f64, f64), online: &[(u32, Rect)]) -> bool {
+        self.claimed_bounds(online)
+            .iter()
+            .any(|b| b.contains(point))
     }
 
     /// The bounds of the claimed displays among the `online` ones.
@@ -81,6 +156,7 @@ impl Claims {
     }
 
     pub fn release(&mut self, window: u32) -> bool {
+        self.generations.remove(&window);
         self.windows.remove(&window).is_some()
     }
 
@@ -134,6 +210,40 @@ pub fn after_leaving(
     }
 }
 
+/// Who a window move is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveFor {
+    /// An agent's window, going where an agent or Agent Screen wants it.
+    Agent,
+    /// A window going back to the user's screen.
+    User,
+}
+
+/// What a move does to a window's claim before it moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveClaim {
+    /// Claim the window for the claimed display it goes onto.
+    Claim,
+    /// Leave the claims as they are: [`after_leaving`] decides afterwards.
+    Leave,
+    /// Don't move it: a window going back to the user never goes onto an
+    /// Agent Display, and never gets a claim on the way.
+    Refuse,
+}
+
+/// Whether a move into a display claims the window first. Only a move for
+/// an agent claims. A move that returns a window to the user and would land
+/// on a claimed display, as when an Agent Display became the main display,
+/// is refused: claimed there, `AeroSpace` would keep the user's window out of
+/// every workspace once the user's own display came back.
+pub fn move_claim(purpose: MoveFor, onto_claimed: bool) -> MoveClaim {
+    match (purpose, onto_claimed) {
+        (MoveFor::Agent, true) => MoveClaim::Claim,
+        (MoveFor::User, true) => MoveClaim::Refuse,
+        (_, false) => MoveClaim::Leave,
+    }
+}
+
 /// Desired claims survive a failed publication. Only `published` describes
 /// the last successful file, so even an idempotent later operation retries
 /// while desired state and that snapshot differ.
@@ -156,6 +266,23 @@ impl Publication {
     }
     pub fn published(&self) -> &Claims {
         &self.published
+    }
+
+    /// Change what the claim file never shows, such as which windows are
+    /// moving: nothing is written.
+    pub fn note(&mut self, apply: impl FnOnce(&mut Claims)) {
+        apply(&mut self.desired);
+    }
+
+    /// Whether the last publication failed and the file lags behind.
+    pub fn is_dirty(&self) -> bool {
+        self.desired.to_json() != self.published.to_json()
+    }
+
+    /// Write the desired claims again if the file lags behind them, as
+    /// after a failed write no later change retried.
+    pub fn retry<E>(&mut self, persist: impl FnOnce(&Claims) -> Result<(), E>) -> Result<(), E> {
+        self.publish(false, |_| false, persist)
     }
 
     pub fn publish<E>(
@@ -205,6 +332,28 @@ pub fn stale_claim_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_agents_move_onto_a_claimed_display_claims() {
+        assert_eq!(move_claim(MoveFor::Agent, true), MoveClaim::Claim);
+        assert_eq!(move_claim(MoveFor::Agent, false), MoveClaim::Leave);
+        assert_eq!(move_claim(MoveFor::User, false), MoveClaim::Leave);
+        // Main was spare 736: giving a user window back there claimed it.
+        assert_eq!(move_claim(MoveFor::User, true), MoveClaim::Refuse);
+    }
+
+    #[test]
+    fn a_smaller_window_inside_a_claimed_display_is_on_it() {
+        let mut claims = Claims::new();
+        claims.add_display(736);
+        // The built-in went after the return picked it, and spare 736 took
+        // its place: an 800x600 frame there is no display's whole bounds.
+        let online = [(736, Rect::new(0.0, 0.0, 1280.0, 800.0))];
+        let frame = Rect::new(240.0, 100.0, 800.0, 600.0);
+        assert_eq!(claims.display_at(frame, &online), None);
+        assert!(claims.claimed_at(frame.mid(), &online));
+        assert!(!claims.claimed_at((1500.0, 400.0), &online));
+    }
 
     #[test]
     fn only_claim_files_of_processes_that_are_no_agent_screen_go() {

@@ -420,8 +420,7 @@ extern "C" fn created(
         if on_display
             && (!acted_recently(target.display, target.pid) || user_acted_recently(target.pid))
         {
-            let moved = ax::move_element_into(window, home).is_ok();
-            tracing::debug!("catch: returned a window of the user's app: {moved}");
+            return_users_window(window, home);
         }
         return;
     }
@@ -564,6 +563,28 @@ fn follow_aerospace_unless(
             }
         }
     }))
+}
+
+/// Send a window of the user's app that opened on an Agent Display back to
+/// where the user's screen is now: the noted `home` may be an Agent
+/// Display's place since a reconfiguration (`cg::return_to`). A move to
+/// the user never claims (`claims::returning`). With no display of the
+/// user's clear, the window stays. Blocking.
+fn return_users_window(window: &AXUIElement, home: Rect) {
+    use agent_screen_model::stranding::{Placement, Return};
+    let placement = Placement::Centered {
+        size: ax::element_return_size(window),
+        near: Some(home.mid()),
+    };
+    let Return::Placed { frame, .. } = crate::mac::cg::return_to(placement) else {
+        tracing::info!(
+            "catch: a window of the user's app stays: no display of the user's is clear"
+        );
+        return;
+    };
+    let _returning = crate::mac::claims::returning();
+    let moved = ax::set_element_frame_if(window, frame, &|| true).is_ok();
+    tracing::debug!("catch: returned a window of the user's app: {moved}");
 }
 
 #[cfg(test)]

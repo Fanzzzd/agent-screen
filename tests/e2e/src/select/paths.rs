@@ -251,6 +251,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/shared_app/**", &[AgentInput]),
     ("crates/model/src/spaces.rs", &[Displays, Windows, Settings]),
     ("crates/model/src/spares.rs", &[Displays]),
+    ("crates/model/src/stranding.rs", &[Windows, Displays]),
+    ("crates/model/src/stranding/**", &[Windows, Displays]),
     ("crates/model/src/substitute.rs", &[Elements, Browser]),
     ("crates/model/src/sync.rs", &[]),
     ("crates/model/src/takeover_end/**", &[Takeover]),

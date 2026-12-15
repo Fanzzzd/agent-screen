@@ -17,7 +17,7 @@ pub(crate) use lanes::{
     raise_on_display_if, recover_own_if, return_home, return_reopened_if, still_stray_on_space,
     times_returned, try_in_window_lane, write_frame_unless_returned,
 };
-pub(crate) use placement::{keep_inside, keep_inside_window_if, place, place_if};
+pub(crate) use placement::{keep_inside, keep_inside_window_if, place_if, place_returning};
 #[cfg(test)]
 pub(crate) use presence::physically_occupied_displays;
 pub(crate) use presence::{

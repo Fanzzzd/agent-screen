@@ -504,6 +504,8 @@ fn tidy_every() -> Duration {
 }
 
 /// Releases and the ready spare wait for the user to be idle (`tidy`).
+/// Each round also releases claims stranded on the user's screen
+/// (`claims::heal`), idle or not.
 /// Before each tidy, one check of the input observer's tap off the main
 /// thread, so the tidy's idle read trusts the observer without asking
 /// WindowServer itself (`tap_health`). A check that stalls past
@@ -516,10 +518,25 @@ pub(crate) fn watch_idle(core: Entity<Core>, cx: &mut App) {
             cx.background_executor()
                 .spawn(async { crate::mac::real_input::check_tap_health() })
                 .await;
+            heal_claims(&core, cx).await;
             core.update(cx, Core::tidy);
         }
     })
     .detach();
+}
+
+/// One round of `claims::heal`, off the main thread, with the windows the
+/// displays hold read first: those keep their claims wherever they are.
+pub(crate) async fn heal_claims(core: &Entity<Core>, cx: &mut AsyncApp) {
+    let mut held = core.read_with(cx, |c, _| {
+        agent_screen_model::stranding::Held::of(&c.displays)
+    });
+    cx.background_executor()
+        .spawn(async move {
+            held.launching = crate::mac::catch::launching_pids();
+            crate::mac::claims::heal(&held);
+        })
+        .await;
 }
 
 /// Return an unowned window that strayed onto a spare or newly created virtual
@@ -554,9 +571,30 @@ pub(crate) fn evacuate_window_to_user(
     false
 }
 
+/// A window centered on a display: its middle is the display's, so this
+/// asks whether some user display's middle is clear.
+const CLEAR_CENTER: agent_screen_model::stranding::Placement =
+    agent_screen_model::stranding::Placement::Centered {
+        size: (800.0, 600.0),
+        near: None,
+    };
+
 pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
     static BACKOFF: std::sync::LazyLock<parking_lot::Mutex<FxHashMap<u32, (u32, Instant)>>> =
         std::sync::LazyLock::new(|| parking_lot::Mutex::new(FxHashMap::default()));
+    // With no display of the user's active, as with the lid closed, macOS
+    // makes a spare the main display and puts the user's windows on it.
+    // They are no strays then, and there is nowhere of the user's to send
+    // them: they wait until a user display is back.
+    #[cfg(debug_assertions)]
+    let stage = crate::mac::cg::user_stage().is_some();
+    #[cfg(not(debug_assertions))]
+    let stage = false;
+    if !stage
+        && crate::mac::cg::return_to(CLEAR_CENTER) == agent_screen_model::stranding::Return::Stay
+    {
+        return;
+    }
     let now = Instant::now();
     let mut present = FxHashSet::default();
     for &spare in spares {

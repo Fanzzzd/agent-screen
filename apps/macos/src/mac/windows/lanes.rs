@@ -4,6 +4,7 @@ use super::{all, confirmed_on_user_display, place_if, recover_if, space_eligible
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::placement::{RaiseStep, raise_step};
+use agent_screen_model::stranding::{Placement, Return};
 /// What Agent Screen knows of windows the user took back, and a lane per
 /// window for the OS calls that move it. A move for the agent, a frame
 /// write and a move home of one window take its lane in turn, so one
@@ -289,7 +290,7 @@ pub(crate) fn still_stray_on_space(
     ) == [(window, expected_space)]
 }
 
-/// Move a reopened window back off `from_display` to the user's main screen
+/// Move a reopened window back off `from_display` to the user's screen
 /// inside the per-window move lane if an aborted placement landed on
 /// `from_display`, gated on `still_ours()` before and after the AX write so an
 /// in-flight or committed Hand Over is never touched. Returns `true` only when
@@ -308,9 +309,17 @@ pub(crate) fn return_reopened_if(
         if !physically_on_display(from_display, target) {
             return confirmed_on_user_display(target) && still_ours();
         }
-        let main = cg::display_bounds(cg::main_display());
-        if let Err(error) = ax::move_into_if(target, main, &still_ours) {
-            tracing::debug!("return reopened: move to main display: {error:?}");
+        // Never onto an Agent Display macOS made main, and never claimed.
+        let placement = Placement::Centered {
+            size: ax::return_size(target),
+            near: None,
+        };
+        let Return::Placed { frame, .. } = cg::return_to(placement) else {
+            return false;
+        };
+        let _returning = crate::mac::claims::returning();
+        if let Err(error) = ax::set_frame_into_if(target, frame, &still_ours) {
+            tracing::debug!("return reopened: move to the user's screen: {error:?}");
         }
         !physically_on_display(from_display, target)
             && confirmed_on_user_display(target)

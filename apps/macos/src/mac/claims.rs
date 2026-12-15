@@ -7,7 +7,10 @@
 //! where it is, out of the user's sight. Without the file, AeroSpace guesses
 //! from where windows are.
 
-use agent_screen_model::claims::{AfterLeaving, Claims, Publication, after_leaving};
+use agent_screen_model::claims::{
+    AfterLeaving, Claims, MoveClaim, MoveFor, Publication, after_leaving, move_claim,
+};
+use agent_screen_model::stranding::{Held, Strandings, stranded};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
@@ -66,17 +69,154 @@ fn online() -> Vec<(u32, crate::model::Rect)> {
         .collect()
 }
 
-/// A window about to move into `bounds`: claimed for them when they are one
-/// of the claimed displays, and true then. Going anywhere else, it keeps its
-/// claim until [`release_once_off`] sees it off.
-pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> bool {
+thread_local! {
+    /// Set while this thread returns a window to the user (`returning`).
+    static RETURNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While the guard lives, the moves this thread makes return windows to
+/// the user: none claims, and one onto a claimed display is refused
+/// (`move_claim`).
+/// Whether the moves on this thread return windows to the user.
+pub(crate) fn is_returning() -> bool {
+    RETURNING.get()
+}
+
+pub(crate) fn returning() -> Returning {
+    Returning(RETURNING.replace(true))
+}
+
+pub(crate) struct Returning(bool);
+
+impl Drop for Returning {
+    fn drop(&mut self) {
+        RETURNING.set(self.0);
+    }
+}
+
+/// A window about to move into `bounds`. Going onto one of the claimed
+/// displays for an agent, it is claimed for it first; going there to the
+/// user, the move is refused. Going anywhere else, it keeps its claim until
+/// [`release_once_off`] sees it off.
+pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> MoveClaim {
     let online = online();
-    let mut onto = false;
+    let purpose = if RETURNING.get() {
+        MoveFor::User
+    } else {
+        MoveFor::Agent
+    };
+    let mut decision = MoveClaim::Leave;
     change(|c| {
-        onto = c.display_at(bounds, &online).is_some();
-        c.moving_into(window, bounds, &online)
+        // A return refuses any frame whose middle is on a claimed display,
+        // a window smaller than the display included (`Claims::claimed_at`).
+        let onto = c.display_at(bounds, &online).is_some()
+            || (purpose == MoveFor::User && c.claimed_at(bounds.mid(), &online));
+        decision = move_claim(purpose, onto);
+        decision == MoveClaim::Claim && c.moving_into(window, bounds, &online)
     });
-    onto
+    if decision == MoveClaim::Refuse {
+        tracing::warn!(
+            "claims: window {window} goes back to the user and would land on an Agent Display; not moved"
+        );
+    }
+    decision
+}
+
+/// How long a claimed window sits on the user's display before its claim
+/// goes (`Strandings`).
+const STRANDED_GRACE: Duration = Duration::from_secs(3);
+
+static STRANDINGS: Mutex<Strandings> = Mutex::new(Strandings::new());
+
+/// How long after a display change `heal` waits for the layout to settle.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// Note a window as moving for as long as the guard lives
+/// (`Claims::begin_move`). Take it before [`moving_into`], so the claim it
+/// makes and the move both count.
+pub(crate) fn moving(window: u32) -> Moving {
+    CLAIMS.lock().note(|c| c.begin_move(window));
+    Moving(window)
+}
+
+pub(crate) struct Moving(u32);
+
+impl Drop for Moving {
+    fn drop(&mut self) {
+        let window = self.0;
+        CLAIMS.lock().note(|c| c.end_move(window));
+    }
+}
+
+/// Release the claims of windows that sit on one of the user's displays
+/// while the Agent Display they are claimed for is still online, as after
+/// a window was given back while an Agent Display was the main display.
+/// AeroSpace keeps a claimed window out of every workspace, and no move of
+/// ours is coming to release it. Windows Agent Screen still holds
+/// (`held`, read before this round) keep their claims wherever they are,
+/// as one waiting for a repark does. Run at display changes and every tidy.
+/// Each round first writes a claim file a failed write left behind. A
+/// round that sees the displays change, or a claim made again since it was
+/// seen, releases nothing. Blocking: it reads the window list.
+pub(crate) fn heal(held: &Held) {
+    {
+        let mut claims = CLAIMS.lock();
+        if claims.is_dirty()
+            && let Err(error) = claims.retry(write)
+        {
+            tracing::warn!("claims: could not write {}: {error}", path().display());
+        }
+    }
+    let layout = super::cg::display_change_state();
+    let claimed: Vec<u32> = CLAIMS.lock().desired().windows().map(|(w, _)| w).collect();
+    // Display bounds and the window list disagree for a moment after a
+    // change: a display has moved and its windows not yet.
+    let settling = layout.reconfiguring || super::cg::displays_changed_within(SETTLE);
+    if settling || claimed.is_empty() {
+        STRANDINGS.lock().reset();
+        return;
+    }
+    let screens = super::cg::screens();
+    // The claims, with their generations and moves, before the frames.
+    let before = CLAIMS.lock().desired().clone();
+    let frames = super::cg::window_frames(&claimed);
+    let seen = stranded(&before, held, |w| frames.get(&w).copied(), &screens);
+    let due = STRANDINGS
+        .lock()
+        .due(layout.generation, &seen, Instant::now(), STRANDED_GRACE);
+    if due.is_empty() {
+        return;
+    }
+    // Looked at again just before: one an agent moved meanwhile stays.
+    let ids: Vec<u32> = due.iter().map(|&(w, _)| w).collect();
+    let before = CLAIMS.lock().desired().clone();
+    let frames = super::cg::window_frames(&ids);
+    let still = stranded(&before, held, |w| frames.get(&w).copied(), &screens);
+    let mut released = Vec::new();
+    let mut relaid = false;
+    change(|c| {
+        // Under the claims lock, so no claim or move slips in between: a
+        // move begun or ended since `before` renewed the generation.
+        if super::cg::display_change_state() != layout || super::cg::displays_changed_within(SETTLE)
+        {
+            relaid = true;
+            return false;
+        }
+        for &(window, generation) in due.iter().filter(|s| still.contains(s)) {
+            if !c.is_moving(window) && c.release_if(window, generation) {
+                released.push(window);
+            }
+        }
+        !released.is_empty()
+    });
+    if relaid {
+        STRANDINGS.lock().reset();
+    }
+    for window in released {
+        tracing::info!(
+            "claims: released window {window}: it sits on the user's screen, off its Agent Display"
+        );
+    }
 }
 
 /// The display a window is claimed for, if it is claimed.

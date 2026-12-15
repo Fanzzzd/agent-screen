@@ -8,6 +8,7 @@ use super::window::{
     ax_value, set_position, set_position_if, set_size_if, size_value, window_element,
 };
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::claims::MoveClaim;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFRetained, CFString, CGPoint, CGSize};
 
@@ -84,6 +85,8 @@ pub(crate) fn move_into_if(
     bounds: Rect,
     still_valid: impl Fn() -> bool,
 ) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     // A removed display has empty bounds; the window would land in a
     // corner of the main screen.
     if bounds.width <= 80.0 || bounds.height <= 80.0 {
@@ -109,7 +112,8 @@ pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> usize {
 }
 
 /// Center a window element inside `bounds`, shrunk to fit. A window going
-/// onto a claimed display is claimed first. A claimed window going anywhere
+/// onto a claimed display for an agent is claimed first; one going back to
+/// the user there isn't moved (`claims::returning`). A claimed window going anywhere
 /// else keeps its claim until it is off every claimed display, and keeps it
 /// when it doesn't get off. Blocking.
 pub(crate) fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
@@ -124,17 +128,121 @@ pub(crate) fn move_element_into_if(
     if bounds.width <= 80.0 || bounds.height <= 80.0 {
         return Err(MoveError::Rejected);
     }
+    move_element_with(window, bounds, still_valid, || {
+        fit_into_if(window, bounds, still_valid)
+    })
+}
+
+/// Put a window going back to the user at exactly `frame`, the frame
+/// `cg::return_to` checked, with the claim rules of `move_element_into`.
+/// Position, size, then position again, as `set_frame_asked_if`. Blocking.
+pub(crate) fn set_element_frame_if(
+    window: &AXUIElement,
+    frame: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    if frame.width <= 0.0 || frame.height <= 0.0 {
+        return Err(MoveError::Rejected);
+    }
+    // The displays may change since `cg::return_to` checked the frame: each
+    // write checks its middle again once it has the App Turn.
+    // Ownership again after the display lookup, which blocks.
+    let guard = || still_valid() && crate::mac::cg::still_clear(frame) && still_valid();
+    move_element_with(window, frame, still_valid, || {
+        let at = || set_position_if(window, frame.x, frame.y, guard);
+        match at() {
+            None if !guard() => return Err(MoveError::Cancelled),
+            None | Some(false) => return Err(MoveError::Rejected),
+            Some(true) => {}
+        }
+        // An app that keeps windows on one screen clamps a size against
+        // where the window was: place it again at its size.
+        if (set_size_if(window, frame.width, frame.height, guard).is_none() || at().is_none())
+            && !guard()
+        {
+            return Err(MoveError::Cancelled);
+        }
+        Ok(())
+    })
+}
+
+/// `set_element_frame_if` for a window by its target. Blocking.
+pub(crate) fn set_frame_into_if(
+    target: WindowTarget,
+    frame: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    set_element_frame_if(&window, frame, still_valid)
+}
+
+/// A window element's size, as Accessibility reports it.
+fn element_size(window: &AXUIElement) -> Option<(f64, f64)> {
+    attribute(window, "AXSize")
+        .and_then(|v| size_value(&v))
+        .map(|size| (size.width, size.height))
+}
+
+/// A window's size for its return (`stranding::window_size`): the window
+/// list's frame, else Accessibility's size, else the default. Blocking.
+pub(crate) fn return_size(target: WindowTarget) -> (f64, f64) {
+    agent_screen_model::stranding::window_size(
+        crate::mac::cg::window_bounds(target.window_id),
+        || window_element(target).and_then(|w| element_size(&w)),
+    )
+}
+
+/// `return_size` for a window element. Blocking.
+pub(crate) fn element_return_size(window: &AXUIElement) -> (f64, f64) {
+    let listed = window_id(window).and_then(crate::mac::cg::window_bounds);
+    agent_screen_model::stranding::window_size(listed, || element_size(window))
+}
+
+/// Move a window onto `bounds` with `write`, claiming it first when it
+/// goes onto a claimed display for an agent, refusing a return to the
+/// user there (`claims::returning`), and releasing a claim once it is off
+/// every claimed display. Blocking.
+fn move_element_with(
+    window: &AXUIElement,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+    write: impl FnOnce() -> Result<(), MoveError>,
+) -> Result<(), MoveError> {
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
     let id = window_id(window);
+    // Moving before its claim is published, and until the claim's check
+    // after the move is done (`claims::moving`).
+    let _moving = id.map(crate::mac::claims::moving);
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let onto_claimed = id.is_some_and(|id| crate::mac::claims::moving_into(id, bounds));
-    let moved = with_moves_direct_if(window, None, still_valid, || {
-        fit_into_if(window, bounds, still_valid)
-    });
+    let claim = id.map(|id| crate::mac::claims::moving_into(id, bounds));
+    if claim == Some(MoveClaim::Refuse) {
+        return Err(MoveError::Rejected);
+    }
+    let onto_claimed = claim == Some(MoveClaim::Claim);
+    let moved = match with_moves_direct_if(window, None, still_valid, write) {
+        // A return cut short, as by a display reconfiguration after its
+        // first write, is done once the window is with the user anyway.
+        Err(error) if crate::mac::claims::is_returning() => {
+            if id.is_some_and(crate::mac::cg::landed_settled) {
+                tracing::info!(
+                    "window {id:?}: a return was cut short ({error}) but it is back with the user"
+                );
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        moved => moved,
+    };
     match id {
         Some(id) if !onto_claimed && crate::mac::claims::display_of(id).is_some() => {
             let off = crate::mac::claims::release_once_off(id, moved.is_ok());
@@ -182,6 +290,8 @@ fn fit_into_if(
 /// drag does. Called on every Viewer drag tick, which discards the error,
 /// so it never waits on the lock-shield check (#423).
 pub(crate) fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, x, y) {
@@ -195,6 +305,8 @@ pub(crate) fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Resul
 /// keep-inside tidy) only log or discard the error, so it never waits on
 /// the lock-shield check (#423).
 pub(crate) fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, frame.x, frame.y) {
@@ -223,6 +335,7 @@ pub(crate) fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
 /// Put a window back at an exact frame for a caller that holds its
 /// process's input gate itself, as a real-input loan does.
 pub(crate) fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
+    let _moving = window_id(window).map(crate::mac::claims::moving);
     let write = |name: &str, value: Option<CFRetained<AXValue>>| {
         // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app only makes the request return an error.
         value.is_some_and(|v| unsafe {
@@ -255,6 +368,8 @@ pub(crate) fn set_frame_asked_if(
     frame: Rect,
     still_valid: impl Fn() -> bool,
 ) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
@@ -310,6 +425,8 @@ pub(crate) fn set_frame_repark_if(
     timeout_secs: f32,
     still_valid: impl Fn() -> bool,
 ) -> Result<(), ReparkMoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     if !still_valid() {
         return Ok(());
     }

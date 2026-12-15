@@ -8,6 +8,7 @@
 
 use super::cg;
 use crate::model::{DisplayId, Rect};
+use agent_screen_model::stranding::{Placement, Return};
 use std::collections::BTreeSet;
 
 /// AeroSpace's closet displays online now.
@@ -27,14 +28,13 @@ fn is_prompt(pid: i32, owner: &str) -> bool {
 static FROM_CLOSET: parking_lot::Mutex<BTreeSet<u32>> = parking_lot::Mutex::new(BTreeSet::new());
 
 /// Move prompts off `displays` and AeroSpace's closet to the middle of the
-/// main display. The ones moved, as "owner window" for the log. Blocking.
+/// main display, or another of the user's while an Agent Display is main. The ones moved, as "owner window" for the log. Blocking.
 pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
     let agents: Vec<Rect> = displays.iter().copied().map(cg::display_bounds).collect();
     let closet: Vec<Rect> = closets().into_iter().map(cg::display_bounds).collect();
     if agents.is_empty() && closet.is_empty() {
         return Vec::new();
     }
-    let home = cg::display_bounds(cg::main_display());
     let mut moved = Vec::new();
     for window in cg::on_screen_windows() {
         let mid = window.bounds.mid();
@@ -58,12 +58,20 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
             );
             continue;
         };
-        let (mid_x, mid_y) = home.mid();
-        let at = (
-            mid_x - window.bounds.width / 2.0,
-            (mid_y - window.bounds.height / 2.0).max(home.y + 40.0),
-        );
-        if super::ax::set_position(&element, at.0, at.1) {
+        // Centered, its title bar clear of the menu bar, where its middle is
+        // clear. An Agent Display made main, as with the lid closed, is no
+        // home: the prompt waits.
+        let placement = Placement::BelowTop {
+            size: (window.bounds.width, window.bounds.height),
+            inset: 40.0,
+        };
+        let Return::Placed { frame, .. } = cg::return_to(placement) else {
+            continue;
+        };
+        let moving = super::claims::moving(id);
+        let placed = super::ax::set_position(&element, frame.x, frame.y);
+        drop(moving);
+        if placed {
             if on_closet {
                 FROM_CLOSET.lock().insert(id);
             }

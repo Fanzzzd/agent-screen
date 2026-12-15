@@ -11,7 +11,7 @@ pub(crate) use windows::{
     on_screen_frames_with_desktop, on_screen_hit_candidates, on_screen_hit_listed, on_screen_ids,
     on_screen_ids_ordered, on_screen_ids_where, on_screen_listed, on_screen_where,
     on_screen_window_frame, on_screen_windows, own_ui_at, remote_panels, routing_window_bounds,
-    user_display_hit_at, window_bounds, windows_of,
+    user_display_hit_at, window_bounds, window_frames, windows_of,
 };
 
 use crate::model::{DisplayId, Rect};
@@ -316,6 +316,64 @@ pub(crate) fn display_bounds(id: DisplayId) -> Rect {
 
 pub(crate) fn main_display() -> DisplayId {
     CGMainDisplayID()
+}
+
+/// The active displays by their hardware role, and AeroSpace's closet as
+/// a region that is no user's screen (`DisplayRole::Closet`). Blocking.
+pub(crate) fn screens() -> Vec<agent_screen_model::stranding::Screen> {
+    let closets = online().into_iter().filter(|&id| is_closet(id));
+    active_displays()
+        .into_iter()
+        .chain(closets)
+        .map(|id| {
+            let (vendor, model) = vendor_model(id);
+            agent_screen_model::stranding::Screen {
+                id,
+                bounds: display_bounds(id),
+                role: crate::model::DisplayRole::from_hardware(vendor, model, false),
+            }
+        })
+        .collect()
+}
+
+/// Where a window going back to the user goes, laid by `placement`
+/// (`stranding::return_to`). Every return asks here and sets the frame it
+/// answers as given. Blocking.
+pub(crate) fn return_to(
+    placement: agent_screen_model::stranding::Placement,
+) -> agent_screen_model::stranding::Return {
+    agent_screen_model::stranding::return_to(placement, main_display(), &screens())
+}
+
+/// Whether window `window` is back with the user now, by its frame in the
+/// window list (`stranding::landed`). Blocking.
+pub(crate) fn landed(window: u32) -> bool {
+    agent_screen_model::stranding::landed(window_bounds(window), &screens())
+}
+
+/// [`landed`], asked again every 50 ms for up to 0.5 s, as a claim's
+/// release waits for a move to settle (`claims::is_off`). On the main
+/// thread it asks once and never waits: only a quit's dismissal returns
+/// windows there, and the quit drops the claim file right after. Blocking.
+pub(crate) fn landed_settled(window: u32) -> bool {
+    let budget = if objc2::MainThreadMarker::new().is_some() {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_millis(500)
+    };
+    let deadline = std::time::Instant::now() + budget;
+    agent_screen_model::stranding::landed_within(
+        || landed(window),
+        std::time::Instant::now,
+        deadline,
+        || std::thread::sleep(std::time::Duration::from_millis(50)),
+    )
+}
+
+/// Whether `frame`'s middle is still the user's alone, on the displays now:
+/// rechecked just before a return writes it. Blocking.
+pub(crate) fn still_clear(frame: Rect) -> bool {
+    agent_screen_model::stranding::users_only_at(frame.mid(), &screens())
 }
 
 /// Whether one of the user's own displays is awake. While all of them
