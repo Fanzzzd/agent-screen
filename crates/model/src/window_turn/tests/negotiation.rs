@@ -63,7 +63,7 @@ impl Case {
     }
 
     fn moved(&mut self, to: DisplayId, why: Why, now: u64) {
-        self.d.turn_moved(self.w, to, why, None, now);
+        assert!(self.d.turn_moved_if(self.w, to, why, None, now, None, None));
     }
 
     fn slot(&self) -> &Slot {
@@ -237,8 +237,8 @@ fn short_visit_promoted_during_normal_visit_returns_to_home_before_long_waiter()
     let mut c2 = Case::new(78, "Outlook");
     c2.join(7, 8, intent("long export", 120), 1_000);
     c2.join(7, 9, intent("quick check", 10), 1_500);
-    c2.d.turns.leave_call(c2.w, 8, 1_100);
-    c2.d.turns.leave_call(c2.w, 9, 1_600);
+    leave_waiter(&mut c2.d.turns, c2.w, 8, 1_100);
+    leave_waiter(&mut c2.d.turns, c2.w, 9, 1_600);
     assert_eq!(c2.next_waiter(2_000), Some(9));
     assert_eq!(c2.want_purpose(7, 2_000).as_deref(), Some("quick check"));
     assert_eq!(c2.next_waiter(62_000), Some(8));

@@ -113,14 +113,6 @@ pub struct Lift {
 }
 
 impl Lift {
-    /// Only the No restrictions setting, with no Allow of the user's.
-    pub const fn setting(unrestricted: bool) -> Self {
-        Self {
-            unrestricted,
-            user_allowed: false,
-        }
-    }
-
     fn targets(self) -> bool {
         self.unrestricted || self.user_allowed
     }

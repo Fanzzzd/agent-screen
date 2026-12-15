@@ -211,29 +211,6 @@ impl<H> Displays<H> {
             .unwrap_or_else(|| title.to_string())
     }
 
-    /// Each live display, by id, with its session and the apps it started
-    /// that are still its own: what the app's ledger keeps for the next run
-    /// (ADR 0021). A Review Display, a display the user closed, and an app
-    /// the user took back are left out, so none is handed on after a
-    /// restart (ADR 0016).
-    pub fn live_apps(&self) -> Vec<(DisplayId, String, Vec<i32>)> {
-        let mut out: Vec<_> = self
-            .list
-            .iter()
-            .filter(|d| d.is_virtual())
-            .filter_map(|d| {
-                let session = d.session()?;
-                Some((
-                    d.id,
-                    session.to_string(),
-                    d.started.iter().copied().collect(),
-                ))
-            })
-            .collect();
-        out.sort_by_key(|(id, _, _)| *id);
-        out
-    }
-
     /// Each live display for the app's crash/restart ledger, including both
     /// virtual Agent Displays (with their started app pids) and attached
     /// physical User Displays (with no owned apps, so nothing is adopted on
@@ -259,15 +236,6 @@ impl<H> Displays<H> {
     /// Virtual Agent Displays (live, Review, or user-created from Peek).
     pub fn virtual_displays(&self) -> impl Iterator<Item = &Display<H>> {
         self.list.iter().filter(|d| d.is_virtual())
-    }
-
-    /// Ids of live virtual Agent Displays.
-    pub fn live_virtual_ids(&self) -> Vec<DisplayId> {
-        self.list
-            .iter()
-            .filter(|d| d.is_virtual() && d.is_live())
-            .map(|d| d.id)
-            .collect()
     }
 
     /// Ids of displays that participate in parking / arrangement.
@@ -523,12 +491,5 @@ impl<H> Displays<H> {
         ids.into_iter()
             .filter(|&id| self.end(id, EndReason::Disconnected))
             .collect()
-    }
-
-    /// End every display a closed connection owned immediately. Each session's
-    /// Window Access ends once, with its last display.
-    pub fn connection_closed(&mut self, connection: u64) -> Vec<DisplayId> {
-        self.connection_disconnected(connection, 0);
-        self.expire_disconnected(0, 0)
     }
 }

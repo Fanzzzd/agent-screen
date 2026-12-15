@@ -120,7 +120,8 @@ fn the_user_keeps_using_the_windows_of_an_ended_display() {
 #[test]
 fn closed_connection_ends_and_retires() {
     let mut d = displays();
-    assert_eq!(d.connection_closed(1), vec![7]);
+    d.connection_disconnected(1, 0);
+    assert_eq!(d.expire_disconnected(0, 0), vec![7]);
     assert!(d.for_session("s").is_none());
     assert!(
         d.begin_takeover(7).is_empty(),
@@ -167,23 +168,29 @@ fn the_ledger_keeps_live_displays_with_the_apps_still_theirs() {
     // A display made from Peek has no session.
     d.add(10, "Agent Screen 4".into(), DEFAULT_SIZE, None, ());
     assert_eq!(
-        d.live_apps(),
+        d.live_ledger_entries(),
         vec![
-            (7, "s".into(), vec![5, 6]),
-            (8, "s".into(), vec![]),
-            (9, "t".into(), vec![70]),
+            (7, DisplayKind::Virtual, "s".into(), vec![5, 6]),
+            (8, DisplayKind::Virtual, "s".into(), vec![]),
+            (9, DisplayKind::Virtual, "t".into(), vec![70]),
         ]
     );
     // The user takes app 5's window back, and closes session t's display.
     d.give_back(7, launched(1)).unwrap();
     assert!(d.end(9, EndReason::ClosedByUser));
     assert_eq!(
-        d.live_apps(),
-        vec![(7, "s".into(), vec![6]), (8, "s".into(), vec![])]
+        d.live_ledger_entries(),
+        vec![
+            (7, DisplayKind::Virtual, "s".into(), vec![6]),
+            (8, DisplayKind::Virtual, "s".into(), vec![]),
+        ]
     );
     // end_display hands display 7's apps to the session's other one.
     assert!(d.end(7, EndReason::Finished));
-    assert_eq!(d.live_apps(), vec![(8, "s".into(), vec![6])]);
+    assert_eq!(
+        d.live_ledger_entries(),
+        vec![(8, DisplayKind::Virtual, "s".into(), vec![6])]
+    );
 }
 
 #[test]
@@ -205,7 +212,8 @@ fn a_closed_connection_ends_every_session_display_and_the_grant_once() {
     let mut d = two_of_one_session();
     d.access_mut(7).unwrap().grant_all();
     let revokes = d.access(7).unwrap().revokes;
-    assert_eq!(d.connection_closed(1), vec![7, 8]);
+    d.connection_disconnected(1, 0);
+    assert_eq!(d.expire_disconnected(0, 0), vec![7, 8]);
     assert!(d.get(7).unwrap().is_ended() && d.get(8).unwrap().is_ended());
     let access = &d.sessions.get("s").unwrap().access;
     assert_eq!(access.scope, None);
@@ -250,11 +258,13 @@ fn the_grant_lasts_until_the_session_last_connection_closes() {
         (),
     );
     d.access_mut(7).unwrap().grant_all();
-    assert_eq!(d.connection_closed(1), Vec::<DisplayId>::new());
+    d.connection_disconnected(1, 0);
+    assert_eq!(d.expire_disconnected(0, 0), Vec::<DisplayId>::new());
     assert!(d.get(7).unwrap().is_live());
     assert!(d.get(8).unwrap().is_live());
     assert!(d.access(10).unwrap().scope.is_some());
-    assert_eq!(d.connection_closed(3), vec![7, 8, 10]);
+    d.connection_disconnected(3, 0);
+    assert_eq!(d.expire_disconnected(0, 0), vec![7, 8, 10]);
     assert_eq!(d.sessions.get("s").unwrap().access.scope, None);
 }
 
@@ -337,7 +347,10 @@ fn user_displays_stay_out_of_virtual_cap_reuse_and_live_apps() {
     assert!(d.in_use_by(1, Some("s")));
     assert!(d.for_session("s").is_none());
     assert!(d.of_session("s").is_empty());
-    assert!(d.live_apps().is_empty());
+    assert_eq!(
+        d.live_ledger_entries(),
+        vec![(1, DisplayKind::User, "s".into(), vec![])]
+    );
     assert_eq!(d.user_displays().count(), 1);
     for id in 10..14 {
         assert!(d.sessions.may_add("s").is_ok());

@@ -37,8 +37,7 @@ mod repark;
 mod window_owner;
 
 pub use grid::{
-    STAND_IN, attached, connected, corner, out_of_the_way, outer_edge_is_users, parked_safely,
-    plan, put_back, with_stand_in,
+    STAND_IN, attached, connected, out_of_the_way, parked_safely, plan, put_back, with_stand_in,
 };
 pub use repark::{DisplayMove, MAX_PENDING_SHIFT_FAILURES, ReparkState, WindowShift, same_frame};
 pub use window_owner::{

@@ -110,32 +110,31 @@ impl Setting {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             return Self::default();
         };
-        let protected: Option<BTreeSet<String>> = match value.get("protected") {
-            None => Some(BTreeSet::new()),
-            Some(Value::Array(list)) => list
-                .iter()
-                .map(|id| id.as_str().map(str::trim))
-                .filter(|id| id != &Some(""))
-                .map(|id| id.map(String::from))
-                .collect(),
-            Some(_) => None,
-        };
-        let Some(protected) = protected else {
+        let Some(Value::Array(list)) = value.get("protected") else {
             return Self::default();
         };
-        let user_displays = match (value.get("allowUserDisplays"), value.get("userDisplays")) {
+        let Some(protected): Option<BTreeSet<String>> = list
+            .iter()
+            .map(|id| id.as_str().map(str::trim))
+            .filter(|id| id != &Some(""))
+            .map(|id| id.map(String::from))
+            .collect()
+        else {
+            return Self::default();
+        };
+        let Some(user_displays) = (match (value.get("allowUserDisplays"), value.get("userDisplays"))
+        {
             (Some(Value::Bool(v)), None | Some(Value::Bool(_))) => Some(*v),
             (None, Some(Value::Bool(v))) => Some(*v),
             (None, None) => Some(false),
             _ => None,
+        }) else {
+            return Self::default();
         };
         let unrestricted = match value.get("unrestricted") {
             None => false,
             Some(Value::Bool(v)) => *v,
             Some(_) => return Self::default(),
-        };
-        let Some(user_displays) = user_displays else {
-            return Self::default();
         };
         let Some(mode) = value
             .get("mode")
@@ -144,13 +143,11 @@ impl Setting {
         else {
             return Self::default();
         };
-        let whole = value.get("protected").is_some();
-        let mode = if whole { mode } else { Mode::Ask };
         Self {
             mode,
             protected,
-            user_displays: whole && user_displays,
-            unrestricted: whole && unrestricted,
+            user_displays,
+            unrestricted,
         }
     }
 
@@ -634,11 +631,6 @@ impl Kept {
     /// The window closed.
     pub fn closed(&mut self, window: WindowId) {
         self.0.remove(&window);
-    }
-
-    /// Forget the windows not in `open`.
-    pub fn retain_open(&mut self, open: &BTreeSet<WindowId>) {
-        self.0.retain(|w| open.contains(w));
     }
 
     pub fn contains(&self, window: WindowId) -> bool {

@@ -98,11 +98,6 @@ impl Endings {
             .map(|(_, reason)| *reason)
     }
 
-    /// The last `n` ends, newest first.
-    pub fn latest(&self, n: usize) -> impl Iterator<Item = &Ending> {
-        self.list.iter().rev().take(n)
-    }
-
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -403,7 +398,7 @@ mod tests {
         assert_eq!(seven.reason, EndReason::ClosedByUser);
         assert_eq!(seven.session_key.as_deref(), Some("pipe:b"));
         assert_eq!(e.get(8).unwrap().kind, DisplayKind::User);
-        let newest: Vec<_> = e.latest(5).map(|x| x.id).collect();
+        let newest: Vec<_> = e.list.iter().rev().take(5).map(|x| x.id).collect();
         assert_eq!(newest, [7, 8]);
         e.forget(7);
         assert!(e.get(7).is_none());
@@ -420,7 +415,7 @@ mod tests {
         assert_eq!(e.len(), KEEP);
         assert!(e.get(9).is_none());
         assert!(e.get(10).is_some());
-        assert_eq!(e.latest(1).next().unwrap().id, keep + 9);
+        assert_eq!(e.list.back().unwrap().id, keep + 9);
     }
 
     #[test]

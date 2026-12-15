@@ -7,7 +7,8 @@ use agent_screen_model::new_window::{
     ACTION_WINDOW, LaunchMarks, Owner as NewOwner, Seen, adopts, another_may_have_made,
 };
 use agent_screen_model::window_turn::{
-    Avail, Call, Holder, Intent, PURPOSE_MAX, Promise, Turn, Turns, Usage, avail, clean_purpose,
+    Avail, Call, Holder, Intent, PURPOSE_MAX, Promise, Turn, Turns, Usage, avail_with_promise,
+    clean_purpose,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -109,7 +110,7 @@ proptest! {
             last_touch_ms: None,
         };
         let holder = Holder { takeover, grace };
-        let got = avail(turn, &usage, released, holder, 30_000, now_ms);
+        let got = avail_with_promise(turn, &usage, released, None, false, holder, 30_000, now_ms);
         if inputs > 0 || grace {
             prop_assert_eq!(got, Avail::Busy);
         } else if takeover {
@@ -172,7 +173,9 @@ proptest! {
                     prop_assert_eq!(turns.waiter_token(win, waiter), Some(tok));
                 }
                 TurnOp::LeaveCall { waiter } => {
-                    turns.leave_call(win, waiter, now);
+                    if let Some(tok) = turns.waiter_token(win, waiter) {
+                        turns.leave_call_token(win, waiter, tok, now);
+                    }
                 }
                 TurnOp::Prune => turns.prune(now),
             }

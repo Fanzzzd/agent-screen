@@ -196,13 +196,6 @@ impl Inventory {
         tiles
     }
 
-    /// The user display with this id, if it is one.
-    pub fn user(&self, id: DisplayId) -> Option<UserDisplay> {
-        self.get(id)
-            .filter(|d| d.class == Class::User)
-            .map(|d| UserDisplay(d.id))
-    }
-
     /// The displays Universal Control enumerates: every online display but
     /// a mirror secondary, hidden ones included.
     pub fn uc_set(&self) -> Vec<&Online> {
@@ -313,15 +306,6 @@ pub(crate) mod tests {
         assert!(tiles[0].main);
         assert_eq!(inv.hidden_count(), 7);
         assert_eq!(inv.agent_count(), 6);
-    }
-
-    #[test]
-    fn user_builds_only_user_displays() {
-        let inv = developer();
-        assert_eq!(inv.user(1).map(UserDisplay::id), Some(1));
-        for hidden in [10, 20, 30, 40, 99] {
-            assert_eq!(inv.user(hidden), None);
-        }
     }
 
     #[test]

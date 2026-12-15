@@ -10,32 +10,16 @@ use alloc::collections::BTreeSet;
 impl Queue {
     /// Only the user's approval calls this. Cleanup of an interrupted loan
     /// must finish first, even if the user immediately approves again.
-    /// Allow while a grant the mode opened is open makes it the user's,
-    /// and admits every waiting owner.
-    pub fn allow(&mut self, approval: u64, now: u64) -> bool {
-        self.allow_inner(approval, now, |_| true, false)
-    }
-
-    /// Like [`Queue::allow`], restricting mode-grant `ask_only` admission to
-    /// requests passing `visible` and requiring at least one matching visible
-    /// request beside a mode grant so a delayed Allow whose visible requests
-    /// were withdrawn, hidden, or entered Takeover never silently converts the
-    /// mode grant to `Opened::User` or drops its pop-up hold.
+    /// Beside an open mode grant, restricts `ask_only` admission to requests
+    /// passing `visible` and requires at least one matching visible request so
+    /// a delayed Allow whose visible requests were withdrawn, hidden, or
+    /// entered Takeover never silently converts the mode grant to
+    /// `Opened::User` or drops its pop-up hold.
     pub fn allow_matching(
         &mut self,
         approval: u64,
         now: u64,
         visible: impl Fn(RequestId) -> bool,
-    ) -> bool {
-        self.allow_inner(approval, now, visible, true)
-    }
-
-    fn allow_inner(
-        &mut self,
-        approval: u64,
-        now: u64,
-        visible: impl Fn(RequestId) -> bool,
-        require_mode_match: bool,
     ) -> bool {
         if approval == self.approval
             && self.approval != u64::MAX
@@ -54,13 +38,7 @@ impl Queue {
                 })
                 .map(|r| (r.id, r.owner.clone()))
                 .collect();
-            if waiting.is_empty()
-                && (require_mode_match
-                    || self.waiting().any(|r| r.ask_only)
-                    || !self
-                        .waiting()
-                        .any(|r| !self.takeovers.contains(&r.owner.display)))
-            {
+            if waiting.is_empty() {
                 return false;
             }
             for (id, _) in &waiting {
@@ -234,13 +212,6 @@ impl Queue {
         }
     }
 
-    /// Waiting requests the open grant doesn't run: in a grant the mode
-    /// opened, those for a Protected App, whose card shows beside it.
-    pub fn outside_grant(&self) -> impl Iterator<Item = &Request> {
-        let mode = self.mode_grant().is_some();
-        self.waiting().filter(move |r| mode && r.ask_only)
-    }
-
     /// The grant's hold as it is, one that is over included: until the
     /// grant has ended, nothing of another session starts in it.
     pub(super) fn held(&self) -> Option<&PopupHold> {
@@ -281,13 +252,8 @@ impl Queue {
         self.stop_active(Stop::User);
     }
 
-    /// Not Now declines the waiting batch; it is not a timeout.
-    pub fn decline(&mut self, approval: u64, now: u64) {
-        self.decline_matching(approval, now, |_| true);
-    }
-
-    /// Like [`Queue::decline`], restricting mode-grant `ask_only` decline to
-    /// requests visible on the approval card.
+    /// Not Now declines the waiting batch (it is not a timeout); beside an
+    /// open mode grant, declines only `ask_only` requests passing `visible`.
     pub fn decline_matching(
         &mut self,
         approval: u64,

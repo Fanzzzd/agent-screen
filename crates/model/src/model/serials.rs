@@ -183,9 +183,4 @@ impl SerialBook {
             None => SerialSizes::default().serial_for(first, taken, size),
         }
     }
-
-    /// Whether the stored record was read.
-    pub fn is_loaded(&self) -> bool {
-        self.0.is_some()
-    }
 }

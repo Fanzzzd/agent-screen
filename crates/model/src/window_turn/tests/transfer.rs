@@ -71,7 +71,7 @@ fn end_dest_and_commit(
 fn stale_transfer_cleanup_never_mutates_replaced_source_or_newer_turn_moving() {
     let mut d = sessions();
     // Transfer `wecom` from display 7 to display 8.
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 100).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 100).unwrap();
     let old_tok = moved.move_token.expect("turn_transfer issues move token");
     assert!(d.turns.slot(123).unwrap().moving);
 
@@ -86,7 +86,7 @@ fn stale_transfer_cleanup_never_mutates_replaced_source_or_newer_turn_moving() {
     // Take Back forgets the old turn slot; a new turn starts moving for the same window.
     d.turns.forget(123);
     d.turn_join(123, 8, 30, "WeCom", 7, 200);
-    let new_tok = d.turns.start_moving(123).unwrap();
+    let new_tok = d.turns.start_moving_to(123, 7).unwrap();
     assert_ne!(old_tok, new_tok);
     assert!(d.turns.slot(123).unwrap().moving);
 
@@ -132,9 +132,7 @@ fn stale_waiter_token_and_replaced_source_display_are_never_mutated() {
     // Start a visit transfer: `turn_transfer` must preserve `new_wait_tok`
     // so rollback/mover failure cleanup with that token marks the waiter
     // inactive instead of missing due to token rotation.
-    let moved = d
-        .turn_transfer(7, 8, wecom(), "WeCom", 200)
-        .expect("transfer starts");
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 200).expect("transfer starts");
     assert_eq!(moved.from_lifetime, old_src_lt);
     assert_eq!(
         d.turns.waiter_token(123, 8),
@@ -149,9 +147,7 @@ fn stale_waiter_token_and_replaced_source_display_are_never_mutated() {
     d.turns
         .stop_moving(123, d.turns.slot(123).unwrap().move_token.unwrap());
     let retry_tok = d.turn_join(123, 7, 30, "WeCom", 8, 220);
-    let moved = d
-        .turn_transfer(7, 8, wecom(), "WeCom", 230)
-        .expect("retry transfer starts");
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 230).expect("retry transfer starts");
     assert_eq!(d.turns.waiter_token(123, 8), Some(retry_tok));
     replace_display(
         &mut d,
@@ -185,9 +181,7 @@ fn stale_waiter_token_and_replaced_source_display_are_never_mutated() {
     add_display(&mut d, 9, "Dest 9", owner("dst9", "Codex", "Dest9", 3));
     let src8_lt = d.get(8).unwrap().lifetime;
     let tok9 = d.turn_join(123, 8, 30, "WeCom", 9, 300);
-    let moved9 = d
-        .turn_transfer(8, 9, wecom(), "WeCom", 310)
-        .expect("transfer to 9 starts");
+    let moved9 = transfer(&mut d, 8, 9, wecom(), "WeCom", 310).expect("transfer to 9 starts");
     assert_eq!(d.turns.waiter_token(123, 9), Some(tok9));
     d.end(8, EndReason::Finished);
     d.remove(8);
@@ -228,7 +222,7 @@ fn incoming_transfer_and_target_input_are_mutually_exclusive() {
         d.turns.move_epoch(8),
         d.turns.move_epoch(9),
     );
-    let moved = d.turn_transfer(7, 8, t, "Outlook", 1_100).unwrap();
+    let moved = transfer(&mut d, 7, 8, t, "Outlook", 1_100).unwrap();
     let (epoch7_1, epoch8_1) = (d.turns.move_epoch(7), d.turns.move_epoch(8));
     assert!(epoch7_1 > epoch7_0 && epoch8_1 > epoch8_0);
     assert_eq!(d.turns.move_epoch(9), epoch9_0);
@@ -236,7 +230,7 @@ fn incoming_transfer_and_target_input_are_mutually_exclusive() {
     assert!(!d.turns.moving_involving(9));
     d.turns.stop_moving(w, moved.move_token.unwrap());
     assert!(!d.turns.moving_involving(7) && !d.turns.moving_involving(8));
-    d.turn_moved(w, 8, Why::Free, None, 1_150);
+    assert!(d.turn_moved_if(w, 8, Why::Free, None, 1_150, None, None));
     assert!(d.turns.move_epoch(7) > epoch7_1 && d.turns.move_epoch(8) > epoch8_1);
     assert_eq!(d.turns.move_epoch(9), epoch9_0);
 }
@@ -247,7 +241,7 @@ fn ending_destination_during_inflight_visit_keeps_window_on_turn() {
     let w = 91;
     let t = claim_free(&mut d, 7, w, Origin::HandedOver, "WeCom");
     d.turn_join_with_intent(w, 7, 30, "WeCom", 8, Intent::default(), 1_000);
-    let moved = d.turn_transfer(7, 8, t, "WeCom", 1_100).unwrap();
+    let moved = transfer(&mut d, 7, 8, t, "WeCom", 1_100).unwrap();
 
     // While the visit transfer 7 -> 8 is settling, ending display 8 must
     // treat `w` as turn-leaving so `return_handovers` does not send it home
@@ -273,7 +267,7 @@ fn ending_destination_during_inflight_short_visit_preserves_return_priority() {
     d.turn_join_with_intent(w, 7, 30, "WeCom", 9, intent("long work", 120), 1_010);
     // Selected as Why::Free (not Why::ShortVisit), then display 8 ends while
     // the transfer is settling (removing 8 from `slot.waiters`).
-    let moved = d.turn_transfer(7, 8, t, "WeCom", 1_100).unwrap();
+    let moved = transfer(&mut d, 7, 8, t, "WeCom", 1_100).unwrap();
     assert!(end_dest_and_commit(&mut d, w, 8, &moved, 1_200));
     // Must preserve short-visit priority and return to source 7 rather than
     // handing the window straight to long waiter 9.
@@ -286,14 +280,14 @@ fn at_the_timeout_a_window_moving_to_the_call_is_arriving() {
     d.turn_join(123, 7, 30, "WeCom", 8, 0);
     assert!(!d.turns.arriving(123, 8));
     // A move to another display leaves display 8 in line.
-    let other = d.turn_transfer(7, 9, wecom(), "WeCom", 100).unwrap();
+    let other = transfer(&mut d, 7, 9, wecom(), "WeCom", 100).unwrap();
     assert!(!d.turns.arriving(123, 8));
     let tok = other.move_token.unwrap();
     d.undo_transfer(other);
     d.turns.stop_moving(123, tok);
     assert!(!d.turns.slot(123).unwrap().moving);
     // The move to display 8 runs: the window is arriving.
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 200).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 200).unwrap();
     assert!(d.turns.arriving(123, 8));
     assert!(!d.turns.arriving(123, 9));
     // It rolls back: in line again.
@@ -302,7 +296,7 @@ fn at_the_timeout_a_window_moving_to_the_call_is_arriving() {
     d.turns.stop_moving(123, tok);
     assert!(!d.turns.arriving(123, 8));
     // It lands by the call's last check: the call has it, no timeout.
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 300).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 300).unwrap();
     assert!(d.turn_moved_if(123, 8, Why::Done, None, 400, moved.move_token, None));
     d.finish_transfer(&moved);
     assert!(!d.turns.arriving(123, 8));
@@ -369,7 +363,7 @@ fn a_window_moving_to_a_display_is_arriving_there_until_the_move_ends() {
     d.turn_join(123, 7, 30, "WeCom", 8, 0);
     // The move to display 8 runs and publishes display 8's record before
     // the placement is checked.
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 100).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 100).unwrap();
     assert!(d.get(8).unwrap().records.contains_key(&123));
     assert!(d.turns.moving_to(123, 8));
     assert!(!d.turns.moving_to(123, 9));
@@ -382,7 +376,7 @@ fn a_window_moving_to_a_display_is_arriving_there_until_the_move_ends() {
     assert!(!d.get(8).unwrap().records.contains_key(&123));
     assert_eq!(d.turns.slot(123).unwrap().holder, 7);
     // A move that lands ends too, with display 8 the holder.
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 200).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 200).unwrap();
     assert!(d.turns.moving_to(123, 8));
     assert!(d.turn_moved_if(123, 8, Why::Done, None, 300, moved.move_token, None));
     assert!(!d.turns.moving_to(123, 8));

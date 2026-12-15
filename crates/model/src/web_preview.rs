@@ -20,10 +20,6 @@ impl PreviewToken {
         Self(bytes)
     }
 
-    pub fn as_bytes(&self) -> &[u8; TOKEN_BYTES] {
-        &self.0
-    }
-
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.len() != TOKEN_HEX_LEN
             || !raw
@@ -109,12 +105,6 @@ impl PreviewTokens {
         };
         self.by_token.remove(&token);
         true
-    }
-
-    pub fn lookup(&self, token: &str) -> Option<&PreviewEntry> {
-        let parsed = PreviewToken::parse(token)?;
-        let display = self.by_token.get(&parsed)?;
-        self.by_display.get(display).map(|(_, entry)| entry)
     }
 
     pub fn token_of(&self, display: DisplayId) -> Option<PreviewToken> {
@@ -292,13 +282,17 @@ mod tests {
 
     #[test]
     fn issue_lookup_and_expire_per_display() {
+        fn entry_of<'a>(tokens: &'a PreviewTokens, hex: &str) -> Option<&'a PreviewEntry> {
+            tokens
+                .resolve(&format!("/d/{hex}"))
+                .map(|(entry, _, _)| entry)
+        }
         let mut tokens = PreviewTokens::new();
         let t1 = tokens.issue(10, sample_bytes(1), "Agent 1", (2880, 1800));
         let t2 = tokens.issue(20, sample_bytes(2), "Agent 2", (2048, 1536));
         assert_ne!(t1, t2);
-
         assert_eq!(
-            tokens.lookup(&t1.to_hex()),
+            entry_of(&tokens, &t1.to_hex()),
             Some(&PreviewEntry {
                 display: 10,
                 label: "Agent 1".into(),
@@ -312,16 +306,16 @@ mod tests {
 
         // Wrong token and malformed token both miss identically.
         let wrong = PreviewToken::from_bytes(sample_bytes(9)).to_hex();
-        assert_eq!(tokens.lookup(&wrong), None);
-        assert_eq!(tokens.lookup("not-a-valid-token"), None);
+        assert_eq!(entry_of(&tokens, &wrong), None);
+        assert_eq!(entry_of(&tokens, "not-a-valid-token"), None);
 
         // Expiring display 10 invalidates t1 while keeping display 20 live.
         assert!(tokens.expire(10));
         assert!(!tokens.expire(10));
-        assert_eq!(tokens.lookup(&t1.to_hex()), None);
+        assert_eq!(entry_of(&tokens, &t1.to_hex()), None);
         assert_eq!(tokens.token_of(10), None);
         assert_eq!(tokens.url_of(10, 54321), None);
-        assert_eq!(tokens.lookup(&t2.to_hex()).map(|e| e.display), Some(20));
+        assert_eq!(entry_of(&tokens, &t2.to_hex()).map(|e| e.display), Some(20));
     }
 
     #[test]
@@ -330,9 +324,11 @@ mod tests {
         let first = tokens.issue(7, sample_bytes(3), "Agent 1", (2880, 1800));
         let second = tokens.issue(7, sample_bytes(4), "Agent 2", (2880, 1800));
         assert_ne!(first, second);
-        assert_eq!(tokens.lookup(&first.to_hex()), None);
+        assert_eq!(tokens.resolve(&format!("/d/{first}")), None);
         assert_eq!(
-            tokens.lookup(&second.to_hex()).map(|e| e.label.as_str()),
+            tokens
+                .resolve(&format!("/d/{second}"))
+                .map(|(e, _, _)| e.label.as_str()),
             Some("Agent 2")
         );
     }
@@ -344,8 +340,18 @@ mod tests {
         let t1 = tokens.issue(1, same, "Agent 1", (2880, 1800));
         let t2 = tokens.issue(2, same, "Agent 2", (2880, 1800));
         assert_ne!(t1, t2);
-        assert_eq!(tokens.lookup(&t1.to_hex()).map(|e| e.display), Some(1));
-        assert_eq!(tokens.lookup(&t2.to_hex()).map(|e| e.display), Some(2));
+        assert_eq!(
+            tokens
+                .resolve(&format!("/d/{t1}"))
+                .map(|(e, _, _)| e.display),
+            Some(1)
+        );
+        assert_eq!(
+            tokens
+                .resolve(&format!("/d/{t2}"))
+                .map(|(e, _, _)| e.display),
+            Some(2)
+        );
     }
 
     #[test]

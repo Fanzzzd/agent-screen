@@ -32,6 +32,26 @@ fn restored(q: &mut Queue) {
     assert!(q.acknowledge_end(end.id));
 }
 
+impl Queue {
+    fn enqueue(
+        &mut self,
+        owner: Owner,
+        operation: String,
+        reason: String,
+        now: u64,
+    ) -> Result<RequestId, EnqueueError> {
+        self.enqueue_for(owner, operation, reason, false, now)
+    }
+
+    fn allow(&mut self, approval: u64, now: u64) -> bool {
+        self.allow_matching(approval, now, |_| true)
+    }
+
+    fn decline(&mut self, approval: u64, now: u64) {
+        self.decline_matching(approval, now, |_| true);
+    }
+}
+
 fn add(q: &mut Queue, session: &str, display: DisplayId, op: &str, now: u64) -> RequestId {
     q.enqueue(
         owner(session, display),

@@ -256,7 +256,7 @@ static LEDGER: std::sync::OnceLock<(Arc<Ledger>, Mutex<Vec<agent_screen_mcp::led
     std::sync::OnceLock::new();
 
 /// Keep the ledger in step with the model: its live displays and the apps
-/// still theirs (`Displays::live_apps`), so after a restart no display
+/// still theirs (`Displays::live_ledger_entries`), so after a restart no display
 /// adopts an app the user took back or one of a display that had ended
 /// (ADR 0021). Writes only when they changed.
 pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) {

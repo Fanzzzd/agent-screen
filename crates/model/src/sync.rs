@@ -7,7 +7,7 @@ use crate::host::{Mutex, MutexGuard, PoisonError};
 /// Every mutex here guards a plain map, slot or counter that each holder
 /// leaves consistent between statements, so the data under a poisoned lock
 /// is still good. Taking it beats panicking every later caller.
-pub trait LockExt<T> {
+pub(crate) trait LockExt<T> {
     fn locked(&self) -> MutexGuard<'_, T>;
 }
 

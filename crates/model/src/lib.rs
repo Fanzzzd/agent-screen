@@ -101,7 +101,7 @@ pub mod spaces;
 pub mod spares;
 pub mod stranding;
 pub mod substitute;
-pub mod sync;
+pub(crate) mod sync;
 pub mod takeover_end;
 pub mod tap_health;
 pub mod tcc_reset;
@@ -145,29 +145,6 @@ pub mod peek;
     reason = "phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
 )]
 pub mod phone;
-#[cfg_attr(
-    test,
-    expect(
-        clippy::float_cmp,
-        reason = "phone_tree.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-    )
-)]
-#[expect(
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason,
-    clippy::cast_lossless,
-    clippy::cast_possible_truncation,
-    clippy::cognitive_complexity,
-    clippy::doc_markdown,
-    clippy::format_push_string,
-    clippy::items_after_statements,
-    clippy::struct_excessive_bools,
-    clippy::too_many_lines,
-    clippy::unnecessary_wraps,
-    clippy::unwrap_used,
-    clippy::use_self,
-    reason = "phone_tree.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 pub mod phone_tree;
 pub mod pointer_geometry;
 pub mod web_preview;

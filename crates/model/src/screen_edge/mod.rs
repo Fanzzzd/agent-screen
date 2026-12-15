@@ -237,18 +237,6 @@ pub struct Outline {
     pub segments: Vec<Segment>,
 }
 
-impl Outline {
-    /// Every point that defines the outline: its start, and each segment's
-    /// control points and end. Each curve lies within the hull of its
-    /// points, so a region holding them all holds the outline.
-    pub fn points(&self) -> impl Iterator<Item = Point> + '_ {
-        core::iter::once(self.start).chain(self.segments.iter().flat_map(|s| match *s {
-            Segment::Line(p) => vec![p],
-            Segment::Curve(a, b, p) => vec![a, b, p],
-        }))
-    }
-}
-
 /// The edge of `screen`'s visible glass. Stroke it at twice the edge's
 /// width, clipped to itself.
 pub fn outline(screen: Screen) -> Outline {

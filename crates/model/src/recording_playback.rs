@@ -58,6 +58,7 @@ impl Timeline {
             return Self::unavailable(Support::TooLarge);
         }
         let mut result = Self::unavailable(Support::Legacy);
+        let mut saw_legacy = false;
         let mut invalid = false;
         let mut end_required = false;
         let mut ended = false;
@@ -75,8 +76,8 @@ impl Timeline {
                 invalid = true;
                 continue;
             }
-            match value["event"].as_str() {
-                Some("recording") => {
+            match value.get("event").map(serde_json::Value::as_str) {
+                Some(Some("recording")) => {
                     if result.logical.is_some()
                         || value["version"] != 1
                         || value["pointerClock"] != "recorded_duration"
@@ -97,7 +98,7 @@ impl Timeline {
                     result.support = Support::Ready;
                     end_required = value["completeAtEnd"] == true;
                 }
-                Some("recordingEnd") => {
+                Some(Some("recordingEnd")) => {
                     if result.logical.is_none()
                         || ended
                         || value["pointerTimelineComplete"] != true
@@ -109,7 +110,7 @@ impl Timeline {
                     }
                     ended = true;
                 }
-                Some("pointer") => {
+                Some(Some("pointer")) => {
                     if ended {
                         invalid = true;
                         continue;
@@ -154,10 +155,18 @@ impl Timeline {
                         click: value["click"] == true,
                     });
                 }
-                _ => {} // Old actions remain readable but are never replayed.
+                None if value["action"].is_string() => {
+                    // Old action sidecars and v1 action notes remain readable
+                    // without replaying pointer coordinates.
+                    saw_legacy = true;
+                }
+                _ => {
+                    invalid = true;
+                }
             }
         }
-        if invalid || (end_required && !ended) {
+        if invalid || (end_required && !ended) || (result.support == Support::Legacy && !saw_legacy)
+        {
             return Self::unavailable(Support::Invalid);
         }
         result.events.sort_by(|a, b| a.time.total_cmp(&b.time));
@@ -524,6 +533,21 @@ mod tests {
     #[test]
     fn old_and_missing_sidecars_do_not_invent_pointer_coordinates() {
         assert_eq!(Timeline::parse(None).support, Support::Missing);
+        for bad in [
+            "",
+            "   \n\t",
+            r#"{"foo":"bar"}"#,
+            r#"{"event":"unknown"}"#,
+            r#"{"event":42,"action":"click"}"#,
+            r#"{"event":null,"action":"click"}"#,
+            r#"{"event":"unknown","action":"click"}"#,
+        ] {
+            assert_eq!(
+                Timeline::parse(Some(bad)).support,
+                Support::Invalid,
+                "{bad}"
+            );
+        }
         let old = Timeline::parse(Some(r#"{"action":"click","x":500,"y":200,"t":1}"#));
         assert_eq!(old.support, Support::Legacy);
         assert!(old.sample(2.0, true).is_none());

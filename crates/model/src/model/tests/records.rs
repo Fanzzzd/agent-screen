@@ -98,8 +98,8 @@ fn a_restored_record_reaches_the_owner_snapshot() {
     assert_eq!(sink.read().unwrap().get(&50), Some(&7));
     d.forget_on(7, 50);
     assert_eq!(sink.read().unwrap().get(&50), None);
-    d.restore_record_on(7, 50, record);
+    d.restore_record_on_if(7, 50, None, record);
     assert_eq!(sink.read().unwrap().get(&50), Some(&7));
-    d.restore_record_on(7, 50, None);
+    d.restore_record_on_if(7, 50, None, None);
     assert_eq!(sink.read().unwrap().get(&50), None);
 }

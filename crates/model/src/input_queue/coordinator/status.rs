@@ -143,25 +143,12 @@ impl InputQueue {
     }
 
     /// Only this owner's requests cross the agent protocol. Other agents'
-    /// raw reasons and operation tokens stay in the user's UI; `status_with_queue`
-    /// adds the compact shared `queue` summary (peer, opt-in purpose <=40 chars, s, state).
-    pub fn status(&self, owner: &Owner, request_id: Option<RequestId>, paused: bool) -> Value {
-        self.status_inner::<()>(None, owner, request_id, paused)
-    }
-
+    /// raw reasons and operation tokens stay in the user's UI; the compact
+    /// shared `queue` summary exposes only peer, opt-in purpose (<=40 chars),
+    /// elapsed seconds, and state.
     pub fn status_with_queue<H>(
         &self,
         displays: &Displays<H>,
-        owner: &Owner,
-        request_id: Option<RequestId>,
-        paused: bool,
-    ) -> Value {
-        self.status_inner(Some(displays), owner, request_id, paused)
-    }
-
-    fn status_inner<H>(
-        &self,
-        displays: Option<&Displays<H>>,
         owner: &Owner,
         request_id: Option<RequestId>,
         paused: bool,
@@ -236,7 +223,7 @@ impl InputQueue {
                 "secondsLeft": seconds(hold.until_ms.saturating_sub(self.now())),
             })),
             "waiting": self.queue.waiting().count(),
-            "queue": displays.map(|d| self.queue_summary(d)).unwrap_or_default(),
+            "queue": self.queue_summary(displays),
             "requests": requests,
             "note": "Only completed means the action ran: with the user's pointer, or for waiting_for_app through the background route once the user's window of that app no longer had focus. waiting_for_app waits for that, for up to 10 minutes from its ask, and keeps its result for wait. approved means allowed and waiting its turn; a request made with input_queue's request action is then answered: retry the drag or click with real_input while the approval lasts. elapsedSeconds at the top is how long the current approval has lasted, null with none; popupHold names the pop-up a real_input click opened while Agent Screen keeps its app in front for it, until the next input on that display, null with none; a request's elapsedSeconds runs from your ask to its end, or to now. timing gives when it was asked, allowed, started and ended, in milliseconds since 1970: approvalMs is the user's time, turnMs the wait for its turn, runMs the run with the user's pointer. In Auto or YOLO, waitingOn of a queued request says what keeps the mode from running it: userActive, composing, secureInput, systemPrompt or locked from the last look at the user's hands; observerUnavailable, armedHoldUnavailable or inputBusy while Agent Screen can't open a grant yet, and it looks again by itself; pending before the first look; detached when no call waits on it, so nothing runs it until you call input_queue wait or retry the same action.",
         })

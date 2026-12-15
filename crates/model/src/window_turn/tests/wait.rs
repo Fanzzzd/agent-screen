@@ -139,7 +139,7 @@ fn lent_and_asked_back() -> (Displays<()>, u64) {
     let short = Intent::from_raw(None, Some(10));
     d.turn_join_with_intent(123, 7, 30, "WeCom", 8, short, 0);
     assert_eq!(d.turn_next(123, 0), Next::To(8, Why::ShortVisit));
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 0).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 0).unwrap();
     assert!(d.turn_moved_if(123, 8, Why::ShortVisit, None, 10, moved.move_token, None));
     d.finish_transfer(&moved);
     let tok = d.turn_join(123, 8, 30, "WeCom", 7, 20);
@@ -155,7 +155,7 @@ fn a_failed_return_is_for_the_original_holders_waiting_call() {
     // rollback leaves in line, so that call answers the error.
     let (mut d, tok) = lent_and_asked_back();
     assert_eq!(d.turns.waiter_token(123, 7), Some(tok));
-    let back = d.turn_transfer(8, 7, wecom(), "WeCom", 30).unwrap();
+    let back = transfer(&mut d, 8, 7, wecom(), "WeCom", 30).unwrap();
     let move_tok = back.move_token.unwrap();
     d.undo_transfer(back);
     d.turns.stop_moving(123, move_tok);
@@ -176,7 +176,7 @@ fn a_window_whose_turn_was_pruned_is_no_timeout() {
     let mut d = sessions();
     d.turn_join(123, 7, 30, "WeCom", 8, 0);
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
-    let moved = d.turn_transfer(7, 8, wecom(), "WeCom", 10).unwrap();
+    let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 10).unwrap();
     assert!(d.turn_moved_if(123, 8, Why::Done, None, 20, moved.move_token, None));
     d.finish_transfer(&moved);
     d.turn_entries(7, None, 30);
@@ -199,7 +199,7 @@ fn a_take_back_during_a_move_is_no_arrival() {
     // got the window, whatever its record says.
     let mut d = sessions();
     d.turn_join(123, 7, 30, "WeCom", 8, 0);
-    let _moved = d.turn_transfer(7, 8, wecom(), "WeCom", 10).unwrap();
+    let _moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 10).unwrap();
     assert!(d.get(8).unwrap().records.contains_key(&123));
     assert!(!d.turn_landed(123, 8), "still moving");
     d.turns.forget(123);

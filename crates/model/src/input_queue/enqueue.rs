@@ -313,23 +313,7 @@ impl Queue {
         out
     }
 
-    /// A retry returns the newest request with the same token, including a
-    /// declined or completed result, so a decline is never silently
-    /// reapproved. The one exception: a token whose newest request the same
-    /// session replaced or withdrew starts a fresh request. The old one keeps
-    /// its stopped result for any call still waiting on its id. The
-    /// platform forgets requests only after delivery.
-    pub fn enqueue(
-        &mut self,
-        owner: Owner,
-        operation: String,
-        reason: String,
-        now: u64,
-    ) -> Result<RequestId, EnqueueError> {
-        self.insert(owner, operation, reason, now, false, true, false, false)
-    }
-
-    /// As `enqueue`, for a request only the user's own Allow on its card
+    /// As `enqueue_for`, for a request only the user's own Allow on its card
     /// may cover (`Request::each`): it never joins an open grant, and a
     /// grant the mode opens never runs it.
     pub fn enqueue_each(
@@ -342,8 +326,11 @@ impl Queue {
         self.insert(owner, operation, reason, now, false, true, true, true)
     }
 
-    /// As `enqueue`, for a target that belongs to a Protected App when
-    /// `ask_only`: a grant the mode opened does not admit it.
+    /// A retry returns the newest request with the same token, including a
+    /// declined or completed result, so a decline is never silently
+    /// reapproved. The one exception: a token whose newest request the same
+    /// session replaced or withdrew starts a fresh request. When `ask_only` is
+    /// true (Protected Apps), a grant the mode opened does not admit it.
     pub fn enqueue_for(
         &mut self,
         owner: Owner,

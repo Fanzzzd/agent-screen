@@ -681,7 +681,9 @@ mod tests {
         d.get_mut(7).unwrap().claim(NOTES, Origin::Launched, None);
         d.turn_join(123, 7, 30, "WeCom", 8, 0);
         // Notes moves to display 8: news display 8 has not read yet.
-        let moved = d.turn_transfer(7, 8, NOTES, "Notes", 10).unwrap();
+        let moved = d
+            .turn_transfer_on_review(7, 8, NOTES, "Notes", 10, false)
+            .unwrap();
         assert!(d.turn_moved_if(456, 8, Why::Done, None, 20, moved.move_token, None));
         d.finish_transfer(&moved);
         d
@@ -712,7 +714,8 @@ mod tests {
     #[test]
     fn the_arriving_answer_keeps_the_window_id_and_other_windows_news() {
         let mut d = holder_and_asker();
-        d.turn_transfer(7, 8, WECOM, "WeCom", 30).unwrap();
+        d.turn_transfer_on_review(7, 8, WECOM, "WeCom", 30, false)
+            .unwrap();
         let (message, _) = timeout_message(&mut d, "WeCom", 123, 8, false, 40);
         assert_eq!(repeat_id(&message), 123, "{message}");
         assert!(

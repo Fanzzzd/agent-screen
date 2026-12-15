@@ -25,10 +25,10 @@ fn visiting_the_second_display() -> Displays<()> {
     d.turns.call_done(123, first);
     assert!(d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free));
     assert_eq!(d.turn_next(123, 2_000), Next::To(10, Why::Free));
-    let moved = d.turn_transfer(7, 10, wecom(), "WeCom", 2_000).unwrap();
+    let moved = transfer(&mut d, 7, 10, wecom(), "WeCom", 2_000).unwrap();
     assert!(d.turn_moved_if(123, 10, Why::Free, None, 3_000, moved.move_token, None));
     d.finish_transfer(&moved);
-    d.turns.leave_call(123, 10, 3_000);
+    leave_waiter(&mut d.turns, 123, 10, 3_000);
     d
 }
 
@@ -103,7 +103,7 @@ fn the_holders_wait_hears_arriving_only_while_a_move_to_it_runs() {
     let idle = 3_000 + IDLE;
     assert_eq!(d.turn_next(123, idle), Next::To(7, Why::Idle));
     assert!(!d.turns.arriving(123, 7));
-    let back = d.turn_transfer(10, 7, wecom(), "WeCom", idle).unwrap();
+    let back = transfer(&mut d, 10, 7, wecom(), "WeCom", idle).unwrap();
     assert!(d.turns.arriving(123, 7));
     assert!(d.turn_moved_if(123, 7, Why::Idle, None, idle + 1_000, back.move_token, None));
     d.finish_transfer(&back);
@@ -150,7 +150,7 @@ fn the_say_follows_the_window_when_it_moves_between_the_sessions_displays() {
 fn while_it_moves_nobody_but_the_session_it_is_away_from_has_a_say() {
     let mut d = visiting_the_second_display();
     d.turn_join(123, 10, 30, "WeCom", 9, 4_000);
-    let moved = d.turn_transfer(10, 9, wecom(), "WeCom", 4_000).unwrap();
+    let moved = transfer(&mut d, 10, 9, wecom(), "WeCom", 4_000).unwrap();
     // Display 10 still holds the turn and display 9 has the record, but
     // the turn the window lands with replaces any said now.
     assert_eq!(d.turn_say(10, 123), Err(NoSay::Moving { to: Some(9) }));

@@ -42,8 +42,14 @@ fn input_queue_owner_preserved_after_rebind_and_overlapping_fallback() {
         .clone();
     assert_eq!(owner_11.connection, 11);
     assert!(
-        q.enqueue(owner_11, "click:1".into(), "Retry click".into(), 10_600)
-            .is_ok()
+        q.enqueue_for(
+            owner_11,
+            "click:1".into(),
+            "Retry click".into(),
+            false,
+            10_600,
+        )
+        .is_ok()
     );
 
     // 2. Overlapping fallback: connection 15 speaks for s1 BEFORE 11 closes.
@@ -59,8 +65,14 @@ fn input_queue_owner_preserved_after_rebind_and_overlapping_fallback() {
         .clone();
     assert_eq!(owner_15.connection, 15);
     assert!(
-        q.enqueue(owner_15, "click:2".into(), "Second click".into(), 11_300)
-            .is_ok()
+        q.enqueue_for(
+            owner_15,
+            "click:2".into(),
+            "Second click".into(),
+            false,
+            11_300,
+        )
+        .is_ok()
     );
 }
 

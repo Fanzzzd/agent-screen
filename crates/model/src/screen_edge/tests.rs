@@ -270,6 +270,15 @@ fn a_notch_rounded_to_whole_points_is_centred() {
     assert_eq!((n.left, n.right), (700.0, 900.0));
 }
 
+fn outline_points(o: &Outline) -> Vec<Point> {
+    core::iter::once(o.start)
+        .chain(o.segments.iter().flat_map(|s| match *s {
+            Segment::Line(p) => vec![p],
+            Segment::Curve(a, b, p) => vec![a, b, p],
+        }))
+        .collect()
+}
+
 #[test]
 fn the_outline_is_symmetric_about_the_centre() {
     let screen = Screen {
@@ -277,7 +286,7 @@ fn the_outline_is_symmetric_about_the_centre() {
         ..MACBOOK
     };
     // Every defining point has its mirror image among them.
-    let points: Vec<_> = outline(screen).points().collect();
+    let points = outline_points(&outline(screen));
     for &(x, y) in &points {
         let mirror = (screen.width - x, y);
         assert!(points.iter().any(|&q| near(q, mirror)), "{mirror:?}");
@@ -299,7 +308,7 @@ fn the_outline_stays_on_the_glass() {
         },
     ] {
         let o = outline(screen);
-        for (x, y) in o.points().chain(walk(&o)) {
+        for (x, y) in outline_points(&o).into_iter().chain(walk(&o)) {
             assert!((-1e-9..=screen.width + 1e-9).contains(&x), "{x}");
             assert!((-1e-9..=screen.height + 1e-9).contains(&y), "{y}");
             // Off the housing: the glass reaches into the notch's

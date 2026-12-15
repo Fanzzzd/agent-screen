@@ -113,7 +113,11 @@ fn element() -> TargetExpectation {
 }
 
 fn passes(target: TargetExpectation, seen: &LiveObservation, unrestricted: bool) -> bool {
-    verify_execution(area(), target, seen, Lift::setting(unrestricted)).is_ok()
+    let lift = Lift {
+        unrestricted,
+        user_allowed: false,
+    };
+    verify_execution(area(), target, seen, lift).is_ok()
 }
 
 #[test]

@@ -313,11 +313,6 @@ impl Armed {
         })
     }
 
-    /// When the hold must have let go of everything, whatever happens.
-    pub fn limit(&self) -> Option<u64> {
-        Some(self.first? + MAX_HOLD_MS)
-    }
-
     /// One event of the user's at `now`, in `mode`. The chord comes first.
     pub fn see(
         &mut self,
@@ -374,18 +369,6 @@ impl UserButtons {
     pub const LEFT: u8 = 1;
     pub const RIGHT: u8 = 2;
     pub const OTHER: u8 = 4;
-
-    /// Packed for an atomic: delivered in the low byte, held in the high.
-    pub const fn to_bits(self) -> u16 {
-        (self.delivered as u16) | ((self.held as u16) << 8)
-    }
-
-    pub const fn from_bits(bits: u16) -> Self {
-        Self {
-            delivered: (bits & 0xff) as u8,
-            held: (bits >> 8) as u8,
-        }
-    }
 
     /// The observer saw the button change.
     pub fn on_delivered(&mut self, bit: u8, down: bool) {
@@ -494,14 +477,13 @@ mod tests {
     }
 
     #[test]
-    fn buttons_are_independent_and_pack() {
+    fn buttons_are_independent() {
         let mut b = UserButtons::default();
         b.on_held(UserButtons::LEFT, true);
         b.on_delivered(UserButtons::OTHER, true);
         assert!(b.should_release_synthetic(UserButtons::RIGHT));
         assert!(b.should_release_synthetic(UserButtons::LEFT));
         assert!(!b.should_release_synthetic(UserButtons::OTHER));
-        assert_eq!(UserButtons::from_bits(b.to_bits()), b);
     }
 
     use crate::autonomy::Mode;
@@ -510,7 +492,6 @@ mod tests {
     fn no_clock_runs_before_the_first_held_event() {
         let mut armed = Armed::new();
         assert_eq!(armed.deadline(Mode::Auto), None);
-        assert_eq!(armed.limit(), None);
         assert_eq!(
             armed.see(ArmedEvent::Ours, Mode::Auto, 100),
             ArmedVerdict::Pass
@@ -525,7 +506,6 @@ mod tests {
             ArmedVerdict::Hold
         );
         assert_eq!(armed.first(), Some(500));
-        assert_eq!(armed.limit(), Some(500 + MAX_HOLD_MS));
         // A later event doesn't move the clock.
         armed.see(ArmedEvent::Input(Kind::KeyUp), Mode::Auto, 900);
         assert_eq!(armed.first(), Some(500));

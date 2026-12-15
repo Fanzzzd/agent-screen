@@ -269,10 +269,6 @@ impl Watch {
         fired
     }
 
-    pub fn baseline(&self) -> Option<&Read> {
-        self.baseline.as_ref()
-    }
-
     pub fn last(&self) -> Option<&Read> {
         self.last.as_ref()
     }

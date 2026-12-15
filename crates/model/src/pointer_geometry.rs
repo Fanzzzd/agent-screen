@@ -104,7 +104,8 @@ impl Transform {
     /// Conservative control-hull bounds, including the full outer stroke.
     /// Cubic curves stay within this hull; stroke width is applied after
     /// the transform rather than stretched with the body.
-    pub fn bounds(self) -> Rect {
+    #[cfg(test)]
+    fn bounds(self) -> Rect {
         let mut min = self.map(TIP);
         let mut max = min;
         for segment in OUTLINE {
