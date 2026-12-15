@@ -125,11 +125,13 @@ pub(super) fn install_keys() {
                 for next in rx.try_iter().take(64) {
                     batch.insert(next.pid, next);
                 }
-                resolve_press();
                 for event in batch.into_values() {
-                    let focused = crate::mac::ax::focused_window_id(event.pid)
-                        .and_then(crate::mac::cg::window_bounds)
-                        .map(|frame| frame.mid());
+                    let focused = match crate::mac::ax::read_focused_window_id(event.pid) {
+                        Ok(Some(id)) => crate::mac::cg::window_bounds(id)
+                            .map_or(Focus::Unknown, |frame| Focus::Window(frame.mid())),
+                        Ok(None) => Focus::None,
+                        Err(_) => Focus::Unknown,
+                    };
                     report_key(event, focused);
                 }
             }
@@ -142,10 +144,12 @@ pub(super) fn install_keys() {
     }
 }
 
-fn report_key(event: Key, focused: Option<(f64, f64)>) {
-    let Key { pid, at, pending } = event;
-    let Some(display) = key(&shared(), Some(pid), focused) else {
-        return;
+fn report_key(event: Key, focused: Focus) {
+    let Key { at, pending, .. } = event;
+    let display = match key(&shared(), focused) {
+        KeyTarget::Display(id) => Some(id),
+        KeyTarget::Elsewhere => return,
+        KeyTarget::Unknown => None,
     };
     crate::mac::native::main_async(move || {
         crate::mac::native::send(crate::mac::native::Native::PassthroughKey {
@@ -178,27 +182,36 @@ pub(super) fn note_key(at: Instant) {
         },
         None => event,
     };
-    report_key(unsent, None);
+    report_key(unsent, Focus::Unknown);
 }
 
-/// A focused window wins even when the same process owns windows on
-/// several displays. Only fall back to its last click if AX has no frame.
-pub(super) fn key(
-    s: &Shared,
-    front: Option<i32>,
-    focused: Option<(f64, f64)>,
-) -> Option<DisplayId> {
-    let pid = front?;
-    let display = if let Some(mid) = focused {
-        s.displays
+#[derive(Clone, Copy)]
+pub(super) enum Focus {
+    Window((f64, f64)),
+    None,
+    Unknown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum KeyTarget {
+    Display(DisplayId),
+    Elsewhere,
+    Unknown,
+}
+
+/// A process can have windows on several displays. A prior click gives
+/// no evidence about which one takes a key after a focus change.
+pub(super) fn key(s: &Shared, focused: Focus) -> KeyTarget {
+    match focused {
+        Focus::Window(mid) => s
+            .displays
             .keys()
             .copied()
-            .find(|&id| (s.bounds)(id).contains(mid))?
-    } else {
-        let a = s.activated?;
-        (pid == a.pid && s.displays.contains_key(&a.display)).then_some(a.display)?
-    };
-    Some(display)
+            .find(|&id| (s.bounds)(id).contains(mid))
+            .map_or(KeyTarget::Elsewhere, KeyTarget::Display),
+        Focus::None => KeyTarget::Elsewhere,
+        Focus::Unknown => KeyTarget::Unknown,
+    }
 }
 
 /// The topmost window's app at `point` on the display, Agent Screen's own
@@ -225,11 +238,7 @@ pub(super) fn resolve_press() {
         return;
     }
     s.pressed = None;
-    s.activated = pid.map(|pid| Activated {
-        at: press.at,
-        display: press.display,
-        pid,
-    });
+    s.activated = pid.map(|pid| Activated { at: press.at, pid });
     if let Some(pid) = pid {
         tracing::debug!(
             "passthrough: the user's press on display {} reached pid {pid}",
@@ -263,6 +272,30 @@ mod tests {
     use std::time::Duration;
 
     static TEST_INPUT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    #[test]
+    fn the_first_press_blocks_resume_while_window_server_is_still_answering() {
+        let _test = TEST_INPUT.lock();
+        let mut s = super::super::tests::shared_with(Holder::Takeover);
+        let display = s.picture.expect("viewer").display;
+        let mut watch = Watch::default();
+        let t = Instant::now();
+        watch.input(t);
+        let now = t + IDLE_DONE;
+        let id = watch.current(now).expect("idle").id;
+        assert_eq!(s.state, State::Off);
+        let (_, old, pending) = super::super::tap::reserve_pointer(&s, CGEventType::LeftMouseDown);
+        assert_eq!(old, s.picture);
+        // Pause before the first frame lookup returns, while Core tries
+        // to resume the idle display on another thread.
+        let attempt = || with_resolved_input(display, || watch.may_resume(id, now));
+        std::thread::scope(|scope| {
+            assert_eq!(scope.spawn(attempt).join().expect("resume"), None);
+        });
+        s.picture = None;
+        drop(pending);
+        assert!(attempt().is_some_and(|result| result.is_ok()));
+    }
 
     #[test]
     fn pointer_input_blocks_idle_resume_until_core_consumes_the_report() {

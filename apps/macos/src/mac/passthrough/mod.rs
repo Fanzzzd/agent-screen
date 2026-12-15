@@ -84,12 +84,22 @@ struct Picture {
     frame: Rect,
     /// The picture in points from the window's top-left corner.
     content: [f64; 4],
+    /// In display points, measured by AppKit on the main thread.
+    menu_height: f64,
     display: DisplayId,
     /// A sheet covers the picture.
     blocked: bool,
 }
 
 impl Picture {
+    fn native_geometry(&self, display: Rect) -> Geometry {
+        Geometry {
+            picture: self.rect(),
+            display,
+        }
+        .below_menu(self.menu_height)
+    }
+
     fn rect(&self) -> Rect {
         Rect::new(
             self.frame.x + self.content[0],
@@ -135,7 +145,6 @@ struct Press {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Activated {
     at: Instant,
-    display: DisplayId,
     pid: i32,
 }
 
@@ -258,10 +267,7 @@ fn locked<R>(f: impl FnOnce(&mut Shared, &mut Real<'_>) -> R) -> R {
 impl Shared {
     fn geometry(&self) -> Option<Geometry> {
         let picture = self.picture?;
-        Some(Geometry {
-            picture: picture.rect(),
-            display: (self.bounds)(picture.display),
-        })
+        Some(picture.native_geometry((self.bounds)(picture.display)))
     }
 
     /// The geometry an end uses: the last one known, even with no picture.

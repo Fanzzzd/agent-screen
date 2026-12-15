@@ -370,7 +370,23 @@ pub(crate) fn is_remote_view_service(pid: i32) -> bool {
     remote
 }
 
-/// A window's global bounds, while it exists.
+/// The Viewer's own window is deliberately absent from `window_list_where`.
+/// Query only this window and check its owner before using the frame.
+pub(crate) fn viewer_bounds(window: u32) -> Option<Rect> {
+    let mut frame = None;
+    list_raw(
+        CGWindowListOption::OptionIncludingWindow,
+        window,
+        |pid, id, _, bounds, _| {
+            if id == window && pid == own_pid() {
+                frame = Some(bounds);
+            }
+        },
+    );
+    frame
+}
+
+/// Another process's window bounds, while it exists.
 pub(crate) fn window_bounds(window_id: u32) -> Option<Rect> {
     window_bounds_using(window_id, None, |options, relative| {
         window_list_where(options, relative, |_, _, _| true)

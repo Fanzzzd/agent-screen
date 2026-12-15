@@ -25,7 +25,7 @@ pub(super) fn run() {
         };
         std::thread::sleep(WATCH_EVERY);
         resolve_press();
-        let bounds = picture.map(|p| (p, crate::mac::cg::window_bounds(p.window)));
+        let bounds = picture.map(|p| (p, crate::mac::cg::viewer_bounds(p.window)));
         let held = crate::mac::real_input::user_button_down();
         let borrow = crate::mac::ime::borrowing();
         let locked = crate::mac::cg::screen_locked();

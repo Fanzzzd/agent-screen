@@ -3,7 +3,7 @@
 mod routing;
 
 use super::effects::{end_locked, recover};
-use super::heard::{heard, is_activated, key};
+use super::heard::{Focus, KeyTarget, heard, is_activated, key};
 use super::os::Os;
 use super::tap::{Entry, on_event, try_enter};
 use super::watch::tick;
@@ -27,12 +27,13 @@ fn picture() -> Picture {
         window: 1,
         frame: Rect::new(100.0, 200.0, 800.0, 520.0),
         content: [0.0, 20.0, 800.0, 500.0],
+        menu_height: 24.0,
         display: D,
         blocked: false,
     }
 }
 
-fn shared_with(holder: Holder) -> Shared {
+pub(super) fn shared_with(holder: Holder) -> Shared {
     let mut s = Shared::new();
     s.bounds = bounds;
     s.picture = Some(picture());
@@ -500,11 +501,7 @@ fn a_press_on_the_display_is_noted_for_the_app_it_reaches() {
 fn only_the_app_the_users_press_reached_counts_as_theirs() {
     let mut s = shared_with(Holder::Review);
     let t = Instant::now();
-    s.activated = Some(Activated {
-        at: t,
-        display: D,
-        pid: 42,
-    });
+    s.activated = Some(Activated { at: t, pid: 42 });
     assert!(is_activated(&s, 42, t + Duration::from_millis(500)));
     assert!(
         !is_activated(&s, 43, t),
@@ -517,21 +514,21 @@ fn only_the_app_the_users_press_reached_counts_as_theirs() {
 }
 
 #[test]
-fn keys_reach_the_watch_of_the_display_the_user_typed_into() {
+fn ax_timeout_after_a_same_process_focus_switch_never_uses_the_clicked_display() {
     let mut s = shared_with(Holder::Takeover);
     let mut os = Fake::default();
     let t = Instant::now();
-    // Off, with the app the user clicked in front: its display hears.
-    s.activated = Some(Activated {
-        at: t,
-        display: D,
-        pid: 42,
-    });
-    assert_eq!(key(&s, Some(42), None), Some(D));
-    assert_eq!(key(&s, Some(43), None), None);
+    s.activated = Some(Activated { at: t, pid: 42 });
+    assert!(is_activated(&s, 42, t));
+    assert_eq!(
+        key(&s, Focus::Window((3300.0, 400.0))),
+        KeyTarget::Display(D)
+    );
+    assert_eq!(key(&s, Focus::Window((200.0, 100.0))), KeyTarget::Elsewhere);
+    assert_eq!(key(&s, Focus::Unknown), KeyTarget::Unknown);
     hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("entered");
-    assert_eq!(key(&s, None, None), None);
-    assert_eq!(key(&s, Some(42), None), Some(D));
+    assert_eq!(key(&s, Focus::None), KeyTarget::Elsewhere);
+    assert_eq!(key(&s, Focus::Unknown), KeyTarget::Unknown);
     assert!(matches!(s.state, State::On { .. }));
 }
 
@@ -568,11 +565,7 @@ fn typing_into_a_while_hovering_review_b_withdraws_the_idle_signal_on_a() {
     let mut s = shared_with(Holder::Takeover);
     let mut os = Fake::default();
     let t = Instant::now();
-    s.activated = Some(Activated {
-        at: t,
-        display: D,
-        pid: 42,
-    });
+    s.activated = Some(Activated { at: t, pid: 42 });
     let mut a = Watch::default();
     a.press(t, false);
     let left = t + IDLE_DONE;
@@ -594,7 +587,10 @@ fn typing_into_a_while_hovering_review_b_withdraws_the_idle_signal_on_a() {
     for i in 0..25 {
         let now = quiet + Duration::from_secs(i);
         heard(&mut os, &mut s, Activity::Motion, now);
-        assert_eq!(key(&s, Some(42), Some((3300.0, 400.0))), Some(D));
+        assert_eq!(
+            key(&s, Focus::Window((3300.0, 400.0))),
+            KeyTarget::Display(D)
+        );
         a.native_key(now);
         assert!(
             a.may_resume(signal.id, now + Duration::from_secs(6))
@@ -604,10 +600,11 @@ fn typing_into_a_while_hovering_review_b_withdraws_the_idle_signal_on_a() {
     }
     assert!(os.reports.iter().all(|(d, _)| *d == other));
     // The same process can have a different window on the user's screen.
-    assert_eq!(key(&s, Some(42), Some((200.0, 100.0))), None);
-    // The focused window also wins when the last click was on B.
-    s.activated.as_mut().expect("last click").display = other;
-    assert_eq!(key(&s, Some(42), Some((3300.0, 400.0))), Some(D));
+    assert_eq!(key(&s, Focus::Window((200.0, 100.0))), KeyTarget::Elsewhere);
+    assert_eq!(
+        key(&s, Focus::Window((5200.0, 400.0))),
+        KeyTarget::Display(other)
+    );
 }
 
 #[test]

@@ -137,18 +137,7 @@ unsafe extern "C-unwind" fn seen(
         note_key(tapped);
         return event.as_ptr();
     }
-    // Only this thread enters: Off now stays Off until it does, so a move
-    // far from the picture takes no turn.
-    let (state, picture, _pending) = {
-        let s = shared();
-        // Cover the window lookup and delivery until the queued report
-        // owns its own reservation, even for the first press after idle.
-        (
-            s.state,
-            s.picture,
-            s.state.display().map(PendingInput::pointer),
-        )
-    };
+    let (state, picture, _pending) = reserve_pointer(&shared(), kind);
     if let State::On { drawn, .. } = state {
         // Read outside both locks, even when the main thread hasn't
         // published a move yet. Never send a stale hidden cursor point.
@@ -173,10 +162,26 @@ unsafe extern "C-unwind" fn seen(
         });
         return event.as_ptr();
     }
-    match off_event(kind, cg, tapped) {
+    match picture.and_then(|old| off_event(kind, cg, tapped, old)) {
         Some(true) => std::ptr::null_mut(),
         Some(false) | None => event.as_ptr(),
     }
+}
+
+/// Reserve the pictured display on the first read, including while Off.
+/// The caller holds this through frame lookup, delivery and report queuing.
+pub(super) fn reserve_pointer(
+    s: &Shared,
+    kind: CGEventType,
+) -> (State, Option<Picture>, Option<PendingInput>) {
+    let display = s.state.display().or_else(|| {
+        if kind == CGEventType::MouseMoved || is_entry_input(kind) {
+            s.picture.map(|p| p.display)
+        } else {
+            None
+        }
+    });
+    (s.state, s.picture, display.map(PendingInput::pointer))
 }
 
 pub(super) fn check_target(
@@ -211,21 +216,17 @@ fn is_entry_input(kind: CGEventType) -> bool {
 /// main thread published at its last paint is stale once the Viewer moved
 /// without repainting, and a press on the real picture then went by.
 /// Outside the lock: the window list call asks WindowServer.
-fn refresh_frame(entry: bool) {
-    let old = {
+fn refresh_frame(old: Picture, entry: bool) {
+    {
         let s = shared();
-        if s.state.is_on() {
+        if s.state.is_on() || s.picture != Some(old) {
             return;
         }
-        let Some(picture) = s.picture else {
-            return;
-        };
         if !entry && s.frame_read.is_some_and(|t| t.elapsed() < FRAME_EVERY) {
             return;
         }
-        picture
-    };
-    let bounds = crate::mac::cg::window_bounds(old.window);
+    }
+    let bounds = crate::mac::cg::viewer_bounds(old.window);
     locked(|s, os| {
         s.frame_read = Some(Instant::now());
         super::publish::refresh_bounds(os, s, old, bounds, false);
@@ -327,7 +328,7 @@ fn candidate(s: &mut Shared, input: Option<Input>, at: Point) -> Option<Picture>
 /// live display: whether to swallow the original. None lets the
 /// event go on untouched. The window list, lock and button reads happen
 /// outside the lock, so the main thread never waits on WindowServer.
-fn off_event(kind: CGEventType, cg: &CGEvent, tapped: Instant) -> Option<bool> {
+fn off_event(kind: CGEventType, cg: &CGEvent, tapped: Instant, old: Picture) -> Option<bool> {
     use CGEventType as T;
     let input = match kind {
         T::MouseMoved => None,
@@ -335,14 +336,13 @@ fn off_event(kind: CGEventType, cg: &CGEvent, tapped: Instant) -> Option<bool> {
         T::ScrollWheel => Some(Input::Scroll),
         _ => return None,
     };
-    refresh_frame(input.is_some());
+    refresh_frame(old, input.is_some());
     let at = CGEvent::location(Some(cg));
     let at = Point::new(at.x, at.y);
-    let (picture, _pending) = {
-        let mut s = shared();
-        let picture = candidate(&mut s, input, at)?;
-        (picture, PendingInput::pointer(picture.display))
-    };
+    let picture = candidate(&mut shared(), input, at)?;
+    if (picture.display, picture.window) != (old.display, old.window) {
+        return None;
+    }
     let frame = obstruction(picture.window, at)
         .map_err(|why| {
             declined(&mut shared(), input, at, &why);

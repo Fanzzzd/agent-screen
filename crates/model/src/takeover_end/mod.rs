@@ -425,6 +425,17 @@ impl<H> Displays<H> {
         }
     }
 
+    /// Failed focus lookup: the user may be typing into any live Takeover.
+    /// Extend the touch guard without attributing input or withdrawing Keep.
+    pub fn guard_unresolved_key(&mut self, at: Instant) {
+        for display in &mut self.list {
+            if display.takeover && display.is_live() {
+                let last = &mut display.takeover_watch.last_input;
+                *last = Some(last.map_or(at, |prior| prior.max(at)));
+            }
+        }
+    }
+
     /// The user's press on display `id` went down (`held`) or came up.
     pub fn note_takeover_press(&mut self, id: DisplayId, at: Instant, held: bool) {
         if let Some(w) = self.watched(id) {

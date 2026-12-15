@@ -11,7 +11,7 @@ pub(crate) use windows::{
     on_screen_frames_with_desktop, on_screen_hit_candidates, on_screen_hit_listed, on_screen_ids,
     on_screen_ids_ordered, on_screen_ids_where, on_screen_listed, on_screen_where,
     on_screen_window_frame, on_screen_windows, over, own_ui_at, remote_panels,
-    routing_window_bounds, user_display_hit_at, window_bounds, windows_of,
+    routing_window_bounds, user_display_hit_at, viewer_bounds, window_bounds, windows_of,
 };
 
 use crate::model::{DisplayId, Rect};

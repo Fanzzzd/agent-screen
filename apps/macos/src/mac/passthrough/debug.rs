@@ -39,6 +39,8 @@ fn quantile(sorted: &[f64], q: f64) -> Option<f64> {
 /// `debugPassthrough`: the state, what the layer drew, and the measures
 /// since the last `reset`.
 pub(crate) fn debug(action: Option<&str>) -> Value {
+    let picture = shared().picture;
+    let viewer_frame = picture.and_then(|p| crate::mac::cg::viewer_bounds(p.window));
     let mut s = shared();
     if action == Some("reset") {
         let since = match s.state {
@@ -51,7 +53,11 @@ pub(crate) fn debug(action: Option<&str>) -> Value {
             ..Stats::default()
         };
     }
-    let g = s.geometry();
+    let display_bounds = s.picture.map(|p| (s.bounds)(p.display));
+    let native = s
+        .picture
+        .zip(display_bounds)
+        .map(|(p, d)| p.native_geometry(d));
     let drawn = match s.state {
         State::On { drawn, .. } => Some(drawn),
         State::Off => None,
@@ -86,8 +92,11 @@ pub(crate) fn debug(action: Option<&str>) -> Value {
         "holder": format!("{:?}", s.holder()),
         "drawn": drawn.map(point_json),
         "displayPoint": s.display_point.map(point_json),
-        "picture": g.map(|g| rect_json(g.picture)),
-        "displayBounds": g.map(|g| rect_json(g.display)),
+        "picture": s.picture.map(|p| rect_json(p.rect())),
+        "viewerFrame": viewer_frame.map(rect_json),
+        "nativePicture": native.map(|g| rect_json(g.picture)),
+        "nativeBounds": native.map(|g| rect_json(g.display)),
+        "displayBounds": display_bounds.map(rect_json),
         "hidden": s.hidden,
         "disassociated": s.disassociated,
         "enters": s.stats.enters,

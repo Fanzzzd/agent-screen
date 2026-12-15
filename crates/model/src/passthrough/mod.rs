@@ -45,6 +45,26 @@ pub struct Geometry {
     pub display: Rect,
 }
 
+impl Geometry {
+    /// The Viewer draws its own menu strip. Trim both rectangles by the
+    /// same fraction so the remaining display points keep their mapping.
+    #[must_use]
+    pub fn below_menu(self, menu_height: f64) -> Self {
+        if self.display.height <= 0.0 || menu_height <= 0.0 {
+            return self;
+        }
+        let cut = menu_height.min(self.display.height);
+        let trim = |r: Rect, top: f64| Rect::new(r.x, r.y + top, r.width, r.height - top);
+        Self {
+            picture: trim(
+                self.picture,
+                self.picture.height * cut / self.display.height,
+            ),
+            display: trim(self.display, cut),
+        }
+    }
+}
+
 /// How far inside the display's bounds a display point stays, so the
 /// pointer never lands on another display's edge.
 pub const DISPLAY_INSET: f64 = 1.0;

@@ -360,6 +360,10 @@ pub(super) fn apply_show_plan<F: Clone>(
     let old_display = id(&s.display);
     let mut plan = if old_display != id(&display) {
         let plan = plan_release_all(s, false, dropped);
+        // The previous image may have a different aspect ratio. Neither
+        // tap gets a target until the new display has painted its layout.
+        s.content = None;
+        s.frame_pixels = None;
         if let Some(old_id) = old_display
             && (plan.sent_keys || plan.had_dropped)
         {

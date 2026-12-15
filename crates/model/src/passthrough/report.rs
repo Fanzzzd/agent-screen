@@ -10,7 +10,8 @@
 //! during a drag tells the watch the press is over: its release comes
 //! after Passthrough went off, and never reaches the display.
 
-use std::time::{Duration, Instant};
+use crate::host::Instant;
+use core::time::Duration;
 
 /// How often the watch hears of motion, scrolls and keys.
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);

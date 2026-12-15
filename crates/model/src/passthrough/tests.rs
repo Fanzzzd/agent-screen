@@ -28,6 +28,23 @@ fn on_at(p: Point, g: &Geometry) -> State {
     s
 }
 
+#[test]
+fn the_menu_strip_stays_with_the_viewer_without_rescaling_the_image() {
+    for scale in [0.5, 0.75, 1.0] {
+        let full = geometry(scale);
+        let native = full.below_menu(24.0);
+        let strip = Point::new(150.0, full.picture.y + 12.0 * scale);
+        assert!(!on_picture(strip, native.picture));
+        let center = Point::new(150.0, full.picture.y + 500.0 * scale);
+        assert_eq!(map(center, &native), map(center, &full));
+        let mut state = State::Off;
+        assert_eq!(
+            state.input(Input::Press, strip, &native, &ok(Holder::Live)),
+            Err(Refusal::NotOnPicture)
+        );
+    }
+}
+
 fn drawn(s: &State) -> Point {
     match s {
         State::On { drawn, .. } => *drawn,

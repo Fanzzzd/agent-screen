@@ -342,8 +342,9 @@ pub(crate) fn edges(stage: &mut Stage) -> Result<()> {
         return Ok(());
     }
     stage.act(json!({ "action": "reset" }))?;
-    let picture = stage.picture()?;
-    let display = stage.display()?;
+    let native = stage.pt()?;
+    let picture = rect(&native["nativePicture"]).context("picture below the menu strip")?;
+    let display = rect(&native["nativeBounds"]).context("display below the menu strip")?;
     let far = (picture[2].max(picture[3]) + 400.0) / 40.0;
     for (name, d) in [
         ("right", (far, 0.0)),

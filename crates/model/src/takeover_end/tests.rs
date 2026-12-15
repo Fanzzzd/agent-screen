@@ -56,6 +56,26 @@ fn waiter(d: &mut Displays<()>) -> futures_channel::oneshot::Receiver<crate::req
 }
 
 #[test]
+fn an_unresolved_key_guards_resume_without_undoing_keep() {
+    let mut d = displays();
+    let t = crate::test_instant();
+    d.begin_takeover(7);
+    d.note_viewer_left(7, t, Departure::Switched);
+    let id = d.done_signal(7, t).expect("departure").id;
+    d.guard_unresolved_key(t + secs(7));
+    assert!(matches!(
+        d.agent_resume(7, id, t + secs(8)),
+        Err(Refused::RecentInput(_))
+    ));
+    d.answer(7, Kind::Control, None, Answer::KeepControl(t + secs(9)))
+        .unwrap();
+    d.guard_unresolved_key(t + secs(10));
+    let later = t + secs(10) + IDLE_DONE;
+    assert_eq!(d.done_signal(7, later), None);
+    assert_eq!(d.agent_resume(7, id, later), Err(Refused::Kept));
+}
+
+#[test]
 fn native_typing_after_a_switch_withdraws_the_signal_but_delayed_reports_do_not() {
     let mut d = displays();
     d.begin_takeover(7);

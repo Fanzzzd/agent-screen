@@ -126,6 +126,12 @@ struct State<F = Forwarder> {
     reported: Option<(u32, bool, Instant)>,
 }
 
+impl<F> State<F> {
+    fn layout_matches(&self, display: u32) -> bool {
+        self.display.as_ref().is_some_and(|(id, _)| *id == display)
+    }
+}
+
 impl<F> Default for State<F> {
     fn default() -> Self {
         Self {
@@ -423,9 +429,17 @@ pub(crate) fn show(display: Option<(u32, Forwarder)>) {
 /// key. When that is the input handler, which holds the state, the report
 /// waits for the event to finish: a second borrow would panic inside an
 /// AppKit callback and abort the app (issue #40).
-pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Option<[usize; 2]>) {
+pub(crate) fn layout(
+    display: u32,
+    content: Option<[f64; 4]>,
+    blocked: bool,
+    frame_pixels: Option<[usize; 2]>,
+) {
     let result = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
+            if !s.layout_matches(display) {
+                return Ok((false, release::ReleasePlan::default()));
+            }
             let newly_blocked = !s.blocked && blocked;
             let dropped = if newly_blocked {
                 dropped_keys_from(&std::mem::take(&mut s.held))
@@ -441,7 +455,7 @@ pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Opt
     });
     let Ok((newly_blocked, plan)) = result else {
         tracing::debug!("viewer: layout reported during input handling, applied after it");
-        native::main_async(move || layout(content, blocked, frame_pixels));
+        native::main_async(move || layout(display, content, blocked, frame_pixels));
         return;
     };
     execute_release_plan(plan, "modal sheet blocked viewer");

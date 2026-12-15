@@ -149,6 +149,24 @@ mod held_release_tests {
     type FakeForwarder = u32;
 
     #[test]
+    fn switching_aspect_ratios_waits_for_the_new_displays_paint() {
+        let mut s: State<FakeForwarder> = State::default();
+        let _ = apply_show_plan(&mut s, Some((10, 100)), &[]);
+        let wide = [0.0, 90.0, 640.0, 360.0];
+        let _ = apply_layout_plan(&mut s, Some(wide), false, Some([1600, 900]), &[]);
+        let _ = apply_show_plan(&mut s, Some((10, 101)), &[]);
+        assert_eq!(s.content, Some(wide));
+        let _ = apply_show_plan(&mut s, Some((20, 200)), &[]);
+        assert_eq!(s.content, None);
+        assert_eq!(s.frame_pixels, None);
+        assert!(!s.layout_matches(10), "deferred paint for A");
+        assert!(s.layout_matches(20));
+        let tall = [185.0, 0.0, 270.0, 540.0];
+        let _ = apply_layout_plan(&mut s, Some(tall), false, Some([600, 1200]), &[]);
+        assert_eq!(s.content, Some(tall));
+    }
+
+    #[test]
     fn switching_displays_releases_held_mouse_and_preserves_repeat_and_modifier_cleanup() {
         let mut s: State<FakeForwarder> = State::default();
         let _ = apply_show_plan(&mut s, Some((10, 100)), &[]);

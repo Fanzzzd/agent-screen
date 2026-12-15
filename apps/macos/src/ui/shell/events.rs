@@ -102,8 +102,12 @@ impl Shell {
                 pending,
             } => {
                 self.core.update(cx, |core, _| {
-                    core.displays.note_native_key(display, at);
-                    crate::transit::viewer_input(core, display);
+                    if let Some(display) = display {
+                        core.displays.note_native_key(display, at);
+                        crate::transit::viewer_input(core, display);
+                    } else {
+                        core.displays.guard_unresolved_key(at);
+                    }
                 });
                 drop(pending);
             }

@@ -123,7 +123,8 @@ pub(crate) enum Native {
         held: bool,
     },
     PassthroughKey {
-        display: u32,
+        /// None when focus could not be read. Only the resume guard applies.
+        display: Option<u32>,
         at: std::time::Instant,
         pending: std::sync::Arc<super::passthrough::PendingInput>,
     },

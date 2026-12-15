@@ -317,6 +317,16 @@ fn cases(stage: &mut Stage) -> Result<()> {
         format!("taps registered in order {}", pt["taps"]),
     );
     let viewer = stage.control.call("debugViewer", json!({}))?;
+    let frame = rect(&viewer["frame"]).context("debugViewer frame")?;
+    for delay in [0, 120] {
+        sleep_ms(delay);
+        let actual = rect(&stage.pt()?["viewerFrame"]);
+        check(
+            &format!("the tap and watch can read the Viewer's own window after {delay} ms"),
+            actual.is_some_and(|r| r.iter().zip(frame).all(|(a, b)| (a - b).abs() < 1.0)),
+            format!("Viewer {frame:?}, WindowServer {actual:?}"),
+        );
+    }
     let image = rect(&viewer["image"]).context("debugViewer image")?;
     let picture = stage.picture()?;
     check(

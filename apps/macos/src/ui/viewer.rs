@@ -1409,7 +1409,7 @@ impl Viewer {
                 });
                 let rect = [c.origin.x, c.origin.y, c.size.width, c.size.height]
                     .map(|v| f32::from(v) as f64);
-                viewer_input::layout(Some(rect), blocked, frame_pixels);
+                viewer_input::layout(id, Some(rect), blocked, frame_pixels);
             },
         )
         .absolute()

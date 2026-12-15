@@ -256,7 +256,7 @@ pub enum Answer {
     /// Window: Keep.
     Keep,
     /// Control: Keep Control, timed against native input still in flight.
-    KeepControl(std::time::Instant),
+    KeepControl(crate::host::Instant),
 }
 
 /// Why an answer changed nothing.

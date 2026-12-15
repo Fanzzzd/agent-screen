@@ -35,6 +35,7 @@ pub(crate) fn publish_picture(
                 window: u32::try_from(window.windowNumber()).unwrap_or(0),
                 frame: Rect::new(f.origin.x, top, f.size.width, f.size.height),
                 content,
+                menu_height: crate::mac::menubar_height(display),
                 display,
                 blocked,
             })
@@ -75,7 +76,9 @@ pub(super) fn replace_picture(
             None => Some(Leave::ViewerCollapsed),
             Some(p) if p.display != display => Some(Leave::ViewerSwitched),
             Some(p) if p.blocked => Some(Leave::NotOperable),
-            Some(p) if !on_picture(drawn, p.rect()) => Some(Leave::ViewerCollapsed),
+            Some(p) if !on_picture(drawn, p.native_geometry((s.bounds)(display)).picture) => {
+                Some(Leave::ViewerCollapsed)
+            }
             // A release must not land off a picture that moved under the
             // drag (the model's `release`).
             Some(_) if moved && (held || s.reporter.held()) => Some(Leave::ViewerCollapsed),

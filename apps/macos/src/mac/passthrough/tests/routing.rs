@@ -3,6 +3,39 @@ use crate::mac::passthrough::{Guard, GuardView, guard_sample, tap};
 use objc2_core_graphics::CGScrollEventUnit;
 
 #[test]
+fn moving_into_the_drawn_menu_returns_the_next_press_to_the_viewer() {
+    let mut s = shared_with(Holder::Takeover);
+    let mut os = Fake::default();
+    let g = s.geometry().expect("picture");
+    let start = Point::new(300.0, g.picture.y + 2.0);
+    hover_in(&mut os, &mut s, start).expect("hover");
+    let at = Point::new(start.x, start.y - 3.0);
+    let moved = mouse(CGEventType::MouseMoved, (at.x, at.y));
+    CGEvent::set_double_value_field(Some(&moved), CGEventField::MouseEventDeltaY, -3.0);
+    let now = Instant::now();
+    let effects = on_event(&mut os, &mut s, CGEventType::MouseMoved, &moved, &g, now);
+    super::super::effects::apply(&mut os, &mut s, &effects, Some(&moved), now, false);
+    assert!(!s.state.is_on());
+    assert!(has(&os, "warp 300,231"));
+    let down = mouse(CGEventType::LeftMouseDown, (at.x, at.y));
+    for holder in [Holder::Live, Holder::Takeover] {
+        s.displays.insert(D, holder);
+        assert_eq!(
+            try_enter(
+                &mut os,
+                &mut s,
+                &entry(Some(Input::Press), at),
+                CGEventType::LeftMouseDown,
+                &down,
+                now
+            ),
+            None
+        );
+    }
+    assert!(os.delivered_stopped.is_empty() && os.main_queue.is_empty());
+}
+
+#[test]
 fn the_obstruction_snapshot_decides_entry_after_the_viewer_moves() {
     for input in [None, Some(Input::Press), Some(Input::Scroll)] {
         let mut s = shared_with(Holder::Takeover);
