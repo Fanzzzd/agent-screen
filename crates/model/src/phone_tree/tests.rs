@@ -137,10 +137,18 @@ fn rejects_truncated_xml_and_invalid_ios_scale() {
         "<hierarchy><node text=\"OK\"",
         "<hierarchy><node text=\"OK\" /></hierarchy",
         "<hierarchy><node text=\"OK\" />",
+        "<hierarchy><node></hierarchy>",
+        "<hierarchy><node /></hierarchy></extra>",
         "</bogus>",
     ] {
         assert!(parse_android_xml(bad).is_err(), "accepted bad XML: {bad}");
     }
+
+    let deep = format!("{}{}", "<node>".repeat(300), "</node>".repeat(300));
+    assert!(
+        parse_android_xml(&deep).is_err(),
+        "accepted unbounded XML nesting"
+    );
 
     let valid_ios = r#"<AppiumAUT><XCUIElementTypeButton label="OK" x="10" y="20" width="50" height="30" visible="true" enabled="true"/></AppiumAUT>"#;
     for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

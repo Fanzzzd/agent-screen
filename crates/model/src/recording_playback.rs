@@ -76,8 +76,8 @@ impl Timeline {
                 invalid = true;
                 continue;
             }
-            match value["event"].as_str() {
-                Some("recording") => {
+            match value.get("event").map(serde_json::Value::as_str) {
+                Some(Some("recording")) => {
                     if result.logical.is_some()
                         || value["version"] != 1
                         || value["pointerClock"] != "recorded_duration"
@@ -98,7 +98,7 @@ impl Timeline {
                     result.support = Support::Ready;
                     end_required = value["completeAtEnd"] == true;
                 }
-                Some("recordingEnd") => {
+                Some(Some("recordingEnd")) => {
                     if result.logical.is_none()
                         || ended
                         || value["pointerTimelineComplete"] != true
@@ -110,7 +110,7 @@ impl Timeline {
                     }
                     ended = true;
                 }
-                Some("pointer") => {
+                Some(Some("pointer")) => {
                     if ended {
                         invalid = true;
                         continue;
@@ -533,16 +533,21 @@ mod tests {
     #[test]
     fn old_and_missing_sidecars_do_not_invent_pointer_coordinates() {
         assert_eq!(Timeline::parse(None).support, Support::Missing);
-        assert_eq!(Timeline::parse(Some("")).support, Support::Invalid);
-        assert_eq!(Timeline::parse(Some("   \n\t")).support, Support::Invalid);
-        assert_eq!(
-            Timeline::parse(Some(r#"{"foo":"bar"}"#)).support,
-            Support::Invalid
-        );
-        assert_eq!(
-            Timeline::parse(Some(r#"{"event":"unknown"}"#)).support,
-            Support::Invalid
-        );
+        for bad in [
+            "",
+            "   \n\t",
+            r#"{"foo":"bar"}"#,
+            r#"{"event":"unknown"}"#,
+            r#"{"event":42,"action":"click"}"#,
+            r#"{"event":null,"action":"click"}"#,
+            r#"{"event":"unknown","action":"click"}"#,
+        ] {
+            assert_eq!(
+                Timeline::parse(Some(bad)).support,
+                Support::Invalid,
+                "{bad}"
+            );
+        }
         let old = Timeline::parse(Some(r#"{"action":"click","x":500,"y":200,"t":1}"#));
         assert_eq!(old.support, Support::Legacy);
         assert!(old.sample(2.0, true).is_none());

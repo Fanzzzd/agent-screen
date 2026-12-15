@@ -512,6 +512,8 @@ struct XmlElement {
     children: Vec<Self>,
 }
 
+const MAX_XML_DEPTH: usize = 256;
+
 fn parse_xml_elements(input: &str) -> Result<Vec<XmlElement>, String> {
     // Some Android devices print a prefix line like `UI hierchary dumped to: /dev/tty`
     // before or after the XML document. Slice from the first `<`.
@@ -538,6 +540,9 @@ fn parse_xml_elements(input: &str) -> Result<Vec<XmlElement>, String> {
             b'?' | b'!' => pos = skip_xml_meta(bytes, pos)?,
             b'/' => pos = close_xml_tag(bytes, pos, &mut stack, &mut roots)?,
             _ => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(format!("XML nesting exceeds {MAX_XML_DEPTH} levels"));
+                }
                 let (next_pos, elem, self_closing) = read_open_tag(bytes, pos)?;
                 pos = next_pos;
                 if self_closing {
@@ -588,13 +593,16 @@ fn close_xml_tag(
     let tag = core::str::from_utf8(&bytes[pos + 1..pos + end])
         .map_err(|_| "invalid UTF-8 in XML closing tag".to_string())?
         .trim();
-    if let Some(idx) = stack.iter().rposition(|e| e.tag == tag) {
-        while stack.len() > idx
-            && let Some(finished) = stack.pop()
-        {
-            push_completed(stack, roots, finished);
-        }
+    let Some(finished) = stack.pop() else {
+        return Err(format!("unexpected XML closing tag </{tag}>"));
+    };
+    if finished.tag != tag {
+        return Err(format!(
+            "mismatched XML closing tag </{tag}> (expected </{}>)",
+            finished.tag
+        ));
     }
+    push_completed(stack, roots, finished);
     Ok(pos + end + 1)
 }
 
