@@ -53,12 +53,16 @@ The `AgentScreen mcp` process an agent's client starts for one Agent Session. It
 _Avoid_: MCP server (the tools, in the app), proxy, bridge
 
 **Viewer** (Viewer):
-The floating panel that shows one Agent Display live and lets the user operate it: their clicks, keys and scrolls in its picture are sent to the display's apps (ADR 0014, ADR 0008). Viewer Passthrough will replace that. Chinese copy keeps the English name.
+The floating panel that shows one Agent Display live and lets the user operate it: their clicks, keys and scrolls in its picture are sent to the display's apps (ADR 0014, ADR 0008). Chinese copy keeps the English name.
 _Avoid_: control panel, popup, window
 
-**Viewer Passthrough** (直通):
-Planned (ADR 0029); the rules are in `crates/model/src/passthrough.rs` and the macOS side has not shipped. While the user's pointer is over the Viewer's picture of a display they may operate, the real pointer is on that Agent Display at the matching point, and the user's clicks, keys, scrolls and input method reach its apps as native input. The app they click becomes active, and system gestures act on the Agent Display meanwhile. It starts when the pointer moves onto the picture of a display the user already operates (made from Peek, a Review Display, or one in Takeover), with no button held, no Input Grant or Keyboard Borrow running and the screen unlocked. Over a live agent display hover changes nothing, and the user's pointer stays off it while the agent works; the user's first press or scroll in the picture starts the Takeover and Passthrough, and that press or scroll reaches the app. It ends when the pointer leaves the picture with no button held, or when the display ends, the Takeover ends, the Viewer collapses or switches display, an Input Grant or Keyboard Borrow starts or the screen locks. The pointer then comes back where the Viewer drew it, so it never jumps and moves at the user's speed at any picture size. It covers only the user's input; Agent Sessions still work in the background (ADR 0029).
-_Avoid_: forwarding, mirroring, remote control
+**Release Pointer**:
+Planned (ADR 0029), not built yet. When the user clicks in the Viewer's picture without moving past the click slop, the user's real pointer, still attached to the mouse, is placed at the matching Agent Display point just before the Viewer posts the up, so an app that reads the pointer at mouse up sees the click where it happened. After a short hold, measured with a fixture, it goes back to the Viewer point where the user released, or at once on the user's next motion, press or scroll. The input itself still goes through the Viewer as synthetic events. It covers only the user's input; Agent Sessions still work in the background.
+_Avoid_: Viewer Passthrough (the dropped native-input design), warp click
+
+**Held**:
+Release Pointer's state for a drag: once a Viewer press goes past the click slop, the real pointer is placed at each synthetic drag event's point, and at the up's, and returns the same way after the up. The Viewer draws the cursor at the user's point meanwhile.
+_Avoid_: drag passthrough
 
 **Peek**:
 The strip of live thumbnails of every Agent Display that appears when the user hovers the menu bar icon, and stays up after a click on it. Displays in use come first, Review Displays after them.

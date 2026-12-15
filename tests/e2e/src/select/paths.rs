@@ -214,7 +214,6 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/new_window/**", &[Windows]),
     ("crates/model/src/numbers.rs", &[Elements]),
     ("crates/model/src/open_menu.rs", &[Elements, AgentInput]),
-    ("crates/model/src/passthrough/**", &[ViewerInput, Viewer]),
     ("crates/model/src/peek.rs", &[Peek]),
     ("crates/model/src/phone.rs", &[Phones]),
     ("crates/model/src/phone_tree.rs", &[Phones]),
