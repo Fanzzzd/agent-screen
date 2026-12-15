@@ -34,37 +34,30 @@ pub fn usable_frame(frame: Rect) -> Option<Rect> {
 
 /// The windows Agent Screen still holds, whose claims a self-heal leaves
 /// alone wherever they are: recorded on a display (one waiting for a
-/// repark included), on the Transit Display, or made by an app
-/// `launch_app` started for a display, unless it is the user's: taken
-/// back, made by the user, or left with the user undecided.
+/// repark included), on the Transit Display, or of an app whose launch is
+/// still inside its watch (ADR 0007), where a window may not be recorded
+/// yet. Every other claimed window can heal: that a display started its
+/// app holds none of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     pub windows: BTreeSet<u32>,
-    pub pids: BTreeSet<i32>,
-    /// Windows of the started apps that are the user's. The app adds the
-    /// catches' undecided windows and the ones left alone.
-    pub users: BTreeSet<u32>,
+    /// The apps whose launch is inside its watch. The app adds them.
+    pub launching: BTreeSet<i32>,
 }
 
 impl Held {
-    /// What `displays` hold.
+    /// The windows `displays` hold.
     pub fn of<H>(displays: &Displays<H>) -> Self {
         let mut held = Self::default();
         held.windows.extend(displays.recorded_owners().into_keys());
         held.windows
             .extend(displays.transit.windows().map(|w| w.target.window_id));
-        for display in &displays.list {
-            held.pids.extend(display.started.iter().copied());
-            held.users.extend(display.returned.iter().copied());
-            held.users.extend(display.user_made.iter().copied());
-        }
         held
     }
 
     /// Whether window `window` of process `pid` is held.
     pub fn holds(&self, window: u32, pid: i32) -> bool {
-        self.windows.contains(&window)
-            || (self.pids.contains(&pid) && !self.users.contains(&window))
+        self.windows.contains(&window) || self.launching.contains(&pid)
     }
 }
 

@@ -102,6 +102,21 @@ impl Drop for Launching {
     }
 }
 
+/// The apps whose launch is still inside its watch (ADR 0007): a cold
+/// start's span, or a running app's launch mark. Their windows keep their
+/// claims while it lasts (`stranding::Held`).
+pub(crate) fn launching_pids() -> std::collections::BTreeSet<i32> {
+    let now = std::time::Instant::now();
+    let mut pids: std::collections::BTreeSet<i32> = ACTED
+        .lock()
+        .iter()
+        .filter(|(_, _, until)| *until > now)
+        .filter_map(|(_, pid, _)| *pid)
+        .collect();
+    pids.extend(LAUNCHES.lock().marked(now).into_iter().map(|(_, pid)| pid));
+    pids
+}
+
 /// End the cold start's span for `pid` on the display, and its launches'
 /// marks, once the user uses the app too (`Seen::ends_cold_start`) or
 /// takes it back.

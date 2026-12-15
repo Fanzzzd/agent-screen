@@ -315,17 +315,17 @@ fn a_window_waiting_for_a_repark_keeps_its_claim_past_the_grace() {
 }
 
 #[test]
-fn an_app_launch_app_started_holds_its_windows_until_taken_back() {
+fn a_launch_inside_its_watch_holds_its_unrecorded_windows() {
     let (claims, screens) = incident();
+    // App 77's launch is still inside its watch: its window 153103 is not
+    // recorded yet, and keeps its claim.
     let held = Held {
-        pids: [77].into(),
-        users: [166_832].into(),
+        launching: [77].into(),
         ..Held::default()
     };
-    // 153103 and 166832 are windows of the started app 77; the user took
-    // 166832 back, so it is theirs.
     let listed = |w| match w {
-        153_103 | 166_832 => Some((77, rect(100.0, 100.0, 400.0, 300.0))),
+        153_103 => Some((77, rect(100.0, 100.0, 400.0, 300.0))),
+        166_832 => Some((78, rect(100.0, 100.0, 400.0, 300.0))),
         _ => None,
     };
     assert_eq!(
@@ -333,46 +333,44 @@ fn an_app_launch_app_started_holds_its_windows_until_taken_back() {
         vec![166_832]
     );
     assert!(held.holds(153_103, 77));
-    assert!(!held.holds(166_832, 77));
     assert!(!held.holds(153_103, 78));
 }
 
 #[test]
-fn an_undecided_window_of_a_started_app_back_on_the_built_in_heals() {
-    use crate::model::{Origin, WindowTarget};
+fn an_undecided_window_heals_once_its_display_is_in_review() {
+    use crate::model::{EndReason, Origin, WindowTarget};
     let (claims, screens) = incident();
     let mut displays: Displays<()> = Displays::default();
     displays.add(736, "d736".into(), (1280.0, 800.0), None, ());
     if let Some(display) = displays.get_mut(736) {
+        // The display started app 77. Its window 166935 is recorded there;
+        // 153103 opened while neither side acted, so the catch claimed it
+        // and left it undecided, recorded nowhere.
         display.started.insert(77);
-        display.user_made.insert(2028);
-        // The started app's recorded window keeps its claim.
         let recorded = WindowTarget {
             pid: 77,
             window_id: 166_935,
         };
         display.claim(recorded, Origin::Launched, None);
     }
-    let mut held = Held::of(&displays);
-    // 153103 opened on the Agent Display while neither side acted: the
-    // catch claimed it and left it to the user, undecided. It is recorded
-    // nowhere, and macOS moved it back to the built-in.
-    held.users.insert(153_103);
+    // The agent ended the display; the recorded window keeps it in Review.
+    displays.end(736, EndReason::Finished);
+    assert!(displays.get(736).is_some_and(|d| d.started.contains(&77)));
+    // The launch's watch is over, and macOS moved both windows back to the
+    // built-in display.
+    let held = Held::of(&displays);
     let listed = |w| match w {
-        153_103 | 2028 | 166_832 | 166_935 => Some((77, rect(100.0, 100.0, 400.0, 300.0))),
+        153_103 | 166_935 => Some((77, rect(100.0, 100.0, 400.0, 300.0))),
         _ => None,
     };
     let seen = stranded(&claims, &held, listed, &screens);
-    assert_eq!(ids(&seen), vec![2028, 153_103]);
-    // The started app's other windows are still the agent's.
-    assert!(held.holds(166_832, 77));
-    assert!(held.holds(166_935, 77));
+    assert_eq!(ids(&seen), vec![153_103]);
     let start = crate::test_instant();
     let mut strandings = Strandings::new();
     strandings.due(1, &seen, start, GRACE);
     assert_eq!(
         ids(&strandings.due(1, &seen, start + GRACE, GRACE)),
-        vec![2028, 153_103]
+        vec![153_103]
     );
 }
 
