@@ -60,7 +60,7 @@
 //!   The agent can place it again.
 
 use crate::model::{DisplayId, Rect, WindowId};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// When the first passes run, in milliseconds after the one before; the
 /// first counts from the display change. A newer change starts over.
@@ -180,16 +180,16 @@ pub type Key = (WindowId, DisplayId);
 /// One regather: what it saw of each window in earlier passes.
 #[derive(Debug, Default)]
 pub struct Regather {
-    tries: HashMap<Key, u32>,
-    missing: HashMap<Key, u32>,
+    tries: FxHashMap<Key, u32>,
+    missing: FxHashMap<Key, u32>,
     /// Windows whose return to the user's screen wasn't confirmed: left
     /// where they are, record and all, for the rest of this regather.
-    stuck: HashSet<Key>,
+    stuck: FxHashSet<Key>,
     /// Windows seen home since the displays changed.
-    home: HashSet<Key>,
+    home: FxHashSet<Key>,
     /// Of those, the ones on a user's screen at the last look. There at
     /// the next look too, they left.
-    away: HashSet<Key>,
+    away: FxHashSet<Key>,
 }
 
 impl Regather {

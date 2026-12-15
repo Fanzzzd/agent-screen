@@ -221,16 +221,10 @@ pub fn acl_partitions(description: &str) -> Option<Vec<String>> {
     let text = if description.starts_with('<') {
         description.to_string()
     } else {
-        if description.is_empty()
-            || !description.len().is_multiple_of(2)
-            || !description.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if description.is_empty() {
             return None;
         }
-        let bytes = (0..description.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&description[i..i + 2], 16).ok())
-            .collect::<Option<Vec<u8>>>()?;
+        let bytes = hex::decode(description).ok()?;
         String::from_utf8(bytes).ok()?
     };
     PlistReader { rest: &text }.partitions()

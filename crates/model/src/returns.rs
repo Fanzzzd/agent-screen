@@ -3,7 +3,7 @@
 //! Handover, not the order in which registrations finish.
 
 use crate::model::DisplayId;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 /// One Take Back of an app's window on a display, to hand back when its
 /// return catch has registered.
@@ -16,7 +16,7 @@ pub struct ReturnTicket {
 
 #[derive(Default)]
 pub struct Returns {
-    pending: HashMap<(DisplayId, i32), u64>,
+    pending: FxHashMap<(DisplayId, i32), u64>,
     serial: u64,
 }
 

@@ -26,35 +26,21 @@ pub const TCCUTIL: &str = "/usr/bin/tccutil";
 pub const OPEN: &str = "/usr/bin/open";
 
 /// Why no helper was made.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     /// macOS gave no bundle id: resetting would clear every app's entries.
+    #[error("this copy has no bundle id; nothing was reset")]
     NoBundleId,
     /// Not one of Agent Screen's ids.
+    #[error("{0:?} is not Agent Screen's bundle id; nothing was reset")]
     NotOurs(String),
     /// The bundle to reopen isn't an absolute `.app` path, or holds a
     /// character that has no place in one.
+    #[error("{} is not an app bundle; nothing was reset", .0.display())]
     BadBundle(PathBuf),
     /// No process to wait for.
+    #[error("no process {0} to wait for")]
     BadPid(u32),
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoBundleId => write!(f, "this copy has no bundle id; nothing was reset"),
-            Self::NotOurs(id) => write!(
-                f,
-                "{id:?} is not Agent Screen's bundle id; nothing was reset"
-            ),
-            Self::BadBundle(path) => write!(
-                f,
-                "{} is not an app bundle; nothing was reset",
-                path.display()
-            ),
-            Self::BadPid(pid) => write!(f, "no process {pid} to wait for"),
-        }
-    }
 }
 
 /// Whether `id` is Agent Screen's: one of `OUR_IDS` exactly, or a test

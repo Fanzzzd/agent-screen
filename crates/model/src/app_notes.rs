@@ -18,7 +18,6 @@
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 /// The most UTF-8 bytes one app's note holds.
 pub const NOTE_MAX_BYTES: usize = 2048;
@@ -65,46 +64,29 @@ impl AppNote {
 }
 
 /// Why a note or a bundle id was refused. The text goes to agents.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NoteError {
+    #[error("bundle_id is required")]
     EmptyBundleId,
+    #[error("bundle_id must be at most {BUNDLE_ID_MAX_BYTES} bytes")]
     BundleIdTooLong,
+    #[error(
+        "bundle_id must be a macOS bundle identifier such as com.apple.Safari: letters, digits, '.', '-' and '_'"
+    )]
     BadBundleId,
+    #[error("note is required and must not be blank")]
     EmptyNote,
+    #[error(
+        "the note would be {bytes} bytes, over the {NOTE_MAX_BYTES}-byte limit per app; call app_notes with action set and a shorter note that keeps what still matters"
+    )]
     TooLong { bytes: usize },
+    #[error("app notes are kept for at most {MAX_APPS} apps; delete one you no longer need first")]
     TooManyApps,
+    #[error(
+        "the note looks like it holds a credential ({0}). App notes keep UI behavior, shortcuts and workarounds only: never credentials, personal data or message contents"
+    )]
     Credential(&'static str),
 }
-
-impl fmt::Display for NoteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyBundleId => write!(f, "bundle_id is required"),
-            Self::BundleIdTooLong => {
-                write!(f, "bundle_id must be at most {BUNDLE_ID_MAX_BYTES} bytes")
-            }
-            Self::BadBundleId => write!(
-                f,
-                "bundle_id must be a macOS bundle identifier such as com.apple.Safari: letters, digits, '.', '-' and '_'"
-            ),
-            Self::EmptyNote => write!(f, "note is required and must not be blank"),
-            Self::TooLong { bytes } => write!(
-                f,
-                "the note would be {bytes} bytes, over the {NOTE_MAX_BYTES}-byte limit per app; call app_notes with action set and a shorter note that keeps what still matters"
-            ),
-            Self::TooManyApps => write!(
-                f,
-                "app notes are kept for at most {MAX_APPS} apps; delete one you no longer need first"
-            ),
-            Self::Credential(kind) => write!(
-                f,
-                "the note looks like it holds a credential ({kind}). App notes keep UI behavior, shortcuts and workarounds only: never credentials, personal data or message contents"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for NoteError {}
 
 /// The bundle id `raw` names, trimmed (rule 1).
 pub fn bundle_id(raw: &str) -> Result<String, NoteError> {

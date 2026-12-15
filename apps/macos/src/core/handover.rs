@@ -2,7 +2,7 @@ use super::Core;
 use crate::model::{DisplayId, WindowId};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use gpui::Context;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 impl Core {
     /// The user's windows go home as the agent stops using display `id`
@@ -71,7 +71,8 @@ impl Core {
         }
         let pending: Vec<(DisplayId, u64, WindowId)> =
             self.deferred_end_handovers.iter().copied().collect();
-        let mut ready: HashMap<(DisplayId, u64), Vec<crate::model::WindowTarget>> = HashMap::new();
+        let mut ready: FxHashMap<(DisplayId, u64), Vec<crate::model::WindowTarget>> =
+            FxHashMap::default();
         for (id, lt, w) in pending {
             let still_ended = self
                 .displays

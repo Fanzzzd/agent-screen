@@ -88,9 +88,18 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 /// readings: a hold that took its hold over takes the user's keys too.
 static USER_INPUT: AtomicU64 = AtomicU64::new(0);
 
-/// The modifier flags a modifier tap sets: Shift, Control, Option,
-/// Command and Fn. Caps Lock stays set after its key is up.
-const MODIFIER_FLAGS: u64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000 | 0x0080_0000;
+bitflags::bitflags! {
+    /// The modifier flags a modifier tap sets: Shift, Control, Option, Command
+    /// and Fn. Caps Lock stays set after its key is up.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ModifierFlags: u64 {
+        const SHIFT = 0x0002_0000;
+        const CONTROL = 0x0004_0000;
+        const OPTION = 0x0008_0000;
+        const COMMAND = 0x0010_0000;
+        const FN = 0x0080_0000;
+    }
+}
 
 /// What the last hold did, for `debugKeyHold`.
 #[derive(Clone, Copy, Debug)]
@@ -721,7 +730,9 @@ fn kind_of(kind: CGEventType, cg: &CGEvent) -> (Kind, i64) {
     match kind {
         CGEventType::KeyDown => (Kind::KeyDown, field(CGEventField::KeyboardEventKeycode)),
         CGEventType::KeyUp => (Kind::KeyUp, field(CGEventField::KeyboardEventKeycode)),
-        CGEventType::FlagsChanged if CGEvent::flags(Some(cg)).0 & MODIFIER_FLAGS == 0 => {
+        CGEventType::FlagsChanged
+            if ModifierFlags::from_bits_truncate(CGEvent::flags(Some(cg)).0).is_empty() =>
+        {
             (Kind::ModifiersUp, field(CGEventField::KeyboardEventKeycode))
         }
         CGEventType::FlagsChanged => (Kind::Modifiers, field(CGEventField::KeyboardEventKeycode)),

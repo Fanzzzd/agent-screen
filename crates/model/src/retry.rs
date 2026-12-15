@@ -9,7 +9,7 @@
 //! `MAX_DELAY_MS` apart. Each try moves displays, which every app on the
 //! Mac handles, so one that keeps failing tries only every few minutes.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::hash::Hash;
 
 /// The wait after the first failure; it doubles after each next one.
@@ -20,13 +20,13 @@ pub const MAX_DELAY_MS: u64 = 300_000;
 #[derive(Clone, Debug)]
 pub struct Backoff<K> {
     /// Failures in a row and when the next try is due, by key.
-    failed: HashMap<K, (u32, u64)>,
+    failed: FxHashMap<K, (u32, u64)>,
 }
 
 impl<K> Default for Backoff<K> {
     fn default() -> Self {
         Self {
-            failed: HashMap::new(),
+            failed: FxHashMap::default(),
         }
     }
 }

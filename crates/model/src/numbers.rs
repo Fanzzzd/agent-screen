@@ -5,21 +5,21 @@
 //! names the same element or none, never a different one: an agent acting
 //! on a number from before a dialog opened can't press the wrong button.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::hash::Hash;
 
 #[derive(Debug)]
 pub struct Numbers<E> {
-    known: HashMap<E, usize>,
-    elements: HashMap<usize, E>,
+    known: FxHashMap<E, usize>,
+    elements: FxHashMap<usize, E>,
     next: usize,
 }
 
 impl<E> Default for Numbers<E> {
     fn default() -> Self {
         Self {
-            known: HashMap::new(),
-            elements: HashMap::new(),
+            known: FxHashMap::default(),
+            elements: FxHashMap::default(),
             next: 0,
         }
     }

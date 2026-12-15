@@ -37,6 +37,7 @@ use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
 use gpui::{App, AsyncApp, Context, Entity};
 use phones::{load_dismissed_phones_into, save_dismissed_phones};
+use rustc_hash::{FxHashMap, FxHashSet};
 use spares::{MADE, MADE_WINDOW, evacuate_spare_windows};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ pub(crate) struct SpareSnapshot {
     pub online: Vec<DisplayId>,
     pub counts: HashMap<DisplayId, usize>,
     pub physically_occupied: HashSet<DisplayId>,
-    pub untwinned: HashSet<DisplayId>,
+    pub untwinned: FxHashSet<DisplayId>,
 }
 
 /// The unused displays whose windows `Core::probe_strays` counts off the UI
@@ -82,7 +83,7 @@ pub(crate) struct Core {
     /// Last UI accessibility tree read per phone, used by `elementAction` on a phone handle.
     pub phone_trees: HashMap<PhoneId, PhoneTree>,
     /// Pending user approval cards for `useDisplay` with `phone`, keyed by request id.
-    phone_access_waiters: HashMap<u64, futures::channel::oneshot::Sender<bool>>,
+    phone_access_waiters: FxHashMap<u64, futures::channel::oneshot::Sender<bool>>,
     /// Agent calls waiting in `waitForControl` on a phone handle.
     phone_control_waiters:
         HashMap<PhoneId, Vec<futures::channel::oneshot::Sender<serde_json::Value>>>,
@@ -90,50 +91,50 @@ pub(crate) struct Core {
     /// The user's Autonomy Mode and the Kept Windows (ADR 0025).
     pub autonomy: crate::autonomy::Autonomy,
     /// Window Requests waiting in Auto for a window In Use, by display.
-    pub window_waits: HashMap<DisplayId, crate::autonomy::WindowWait>,
+    pub window_waits: FxHashMap<DisplayId, crate::autonomy::WindowWait>,
     window_wait_serial: u64,
     /// Per-display monotonic sequence for active Window Requests / Auto waits
     /// so an older withdrawn request never replaces a newer card (#414).
-    window_request_seq: HashMap<DisplayId, u64>,
-    window_request_atomics: HashMap<DisplayId, std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    window_request_seq: FxHashMap<DisplayId, u64>,
+    window_request_atomics: FxHashMap<DisplayId, std::sync::Arc<std::sync::atomic::AtomicU64>>,
     next_window_request_seq: u64,
     /// Why the mode left a display's Window Request to the user, for its
     /// card's line.
-    pub window_notes: HashMap<DisplayId, crate::autonomy::CardNote>,
+    pub window_notes: FxHashMap<DisplayId, crate::autonomy::CardNote>,
     /// Open Window Request tasks waiting to re-evaluate if the user switches
     /// Autonomy Mode or toggles `unrestricted` (#414).
     autonomy_waiters: Vec<futures::channel::oneshot::Sender<()>>,
     /// Ref-counted in-flight Handover returns (`return_handovers` /
     /// `send_home_from`), keyed by `(display, lifetime, window)` so stranded
     /// Review Display recovery never races an active return (#414).
-    returning_handovers: HashMap<(DisplayId, u64, WindowId), u32>,
+    returning_handovers: FxHashMap<(DisplayId, u64, WindowId), u32>,
     /// Handovers whose end-of-display return was deferred only because a
     /// Window Turn was still due or in flight (#414). Removed one-shot once
     /// attempted so failed returns stay for dismissal and are never retried.
-    deferred_end_handovers: HashSet<(DisplayId, u64, WindowId)>,
+    deferred_end_handovers: FxHashSet<(DisplayId, u64, WindowId)>,
     /// Handovers on an ended display whose automatic end-of-display return has
     /// already been attempted (`give_back` ran) so a failed return stays for
     /// dismissal and is never retried across later rollbacks or ticks (#414).
-    attempted_end_handovers: HashSet<(DisplayId, u64, WindowId)>,
-    forwarders: HashMap<DisplayId, Forwarder>,
+    attempted_end_handovers: FxHashSet<(DisplayId, u64, WindowId)>,
+    forwarders: FxHashMap<DisplayId, Forwarder>,
     /// Lifetime-scoped live flags flipped permanently to `false` the moment a
     /// display ends, enters Review, or is removed, so off-thread placement,
     /// frame, and AX writes abort right before OS mutation even if a Spare
     /// later reclaims the same `DisplayId`.
-    live_flags: HashMap<(DisplayId, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    live_flags: FxHashMap<(DisplayId, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The numbered elements of each window an agent has looked at, by
     /// display. Dropped with the display.
-    pub elements: HashMap<(DisplayId, WindowId), Numbers<ax::Element>>,
+    pub elements: FxHashMap<(DisplayId, WindowId), Numbers<ax::Element>>,
     /// Connections that have closed. A request from one can still be queued
     /// behind its close, and must not create a display nobody owns.
-    pub closed: HashSet<u64>,
+    pub closed: FxHashSet<u64>,
     closed_order: std::collections::VecDeque<u64>,
     /// The Agent Session each connection created or reused a display for.
     /// A connection may only use displays its session owns.
-    pub sessions: HashMap<u64, String>,
+    pub sessions: FxHashMap<u64, String>,
     /// Displays moved to where they stay. Until then a new display can sit
     /// over one of the user's windows parked off screen.
-    pub tucked: HashSet<DisplayId>,
+    pub tucked: FxHashSet<DisplayId>,
     /// Last verified global bounds of each adopted display, so windows left
     /// behind at an old viewport follow when a display moves (#204).
     /// Serialized repark state and last verified global rect of each adopted
@@ -165,7 +166,7 @@ pub(crate) struct Core {
     /// Files a running app is still opening, by pid, each watched once.
     pub watching: HashSet<(i32, std::path::PathBuf)>,
     /// Undecided windows of the kept catches already reported to an agent.
-    pub told: HashSet<(DisplayId, u32)>,
+    pub told: FxHashSet<(DisplayId, u32)>,
     /// Windows `adopt_opened` left on the user's screen because the user
     /// had just acted on the app, by display, until reported.
     pub left_alone: Vec<(DisplayId, u32)>,
@@ -236,27 +237,27 @@ impl Core {
             displays,
             phones,
             phone_trees: HashMap::new(),
-            phone_access_waiters: HashMap::new(),
+            phone_access_waiters: FxHashMap::default(),
             phone_control_waiters: HashMap::new(),
             input_queue: agent_screen_model::input_queue::InputQueue::new(crate::autonomy::gate()),
             autonomy: crate::autonomy::Autonomy::load(),
-            window_waits: HashMap::new(),
+            window_waits: FxHashMap::default(),
             window_wait_serial: 0,
-            window_request_seq: HashMap::new(),
-            window_request_atomics: HashMap::new(),
+            window_request_seq: FxHashMap::default(),
+            window_request_atomics: FxHashMap::default(),
             next_window_request_seq: 0,
-            window_notes: HashMap::new(),
+            window_notes: FxHashMap::default(),
             autonomy_waiters: Vec::new(),
-            returning_handovers: HashMap::new(),
-            deferred_end_handovers: HashSet::new(),
-            attempted_end_handovers: HashSet::new(),
-            forwarders: HashMap::new(),
-            live_flags: HashMap::new(),
-            elements: HashMap::new(),
-            closed: HashSet::new(),
+            returning_handovers: FxHashMap::default(),
+            deferred_end_handovers: FxHashSet::default(),
+            attempted_end_handovers: FxHashSet::default(),
+            forwarders: FxHashMap::default(),
+            live_flags: FxHashMap::default(),
+            elements: FxHashMap::default(),
+            closed: FxHashSet::default(),
             closed_order: std::collections::VecDeque::new(),
-            sessions: HashMap::new(),
-            tucked: HashSet::new(),
+            sessions: FxHashMap::default(),
+            tucked: FxHashSet::default(),
             repark_state: agent_screen_model::arrangement::ReparkState::default(),
             reparks: Backoff::default(),
             remodes: Backoff::default(),
@@ -266,7 +267,7 @@ impl Core {
             returning: Vec::new(),
             pending_returns: agent_screen_model::returns::Returns::default(),
             watching: HashSet::new(),
-            told: HashSet::new(),
+            told: FxHashSet::default(),
             left_alone: Vec::new(),
             spares: Vec::new(),
             retiring: Vec::new(),
@@ -507,7 +508,7 @@ impl Core {
             self.wake_phone_control(id, serde_json::json!({ "event": "disconnected" }));
         }
         // Fail any access waiters whose requests were removed when the phone disappeared.
-        let active_reqs: HashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
+        let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
         let stale: Vec<u64> = self
             .phone_access_waiters
             .keys()

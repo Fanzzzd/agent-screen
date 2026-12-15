@@ -2,7 +2,7 @@ use super::Core;
 use crate::model::Owner;
 use agent_screen_model::phone::{PhoneId, PhonePlatform, Phones};
 use gpui::Context;
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 /// The phones the user dismissed, from the instance's store (ADR 0035).
 pub(super) fn load_dismissed_phones_into(phones: &mut Phones) {
@@ -141,7 +141,7 @@ impl Core {
     /// waiters, releasing tunnels, and persisting the dismissal.
     pub fn dismiss_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> Vec<PhoneId> {
         let affected = self.phones.dismiss(phone_id);
-        let active_reqs: HashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
+        let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
         let stale: Vec<u64> = self
             .phone_access_waiters
             .keys()

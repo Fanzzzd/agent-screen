@@ -6,7 +6,8 @@ use crate::mac::input::Forwarder;
 use crate::mac::windows;
 use crate::model::{DisplayId, Displays, EndReason, Owner, WindowId, WindowTarget};
 use gpui::Context;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 const DISCONNECT_GRACE: Duration = Duration::from_millis(2000);
@@ -196,7 +197,7 @@ impl Core {
     pub(crate) fn rebind_session_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,
-        closed: &HashSet<u64>,
+        closed: &FxHashSet<u64>,
         key: &str,
         connection: u64,
         now_ms: u64,
@@ -238,8 +239,8 @@ impl Core {
     pub(crate) fn begin_session_call_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,
-        closed: &HashSet<u64>,
-        sessions: &mut HashMap<u64, String>,
+        closed: &FxHashSet<u64>,
+        sessions: &mut FxHashMap<u64, String>,
         connection: u64,
         named_key: Option<&str>,
         shown: Option<DisplayId>,
@@ -286,7 +287,7 @@ impl Core {
     pub(crate) fn reuse_session_display_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,
-        closed: &HashSet<u64>,
+        closed: &FxHashSet<u64>,
         connection: u64,
         key: &str,
         now_ms: u64,
@@ -439,9 +440,9 @@ impl Core {
     pub(crate) fn disconnect_connection_in<H>(
         displays: &mut Displays<H>,
         input_queue: &mut agent_screen_model::input_queue::InputQueue,
-        closed: &mut HashSet<u64>,
+        closed: &mut FxHashSet<u64>,
         closed_order: &mut std::collections::VecDeque<u64>,
-        sessions: &mut HashMap<u64, String>,
+        sessions: &mut FxHashMap<u64, String>,
         connection: u64,
         now_ms: u64,
     ) -> usize {
@@ -629,7 +630,7 @@ impl Core {
                     // Asked only of a display that shows nothing: one
                     // SkyLight call per recorded window off screen.
                     let shown = HashSet::new();
-                    let away: HashMap<DisplayId, usize> = held
+                    let away: FxHashMap<DisplayId, usize> = held
                         .into_iter()
                         .filter(|(id, _, _)| snap.counts.get(id) == Some(&0))
                         .map(|(id, recorded, not_its)| {

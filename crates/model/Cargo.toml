@@ -8,7 +8,11 @@ description = "Agent Screen's domain rules: displays, sessions, window fates, ke
 
 [dependencies]
 futures.workspace = true
+hex.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

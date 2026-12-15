@@ -17,7 +17,7 @@ Agent Screen splits cleanly into four workspace layers:
 
 `.github/scripts/check-architecture.py` enforces these in CI.
 
-- Crates: `model` <- `store` <- `mcp` <- `apps/macos`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` depends on `futures` and `serde_json` only. `model`, `store` and `mcp` take no macOS binding crate (`objc2*`, `gpui*`, `core-*`, …).
+- Crates: `model` <- `store` <- `mcp` <- `apps/macos`; `colorsync` stands alone; `tests/e2e` uses `model` and `store` only. `model` takes no OS, I/O, database, or async-runtime crate (`MODEL_FORBIDDEN_CRATES`). `model`, `store` and `mcp` take no macOS binding crate (`objc2*`, `gpui*`, `core-*`, …).
 - App modules, lowest first: OS bridges (`mac/`, `phone/`) <- services (`web/`, `loan/`, root files such as `state.rs`, `lifecycle.rs`, `autonomy.rs`) <- runtime (`core/` <- production `control/`, plus `transit.rs`) <- `ui/` <- `control/debug/` (ADR 0036 test-only UI inspection and preview hooks). Lower layers notify higher layers through callbacks registered in `main.rs` (`core/hooks.rs`, `control/ui_bridge.rs`). Zero legacy upward references remain (`.config/architecture-ratchet.txt` is empty).
 
 ## Feature-to-Folder Map

@@ -16,6 +16,7 @@
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
 use crate::protocol::ControlMethod;
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -184,7 +185,7 @@ impl Drop for AbortOnDrop {
 
 struct Connection {
     writer: Mutex<Writer>,
-    pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
     _receive_task: Option<AbortOnDrop>,
 }
@@ -605,7 +606,7 @@ impl Control {
 }
 
 fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
-    let pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
+    let pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
     let open = Arc::new(AtomicBool::new(true));
     let receive_task = tokio::spawn(receive(
         BufReader::new(reader),
@@ -661,7 +662,7 @@ async fn start_app(first: std::io::Error) -> Result<(Reader, Writer), ControlErr
 
 async fn receive(
     mut reader: BufReader<Reader>,
-    pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
 ) {
     let mut line = String::new();

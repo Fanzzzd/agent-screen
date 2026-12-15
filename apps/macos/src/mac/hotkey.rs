@@ -49,11 +49,17 @@ unsafe extern "C" {
 /// 'keyb', kEventHotKeyPressed.
 const CLASS_KEYBOARD: u32 = 0x6b65_7962;
 const HOT_KEY_PRESSED: u32 = 5;
-/// Carbon's modifier bits: cmdKey, optionKey, controlKey.
-const CMD: u32 = 1 << 8;
-const OPTION: u32 = 1 << 11;
-const CONTROL: u32 = 1 << 12;
 const SIGNATURE: u32 = 0x4153_7374;
+
+bitflags::bitflags! {
+    /// Carbon modifier bits (`cmdKey`, `optionKey`, `controlKey`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CarbonModifiers: u32 {
+        const CMD = 1 << 8;
+        const OPTION = 1 << 11;
+        const CONTROL = 1 << 12;
+    }
+}
 
 thread_local! {
     static HOTKEY: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
@@ -139,7 +145,7 @@ fn sync_want(want: bool) {
     let status = unsafe {
         RegisterEventHotKey(
             u32::from(PERIOD_KEYCODE),
-            CMD | OPTION | CONTROL,
+            (CarbonModifiers::CMD | CarbonModifiers::OPTION | CarbonModifiers::CONTROL).bits(),
             EventHotKeyId {
                 signature: SIGNATURE,
                 id: 1,
