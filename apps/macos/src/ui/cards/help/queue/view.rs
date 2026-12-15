@@ -97,20 +97,25 @@ fn plan_text(plan: &Plan) -> String {
     }
 }
 
+fn verb_label(verb: agent_screen_model::real_click::Verb) -> &'static str {
+    use agent_screen_model::real_click::Verb;
+    match verb {
+        Verb::Click => t("Click", "点击"),
+        Verb::DoubleClick => t("Double-click", "双击"),
+        Verb::TripleClick => t("Triple-click", "三击"),
+        Verb::RightClick => t("Right-click", "右键点击"),
+        Verb::MiddleClick => t("Middle-click", "中键点击"),
+    }
+}
+
 fn direct_text(direct: &agent_screen_model::input_queue::Direct) -> String {
     use agent_screen_model::input_queue::DirectAction;
-    use agent_screen_model::real_click::{self, Verb};
+    use agent_screen_model::real_click;
     let screen = &direct.display_name;
     match &direct.action {
         DirectAction::Click { at, click, .. } => {
             let (x, y) = real_click::display_point(*at, direct.area);
-            let verb = match click.verb() {
-                Verb::Click => t("Click", "点击"),
-                Verb::DoubleClick => t("Double-click", "双击"),
-                Verb::TripleClick => t("Triple-click", "三击"),
-                Verb::RightClick => t("Right-click", "右键点击"),
-                Verb::MiddleClick => t("Middle-click", "中键点击"),
-            };
+            let verb = verb_label(click.verb());
             tf!(
                 "{verb} at ({x}, {y}) on {screen}",
                 "在 {screen} 上{verb} ({x}, {y})"
@@ -166,16 +171,10 @@ const TITLE_CHARS: usize = 20;
 /// A click the user is asked to allow: what it does, where, and in which
 /// app and window.
 fn click_text(click: &agent_screen_model::input_queue::Click) -> String {
-    use agent_screen_model::real_click::{self, Verb};
+    use agent_screen_model::real_click;
     let (x, y) = real_click::display_point(click.at, click.area);
     let app = &click.app;
-    let verb = match click.click.verb() {
-        Verb::Click => t("Click", "点击"),
-        Verb::DoubleClick => t("Double-click", "双击"),
-        Verb::TripleClick => t("Triple-click", "三击"),
-        Verb::RightClick => t("Right-click", "右键点击"),
-        Verb::MiddleClick => t("Middle-click", "中键点击"),
-    };
+    let verb = verb_label(click.click.verb());
     // A long title gives way, so the card's two lines keep the reason.
     let title = click
         .title

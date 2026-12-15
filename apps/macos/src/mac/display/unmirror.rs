@@ -360,15 +360,10 @@ fn put_back(origins: &[(u32, (f64, f64))]) {
 /// from `AGENTSCREEN_DISPLAY_HZ` and `AGENTSCREEN_DISPLAY_SCALE`, to measure
 /// what each costs.
 pub(super) fn mode_settings() -> (f64, u32) {
-    let read = |name: &str| {
-        cfg!(debug_assertions)
-            .then(|| std::env::var(name).ok())
-            .flatten()
-    };
-    let hz = read("AGENTSCREEN_DISPLAY_HZ")
+    let hz = super::knob("AGENTSCREEN_DISPLAY_HZ")
         .and_then(|v| v.parse().ok())
         .unwrap_or(60.0);
-    let scale = read("AGENTSCREEN_DISPLAY_SCALE")
+    let scale = super::knob("AGENTSCREEN_DISPLAY_SCALE")
         .and_then(|v| v.parse().ok())
         .filter(|s| *s == 1 || *s == 2)
         .unwrap_or(2);

@@ -29,7 +29,6 @@ fn window(target: WindowTarget, bounds: Rect, layer: i64) -> cg::WindowInfo {
         title: String::new(),
         bounds,
         layer,
-        alpha: 1.0,
     }
 }
 

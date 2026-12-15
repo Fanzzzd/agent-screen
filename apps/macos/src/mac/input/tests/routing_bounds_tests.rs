@@ -10,7 +10,6 @@ fn window(target: WindowTarget, bounds: Rect) -> cg::WindowInfo {
         target,
         bounds,
         layer: 0,
-        alpha: 1.0,
         owner_name: "Fixture".into(),
         title: String::new(),
     }

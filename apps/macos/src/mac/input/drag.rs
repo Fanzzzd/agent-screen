@@ -1,4 +1,4 @@
-use super::routing::{Hit, mark_panels, reachable, topmost_hit_in};
+use super::routing::{Hit, hits_fresh, topmost_hit_in};
 use crate::mac::cg;
 use crate::mac::windows::Grab;
 use crate::model::{Rect, WindowTarget};
@@ -117,15 +117,8 @@ pub(super) fn keep_on_display(press: Grab, at: (f64, f64), drag_moved: bool) {
     });
 }
 
-/// What a drag with the user's pointer reads before each event: the
-/// windows input can reach, as `hits` lists them. The full window list,
-/// where `remote_panels` looks, costs several times the on-screen one, so
-/// the panels are read again only when an on-screen window appears, goes,
-/// moves or changes level. A file panel moves and shows with the empty
-/// window of its app's in front of it, so a change to a panel is a change
-/// on screen too. A panel that closed while that window stayed reads as no
-/// window, which refuses at the press and the release. The drag's own
-/// image, which moves with the pointer, isn't a change.
+/// Reads the live on-screen window and remote-panel state under a drag
+/// before each event, via [`hits_fresh`].
 #[derive(Default)]
 pub(crate) struct DragSight;
 
@@ -134,7 +127,6 @@ pub(super) type PanelKey = (WindowTarget, i64, Rect);
 /// The windows under a drag at one moment, from `DragSight::look`.
 pub(crate) struct DragScene {
     pub(super) hits: Vec<Hit>,
-    frames: Vec<(u32, Rect)>,
     pub(super) source: WindowTarget,
     pub(super) drop: WindowTarget,
     pub(super) area: Rect,
@@ -150,28 +142,8 @@ impl DragSight {
         reason = "callers hold a DragSight to read scenes through; the reads keep no state"
     )]
     pub(crate) fn look(&self, source: WindowTarget, drop: WindowTarget, area: Rect) -> DragScene {
-        let menu = i64::from(CGWindowLevelForKey(
-            CGWindowLevelKey::MainMenuWindowLevelKey,
-        ));
-        let status = i64::from(CGWindowLevelForKey(CGWindowLevelKey::StatusWindowLevelKey));
-        // Only windows a press can reach are read in full: the menu bar
-        // strips and status items, most of the list, are sorted out first.
-        let on_screen = cg::on_screen_where(|_, layer, _| {
-            (0..1000).contains(&layer) && layer != menu && layer != status
-        });
-        let frames = on_screen
-            .iter()
-            .map(|w| (w.target.window_id, w.bounds))
-            .collect();
-        let mut hits = reachable(on_screen, menu, status);
-        let panels = cg::remote_panels();
-        let popup_menu = i64::from(CGWindowLevelForKey(
-            CGWindowLevelKey::PopUpMenuWindowLevelKey,
-        ));
-        mark_panels(&mut hits, &panels, popup_menu);
         DragScene {
-            hits,
-            frames,
+            hits: hits_fresh(),
             source,
             drop,
             area,
@@ -183,10 +155,10 @@ impl DragScene {
     /// A window's frame, None when it isn't on screen as a window a press
     /// can reach.
     pub(crate) fn frame(&self, window_id: u32) -> Option<Rect> {
-        self.frames
+        self.hits
             .iter()
-            .find(|(id, _)| *id == window_id)
-            .map(|(_, frame)| *frame)
+            .find(|hit| hit.host.window_id == window_id)
+            .map(|hit| hit.bounds)
     }
 
     /// The app window under a point of the drag: as `window_at`, but the

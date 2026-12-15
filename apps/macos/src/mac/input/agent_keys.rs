@@ -184,10 +184,9 @@ impl Forwarder {
             let field = (!text.contains(['\n', '\r', '\t']))
                 .then(|| crate::mac::ax::focused_text(target))
                 .flatten()
-                .map(|f| {
-                    let before =
-                        crate::mac::ax::string_attribute(&f, "AXValue").unwrap_or_default();
-                    (f, before)
+                .and_then(|f| {
+                    let before = crate::mac::ax::string_attribute(&f, "AXValue")?;
+                    Some((f, before))
                 });
             for (typed, character) in text.chars().enumerate() {
                 if stopped.load(std::sync::atomic::Ordering::Relaxed) {
@@ -215,8 +214,11 @@ impl Forwarder {
                     if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                         return Sent::Typed(text.chars().count());
                     }
-                    let now =
-                        crate::mac::ax::string_attribute(&field, "AXValue").unwrap_or_default();
+                    let Some(now) = crate::mac::ax::string_attribute(&field, "AXValue") else {
+                        still = 0;
+                        thread::sleep(Duration::from_millis(READ_EVERY_MS));
+                        continue;
+                    };
                     still = if now == shown { still + 1 } else { 0 };
                     shown = now;
                     let verdict = readback(&text, &before, &shown, still);

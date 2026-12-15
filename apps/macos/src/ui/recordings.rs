@@ -158,12 +158,27 @@ impl Recordings {
 
     fn reveal_selected(&self) {
         if let Some(video) = self.selected.and_then(|i| self.files.get(i)) {
-            std::process::Command::new("/usr/bin/open")
-                .arg("-R")
-                .arg(&video.path)
-                .spawn()
-                .ok();
+            crate::ui::shell::open_with(&[std::ffi::OsStr::new("-R"), video.path.as_os_str()]);
         }
+    }
+
+    fn reset_playback(&mut self, loading_timeline: bool) {
+        self.timeline = Timeline::unavailable(Support::Missing);
+        self.loading_timeline = loading_timeline;
+        self.scrub = Scrub::default();
+        self.frame = None;
+        self.seconds = 0.0;
+        self.duration = 0.0;
+        self.playing = false;
+        self.status = playback::Status::Loading;
+        self.seeking = false;
+        self.selection_generation += 1;
+    }
+
+    fn release_scrub(&mut self, cx: &mut Context<Self>) {
+        let commands = self.scrub.release();
+        self.apply(commands);
+        cx.notify();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -203,15 +218,8 @@ impl Recordings {
                         } else {
                             this.player = None;
                             this.selected = None;
-                            this.frame = None;
-                            this.selection_generation += 1;
-                            this.loading_timeline = false;
-                            this.timeline = Timeline::unavailable(Support::Missing);
-                            this.seconds = 0.0;
-                            this.duration = 0.0;
-                            this.playing = false;
                             this.error = false;
-                            this.status = playback::Status::Loading;
+                            this.reset_playback(false);
                         }
                     }
                     Err(_) => this.library_error = true,
@@ -230,17 +238,8 @@ impl Recordings {
         let path = video.path.clone();
         self.player = playback::Player::open(&path).ok();
         self.error = self.player.is_none();
-        self.timeline = Timeline::unavailable(Support::Missing);
-        self.loading_timeline = true;
         self.selected = Some(index);
-        self.scrub = Scrub::default();
-        self.frame = None;
-        self.seconds = 0.0;
-        self.duration = 0.0;
-        self.playing = false;
-        self.status = playback::Status::Loading;
-        self.seeking = false;
-        self.selection_generation += 1;
+        self.reset_playback(true);
         let generation = self.selection_generation;
         cx.spawn(async move |this, cx| {
             let timeline = cx
@@ -501,19 +500,11 @@ impl Recordings {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    let commands = this.scrub.release();
-                    this.apply(commands);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, cx| this.release_scrub(cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    let commands = this.scrub.release();
-                    this.apply(commands);
-                    cx.notify();
-                }),
+                cx.listener(|this, _, _, cx| this.release_scrub(cx)),
             )
             .child(
                 canvas(

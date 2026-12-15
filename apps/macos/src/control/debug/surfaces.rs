@@ -648,7 +648,7 @@ fn apply_autonomy(
             ));
         }
         AutonomyChange::Confirm => shell.confirm_yolo(Source::Settings, cx),
-        AutonomyChange::Cancel => shell.cancel_yolo(cx),
+        AutonomyChange::Cancel => shell.close_confirm(cx),
         AutonomyChange::UnrestrictedConfirm if !shell.unrestricted_confirming() => {
             return Err(ControlError::invalid(
                 "No restrictions' confirmation is not showing: debugShow autonomy-unrestricted-on first",
@@ -657,7 +657,7 @@ fn apply_autonomy(
         AutonomyChange::UnrestrictedConfirm => {
             shell.confirm_unrestricted(Source::Settings, cx);
         }
-        AutonomyChange::UnrestrictedCancel => shell.cancel_unrestricted(cx),
+        AutonomyChange::UnrestrictedCancel => shell.close_confirm(cx),
         AutonomyChange::UserDisplaysConfirm if !shell.user_displays_confirming() => {
             return Err(ControlError::invalid(
                 "Allow agents on your screens' confirmation is not showing: debugShow autonomy-user-displays-on first",

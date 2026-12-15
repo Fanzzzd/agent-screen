@@ -115,6 +115,55 @@ pub(crate) fn online_display_areas() -> Vec<(DisplayId, Rect, bool)> {
         .collect()
 }
 
+struct DisplayScope {
+    display: DisplayId,
+    area: Rect,
+    is_agent: bool,
+    others: Vec<Rect>,
+}
+
+impl DisplayScope {
+    fn for_display(
+        display: DisplayId,
+        online_displays: &[(DisplayId, Rect, bool)],
+    ) -> Option<Self> {
+        let &(_, area, is_agent) = online_displays.iter().find(|&&(id, _, _)| id == display)?;
+        let others = if is_agent {
+            Vec::new()
+        } else {
+            online_displays
+                .iter()
+                .filter(|&&(id, _, _)| id != display)
+                .map(|&(_, r, _)| r)
+                .collect()
+        };
+        Some(Self {
+            display,
+            area,
+            is_agent,
+            others,
+        })
+    }
+
+    fn contains(
+        &self,
+        window_id: u32,
+        bounds: &Rect,
+        online_displays: &[(DisplayId, Rect, bool)],
+        recorded_owners: &BTreeMap<u32, DisplayId>,
+    ) -> bool {
+        if !self.is_agent {
+            return belongs(bounds, &self.area, &self.others);
+        }
+        agent_screen_model::arrangement::effective_agent_display(
+            bounds,
+            online_displays,
+            recorded_owners.get(&window_id).copied(),
+        )
+        .is_some_and(|(owner, _)| owner == self.display)
+    }
+}
+
 /// Pure ownership filter used by `on_display`, `counts`, and unit tests.
 pub(crate) fn filter_on_display(
     display: DisplayId,
@@ -122,39 +171,23 @@ pub(crate) fn filter_on_display(
     online_displays: &[(DisplayId, Rect, bool)],
     recorded_owners: &BTreeMap<u32, DisplayId>,
 ) -> Vec<Window> {
-    let Some(&(_, area, is_agent)) = online_displays.iter().find(|&&(id, _, _)| id == display)
-    else {
+    let Some(scope) = DisplayScope::for_display(display, online_displays) else {
         return Vec::new();
     };
-    if !is_agent {
-        let others: Vec<Rect> = online_displays
-            .iter()
-            .filter(|&&(id, _, _)| id != display)
-            .map(|&(_, r, _)| r)
-            .collect();
-        return windows
-            .iter()
-            .filter(|w| belongs(&w.bounds, &area, &others))
-            .map(|w| Window {
-                bounds: w.bounds.offset(-area.x, -area.y),
-                off_display: false,
-                ..w.clone()
-            })
-            .collect();
-    }
     windows
         .iter()
-        .filter_map(|w| {
-            let (owner, _) = agent_screen_model::arrangement::effective_agent_display(
+        .filter(|w| {
+            scope.contains(
+                w.target.window_id,
                 &w.bounds,
                 online_displays,
-                recorded_owners.get(&w.target.window_id).copied(),
-            )?;
-            (owner == display).then(|| Window {
-                bounds: w.bounds.offset(-area.x, -area.y),
-                off_display: !w.bounds.intersects(&area),
-                ..w.clone()
-            })
+                recorded_owners,
+            )
+        })
+        .map(|w| Window {
+            bounds: w.bounds.offset(-scope.area.x, -scope.area.y),
+            off_display: scope.is_agent && !w.bounds.intersects(&scope.area),
+            ..w.clone()
         })
         .collect()
 }
@@ -455,24 +488,8 @@ pub(super) fn window_belongs_on_display(
     online_displays: &[(DisplayId, Rect, bool)],
     recorded_owners: &BTreeMap<u32, DisplayId>,
 ) -> bool {
-    let Some(&(_, area, is_agent)) = online_displays.iter().find(|&&(id, _, _)| id == display)
-    else {
-        return false;
-    };
-    if !is_agent {
-        let others: Vec<Rect> = online_displays
-            .iter()
-            .filter(|&&(id, _, _)| id != display)
-            .map(|&(_, r, _)| r)
-            .collect();
-        return belongs(bounds, &area, &others);
-    }
-    agent_screen_model::arrangement::effective_agent_display(
-        bounds,
-        online_displays,
-        recorded_owners.get(&window_id).copied(),
-    )
-    .is_some_and(|(owner, _)| owner == display)
+    DisplayScope::for_display(display, online_displays)
+        .is_some_and(|scope| scope.contains(window_id, bounds, online_displays, recorded_owners))
 }
 
 /// Pop-ups on a display, open or fading out, front to back: menus at the

@@ -347,8 +347,7 @@ fn status_icon((path, color): (&'static str, gpui::Hsla), top: f32) -> impl Into
 /// Open System Settings > Displays on the user's screen. Only a click
 /// does; no script presses it.
 pub(super) fn open_settings() {
-    std::process::Command::new("/usr/bin/open")
-        .arg("x-apple.systempreferences:com.apple.Displays-Settings.extension")
-        .spawn()
-        .ok();
+    crate::ui::shell::open_with(&[std::ffi::OsStr::new(
+        "x-apple.systempreferences:com.apple.Displays-Settings.extension",
+    )]);
 }

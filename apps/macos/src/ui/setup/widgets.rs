@@ -3,7 +3,7 @@
 //! reach shows the same focus ring.
 
 use crate::i18n::t;
-use crate::ui::kit::{Keyboard, elevation, key_button};
+use crate::ui::kit::{Keyboard, elevation, key_button, small_key_button};
 use crate::ui::theme::Theme;
 use gpui::{
     AnyElement, App, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
@@ -20,32 +20,7 @@ pub(super) fn small_button(
     theme: &Theme,
     action: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
-    let title = title.into();
-    let (bg, hover, fg) = match prominent {
-        Some(color) => (color.opacity(0.9), color, gpui::white()),
-        None => (theme.control, theme.control_hover, theme.label),
-    };
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(title.clone())
-        .flex_none()
-        .h(px(24.))
-        .px(px(11.))
-        .flex()
-        .items_center()
-        .rounded_full()
-        .bg(bg)
-        .hover(move |s| s.bg(hover))
-        .active(|s| s.opacity(0.7))
-        .text_size(px(11.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .whitespace_nowrap()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .keyboard(action, theme)
-        .child(title)
-        .into_any_element()
+    small_key_button(id, title, prominent, theme, action).into_any_element()
 }
 
 /// A text button.

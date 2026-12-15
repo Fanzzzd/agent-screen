@@ -127,22 +127,30 @@ fn set_value<E>(
         },
         |check_focus| {
             let started = Instant::now();
-            let shown = std::cell::RefCell::new(before.to_string());
+            let shown = std::cell::RefCell::new(Some(before.to_string()));
             poll_after_write_with(
                 stopped,
                 check_focus,
                 || {
-                    let now = ax::string_attribute(field, "AXValue").unwrap_or_default();
+                    let Some(now) = ax::string_attribute(field, "AXValue") else {
+                        *shown.borrow_mut() = None;
+                        return None;
+                    };
                     let ok = now == wanted || (now != before && landed(typed, &now));
-                    *shown.borrow_mut() = now;
+                    *shown.borrow_mut() = Some(now);
                     ok.then_some(())
                 },
                 std::thread::sleep,
                 || started.elapsed(),
                 Duration::from_millis(1500),
-                || {
-                    let clipped: String = shown.borrow().chars().take(300).collect();
-                    format!("the field holds {clipped:?}, not the text with {typed:?} in it")
+                || match shown.borrow().as_deref() {
+                    Some(text) => {
+                        let clipped: String = text.chars().take(300).collect();
+                        format!("the field holds {clipped:?}, not the text with {typed:?} in it")
+                    }
+                    None => format!(
+                        "the field stopped reporting AXValue before {typed:?} could be verified"
+                    ),
                 },
             )
         },

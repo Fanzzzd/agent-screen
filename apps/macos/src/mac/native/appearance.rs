@@ -72,11 +72,8 @@ pub(crate) fn backing_scale(id: u32) -> Option<f64> {
     objc2_app_kit::NSScreen::screens(mtm)
         .iter()
         .find_map(|screen| {
-            let number = screen
-                .deviceDescription()
-                .objectForKey(&NSString::from_str("NSScreenNumber"))?;
-            let number = number.downcast::<objc2_foundation::NSNumber>().ok()?;
-            (number.unsignedIntValue() == id).then(|| screen.backingScaleFactor())
+            (super::monitors::screen_number(&screen) == Some(id))
+                .then(|| screen.backingScaleFactor())
         })
 }
 

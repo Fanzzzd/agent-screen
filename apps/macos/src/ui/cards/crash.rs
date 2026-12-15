@@ -6,12 +6,14 @@
 //! Report Card or Peek shows.
 
 use crate::i18n::t;
-use crate::ui::kit::{BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, card_button, title_row};
+use crate::ui::kit::{
+    BUTTONS, GAP, PADDING, RADIUS, TITLE, Tone, button_row, card_button, dialog, title_row,
+};
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    Context, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, px,
 };
 
 /// The card's height: fixed, so the panel can be placed before it paints.
@@ -49,20 +51,7 @@ impl CrashCard {
             "Agent Screen quit unexpectedly.",
             "Agent Screen 意外退出了。",
         );
-        div()
-            .id("crash-card")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(title))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .p(px(PADDING - 1.))
-            .bg(theme.card)
-            .border_2()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
-            .text_color(theme.label)
+        dialog("crash-card", title, false, &theme)
             .child(title_row(
                 "icons/alert.svg",
                 theme.orange,
@@ -70,11 +59,7 @@ impl CrashCard {
                 None,
             ))
             .child(
-                div()
-                    .h(px(BUTTONS))
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
+                button_row()
                     .child(
                         card_button("crash-report", t("Report…", "报告…"), Tone::Accent, &theme)
                             .flex_1()

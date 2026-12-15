@@ -7,7 +7,16 @@ use gpui::Context;
 use objc2::MainThreadMarker;
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::path::Path;
 use std::time::Duration;
+
+fn shorten_home(path: &Path) -> String {
+    let text = path.display().to_string();
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() => text.replacen(&home, "~", 1),
+        _ => text,
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Guarded {
@@ -44,7 +53,9 @@ fn guard(aerospace: &AeroSpace, name: &str, ours: &HashSet<u32>) -> Guarded {
         if windows.iter().all(|w| ours.contains(w)) {
             break;
         }
-        let home = aerospace.home_of(&workspace);
+        let Ok(home) = aerospace.home_of(&workspace) else {
+            break;
+        };
         tracing::info!("aerospace: workspace {workspace} took {name}; back to monitor {home}");
         if let Err(error) = aerospace.move_workspace(&workspace, &home) {
             // A slow AeroSpace isn't a pin; the next pass tries again.
@@ -91,11 +102,7 @@ impl Shell {
             return;
         }
         let path = aerospace::config_path()
-            .map(|p| {
-                p.display()
-                    .to_string()
-                    .replacen(&std::env::var("HOME").unwrap_or_default(), "~", 1)
-            })
+            .map(|p| shorten_home(&p))
             .unwrap_or_else(|| "~/.config/aerospace/aerospace.toml".into());
         let go = native::confirm(
             t(
@@ -122,11 +129,6 @@ impl Shell {
                 .background_executor()
                 .spawn(async { aerospace::ignore_agent_displays() })
                 .await;
-            let short = |p: &std::path::Path| {
-                p.display()
-                    .to_string()
-                    .replacen(&std::env::var("HOME").unwrap_or_default(), "~", 1)
-            };
             match result {
                 Ok(done) => {
                     tracing::info!("AeroSpace now ignores Agent Displays");
@@ -134,7 +136,7 @@ impl Shell {
                         Some(backup) => tf!(
                             "Your old config is at {}.",
                             "旧配置在 {}。",
-                            short(backup)
+                            shorten_home(backup)
                         ),
                         None => t(
                             "You had no config; this one is AeroSpace's default plus that line.",
@@ -152,7 +154,7 @@ impl Shell {
                             tf!(
                                 "Added ignored-monitors = ['^Agent Screen'] to {}.",
                                 "已在 {} 里加上 ignored-monitors = ['^Agent Screen']。",
-                                short(&done.config)
+                                shorten_home(&done.config)
                             )
                         ),
                     );

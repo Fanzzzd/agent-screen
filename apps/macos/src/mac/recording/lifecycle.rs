@@ -50,9 +50,6 @@ pub(crate) fn start_reserved(
     if ticket.0.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    if !SCRecordingOutput::is_available() {
-        return Err("recording needs macOS 15 or later".into());
-    }
     let folder = folder();
     fs_err::create_dir_all(&folder).map_err(|e| format!("can't make {}: {e}", folder.display()))?;
     let (video, sound_file, timeline) = file_names(&folder, label, id)?;
@@ -593,17 +590,6 @@ fn chrono_like_stamp() -> String {
     )
 }
 
-/// Add a line to display `id`'s timeline, if it is being recorded:
-/// `event` with `t`, the seconds into the video.
-fn clock(recording: &Recording) -> Option<f64> {
-    (*recording.began.lock())?;
-    recording
-        .output
-        .recorded_duration()
-        .as_seconds()
-        .filter(|t| t.is_finite() && *t >= 0.0)
-}
-
 fn append(recording: &mut Recording, event: &Value) {
     if let Err(error) = writeln!(recording.writer, "{event}") {
         recording.timeline_failed = true;
@@ -614,8 +600,9 @@ fn append(recording: &mut Recording, event: &Value) {
 pub(crate) fn note(id: DisplayId, mut event: Value) {
     RECORDINGS.with_active(id, |recording| {
         let action = event["action"].as_str();
-        let time = clock(recording);
-        let Some(time) = time else { return };
+        let Some(time) = recorded_seconds(&recording.began, &recording.output) else {
+            return;
+        };
         if action == Some("takeoverStart")
             && let Some(hidden) = recording_playback::pointer_event(
                 Some(time),
@@ -648,7 +635,7 @@ pub(crate) fn pointer(
         let logical = recording.logical;
         if let Some(event) = recording_playback::agent_pointer_event(
             active_agent,
-            || clock(recording),
+            || recorded_seconds(&recording.began, &recording.output),
             point,
             Size {
                 width: current.0,

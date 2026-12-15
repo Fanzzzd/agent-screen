@@ -41,13 +41,18 @@ pub(crate) struct Row {
     pub listing: Listing,
 }
 
+/// "Safari — Flights", or just the app when the title adds nothing.
+pub(crate) fn window_label(app: &str, title: &str) -> String {
+    if title.is_empty() || title == app {
+        app.to_string()
+    } else {
+        format!("{app} — {title}")
+    }
+}
+
 impl Row {
     fn name(&self) -> String {
-        if self.title.is_empty() || self.title == self.app {
-            self.app.clone()
-        } else {
-            format!("{} — {}", self.app, self.title)
-        }
+        window_label(&self.app, &self.title)
     }
 }
 

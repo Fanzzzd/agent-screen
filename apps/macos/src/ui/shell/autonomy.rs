@@ -183,10 +183,6 @@ impl Shell {
         self.drive_queue(cx);
     }
 
-    pub(crate) fn cancel_unrestricted(&mut self, cx: &mut Context<Self>) {
-        self.close_confirm(cx);
-    }
-
     /// Whether Settings shows No restrictions' confirmation, for
     /// `debugShow`.
     pub(crate) fn unrestricted_confirming(&self) -> bool {
@@ -335,10 +331,6 @@ impl Shell {
                 self.drive_queue(cx);
             }
         }
-    }
-
-    pub(crate) fn cancel_yolo(&mut self, cx: &mut Context<Self>) {
-        self.close_confirm(cx);
     }
 
     /// Settings' "Show the Red Glow": Live for 3 s, with its caption.

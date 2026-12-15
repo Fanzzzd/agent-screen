@@ -197,8 +197,9 @@ fn hits_on_screen() -> Vec<Hit> {
 }
 
 /// Short-lived cache of `cg::remote_panels()` keyed by the on-screen window
-/// layout (`PanelKey`), matching `DragSight`'s invariant with a 500 ms TTL so
-/// an out-of-process `.appex` swap behind an unmoved host window refreshes too.
+/// layout (`PanelKey`) with a 500 ms TTL so an out-of-process `.appex` swap
+/// behind an unmoved host window refreshes too. Real-input checks bypass this
+/// cache via [`hits_fresh`].
 pub(super) const PANEL_CACHE_TTL: Duration = Duration::from_millis(500);
 
 pub(super) type PanelCacheEntry = (Vec<PanelKey>, Instant, Vec<cg::WindowInfo>);
@@ -256,7 +257,8 @@ pub(super) fn hit_list(
 
 /// The on-screen windows a press can reach, front to back, each its own
 /// target until `mark_panels`.
-pub(super) fn reachable(on_screen: Vec<cg::WindowInfo>, menu: i64, status: i64) -> Vec<Hit> {
+#[cfg(test)]
+fn reachable(on_screen: Vec<cg::WindowInfo>, menu: i64, status: i64) -> Vec<Hit> {
     on_screen
         .into_iter()
         .filter(|w| {
@@ -267,7 +269,6 @@ pub(super) fn reachable(on_screen: Vec<cg::WindowInfo>, menu: i64, status: i64) 
                 && w.layer != status
                 && w.owner_name != "Window Server"
                 && w.owner_name != "Dock"
-                && w.alpha > 0.0
         })
         .map(|w| Hit {
             host: w.target,

@@ -6,16 +6,15 @@ use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::num::to_f32;
 use crate::ui::cards::help::picture;
-use crate::ui::kit::{Tone, card_button, tabular};
-use crate::ui::peek;
+use crate::ui::kit::{Tone, card_button, display_thumb, tabular};
 use crate::ui::shell::{self, Shell};
-use crate::ui::theme::{self, Theme};
+use crate::ui::theme::Theme;
 use agent_screen_model::input_queue::Plan;
 use core_video::pixel_buffer::CVPixelBuffer;
 use gpui::{
-    Bounds, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels,
+    Bounds, InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels,
     StatefulInteractiveElement, Styled, WeakEntity, Window, canvas, div, point,
-    prelude::FluentBuilder, px, surface,
+    prelude::FluentBuilder, px,
 };
 
 /// One request of several, numbered as its path on the picture is.
@@ -217,27 +216,12 @@ pub(super) fn queue_picture(
         })
         .collect();
     let colors: Vec<_> = marks.iter().map(color).collect();
-    let picture = match frame.filter(|_| crate::mac::permissions::last().screen) {
-        Some(frame) => surface(frame)
-            .object_fit(ObjectFit::Contain)
-            .size_full()
-            .into_any_element(),
-        None => peek::waiting(id, 10.5).into_any_element(),
-    };
     div()
         .flex_none()
         .flex()
         .justify_center()
         .child(
-            div()
-                .relative()
-                .w(px(fit.0))
-                .h(px(fit.1))
-                .rounded(px(9.))
-                .overflow_hidden()
-                .bg(theme.screen_empty)
-                .child(picture)
-                .child(theme::round_corners(9., theme.card))
+            display_thumb(id, frame, fit, theme)
                 .child(
                     canvas(
                         |_, _, _| {},

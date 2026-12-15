@@ -70,24 +70,13 @@ pub(crate) fn try_element_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Option<Element>, AXError> {
-    let name = CFString::from_str(name);
-    let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
-        || (error == AXError::Success && value.is_null())
-    {
-        return Ok(None);
-    }
-    if error != AXError::Success {
-        return Err(error);
-    }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
-    value
-        .downcast::<AXUIElement>()
-        .map(Some)
-        .map_err(|_| AXError::Failure)
+    try_attribute(element, name)?
+        .map(|value| {
+            value
+                .downcast::<AXUIElement>()
+                .map_err(|_| AXError::Failure)
+        })
+        .transpose()
 }
 
 pub(crate) fn elements_attribute(element: &AXUIElement, name: &str) -> Vec<Element> {
@@ -98,24 +87,12 @@ pub(crate) fn elements_attribute(element: &AXUIElement, name: &str) -> Vec<Eleme
 
 /// The elements, or the error when the app gave no answer, as a busy one
 /// doesn't within the messaging timeout. An attribute without a value is
-/// an empty list.
+/// an empty list; `AXError::AttributeUnsupported` is preserved as `Err`.
 pub(crate) fn try_elements_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Vec<Element>, AXError> {
-    let name = CFString::from_str(name);
-    let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    if error == AXError::NoValue || error == AXError::Success && value.is_null() {
-        return Ok(Vec::new());
-    }
-    if error != AXError::Success {
-        return Err(error);
-    }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
-    Ok(elements(&value))
+    Ok(copy_attribute(element, name)?.map_or_else(Vec::new, |value| elements(&value)))
 }
 
 pub(super) fn elements(value: &CFType) -> Vec<Element> {
@@ -145,24 +122,14 @@ pub(super) fn try_string_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Option<String>, AXError> {
-    let name = CFString::from_str(name);
-    let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
-        || (error == AXError::Success && value.is_null())
-    {
-        return Ok(None);
-    }
-    if error != AXError::Success {
-        return Err(error);
-    }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
-    value
-        .downcast_ref::<CFString>()
-        .map(|s| Some(s.to_string()))
-        .ok_or(AXError::Failure)
+    try_attribute(element, name)?
+        .map(|value| {
+            value
+                .downcast_ref::<CFString>()
+                .map(ToString::to_string)
+                .ok_or(AXError::Failure)
+        })
+        .transpose()
 }
 
 /// Outcome of reading a string Accessibility attribute with a bounded timeout.
@@ -198,39 +165,23 @@ pub(crate) fn try_string_attribute_until(
     name: &str,
     deadline: std::time::Instant,
 ) -> StringRead {
-    let name = CFString::from_str(name);
     let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
         return StringRead::Unavailable;
     };
     if remaining < MIN_READ_TIMEOUT {
         return StringRead::Unavailable;
     }
+    let result = try_attribute(element, name);
     if std::time::Instant::now() >= deadline {
         return StringRead::Unavailable;
     }
-    let mut value: *const CFType = std::ptr::null();
-    // SAFETY: `name` is a live CFString and `value` a live local out-pointer that starts null; AX writes an owned CFType into it on success.
-    let error = unsafe { element.copy_attribute_value(&name, NonNull::from(&mut value)) };
-    if std::time::Instant::now() >= deadline {
-        if error == AXError::Success && !value.is_null() {
-            // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
-            let _ = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
-        }
-        return StringRead::Unavailable;
-    }
-    if matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
-        || (error == AXError::Success && value.is_null())
-    {
-        return StringRead::NoValue;
-    }
-    if error != AXError::Success {
-        return StringRead::Unavailable;
-    }
-    // SAFETY: `value` was checked non-null above, and AX wrote an owned (+1) CFType there, which the `CFRetained` now releases.
-    let value = unsafe { CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut())) };
-    match value.downcast_ref::<CFString>() {
-        Some(s) => StringRead::Text(s.to_string()),
-        None => StringRead::NoValue,
+    match result {
+        Ok(Some(value)) => match value.downcast_ref::<CFString>() {
+            Some(s) => StringRead::Text(s.to_string()),
+            None => StringRead::NoValue,
+        },
+        Ok(None) => StringRead::NoValue,
+        Err(_) => StringRead::Unavailable,
     }
 }
 
@@ -514,9 +465,7 @@ pub(super) const NEW_WINDOW_NAMES: [&str; 4] = [
     "AXMenuItemCmdModifiers",
 ];
 pub(super) const DOCK_NAMES: [&str; 4] = ["AXRole", "AXSubrole", "AXTitle", "AXParent"];
-/// An attribute's value: None when the app says it has none, the error
-/// when it gave no answer, as one that times out.
-pub(super) fn try_attribute(
+fn copy_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Option<CFRetained<CFType>>, AXError> {
@@ -529,8 +478,20 @@ pub(super) fn try_attribute(
         AXError::Success if !value.is_null() => Ok(Some(unsafe {
             CFRetained::from_raw(NonNull::new_unchecked(value.cast_mut()))
         })),
-        AXError::Success | AXError::NoValue | AXError::AttributeUnsupported => Ok(None),
+        AXError::Success | AXError::NoValue => Ok(None),
         error => Err(error),
+    }
+}
+
+/// An attribute's value: None when the app says it has none, the error
+/// when it gave no answer, as one that times out.
+pub(super) fn try_attribute(
+    element: &AXUIElement,
+    name: &str,
+) -> Result<Option<CFRetained<CFType>>, AXError> {
+    match copy_attribute(element, name) {
+        Err(AXError::AttributeUnsupported) => Ok(None),
+        other => other,
     }
 }
 
@@ -558,37 +519,19 @@ const NAMES: [&str; 10] = [
     "AXSize",
     "AXChildren",
 ];
+fn cf_string_array(names: &[&'static str]) -> CFRetained<CFArray<CFString>> {
+    let strings: Vec<CFRetained<CFString>> =
+        names.iter().map(|n| CFString::from_static_str(n)).collect();
+    CFArray::from_retained_objects(&strings)
+}
+
 thread_local! {
-    static NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static MENU_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            MENU_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static ITEM_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            ITEM_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static BELONGS_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            BELONGS_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static NEW_WINDOW_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            NEW_WINDOW_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
-    pub(super) static DOCK_NAMES_ARRAY: CFRetained<CFArray<CFString>> = {
-        let names: Vec<CFRetained<CFString>> =
-            DOCK_NAMES.iter().map(|n| CFString::from_static_str(n)).collect();
-        CFArray::from_retained_objects(&names)
-    };
+    static NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&NAMES);
+    pub(super) static MENU_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&MENU_NAMES);
+    pub(super) static ITEM_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&ITEM_NAMES);
+    pub(super) static BELONGS_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&BELONGS_NAMES);
+    pub(super) static NEW_WINDOW_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&NEW_WINDOW_NAMES);
+    pub(super) static DOCK_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&DOCK_NAMES);
 }
 
 pub(super) fn multiple_values(element: &AXUIElement) -> Option<Vec<CFRetained<CFType>>> {
