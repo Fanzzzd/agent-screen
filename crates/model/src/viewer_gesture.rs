@@ -104,6 +104,25 @@ impl GrabProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum PointerInput {
+    Motion(Point),
+    Down,
+    Scroll,
+    Cancel,
+    Other,
+}
+
+impl PointerInput {
+    pub fn return_delta(self) -> Option<Point> {
+        match self {
+            Self::Motion(delta) if delta != (0., 0.) => Some(delta),
+            Self::Down | Self::Scroll | Self::Cancel => Some((0., 0.)),
+            Self::Motion(_) | Self::Other => None,
+        }
+    }
+}
+
 struct Press {
     admission: Admission,
     last: Post,
@@ -136,6 +155,9 @@ pub struct ViewerGesture {
     epoch: u64,
     serial: u64,
     last_down: u64,
+    // Only a captured hardware up can authorize a placement. Fresh input
+    // can overtake it on either the main queue or the display worker.
+    release: Option<Token>,
     picture: Option<Picture>,
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
@@ -167,7 +189,16 @@ impl ViewerGesture {
         self.picture = picture;
     }
 
+    pub fn release_pending(&self, token: Token) -> bool {
+        self.release == Some(token)
+    }
+
+    pub fn interrupt_release(&mut self) {
+        self.release = None;
+    }
+
     pub fn invalidate(&mut self) {
+        self.interrupt_release();
         self.epoch = self.epoch.wrapping_add(1);
         self.captured.fill(None);
         self.early_ups.clear();
@@ -179,6 +210,7 @@ impl ViewerGesture {
     }
 
     pub fn disable(&mut self) -> Option<u64> {
+        self.interrupt_release();
         if self.captured.iter().all(Option::is_none) {
             return None;
         }
@@ -245,6 +277,9 @@ impl ViewerGesture {
             return *slot;
         }
         let receipt = slot.take()?;
+        if button == 0 {
+            self.release = Some(receipt.token);
+        }
         if let Some(press) = &mut self.press
             && press.last.token == receipt.token
         {
@@ -328,7 +363,11 @@ impl ViewerGesture {
             .map_local(local, true)
             .unwrap_or(press.last.at);
         let (dx, dy) = (at.0 - press.last.from.0, at.1 - press.last.from.1);
-        press.last.moved |= !up && dx * dx + dy * dy >= 9.;
+        let outside = dx * dx + dy * dy >= 9.;
+        press.last.moved |= !up && outside;
+        if up && (outside || press.last.moved) && self.release == Some(token) {
+            self.release = None;
+        }
         press.last.at = at;
         press.last.phase = if up { Phase::Up } else { Phase::Drag };
         let post = press.last;
@@ -375,6 +414,9 @@ impl ViewerGesture {
         }
         let press = self.press.take()?;
         let mut up = press.last;
+        if self.release_pending(up.token) {
+            self.interrupt_release();
+        }
         if !press.release_captured
             && let Some(job) = self.jobs.iter_mut().find(|j| j.token == up.token)
         {
@@ -428,6 +470,42 @@ mod tests {
             .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
             .unwrap();
         (g, a)
+    }
+
+    #[test]
+    fn motion_carries_only_physical_delta_and_the_next_press_or_scroll_returns_first() {
+        use PointerInput::{Down, Motion, Other, Scroll};
+        assert_eq!(Motion((2., -4.)).return_delta(), Some((2., -4.)));
+        for input in [Down, Scroll] {
+            assert_eq!(input.return_delta(), Some((0., 0.)));
+        }
+        for input in [Other, Motion((0., 0.))] {
+            assert_eq!(input.return_delta(), None);
+        }
+        let (mut g, a) = captured();
+        g.follow(0, true).unwrap();
+        g.interrupt_release();
+        g.down(a, (10., 10.)).unwrap();
+        g.motion(a.token, (10., 10.), true).unwrap();
+        assert!(!g.release_pending(a.token));
+    }
+
+    #[test]
+    fn only_a_fresh_stationary_private_left_up_can_place() {
+        for (drag, up, eligible) in [(1., 1., true), (3., 0., false), (0., 3., false)] {
+            let (mut g, a) = captured();
+            g.follow(0, true).unwrap();
+            g.down(a, (10., 10.)).unwrap();
+            g.motion(a.token, (10. + drag, 10.), false).unwrap();
+            g.motion(a.token, (10. + up, 10.), true).unwrap();
+            assert_eq!(g.release_pending(a.token), eligible);
+            g.disable();
+            assert!(!g.release_pending(a.token));
+        }
+        let (mut g, a) = captured();
+        g.down(a, (10., 10.)).unwrap();
+        g.motion(a.token, (10., 10.), true).unwrap();
+        assert!(!g.release_pending(a.token));
     }
 
     #[test]

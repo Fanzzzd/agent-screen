@@ -170,7 +170,7 @@ impl Worker {
             }
             None => {
                 if self.posted_for(post.token) {
-                    self.mouse_up(at, button, clicks, flags);
+                    self.finish_up(at, button, clicks, flags, (!cancelled).then_some(post));
                 }
                 if let Some(press) = press {
                     keep_on_display(press, at, post.moved);

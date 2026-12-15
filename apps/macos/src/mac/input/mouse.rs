@@ -11,7 +11,7 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::{What, release_button};
 use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
-use agent_screen_model::viewer_gesture::{GrabProgress, Token, global};
+use agent_screen_model::viewer_gesture::{GrabProgress, Post, Token, global};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -485,13 +485,30 @@ impl Worker {
         clicks: i64,
         flags: CGEventFlags,
     ) -> bool {
+        self.finish_up(at, button, clicks, flags, None)
+    }
+
+    pub(super) fn finish_up(
+        &mut self,
+        at: (f64, f64),
+        button: Button,
+        clicks: i64,
+        flags: CGEventFlags,
+        viewer: Option<Post>,
+    ) -> bool {
         let Some(g) = &self.posted else { return false };
         let event = self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags);
         // Only a split agent press has a retry path. The Viewer has
         // already ended its gesture and must be free to hover again.
         let retryable = g.press.split();
         let sent = release_button(&mut self.posted, |press| {
-            event.is_some_and(|event| deliver_if(&event, press.target.pid, false, || true))
+            let Some(event) = event else { return false };
+            if let Some(post) = viewer.filter(|p| GESTURE.lock().release_pending(p.token)) {
+                super::stamping::viewer_release(&event, press.target.pid, post);
+                true
+            } else {
+                deliver_if(&event, press.target.pid, false, || true)
+            }
         });
         if !retryable {
             self.posted = None;

@@ -49,6 +49,9 @@ pub(super) fn publish_picture_and_bump(s: &State, bump: bool) {
         })
         .flatten();
     s.gesture.lock().layout(picture, bump);
+    if bump {
+        crate::mac::real_input::cancel_release();
+    }
 }
 
 /// Whether the private press's tap is installed and enabled.
@@ -83,6 +86,8 @@ pub(crate) fn install_private_press() {
         return;
     }
     let kinds = [
+        CGEventType::MouseMoved,
+        CGEventType::ScrollWheel,
         CGEventType::LeftMouseDown,
         CGEventType::LeftMouseUp,
         CGEventType::LeftMouseDragged,
@@ -226,6 +231,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         // its release: the main thread ends it, or the target keeps its
         // button down and every key waits behind a list's press (#287).
         let lost_epoch = GESTURE.lock().disable();
+        crate::mac::real_input::cancel_release();
         if let Some(epoch) = lost_epoch {
             dispatch2::DispatchQueue::main()
                 .exec_async(move || release_lost_press_after_disable(epoch));
@@ -250,6 +256,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         wait_for_presses();
         return event.as_ptr();
     }
+    restore_before_input(kind, cg);
     let Some(press) = private_kind(kind, cg) else {
         return event.as_ptr();
     };
@@ -293,6 +300,28 @@ unsafe extern "C-unwind" fn private_press_seen(
         drop(hold);
     });
     std::ptr::null_mut()
+}
+
+fn restore_before_input(
+    kind: objc2_core_graphics::CGEventType,
+    event: &objc2_core_graphics::CGEvent,
+) {
+    use agent_screen_model::viewer_gesture::PointerInput;
+    use objc2_core_graphics::{CGEvent, CGEventField as F, CGEventType as T};
+    let input = match kind {
+        T::MouseMoved | T::LeftMouseDragged | T::RightMouseDragged | T::OtherMouseDragged => {
+            PointerInput::Motion((
+                CGEvent::double_value_field(Some(event), F::MouseEventDeltaX),
+                CGEvent::double_value_field(Some(event), F::MouseEventDeltaY),
+            ))
+        }
+        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => PointerInput::Down,
+        T::ScrollWheel => PointerInput::Scroll,
+        _ => PointerInput::Other,
+    };
+    if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(input) {
+        CGEvent::set_location(Some(event), objc2_core_foundation::CGPoint::new(x, y));
+    }
 }
 
 pub(super) fn is_release(kind: NSEventType) -> bool {

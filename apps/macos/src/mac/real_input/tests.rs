@@ -57,7 +57,7 @@ fn observer_loss_during_activation_is_not_reported_as_user_input() {
     let observer = ObserverState::new();
     assert!(observer.publish_enabled(observer.begin_enable(), true, 1_000_000));
     let mut turn = PointerTurn::default();
-    let (grant, _) = turn.save((0.0, 0.0)).expect("available pointer");
+    let grant = turn.save((0.0, 0.0)).expect("available pointer");
     turn.arm(grant);
     assert_eq!(interruption_for(&turn, observer.watching()), None);
 

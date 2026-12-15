@@ -6,9 +6,9 @@ use std::sync::LazyLock;
 
 pub(super) static TURN: LazyLock<Mutex<PointerTurn>> = LazyLock::new(Mutex::default);
 
-pub(super) fn return_pointer(home: (f64, f64)) {
+pub(super) fn warp(home: (f64, f64)) -> bool {
     // SAFETY: the displaced holder supplied a global point. TURN excludes a new placement.
-    unsafe { CGWarpMouseCursorPosition(CGPoint::new(home.0, home.1)) };
+    unsafe { CGWarpMouseCursorPosition(CGPoint::new(home.0, home.1)) == 0 }
 }
 
 pub(crate) fn armed() -> bool {
@@ -62,9 +62,8 @@ pub(crate) fn keyboard_borrow() -> Option<SessionTurn> {
 
 pub(super) fn session(kind: Session) -> Option<SessionTurn> {
     let mut turn = TURN.lock();
-    if let Some(home) = turn.start(kind)?.return_to {
-        return_pointer(home);
-    }
+    super::placement::preempt(&mut turn);
+    turn.start(kind)?;
     Some(SessionTurn)
 }
 
@@ -126,7 +125,7 @@ pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce((f64, f64)) -> Option<R>)
 #[test]
 fn physical_only_recovery_retries_without_a_cursor_guard_or_another_grant() {
     let turn = Mutex::new(PointerTurn::default());
-    let (grant, _) = turn.lock().save((5., 6.)).unwrap();
+    let grant = turn.lock().save((5., 6.)).unwrap();
     turn.lock().arm(grant);
     turn.lock().try_detach(|_| true).unwrap();
     turn.lock().reconnecting();

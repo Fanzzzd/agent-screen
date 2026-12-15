@@ -32,6 +32,7 @@ pub(super) fn release_after_takeover(display: u32) {
         native::main_async(move || release_after_takeover(display));
         return;
     };
+    crate::mac::real_input::cancel_release();
     if plan.sent_keys {
         tracing::debug!("viewer: keys released as the Takeover ended");
     }

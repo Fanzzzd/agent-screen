@@ -94,6 +94,11 @@ pub fn menu_choice_app() -> Result<PathBuf> {
     swift_app("menuchoice", "MenuChoice")
 }
 
+/// Chat rows that read the real pointer at mouse up.
+pub fn chat_list_app() -> Result<PathBuf> {
+    swift_app("chatlist", "ChatList")
+}
+
 /// tools/dropdown.swift as an app: a results list in a window of its own
 /// over the main window's rows, closed by any press in another app, as
 /// a Qt pop-up is.

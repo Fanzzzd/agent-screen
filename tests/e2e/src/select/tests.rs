@@ -178,7 +178,7 @@ fn a_viewer_input_change_runs_the_viewer_and_input_method_scripts() {
             "viewerwetype"
         ]
     );
-    assert_eq!(names(&picked.by_hand), ["run"]);
+    assert_eq!(names(&picked.by_hand), ["run", "viewerchatlist"]);
     assert_eq!(picked.notes, ["Areas changed: viewer-input, input-method."]);
 }
 

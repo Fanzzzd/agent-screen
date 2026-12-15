@@ -97,6 +97,15 @@ pub(super) fn post_now_if(
     authenticate: bool,
     allowed: impl FnOnce() -> bool,
 ) -> bool {
+    prepare_post(event, pid);
+    if !allowed() {
+        return false;
+    }
+    send_event(event, pid, authenticate);
+    true
+}
+
+fn prepare_post(event: &CGEvent, pid: i32) {
     crate::mac::ime::note_posted();
     // A key or click may make the app activate itself (#466); a hover
     // doesn't.
@@ -112,16 +121,29 @@ pub(super) fn post_now_if(
     ) {
         crate::mac::menu_guard::after_input(pid);
     }
-    if !allowed() {
-        return false;
+}
+
+/// Wait for the App Turn and do all window lookups before taking Pointer Turn.
+pub(super) fn viewer_release(
+    event: &CGEvent,
+    pid: i32,
+    post: agent_screen_model::viewer_gesture::Post,
+) {
+    if crate::mac::app_turn::take(pid, What::Pointer) {
+        prepare_post(event, pid);
+        crate::mac::real_input::post_release(post, CGEvent::location(Some(event)), || {
+            send_event(event, pid, false);
+        });
     }
+}
+
+fn send_event(event: &CGEvent, pid: i32, authenticate: bool) {
     stamp_time(event);
     // SAFETY: `event` is a live CGEvent borrowed for the call; the pid and flag are
     // plain values, and the native side checks SkyLight's symbols and the process.
     if !unsafe { SSPostEventToPid(pid, event, authenticate) } {
         CGEvent::post_to_pid(pid, Some(event));
     }
-    true
 }
 
 /// Give an event the time it is sent, as hardware input has. A new event's

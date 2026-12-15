@@ -605,6 +605,7 @@ pub(crate) fn watch_session() {
     let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
     let locked = NSString::from_str("com.apple.screenIsLocked");
     let block = RcBlock::new(|_: NonNull<NSNotification>| {
+        super::real_input::cancel_release();
         send(Native::SessionPaused("the screen locked"));
     });
     // SAFETY: the block takes the notification pointer the center passes and captures nothing; the center copies the block.
