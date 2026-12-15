@@ -61,7 +61,7 @@ pub(crate) fn keyboard_borrow() -> Option<SessionTurn> {
 }
 
 pub(super) fn session(kind: Session) -> Option<SessionTurn> {
-    let mut turn = TURN.lock();
+    let mut turn = super::placement::for_loan();
     super::placement::preempt(&mut turn);
     turn.start(kind)?;
     Some(SessionTurn)

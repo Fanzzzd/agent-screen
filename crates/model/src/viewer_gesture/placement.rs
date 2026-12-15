@@ -1,0 +1,164 @@
+use super::{Phase, PointerInput, Post, Token, ViewerGesture};
+use crate::model::Rect;
+
+/// Longer than the first drag's eight 16 ms steps and 100 ms settle.
+pub const STALE_NS: u64 = 500_000_000;
+
+impl ViewerGesture {
+    /// Called before the tap queues this event. Samples keep their HID
+    /// time through main dispatch and every interpolated worker post.
+    pub fn sample(&mut self, input: PointerInput, ns: u64) {
+        if matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
+            && let Some(a) = &mut self.captured[0]
+            && self.tracking.is_some_and(|t| t.token == a.token)
+        {
+            a.sample = ns;
+            self.tracking = Some(*a);
+        } else if input.return_delta().is_some() {
+            self.interrupt_release();
+        }
+    }
+
+    pub fn stop_tracking(&mut self, token: Token) {
+        if self.tracking.is_some_and(|a| a.token == token) {
+            self.interrupt_release();
+        }
+    }
+
+    pub fn can_place(&self, post: Post, bounds: Rect, now: u64) -> bool {
+        let Some(a) = self.tracking else { return false };
+        a.token == post.token
+            && self.picture == Some(a.picture)
+            && a.picture.bounds == bounds
+            && a.sample != 0
+            && a.sample == post.sample
+            && now.saturating_sub(a.sample) < STALE_NS
+            && match post.phase {
+                Phase::Down => false,
+                Phase::Drag => post.moved && self.captured[0].is_some() && self.live(post.token),
+                Phase::Up => self.captured[0].is_none(),
+            }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pointer_turn::{PointerAction, PointerTurn};
+    use crate::viewer_gesture::{
+        PointerInput::{Down, LeftDrag, LeftUp, Motion, Scroll},
+        tests::captured,
+    };
+
+    #[test]
+    fn drag_latches_on_excursion_and_only_the_latest_sample_can_place() {
+        let (mut g, a) = captured();
+        let b = a.picture.bounds;
+        let down = g.down(a, (10., 10.)).unwrap();
+        assert!(g.dispatch(down));
+        let mut drag = |ns, x| {
+            g.sample(LeftDrag((1., 0.)), ns);
+            let receipt = g.follow(0, false).unwrap();
+            let p = g.motion(receipt, (x, 10.), false).unwrap();
+            assert!(g.dispatch(p));
+            (p, g.can_place(p, b, ns))
+        };
+        assert!(!drag(1, 11.).1);
+        let (first, eligible) = drag(2, 13.);
+        assert!(eligible);
+        let (back, eligible) = drag(3, 10.);
+        assert!(eligible && back.moved);
+        assert!(!g.can_place(first, b, 3));
+        assert!(!g.can_place(back, b, 3 + STALE_NS));
+        assert!(!g.can_place(back, b.offset(1., 0.), 3));
+        g.sample(LeftUp, 4);
+        let up = g.follow(0, true).unwrap();
+        assert!(!g.can_place(back, b, 4));
+        let up = g.motion(up, (10., 10.), true).unwrap();
+        assert!(up.moved && g.dispatch(up) && g.can_place(up, b, 5));
+        g.invalidate();
+        assert!(!g.can_place(up, b, 6));
+    }
+
+    #[test]
+    fn private_click_requires_a_fresh_up_and_unchanged_picture() {
+        for input in [Down, Motion((2., -4.)), Scroll] {
+            let (mut g, a) = captured();
+            g.down(a, (10., 10.)).unwrap();
+            g.sample(LeftUp, 1);
+            let up = g.follow(0, true).unwrap();
+            let p = g.motion(up, (11., 10.), true).unwrap();
+            assert!(g.can_place(p, a.picture.bounds, 2));
+            g.sample(input, 3);
+            assert!(!g.can_place(p, a.picture.bounds, 3));
+        }
+        let (mut g, a) = captured();
+        g.down(a, (10., 10.)).unwrap();
+        let local = g.motion(a, (10., 10.), true).unwrap();
+        assert!(!g.can_place(local, a.picture.bounds, 1));
+    }
+
+    #[test]
+    fn a_new_picture_or_tap_loss_never_restarts_a_private_drag() {
+        for loss in [false, true] {
+            let (mut g, a) = captured();
+            let down = g.down(a, (10., 10.)).unwrap();
+            assert!(g.dispatch(down));
+            g.sample(LeftDrag((5., 0.)), 1);
+            let drag = g.follow(0, false).unwrap();
+            let p = g.motion(drag, (15., 10.), false).unwrap();
+            assert!(g.can_place(p, a.picture.bounds, 1));
+            if loss {
+                g.disable();
+            } else {
+                g.layout(None, false);
+                g.layout(Some(a.picture), false);
+            }
+            g.sample(LeftDrag((3., 0.)), 2);
+            assert!(!g.can_place(p, a.picture.bounds, 2));
+            if let Some(drag) = g.follow(0, false) {
+                let p = g.motion(drag, (18., 10.), false).unwrap();
+                assert!(!g.can_place(p, a.picture.bounds, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn held_advances_once_per_delta_and_the_release_retires_its_watchdog() {
+        let (_, a) = captured();
+        let mut turn = PointerTurn::default();
+        let id = turn.place(a.picture.bounds, (11., 12.), 10).unwrap();
+        assert!(turn.track(id, a.token, 10, false));
+        let at = (510., 112.);
+        assert_eq!(
+            turn.pointer_input(LeftDrag((2., -4.)), 12, at),
+            Some(PointerAction::Follow((13., 8.)))
+        );
+        assert!(turn.track(id, a.token, 14, false));
+        assert_eq!(turn.drawn(), Some((13., 8.)));
+        assert_eq!(turn.expiry(id), Some(14 + STALE_NS));
+        assert_eq!(
+            turn.pointer_input(LeftUp, 15, at),
+            Some(PointerAction::Follow((13., 8.)))
+        );
+        assert!(turn.track(id, a.token, 16, true));
+        assert_eq!(turn.expiry(id), None);
+        assert_eq!(turn.return_point(id, (0., 0.)), Some((13., 8.)));
+        turn.released(id, Some(18));
+        assert!(!turn.track(id, a.token, 19, false));
+    }
+
+    #[test]
+    fn expired_drag_cannot_be_renewed_by_a_stalled_worker() {
+        let (_, a) = captured();
+        let mut turn = PointerTurn::default();
+        let id = turn.place(a.picture.bounds, (0., 0.), 10).unwrap();
+        assert!(turn.track(id, a.token, 10, false));
+        assert_eq!(
+            turn.pointer_input(LeftUp, 10 + STALE_NS, (510., 112.)),
+            Some(PointerAction::Interrupt((0., 0.)))
+        );
+        assert!(!turn.track(id, a.token, 10 + STALE_NS, false));
+        assert!(!turn.track(id, a.token, 10 + STALE_NS, true));
+    }
+}

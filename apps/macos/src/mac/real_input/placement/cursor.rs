@@ -1,5 +1,5 @@
 //! A click-through copy of the attached cursor at its saved hot spot.
-use super::{DispatchQueue, Duration, GESTURE, Point, TURN, Token};
+use super::{DispatchQueue, Duration, GESTURE, Point, Post, TURN, cg, uptime_ns};
 use crate::mac::native;
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
@@ -8,15 +8,18 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect};
 use std::cell::OnceCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 thread_local! {
+    static HOT: std::cell::Cell<NSPoint> = const {std::cell::Cell::new(NSPoint::ZERO)};
     static PANEL: OnceCell<Retained<NSPanel>> = const { OnceCell::new() };
 }
 
-pub(super) fn show(token: Token) -> Option<Point> {
+pub(super) fn show(post: Post) -> Option<Point> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     DispatchQueue::main().exec_async(move || {
-        if !GESTURE.lock().release_pending(token) || TURN.lock().placement().is_some() {
+        let bounds = cg::display_bounds(post.display);
+        if !GESTURE.lock().can_place(post, bounds, uptime_ns()) || !TURN.lock().can_place() {
             return;
         }
         let Some(at) = super::super::cursor_location() else {
@@ -35,6 +38,7 @@ pub(super) fn show(token: Token) -> Option<Point> {
             let image = cursor.image();
             let size = image.size();
             let hot = cursor.hotSpot();
+            HOT.set(hot);
             let origin = NSPoint::new(
                 at.0 - hot.x,
                 native::primary_height() - at.1 + hot.y - size.height,
@@ -53,6 +57,31 @@ pub(super) fn show(token: Token) -> Option<Point> {
         });
     });
     rx.recv_timeout(Duration::from_millis(50)).ok()
+}
+
+pub(super) fn follow() {
+    // Draw the newest point once when several deltas outrun AppKit.
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    DispatchQueue::main().exec_async(|| {
+        PENDING.store(false, Ordering::Relaxed);
+        let Some((x, y)) = TURN.lock().drawn() else {
+            return;
+        };
+        PANEL.with(|slot| {
+            if let Some(panel) = slot.get() {
+                HOT.with(|hot| {
+                    let hot = hot.get();
+                    panel.setFrameTopLeftPoint(NSPoint::new(
+                        x - hot.x,
+                        native::primary_height() - y + hot.y,
+                    ));
+                });
+            }
+        });
+    });
 }
 
 pub(super) fn hide() {

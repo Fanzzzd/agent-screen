@@ -340,8 +340,8 @@ impl Forwarder {
                         w.drag_guard = Some(ViewerDragGuard::new(press.target.window_id));
                     }
                     w.drag_steps(
-                        post.from,
-                        post.at,
+                        (post.from, post.at),
+                        Some(post),
                         button,
                         flags,
                         || source.allowed(),
@@ -357,6 +357,7 @@ impl Forwarder {
                             && source.allowed()
                             && let Some(at) = locate(post.at)
                         {
+                            crate::mac::real_input::stop_tracking(post.token);
                             w.mouse_up(at, button, 1, flags);
                             press.restore_to(at);
                             w.pressed = None;

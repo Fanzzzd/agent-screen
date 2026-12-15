@@ -41,7 +41,7 @@ impl Saved {
 
 pub(crate) fn save() -> Option<Saved> {
     let grant = {
-        let mut turn = TURN.lock();
+        let mut turn = super::placement::for_loan();
         let home = super::placement::preempt(&mut turn).or_else(cursor_location)?;
         turn.save(home)?
     };

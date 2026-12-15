@@ -124,19 +124,21 @@ fn prepare_post(event: &CGEvent, pid: i32) {
 }
 
 /// Wait for the App Turn and do all window lookups before taking Pointer Turn.
-pub(super) fn viewer_release(
+pub(super) fn viewer_post(
     event: &CGEvent,
-    pid: i32,
+    target: WindowTarget,
     post: agent_screen_model::viewer_gesture::Post,
 ) -> bool {
-    if !crate::mac::app_turn::take(pid, What::Pointer) {
+    // A drag step already has the turn for the whole interpolation.
+    if post.phase == agent_screen_model::viewer_press::Phase::Up
+        && !crate::mac::app_turn::take(target.pid, What::Pointer)
+    {
         return false;
     }
-    prepare_post(event, pid);
-    crate::mac::real_input::post_release(post, CGEvent::location(Some(event)), || {
-        send_event(event, pid, false);
-    });
-    true
+    prepare_post(event, target.pid);
+    crate::mac::real_input::post_viewer(post, target, CGEvent::location(Some(event)), || {
+        send_event(event, target.pid, false);
+    })
 }
 
 fn send_event(event: &CGEvent, pid: i32, authenticate: bool) {

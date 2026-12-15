@@ -231,6 +231,7 @@ pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
         send_input(&forwarder, display, false, held);
     }
     if let Some((forwarder, post, click)) = plan.release {
+        crate::mac::real_input::stop_tracking(post.token);
         tracing::debug!("viewer: released held mouse press ({reason})");
         forwarder.viewer_post(post, 1, CGEventFlags::empty(), click);
     }

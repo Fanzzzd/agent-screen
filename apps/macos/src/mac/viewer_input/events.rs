@@ -499,7 +499,7 @@ fn trace_mapping(
 
 fn motion(s: &mut State, event: &NSEvent, view: &Viewer, a: Admission, up: bool) -> bool {
     let point = local(event);
-    let Some(post) = s.gesture.lock().motion(a.token, point, up) else {
+    let Some(post) = s.gesture.lock().motion(a, point, up) else {
         return false;
     };
     if !up {

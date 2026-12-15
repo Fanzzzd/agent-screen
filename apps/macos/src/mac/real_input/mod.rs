@@ -21,7 +21,7 @@ pub(crate) use observer::{
 };
 pub(crate) use observer::{check_tap_health, last_seen_idle, tap_checks, tidy_tapped_idle};
 pub(crate) use placement::{
-    cancel_release, interrupt_viewer, post_release, session_pause, set_release_cap,
+    cancel_release, interrupt_viewer, post_viewer, session_pause, set_release_cap, stop_tracking,
 };
 
 pub(crate) use buttons::{

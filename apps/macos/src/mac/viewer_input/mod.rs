@@ -328,6 +328,16 @@ fn given_up(s: &State) -> bool {
 /// now, before the card or anything else can take the keyboard and commit
 /// it. A start keeps the one the key that started it began.
 pub(crate) fn takeover_changed(display: u32, active: bool) {
+    // STATE can be borrowed during handback. Do not leave a placement
+    // running while AppKit defers the rest of the cleanup.
+    if !active
+        && GESTURE
+            .lock()
+            .snapshot()
+            .is_some_and(|(p, _)| p.display == display)
+    {
+        crate::mac::real_input::cancel_release();
+    }
     let shown = STATE.with(|s| match s.try_borrow() {
         Ok(s) => Ok(s.display.as_ref().map(|(d, _)| *d)),
         Err(_) => Err(()),

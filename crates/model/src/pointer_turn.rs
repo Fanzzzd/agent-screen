@@ -2,7 +2,7 @@
 //! and one session operation. A Keyboard Borrow takes the session instead.
 //! Run transitions and their pointer effects under the same adapter lock.
 use crate::model::Rect;
-use crate::viewer_gesture::PointerInput;
+use crate::viewer_gesture::{PointerInput, STALE_NS, Token};
 
 type Point = (f64, f64);
 
@@ -29,10 +29,17 @@ pub enum Pause {
 #[derive(Debug, PartialEq)]
 pub enum PointerAction {
     Remap(Point),
+    Follow(Point),
     Interrupt(Point),
 }
 
+struct Held {
+    token: Token,
+    expires: u64,
+}
+
 struct Placement {
+    held: Option<Held>,
     began: u64,
     recovering: bool,
     display: Rect,
@@ -99,13 +106,18 @@ impl PointerTurn {
         }
     }
 
+    pub fn can_place(&self) -> bool {
+        self.pauses == 0 && self.available()
+    }
+
     pub fn place(&mut self, display: Rect, home: Point, began: u64) -> Option<ReleasePointer> {
-        if self.pauses != 0 || !self.available() {
+        if !self.can_place() {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
         let serial = ReleasePointer(self.generation);
         self.viewer = Some(Placement {
+            held: None,
             began,
             recovering: false,
             display,
@@ -117,6 +129,46 @@ impl PointerTurn {
 
     pub fn placement(&self) -> Option<ReleasePointer> {
         self.viewer.as_ref().map(|p| p.serial)
+    }
+
+    pub fn held(&self) -> Option<Token> {
+        self.viewer.as_ref()?.held.as_ref().map(|h| h.token)
+    }
+
+    pub fn drawn(&self) -> Option<Point> {
+        let p = self.viewer.as_ref()?;
+        p.held.as_ref().map(|_| p.home)
+    }
+
+    pub fn expiry(&self, serial: ReleasePointer) -> Option<u64> {
+        let p = self
+            .viewer
+            .as_ref()
+            .filter(|p| p.serial == serial && !p.recovering)?;
+        Some(p.held.as_ref()?.expires)
+    }
+
+    /// Only this drag can reuse its placement. An up retires the drag
+    /// watchdog and starts the same post-release hold as a click.
+    pub fn track(&mut self, serial: ReleasePointer, token: Token, now: u64, up: bool) -> bool {
+        let Some(p) = self
+            .viewer
+            .as_mut()
+            .filter(|p| p.serial == serial && !p.recovering)
+        else {
+            return false;
+        };
+        if p.held
+            .as_ref()
+            .is_some_and(|h| h.token != token || now >= h.expires)
+        {
+            return false;
+        }
+        p.held = (!up).then_some(Held {
+            token,
+            expires: now.saturating_add(STALE_NS),
+        });
+        true
     }
 
     /// Keep ownership until the adapter confirms the warp succeeded.
@@ -167,6 +219,24 @@ impl PointerTurn {
                 p.home.1 += dy;
             }
             return Some(PointerAction::Remap(p.home));
+        }
+        if let Some(p) = self.viewer.as_mut() {
+            if let Some(held) = &p.held
+                && !p.recovering
+                && matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
+            {
+                if timestamp >= held.expires {
+                    return Some(PointerAction::Interrupt(delta.unwrap_or_default()));
+                }
+                if let Some((dx, dy)) = delta {
+                    p.home.0 += dx;
+                    p.home.1 += dy;
+                }
+                return Some(PointerAction::Follow(p.home));
+            }
+            if p.recovering && delta.is_none() && p.display.contains(at) {
+                return Some(PointerAction::Remap(p.home));
+            }
         }
         delta.map(PointerAction::Interrupt)
     }

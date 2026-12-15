@@ -28,7 +28,7 @@ fn queued_physical_up_survives_tap_loss_before_the_next_down_reaches_main() {
     let released = g.follow(0, true).unwrap();
     let second = capture(&mut g);
     g.disable().unwrap();
-    let up = g.motion(released.token, (2., 2.), true).unwrap();
+    let up = g.motion(released, (2., 2.), true).unwrap();
     assert!(!g.current(second.token));
     assert!(g.down(second, (3., 3.)).is_none());
     assert!(g.cancel(Cancel::TapDisabled).is_none());
@@ -65,7 +65,7 @@ fn a_replacement_preserves_a_captured_release_even_before_worker_dispatch() {
         assert!(g.dispatch(down));
         assert!(g.dispatch(up));
         assert!(!g.dispatch(up));
-        assert!(g.motion(first.token, (2., 2.), true).is_none());
+        assert!(g.motion(first, (2., 2.), true).is_none());
     }
 }
 
@@ -136,7 +136,7 @@ fn enumerate(events: &[Event], steps: &mut Vec<Step>) -> usize {
                     worker.push_back(g.down(a, (1., 1.)).unwrap());
                 }
                 (Event::Up, Some(a)) => {
-                    worker.push_back(g.motion(a.token, (2., 2.), true).unwrap());
+                    worker.push_back(g.motion(a, (2., 2.), true).unwrap());
                 }
                 (Event::Loss, None) => worker.extend(g.cancel(Cancel::TapDisabled)),
                 _ => unreachable!(),

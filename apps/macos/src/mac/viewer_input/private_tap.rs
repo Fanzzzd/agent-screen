@@ -48,8 +48,8 @@ pub(super) fn publish_picture_and_bump(s: &State, bump: bool) {
             })
         })
         .flatten();
-    s.gesture.lock().layout(picture, bump);
-    if bump {
+    let changed = s.gesture.lock().layout(picture, bump);
+    if changed {
         crate::mac::real_input::cancel_release();
     }
 }
@@ -149,6 +149,9 @@ pub(crate) fn install_private_press() {
 /// meanwhile, and goes nowhere.
 pub(crate) fn set_menu_open(open: bool) {
     GESTURE.lock().set_menu(open);
+    if open {
+        crate::mac::real_input::cancel_release();
+    }
 }
 
 /// Whether the Viewer was key right before the latest press on it, once.
@@ -313,14 +316,20 @@ fn restore_before_input(
     use objc2_core_graphics::{CGEvent, CGEventField as F, CGEventType as T};
     let input = match kind {
         T::MouseMoved | T::LeftMouseDragged | T::RightMouseDragged | T::OtherMouseDragged => {
-            PointerInput::Motion((
+            let delta = (
                 CGEvent::double_value_field(Some(event), F::MouseEventDeltaX),
                 CGEvent::double_value_field(Some(event), F::MouseEventDeltaY),
-            ))
+            );
+            if kind == T::LeftMouseDragged {
+                PointerInput::LeftDrag(delta)
+            } else {
+                PointerInput::Motion(delta)
+            }
         }
         T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => PointerInput::Down,
         T::ScrollWheel => PointerInput::Scroll,
-        T::LeftMouseUp | T::RightMouseUp | T::OtherMouseUp => PointerInput::Up,
+        T::LeftMouseUp => PointerInput::LeftUp,
+        T::RightMouseUp | T::OtherMouseUp => PointerInput::Up,
         _ => return,
     };
     let at = CGEvent::location(Some(event));

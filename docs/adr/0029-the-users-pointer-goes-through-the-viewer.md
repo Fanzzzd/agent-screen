@@ -1,8 +1,8 @@
 # The user's pointer goes through the Viewer
 
-Accepted, 2026-12-03. Amended, 2026-12-15: the Viewer keeps the synthetic path of [ADR 0014](0014-viewer-presses-are-private.md) and the key routing of [ADR 0008](0008-keys-through-the-input-method.md), and this ADR supersedes neither. Native HID input through the Viewer and its unshipped model are withdrawn. The Viewer will place the user's real pointer on the Agent Display only while a click or a drag needs it (Mechanism). Amends [ADR 0001](0001-background-input-through-skylight.md) for that placement only.
+Accepted, 2026-12-03. Amended, 2026-12-15: the Viewer keeps the synthetic path of [ADR 0014](0014-viewer-presses-are-private.md) and the key routing of [ADR 0008](0008-keys-through-the-input-method.md), and this ADR supersedes neither. Native HID input through the Viewer and its unshipped model are withdrawn. The Viewer places the user's real pointer on the Agent Display only while a click or a drag needs it (Mechanism). Amends [ADR 0001](0001-background-input-through-skylight.md) for that placement only.
 
-The Viewer forwards the user's input to the target process as synthetic events, while the real pointer stays on the user's screen (ADR 0014). Apps that read global pointer state then disagree with the event they get. WeCom's sidebar acts on `NSEvent.mouseLocation` at mouse up and did nothing on a Viewer click, 15 of 15 times, until the pointer really was there. Hover and tracking areas, the cursor's shape, a menu placed at the pointer (#348) and drags fail the same way. Each fix so far patched one place where an app reads the pointer, and the next app reads it somewhere else.
+Before Release Pointer the Viewer forwarded synthetic events while the real pointer stayed on the user's screen (ADR 0014). Apps that read global pointer state then disagree with the event they get. WeCom's sidebar acts on `NSEvent.mouseLocation` at mouse up and did nothing on a Viewer click, 15 of 15 times, until the pointer really was there. Hover and tracking areas, the cursor's shape, a menu placed at the pointer (#348) and drags fail the same way. Each fix so far patched one place where an app reads the pointer, and the next app reads it somewhere else.
 
 ## Rule
 
@@ -19,19 +19,39 @@ The owner decided:
 
 ## Mechanism
 
-Amended 2026-12-15. The Viewer forwards the user's input as ADR 0014 and ADR 0008 describe. The system cursor stays attached to the mouse and is never hidden. Release Pointer comes first. Held requires separate drag measurements before it ships.
+Amended 2026-12-15. The Viewer forwards the user's input as ADR 0014 and ADR 0008 describe. The system cursor stays attached to the mouse and is never hidden. The automatic click measurement below sets a provisional cap. Native click counts and physical drags still need separate checks before release.
 
 - **Release Pointer.** A private left press that stayed within the click slop. Just before the Viewer posts its up, Agent Screen saves the pointer, warps it to the up's display point and posts the up. A refused warp posts the plain up, as before.
-- **Held.** A private left press that went past the click slop, and stays a drag if it comes back. Before each synthetic drag event and the up, the pointer is warped to that event's own point. The user's physical deltas move the Viewer point, never the warp, and the Viewer draws the cursor there.
-- **Return.** After the up the pointer waits at the display point for a short hold, then goes back to the Viewer point where the user released. Measure both the delay to the app's `mouseUp:` under load and the gap to a double-click's second down. Publish a best-effort cap between them. If no such interval is measurable, skip placement. Fresh motion, another press or scroll, the tap's loss, a display switch, a hand-back, a lock, an Input Grant or a Keyboard Borrow return it at once, before that input goes on. One serial-checked function does every return, and the cursor guard skips the display only until then.
+- **Held.** The first drag sample at least three display points from the down latches a drag even if the pointer comes back. Only a private left press with a posted down can enter. The worker checks the gesture, picture, display and target before placement. AX title bars, menu actions and escape recovery keep their existing routes. Each eligible drag post, including an interpolated step, places the attached pointer at its own global point. Physical deltas advance the drawn Viewer cursor and the return point once. The up uses the same hold as a stationary click.
+- **Stale work.** The tap stamps each sample with its HID time. A newer sample disqualifies earlier queued placements without changing synthetic delivery. If up overtakes the worker only that up can place. A sample expires at 500 ms, longer than the first drag's 228 ms of easing and settling. A separate timer returns the pointer after 500 ms without a fresh drag post. The drag cannot reenter after this return. Neither easing nor a timer holds Pointer Turn while it waits.
+- **Return.** The hold starts when the up post finishes. Fresh motion, another press or scroll, a lost tap, a changed picture, handback, session pause, an Input Grant or a Keyboard Borrow returns the pointer early. A queued event captured on the Agent Display during a completed placement still gets its Viewer coordinates, including both halves of a second click. It causes no second warp. The cursor guard exempts only the active placement's display.
 
 Amended 2026-12-15. One Pointer Turn covers all displays. Reserve it before a placement, a grant snapshot or a Keyboard Borrow. Keep it through restoration. A grant or borrow preempts a placement, notifies its holder and returns the pointer before proceeding. The grant saves the user's return point even if the cursor was on the Agent Display.
 
-Before enabling placement, bind each return to the picture generation and press serial so late timers do nothing. If entry fails, post the ordinary synthetic up. If return fails, retain the turn for recovery and block new placements until the pointer is safe. Agent Screen holds no lock while it waits and adds no event, click count or key of its own.
+The picture generation and press token guard the worker. The placement serial guards the return. A refused entry leaves the synthetic event intact. A failed return keeps ownership and one pending retry while new motion updates the destination. Agent Screen holds no lock while it waits and adds no event, click count or key of its own.
+
+## Provisional hold cap, 2026-12-16
+
+Use **120 ms**. In `viewerchatlist -- sweep` at `28f632f6`, each cap got 40 clicks idle and 40 with a 40 ms delay before each left down and up. The table counts selections with the pointer inside the requested row. Delay runs from posting the up to the fixture reading the pointer.
+
+| Cap (ms) | Idle hits | Idle max (ms) | Loaded hits | Loaded p95 (ms) | Loaded max (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 5 | 19.32 | 0 | 67.23 | 80.71 |
+| 8 | 40 | 10.20 | 0 | 72.87 | 1472.42 |
+| 16 | 40 | 12.22 | 1 | 90.44 | 97.28 |
+| 32 | 40 | 48.43 | 9 | 64.30 | 82.34 |
+| 48 | 40 | 20.10 | 36 | 60.25 | 74.94 |
+| 64 | 40 | 42.25 | 40 | 46.82 | 48.11 |
+| 80 | 40 | 12.65 | 39 | 76.15 | 96.55 |
+| 120 | 40 | 8.16 | 40 | 47.82 | 54.49 |
+
+64 ms was the first cap to pass both sets. Its loaded sample never exceeded 48.11 ms. The 80 ms set missed a 96.55 ms read, so the default allows 120 ms. Even that cannot cover every stall. At 8 ms under load one click took 1017.17 ms between posts and another 1472.42 ms to read the pointer. Timer scheduling can also extend a hold.
+
+The sweep cannot establish native double or triple click counts. Use `viewerchatlist -- hand 120` to compare physical up-to-down gaps, placement intervals and AppKit counts. The cap remains provisional pending that check.
 
 ## Consequences
 
-- WeCom's sidebar and other apps that read `NSEvent.mouseLocation` at mouse up get the click. The point is the one the handler already mapped, so there is one geometry.
+- Apps that read `NSEvent.mouseLocation` during the hold see the mapped click. A slow drag handler may see a later point.
 - The user's pointer leaves their screen for one short hold per click, and for the length of a drag. It stays attached throughout, so nothing has to reattach it.
 - Viewer drags keep their protections: AX placement for a recognized title bar, and the switch to placement on a detected escape (`viewerdrag`).
 - A control that reads the pointer at mouse down, a right click's menu, and a drag session into another app are not covered.

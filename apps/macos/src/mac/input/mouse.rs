@@ -418,15 +418,15 @@ impl Worker {
         let Some(from) = self.posted.as_ref().map(|g| g.at) else {
             return false;
         };
-        self.drag_steps(from, to, button, flags, allowed, Some)
+        self.drag_steps((from, to), None, button, flags, allowed, Some)
     }
 
     /// Viewer easing stays display-local even if the display moves during
     /// an App Turn wait or between two steps. Agent drags use global points.
     pub(super) fn drag_steps(
         &mut self,
-        from: (f64, f64),
-        to: (f64, f64),
+        (from, to): ((f64, f64), (f64, f64)),
+        viewer: Option<Post>,
         button: Button,
         flags: CGEventFlags,
         allowed: impl Fn() -> bool,
@@ -450,7 +450,12 @@ impl Worker {
             else {
                 return false;
             };
-            if !post_now_if(&event, target.pid, false, &allowed) {
+            let sent = if let Some(p) = viewer.filter(|p| p.moved && p.button == 0) {
+                super::stamping::viewer_post(&event, target, p)
+            } else {
+                post_now_if(&event, target.pid, false, &allowed)
+            };
+            if !sent {
                 return false;
             }
             if let Some(g) = &mut self.posted {
@@ -512,17 +517,20 @@ impl Worker {
         let retryable = g.press.split();
         let sent = release_button(&mut self.posted, |press| {
             let Some(event) = event else { return false };
-            let posted = if let Some(post) = viewer.filter(|p| GESTURE.lock().release_pending(p.token)) {
-                super::stamping::viewer_release(&event, press.target.pid, post)
+            let posted = if let Some(post) = viewer.filter(|p| p.button == 0) {
+                super::stamping::viewer_post(&event, press.target, post)
             } else {
                 super::stamping::deliver(&event, press.target.pid, false)
             };
-            if posted && let Press::Viewer(token) = press.press {
-                crate::mac::real_input::release_log::posted(
-                    token,
-                    false,
-                    CGEvent::timestamp(Some(&event)),
-                );
+            if let Press::Viewer(token) = press.press {
+                crate::mac::real_input::stop_tracking(token);
+                if posted {
+                    crate::mac::real_input::release_log::posted(
+                        token,
+                        false,
+                        CGEvent::timestamp(Some(&event)),
+                    );
+                }
             }
             posted
         });
