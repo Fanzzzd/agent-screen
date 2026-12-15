@@ -13,9 +13,15 @@
 # branch is deleted. A version set without a pull request releases main's
 # commit itself.
 #
+# When v<version> is already tagged, as when a release failed partway, it
+# builds the tagged commit again, once its manifest has that version.
+#
 # Prints, and writes to $GITHUB_OUTPUT when set:
 #   commit=<sha>   the commit to build and tag
 #   ref=<ref>      what actions/checkout fetches it by
+#   promote=true   check-promoted.sh must pass on the commit first; false
+#                  only when the GitHub release of the tag exists, so the
+#                  run finishes what already shipped
 #
 # Usage: release-commit.sh [<head>]
 # Needs GITHUB_REPOSITORY and gh with a token that reads pull requests.
@@ -35,6 +41,27 @@ version_at() { # <commit>
 
 version="$(version_at "$head")"
 [[ -n "$version" ]] || { echo "::error::no version in $manifest at $head"; exit 1; }
+
+tagged="$(git rev-parse -q --verify "refs/tags/v$version^{commit}" || true)"
+if [[ -n "$tagged" ]]; then
+  if [[ "$(version_at "$tagged")" != "$version" ]]; then
+    echo "::error::v$version is tagged at $tagged, whose version is $(version_at "$tagged"). Not releasing it."
+    exit 1
+  fi
+  promote=false
+  if ! answer="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .id 2>&1)"; then
+    if [[ "$answer" != *"HTTP 404"* ]]; then
+      echo "::error::Could not ask GitHub whether v$version is released: $answer"
+      exit 1
+    fi
+    promote=true
+  fi
+  echo "v$version is already tagged, at $tagged."
+  out "commit=$tagged"
+  out "ref=refs/tags/v$version"
+  out "promote=$promote"
+  exit 0
+fi
 
 bumped_in=""
 for commit in $(git rev-list --first-parent --max-count=500 "$head"); do
@@ -57,6 +84,7 @@ if [[ -z "${number:-}" ]]; then
   echo "::notice::$version came to main in $bumped_in without a pull request; releasing that commit."
   out "commit=$bumped_in"
   out "ref=$bumped_in"
+  out "promote=true"
   exit 0
 fi
 
@@ -77,3 +105,4 @@ fi
 echo "$version came to main in $bumped_in from #$number, whose head is $sha."
 out "commit=$sha"
 out "ref=$ref"
+out "promote=true"

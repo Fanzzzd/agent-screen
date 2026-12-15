@@ -44,12 +44,24 @@ git add -A
 git commit -qm "chore(release): Agent Screen $new"
 git push -q --force origin release
 KNOPE
-# gh api repos/o/r/commits/<sha>/pulls, after its --jq filter: the lines
-# of $FAKE_PULLS whose first word is <sha>, without it.
+# gh, after its --jq filter:
+# - api repos/o/r/commits/<sha>/pulls: the lines of $FAKE_PULLS whose first
+#   word is <sha>, without it;
+# - api repos/o/r/releases/tags/<tag>: found when $FAKE_RELEASED names it;
+# - pr list: an open pull request at origin's release branch, unless
+#   $FAKE_NO_PR, as when knope pushed it and then failed to open one.
 cat > "$tmp/bin/gh" << 'GH'
 #!/usr/bin/env bash
 [[ -n "${FAKE_GH_FAIL:-}" ]] && { echo "HTTP 502" >&2; exit 1; }
+if [[ "$1 $2" == "pr list" ]]; then
+  [[ -n "${FAKE_NO_PR:-}" ]] || git rev-parse -q --verify refs/remotes/origin/release || true
+  exit 0
+fi
 case "$2" in
+  repos/o/r/releases/tags/*)
+    [[ " ${FAKE_RELEASED:-} " == *" ${2#repos/o/r/releases/tags/} "* ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    echo 1
+    ;;
   repos/o/r/commits/*/pulls)
     sha="${2#repos/o/r/commits/}"
     sha="${sha%/pulls}"
@@ -158,6 +170,10 @@ else
   fail "the release branch is the nightly plus one commit" "parent $(git rev-parse "$r1^")"
 fi
 expect "the release branch passes check-promoted" 0 "nightly=nightly-build/0.1.55-nightly.20261215.1" "$check" "$r1"
+expect "a run on the same nightly leaves an open pull request alone" 0 "already sits on" "$pick"
+# knope pushed the branch, then failed to open the pull request.
+FAKE_NO_PR=1 expect "a branch with no open pull request is rebuilt" 0 "update=true" "$pick"
+FAKE_GH_FAIL=1 expect "GitHub does not say whether the pull request is open" 1 "Could not ask GitHub" "$pick"
 
 # Squashed onto main, as the ruleset merges it.
 git checkout -q main
@@ -198,6 +214,21 @@ FAKE_GH_FAIL=1 expect "GitHub does not answer" 1 "Not guessing" "$find_commit"
 FAKE_PULLS="$squash 551 $n1\n" expect "the pull ref is not the merged head" 1 "but GitHub says #551 merged" "$find_commit"
 git push -q origin "$n1:refs/pull/552/head"
 FAKE_PULLS="$squash 552 $n1\n" expect "a head without the release's version" 1 "not 0.1.55" "$find_commit"
+
+# A tagged version, as when a release failed partway: its tag's commit,
+# checked for promotion unless its GitHub release exists.
+git tag v0.1.55 "$r1"
+expect "a tagged version builds its tag" 0 "ref=refs/tags/v0.1.55" "$find_commit"
+if [[ "$ran_out" == *"commit=$r1"* && "$ran_out" == *"promote=true"* ]]; then
+  pass "an unreleased tag is checked for promotion"
+else
+  fail "an unreleased tag is checked for promotion" "$ran_out"
+fi
+FAKE_RELEASED=v0.1.55 expect "a released tag is finished without the check" 0 "promote=false" "$find_commit"
+FAKE_GH_FAIL=1 expect "GitHub does not say whether the tag is released" 1 "Could not ask GitHub" "$find_commit"
+git tag -f v0.1.55 "$n1" > /dev/null
+expect "a tag on a commit of another version" 1 "Not releasing it" "$find_commit"
+git tag -d v0.1.55 > /dev/null
 unset FAKE_PULLS
 
 # After the release, the soaked nightlies hold the old version: nothing to
@@ -208,6 +239,15 @@ if [[ "$ran_out" == *"not a nightly of main since 0.1.55"* ]]; then
 else
   fail "skips nightlies of an earlier version" "$ran_out"
 fi
+# Prepare release run from an older ref still reads origin's main.
+git checkout -q --detach "$n1"
+expect "a run from an older ref picks no older nightly" 0 "not a nightly of main since 0.1.55" "$pick" --regenerate
+if [[ "$ran_out" == *"update=false"* ]]; then
+  pass "a run from an older ref leaves the branch"
+else
+  fail "a run from an older ref leaves the branch" "$ran_out"
+fi
+git checkout -q main
 git push -q origin --delete release
 git fetch -q --prune origin
 
@@ -244,6 +284,7 @@ git push -q origin --delete release
 git fetch -q --prune origin
 git rm -q .changeset/second-fix.md .changeset/third-fix.md
 git commit -qm "chore: drop changesets"
+git push -q origin main
 nightly 0.1.56-nightly.20261215.4 3
 expect "a soaked nightly without changesets" 0 "no changesets" "$pick"
 

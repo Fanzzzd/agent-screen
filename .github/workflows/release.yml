@@ -101,17 +101,14 @@ jobs:
             echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Finishing a release that knope already tagged ships nothing new:
-          # it builds the tagged commit again.
-          if tagged="$(git rev-parse -q --verify "refs/tags/v$VERSION^{commit}")"; then
-            echo "v$VERSION is already tagged, at $tagged."
-            echo "commit=$tagged" >> "$GITHUB_OUTPUT"
-            echo "ref=refs/tags/v$VERSION" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # A tagged version builds its tag again, checked unless its
+          # GitHub release exists (release-commit.sh).
           .github/scripts/release-commit.sh
           commit="$(sed -n 's/^commit=//p' "$GITHUB_OUTPUT" | tail -n 1)"
-          if [[ "$SKIP_SOAK" == true ]]; then
+          promote="$(sed -n 's/^promote=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+          if [[ "$promote" != true ]]; then
+            echo "v$VERSION is released; finishing it."
+          elif [[ "$SKIP_SOAK" == true ]]; then
             .github/scripts/check-promoted.sh --skip-soak "$commit"
           else
             .github/scripts/check-promoted.sh "$commit"

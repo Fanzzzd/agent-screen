@@ -31,7 +31,12 @@ jobs:
     # A merged release pull request has nothing left to prepare: its
     # squash's subject is its title. After it, the nightlies before it hold
     # the old version, and release-nightly.sh waits for one of the new main.
-    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): Agent Screen ') }}"
+    # A dispatch from another branch or tag would build the release from
+    # that ref's view; only main's counts.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): Agent Screen '))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -48,6 +53,7 @@ jobs:
         id: nightly
         env:
           EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
           SKIP_SOAK: ${{ inputs.skip_soak }}
         run: |
           set -euo pipefail

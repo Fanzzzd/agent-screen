@@ -9,21 +9,25 @@
 #
 # The nightly is the newest `nightly-build/*` tag that
 #   - is annotated, so its tagger date says when it published,
-#   - points at a commit of main (HEAD) with main's version, so no release
-#     came after it,
+#   - points at a commit of origin's main, fetched afresh, with main's
+#     version, so no release came after it; the checkout's HEAD does not
+#     count, so a run from an older ref can't pick an older nightly,
 #   - published at least SOAK_SECONDS (7200) ago, unless --skip-soak,
 # when its commit has changesets.
 #
 # Prints, and writes to $GITHUB_OUTPUT when set:
 #   update=true|false
 #   commit=<sha>, nightly=<tag>   with update=true
-# update=false when no nightly qualifies, or when the release branch
-# (refs/remotes/origin/release) already sits on that nightly or on a newer
-# one of main's version, as after --skip-soak; --regenerate rebuilds it
-# anyway. With update=true it checks the nightly's commit out, detached,
-# for `knope prepare-release`.
+# update=false when no nightly qualifies, or when origin's release branch
+# already sits on that nightly or on a newer one of main's version, as
+# after --skip-soak, and an open pull request has that branch's head. knope
+# pushes the branch before it opens the pull request, so a run after a
+# failed opening rebuilds it. --regenerate rebuilds it anyway. With
+# update=true it checks the nightly's commit out, detached, for
+# `knope prepare-release`.
 #
 # Usage: release-nightly.sh [--skip-soak] [--regenerate]
+# Needs GITHUB_REPOSITORY and gh with a token that reads pull requests.
 # SOAK_SECONDS and NOW (epoch seconds) are for tests.
 set -euo pipefail
 
@@ -41,7 +45,19 @@ for arg in "$@"; do
 done
 soak="${SOAK_SECONDS:-7200}"
 now="${NOW:-$(date +%s)}"
-main="$(git rev-parse 'HEAD^{commit}')"
+
+git fetch -q --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+status=0
+git ls-remote --exit-code -q origin refs/heads/release > /dev/null || status=$?
+case "$status" in
+  0) git fetch -q --no-tags origin '+refs/heads/release:refs/remotes/origin/release' ;;
+  2) git update-ref -d refs/remotes/origin/release ;;
+  *)
+    echo "::error::Could not read origin's release branch."
+    exit 1
+    ;;
+esac
+main="$(git rev-parse 'refs/remotes/origin/main^{commit}')"
 
 out() {
   echo "$1"
@@ -100,8 +116,22 @@ if ! git ls-tree --name-only "$picked" .changeset/ | grep -q '\.md$'; then
   exit 0
 fi
 
+# Whether an open release pull request has the release branch's head.
+pull_request_open() {
+  local head heads
+  head="$(git rev-parse 'refs/remotes/origin/release^{commit}')"
+  heads="$(gh pr list --repo "$GITHUB_REPOSITORY" --head release --base main --state open \
+    --json headRefOid --jq '.[].headRefOid')" || {
+    echo "::error::Could not ask GitHub for the release pull request."
+    exit 1
+  }
+  grep -qxF "$head" <<< "$heads"
+}
+
 base="$(git rev-parse -q --verify 'refs/remotes/origin/release^1^{commit}' || true)"
-if [[ "$regenerate" != true && -n "$base" ]]; then
+if [[ "$regenerate" != true && -n "$base" ]] && ! pull_request_open; then
+  echo "No open pull request has the release branch's head; rebuilding it."
+elif [[ "$regenerate" != true && -n "$base" ]]; then
   if [[ "$base" == "$picked" ]]; then
     echo "The release branch already sits on $picked_tag."
     out "update=false"
