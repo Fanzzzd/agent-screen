@@ -309,7 +309,7 @@ pub(crate) fn return_reopened_if(
             return confirmed_on_user_display(target) && still_ours();
         }
         // Never onto an Agent Display macOS made main, and never claimed.
-        let Some(screen) = cg::return_screen(None) else {
+        let agent_screen_model::stranding::Return::Centered(screen) = cg::return_to(None) else {
             return false;
         };
         let _returning = crate::mac::claims::returning();

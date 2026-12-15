@@ -7,6 +7,7 @@ use crate::mac::windows;
 use crate::model::{DisplayId, EndReason, GivenBack, WindowTarget};
 use crate::ui::peek;
 use crate::ui::viewer::Sheet;
+use agent_screen_model::stranding::Return;
 use gpui::{Context, Task};
 use std::time::Duration;
 
@@ -369,12 +370,11 @@ impl Shell {
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
         let main_name = main_screen_name();
         // The app's new windows go to the screen this window came from.
-        // The catch picks again when a window opens (`cg::return_screen`).
-        let screen = crate::mac::cg::return_screen(home.as_ref().map(|h| h.frame.mid()))
-            .map_or_else(
-                || crate::mac::cg::display_bounds(crate::mac::cg::main_display()),
-                |s| s.bounds,
-            );
+        // The catch picks again when a window opens (`cg::return_to`).
+        let screen = match crate::mac::cg::return_to(home.as_ref().map(|h| h.frame)) {
+            Return::Home { screen, .. } | Return::Centered(screen) => screen.bounds,
+            Return::Stay => crate::mac::cg::display_bounds(crate::mac::cg::main_display()),
+        };
         cx.spawn(async move |this, cx| {
             // After the agent's input already queued for the display.
             forwarder.forget_target(target).await;

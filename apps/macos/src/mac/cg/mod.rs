@@ -336,14 +336,11 @@ pub(crate) fn screens() -> Vec<agent_screen_model::stranding::Screen> {
         .collect()
 }
 
-/// The user display a window going back to the user goes to, the one at
-/// `prefer` first (`stranding::return_screen`). Every return asks here.
-/// None while no user display is clear, as with the lid closed and an
-/// Agent Display made main. Blocking.
-pub(crate) fn return_screen(
-    prefer: Option<(f64, f64)>,
-) -> Option<agent_screen_model::stranding::Screen> {
-    agent_screen_model::stranding::return_screen(prefer, main_display(), &screens())
+/// Where a window going back to the user goes, `home` itself first
+/// (`stranding::return_to`). Every return asks here and carries out the
+/// answer as given. Blocking.
+pub(crate) fn return_to(home: Option<Rect>) -> agent_screen_model::stranding::Return {
+    agent_screen_model::stranding::return_to(home, main_display(), &screens())
 }
 
 /// Whether one of the user's own displays is awake. While all of them

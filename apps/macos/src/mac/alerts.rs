@@ -35,9 +35,10 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
         return Vec::new();
     }
     // An Agent Display made main, as with the lid closed, is no home.
-    let Some(home) = cg::return_screen(None).map(|s| s.bounds) else {
+    let agent_screen_model::stranding::Return::Centered(home) = cg::return_to(None) else {
         return Vec::new();
     };
+    let home = home.bounds;
     let mut moved = Vec::new();
     for window in cg::on_screen_windows() {
         let mid = window.bounds.mid();

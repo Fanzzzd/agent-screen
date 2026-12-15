@@ -99,34 +99,44 @@ pub fn stranded(
         .collect()
 }
 
-/// The user display a window going back to the user goes to, for every
-/// return: a give-back, an evacuated stray, a caught window of the user's
-/// app, a reopened window, a macOS prompt. The first of: the user display
-/// at `prefer` (where the window came from), the `main` display, then the
-/// other user displays, whose point (`prefer`, else the display's middle)
-/// is on a user display and on no Agent Display or closet. None while
-/// there is none, as with the lid closed and an Agent Display made main:
-/// the window waits where it is. A window sent onto an Agent Display that
-/// way would be claimed there.
-pub fn return_screen(prefer: Option<(f64, f64)>, main: u32, screens: &[Screen]) -> Option<Screen> {
-    let user = |s: &&Screen| s.role == DisplayRole::User;
+/// Where a window going back to the user goes, for every return: a
+/// give-back, an evacuated stray, a caught window of the user's app, a
+/// reopened window, a macOS prompt. The caller carries it out as given.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Return {
+    /// Back to `frame` exactly: its middle is on `screen`, a user display,
+    /// and on no Agent Display or closet.
+    Home { frame: Rect, screen: Screen },
+    /// Centered on `screen`, a user display whose middle is on no Agent
+    /// Display or closet now.
+    Centered(Screen),
+    /// No user display is clear, as with the lid closed and an Agent
+    /// Display made main: the window waits where it is. A window sent onto
+    /// an Agent Display would be claimed there.
+    Stay,
+}
+
+/// The first of: `home` itself while its middle is clear, then centered
+/// on the user display `home` was on, the `main` display, or another user
+/// display, the first whose current middle is clear. A point counts as
+/// clear on a user display and on no Agent Display or closet.
+pub fn return_to(home: Option<Rect>, main: u32, screens: &[Screen]) -> Return {
+    let users = || screens.iter().filter(|s| s.role == DisplayRole::User);
     let clear = |s: &&Screen| users_only_at(s.bounds.mid(), screens);
-    let at = prefer.and_then(|point| {
-        screens
-            .iter()
-            .filter(user)
-            .find(|s| s.bounds.contains(point))
-            .filter(|_| users_only_at(point, screens))
-    });
-    at.or_else(|| {
-        screens
-            .iter()
-            .filter(user)
-            .filter(clear)
-            .find(|s| s.id == main)
-    })
-    .or_else(|| screens.iter().filter(user).find(clear))
-    .copied()
+    let came_from = home.and_then(|frame| users().find(|s| s.bounds.contains(frame.mid())));
+    if let (Some(frame), Some(screen)) = (home, came_from)
+        && users_only_at(frame.mid(), screens)
+    {
+        return Return::Home {
+            frame,
+            screen: *screen,
+        };
+    }
+    came_from
+        .filter(clear)
+        .or_else(|| users().filter(clear).find(|s| s.id == main))
+        .or_else(|| users().find(clear))
+        .map_or(Return::Stay, |screen| Return::Centered(*screen))
 }
 
 /// Whether `point` is on a display of the user's and on no Agent Display

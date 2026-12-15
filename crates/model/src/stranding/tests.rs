@@ -414,8 +414,28 @@ fn held_reads_records_and_the_transit_display_from_real_displays() {
     assert!(due.contains(&153_103));
 }
 
-fn returns_to(prefer: Option<(f64, f64)>, main: u32, screens: &[Screen]) -> Option<u32> {
-    return_screen(prefer, main, screens).map(|s| s.id)
+/// Where `return_to` sends a window, by display.
+#[derive(Debug, PartialEq)]
+enum To {
+    Home(u32),
+    Centered(u32),
+    Stay,
+}
+
+fn returns_to(home: Option<Rect>, main: u32, screens: &[Screen]) -> To {
+    match return_to(home, main, screens) {
+        Return::Home { frame, screen } => {
+            assert_eq!(Some(frame), home, "a Home return restores the frame");
+            To::Home(screen.id)
+        }
+        Return::Centered(screen) => To::Centered(screen.id),
+        Return::Stay => To::Stay,
+    }
+}
+
+/// A window frame whose middle is at `x`, `y`.
+fn window_at(x: f64, y: f64) -> Rect {
+    rect(x - 200.0, y - 150.0, 400.0, 300.0)
 }
 
 #[test]
@@ -425,20 +445,20 @@ fn a_give_back_skips_an_agent_display_that_became_main() {
     let spare = rect(5000.0, 0.0, 1280.0, 800.0);
     // The built-in is main.
     let both = [screen(1, built_in, User), screen(736, spare, Agent)];
-    assert_eq!(returns_to(None, 1, &both), Some(1));
+    assert_eq!(returns_to(None, 1, &both), To::Centered(1));
     // The lid closed: spare 736 is main and no user display is active.
     let spares = [screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent)];
-    assert_eq!(returns_to(None, 736, &spares), None);
-    assert_eq!(returns_to(None, 736, &[]), None);
+    assert_eq!(returns_to(None, 736, &spares), To::Stay);
+    assert_eq!(returns_to(None, 736, &[]), To::Stay);
     // An external monitor stayed: it takes the window.
     let with_external = [
         screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent),
         screen(2, external, User),
     ];
-    assert_eq!(returns_to(None, 736, &with_external), Some(2));
+    assert_eq!(returns_to(None, 736, &with_external), To::Centered(2));
     // A user display that is main wins over an earlier one in the list.
     let users = [screen(2, external, User), screen(1, built_in, User)];
-    assert_eq!(returns_to(None, 1, &users), Some(1));
+    assert_eq!(returns_to(None, 1, &users), To::Centered(1));
 }
 
 #[test]
@@ -454,40 +474,77 @@ fn an_agent_display_main_and_a_closet_on_the_first_user_display() {
         screen(2, second, User),
     ];
     // The first user display's middle is on the closet: the second takes it.
-    assert_eq!(returns_to(None, 736, &screens), Some(2));
+    assert_eq!(returns_to(None, 736, &screens), To::Centered(2));
     // None clear: the window stays.
     let none_clear = [main_spare, screen(1, first, User), closet];
-    assert_eq!(returns_to(None, 736, &none_clear), None);
+    assert_eq!(returns_to(None, 736, &none_clear), To::Stay);
 }
 
 #[test]
 fn a_return_goes_where_the_window_came_from_while_that_is_clear() {
     let built_in = rect(0.0, 0.0, 1512.0, 982.0);
     let external = rect(1512.0, 0.0, 1920.0, 1080.0);
-    let came_from = (2000.0, 500.0);
+    let came_from = Some(window_at(2000.0, 500.0));
     let users = [screen(1, built_in, User), screen(2, external, User)];
-    assert_eq!(returns_to(Some(came_from), 1, &users), Some(2));
+    assert_eq!(returns_to(came_from, 1, &users), To::Home(2));
     // A spare sits where the built-in was: its point is no user's place.
     let spare_at_origin = [
         screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent),
         screen(2, external, User),
     ];
     assert_eq!(
-        returns_to(Some((100.0, 100.0)), 736, &spare_at_origin),
-        Some(2)
+        returns_to(Some(window_at(100.0, 100.0)), 736, &spare_at_origin),
+        To::Centered(2)
     );
-    // The closet overlaps the point: the main display takes it.
+    // The closet covers the point and the external's middle: the main
+    // display takes it.
     let closet = [
         screen(1, built_in, User),
         screen(3, rect(1800.0, 300.0, 800.0, 600.0), Closet),
         screen(2, external, User),
     ];
-    assert_eq!(returns_to(Some(came_from), 1, &closet), Some(1));
+    assert_eq!(returns_to(came_from, 1, &closet), To::Centered(1));
     // The built-in is main but the closet covers its middle: the external.
     let covered = [
         screen(1, built_in, User),
         screen(3, rect(0.0, 0.0, 800.0, 600.0), Closet),
         screen(2, external, User),
     ];
-    assert_eq!(returns_to(Some((100.0, 100.0)), 1, &covered), Some(2));
+    assert_eq!(
+        returns_to(Some(window_at(100.0, 100.0)), 1, &covered),
+        To::Centered(2)
+    );
+}
+
+#[test]
+fn a_resized_display_is_centered_on_only_while_its_new_middle_is_clear() {
+    // A catch noted the built-in's bounds; it has since grown, and the
+    // closet covers its new middle but not the old one.
+    let noted = rect(0.0, 0.0, 1512.0, 982.0);
+    let grown = screen(1, rect(0.0, 0.0, 3024.0, 1964.0), User);
+    let closet = screen(3, rect(1300.0, 800.0, 500.0, 400.0), Closet);
+    let external = screen(2, rect(3024.0, 0.0, 1920.0, 1080.0), User);
+    let screens = [grown, closet, external];
+    // The old middle is clear: back to the noted place itself.
+    assert_eq!(returns_to(Some(noted), 1, &screens), To::Home(1));
+    // Centered, it goes to the external, never onto the closet.
+    assert_eq!(returns_to(None, 1, &screens), To::Centered(2));
+    assert_eq!(returns_to(None, 1, &[grown, closet]), To::Stay);
+    // The old middle covered too: the external, centered.
+    let wide_closet = screen(3, rect(700.0, 400.0, 1200.0, 800.0), Closet);
+    assert_eq!(
+        returns_to(Some(noted), 1, &[grown, wide_closet, external]),
+        To::Centered(2)
+    );
+}
+
+#[test]
+fn a_closet_on_the_home_point_but_not_the_displays_middle_centers() {
+    let built_in = screen(1, rect(0.0, 0.0, 1512.0, 982.0), User);
+    let closet = screen(3, rect(0.0, 0.0, 400.0, 300.0), Closet);
+    // The frame's middle is on the closet: never Home, centered instead.
+    assert_eq!(
+        returns_to(Some(window_at(100.0, 100.0)), 1, &[built_in, closet]),
+        To::Centered(1)
+    );
 }

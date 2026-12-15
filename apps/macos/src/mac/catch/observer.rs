@@ -567,15 +567,20 @@ fn follow_aerospace_unless(
 
 /// Send a window of the user's app that opened on an Agent Display back to
 /// where the user's screen is now: the noted `home` may be an Agent
-/// Display's place since a reconfiguration (`cg::return_screen`). A move to
+/// Display's place since a reconfiguration (`cg::return_to`). A move to
 /// the user never claims (`claims::returning`). With no display of the
 /// user's clear, the window stays. Blocking.
 fn return_users_window(window: &AXUIElement, home: Rect) {
-    let Some(area) = crate::mac::cg::return_screen(Some(home.mid())).map(|s| s.bounds) else {
-        tracing::info!(
-            "catch: a window of the user's app stays: no display of the user's is clear"
-        );
-        return;
+    use agent_screen_model::stranding::Return;
+    let area = match crate::mac::cg::return_to(Some(home)) {
+        Return::Home { frame, .. } => frame,
+        Return::Centered(screen) => screen.bounds,
+        Return::Stay => {
+            tracing::info!(
+                "catch: a window of the user's app stays: no display of the user's is clear"
+            );
+            return;
+        }
     };
     let _returning = crate::mac::claims::returning();
     let moved = ax::move_element_into(window, area).is_ok();
