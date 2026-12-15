@@ -54,3 +54,9 @@ When the agent resumes, the Resumed card drops from the menu bar icon, in the He
 ## What stays from ADR 0004
 
 Silence, a timeout or an agent's request still ends nothing. Without the user's answer or a Done Signal the agent checked, a Takeover goes on. No Autonomy Mode changes any of this (ADR 0025). An MCP server built before this ADR doesn't ask for Done Signals, so its agent waits for the hand-back, which the card now asks for. An app built before it reads `resume` as a Control Request with that reason.
+
+## Amended 2026-12-15: input is admitted in order (#580)
+
+The Viewer queues each input it forwards, on the main thread, with the time the user made it (the event's own timestamp) and the display's Takeover epoch, which every start and end bumps. Core admits the queue in order through one entry, `Displays::user_input`. The agent's resume admits what waits first, so a press already sent to the display refuses the resume through the guard. Input forwarded under a Takeover that has ended since counts for no later one and starts none. Keep records its time: input made before it and admitted after it counts for the guard and ends nothing. One `Takeover { on, epoch }` value reaches the Input Queue, the display's Forwarder and the Viewer.
+
+Unchanged: the Viewer tracks one held button, and the Viewer leaving or coming back reaches the watch directly. Input admitted while the Viewer is away counts for the guard only.

@@ -57,6 +57,7 @@ proptest! {
         let mut max_signal_id = 0u64;
         let mut retired_ids = BTreeSet::<u64>::new();
         let mut active_id: Option<u64> = None;
+        let mut heard_id: Option<u64> = None;
 
         for op in ops {
             match op {
@@ -87,7 +88,7 @@ proptest! {
                     held = false;
                 }
                 WatchOp::Keep => {
-                    watch.keep();
+                    watch.keep(now);
                     kept = true;
                 }
                 WatchOp::ViewerLeft(how) => {
@@ -117,6 +118,7 @@ proptest! {
                     if let Some(cur) = watch.to_hear(now) {
                         let heard = watch.hear(cur.id, now);
                         prop_assert_eq!(heard, Some(cur));
+                        heard_id = Some(cur.id);
                         // Hearing the same signal twice must return None.
                         prop_assert_eq!(watch.to_hear(now), None);
                     }
@@ -127,6 +129,7 @@ proptest! {
                     away = false;
                     held = false;
                     last_input = None;
+                    heard_id = None;
                 }
             }
 
@@ -161,7 +164,7 @@ proptest! {
             if held || within_guard {
                 prop_assert!(watch.to_hear(now).is_none());
                 prop_assert!(watch.may_resume(probe_id, now).is_err());
-                if let Some(c) = cur {
+                if let Some(c) = cur.filter(|c| heard_id == Some(c.id)) {
                     prop_assert!(matches!(
                         watch.may_resume(c.id, now),
                         Err(Refused::RecentInput(_) | Refused::Kept)
@@ -180,13 +183,14 @@ proptest! {
             }
 
             // Whenever a signal stands and neither Keep, held press, nor RESUME_GUARD blocks it,
-            // resuming with the current signal ID must succeed.
+            // resuming with the current signal ID succeeds once a wait heard it.
             if let Some(c) = cur
                 && !kept
                 && !held
                 && !within_guard
             {
-                prop_assert_eq!(watch.may_resume(c.id, now), Ok(c.signal));
+                let expected = if heard_id == Some(c.id) { Ok(c.signal) } else { Err(Refused::Stale) };
+                prop_assert_eq!(watch.may_resume(c.id, now), expected);
             }
         }
     }

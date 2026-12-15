@@ -7,7 +7,6 @@ use super::{
 };
 use super::{Down, Held, Script, State, Through, given_up, note_route, window_at};
 use crate::mac::input::Forwarder;
-use crate::mac::native::Native;
 use crate::mac::{cg, native};
 use agent_screen_model::viewer_keys;
 use agent_screen_model::viewer_keys::{Call, Outcome, Press, Secrecy, Source};
@@ -443,13 +442,13 @@ fn send_text(text: &str) {
         return;
     }
     let shown = STATE.with(|s| match s.try_borrow() {
-        Ok(s) if !s.blocked => Ok(s.display.clone()),
+        Ok(s) if !s.blocked => Ok(s.display.clone().map(|d| (d, s.pressed.is_some()))),
         Ok(_) => Ok(None),
         Err(_) => Err(()),
     });
     match shown {
-        Ok(Some((display, forwarder))) => {
-            native::send(Native::ScreenTouched { display });
+        Ok(Some(((display, forwarder), held))) => {
+            super::send_input(&forwarder, display, true, held);
             crate::mac::catch::agent_acted(display);
             forwarder.text(text.to_string(), cg::display_bounds(display));
             // Looks run, as the app may move its focus on the text, as a

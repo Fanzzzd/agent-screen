@@ -1,6 +1,7 @@
 use super::*;
 use crate::access::Authority;
 use crate::model::{Displays, EndReason, Owner};
+use crate::takeover_end::Takeover;
 
 fn displays() -> Displays<()> {
     let mut d = Displays::default();
@@ -56,7 +57,7 @@ fn continue_answers_help_without_a_takeover() {
     help(&mut d);
     let mut rx = wait(&mut d);
     assert_eq!(
-        d.answer(7, Kind::Help, None, Answer::Continue),
+        d.answer(7, Kind::Help, None, Answer::Continue, crate::test_instant()),
         Ok(Vec::new())
     );
     assert_eq!(
@@ -75,8 +76,14 @@ fn a_reply_reaches_the_agent_as_typed() {
     let mut rx = wait(&mut d);
     // Spaces and line breaks too.
     let words = "  The code is 482 913,\nthen pick an aisle seat.  ";
-    d.answer(7, Kind::Help, None, Answer::Reply(words.into()))
-        .unwrap();
+    d.answer(
+        7,
+        Kind::Help,
+        None,
+        Answer::Reply(words.into()),
+        crate::test_instant(),
+    )
+    .unwrap();
     let woken = heard(&mut rx);
     assert_eq!(woken.resolution, Resolution::Instructions(words.into()));
     let reply = woken.to_json(false);
@@ -92,12 +99,18 @@ fn an_empty_or_long_reply_changes_nothing() {
     help(&mut d);
     for text in [" \n ".to_string(), "字".repeat(REPLY_CHARS + 1)] {
         assert_eq!(
-            d.answer(7, Kind::Help, None, Answer::Reply(text)),
+            d.answer(
+                7,
+                Kind::Help,
+                None,
+                Answer::Reply(text),
+                crate::test_instant()
+            ),
             Err(Unanswered::Unfit)
         );
     }
     assert_eq!(
-        d.answer(7, Kind::Help, None, Answer::Keep),
+        d.answer(7, Kind::Help, None, Answer::Keep, crate::test_instant()),
         Err(Unanswered::Unfit)
     );
     assert!(d.get(7).unwrap().requests.help().is_some());
@@ -148,12 +161,12 @@ fn during_a_takeover_only_the_hand_back_answers_help() {
         d.begin_takeover(7),
         [Effect::Takeover {
             display: 7,
-            on: true
+            takeover: Takeover { on: true, epoch: 1 }
         }]
     );
     let mut rx = wait(&mut d);
     assert_eq!(
-        d.answer(7, Kind::Help, None, Answer::Continue),
+        d.answer(7, Kind::Help, None, Answer::Continue, crate::test_instant()),
         Err(Unanswered::InTakeover)
     );
     let ticket = d
@@ -165,7 +178,10 @@ fn during_a_takeover_only_the_hand_back_answers_help() {
         d.end_takeover(7),
         [Effect::Takeover {
             display: 7,
-            on: false
+            takeover: Takeover {
+                on: false,
+                epoch: 2
+            }
         }]
     );
     assert_eq!(
@@ -229,6 +245,7 @@ fn an_answer_nobody_waited_for_comes_with_the_next_wait() {
         Kind::Help,
         None,
         Answer::Reply("Use the work account".into()),
+        crate::test_instant(),
     )
     .unwrap();
     assert_eq!(
@@ -252,6 +269,7 @@ fn asking_again_hears_the_answer_nobody_heard() {
         Kind::Help,
         None,
         Answer::Reply("Use the work account".into()),
+        crate::test_instant(),
     )
     .unwrap();
     // The agent asks again instead of waiting: it hears the reply, and
@@ -268,7 +286,8 @@ fn asking_again_hears_the_answer_nobody_heard() {
     help(&mut d);
 
     // An asker that only understands a Takeover never hears it.
-    d.answer(7, Kind::Help, None, Answer::Continue).unwrap();
+    d.answer(7, Kind::Help, None, Answer::Continue, crate::test_instant())
+        .unwrap();
     let asked = d.request_help(7, "Sign in".into(), Vec::new(), false);
     assert!(matches!(asked, Some(HelpAsked::Opened(_))));
     let _rx = wait(&mut d);
@@ -279,7 +298,8 @@ fn a_takeover_wins_over_an_answer_nobody_heard() {
     let mut d = displays();
     help(&mut d);
     drop(wait(&mut d));
-    d.answer(7, Kind::Help, None, Answer::Continue).unwrap();
+    d.answer(7, Kind::Help, None, Answer::Continue, crate::test_instant())
+        .unwrap();
     // The user takes over before the agent waits again: the agent must
     // not hear it has control.
     d.begin_takeover(7);
@@ -318,7 +338,8 @@ fn a_takeover_keeps_the_words_or_window_of_an_answer_nobody_heard() {
                 assert!(d.commit_hand_over(7, &ticket, Some(window(9))));
             }
             answer => {
-                d.answer(7, Kind::Help, None, answer).unwrap();
+                d.answer(7, Kind::Help, None, answer, crate::test_instant())
+                    .unwrap();
             }
         }
         d.begin_takeover(7);
@@ -346,12 +367,24 @@ fn an_answer_to_a_replaced_request_changes_nothing() {
     let second = help(&mut d);
     let mut rx = wait(&mut d);
     assert_eq!(
-        d.answer(7, Kind::Help, Some(first), Answer::Reply("482913".into())),
+        d.answer(
+            7,
+            Kind::Help,
+            Some(first),
+            Answer::Reply("482913".into()),
+            crate::test_instant()
+        ),
         Err(Unanswered::NotOpen)
     );
     assert!(rx.try_recv().unwrap().is_none());
     assert_eq!(
-        d.answer(7, Kind::Help, Some(second), Answer::Continue),
+        d.answer(
+            7,
+            Kind::Help,
+            Some(second),
+            Answer::Continue,
+            crate::test_instant()
+        ),
         Ok(Vec::new())
     );
     assert_eq!(heard(&mut rx).resolution, Resolution::Continue);
@@ -366,7 +399,7 @@ fn an_old_asker_is_offered_only_a_takeover() {
     assert!(requests.is_open(Kind::Help) && !requests.help_answers());
     for answer in [Answer::Continue, Answer::Reply("482913".into())] {
         assert_eq!(
-            d.answer(7, Kind::Help, None, answer),
+            d.answer(7, Kind::Help, None, answer, crate::test_instant()),
             Err(Unanswered::Unfit)
         );
     }
@@ -384,7 +417,8 @@ fn an_old_asker_is_offered_only_a_takeover() {
 fn an_answer_the_agent_relayed_is_not_heard_twice() {
     let mut d = displays();
     help(&mut d);
-    d.answer(7, Kind::Help, None, Answer::Continue).unwrap();
+    d.answer(7, Kind::Help, None, Answer::Continue, crate::test_instant())
+        .unwrap();
     d.forget_unheard(7);
     assert_eq!(now(&mut d), Woken::of(None, Resolution::HandedBack));
 }
@@ -429,7 +463,7 @@ fn control_requests_continue_and_keep() {
     );
     let mut rx = wait(&mut d);
     assert_eq!(
-        d.answer(7, Kind::Control, None, Answer::Keep),
+        d.answer(7, Kind::Control, None, Answer::Keep, crate::test_instant()),
         Ok(Vec::new())
     );
     assert_eq!(
@@ -443,12 +477,23 @@ fn control_requests_continue_and_keep() {
 
     d.request_control(7, "Done now?".into());
     let mut rx = wait(&mut d);
-    let effects = d.answer(7, Kind::Control, None, Answer::Continue).unwrap();
+    let effects = d
+        .answer(
+            7,
+            Kind::Control,
+            None,
+            Answer::Continue,
+            crate::test_instant(),
+        )
+        .unwrap();
     assert_eq!(
         effects,
         [Effect::Takeover {
             display: 7,
-            on: false
+            takeover: Takeover {
+                on: false,
+                epoch: 2
+            }
         }]
     );
     assert_eq!(
@@ -456,7 +501,7 @@ fn control_requests_continue_and_keep() {
         Woken::of(Some(Kind::Control), Resolution::HandedBack)
     );
     assert_eq!(
-        d.answer(7, Kind::Control, None, Answer::Keep),
+        d.answer(7, Kind::Control, None, Answer::Keep, crate::test_instant()),
         Err(Unanswered::NotOpen)
     );
 }
@@ -477,14 +522,14 @@ fn a_window_request_hears_the_users_answer() {
     let mut d = displays();
     let (_, mut no) = d.request_window(7, window(9), None).unwrap();
     assert_eq!(
-        d.answer(7, Kind::Window, None, Answer::Keep),
+        d.answer(7, Kind::Window, None, Answer::Keep, crate::test_instant()),
         Ok(Vec::new())
     );
     assert_eq!(no.try_recv(), Ok(Some(Resolution::Declined)));
 
     let (_, mut yes) = d.request_window(7, window(9), None).unwrap();
     assert_eq!(
-        d.answer(7, Kind::Window, None, Answer::Give),
+        d.answer(7, Kind::Window, None, Answer::Give, crate::test_instant()),
         Ok(vec![Effect::HandOver {
             display: 7,
             target: window(9).target
@@ -492,7 +537,7 @@ fn a_window_request_hears_the_users_answer() {
     );
     assert_eq!(yes.try_recv(), Ok(Some(Resolution::HandedOver(window(9)))));
     assert_eq!(
-        d.answer(7, Kind::Window, None, Answer::Give),
+        d.answer(7, Kind::Window, None, Answer::Give, crate::test_instant()),
         Err(Unanswered::NotOpen)
     );
 }
@@ -539,7 +584,8 @@ fn what_shows_comes_from_one_rule() {
     assert_eq!(d.get(7).unwrap().asking().unwrap().kind(), Kind::Help);
     let _asked = d.request_window(7, window(9), None).unwrap();
     assert_eq!(d.get(7).unwrap().asking().unwrap().kind(), Kind::Window);
-    d.answer(7, Kind::Window, None, Answer::Keep).unwrap();
+    d.answer(7, Kind::Window, None, Answer::Keep, crate::test_instant())
+        .unwrap();
     // In a Takeover the card leaves the Help Request to the hand-back,
     // but the icon and the notification still show it, and a Control
     // Request shows on the card.

@@ -10,7 +10,6 @@ use super::{Down, PressedButton, State};
 use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::mac::input::Button;
-use std::time::Instant;
 
 mod click_diagnostics_tests {
     use super::*;
@@ -215,7 +214,7 @@ mod held_release_tests {
             display: Some((10, 100)),
             pressed: Some(PressedButton::LEFT),
             last_remote: Some((12.0, 34.0)),
-            reported: Some((10, true, Instant::now())),
+            reported: Some((10, true)),
             ..Default::default()
         };
 
@@ -227,17 +226,20 @@ mod held_release_tests {
             (up.display, up.forwarder, up.button, up.at),
             (10, 100, Button::Left, (12.0, 34.0))
         );
-        assert_eq!(plan.notify, Some((10, false)));
+        assert_eq!(plan.notify.map(|(_, d, held)| (d, held)), Some((10, false)));
         assert!(plan.key_ups.is_empty());
         assert_eq!(s.display, Some((10, 101)));
         assert!(s.pressed.is_none());
 
         // Even without a tracked `pressed` button, a cached `reported = true`
         // clears on same-display reshow so Takeover watch never stays held.
-        s.reported = Some((10, true, Instant::now()));
+        s.reported = Some((10, true));
         let plan2 = apply_show_plan(&mut s, Some((10, 102)), &[]);
         assert!(!plan2.had_mouse);
-        assert_eq!(plan2.notify, Some((10, false)));
+        assert_eq!(
+            plan2.notify.map(|(_, d, held)| (d, held)),
+            Some((10, false))
+        );
     }
 
     #[test]
@@ -259,7 +261,7 @@ mod held_release_tests {
             (10, 100, Button::Middle, (300.0, 400.0))
         );
         assert_eq!(plan.key_ups, vec![(10, 100, 0, 0)]);
-        assert_eq!(plan.notify, Some((10, false)));
+        assert_eq!(plan.notify.map(|(_, d, held)| (d, held)), Some((10, false)));
 
         // Repeated blocked paints and unblocking emit no duplicate releases.
         let (newly_blocked2, plan2) =
@@ -279,7 +281,7 @@ mod held_release_tests {
             display: Some((20, 200)),
             pressed: Some(PressedButton::LEFT),
             last_remote: Some((80.0, 90.0)),
-            reported: Some((20, true, Instant::now())),
+            reported: Some((20, true)),
             ..Default::default()
         };
         s.downs.insert(36, Down::Raw);
@@ -300,7 +302,7 @@ mod held_release_tests {
             (20, 200, Button::Left, (80.0, 90.0))
         );
         assert_eq!(plan.key_ups, vec![(20, 200, 36, 0)]);
-        assert_eq!(plan.notify, Some((20, false)));
+        assert_eq!(plan.notify.map(|(_, d, held)| (d, held)), Some((20, false)));
         assert!(s.pressed.is_none());
     }
 
@@ -344,7 +346,7 @@ mod held_release_tests {
             display: Some((10, 100)),
             pressed: Some(PressedButton::other(2)),
             last_remote: Some((50.0, 60.0)),
-            reported: Some((10, true, Instant::now())),
+            reported: Some((10, true)),
             ..Default::default()
         };
 
@@ -365,7 +367,10 @@ mod held_release_tests {
         let mut plan_mid = ReleasePlan::default();
         plan_release_mouse_matching(&mut s, true, Some(PressedButton::other(2)), &mut plan_mid);
         assert!(plan_mid.had_mouse);
-        assert_eq!(plan_mid.notify, Some((10, false)));
+        assert_eq!(
+            plan_mid.notify.map(|(_, d, held)| (d, held)),
+            Some((10, false))
+        );
         assert_eq!(
             plan_mid.clear_menu,
             Some(MenuClear::Only(PressedButton::other(2)))

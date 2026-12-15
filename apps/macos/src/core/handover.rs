@@ -496,7 +496,9 @@ impl Core {
         } else {
             None
         };
-        let effects = self.displays.answer(id, kind, request, answer)?;
+        let effects = self
+            .displays
+            .answer(id, kind, request, answer, std::time::Instant::now())?;
         if let Some(wid) = kept_window {
             // Mark Keep synchronously with acceptance so a concurrent Auto/YOLO
             // check or replacement cannot act before `ask_window` resumes (#414).
@@ -515,9 +517,10 @@ impl Core {
     pub(super) fn apply(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
         for effect in effects {
             match effect {
-                Effect::Takeover { display, on } => {
+                Effect::Takeover { display, takeover } => {
+                    let on = takeover.on;
                     self.input_queue.takeover(display, on);
-                    self.stop_agent_input(display, on);
+                    self.stop_agent_input(display, takeover);
                     // A window that left the display meanwhile for no
                     // display at all goes back (#319). The Shell moves
                     // windows; it may be the caller, so after this update.

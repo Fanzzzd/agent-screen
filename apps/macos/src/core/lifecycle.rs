@@ -40,9 +40,14 @@ impl Core {
     /// One input queue per display, so each display remembers its own
     /// focused window. The Viewer and the Agent Session of a display share it.
     pub(crate) fn forwarder(&mut self, id: DisplayId) -> Forwarder {
+        let takeover = self.displays.takeover(id);
         self.forwarders
             .entry(id)
-            .or_insert_with(|| Forwarder::for_display(id))
+            .or_insert_with(|| {
+                let forwarder = Forwarder::for_display(id);
+                forwarder.takeover(takeover);
+                forwarder
+            })
             .clone()
     }
 
@@ -383,7 +388,12 @@ impl Core {
 
     /// The user took the display over, or handed it back: an agent's
     /// typing or drag in flight stops while they're in control.
-    pub(crate) fn stop_agent_input(&self, id: DisplayId, stop: bool) {
+    pub(crate) fn stop_agent_input(
+        &self,
+        id: DisplayId,
+        takeover: agent_screen_model::takeover_end::Takeover,
+    ) {
+        let stop = takeover.on;
         // Before anything renders or a card takes the keyboard: the
         // Viewer's composition ends with the Takeover.
         crate::mac::viewer_input::takeover_changed(id, stop);
@@ -392,7 +402,7 @@ impl Core {
             serde_json::json!({ "action": if stop { "takeoverStart" } else { "takeoverEnd" } }),
         );
         if let Some(forwarder) = self.forwarders.get(&id) {
-            forwarder.stop_agent(stop);
+            forwarder.takeover(takeover);
         }
         if stop {
             super::hooks::release_hold(id);

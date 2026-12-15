@@ -25,6 +25,9 @@ pub(crate) struct Forwarder {
     /// Set while the user has taken the display over: an agent's typing or
     /// drag still running stops at its next step.
     pub(super) stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The display's Takeover epoch, which the Viewer stamps on the
+    /// user's input it forwards here.
+    takeover_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// What has the keyboard in the target, for the Viewer's input
     /// method, looked up on a thread of its own.
     pub(super) probe: std::sync::Arc<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>,
@@ -93,6 +96,7 @@ impl Forwarder {
         Self {
             jobs,
             stopped,
+            takeover_epoch: std::sync::Arc::default(),
             probe,
             busy,
         }
@@ -120,6 +124,19 @@ impl Forwarder {
     /// Whether the user is in control and the agent's input stops.
     pub(crate) fn agent_stopped(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The display's Takeover started or ended: the agent's input stops
+    /// or goes on, and the user's input after it is stamped with it.
+    pub(crate) fn takeover(&self, takeover: agent_screen_model::takeover_end::Takeover) {
+        self.takeover_epoch
+            .store(takeover.epoch, std::sync::atomic::Ordering::Relaxed);
+        self.stop_agent(takeover.on);
+    }
+
+    pub(crate) fn takeover_epoch(&self) -> u64 {
+        self.takeover_epoch
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stop the agent's long input at its next step, while the user is in

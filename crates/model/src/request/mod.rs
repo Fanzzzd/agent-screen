@@ -234,7 +234,10 @@ impl Woken {
 pub enum Effect {
     /// The user took the display over, or handed it back: the agent's
     /// input stops or resumes, and the Input Queue hears it.
-    Takeover { display: DisplayId, on: bool },
+    Takeover {
+        display: DisplayId,
+        takeover: crate::takeover_end::Takeover,
+    },
     /// The user's Hand Over: move the window onto the display as a
     /// Handover.
     HandOver {
