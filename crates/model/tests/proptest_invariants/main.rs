@@ -7,6 +7,7 @@
 //! - ADR 0007 New Window ownership & multi-launch marks (`new_window`)
 //! - ADR 0017 Held Window transfer rollback & word-boundary matching (`held`)
 
+mod algorithms;
 mod takeover_and_queue;
 mod windows_and_turns;
 

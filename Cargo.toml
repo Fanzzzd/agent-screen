@@ -22,6 +22,7 @@ bitflags = "2"
 clap = { version = "4", features = ["derive"] }
 core-foundation = "0.10"
 dirs = "6"
+divan = { version = "0.1", default-features = false, features = ["help"] }
 fs-err = "3"
 futures = "0.3"
 hex = "0.4"
@@ -30,6 +31,7 @@ libc = "0.2"
 log = "0.4"
 parking_lot = "0.12"
 plist = "1"
+pretty_assertions = "1"
 regex = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustc-hash = "2"

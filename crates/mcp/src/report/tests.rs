@@ -148,7 +148,7 @@ async fn run_form(
     let args = json!({
         "title": "left_click on Salaries 2026 - Numbers does nothing",
         "steps": ["Sam asked me to fill in the sheet on Someones-Mac.local"],
-        "calls": [{ "tool": "computer", "arguments": { "display_id": 7, "action": "type", "text": "4321" } }],
+        "calls": [{ "tool": "computer", "arguments": { "action": "type", "display_id": 7, "text": "4321" } }],
         "expected": "the cell is selected",
         "actual": "nothing in acme-payroll changed during Payroll run",
         "tool": "computer",
@@ -455,4 +455,37 @@ async fn a_cancelled_call_stops_waiting_for_github() {
     assert!(error.message.contains("cancelled"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(filed(&requests).is_none());
+}
+
+#[tokio::test]
+async fn redacted_report_json_matches_snapshot() {
+    let (result, seen, _requests) = run_mocked(
+        true,
+        false,
+        json!({ "displays": 1, "os": "macOS 26.1" }),
+        vec![],
+    )
+    .await;
+    pretty_assertions::assert_eq!(result["status"], "waiting_for_user");
+    assert!(seen.lock().is_empty());
+    let report = &result["report"];
+    insta::with_settings!({ sort_maps => true }, {
+        insta::assert_json_snapshot!(report, @r###"
+        {
+          "fields": {
+            "actual": "nothing in [private] changed during [private]\n\nError from `computer`:\n\n```text\nfailed: window 12 did not respond\n```",
+            "agent": "codex-mcp-client 0.50.0",
+            "diagnostics": "Agent Screen 0.1.41 (e3ac2970127c)\n\n{\n  \"displays\": 1,\n  \"os\": \"macOS 26.1\"\n}",
+            "expected": "the cell is selected",
+            "logs": "2026-11-20 10:00:00.000 placed display=7 [window title] from [path]",
+            "macos": "26.1",
+            "more": "Filed by the agent with report_issue. Reproducible: unknown. AeroSpace: no.\nReport fingerprint: agentscreen-23d11a4d4d3e",
+            "steps": "1. [private] asked me to fill in the sheet on [host]\n2. `computer` {\"action\":\"type\",\"display_id\":7,\"text\":\"[removed]\"}"
+          },
+          "fingerprint": "agentscreen-23d11a4d4d3e",
+          "title": "left_click on [window title] does nothing",
+          "version": "0.1.41"
+        }
+        "###);
+    });
 }

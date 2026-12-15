@@ -39,6 +39,7 @@ yaml-rust2 = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 insta.workspace = true
+pretty_assertions.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
