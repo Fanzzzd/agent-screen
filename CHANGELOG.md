@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.55 (2026-12-15)
+
+### Fixes
+
+- When Agent Screen parked mixed-height Agent Displays across multiple rows and a narrower display wrapped above a shorter neighbor beside a taller one, the planned layout left an air gap under the wrapped display, causing macOS to treat it as floating and move displays on its own. Agent Screen now settles wrapped displays flush onto the display below them so every planned layout stays connected.
+- In nightly builds after 0.1.54, the Hand Over card for a window an agent asked for and the Help Card showed nothing: their windows opened empty under the menu bar, so the request timed out and you couldn't hand over a window or answer a Help Request. The cards draw again, and the other floating cards and panels sit where they did in 0.1.54, with their softer shadow.
+- `AgentScreen` CLI now uses `clap` for standardized `--version` output on the root command, `--help` on the root command and subcommands (`mcp`, `colorsync`, `permissions`, `state`, `diagnostics`), and structured argument error messages when flags or subcommands are misused.
+- Settings, Updates: the Nightly channel's description said "Daily builds from main before the next release." Nightly builds now come a few hours after each change to main, and every release is promoted from one, so it says "Builds of main a few hours after each change. Releases come from these."
+- The shadows around Peek, the Viewer, the Help Card and the other floating cards, the Give menu and the Input Bar stopped at a hard rectangular line a little way out from the card, most visibly on the left and right, because the card's window ended before the shadow had faded. Now each shadow fades out completely: the windows leave the shadow its whole width, and clicks in that clear margin still go to what is behind it. The shadows also match macOS more closely, a tight contact shadow under a soft wide one.
+- When an agent session passed `set_disposition` with a `turn` and a `window_id` from one of its displays that didn't have the window, the call answered `{"turn":"done"}` and nothing changed: the window stayed with the session's other display, and the session it was taken from kept waiting for it. Now the call fails and names the display that has the window, so the agent repeats it with that `display_id`.
+
 ## 0.1.54 (2026-12-14)
 
 ### Fixes
