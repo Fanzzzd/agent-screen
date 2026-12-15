@@ -286,6 +286,10 @@ unsafe extern "C-unwind" fn private_press_seen(
     let hold = KeyHold::new();
     dispatch2::DispatchQueue::main().exec_async(move || {
         private_taken(taken);
+        // A menu or modal can consume the down without starting a press.
+        if is_release(taken.kind) {
+            GESTURE.lock().take_early_up(taken.admission.token);
+        }
         drop(hold);
     });
     std::ptr::null_mut()

@@ -107,12 +107,16 @@ impl GrabProgress {
 struct Press {
     admission: Admission,
     last: Post,
+    release_captured: bool,
 }
 
 impl Press {
     /// A replacement down may already have overwritten the tap receipt
     /// while the main thread still holds the preceding press.
     fn interrupted_by(&self, batch: &[Option<Token>; 3]) -> bool {
+        if self.release_captured {
+            return false;
+        }
         let token = self.last.token;
         usize::try_from(self.last.button)
             .ok()
@@ -136,6 +140,8 @@ pub struct ViewerGesture {
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
     captured: [Option<Admission>; 3],
+    // The tap can see the up before main even admits its down.
+    early_ups: Vec<Token>,
     // Receipts whose up was lost, until the main queue reaches recovery.
     interrupted: VecDeque<[Option<Token>; 3]>,
     press: Option<Press>,
@@ -164,6 +170,7 @@ impl ViewerGesture {
     pub fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.captured.fill(None);
+        self.early_ups.clear();
         self.interrupted.clear();
         self.menu.lost_release(None);
         for job in &mut self.jobs {
@@ -234,7 +241,27 @@ impl ViewerGesture {
 
     pub fn follow(&mut self, button: i64, up: bool) -> Option<Admission> {
         let slot = self.captured.get_mut(usize::try_from(button).ok()?)?;
-        if up { slot.take() } else { *slot }
+        if !up {
+            return *slot;
+        }
+        let receipt = slot.take()?;
+        if let Some(press) = &mut self.press
+            && press.last.token == receipt.token
+        {
+            press.release_captured = true;
+        } else if receipt.token.serial > self.last_down {
+            self.early_ups.push(receipt.token);
+        }
+        Some(receipt)
+    }
+
+    /// Main consumed the receipt, including downs swallowed by a menu.
+    pub fn take_early_up(&mut self, token: Token) -> bool {
+        let Some(i) = self.early_ups.iter().position(|&t| t == token) else {
+            return false;
+        };
+        self.early_ups.swap_remove(i);
+        true
     }
 
     pub fn current(&self, token: Token) -> bool {
@@ -263,14 +290,21 @@ impl ViewerGesture {
             phase: Phase::Down,
             moved: false,
         };
-        self.press = Some(Press {
+        let press = Press {
             admission: receipt,
             last: post,
-        });
+            release_captured: self.take_early_up(receipt.token),
+        };
+        // Recovery may already be queued behind this down on main.
+        let cancelled = self
+            .interrupted
+            .iter()
+            .any(|batch| press.interrupted_by(batch));
+        self.press = Some(press);
         self.jobs.push(Delivery {
             token: post.token,
             started: false,
-            cancelled: false,
+            cancelled,
         });
         Some(post)
     }
@@ -309,7 +343,7 @@ impl ViewerGesture {
     pub fn cancel(&mut self, cause: Cancel) -> Option<Post> {
         match cause {
             Cancel::Replaced { button, next } => {
-                // A second physical down proves the matching up went missing.
+                // An earlier up may already be queued behind its down.
                 // A duplicate or a deferred cleanup cannot end its successor.
                 if !self.current(next)
                     || next.serial <= self.last_down
@@ -339,8 +373,11 @@ impl ViewerGesture {
             }
             Cancel::Modal | Cancel::Reset => self.menu.lost_release(None),
         }
-        let mut up = self.press.take()?.last;
-        if let Some(job) = self.jobs.iter_mut().find(|j| j.token == up.token) {
+        let press = self.press.take()?;
+        let mut up = press.last;
+        if !press.release_captured
+            && let Some(job) = self.jobs.iter_mut().find(|j| j.token == up.token)
+        {
             job.cancelled = true;
         }
         up.phase = Phase::Up;
@@ -369,6 +406,9 @@ impl ViewerGesture {
         }
     }
 }
+#[cfg(test)]
+mod tap_loss;
+
 #[cfg(test)]
 mod tests {
     use super::*;
