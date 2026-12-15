@@ -78,7 +78,7 @@ pub(super) fn deliver_if(
         _ => What::Pointer,
     };
     if !crate::mac::app_turn::take_while(pid, what, &allowed) {
-        log::debug!("input: no turn for pid {pid}, event dropped");
+        tracing::debug!("input: no turn for pid {pid}, event dropped");
         return false;
     }
     post_now_if(event, pid, authenticate, allowed)

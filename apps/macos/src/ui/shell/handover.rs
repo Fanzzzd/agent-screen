@@ -125,7 +125,7 @@ impl Shell {
                     shell.remind_in_peek(ids[0], app.clone(), frames, cx)
                 })
                 .unwrap_or(false);
-            log::info!("{app} came to the front with its windows only on displays {ids:?}; telling the user");
+            tracing::info!("{app} came to the front with its windows only on displays {ids:?}; telling the user");
             if shown {
                 return ids;
             }
@@ -380,7 +380,7 @@ impl Shell {
                     Ok(_) => {}
                     Err(_) if landed => shell.flash(cx),
                     Err(error) => {
-                        log::warn!("handover of window {} failed: {error}", target.window_id);
+                        tracing::warn!("handover of window {} failed: {error}", target.window_id);
                         beep();
                     }
                 }

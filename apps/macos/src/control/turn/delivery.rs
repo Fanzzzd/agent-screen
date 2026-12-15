@@ -107,7 +107,7 @@ pub(in crate::control) async fn take_turn(
             WAIT_SEQ.with(|m| m.borrow_mut().insert((w, id, lt, wait_token), seq));
         }
     }
-    log::info!(
+    tracing::info!(
         "display {id}: in line for window {w} ({app}), which display {} has",
         held.display
     );
@@ -516,14 +516,14 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
             if let Err(e) = &moved
                 && e.code == NOT_DUE
             {
-                log::info!(
+                tracing::info!(
                     "turn: window {window} stays on display {from}: {}",
                     e.message
                 );
                 continue;
             }
             if let Err(ControlError { code, message, .. }) = moved {
-                log::warn!(
+                tracing::warn!(
                     "turn: window {window} could not move from display {from} to display {to}: {message}"
                 );
                 let failed = if code == PROTECTED {
@@ -576,7 +576,7 @@ fn publish_failure(c: &mut Core, key: (u32, DisplayId, u64, u64), failed: Failed
         let _ = c.displays.turns.leave_call_token(window, to, tok, now);
         FAILED.with(|f| f.borrow_mut().insert(key, failed));
     } else {
-        log::info!(
+        tracing::info!(
             "turn: display {to} has no call of its own waiting for window {window}; the failure stays in the log"
         );
     }

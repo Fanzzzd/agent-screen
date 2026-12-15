@@ -140,7 +140,7 @@ pub(super) async fn reset_permissions(
                     .await;
                 match crate::mac::permissions::spawn_reset_and_clear(&script) {
                     Ok(()) => cx.update(|cx| cx.quit()),
-                    Err(error) => log::warn!("reset permissions: {error}"),
+                    Err(error) => tracing::warn!("reset permissions: {error}"),
                 }
             })
             .detach();
@@ -230,7 +230,7 @@ pub(super) fn answer_help(
             .map_err(|why| ControlError::failed(why.message()))?;
         // The agent relayed it: its next wait needn't hear it.
         c.displays.forget_unheard(id);
-        log::info!("display {id}: Help Request answered in the conversation");
+        tracing::info!("display {id}: Help Request answered in the conversation");
         crate::mac::recording::note(
             id,
             json!({ "action": "helpAnswered", "by": "chat", "instruction": words }),
@@ -359,7 +359,7 @@ pub(super) async fn wait_for_control(
                                 .hear_done_signal(id, found.id, std::time::Instant::now())
                         });
                         if let Some(signal) = heard {
-                            log::info!(
+                            tracing::info!(
                                 "display {id}: a wait for control hears Done Signal {}: {}",
                                 signal.id,
                                 signal.signal.tag()
@@ -367,7 +367,7 @@ pub(super) async fn wait_for_control(
                             done = Some((signal, shot));
                             break unanswered(cx);
                         }
-                        log::info!(
+                        tracing::info!(
                             "display {id}: Done Signal {} was withdrawn while the wait looked",
                             found.id
                         );

@@ -107,10 +107,10 @@ impl Shell {
         };
         let picture = std::path::PathBuf::from(path.to_string());
         if let Err(error) = crate::mac::app::set_custom_wallpaper(&picture) {
-            log::warn!("wallpaper: {error}");
+            tracing::warn!("wallpaper: {error}");
             return;
         }
-        log::info!("Agent Display wallpaper: {}", picture.display());
+        tracing::info!("Agent Display wallpaper: {}", picture.display());
         self.show_wallpaper(cx);
     }
 
@@ -118,10 +118,10 @@ impl Shell {
     /// show it on the displays there are.
     pub(crate) fn pick_wallpaper(&mut self, choice: Choice, cx: &mut Context<Self>) {
         if let Err(error) = crate::mac::app::choose_wallpaper(choice) {
-            log::warn!("wallpaper: {error}");
+            tracing::warn!("wallpaper: {error}");
             return;
         }
-        log::info!("Agent Display wallpaper: {}", choice.as_str());
+        tracing::info!("Agent Display wallpaper: {}", choice.as_str());
         self.show_wallpaper(cx);
     }
 
@@ -148,7 +148,7 @@ impl Shell {
                     }
                     if let Some(mtm) = objc2::MainThreadMarker::new() {
                         let shown = crate::mac::app::label_display(id, mtm);
-                        log::debug!("display {id}: desktop picture {shown}");
+                        tracing::debug!("display {id}: desktop picture {shown}");
                     }
                     true
                 });
@@ -195,7 +195,7 @@ impl Shell {
                         }
                         Err(error) if error == "cancelled" => {}
                         Err(error) => {
-                            log::warn!("setting up the ColorSync helper: {error}");
+                            tracing::warn!("setting up the ColorSync helper: {error}");
                             shell.colorsync_error = Some(error);
                         }
                     }
@@ -250,7 +250,7 @@ impl Shell {
     pub(crate) fn grant(&mut self, p: Permission, cx: &mut Context<Self>) {
         self.perm_wait.return_focus.cancel();
         let preflight = permissions::tcc_preflight_raw(p);
-        log::info!("{p:?}: opening System Settings (preflight={preflight:?})");
+        tracing::info!("{p:?}: opening System Settings (preflight={preflight:?})");
         let now_ms = assist::now_ms();
         self.perm_wait.since_ms = now_ms;
         self.perm_wait.last_list = None;
@@ -298,7 +298,7 @@ impl Shell {
             self.perm_wait.last_list,
             assist::now_ms(),
         ) {
-            log::info!(
+            tracing::info!(
                 "{p:?} still off after opening System Settings ({reason:?}, list={:?}); suggesting reset",
                 self.perm_wait.last_list,
             );
@@ -353,7 +353,7 @@ impl Shell {
                         shell.push_setup(cx);
                     }
                     Err(MoveError::Failed(error)) => {
-                        log::warn!("move to Applications: {error}");
+                        tracing::warn!("move to Applications: {error}");
                         shell.moving = setup::MoveStep::Failed(error);
                         shell.push_setup(cx);
                     }
@@ -396,13 +396,13 @@ impl Shell {
     /// which ends every Agent Display. A preview never resets.
     pub(crate) fn reset_permissions(&mut self, cx: &mut Context<Self>) {
         if self.previews.reset || self.previews.setup || self.previews.location {
-            log::info!("reset permissions: preview, nothing reset");
+            tracing::info!("reset permissions: preview, nothing reset");
             return;
         }
         match permissions::reset_and_relaunch() {
             Ok(()) => self.quit(cx),
             Err(error) => {
-                log::warn!("reset permissions: {error}");
+                tracing::warn!("reset permissions: {error}");
                 self.reset = setup::ResetStep::Failed(error);
                 self.push_setup(cx);
             }
@@ -474,7 +474,7 @@ impl Shell {
             }
         }
         if now.screen && !before.screen && !permissions::screen_recording_at_launch() {
-            log::info!(
+            tracing::info!(
                 "ScreenRecording granted mid-session (preflight={:?})",
                 permissions::tcc_preflight_raw(Permission::ScreenRecording)
             );
@@ -496,7 +496,7 @@ impl Shell {
             .detach();
         }
         if !now.complete() && before.complete() {
-            log::info!("permission turned off: {:?}", now.missing());
+            tracing::info!("permission turned off: {:?}", now.missing());
         }
         self.push_setup(cx);
     }

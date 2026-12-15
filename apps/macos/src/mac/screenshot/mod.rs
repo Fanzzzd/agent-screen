@@ -168,7 +168,9 @@ fn filter_counting(
 ) -> Result<(SCContentFilter, usize), String> {
     // ScreenCaptureKit would capture either display, maybe the other one.
     if let Some(twin) = super::cg::unit_twin(id) {
-        log::debug!("display {id} shares its unit number with display {twin}; not capturing it");
+        tracing::debug!(
+            "display {id} shares its unit number with display {twin}; not capturing it"
+        );
         return Err("macOS mixes this display up with another one right now, so Agent Screen won't capture it".into());
     }
     let area = super::cg::display_bounds(id);
@@ -221,7 +223,7 @@ fn filter_counting(
         content = content_with_ids(Some(retry_ids))?;
         windows = content.windows();
         if !all_listed(&windows) {
-            log::debug!("display {id}: a menu bar window is not in the listing yet");
+            tracing::debug!("display {id}: a menu bar window is not in the listing yet");
         }
     }
     let display = content
@@ -329,7 +331,7 @@ pub(crate) fn display(
     }
     // Still failing on a region: cut it from a whole capture instead.
     if let (Err(error), Some(region)) = (&result, source) {
-        log::debug!("zoom of display {id} failed ({error}); cropping a whole capture");
+        tracing::debug!("zoom of display {id} failed ({error}); cropping a whole capture");
         let bounds = super::cg::display_bounds(id);
         let scale = (size.0 / region.width)
             .max(size.1 / region.height)
@@ -538,7 +540,7 @@ fn window_impl(
         config.set_source_rect(CGRect::new(r.x, r.y, r.width, r.height));
     }
     let image = SCScreenshotManager::capture_image(&filter, &config).map_err(|e| e.to_string())?;
-    log::debug!(
+    tracing::debug!(
         "window picture {}: listed in {} ms, captured by {} ms",
         target.window_id,
         listed.as_millis(),
@@ -549,7 +551,7 @@ fn window_impl(
 
 fn ignore_shadows(config: &mut SCStreamConfiguration) {
     if let Err(error) = config.set_ignores_shadows_single_window(true) {
-        log::debug!("screenshot: shadow setting refused: {error:?}");
+        tracing::debug!("screenshot: shadow setting refused: {error:?}");
     }
 }
 
@@ -578,7 +580,7 @@ pub(crate) fn window_alpha(window_id: u32, size: (usize, usize)) -> Result<Vec<u
         .with_shows_cursor(false);
     ignore_shadows(&mut config);
     if let Err(error) = config.set_should_be_opaque(false) {
-        log::debug!("screenshot: opaque setting refused: {error:?}");
+        tracing::debug!("screenshot: opaque setting refused: {error:?}");
     }
     config.set_background_color_rgba(0.0, 0.0, 0.0, 0.0);
     let image = SCScreenshotManager::capture_image(&filter, &config).map_err(|e| e.to_string())?;

@@ -330,7 +330,7 @@ pub(super) async fn apply_turn(
             changed |= c.displays.turns.set_turn(id, w, 0, "", t);
         }
         if changed {
-            log::info!(
+            tracing::info!(
                 "display {id}: turn {} for {}",
                 turn.map_or("purpose", Turn::as_str),
                 window.map_or_else(|| "every window".to_string(), |w| format!("window {w}"))
@@ -399,7 +399,7 @@ pub(crate) fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
     core.displays.turns.display_ended(id);
     let due = core.displays.turn_leaving(id);
     if !due.is_empty() {
-        log::info!("display {id}: windows {due:?} move on by turn as it ends");
+        tracing::info!("display {id}: windows {due:?} move on by turn as it ends");
     }
     due
 }

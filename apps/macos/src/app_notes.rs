@@ -45,7 +45,7 @@ pub(crate) fn change<T>(
     let result = change(&mut notes)?;
     if notes != *cache {
         if !crate::state::store().put(&notes) {
-            log::warn!("app notes: couldn't save them; they last until the app quits");
+            tracing::warn!("app notes: couldn't save them; they last until the app quits");
         }
         *cache = notes;
         REVISION.fetch_add(1, Ordering::Relaxed);

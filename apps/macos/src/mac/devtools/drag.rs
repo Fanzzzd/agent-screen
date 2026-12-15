@@ -93,7 +93,7 @@ impl Drag {
 
 fn log_failure(step: &str, result: Result<(), String>) {
     if let Err(error) = result {
-        log::debug!("devtools: {step} failed: {error}");
+        tracing::debug!("devtools: {step} failed: {error}");
     }
 }
 
@@ -135,7 +135,7 @@ impl<W: DragWire> Drag<W> {
         if self.data.is_none() {
             self.mouse("mouseMoved", at, 1)?;
             if let Some(data) = self.wire.take_intercepted() {
-                log::debug!("devtools: the page started an HTML5 drag");
+                tracing::debug!("devtools: the page started an HTML5 drag");
                 // Kept before the first event, so a cancel after a failed
                 // one still cancels the page's drag.
                 self.data = Some(data.clone());

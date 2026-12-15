@@ -92,7 +92,7 @@ pub(super) fn install() -> Option<Tap> {
     let tap = INSTALLING.get(Duration::from_secs(1), start);
     // Tried again at each hold: said once until one is made.
     if tap.is_none() && !SAID.swap(true, Ordering::Relaxed) {
-        log::warn!("armed hold: no tap; no mode opens a grant until one can be made");
+        tracing::warn!("armed hold: no tap; no mode opens a grant until one can be made");
     }
     tap
 }
@@ -193,12 +193,12 @@ pub(super) unsafe extern "C-unwind" fn seen(
             CGEvent::tap_is_enabled(&tap.0)
         });
         if let Some(id) = failed_id {
-            log::warn!("armed hold: tap stayed disabled after timeout; dropping hold {id}");
+            tracing::warn!("armed hold: tap stayed disabled after timeout; dropping hold {id}");
             if let Err(why) = std::thread::Builder::new()
                 .name("armed-hold-failed".into())
                 .spawn(move || finish_id(id, None, false))
             {
-                log::warn!("armed hold: could not start the release of hold {id}: {why}");
+                tracing::warn!("armed hold: could not start the release of hold {id}: {why}");
             }
         }
         return event.as_ptr();
@@ -338,7 +338,7 @@ pub(super) fn handle_seen_with(
                 crate::mac::real_input::note_user_touch(kind);
             }
             if verdict == ArmedVerdict::HoldAndEnd {
-                log::warn!("armed hold: full; the operation ends now");
+                tracing::warn!("armed hold: full; the operation ends now");
                 dispatch2::DispatchQueue::main()
                     .exec_async(|| crate::mac::native::send(crate::mac::native::Native::GraceOver));
             }

@@ -175,7 +175,7 @@ pub(crate) fn emit(event: impl FnOnce() -> Event) {
     }) {
         return;
     }
-    log::info!(target: TARGET, "{value}");
+    tracing::info!(target: TARGET, "{value}");
 }
 
 /// The same window-local point the event stamper writes. Missing bounds

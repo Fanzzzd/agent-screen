@@ -50,7 +50,7 @@ impl GlowState {
     pub(super) fn show(&mut self, facts: glow::Facts) -> GlowShown {
         let state = glow::state(&facts);
         if state != self.shown {
-            log::info!(
+            tracing::info!(
                 "red glow: {} -> {} ({facts:?})",
                 self.shown.name(),
                 state.name()

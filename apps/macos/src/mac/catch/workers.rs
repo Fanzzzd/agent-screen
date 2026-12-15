@@ -92,18 +92,18 @@ impl Worker {
                 let run_loop = CFRunLoopGetCurrent();
                 CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode);
                 if ready.send((run_loop as usize, source as usize)).is_err() {
-                    log::warn!("catch: worker {id} wasn't waited for");
+                    tracing::warn!("catch: worker {id} wasn't waited for");
                 }
                 // The source keeps the loop running until `end` stops it.
                 CFRunLoopRun();
                 CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode);
                 CFRelease(source);
                 drop(Box::from_raw(jobs));
-                log::debug!("catch: worker {id} ended");
+                tracing::debug!("catch: worker {id} ended");
             })
             .ok()?;
         let (run_loop, source) = started.recv().ok()?;
-        log::debug!("catch: worker {id} started");
+        tracing::debug!("catch: worker {id} started");
         Some(Arc::new(Self {
             id,
             jobs: Mutex::new(tx),
@@ -115,7 +115,7 @@ impl Worker {
     fn send(&self, job: Job) {
         let sent = self.jobs.lock().send(job);
         if sent.is_err() {
-            log::warn!("catch: worker {} has ended", self.id);
+            tracing::warn!("catch: worker {} has ended", self.id);
             return;
         }
         // SAFETY: the source and run loop live until the loop stops, which only `end`'s job, sent after every other, does.
@@ -157,7 +157,7 @@ pub(super) fn lease(pid: i32) -> Option<Lease> {
     if let Some(worker) = worker {
         return Some(Lease { pid, worker });
     }
-    log::warn!("catch: no worker for pid {pid}");
+    tracing::warn!("catch: no worker for pid {pid}");
     if let Some(id) = dispatch.0.release(pid) {
         dispatch.1.retain(|w| w.id != id);
     }

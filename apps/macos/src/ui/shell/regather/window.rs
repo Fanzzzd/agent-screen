@@ -178,13 +178,13 @@ impl Subject<'_> {
                 })
                 .unwrap_or(false);
             if kept {
-                log::info!(
+                tracing::info!(
                     "regather: window {window} is on a hidden Space; the user used its app since the reopen, so it stays with them"
                 );
                 return;
             }
         }
-        log::debug!(
+        tracing::debug!(
             "regather: window {window} of display {} is still on a hidden Space; keeping record",
             self.id
         );
@@ -221,7 +221,7 @@ impl Subject<'_> {
         {
             match self.users_reopen_check(cx, tok, reopen.serial) {
                 UsersReopenCheck::KeepWithUser => {
-                    log::info!(
+                    tracing::info!(
                         "regather: window {window} fell onto the user's screen; the user has used its app since the reopen, so it stays with them"
                     );
                     return Flow::Next;
@@ -253,7 +253,7 @@ impl Subject<'_> {
             return Flow::Next;
         }
         state.after_put_back(window, id, after);
-        log::info!(
+        tracing::info!(
             "window {window} fell off display {id} as the displays changed, now at {:?}; put back (try {}): {moved:?}",
             look.frame,
             state.tries(window, id)
@@ -358,7 +358,7 @@ impl Subject<'_> {
             })
             .unwrap_or(false);
         if committed {
-            log::info!(
+            tracing::info!(
                 "regather: window {window} stayed with the user; the user used its app since the reopen"
             );
         }
@@ -368,7 +368,7 @@ impl Subject<'_> {
     /// The window is in no window list twice: its app closed it.
     pub(super) fn vanished(&self, cx: &mut AsyncApp) {
         let (id, window) = (self.id, self.window());
-        log::warn!(
+        tracing::warn!(
             "window {window} of display {id} is gone after the displays changed, in no window list twice: its app closed it"
         );
         forget_reopened_for_pid(self.target);
@@ -384,7 +384,7 @@ impl Subject<'_> {
     pub(super) fn left(&self, cx: &mut AsyncApp, frame: Option<Rect>) {
         let (id, window) = (self.id, self.window());
         if self.owns(cx) == Some(true) {
-            log::info!(
+            tracing::info!(
                 "window {window} left display {id} on its own after the displays changed, now at {frame:?}: its app or the user moved it, and it stays there as a stray"
             );
             self.this
@@ -396,7 +396,7 @@ impl Subject<'_> {
     /// The window that left its display on its own is home again.
     pub(super) fn returned(&self, cx: &mut AsyncApp) {
         let (id, window) = (self.id, self.window());
-        log::info!("window {window}, which had left display {id} on its own, is home again");
+        tracing::info!("window {window}, which had left display {id} on its own, is home again");
         if self.owns(cx) == Some(true) {
             self.this
                 .update(cx, |shell, cx| shell.regather_mark(id, window, false, cx))
@@ -431,7 +431,7 @@ impl Subject<'_> {
             .spawn(async move { dismissal::give_back(target, home.as_ref(), main_name.as_deref()) })
             .await;
         let forget = state.handed(window, id, returned);
-        log::warn!(
+        tracing::warn!(
             "window {window} stayed off display {id} after {} tries to put it back; returned to the user's screen: {returned}{}",
             regather::MAX_TRIES,
             if forget { "" } else { "; it keeps its record" }

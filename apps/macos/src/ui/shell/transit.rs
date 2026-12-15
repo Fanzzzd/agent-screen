@@ -78,7 +78,7 @@ impl Shell {
         let Some(previous) =
             agent_screen_model::launch_front::return_front_to(previous, previous_agents)
         else {
-            log::info!(
+            tracing::info!(
                 "pid {pid}, an app on an Agent Display, came to the front after pid {previous}, an agent's app too; no give-back"
             );
             return;
@@ -105,7 +105,7 @@ impl Shell {
                 if crate::mac::devtools::is_agents(pid) {
                     use agent_screen_model::agent_browser::AgentsActivated;
                     let decided = crate::mac::devtools::on_agents_activated(pid);
-                    log::info!(
+                    tracing::info!(
                         "pid {pid}, the agents' browser instance, came to the front: {decided:?}"
                     );
                     if decided != AgentsActivated::Leave {
@@ -122,13 +122,13 @@ impl Shell {
                     return;
                 }
                 if stale() {
-                    log::info!(
+                    tracing::info!(
                         "pid {pid} came to the front {} ms ago, or another app did since; the front stays",
                         at.elapsed().as_millis()
                     );
                     return;
                 }
-                log::info!(
+                tracing::info!(
                     "pid {pid}, an app on an Agent Display, made itself the front app; giving the front back to pid {previous}"
                 );
                 crate::mac::ime::return_front_unless(previous, stale);
@@ -152,7 +152,7 @@ impl Shell {
         };
         let windows = transit.on_activated(pid, front);
         if !windows.is_empty() {
-            log::info!(
+            tracing::info!(
                 "transit: pid {pid} came to the front by {front:?}; windows {windows:?} go home"
             );
         }
@@ -166,7 +166,7 @@ impl Shell {
             let core = self.core.clone();
             cx.spawn(async move |_, cx| {
                 let home = task.await;
-                log::info!(
+                tracing::info!(
                     "transit: window {window_id} went home on the user's activation: {home}"
                 );
                 core.update(cx, Core::sweep_ended);
@@ -189,7 +189,7 @@ impl Shell {
             .windows()
             .map(|w| w.target)
             .collect();
-        log::info!("transit: setting {}", if on { "on" } else { "off" });
+        tracing::info!("transit: setting {}", if on { "on" } else { "off" });
         if let (false, Some(t)) = (on, t) {
             for target in waiting {
                 let given = self
@@ -199,7 +199,7 @@ impl Shell {
                 let core = self.core.clone();
                 cx.spawn(async move |_, cx| {
                     let home = task.await;
-                    log::info!(
+                    tracing::info!(
                         "transit: window {} went home as the setting went off: {home}",
                         target.window_id
                     );
@@ -231,8 +231,9 @@ impl Shell {
         if watching {
             return;
         }
-        log::info!(
-            "launcher typed in from the Viewer of display {display}: its new windows go there"
+        let display_id = display;
+        tracing::info!(
+            "launcher typed in from the Viewer of display {display_id}: its new windows go there"
         );
         let ids = || -> std::collections::HashSet<u32> {
             windows::all()
@@ -286,8 +287,8 @@ impl Shell {
                         })
                         .ok();
                     }
-                    log::info!(
-                        "window {} of {} opened from the launcher: to display {display}",
+                    tracing::info!(
+                        "window {} of {} opened from the launcher: to display {display_id}",
                         window.target.window_id,
                         window.app
                     );
@@ -298,7 +299,7 @@ impl Shell {
                     cx.background_executor()
                         .spawn(async move {
                             if let Err(error) = ax::move_into(target, cg::display_bounds(display)) {
-                                log::info!("transit: the window did not move: {error:?}");
+                                tracing::info!("transit: the window did not move: {error:?}");
                             }
                         })
                         .await;

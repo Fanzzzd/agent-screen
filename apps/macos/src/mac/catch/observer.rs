@@ -316,7 +316,7 @@ impl Catch {
                 std::thread::spawn(move || {
                     for handle in followers {
                         if handle.join().is_err() {
-                            log::warn!("catch: an AeroSpace follower panicked");
+                            tracing::warn!("catch: an AeroSpace follower panicked");
                         }
                     }
                     tx.send(()).ok();
@@ -404,7 +404,7 @@ extern "C" fn created(
         // The launch's watch decides such a window of an app the display
         // started cold, once it shows.
         if role.is_none() {
-            log::info!(
+            tracing::info!(
                 "catch: pid {} made a window it doesn't describe yet, {:?}; left to the launch's watch",
                 target.pid,
                 ax::window_id(window)
@@ -421,7 +421,7 @@ extern "C" fn created(
             && (!acted_recently(target.display, target.pid) || user_acted_recently(target.pid))
         {
             let moved = ax::move_element_into(window, home).is_ok();
-            log::debug!("catch: returned a window of the user's app: {moved}");
+            tracing::debug!("catch: returned a window of the user's app: {moved}");
         }
         return;
     }
@@ -441,7 +441,7 @@ extern "C" fn created(
         match seen.owner() {
             Owner::Agent => {}
             Owner::User => {
-                log::info!(
+                tracing::info!(
                     "catch: pid {} made window {:?} while the user acted on it; theirs",
                     target.pid,
                     ax::window_id(window)
@@ -452,7 +452,7 @@ extern "C" fn created(
                 return;
             }
             Owner::Unknown => {
-                log::info!(
+                tracing::info!(
                     "catch: pid {} made window {:?}; agent acted: {agent}, user acted: {user}; left where it is",
                     target.pid,
                     ax::window_id(window)
@@ -488,7 +488,7 @@ extern "C" fn created(
     let (taken, left) = take(*target.left.lock());
     *target.left.lock() = left;
     if !taken {
-        log::info!(
+        tracing::info!(
             "catch: pid {} made another window, {:?}, after the one Agent Screen asked for; left where it is",
             target.pid,
             ax::window_id(window)
@@ -497,7 +497,7 @@ extern "C" fn created(
     }
     *target.taken.lock() = ax::window_id(window);
     let moved = ax::move_element_into(window, target.bounds).is_ok();
-    log::debug!("catch: a new window, moved onto the display: {moved}");
+    tracing::debug!("catch: a new window, moved onto the display: {moved}");
     // AeroSpace registers the window a moment later, in the user's focused
     // workspace, and lays it out there. Move it to the display's workspace
     // as soon as AeroSpace knows it.
@@ -549,10 +549,10 @@ fn follow_aerospace_unless(
                             !*check.0.lock()
                         })
                     {
-                        log::debug!("catch: moving window {id} after AeroSpace: {error}");
+                        tracing::debug!("catch: moving window {id} after AeroSpace: {error}");
                     }
                 }
-                log::debug!("catch: AeroSpace first had window {id} on {monitor}");
+                tracing::debug!("catch: AeroSpace first had window {id} on {monitor}");
                 return;
             }
             let mut guard = stopped.0.lock();

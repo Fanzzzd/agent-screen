@@ -341,7 +341,7 @@ pub(super) fn ask_for_web_tree(pid: i32, window: &AXUIElement) {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    log::debug!(
+    tracing::debug!(
         "web tree of {pid} after {} ms",
         started.elapsed().as_millis()
     );

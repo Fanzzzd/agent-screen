@@ -314,7 +314,7 @@ fn mark_panels_using(
         };
         let target = panels[v].target;
         if fit == remote_view::Fit::Inset {
-            log::debug!(
+            tracing::debug!(
                 "input: popover {:?} drawn by remote view {target:?}",
                 hit.host
             );

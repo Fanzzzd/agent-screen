@@ -103,8 +103,9 @@ pub(crate) fn hold_while(
             Enter::Go => return Ok(Held { pid, display }),
             Enter::Refuse { holder } => {
                 let secs = now_ms().saturating_sub(holder.since_ms) / 1000;
-                log::info!(
-                    "app turn: display {display} refused at pid {pid}: display {} has held it {secs} s for {:?}",
+                let display_id = display;
+                tracing::info!(
+                    "app turn: display {display_id} refused at pid {pid}: display {} has held it {secs} s for {:?}",
                     holder.display,
                     holder.what
                 );
@@ -132,7 +133,7 @@ fn wait_out_loan(pid: i32, go: impl Fn() -> bool) -> bool {
         };
         let left = Duration::from_millis(WAIT_MS).saturating_sub(start.elapsed());
         if left.is_zero() {
-            log::info!("app turn: a loan still holds pid {pid}; nothing sent");
+            tracing::info!("app turn: a loan still holds pid {pid}; nothing sent");
             let secs = now_ms().saturating_sub(holder.since_ms) / 1000;
             if HERE.with(|here| here.borrow().display.is_some()) {
                 note(Busy::Turn { pid, holder, secs });

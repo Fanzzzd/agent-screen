@@ -187,6 +187,12 @@ pub(super) fn enter_direct_mode() {
     }
 }
 
+pub(super) fn flush() {
+    if let Some(writer) = LOG_WRITER.get() {
+        writer.flush();
+    }
+}
+
 fn log_writer() -> &'static AsyncWriter {
     LOG_WRITER.get_or_init(|| {
         extern "C" fn flush_at_exit() {
@@ -363,34 +369,9 @@ pub(crate) fn write_formatted(target: &str, level: log::Level, body: &str) {
     }
 }
 
-/// Warnings always, debug lines in debug builds or under
-/// `AGENTSCREEN_LOG_DEBUG=1`, to stderr off the calling thread.
+/// Filter rules shared by `TracingLayer` for warnings, release debug
+/// switches, `displays.log`, and click diagnostics.
 pub(super) struct Logger;
-
-impl log::Log for Logger {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        Self::allows(
-            metadata.level(),
-            metadata.target(),
-            cfg!(debug_assertions) || debug_switch(),
-            mac::click_diagnostics::enabled(),
-        )
-    }
-
-    fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata())
-            && (log_all() || record.target().starts_with("AgentScreen"))
-        {
-            write_formatted(record.target(), record.level(), &record.args().to_string());
-        }
-    }
-
-    fn flush(&self) {
-        if let Some(writer) = LOG_WRITER.get() {
-            writer.flush();
-        }
-    }
-}
 
 impl Logger {
     pub(crate) fn allows(level: log::Level, target: &str, debug: bool, diagnostics: bool) -> bool {

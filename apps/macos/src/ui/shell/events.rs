@@ -168,7 +168,7 @@ impl Shell {
             .is_some_and(|g| g.armed)
         {
             crate::mac::activity::interrupted();
-            log::info!("autonomy: YOLO's grace is over; the grant ends");
+            tracing::info!("autonomy: YOLO's grace is over; the grant ends");
             self.revoke_input(cx);
         }
     }
@@ -181,7 +181,7 @@ impl Shell {
             && !shown.covered
             && self.core.read(cx).input_queue.queue.mode_grant().is_some()
         {
-            log::warn!("autonomy: the Red Glow lost coverage on screen change; ending grant");
+            tracing::warn!("autonomy: the Red Glow lost coverage on screen change; ending grant");
             self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
             self.revoke_input(cx);
         }
@@ -479,7 +479,7 @@ impl Shell {
         cx.background_executor()
             .spawn(async {
                 let shared = crate::mac::spaces::shared();
-                log::info!("spaces: displays share one Space: {shared}");
+                tracing::info!("spaces: displays share one Space: {shared}");
             })
             .detach();
     }

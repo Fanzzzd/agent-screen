@@ -43,7 +43,7 @@ pub(crate) fn save(setting: ParkSetting) {
         fs_err::write(&temp, setting.to_json()).and_then(|()| fs_err::rename(&temp, &path));
     if let Err(error) = written {
         fs_err::remove_file(&temp).ok();
-        log::warn!("park side: {}: {error}", path.display());
+        tracing::warn!("park side: {}: {error}", path.display());
     }
 }
 

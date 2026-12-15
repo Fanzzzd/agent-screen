@@ -87,7 +87,7 @@ pub(crate) fn start() {
                 .into_iter()
                 .map(|(window, ago)| (window, first.now_ms.saturating_sub(ago)));
             state().tracker.seed(&first, presses);
-            log::info!("autonomy: the activity monitor started");
+            tracing::info!("autonomy: the activity monitor started");
             loop {
                 let period = if WAITING.load(Ordering::Acquire) > 0 {
                     WAITING_SAMPLE_MS
@@ -112,10 +112,10 @@ pub(crate) fn start() {
                     s.tracker.observe(&next);
                 }
             }
-            log::info!("autonomy: the activity monitor stopped");
+            tracing::info!("autonomy: the activity monitor stopped");
         });
     if let Err(error) = spawned {
-        log::warn!("autonomy: the activity monitor did not start: {error}");
+        tracing::warn!("autonomy: the activity monitor did not start: {error}");
         state().running = false;
     }
 }

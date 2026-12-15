@@ -383,7 +383,7 @@ async fn click_plan(
         (region, crate::mac::screenshot::samples(id, region), element)
     })
     .await;
-    log::info!(
+    tracing::info!(
         "input queue: a real click at ({x}, {y}) will compare element {element:?} and region {region:?}"
     );
     let look = look.map_err(|why| {

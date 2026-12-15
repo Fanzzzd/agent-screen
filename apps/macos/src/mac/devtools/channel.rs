@@ -102,7 +102,7 @@ impl Channel {
                 self.take(message);
             }
         }
-        log::debug!("devtools: pid {}'s pipe closed", self.pid);
+        tracing::debug!("devtools: pid {}'s pipe closed", self.pid);
         self.set_state(State::Dead);
         for (_, waiting) in self.pending.lock().drain() {
             // The caller gave up waiting when its receiver is gone.
@@ -246,14 +246,14 @@ impl Channel {
         // open: the launch opens the page in its window on the display.
         if bounds.width == 0.0 && bounds.height == 0.0 {
             self.close_target(&target);
-            log::info!(
+            tracing::info!(
                 "devtools: pid {} gave window {id} no frame; the page goes into its open window",
                 self.pid
             );
             return Ok(NewPage::Frameless);
         }
         let existed = before.contains(&id);
-        log::info!(
+        tracing::info!(
             "devtools: pid {} opened target {target} in window {id} at {bounds:?}, which existed before: {existed}",
             self.pid
         );
@@ -291,7 +291,7 @@ impl Channel {
                     )
                     .ok()?;
                 let v = &seen["result"]["value"];
-                log::info!("devtools: pid {} page {target} says {v}", self.pid);
+                tracing::info!("devtools: pid {} page {target} says {v}", self.pid);
                 let visible = v[0] == "visible";
                 let mid = (v[1].as_f64()?, v[2].as_f64()?);
                 (visible && display.contains(mid)).then_some(session)
@@ -313,7 +313,7 @@ impl Channel {
     pub(super) fn settle(&self) {
         use agent_screen_model::agent_browser::LINK_SECS;
         if let Err(error) = self.call("Target.getTargets", json!({}), None) {
-            log::debug!(
+            tracing::debug!(
                 "devtools: pid {}: listing targets failed: {error}",
                 self.pid
             );
@@ -346,7 +346,7 @@ impl Channel {
             .recv_timeout(Duration::from_secs(3))
             .unwrap_or_else(|_| Err("no answer".into()))
         {
-            log::warn!("devtools: pid {} reports no new pages: {e}", self.pid);
+            tracing::warn!("devtools: pid {} reports no new pages: {e}", self.pid);
         }
     }
 
@@ -390,7 +390,7 @@ impl Channel {
         let decided = new_page(origin, url);
         match decided {
             NewPage::Wait => {
-                log::debug!(
+                tracing::debug!(
                     "devtools: pid {} page {target} has no address yet",
                     self.pid
                 );
@@ -399,7 +399,7 @@ impl Channel {
                     .or_insert_with(Instant::now);
             }
             NewPage::Keep => {
-                log::debug!(
+                tracing::debug!(
                     "devtools: pid {} keeps its new page {target}: {origin:?}",
                     self.pid
                 );
@@ -504,7 +504,7 @@ impl Channel {
             json!({ "windowId": id, "bounds": { "windowState": "normal" } }),
             None,
         ) {
-            log::debug!(
+            tracing::debug!(
                 "devtools: pid {}: restoring the window failed: {error}",
                 self.pid
             );
@@ -613,7 +613,7 @@ pub(super) fn attach(pid: i32, writer: File, reader: File) -> std::io::Result<()
             let mut status = 0;
             // SAFETY: `status` is a valid out-pointer; `pid` is the child this module spawned, and nothing else reaps it.
             unsafe { libc::waitpid(pid, &raw mut status, 0) };
-            log::debug!("devtools: pid {pid} exited");
+            tracing::debug!("devtools: pid {pid} exited");
             channels().remove(&pid);
         })?;
     // Chromium answers once its browser process is up, in about a second;
@@ -623,13 +623,13 @@ pub(super) fn attach(pid: i32, writer: File, reader: File) -> std::io::Result<()
         .spawn(move || {
             let answer = channel.send("Browser.getVersion", json!({}), None);
             let state = if let Ok(Ok(version)) = answer.recv_timeout(HELLO_WAIT) {
-                log::info!(
+                tracing::info!(
                     "devtools: pid {pid} answers on its pipe: {}",
                     version["product"].as_str().unwrap_or("?")
                 );
                 State::Ready
             } else {
-                log::info!(
+                tracing::info!(
                     "devtools: pid {pid} didn't answer on its pipe; it has none (the app may strip the switch)"
                 );
                 State::Dead

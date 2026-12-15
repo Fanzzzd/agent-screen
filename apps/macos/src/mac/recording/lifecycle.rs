@@ -79,7 +79,7 @@ pub(crate) fn start_reserved(
             start_mark.lock().get_or_insert_with(Instant::now);
         })
         .on_fail(move |error| {
-            log::warn!("recording of display {id} failed: {error}");
+            tracing::warn!("recording of display {id} failed: {error}");
             failed_sink.complete(Err(error));
         })
         .on_finish(move || {
@@ -127,11 +127,11 @@ pub(crate) fn start_reserved(
     let sound = match start_sound(id, &sound_file) {
         Ok(sound) => Some(sound),
         Err(error) => {
-            log::warn!("recording of display {id} has no sound: {error}");
+            tracing::warn!("recording of display {id} has no sound: {error}");
             None
         }
     };
-    log::info!(
+    tracing::info!(
         "recording display {id} to {}, selected codec {codec}; hardware encoder use is unverified",
         video.display()
     );
@@ -281,7 +281,7 @@ fn stop_when_forgotten(id: DisplayId, token: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(LONGEST);
         if let Some(active) = RECORDINGS.take_token(id, token) {
-            log::info!(
+            tracing::info!(
                 "recording of display {id} reached {} min; stopping it",
                 LONGEST.as_secs() / 60
             );
@@ -334,7 +334,7 @@ fn discard(recording: Recording) {
         if let Some(handle) = sound_handle
             && handle.join().is_err()
         {
-            log::warn!("recording: the sound cleanup thread panicked");
+            tracing::warn!("recording: the sound cleanup thread panicked");
         }
     });
     drop(writer);
@@ -389,7 +389,7 @@ fn begin_sound_stop(sound: Sound) -> SoundHandoffSlot {
             cv.notify_all();
             drop(stop_guard);
         }
-        log::warn!(
+        tracing::warn!(
             "recording: failed to spawn background sound stop thread; deferring sound teardown until after video"
         );
     }
@@ -493,7 +493,7 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
     let (video_wait, seconds) = wait_for_video(&finished, stream, output, &began, last_clock);
     if let Err(error) = writer.flush() {
         timeline_failed = true;
-        log::warn!("timeline flush: {error}");
+        tracing::warn!("timeline flush: {error}");
     }
     let problem = match video_wait {
         Ok(Ok(())) => {
@@ -533,7 +533,7 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
                     sound_handoff,
                     video_began,
                 );
-                log::info!(
+                tracing::info!(
                     "recorded display {id}: {:.1} s, {} actions (video finalizing in background), {}",
                     seconds,
                     actions,
@@ -560,7 +560,7 @@ pub(super) fn finish(mut active: Finishing<'_, Recording>) -> Done {
     let video_began = *began.lock();
     let (heard, left_out, sound_problem) =
         finish_sound_handoff(sound_handoff, &video, video_began, problem.is_none());
-    log::info!(
+    tracing::info!(
         "recorded display {id}: {:.1} s, {} actions, sound of {heard:?}, {}",
         seconds,
         actions,
@@ -607,7 +607,7 @@ fn clock(recording: &Recording) -> Option<f64> {
 fn append(recording: &mut Recording, event: &Value) {
     if let Err(error) = writeln!(recording.writer, "{event}") {
         recording.timeline_failed = true;
-        log::warn!("timeline of {}: {error}", recording.video.display());
+        tracing::warn!("timeline of {}: {error}", recording.video.display());
     }
 }
 

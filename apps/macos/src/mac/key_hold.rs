@@ -278,14 +278,14 @@ fn begin(
                 },
             ) => {
                 if hold_takeover::adopts(old_hold.app(), app) {
-                    log::info!("key hold: hold {id} takes over yielding hold {old}");
+                    tracing::info!("key hold: hold {id} takes over yielding hold {old}");
                     hold = hold.take_over(old_hold);
                     carry = hold_takeover::carried(*old_asked, owned);
                 } else {
                     // Keys held for another app would replay into this
                     // one: drop their key downs, as a guard's release does
                     // when the front moved.
-                    log::info!(
+                    tracing::info!(
                         "key hold: hold {id} for pid {app} ends yielding hold {old} for pid {} without its keys",
                         old_hold.app()
                     );
@@ -323,12 +323,12 @@ fn begin(
             // as that press would have, once the guard could close the
             // agent's menu (`hold_takeover::CARRIED_END_AFTER`).
             if !end_after(id, CARRIED_END_AFTER, why) {
-                log::warn!("key hold: couldn't end hold {id} at the press it took over");
+                tracing::warn!("key hold: couldn't end hold {id} at the press it took over");
             }
         }
     }
     CGEvent::tap_enable(&tap.0, true);
-    log::debug!("key hold: holding keys for {app}");
+    tracing::debug!("key hold: holding keys for {app}");
     // However the launch goes, the hold ends in time.
     if let Some(limit) = limit {
         end_after(id, limit, End::TimedOut);
@@ -346,7 +346,7 @@ fn end_after(id: u64, wait: Duration, why: End) -> bool {
             finish(id, why);
         });
     if spawned.is_err() {
-        log::warn!("key hold: no timer for hold {id}");
+        tracing::warn!("key hold: no timer for hold {id}");
     }
     spawned.is_ok()
 }
@@ -493,16 +493,16 @@ fn send_on(held: &[(Kind, Held)], why: End, started: Instant, to: Destination, m
         }
     }
     match (why, sent) {
-        (End::HandedBack, true) => log::info!("key hold: {stats:?}"),
-        (_, true) => log::warn!("key hold: ended before the hand-back: {stats:?}"),
-        (_, false) => log::warn!("key hold: no safe destination for held key downs: {stats:?}"),
+        (End::HandedBack, true) => tracing::info!("key hold: {stats:?}"),
+        (_, true) => tracing::warn!("key hold: ended before the hand-back: {stats:?}"),
+        (_, false) => tracing::warn!("key hold: no safe destination for held key downs: {stats:?}"),
     }
     *LAST.lock() = Some(stats);
 }
 
 fn spawn_named(name: &str, work: impl FnOnce() + Send + 'static) {
     if let Err(why) = std::thread::Builder::new().name(name.into()).spawn(work) {
-        log::warn!("key hold: could not start {name}: {why}");
+        tracing::warn!("key hold: could not start {name}: {why}");
     }
 }
 
@@ -580,7 +580,7 @@ fn install() -> Option<Tap> {
     }
     let tap = made.recv_timeout(Duration::from_secs(1)).ok().flatten();
     if tap.is_none() {
-        log::warn!("key hold: no tap; keys typed during a launch go as they are");
+        tracing::warn!("key hold: no tap; keys typed during a launch go as they are");
     }
     tap
 }
@@ -647,7 +647,7 @@ unsafe extern "C-unwind" fn seen(
                 ) =>
         {
             drop(state);
-            log::info!("autonomy: the Stop chord, during a key hold");
+            tracing::info!("autonomy: the Stop chord, during a key hold");
             dispatch2::DispatchQueue::main()
                 .exec_async(|| super::native::send(super::native::Native::StopChord));
             std::ptr::null_mut()

@@ -91,7 +91,7 @@ impl PolicySystem for MacPolicy {
         let written = fs_err::write(&temp, hold.to_json().to_string())
             .and_then(|()| fs_err::rename(&temp, &self.path));
         if let Err(e) = &written {
-            log::warn!("couldn't write {}: {e}", self.path.display());
+            tracing::warn!("couldn't write {}: {e}", self.path.display());
         }
         written.is_ok()
     }
@@ -143,7 +143,7 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
     if let Some(dir) = path.parent()
         && let Err(error) = fs_err::create_dir_all(dir)
     {
-        log::warn!("connect policy: creating {}: {error}", dir.display());
+        tracing::warn!("connect policy: creating {}: {error}", dir.display());
     }
     let lock = fs_err::OpenOptions::new()
         .create(true)
@@ -158,7 +158,7 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
     };
     // SAFETY: `lock` is an open file for the whole call, so its descriptor is valid; `flock` takes only the descriptor and the operation flags.
     if unsafe { libc::flock(lock.as_raw_fd(), how) } != 0 {
-        log::warn!("couldn't lock {}", path.with_extension("lock").display());
+        tracing::warn!("couldn't lock {}", path.with_extension("lock").display());
         return None;
     }
     let mut hold = fs_err::read(&path)
@@ -215,9 +215,11 @@ fn hold_extend() -> bool {
             "new displays extend: TV connect policy {EXTEND}, was {was}"
         )),
         Some(Extend::Unconfirmed { was }) => {
-            log::warn!("TV connect policy {EXTEND} not confirmed, was {was}; held anyway");
+            tracing::warn!("TV connect policy {EXTEND} not confirmed, was {was}; held anyway");
         }
-        Some(Extend::Unsaved) => log::warn!("couldn't record the TV connect policy; left as it is"),
+        Some(Extend::Unsaved) => {
+            tracing::warn!("couldn't record the TV connect policy; left as it is");
+        }
         _ => {}
     }
     extended.is_some_and(Extend::held)
@@ -229,7 +231,7 @@ fn hold_extend() -> bool {
 pub(crate) fn hold_again_after_panic() {
     let holds = HOLDS.lock();
     if *holds > 0 && !hold_extend() {
-        log::warn!("couldn't hold the extend policy again after a panic");
+        tracing::warn!("couldn't hold the extend policy again after a panic");
     }
 }
 
@@ -275,10 +277,12 @@ fn end_policy_hold(me: Option<&Holder>, wait: bool) {
             crate::lifecycle::line(&format!("TV connect policy back to {policy}"));
         }
         Some(Release::RestoreFailed(policy)) => {
-            log::warn!("couldn't set the TV connect policy back to {policy}; next start retries");
+            tracing::warn!(
+                "couldn't set the TV connect policy back to {policy}; next start retries"
+            );
         }
         Some(Release::Unread | Release::Unsaved) | None => {
-            log::warn!("couldn't release the TV connect policy; next start retries");
+            tracing::warn!("couldn't release the TV connect policy; next start retries");
         }
         Some(Release::StillHeld | Release::Nothing) => {}
     }

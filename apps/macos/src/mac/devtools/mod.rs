@@ -273,7 +273,7 @@ pub(crate) fn spawn(
     // SAFETY: `from_app.0` is the parent's open read end of a pipe made here, and this `File` becomes its only owner.
     let reader = unsafe { std::fs::File::from_raw_fd(from_app.0) };
     channel::attach(pid, writer, reader)?;
-    log::info!("devtools: started pid {pid} with a pipe");
+    tracing::info!("devtools: started pid {pid} with a pipe");
     Ok(pid)
 }
 
@@ -367,13 +367,13 @@ fn page_at(
         })
         .unwrap_or(1.0);
     let (chosen, viewport) = rules::choose(bounds, area, backing, &views).ok_or_else(|| {
-        log::info!("devtools: no page of {views:?} fits window {bounds:?}, area {area:?}");
+        tracing::info!("devtools: no page of {views:?} fits window {bounds:?}, area {area:?}");
         "no page of the app's shows there".to_string()
     })?;
     if !viewport.rect(&views[chosen]).contains(at) {
         return Err("the point is outside the page".into());
     }
-    log::debug!(
+    tracing::debug!(
         "devtools: the page at {at:?} is {:?}, viewport {viewport:?}",
         views[chosen]
     );
@@ -406,7 +406,7 @@ pub(crate) fn route(window: Option<(WindowTarget, Rect)>, at: (f64, f64)) -> Rou
     let area = super::ax::web_area_at(target, at);
     let piped = channel(target.pid, Duration::from_secs(3));
     let engine = area.and_then(|_| engine(target.pid));
-    log::debug!(
+    tracing::debug!(
         "devtools: drag at {at:?} in {target:?}: web area {area:?}, {engine:?}, pipe {}",
         piped.is_some()
     );

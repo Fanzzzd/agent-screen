@@ -152,7 +152,7 @@ pub(in crate::control::agent) async fn aimed_at(
     if agent_screen_model::open_menu::press_reaches(aim.window, hit) {
         return Ok(());
     }
-    log::info!(
+    tracing::info!(
         "input: a press at {at:?} now finds {hit:?} there, not the pop-up {} it is aimed at; nothing sent",
         aim.window
     );
@@ -285,7 +285,7 @@ pub(in crate::control::agent) fn forget_shown(id: DisplayId) {
 /// pointer (ADR 0028). Main thread.
 pub(in crate::control::agent) fn add_popup_note(id: DisplayId, result: &mut Value) {
     if let Some(note) = crate::mac::popups::take_note(id) {
-        log::info!("popups: display {id}: the reply says {note:?}");
+        tracing::info!("popups: display {id}: the reply says {note:?}");
         result["popupNote"] = json!(note.text());
     }
 }

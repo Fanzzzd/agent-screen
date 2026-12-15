@@ -51,7 +51,7 @@ fn log_tile((kind, id): (&'static str, DisplayId), shown: f32) {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        log::debug!("peek {kind} {id} {shown} at {ms}");
+        tracing::debug!("peek {kind} {id} {shown} at {ms}");
     }
 }
 

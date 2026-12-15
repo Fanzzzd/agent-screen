@@ -44,7 +44,7 @@ pub(crate) fn shared() -> bool {
     let facts = facts();
     let shared = facts.shared();
     if shared {
-        log::info!("spaces: the displays share one Space: {facts:?}");
+        tracing::info!("spaces: the displays share one Space: {facts:?}");
     }
     shared
 }

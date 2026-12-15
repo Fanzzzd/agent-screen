@@ -251,7 +251,7 @@ fn start_id_with(
     let mut s = state();
     if !matches!(*s, State::Idle) {
         drop(s);
-        log::warn!("armed hold: previous hold is still armed or draining; refusing new grant");
+        tracing::warn!("armed hold: previous hold is still armed or draining; refusing new grant");
         return None;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -274,11 +274,11 @@ fn start_id_with(
         *s = State::Idle;
         disable();
         drop(s);
-        log::warn!("armed hold: the tap didn't turn on; no grant");
+        tracing::warn!("armed hold: the tap didn't turn on; no grant");
         return None;
     }
     drop(s);
-    log::info!("armed hold: on ({})", mode.as_str());
+    tracing::info!("armed hold: on ({})", mode.as_str());
     Some(id)
 }
 
@@ -534,7 +534,7 @@ pub(crate) fn disarm_if_empty() -> bool {
                 CGEvent::tap_enable(&tap.0, false);
             }
             super::real_input::clear_held_user_buttons();
-            log::info!("armed hold: off, nothing held");
+            tracing::info!("armed hold: off, nothing held");
             true
         }
         State::Armed { .. } | State::Draining { .. } => false,
@@ -586,11 +586,11 @@ fn expire_at_limit_with(id: u64, post: impl FnMut(&CGEvent)) -> bool {
         |_| {},
     );
     if outcome.took_armed {
-        log::warn!("armed hold: held for the limit; letting go");
+        tracing::warn!("armed hold: held for the limit; letting go");
         return true;
     }
     if expire_draining_at_limit(id) {
-        log::warn!("armed hold: drain reached the limit; disabled tap");
+        tracing::warn!("armed hold: drain reached the limit; disabled tap");
         return true;
     }
     false
@@ -612,7 +612,7 @@ fn limit_later(id: u64, deadline: Instant) {
             });
         });
     if let Err(why) = spawned {
-        log::warn!("armed hold: could not start the limit timer for hold {id}: {why}");
+        tracing::warn!("armed hold: could not start the limit timer for hold {id}: {why}");
     }
 }
 
@@ -626,12 +626,12 @@ fn grace_later(id: u64) {
             ));
             let current = matches!(&*state(), State::Armed { id: now, .. } if *now == id);
             if current {
-                log::info!("armed hold: the grace after the user's first held input is over");
+                tracing::info!("armed hold: the grace after the user's first held input is over");
                 dispatch2::DispatchQueue::main()
                     .exec_async(|| super::native::send(super::native::Native::GraceOver));
             }
         });
     if let Err(why) = spawned {
-        log::warn!("armed hold: could not start the grace timer for hold {id}: {why}");
+        tracing::warn!("armed hold: could not start the grace timer for hold {id}: {why}");
     }
 }

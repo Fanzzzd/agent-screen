@@ -60,7 +60,7 @@ pub(in crate::control::agent) async fn wait_for_window(
                 ))
             })
     })?;
-    log::info!(
+    tracing::info!(
         "display {id}: window {} ({app}) is in use; waiting in auto",
         target.window_id
     );
@@ -443,7 +443,7 @@ impl Requesting<'_> {
                         "the {app} window kept moving between agent sessions while the user decided, so nothing moved. Call place_window again"
                     )));
                 }
-                log::info!(
+                tracing::info!(
                     "display {id}: window {} ({app}) is with {} now; asking the user again",
                     target.window_id,
                     now.label

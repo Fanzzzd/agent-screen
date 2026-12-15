@@ -100,7 +100,7 @@ impl Worker {
         if let Some(own) = &self.expect
             && !bound_click_reaches(hit.map(|h| h.host.window_id), own)
         {
-            log::info!(
+            tracing::info!(
                 "input: press at {at:?} found {:?} there, not the element's window {own:?}; nothing sent",
                 hit.map(|h| h.host.window_id)
             );
@@ -112,7 +112,7 @@ impl Worker {
         if let Some(aim) = self.aim
             && !press_reaches(aim, hit.map(|h| (h.target.window_id, h.host.window_id)))
         {
-            log::info!(
+            tracing::info!(
                 "input: press at {at:?} found {:?} there, not the pop-up {aim} it was aimed at; nothing sent",
                 hit.map(|h| h.target.window_id)
             );
@@ -136,11 +136,11 @@ impl Worker {
                     return Some(host);
                 }
             }
-            log::info!("input: no window at {at:?}");
+            tracing::info!("input: no window at {at:?}");
             return None;
         };
         let target = hit.target;
-        log::debug!("input: press at {at:?} goes to {target:?}");
+        tracing::debug!("input: press at {at:?} goes to {target:?}");
         // The windows the press was hit-tested in, taken a moment ago.
         let windows = self.cache.as_ref().map_or_else(hits, |(l, _)| l.clone());
         let within_display = cg::active_displays()
@@ -155,7 +155,7 @@ impl Worker {
             })
         {
             // No gesture: the release that follows has nothing to send.
-            log::debug!("input: pressed the menu item at {at:?}");
+            tracing::debug!("input: pressed the menu item at {at:?}");
             return Some(target);
         }
         if hit.layer != popup_menu
@@ -180,7 +180,7 @@ impl Worker {
             && is_front(target.pid)
             && is_list(&windows, at)
         {
-            log::debug!("input: press on a list of the front app at {at:?}, focus kept");
+            tracing::debug!("input: press on a list of the front app at {at:?}, focus kept");
         } else {
             // The turn can wait for another display's input to the app:
             // check an element's click again before the focus goes out.
@@ -262,7 +262,7 @@ impl Worker {
         if let Some(aim) = self.aim {
             let now = topmost_hit_in(&hits(), at).map(|h| (h.target.window_id, h.host.window_id));
             if !press_reaches(aim, now) {
-                log::info!(
+                tracing::info!(
                     "input: press at {at:?} now finds {now:?} there, not the pop-up {aim} it was aimed at; nothing sent"
                 );
                 self.closed = true;
@@ -273,7 +273,7 @@ impl Worker {
             let ids = |h: &Hit| (h.target.window_id, h.host.window_id);
             let now = topmost_hit_in(&hits(), at).map(|h| ids(&h));
             if !press_still_bound(ids(&hit), now, own) {
-                log::info!(
+                tracing::info!(
                     "input: press at {at:?} now finds {now:?} there, not {:?} of the element's windows {own:?}; nothing sent",
                     ids(&hit)
                 );
@@ -282,7 +282,7 @@ impl Worker {
             }
         }
         if self.check_front && !crate::mac::shared_app::posts_to(hit.host) {
-            log::info!(
+            tracing::info!(
                 "input: press at {at:?}: the user's window of its app has focus now; nothing sent"
             );
             self.front_took = Some(hit.host);
@@ -323,7 +323,7 @@ impl Worker {
             return false;
         }
         self.focus_waking(hit.target, false);
-        log::debug!(
+        tracing::debug!(
             "input: holding window {} by its title bar",
             hit.target.window_id
         );

@@ -168,7 +168,7 @@ pub(in crate::control::agent) async fn transfer_window_inner(
         return Err(err);
     }
     xfer.stop_holders_input(from_lifetime, cx);
-    log::info!(
+    tracing::info!(
         "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
         why.as_str()
     );
@@ -272,7 +272,7 @@ impl Xfer<'_> {
                 stopped
             });
             if stopped > 0 {
-                log::info!(
+                tracing::info!(
                     "display {from}: {stopped} input request(s) on window {w} stopped, the window went to another session"
                 );
             }

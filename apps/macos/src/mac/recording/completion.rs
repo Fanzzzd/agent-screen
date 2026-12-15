@@ -252,14 +252,14 @@ fn wait_for_deferred_with(
 /// logged.
 pub(super) fn stop_stream(stream: &SCStream) {
     if let Err(error) = stream.stop_capture() {
-        log::debug!("recording: stopping the stream failed: {error:?}");
+        tracing::debug!("recording: stopping the stream failed: {error:?}");
     }
 }
 
 /// Detach `output` from `stream`; false when macOS refused.
 pub(super) fn detach_output(stream: &SCStream, output: &SCRecordingOutput) -> bool {
     if let Err(error) = stream.remove_recording_output(output) {
-        log::debug!("recording: detaching the output failed: {error:?}");
+        tracing::debug!("recording: detaching the output failed: {error:?}");
         return false;
     }
     true
@@ -312,7 +312,7 @@ fn run_deferred_unlink(
             match guard.finish_unless_shutting_down() {
                 Ok(()) => {
                     cb_handle.release_sender();
-                    log::warn!(
+                    tracing::warn!(
                         "recording deferred cleanup timed out after {} s without delegate callback for {}; releasing wait guard (any late callback or delegate drop will still unlink it)",
                         DEFERRED_CLEANUP_WAIT.as_secs(),
                         file.display()
@@ -395,7 +395,7 @@ pub(super) fn defer_unlink_after_terminal(
     if cb_handle.arm_delete(&file) {
         return;
     }
-    log::warn!(
+    tracing::warn!(
         "recording teardown did not confirm delegate completion for {}; deferring partial cleanup for up to {} s",
         file.display(),
         DEFERRED_CLEANUP_WAIT.as_secs()
@@ -411,7 +411,7 @@ pub(super) fn defer_unlink_after_terminal(
             }
         });
     if spawned.is_err() {
-        log::warn!("recording: failed to spawn deferred cleanup watcher; waiting inline");
+        tracing::warn!("recording: failed to spawn deferred cleanup watcher; waiting inline");
         if let Some((finished, file, cb_handle, guard)) = payload.lock().take() {
             run_deferred_unlink(&finished, &file, &cb_handle, guard);
         }
@@ -444,10 +444,10 @@ pub(super) fn write_timeline_footer(
         "{}",
         recording_playback::timeline_end(seconds, complete)
     ) {
-        log::warn!("timeline of {}: {error}", video.display());
+        tracing::warn!("timeline of {}: {error}", video.display());
     }
     if let Err(error) = writer.flush() {
-        log::warn!("timeline footer flush: {error}");
+        tracing::warn!("timeline footer flush: {error}");
     }
 }
 
@@ -574,7 +574,7 @@ pub(super) fn defer_wait_after_terminal(
                             break true;
                         }
                         state.cb_handle.release_sender();
-                        log::warn!(
+                        tracing::warn!(
                             "late video writer for {} did not report completion before wait limit; writing incomplete footer",
                             state.video.display()
                         );
@@ -604,7 +604,7 @@ pub(super) fn defer_wait_after_terminal(
             drop(guard);
         });
     if spawned.is_err() {
-        log::warn!("recording: failed to spawn late video watcher; finalizing inline");
+        tracing::warn!("recording: failed to spawn late video watcher; finalizing inline");
         if let Some(mut state) = state_box.lock().take() {
             write_timeline_footer(&mut state.writer, &state.video, state.seconds, false);
             state.cb_handle.release_sender();

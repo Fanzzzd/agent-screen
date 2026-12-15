@@ -98,7 +98,7 @@ impl Shell {
                 // touch since, read now, with nothing awaited before the
                 // observer arms, keeps the grant shut.
                 if mode == autonomy::Mode::Auto && activity::idle_ms_now() < hands.rest_ms() {
-                    log::info!("autonomy: the user touched after the sample; no grant yet");
+                    tracing::info!("autonomy: the user touched after the sample; no grant yet");
                     shell.set_mode_wait(Some(ModeWait::Hands(Busy::Active)), cx);
                     shell.relook_mode(sample_ms, cx);
                     return;
@@ -126,7 +126,7 @@ impl Shell {
                     shell.relook_mode(sample_ms, cx);
                     return;
                 }
-                log::info!(
+                tracing::info!(
                     "autonomy: {} opened a grant (idle {} ms)",
                     mode.as_str(),
                     hands.idle_ms
@@ -174,10 +174,10 @@ impl Shell {
         }
         match (was, wait) {
             (_, Some(ModeWait::Blocked(blocker))) => {
-                log::info!("autonomy: the grant waits: {}", blocker.waiting_on());
+                tracing::info!("autonomy: the grant waits: {}", blocker.waiting_on());
             }
             (Some(ModeWait::Blocked(blocker)), _) => {
-                log::info!("autonomy: no longer {}", blocker.waiting_on());
+                tracing::info!("autonomy: no longer {}", blocker.waiting_on());
             }
             _ => {}
         }
@@ -335,7 +335,7 @@ impl Shell {
                         popup.learn_after(restored_to);
                     }
                     if !confirmed && armed_hold::held() > 0 {
-                        log::info!(
+                        tracing::info!(
                             "autonomy: the saved front isn't in front; held keys are dropped"
                         );
                     }
@@ -347,7 +347,7 @@ impl Shell {
                 })
                 .await;
             this.update(cx, |shell, cx| {
-                log::info!(
+                tracing::info!(
                     "autonomy: the grant the mode opened ended{}",
                     if touched { " at the user's touch" } else { "" }
                 );

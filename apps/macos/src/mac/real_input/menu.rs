@@ -39,7 +39,7 @@ fn close_menu(title: &crate::mac::ax::Element) {
     // The loan holds the process's input gate, so this skips it.
     // SAFETY: `menu` is a live AXUIElement, and `cancel` is a live CFString borrowed for the call.
     let error = unsafe { menu.perform_action(&cancel) };
-    log::info!("input queue: closed the menu with AXCancel ({error:?})");
+    tracing::info!("input queue: closed the menu with AXCancel ({error:?})");
 }
 
 /// Where the Agent Display's menu bar shows `title`, read from where
@@ -51,7 +51,7 @@ fn title_on_display(title: &crate::mac::ax::Element, area: Rect) -> Option<(f64,
         .map(crate::mac::cg::display_bounds)
         .find(|b| b.contains(frame.mid()))?;
     let at = menu_press::title_point(frame, screen, area);
-    log::info!(
+    tracing::info!(
         "input queue: menu bar title at {frame:?} on screen {screen:?}; on the display at {at:?}"
     );
     at
@@ -67,7 +67,7 @@ fn title_there(pid: i32, name: &str, at: (f64, f64)) -> bool {
             && crate::mac::ax::string_attribute(element, "AXTitle").as_deref() == Some(name)
     });
     if !ok {
-        log::debug!(
+        tracing::debug!(
             "input queue: at {at:?} the screen shows {:?}",
             seen.map(|(owner, e)| (
                 owner,
@@ -123,7 +123,7 @@ fn wait_for_menu(
         }
         if opened.elapsed() > MENU_OPENS {
             let seen = open_frame(menu);
-            log::info!("input queue: menu {depth} not open on {area:?}; it reports {seen:?}");
+            tracing::info!("input queue: menu {depth} not open on {area:?}; it reports {seen:?}");
             return Err(if seen.is_some() {
                 "the menu opened outside the Agent Display"
             } else {
@@ -224,7 +224,7 @@ pub(crate) fn pick_menu_item(
             Ok(frame) => frame,
             Err(why) => return stop(why),
         };
-        log::info!("input queue: menu {depth} open at {frame:?}, display {area:?}");
+        tracing::info!("input queue: menu {depth} open at {frame:?}, display {area:?}");
         let Some(spot) = crate::mac::ax::frame(item).filter(|f| menu_press::on_display(*f, area))
         else {
             return stop("the menu item is not on the Agent Display");

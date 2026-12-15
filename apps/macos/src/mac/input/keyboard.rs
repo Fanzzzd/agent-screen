@@ -71,7 +71,7 @@ impl Worker {
                 pid: target.pid,
                 window_id: other,
             };
-            log::debug!(
+            tracing::debug!(
                 "input: keys in {target:?}'s app were in window {}",
                 other.window_id
             );
@@ -102,13 +102,13 @@ impl Worker {
                 return;
             }
             if let Some(at) = at {
-                log::debug!(
+                tracing::debug!(
                     "input: waking {target:?} at {at:?}, key window {before:?}, focus record {record}"
                 );
                 self.wake_at_checked(target, at, record, stopped);
                 return;
             }
-            log::debug!("input: no empty title bar to wake {target:?}");
+            tracing::debug!("input: no empty title bar to wake {target:?}");
         }
         if stopped() {
             return;
@@ -119,7 +119,7 @@ impl Worker {
             self.mark_focused(target);
         } else {
             // Not marked: the next input reads the key window again.
-            log::debug!(
+            tracing::debug!(
                 "input: {target:?}'s app didn't name its key window in time; no focus record"
             );
         }
@@ -209,7 +209,7 @@ impl Worker {
                 .filter(|f| on_agent_display(f.window_id))
                 .and_then(crate::mac::ax::is_main)
                 .unwrap_or(false);
-            log::debug!(
+            tracing::debug!(
                 "input: hand-back to {window:?}: focused {now:?}, agent's window {agent:?} main {agent_main}"
             );
             let step = hand_back(
@@ -233,7 +233,7 @@ impl Worker {
                 && {
                     let main =
                         crate::mac::ax::make_main_if(window, || !stopped.load(Ordering::Acquire));
-                    log::debug!(
+                    tracing::debug!(
                         "input: focus back to {window:?} from {now:?}: made main through accessibility {main}, focused now {:?}",
                         crate::mac::ax::focused_window_id(window.pid)
                     );
@@ -249,7 +249,7 @@ impl Worker {
             match after_hand_back(step, written, failures) {
                 Some(failures) => {
                     if failures > 0 {
-                        log::debug!(
+                        tracing::debug!(
                             "input: hand-back to {window:?} failed {failures} times; again in {HAND_BACK_RETRY_MS} ms"
                         );
                         self.retry_at =
@@ -258,7 +258,7 @@ impl Worker {
                     self.restore.push((window, failures));
                 }
                 None if step != HandBack::Leave && !written => {
-                    log::warn!("input: gave up handing focus back to {window:?}");
+                    tracing::warn!("input: gave up handing focus back to {window:?}");
                 }
                 None => {}
             }
@@ -278,7 +278,7 @@ impl Worker {
         // closed or left, and the app would send the key to its own key
         // window, maybe the user's.
         let Some(()) = self.focus_something(within) else {
-            log::debug!("input: key {code} dropped, no window on the display");
+            tracing::debug!("input: key {code} dropped, no window on the display");
             return;
         };
         self.key(code, down, flags, false);
@@ -288,7 +288,7 @@ impl Worker {
     /// focused as for the user's keys.
     pub(super) fn viewer_text(&mut self, text: &str, within: Rect) {
         let Some(()) = self.focus_something(within) else {
-            log::debug!("input: composed text dropped, no window on the display");
+            tracing::debug!("input: composed text dropped, no window on the display");
             return;
         };
         let Some(target) = self.focused else {
@@ -337,7 +337,7 @@ impl Worker {
     /// an agent's chord, whose codes are ANSI key positions.
     pub(super) fn key(&mut self, code: u16, down: bool, flags: CGEventFlags, ansi: bool) {
         let Some(target) = self.focused else {
-            log::debug!("input: key {code} dropped, no window focused");
+            tracing::debug!("input: key {code} dropped, no window focused");
             return;
         };
         self.key_to(target, code, down, flags, ansi);
@@ -390,7 +390,7 @@ impl Worker {
         if !panel.needs_wake(&self.pressed_panels) {
             return;
         }
-        log::debug!("input: waking file panel {:?}", panel.target);
+        tracing::debug!("input: waking file panel {:?}", panel.target);
         if self.wake_checked(panel.target, panel.bounds, stopped) {
             self.pressed_panels.push(id);
         }
@@ -518,7 +518,7 @@ impl Worker {
         if stopped() {
             return None;
         }
-        log::debug!(
+        tracing::debug!(
             "input: keys go to {:?} (app window {:?})",
             target.target,
             target.host
@@ -565,7 +565,7 @@ impl Worker {
             && !stopped()
             && crate::mac::ax::make_main_if(target, || !stopped())
         {
-            log::debug!("input: made {target:?} main through accessibility");
+            tracing::debug!("input: made {target:?} main through accessibility");
             if stopped() {
                 return false;
             }
@@ -577,7 +577,7 @@ impl Worker {
         // Still another session's window, as behind its dialog: the keys
         // would reach it (ADR 0030, App Turn).
         if let KeyWindow::OtherSession(id) = reach {
-            log::warn!(
+            tracing::warn!(
                 "input: keys for {target:?} refused: its app's focused window {id} is on another Agent Display"
             );
             if let Some(holder) = display_id_of(id) {
@@ -591,7 +591,7 @@ impl Worker {
         let KeyWindow::Elsewhere(focused) = reach else {
             return true;
         };
-        log::warn!(
+        tracing::warn!(
             "input: keys for {target:?} refused: its app's focused window {focused:?} is off the Agent Displays"
         );
         let window = focused.and_then(|id| windows.iter().find(|w| w.target.window_id == id));

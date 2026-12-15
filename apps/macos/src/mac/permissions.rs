@@ -217,7 +217,7 @@ pub(crate) fn relaunch_bundle(bundle: &std::path::Path) {
         .arg(bundle)
         .spawn()
     {
-        log::warn!("permissions: could not schedule the relaunch: {error}");
+        tracing::warn!("permissions: could not schedule the relaunch: {error}");
     }
 }
 
@@ -293,7 +293,7 @@ pub(crate) fn reset_script() -> Result<Script, String> {
 /// Start `script` apart from this process, which it outlives.
 pub(crate) fn spawn_reset(script: &Script) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    log::info!("reset permissions after exit: {:?}", script.steps);
+    tracing::info!("reset permissions after exit: {:?}", script.steps);
     std::process::Command::new(&script.program)
         .args(&script.args)
         .stdin(std::process::Stdio::null())

@@ -73,7 +73,7 @@ impl Shell {
             return;
         }
         let Some((screen, _)) = self.host_screen() else {
-            log::debug!("crash card: no screen to show it on");
+            tracing::debug!("crash card: no screen to show it on");
             self.crash_card_shown = false;
             return;
         };
@@ -125,7 +125,7 @@ impl Shell {
                 if preview {
                     shell.previews.reports.insert(id);
                 }
-                log::info!("a crash report waits on the Bug Report Card");
+                tracing::info!("a crash report waits on the Bug Report Card");
                 shell.sync_card(cx);
             })
             .ok();
@@ -176,8 +176,8 @@ impl Shell {
     ) -> Filed {
         let filed = self.reports.file(filing, via, crate::reports::now_ms());
         match &filed {
-            Filed::Waiting(_) => log::info!("a bug report waits on the card"),
-            Filed::Send => log::info!("the relay may file a bug report"),
+            Filed::Waiting(_) => tracing::info!("a bug report waits on the card"),
+            Filed::Send => tracing::info!("the relay may file a bug report"),
             _ => {}
         }
         crate::reports::save(&self.reports);
@@ -285,7 +285,7 @@ impl Shell {
             return;
         };
         let Some((screen, _)) = self.host_screen() else {
-            log::debug!("bug report card: no screen to show it on");
+            tracing::debug!("bug report card: no screen to show it on");
             return;
         };
         let (w, h) = (
@@ -374,7 +374,7 @@ impl Shell {
     pub(crate) fn update_restart(&mut self, cx: &mut Context<Self>) {
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
         if self.update_notice.restart(agents) {
-            log::info!("update: the user chose Restart to Update on the card");
+            tracing::info!("update: the user chose Restart to Update on the card");
             update::install();
         }
         self.sync_card(cx);
@@ -429,7 +429,7 @@ impl Shell {
             return;
         }
         let Some((screen, _)) = self.host_screen() else {
-            log::debug!("update card: no screen to show it on");
+            tracing::debug!("update card: no screen to show it on");
             self.update_card_shown = false;
             return;
         };
@@ -510,7 +510,7 @@ impl Shell {
                     return;
                 }
                 if gate.check(in_use) {
-                    log::info!("update: no display is in use, so it installs");
+                    tracing::info!("update: no display is in use, so it installs");
                     update::install();
                     this.update(cx, |shell, cx| {
                         shell.watching_updates = false;

@@ -128,7 +128,7 @@ pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome
             let pressed = crate::mac::devtools::close_agents_window(target)
                 || (!crate::mac::devtools::is_agents(target.pid) && ax::close(target).is_ok());
             if !pressed {
-                log::warn!("window {} has no close button that works", target.window_id);
+                tracing::warn!("window {} has no close button that works", target.window_id);
             }
             pressed
         })
@@ -179,13 +179,13 @@ pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if !open.is_empty() {
-        log::info!(
+        tracing::info!(
             "{} window(s) still open after closing, maybe asking to save",
             open.len()
         );
     }
     if !stayed.is_empty() {
-        log::warn!(
+        tracing::warn!(
             "{} window(s) couldn't leave the display during dismissal",
             stayed.len()
         );
@@ -209,14 +209,14 @@ pub(crate) fn give_back(
         // can't go home claimed stays where it is rather than going
         // anywhere AeroSpace or the user's screen could have it.
         if !claims::claim_confirmed(target.window_id, stage) {
-            log::warn!(
+            tracing::warn!(
                 "window {} not returned: its claim for the user stand-in stage wasn't published",
                 target.window_id
             );
             return false;
         }
         if let Err(error) = ax::set_frame(target, home.frame) {
-            log::warn!(
+            tracing::warn!(
                 "could not return window {} to the user stand-in stage: {error:?}",
                 target.window_id
             );
@@ -229,20 +229,20 @@ pub(crate) fn give_back(
     // the user put it there (ADR 0017). Claimed for that display, AeroSpace
     // leaves it there.
     if let Some(home) = home.filter(|h| !h.minimized)
-        && let Some(display) = unheld_home(home)
+        && let Some(display_id) = unheld_home(home)
     {
-        claims::claim(target.window_id, display);
+        claims::claim(target.window_id, display_id);
         if ax::set_frame(target, home.frame).is_ok()
-            && windows::physically_on_display(display, target)
+            && windows::physically_on_display(display_id, target)
         {
-            log::info!(
-                "window {} went back to display {display}, which no session holds",
+            tracing::info!(
+                "window {} went back to display {display_id}, which no session holds",
                 target.window_id
             );
             return true;
         }
-        log::info!(
-            "window {} didn't go back to display {display}; it goes to the user's screen",
+        tracing::info!(
+            "window {} didn't go back to display {display_id}; it goes to the user's screen",
             target.window_id
         );
     }
@@ -260,9 +260,9 @@ pub(crate) fn give_back(
             {
                 return true;
             }
-            Ok(()) => log::warn!("window {window} went back to the Dock but stays claimed"),
+            Ok(()) => tracing::warn!("window {window} went back to the Dock but stays claimed"),
             Err(windows::PutBackError::FrameNotRestored) => {
-                log::warn!(
+                tracing::warn!(
                     "window {window} went back to the Dock, but its old frame couldn't be restored"
                 );
                 if claims::display_of(window).is_none() || claims::release_once_off(window, true) {
@@ -270,7 +270,7 @@ pub(crate) fn give_back(
                 }
             }
             Err(error) => {
-                log::warn!("could not put window {window} back in the Dock: {error}");
+                tracing::warn!("could not put window {window} back in the Dock: {error}");
             }
         }
         // Never on to the user's screen: un-minimized, it would draw
@@ -297,7 +297,7 @@ pub(crate) fn give_back(
             if let Some(display) = claimed {
                 claims::claim(window, display);
             }
-            log::info!(
+            tracing::info!(
                 "window {window} didn't leave its Agent Display for workspace {workspace} (moved: {moved}); moving it directly"
             );
         }
@@ -328,11 +328,13 @@ pub(crate) fn give_back(
     match windows::place(target, cg::main_display(), main_name) {
         Ok(()) if claims::release_once_off(window, true) => true,
         Ok(()) => {
-            log::warn!("could not return window {window}: it isn't seen off the Agent Displays");
+            tracing::warn!(
+                "could not return window {window}: it isn't seen off the Agent Displays"
+            );
             false
         }
         Err(error) => {
-            log::warn!("could not return window {window}: {error}");
+            tracing::warn!("could not return window {window}: {error}");
             false
         }
     }
@@ -353,7 +355,7 @@ fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
             claims::release(window);
             return true;
         }
-        log::warn!("could not return window {window}: its frame wasn't set: {error:?}");
+        tracing::warn!("could not return window {window}: its frame wasn't set: {error:?}");
         return false;
     }
     let moved = cg::move_window_to_space(window, space);
@@ -364,7 +366,7 @@ fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(50));
         landed = on_space();
     }
-    log::info!(
+    tracing::info!(
         "window {window} back to Space {space} it came from: moved {moved}, landed {landed}"
     );
     if landed {
@@ -379,7 +381,7 @@ fn to_space(target: WindowTarget, frame: Rect, space: u64) -> bool {
     if let Some(before) = before
         && let Err(error) = ax::set_frame(target, before)
     {
-        log::warn!(
+        tracing::warn!(
             "window {window} didn't land on Space {space} and its frame wasn't put back: {error:?}"
         );
     }

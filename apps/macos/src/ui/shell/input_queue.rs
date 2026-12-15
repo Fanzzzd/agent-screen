@@ -43,7 +43,7 @@ impl Shell {
             had
         });
         if previewed {
-            log::info!("display {id}: the hands line's preview was answered");
+            tracing::info!("display {id}: the hands line's preview was answered");
             return;
         }
         let approval = self.core.read(cx).input_queue.queue.approval();
@@ -187,12 +187,12 @@ impl Shell {
             if let Some(mode) = self.core.read(cx).input_queue.queue.mode_grant() {
                 // The next grant waits for longer rest (ADR 0025).
                 crate::mac::activity::interrupted();
-                log::info!(
+                tracing::info!(
                     "autonomy: the user touched the pointer or keyboard; the grant {} opened ends",
                     mode.as_str()
                 );
             }
-            log::info!("input queue: the user took control back");
+            tracing::info!("input queue: the user took control back");
             self.revoke_input(cx);
         }
     }
@@ -253,7 +253,9 @@ impl Shell {
             // open behind an armed hold with no glow: it ends, which lets
             // the hold go and puts the front back, and the next try waits.
             if self.core.read(cx).input_queue.queue.mode_grant().is_some() {
-                log::warn!("autonomy: the Red Glow didn't show; the grant the mode opened ends");
+                tracing::warn!(
+                    "autonomy: the Red Glow didn't show; the grant the mode opened ends"
+                );
                 self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
                 self.revoke_input(cx);
             }
@@ -344,7 +346,7 @@ impl Shell {
         // No hold belongs to a grant the user opened; one left armed
         // would swallow their next key.
         if crate::mac::armed_hold::armed() && !crate::mac::ime::borrowing() {
-            log::warn!("armed hold: still on at a user grant's end; letting go");
+            tracing::warn!("armed hold: still on at a user grant's end; letting go");
             crate::mac::armed_hold::finish(None, false);
         }
         // Keep observing through restoration: a user touch during
@@ -432,8 +434,9 @@ impl Shell {
                 .grant()
                 .map(|g| input.now().saturating_sub(g.since_ms))
         };
-        log::info!(
-            "input queue: running request {id} on display {display}, {} ms into the approval",
+        let display_id = display;
+        tracing::info!(
+            "input queue: running request {id} on display {display_id}, {} ms into the approval",
             grant_ms.unwrap_or_default()
         );
         // In YOLO the mouse is detached from the cursor for the loan.
@@ -465,7 +468,7 @@ impl Shell {
                         Err(outcome) => return (outcome, None),
                     };
                     if detach && !real_input::associate_mouse(false) {
-                        log::warn!("autonomy: the mouse couldn't be detached for the loan");
+                        tracing::warn!("autonomy: the mouse couldn't be detached for the loan");
                     }
                     let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                     let outcome = crate::loan::execute(display, plan, &ok, user_allowed);
@@ -491,7 +494,7 @@ impl Shell {
                     Outcome::Stopped(why) => (Some(why.to_string()), true),
                     Outcome::Refused(why) => (Some(why.to_string()), false),
                 };
-                log::info!("input queue: request {id} ended: {outcome:?}");
+                tracing::info!("input queue: request {id} ended: {outcome:?}");
                 let held = shell.core.update(cx, |core, cx| {
                     if real_input::touched() && core.input_queue.queue.grant().is_some() {
                         core.input_queue.revoke();
@@ -504,7 +507,7 @@ impl Shell {
                     held
                 });
                 if let Some((pid, popup, before)) = held {
-                    log::info!(
+                    tracing::info!(
                         "input queue: request {id} opened pop-up {} of app {pid}; the grant is held for it",
                         popup.window
                     );
@@ -563,10 +566,10 @@ impl Shell {
                             released
                         });
                         if released {
-                            log::info!("input queue: pop-up {window} closed; its hold ends");
+                            tracing::info!("input queue: pop-up {window} closed; its hold ends");
                             shell.drive_queue(cx);
                         } else if let Some(next) = successor {
-                            log::info!(
+                            tracing::info!(
                                 "input queue: pop-up {window} closed after typing; the hold follows pop-up {next}"
                             );
                         }

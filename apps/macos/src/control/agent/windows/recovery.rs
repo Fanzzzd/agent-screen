@@ -114,7 +114,7 @@ pub(in crate::control::agent) async fn recover_onto(
                 continue;
             }
         }
-        log::info!(
+        tracing::info!(
             "display {id}: window {} ({}) is off the user's screen; recovering it",
             target.window_id,
             w.app
@@ -135,14 +135,14 @@ pub(in crate::control::agent) async fn recover_onto(
             // The user can see it now: theirs to give, as any window on
             // their screen.
             Err(e) if e.code == NOW_ON_SCREEN => {
-                log::info!(
+                tracing::info!(
                     "display {id}: window {} came onto the user's screen before it moved; it needs their word",
                     target.window_id
                 );
                 consent.push(i);
             }
             Err(e) => {
-                log::info!(
+                tracing::info!(
                     "display {id}: window {} didn't come onto the display: {e:?}",
                     target.window_id
                 );
@@ -280,7 +280,7 @@ pub(in crate::control::agent) async fn reopen_for_place(
     earlier: Option<ControlError>,
     cx: &mut AsyncApp,
 ) -> Reply {
-    log::info!("display {id}: {name} has no window on screen; reopening it onto the display");
+    tracing::info!("display {id}: {name} has no window on screen; reopening it onto the display");
     let reopen_only = wanted.and_then(|w| u32::try_from(w).ok());
     let launched = launch(
         core,

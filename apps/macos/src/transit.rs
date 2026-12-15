@@ -22,7 +22,7 @@ pub(crate) fn load() -> bool {
 
 pub(crate) fn save(on: bool) {
     if !crate::state::store().put(&Setting { on }) {
-        log::warn!("transit: couldn't save the setting");
+        tracing::warn!("transit: couldn't save the setting");
     }
 }
 
@@ -67,7 +67,7 @@ pub(crate) async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<Displ
             Ok(Some((handle, name))) => c.adopt(handle, name, DEFAULT_SIZE, None, cx),
             Ok(None) => None,
             Err(why) => {
-                log::info!("transit: no display for it ({why}); the windows go home");
+                tracing::info!("transit: no display for it ({why}); the windows go home");
                 None
             }
         }?;
@@ -78,11 +78,11 @@ pub(crate) async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<Displ
         }
         if !c.displays.transit.enabled {
             // Turned off while macOS made it: nothing waits, and it closes.
-            log::info!("transit: the setting went off; display {id} closes");
+            tracing::info!("transit: the setting went off; display {id} closes");
             c.close_transit_if_empty(cx);
             return None;
         }
-        log::info!("transit: display {id} is the Transit Display");
+        tracing::info!("transit: display {id} is the Transit Display");
         crate::lifecycle::note("transit", id, "");
         c.displays.transit.begin_arrival();
         Some(id)
@@ -142,7 +142,7 @@ pub(crate) async fn send(
     let on_to = match &placed {
         Ok(()) => true,
         Err(error) => {
-            log::warn!("transit: window {w} didn't reach display {to}: {error}");
+            tracing::warn!("transit: window {w} didn't reach display {to}: {error}");
             cx.background_executor()
                 .spawn(async move { crate::mac::windows::physically_on_display(to, target) })
                 .await
@@ -157,7 +157,7 @@ pub(crate) async fn send(
                 Sent::Failed
             }
             AfterSend::HomeFromTransit => {
-                log::info!(
+                tracing::info!(
                     "transit: window {w} is on display {to} as the setting went off or the display closed"
                 );
                 c.displays
@@ -176,9 +176,9 @@ pub(crate) async fn send(
                     },
                 );
                 if placed.is_err() {
-                    log::info!("transit: window {w} is on display {to} anyway; it waits there");
+                    tracing::info!("transit: window {w} is on display {to} anyway; it waits there");
                 } else {
-                    log::info!("transit: window {w} waits on display {to}");
+                    tracing::info!("transit: window {w} waits on display {to}");
                 }
                 Sent::Waits
             }

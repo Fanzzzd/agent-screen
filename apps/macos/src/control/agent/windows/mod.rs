@@ -95,7 +95,7 @@ fn check_refused_write(
     (area, scale): (Rect, f64),
 ) -> Result<(), String> {
     let write = agent_screen_model::placement::frame_write(before, frame, bounds);
-    log::info!(
+    tracing::info!(
         "window {}: the app answered a frame write with an error; {write:?}, at {bounds:?} for {frame:?}",
         target.window_id
     );
@@ -223,7 +223,7 @@ pub(super) async fn frame_window(
         })
         .await;
         if raised != agent_screen_model::placement::RaiseStep::Front {
-            log::info!(
+            tracing::info!(
                 "window {}: placed on display {id}, not raised: {raised:?}",
                 target.window_id
             );
@@ -324,7 +324,7 @@ pub(super) async fn move_between_own(
         }
         Ok(())
     })?;
-    log::info!(
+    tracing::info!(
         "window {} moved from display {from} to display {to}, both of one session",
         target.window_id
     );

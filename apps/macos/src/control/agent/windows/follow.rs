@@ -250,7 +250,7 @@ impl<'a> Settling<'a> {
         match new_window::next(self.follow, closed, other) {
             Next::Keep => {}
             Next::Switch(other) => {
-                log::info!(
+                tracing::info!(
                     "window {} closed while placing; following {} of the same app",
                     self.target.window_id,
                     other.window_id
@@ -519,7 +519,7 @@ async fn claim_reopened(
             .or_else(|| records.first())
             .map_or((origin, None), |(_, r)| (r.origin, r.home.clone()));
         for (d, _) in &records {
-            log::info!(
+            tracing::info!(
                 "launch: display {d}'s stale record of window {wid} moves to display {id} with the reopen"
             );
             c.displays.forget_on(*d, wid);

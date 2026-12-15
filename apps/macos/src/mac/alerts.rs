@@ -51,7 +51,7 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
             continue;
         }
         let Some(element) = super::ax::window_element(window.target) else {
-            log::warn!(
+            tracing::warn!(
                 "{} window {} is on an agent display or the closet and accessibility can't reach it",
                 window.owner_name,
                 window.target.window_id

@@ -382,7 +382,7 @@ impl Peek {
             // As it last looked, deaf to clicks: its display is gone.
             let look = self.looks.get(id).cloned();
             if cfg!(debug_assertions) {
-                log::debug!("peek leaving {id} as drawn {}", look.is_some());
+                tracing::debug!("peek leaving {id} as drawn {}", look.is_some());
             }
             let ghost = match look {
                 Some(look) => tile(
@@ -572,6 +572,6 @@ fn log_card(width: f32) {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        log::debug!("peek drawn {width} at {ms}");
+        tracing::debug!("peek drawn {width} at {ms}");
     }
 }

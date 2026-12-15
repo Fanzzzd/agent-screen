@@ -295,7 +295,9 @@ impl Shell {
                     {
                         element.perform("AXPress");
                     } else {
-                        log::info!("menu strip: no window of the app on the display, not pressed");
+                        tracing::info!(
+                            "menu strip: no window of the app on the display, not pressed"
+                        );
                     }
                 })
                 .detach();

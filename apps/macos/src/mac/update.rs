@@ -132,7 +132,7 @@ define_class!(
         ) {
             if !item_allowed(item) {
                 let version = display_version(item);
-                log::info!(
+                tracing::info!(
                     "update: canceling disallowed {version} installer because channel is {}",
                     channel().as_str()
                 );
@@ -161,7 +161,7 @@ define_class!(
         #[unsafe(method(showReadyToInstallAndRelaunch:))]
         fn show_ready_to_install(&self, reply: &DynBlock<dyn Fn(isize)>) {
             if channel() == Channel::Stable && ACTIVE_ITEM_NIGHTLY.with(Cell::get) {
-                log::info!("update: canceling ready nightly install because channel is stable");
+                tracing::info!("update: canceling ready nightly install because channel is stable");
                 ACTIVE_ITEM_NIGHTLY.with(|f| f.set(false));
                 CANCEL_PREPARED.with(|c| c.set(false));
                 reply.call((SPU_USER_UPDATE_CHOICE_SKIP,));
@@ -224,7 +224,7 @@ define_class!(
                 return Bool::YES;
             }
             let version = display_version(item);
-            log::info!(
+            tracing::info!(
                 "update: declining {version} because channel is {}",
                 channel().as_str()
             );
@@ -262,7 +262,7 @@ define_class!(
         ) -> Bool {
             if !item_allowed(item) {
                 let version = display_version(item);
-                log::info!(
+                tracing::info!(
                     "update: rejecting downloaded {version} because channel is {}",
                     channel().as_str()
                 );
@@ -311,7 +311,7 @@ define_class!(
         ) -> Bool {
             if !item_allowed(item) {
                 let version = display_version(item);
-                log::info!(
+                tracing::info!(
                     "update: ignoring relaunch for {version} because channel is {}",
                     channel().as_str()
                 );
@@ -342,13 +342,13 @@ fn sparkle_install(install: &DynBlock<dyn Fn()>) -> Box<dyn Fn()> {
 fn ready(version: String, install: Box<dyn Fn()>) {
     let active = channel();
     if !agent_screen_model::update::channel_allows(active, &version) {
-        log::info!(
+        tracing::info!(
             "update: ignoring {version} because channel is {}",
             active.as_str()
         );
         return;
     }
-    log::info!("update: {version} is downloaded and waits to be installed");
+    tracing::info!("update: {version} is downloaded and waits to be installed");
     PENDING.with(|p| *p.borrow_mut() = Some((version, install)));
     native::send(Native::UpdateReady);
 }
@@ -429,7 +429,7 @@ pub(crate) fn set_channel(channel: Channel) -> bool {
         *cached = Some(channel);
     }
     save_channel(channel);
-    log::info!("update: channel is {}, feed {}", channel.as_str(), feed());
+    tracing::info!("update: channel is {}, feed {}", channel.as_str(), feed());
     if channel == Channel::Stable {
         let dropped = PENDING.with(|p| {
             let mut slot = p.borrow_mut();
@@ -443,7 +443,7 @@ pub(crate) fn set_channel(channel: Channel) -> bool {
             }
         });
         if let Some(version) = dropped {
-            log::info!("update: dropped pending nightly {version} after switching to stable");
+            tracing::info!("update: dropped pending nightly {version} after switching to stable");
             native::send(Native::UpdateReady);
         }
         // Abort any in-flight Nightly download (via old SPUUpdater dealloc)
@@ -469,7 +469,7 @@ fn load_channel() -> Channel {
 
 fn save_channel(channel: Channel) {
     if !crate::state::store().put(&channel) {
-        log::warn!("update: couldn't save the channel");
+        tracing::warn!("update: couldn't save the channel");
     }
 }
 
@@ -491,7 +491,7 @@ pub(crate) fn start() {
         // Sparkle, signed with the app, from its own Frameworks folder.
         // SAFETY: loads Sparkle from this app's own signed Frameworks folder, on the main thread; its initialisers have no preconditions of ours.
         if !unsafe { bundle.load() } {
-            log::warn!("update: couldn't load {path}");
+            tracing::warn!("update: couldn't load {path}");
             return;
         }
     }
@@ -552,11 +552,11 @@ fn finish_disarming() {
 
 fn start_updater() -> bool {
     let Some(updater_class) = AnyClass::get(c"SPUUpdater") else {
-        log::warn!("update: Sparkle has no SPUUpdater");
+        tracing::warn!("update: Sparkle has no SPUUpdater");
         return false;
     };
     let Some(driver_class) = AnyClass::get(c"SPUStandardUserDriver") else {
-        log::warn!("update: Sparkle has no SPUStandardUserDriver");
+        tracing::warn!("update: Sparkle has no SPUStandardUserDriver");
         return false;
     };
     let host = NSBundle::mainBundle();
@@ -601,11 +601,11 @@ fn start_updater() -> bool {
     let started: Bool =
         unsafe { msg_send![&*updater, startUpdater: std::ptr::null_mut::<*mut NSError>()] };
     if !started.as_bool() {
-        log::warn!("update: Sparkle failed to start");
+        tracing::warn!("update: Sparkle failed to start");
         STANDARD_DRIVER.with(|d| *d.borrow_mut() = None);
         return false;
     }
-    log::info!(
+    tracing::info!(
         "update: Sparkle started, channel {}, feed {}",
         channel().as_str(),
         feed()
@@ -667,21 +667,21 @@ pub(crate) fn install() {
     if let Some((version, block)) = pending {
         let active = channel();
         if !agent_screen_model::update::channel_allows(active, &version) {
-            log::info!(
+            tracing::info!(
                 "update: dropping pending {version} because channel is {}",
                 active.as_str()
             );
             native::send(Native::UpdateReady);
             return;
         }
-        log::info!("update: installing and restarting");
+        tracing::info!("update: installing and restarting");
         block();
     }
 }
 
 pub(crate) fn set_agents_using(count: usize) {
     if AGENTS_USING.swap(count, Ordering::Relaxed) != count {
-        log::debug!("update: agents use {count} Agent Displays");
+        tracing::debug!("update: agents use {count} Agent Displays");
     }
 }
 
@@ -701,6 +701,6 @@ pub(crate) fn load_told() -> Option<String> {
 pub(crate) fn save_told(version: &str) {
     use agent_screen_store::records::UpdateTold;
     if !crate::state::store().put(&UpdateTold(version.into())) {
-        log::warn!("update: couldn't save the version told");
+        tracing::warn!("update: couldn't save the version told");
     }
 }

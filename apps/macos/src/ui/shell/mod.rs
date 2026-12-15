@@ -87,7 +87,7 @@ pub(crate) fn open_with(args: &[&std::ffi::OsStr]) {
         .args(args)
         .spawn()
     {
-        log::warn!("could not run open: {error}");
+        tracing::warn!("could not run open: {error}");
     }
 }
 

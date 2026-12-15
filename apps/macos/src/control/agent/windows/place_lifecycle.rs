@@ -382,7 +382,7 @@ pub(in crate::control::agent) async fn place_and_hold_for_lifetime_with(
                     .into(),
             );
         }
-        log::info!(
+        tracing::info!(
             "window {} left display {id} after place_window; placing again",
             target.window_id
         );
@@ -454,7 +454,7 @@ pub(crate) async fn place_and_hold(
                     .into(),
             );
         }
-        log::info!(
+        tracing::info!(
             "window {} left display {id} after place_window; placing again",
             target.window_id
         );

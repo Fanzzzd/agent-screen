@@ -245,7 +245,7 @@ impl Core {
                             this.update(cx, |core, _| {
                                 core.end_returning_handover(id, from_lifetime, window);
                             }).ok();
-                            log::info!("display {id}: window {window} waits on the Transit Display as the display ended");
+                            tracing::info!("display {id}: window {window} waits on the Transit Display as the display ended");
                             continue;
                         }
                         crate::transit::Sent::Home(back) => {
@@ -260,7 +260,7 @@ impl Core {
                             this.update(cx, |core, _| {
                                 core.end_returning_handover(id, from_lifetime, window);
                             }).ok();
-                            log::info!("display {id}: window {window} went home from the Transit Display as its setting went off: {home}");
+                            tracing::info!("display {id}: window {window} went home from the Transit Display as its setting went off: {home}");
                             continue;
                         }
                         crate::transit::Sent::Failed => {}
@@ -278,9 +278,9 @@ impl Core {
                     core.end_returning_handover(id, from_lifetime, window);
                 }).ok();
                 if left {
-                    log::info!("display {id}: window {window} went back to the user as the display ended");
+                    tracing::info!("display {id}: window {window} went back to the user as the display ended");
                 } else {
-                    log::warn!("display {id}: window {window} didn't leave the ended display; it stays a Handover there");
+                    tracing::warn!("display {id}: window {window} didn't leave the ended display; it stays a Handover there");
                 }
             }
             if transit.is_some() {
@@ -501,7 +501,7 @@ impl Core {
             // check or replacement cannot act before `ask_window` resumes (#414).
             self.autonomy.keep(wid);
         }
-        log::info!(
+        tracing::info!(
             "display {id}: the user answered its {} request: {what}",
             kind.as_str()
         );

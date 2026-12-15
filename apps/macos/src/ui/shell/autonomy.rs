@@ -45,7 +45,7 @@ impl Shell {
             let is_auto =
                 self.mode_opened && mode_grant == Some(agent_screen_model::autonomy::Mode::Auto);
             if !shown.covered || (is_auto && shown.fresh) {
-                log::warn!(
+                tracing::warn!(
                     "red glow: sync during a loan was not ready (covered={}, fresh={}); revoking grant",
                     shown.covered,
                     shown.fresh
@@ -327,10 +327,10 @@ impl Shell {
             held
         });
         if self.core.read(cx).input_queue.queue.grant().is_some() {
-            log::info!("input queue: {why}; the grant ends");
+            tracing::info!("input queue: {why}; the grant ends");
             self.revoke_input(cx);
         } else {
-            log::info!("session: {why}");
+            tracing::info!("session: {why}");
             if held {
                 self.drive_queue(cx);
             }
@@ -470,7 +470,7 @@ impl Shell {
                     cx.activate(true);
                 }
             }
-            Err(error) => log::warn!("displays window: {error}"),
+            Err(error) => tracing::warn!("displays window: {error}"),
         }
     }
 
@@ -531,7 +531,7 @@ impl Shell {
                 self.recordings = Some(handle);
                 cx.activate(true);
             }
-            Err(error) => log::warn!("recordings window: {error}"),
+            Err(error) => tracing::warn!("recordings window: {error}"),
         }
     }
 }

@@ -313,7 +313,7 @@ async fn gcd_timer(delay: Duration) {
         // The waiter already left when this send fails.
         tx.send(()).ok();
     }) {
-        log::warn!("control: couldn't schedule the GCD timer: {e:?}");
+        tracing::warn!("control: couldn't schedule the GCD timer: {e:?}");
     }
     // A dropped sender means the timer never ran; either way the wait is over.
     rx.await.ok();

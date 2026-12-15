@@ -339,7 +339,7 @@ impl FocusGuard {
                 } else {
                     format!("its window {}", title_of(took))
                 };
-                log::warn!(
+                tracing::warn!(
                     "shared app: {what} moved {}'s focus to window {took}, restored: {restored}",
                     n.app
                 );
@@ -348,7 +348,7 @@ impl FocusGuard {
                 )))
             }
             FocusOutcome::Unknown { .. } => {
-                log::warn!(
+                tracing::warn!(
                     "shared app: {what} finished in {} but Accessibility could not verify focused window",
                     n.app
                 );

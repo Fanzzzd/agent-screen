@@ -453,7 +453,7 @@ impl Shell {
             // Give menu from the card.
             "card-help-continue" => {
                 if let Err(error) = self.answer_help(id, None, Answer::Continue, cx) {
-                    log::info!("debugShow: the Help Card answer was refused: {error:?}");
+                    tracing::info!("debugShow: the Help Card answer was refused: {error:?}");
                 }
             }
             // `card-reply-long` opens it with a draft past the limit, which

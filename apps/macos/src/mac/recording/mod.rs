@@ -68,7 +68,7 @@ fn discard(path: &Path) {
     if let Err(error) = fs_err::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("recording: removing {} failed: {error}", path.display());
+        tracing::warn!("recording: removing {} failed: {error}", path.display());
     }
 }
 
@@ -137,7 +137,7 @@ pub(crate) fn stop_all() {
         });
     }
     if !RECORDINGS.wait_idle_until(deadline) {
-        log::warn!(
+        tracing::warn!(
             "recording shutdown reached {} s with finalizers still in flight; quitting anyway",
             SHUTDOWN_WAIT.as_secs()
         );

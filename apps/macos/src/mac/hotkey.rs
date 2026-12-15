@@ -69,7 +69,7 @@ pub(crate) fn registered() -> bool {
 }
 
 unsafe extern "C" fn pressed(_next: *mut c_void, _event: *mut c_void, _user: *mut c_void) -> i32 {
-    log::info!("autonomy: the Stop chord");
+    tracing::info!("autonomy: the Stop chord");
     super::native::send(super::native::Native::StopChord);
     0
 }
@@ -100,11 +100,11 @@ fn sync_want(want: bool) {
         // reference RegisterEventHotKey wrote to HOTKEY on this main thread, and it is cleared right after this call.
         let status = unsafe { UnregisterEventHotKey(current) };
         if status != 0 {
-            log::warn!("autonomy: the Stop chord could not be unregistered: {status}");
+            tracing::warn!("autonomy: the Stop chord could not be unregistered: {status}");
         }
         HOTKEY.with(|h| h.set(std::ptr::null_mut()));
         REGISTERED.store(false, Ordering::Release);
-        log::info!("autonomy: the Stop chord is unregistered");
+        tracing::info!("autonomy: the Stop chord is unregistered");
         return;
     }
     // SAFETY: takes no arguments and only reads Carbon's process-wide event target; main thread only, as `sync_want` checked above.
@@ -128,7 +128,7 @@ fn sync_want(want: bool) {
             )
         };
         if status != 0 {
-            log::warn!("autonomy: the Stop chord's handler failed: {status}");
+            tracing::warn!("autonomy: the Stop chord's handler failed: {status}");
             return;
         }
         HANDLER.with(|h| h.set(true));
@@ -150,10 +150,10 @@ fn sync_want(want: bool) {
         )
     };
     if status != 0 || hotkey.is_null() {
-        log::warn!("autonomy: the Stop chord could not be registered: {status}");
+        tracing::warn!("autonomy: the Stop chord could not be registered: {status}");
         return;
     }
     HOTKEY.with(|h| h.set(hotkey));
     REGISTERED.store(true, Ordering::Release);
-    log::info!("autonomy: the Stop chord is registered");
+    tracing::info!("autonomy: the Stop chord is registered");
 }

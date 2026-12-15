@@ -34,7 +34,7 @@ fn write(path: &PathBuf, value: &serde_json::Value) {
         fs_err::create_dir_all(dir).ok();
     }
     if let Err(error) = fs_err::write(path, value.to_string()) {
-        log::warn!("crash: {}: {error}", path.display());
+        tracing::warn!("crash: {}: {error}", path.display());
     }
 }
 
@@ -259,7 +259,7 @@ pub(crate) fn at_launch() {
         .filter(|m| {
             let this_boot = m.from_this_boot(&boot);
             if !this_boot {
-                log::info!("crash: the running marker is from an earlier boot; not a crash");
+                tracing::info!("crash: the running marker is from an earlier boot; not a crash");
             }
             this_boot
         });
@@ -282,11 +282,11 @@ pub(crate) fn at_launch() {
         crate::reports::now_ms(),
     );
     if launch.drop_record {
-        log::info!("crash: the card showed the last crash at an earlier launch; dropped");
+        tracing::info!("crash: the card showed the last crash at an earlier launch; dropped");
         fs_err::remove_file(record_path()).ok();
     }
     if let Some(record) = &launch.show {
-        log::info!(
+        tracing::info!(
             "crash: the last launch quit unexpectedly ({:?}, version {}); the crash card offers a report",
             record.kind,
             record.version

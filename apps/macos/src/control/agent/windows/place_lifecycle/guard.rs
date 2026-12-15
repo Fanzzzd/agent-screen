@@ -216,7 +216,7 @@ impl Guard {
         {
             return self.keep_with_user(cx);
         }
-        log::info!(
+        tracing::info!(
             "window {} left display {id} after placing, for {now:?}; placing again",
             target.window_id,
         );
@@ -268,7 +268,7 @@ impl Guard {
             .unwrap_or(false)
         });
         if committed {
-            log::info!(
+            tracing::info!(
                 "window {} left display {id} after placing; the user has used its app since the reopen, so it stays with them",
                 target.window_id,
             );

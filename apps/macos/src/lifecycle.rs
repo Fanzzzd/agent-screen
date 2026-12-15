@@ -77,7 +77,7 @@ pub(crate) fn ended(
     reason: EndReason,
     session_key: Option<&str>,
 ) {
-    log::info!(target: TARGET, "ended display={id} kind={} {}", kind.as_str(), ended::log_detail(reason, session_key));
+    tracing::info!(target: TARGET, "ended display={id} kind={} {}", kind.as_str(), ended::log_detail(reason, session_key));
     let mut ends = ENDS.lock();
     if ends.len() >= DIAGNOSED_ENDS {
         ends.pop_front();

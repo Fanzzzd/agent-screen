@@ -1300,7 +1300,7 @@ impl EntityInputHandler for Viewer {
         let composing = self.marked.take().is_some();
         cx.notify();
         if !composing && range.is_some_and(|r| !r.is_empty()) {
-            log::warn!("viewer: input method replaced text already sent; left out");
+            tracing::warn!("viewer: input method replaced text already sent; left out");
             viewer_input::ignored();
             return;
         }

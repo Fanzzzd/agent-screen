@@ -163,7 +163,7 @@ pub(crate) fn socket_path() -> PathBuf {
         && let Err(e) = fs_err::create_dir_all(base)
             .and_then(|()| fs_err::set_permissions(base, std::fs::Permissions::from_mode(0o700)))
     {
-        log::warn!("control: couldn't prepare {}: {e}", base.display());
+        tracing::warn!("control: couldn't prepare {}: {e}", base.display());
     }
     path
 }
@@ -353,7 +353,7 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                         // Out of descriptors, accept fails at once each
                         // time: wait rather than spin a worker (#288).
                         Err(error) => {
-                            log::warn!("control: accept failed: {error}");
+                            tracing::warn!("control: accept failed: {error}");
                             tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                             continue;
                         }
@@ -451,7 +451,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
     // The socket's mode already keeps other users out; check the peer too.
     let credentials = stream.peer_cred().ok();
     if credentials.as_ref().map(tokio::net::unix::UCred::uid) != Some(shared.uid) {
-        log::warn!("control: refused connection {connection} from another user");
+        tracing::warn!("control: refused connection {connection} from another user");
         return;
     }
     let peer = credentials.and_then(|c| c.pid()).map(|pid| Peer {
@@ -469,13 +469,13 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
     )
     .await;
     if !matches!(read, Ok(Ok(Line::Read))) {
-        log::debug!("control: connection {connection} sent no first line: {read:?}");
+        tracing::debug!("control: connection {connection} sent no first line: {read:?}");
     }
     let first = String::from_utf8_lossy(&bytes).into_owned();
     if matches!(read, Ok(Ok(Line::Read))) {
         match agent_screen_mcp::pipe::first_line(&first) {
             FirstLine::Pipe(hello) => {
-                log::info!(
+                tracing::info!(
                     "control: pipe {} (parent {}) on connection {connection}{}",
                     hello.client.pid,
                     hello.parent_pid,
@@ -490,7 +490,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
                 })
                 .await
                 {
-                    log::warn!("control: registering connection {connection} failed: {e}");
+                    tracing::warn!("control: registering connection {connection} failed: {e}");
                 }
                 if writer
                     .write_all(&agent_screen_mcp::pipe::accept_line())
@@ -511,7 +511,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
                     if let Err(error) =
                         agent_screen_mcp::host::serve(reader, writer, client, link, ledger).await
                     {
-                        log::info!("control: pipe on connection {connection} ended: {error}");
+                        tracing::info!("control: pipe on connection {connection} ended: {error}");
                     }
                     closed.cancel();
                 }
@@ -630,7 +630,7 @@ async fn serve<R, W>(
             match read {
                 Ok(Line::Read) => {}
                 Ok(Line::TooLong) => {
-                    log::warn!(
+                    tracing::warn!(
                         "control: connection {connection} sent a line over {LINE_MAX} bytes; closing it"
                     );
                     break;

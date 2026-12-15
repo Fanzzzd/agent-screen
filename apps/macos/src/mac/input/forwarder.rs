@@ -136,7 +136,7 @@ impl Forwarder {
 
     pub(super) fn send(&self, job: impl FnOnce(&mut Worker) + Send + 'static) {
         if self.jobs.send(Box::new(job)).is_err() {
-            log::debug!("input: the display's input thread is gone; dropped a job");
+            tracing::debug!("input: the display's input thread is gone; dropped a job");
         }
     }
 

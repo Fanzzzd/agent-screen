@@ -448,12 +448,12 @@ pub(crate) fn target_at(
         .flatten();
     let took = started.elapsed().as_millis();
     if budget.over() {
-        log::info!(
+        tracing::info!(
             "input queue: accessibility at the click took {took} ms, past its budget; the pixels decide"
         );
         return (None, None);
     }
-    log::info!("input queue: accessibility at the click read in {took} ms: {identity:?}");
+    tracing::info!("input queue: accessibility at the click read in {took} ms: {identity:?}");
     (identity, framed)
 }
 

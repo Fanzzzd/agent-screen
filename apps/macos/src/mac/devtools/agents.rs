@@ -37,7 +37,7 @@ pub(crate) fn hold_agents() -> AgentsHold {
     while !state.hold() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            log::warn!(
+            tracing::warn!(
                 "devtools: a quit of the agents' browser still runs after 10 s; launching anyway"
             );
             state.force_hold();
@@ -66,11 +66,14 @@ fn quitting<T>(force: bool, quit: impl FnOnce() -> T) -> Option<T> {
 pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
     static WATCH: std::sync::Once = std::sync::Once::new();
     agents().insert(pid, (Instant::now(), profile_argument.to_string()));
-    std::thread::spawn(move || match channel(pid, Duration::from_secs(15)) {
-        Some(c) => c.discover(),
-        None => log::warn!(
-            "devtools: the agents' instance {pid} gave no pipe within 15 s; links that reach it stay there"
-        ),
+    std::thread::spawn(move || {
+        if let Some(c) = channel(pid, Duration::from_secs(15)) {
+            c.discover();
+        } else {
+            tracing::warn!(
+                "devtools: the agents' instance {pid} gave no pipe within 15 s; links that reach it stay there"
+            );
+        }
     });
     WATCH.call_once(|| {
         std::thread::spawn(|| {
@@ -156,7 +159,7 @@ fn quit_now(pid: i32) -> bool {
         || ended(2000)
         || kill_failed(pid, libc::SIGKILL)
         || ended(1000);
-    log::info!(
+    tracing::info!(
         "devtools: quit the agents' browser instance {pid}: asked through its pipe {closed}, ended {gone}"
     );
     agents().remove(&pid);
@@ -191,11 +194,11 @@ pub(crate) fn start_users_browser(pid: i32) -> bool {
         c.settle();
     }
     if forwarded_recently() {
-        log::info!("devtools: a link already opened the user's browser");
+        tracing::info!("devtools: a link already opened the user's browser");
         return false;
     }
     let opened = crate::mac::app::open_new_instance(&bundle, None, &users_browser_arguments());
-    log::info!(
+    tracing::info!(
         "devtools: the user launched their browser and the agents' instance {pid} got it; opening theirs, {}: {opened:?}",
         bundle.display()
     );
@@ -238,7 +241,7 @@ pub(super) fn forward_link(pid: i32, target: &str, url: &str) {
     let opened = crate::mac::app::open_new_instance(&bundle, Some(url), &users_browser_arguments());
     let closed = opened.is_ok()
         && channel(pid, Duration::from_secs(1)).is_some_and(|c| c.close_target(target));
-    log::info!(
+    tracing::info!(
         "devtools: a link reached the agents' instance {pid}; opened it in the user's browser: {opened:?}, closed its page: {closed}"
     );
 }

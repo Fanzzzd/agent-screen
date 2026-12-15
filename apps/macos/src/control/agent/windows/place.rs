@@ -204,7 +204,7 @@ impl Place<'_> {
                 window.app
             )));
         }
-        log::info!(
+        tracing::info!(
             "display {id}: its window {wanted} ({}) is out of sight; bringing it back",
             window.app
         );
@@ -228,7 +228,7 @@ impl Place<'_> {
             ))),
             // A closed window is in no Space: its app reopens it below.
             Err(e) => {
-                log::info!("display {id}: window {wanted} didn't come back ({e}); reopening");
+                tracing::info!("display {id}: window {wanted} didn't come back ({e}); reopening");
                 self.own_err = Some(ControlError::failed(format!(
                     "could not bring window {wanted} ({}) back onto the display: {e}",
                     window.app
@@ -357,7 +357,7 @@ impl Place<'_> {
         .await;
         for (w, _) in &candidates {
             if windows::on_any(&w.bounds, &unheld) {
-                log::info!(
+                tracing::info!(
                     "display {id}: place_window found window {} ({}) on a display no session holds; it goes as the user's window, by the Autonomy Mode or the card",
                     w.target.window_id,
                     w.app
@@ -483,7 +483,7 @@ impl Place<'_> {
             (message, ax::lock_shield_error_message())
         })
         .await;
-        log::info!("display {id}: place_window offered nothing: {message}");
+        tracing::info!("display {id}: place_window offered nothing: {message}");
         if let Some(why) = lock_why {
             return Err(ControlError::failed(format!("{message}: {why}")));
         }

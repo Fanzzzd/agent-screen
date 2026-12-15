@@ -99,7 +99,7 @@ pub(super) async fn window_state_action(
         Some(shot) => shot.map_err(ControlError::failed)?.into_json(),
         None => json!({}),
     };
-    log::debug!(
+    tracing::debug!(
         "windowState {}: {count} elements in {} ms, picture by {} ms",
         target.window_id,
         walked.as_millis(),

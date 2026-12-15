@@ -66,7 +66,7 @@ impl Shell {
                         })
                         .await;
                     if let Some((frame, moved)) = moved {
-                        log::info!(
+                        tracing::info!(
                             "window {} of display {id} showed too little on any display after the hand-back, at {frame:?}; put back: {moved:?}",
                             target.window_id
                         );
@@ -280,20 +280,20 @@ impl Stray<'_> {
             && self.user_took(cx, tok).await
             && self.keep_with_user_if_stray(cx, tok, reopen.serial)
         {
-            log::info!(
+            tracing::info!(
                 "spaces: window {window} stays on its Space; the user used its app since the reopen"
             );
             return;
         }
         match self.move_to_space(cx, space_epoch, epoch, reopen).await {
             windows::SpaceMove::Moved => {
-                log::info!("spaces: moved window {window} of display {id} to Space {space}");
+                tracing::info!("spaces: moved window {window} of display {id} to Space {space}");
             }
             windows::SpaceMove::Skipped => self.after_skipped(cx, reopen).await,
             windows::SpaceMove::Unavailable => {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
-                    log::warn!(
+                    tracing::warn!(
                         "spaces: this macOS can't move window {window} of display {id} to Space {space}: SkyLight lacks the bridged Space move"
                     );
                 });

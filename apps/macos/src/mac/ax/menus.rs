@@ -527,10 +527,10 @@ pub(crate) fn press_reopen_item(pid: i32, app_names: &[String]) -> bool {
     }
     let names: Vec<&str> = app_names.iter().map(String::as_str).collect();
     let Some(i) = pick_reopen_item(&items, &names) else {
-        log::info!("reopen: pid {pid} has no Window menu item for its main window");
+        tracing::info!("reopen: pid {pid} has no Window menu item for its main window");
         return false;
     };
-    log::info!(
+    tracing::info!(
         "reopen: pressing {:?} > {:?} of pid {pid}",
         items[i].menu,
         items[i].title

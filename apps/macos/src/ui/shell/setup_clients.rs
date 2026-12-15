@@ -124,8 +124,8 @@ impl Shell {
                     let report = install::install(&exe, &agents_env(), &options);
                     for o in &report.outcomes {
                         match &o.result {
-                            Ok(done) => log::info!("{}: {done}", o.client.name),
-                            Err(error) => log::warn!("{}: {error}", o.client.name),
+                            Ok(done) => tracing::info!("{}: {done}", o.client.name),
+                            Err(error) => tracing::warn!("{}: {error}", o.client.name),
                         }
                     }
                     report
@@ -263,7 +263,7 @@ impl Shell {
 
     /// An agent's MCP server listed the tools: setup worked on its side.
     pub(crate) fn agent_ready(&mut self, client: String, cx: &mut Context<Self>) {
-        log::info!("{client} loaded the tools");
+        tracing::info!("{client} loaded the tools");
         native::remember_tools_loaded(&client);
         self.tools_last = native::tools_last_loaded();
         if !self.agent_ready.contains(&client) {

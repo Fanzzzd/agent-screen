@@ -157,6 +157,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
 ]
 
@@ -218,7 +219,6 @@ dependencies = [
  "base64 0.22.1",
  "fs-err",
  "hmac",
- "log",
  "parking_lot",
  "rusqlite",
  "serde_json",
@@ -226,6 +226,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

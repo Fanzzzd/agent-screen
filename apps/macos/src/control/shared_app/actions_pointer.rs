@@ -403,7 +403,7 @@ impl PointerClick<'_> {
         if forwarder.agent_stopped() {
             return Err(self.stopped_after());
         }
-        log::info!(
+        tracing::info!(
             "shared app: press on {label:?}: {seen:?}, before {} ms, all {} ms",
             read.as_millis(),
             started.elapsed().as_millis()
@@ -504,7 +504,7 @@ impl Watcher {
             let started = Instant::now();
             let page = read.filter(|_| page).map(|p| beside::page_digest(&p));
             if page.is_some() {
-                log::info!(
+                tracing::info!(
                     "shared app: page read in {} ms",
                     started.elapsed().as_millis()
                 );
@@ -542,7 +542,7 @@ impl Watcher {
             }
             let seen = effect(before, now);
             if seen == Effect::Seen {
-                log::info!("shared app: a press changed {before:?} to {now:?}");
+                tracing::info!("shared app: a press changed {before:?} to {now:?}");
             }
             if seen == Effect::Seen || last {
                 return Ok(seen);

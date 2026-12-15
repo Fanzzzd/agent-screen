@@ -279,7 +279,7 @@ pub(crate) fn note_activation(front: Option<i32>) {
     }
     FRONT.store(front.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     let n = ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    log::debug!("input: front app changed ({n}): {front:?}");
+    tracing::debug!("input: front app changed ({n}): {front:?}");
 }
 
 /// The user pressed in the Viewer, window number `viewer`, which brings
@@ -304,7 +304,7 @@ pub(crate) fn note_viewer_press(viewer: u32) {
     let server = unsafe { SSFrontPid() };
     // SAFETY: a plain window number in; the native side checks SkyLight's symbols and the window before acting on it.
     if server != own && !unsafe { SSMakeSelfFront(viewer) } {
-        log::warn!("input: WindowServer's front process stays {server}");
+        tracing::warn!("input: WindowServer's front process stays {server}");
     }
 }
 

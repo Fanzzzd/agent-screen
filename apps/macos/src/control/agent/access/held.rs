@@ -137,7 +137,7 @@ pub(in crate::control::agent) async fn take_held(
                 }
                 Ok(())
             })?;
-            log::info!(
+            tracing::info!(
                 "display {id}: window {} ({app}) taken from {} on the user's words {text:?}",
                 target.window_id,
                 held.label
@@ -404,7 +404,7 @@ async fn take_review_by_mode(
         held.label,
         mode.as_str()
     );
-    log::info!("{line}");
+    tracing::info!("{line}");
     crate::lifecycle::line(&line);
     crate::mac::recording::note(
         id,

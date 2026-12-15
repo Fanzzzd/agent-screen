@@ -186,7 +186,7 @@ impl Streams {
                     let target = stream.target.clone();
                     cx.background_spawn(async move {
                         if let Err(error) = capture.reconfigure(&target) {
-                            log::warn!("capture for display {id} kept its old rate: {error}");
+                            tracing::warn!("capture for display {id} kept its old rate: {error}");
                         }
                     })
                     .detach();
@@ -253,9 +253,9 @@ impl Streams {
                     }
                     (Some(stream), Err(error)) => {
                         if stream.failures == 0 {
-                            log::warn!("capture for display {id} failed: {error}");
+                            tracing::warn!("capture for display {id} failed: {error}");
                         } else {
-                            log::debug!("capture for display {id} failed again: {error}");
+                            tracing::debug!("capture for display {id} failed again: {error}");
                         }
                         stream.starting = false;
                         // A display macOS mixes up with another, or a stream
@@ -338,7 +338,7 @@ impl Streams {
         if drop_cached_frame && self.frames.remove(&id).is_some() {
             cx.notify();
         }
-        log::info!(
+        tracing::info!(
             "display {id}: its stream starts again in {wait:?} ({} in a row)",
             stream.breaks
         );

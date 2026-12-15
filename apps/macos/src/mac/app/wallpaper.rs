@@ -129,11 +129,11 @@ fn built_in_picture(id: &str) -> Option<std::path::PathBuf> {
             .to_str()
             .is_some_and(|n| wallpaper::is_copy_of(n, id));
         if stale && let Err(error) = fs_err::remove_file(old.path()) {
-            log::warn!("wallpaper: removing {}: {error}", old.path().display());
+            tracing::warn!("wallpaper: removing {}: {error}", old.path().display());
         }
     }
     if let Err(error) = fs_err::write(&path, bytes) {
-        log::warn!("wallpaper: {}: {error}", path.display());
+        tracing::warn!("wallpaper: {}: {error}", path.display());
         return None;
     }
     Some(path)
@@ -185,7 +185,7 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
     fs_err::create_dir_all(&folder).ok()?;
     let drawing = std::time::Instant::now();
     let drawn = draw_picture(&name, width, height, &path);
-    log::info!(
+    tracing::info!(
         "drew the desktop picture for {name} at {width}x{height} in {} ms: {drawn}",
         drawing.elapsed().as_millis()
     );
@@ -455,12 +455,15 @@ fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
     let stale = LABELS.with(|l| l.borrow().stamp(display)) != stamp
         || chosen_picture(&screen, display)
             .is_none_or(|chosen| chosen.to_string_lossy() != picture);
+    let display_id = display;
     if stale {
-        log::debug!("display {display}: picture changed while macOS was asked; starting over");
+        tracing::debug!(
+            "display {display_id}: picture changed while macOS was asked; starting over"
+        );
         return false;
     }
     if wears {
-        log::debug!("display {display}: desktop picture already set");
+        tracing::debug!("display {display_id}: desktop picture already set");
         LABELS.with(|l| l.borrow_mut().note(display, &picture));
         return true;
     }
@@ -477,8 +480,8 @@ fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
             true
         }
         Err(error) => {
-            log::warn!(
-                "display {display}: macOS refused the desktop picture {picture}: {}",
+            tracing::warn!(
+                "display {display_id}: macOS refused the desktop picture {picture}: {}",
                 error.localizedDescription()
             );
             false

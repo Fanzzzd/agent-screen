@@ -16,6 +16,16 @@ disallowed-types = [
     { path = "std::sync::RwLock", reason = "Use `parking_lot::RwLock` to avoid lock poisoning and writer starvation." },
 ]
 
+disallowed-macros = [
+    { path = "log::error", reason = "Use `tracing::error!` so events inherit active structured spans." },
+    { path = "log::warn", reason = "Use `tracing::warn!` so events inherit active structured spans." },
+    { path = "log::info", reason = "Use `tracing::info!` so events inherit active structured spans." },
+    { path = "log::debug", reason = "Use `tracing::debug!` so events inherit active structured spans." },
+    { path = "log::trace", reason = "Use `tracing::trace!` so events inherit active structured spans." },
+    { path = "log::log", reason = "Use `tracing::event!` so events inherit active structured spans." },
+    { path = "log::log_enabled", reason = "Use `tracing::enabled!` so level checks use the active tracing subscriber." },
+]
+
 disallowed-methods = [
     { path = "serde_json::from_reader", reason = "Parsing from a Reader is much slower than reading into a buffer first; use `serde_json::from_slice` or `serde_json::from_str` instead." },
     { path = "std::fs::canonicalize", reason = "Use `fs_err::canonicalize` so I/O errors include the failing path." },

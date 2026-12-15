@@ -440,7 +440,7 @@ pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, frame_pixels: Opt
         Err(_) => Err(()),
     });
     let Ok((newly_blocked, plan)) = result else {
-        log::debug!("viewer: layout reported during input handling, applied after it");
+        tracing::debug!("viewer: layout reported during input handling, applied after it");
         native::main_async(move || layout(content, blocked, frame_pixels));
         return;
     };

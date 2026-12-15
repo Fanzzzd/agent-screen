@@ -57,7 +57,7 @@ impl Core {
                             } else if due {
                                 let parked = display::tuck_away(id, &virtual_ids);
                                 connected = display::arrangement_connected(&virtual_ids);
-                                log::debug!("display {id} was moved; parked again: {parked}");
+                                tracing::debug!("display {id} was moved; parked again: {parked}");
                                 if parked && connected {
                                     tucked_ok.push(id);
                                 } else {
@@ -83,7 +83,7 @@ impl Core {
                 let now = mono_ms();
                 for id in retried {
                     core.reparks.failed(id, now);
-                    log::info!(
+                    tracing::info!(
                         "display {id}: parking again failed {} times in a row; tries again in {} ms",
                         core.reparks.failures(&id),
                         core.reparks.next_in(now).unwrap_or(0)
@@ -182,7 +182,7 @@ impl Core {
                 let (rerun, first_failures) =
                     core.repark_state.finish_with_failures(generation, &failed);
                 for target in first_failures {
-                    log::warn!(
+                    tracing::warn!(
                         "repark: window {} (pid {}) failed to shift to its moved display; queued for retry",
                         target.window_id,
                         target.pid
@@ -276,7 +276,7 @@ impl Core {
                 .iter()
                 .filter(|w| now.contains(w.bounds.mid()))
                 .count();
-            log::info!(
+            tracing::info!(
                 "display {id}: parked origin moved ({:.0},{:.0}) -> ({:.0},{:.0}); windows centered on old={on_old}, new={on_now}, planned shifts={}",
                 old.x,
                 old.y,
@@ -439,7 +439,7 @@ impl Core {
         crate::park_side::save(next);
         if moved {
             display::switch_side(next.side);
-            log::info!(
+            tracing::info!(
                 "Agent Displays park on the {} now ({})",
                 next.side.as_str(),
                 next.mode.as_str()
@@ -492,7 +492,7 @@ impl Core {
             cx.notify();
         }
         if let Some(side) = self.park.follow(recommended) {
-            log::info!(
+            tracing::info!(
                 "Universal Control links another Mac on the {}: Agent Displays park on the {}",
                 side.other().as_str(),
                 side.as_str()

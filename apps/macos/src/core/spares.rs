@@ -535,7 +535,7 @@ pub(crate) fn evacuate_window_to_user(
         if crate::mac::claims::claim_confirmed(target.window_id, stage)
             && ax::move_into(target, crate::mac::cg::display_bounds(stage)).is_ok()
         {
-            log::info!(
+            tracing::info!(
                 "moved stray window {} ({app}) off {what} {from} to user stage {stage}",
                 target.window_id
             );
@@ -544,7 +544,7 @@ pub(crate) fn evacuate_window_to_user(
         return false;
     }
     if crate::dismissal::give_back(target, None, None) {
-        log::info!(
+        tracing::info!(
             "moved stray window {} ({app}) off {what} {from} to the user's screen",
             target.window_id
         );
@@ -578,7 +578,7 @@ pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
                 let secs = 2u64.saturating_pow(failures.min(5)).min(60);
                 g.insert(wid, (failures, now + Duration::from_secs(secs)));
                 if failures == 1 {
-                    log::warn!(
+                    tracing::warn!(
                         "spare {spare}: failed to return stray window {wid} ({}) to the user's screen; backing off {secs}s",
                         window.app
                     );

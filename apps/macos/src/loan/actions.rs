@@ -86,7 +86,7 @@ fn look_changed(display: DisplayId, click: &Click) -> Option<Outcome> {
             // Diagnostics tell a false refusal from a real change by how much
             // changed.
             let (changed, all) = real_click::changed_samples(&click.look, &now).unwrap_or((0, 0));
-            log::info!(
+            tracing::info!(
                 "input queue: the region {:?} at the click changed: {changed} of {all} samples ({:.1}%, the limit is {}%)",
                 click.region,
                 changed as f64 * 100.0 / all.max(1) as f64,
@@ -95,7 +95,7 @@ fn look_changed(display: DisplayId, click: &Click) -> Option<Outcome> {
             Some(Outcome::Refused(real_click::CONTENT_CHANGED))
         }
         Err(why) => {
-            log::info!("input queue: no picture before the click: {why}");
+            tracing::info!("input queue: no picture before the click: {why}");
             Some(Outcome::Refused(
                 "what is under the point could not be captured before the click",
             ))
@@ -145,7 +145,7 @@ pub(super) fn execute_click(
         let (element, _) = ax::target_at(click.ax_pid, click.at, Duration::from_millis(300), false);
         let same = real_click::same_element(click.element.as_deref(), element.as_ref());
         if !same {
-            log::info!(
+            tracing::info!(
                 "input queue: the element at the click changed {when}: {:?} -> {element:?}",
                 click.element
             );

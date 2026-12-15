@@ -25,7 +25,7 @@ fn path() -> std::path::PathBuf {
 fn change(apply: impl FnOnce(&mut Claims) -> bool) {
     let mut claims = CLAIMS.lock();
     if let Err(error) = claims.publish(false, apply, write) {
-        log::warn!("claims: could not write {}: {error}", path().display());
+        tracing::warn!("claims: could not write {}: {error}", path().display());
     }
 }
 
@@ -125,7 +125,7 @@ pub(crate) fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() 
 pub(crate) fn release_once_off(window: u32, moved: bool) -> bool {
     if !is_off(window, moved) {
         if display_of(window).is_some() {
-            log::warn!(
+            tracing::warn!(
                 "claims: window {window} isn't seen off the Agent Displays; it stays claimed"
             );
         }
@@ -146,7 +146,7 @@ pub(crate) fn claim(window: u32, display: u32) {
 pub(crate) fn claim_confirmed(window: u32, display: u32) -> bool {
     let mut claims = CLAIMS.lock();
     if let Err(error) = claims.publish(false, |c| c.claim(window, display), write) {
-        log::warn!("claims: could not write {}: {error}", path().display());
+        tracing::warn!("claims: could not write {}: {error}", path().display());
         return false;
     }
     claims.published().display_of(window) == Some(display)
@@ -167,7 +167,7 @@ pub(crate) fn touch() {
     if !published.is_empty()
         && let Err(error) = write(&published)
     {
-        log::warn!("claims: rewriting the claim file failed: {error}");
+        tracing::warn!("claims: rewriting the claim file failed: {error}");
     }
 }
 
@@ -176,7 +176,7 @@ pub(crate) fn delete() {
     if let Err(error) = fs_err::remove_file(path())
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("claims: removing the claim file failed: {error}");
+        tracing::warn!("claims: removing the claim file failed: {error}");
     }
 }
 
@@ -199,7 +199,7 @@ pub(crate) fn sweep_dead() {
     });
     for name in stale {
         if fs_err::remove_file(dir.join(&name)).is_ok() {
-            log::info!("claims: removed {name}, left by an Agent Screen that is gone");
+            tracing::info!("claims: removed {name}, left by an Agent Screen that is gone");
         }
     }
 }
@@ -209,7 +209,7 @@ pub(crate) fn sweep_dead() {
 pub(crate) fn republish() {
     let mut claims = CLAIMS.lock();
     if let Err(error) = claims.publish(true, |_| false, write) {
-        log::warn!("claims: could not write {}: {error}", path().display());
+        tracing::warn!("claims: could not write {}: {error}", path().display());
     }
 }
 

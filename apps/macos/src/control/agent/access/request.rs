@@ -214,7 +214,7 @@ pub(in crate::control::agent) async fn take_by_mode(
         target.window_id,
         mode.as_str()
     );
-    log::info!("{line}");
+    tracing::info!("{line}");
     crate::lifecycle::line(&line);
     crate::mac::recording::note(
         id,
@@ -272,7 +272,7 @@ pub(in crate::control::agent) async fn ask_from_now(
                         current.label,
                         mode.as_str()
                     );
-                    log::info!("{line}");
+                    tracing::info!("{line}");
                     crate::lifecycle::line(&line);
                     crate::mac::recording::note(
                         id,

@@ -105,7 +105,7 @@ impl Clicked {
     }
 
     fn log(&self) {
-        log::debug!(
+        tracing::debug!(
             "popups: the watch of app {} on display {} ended after {} looks in {} ms, {} ms apart at most, {} us of reads, {} us of CPU: opened {}, closed {}, elsewhere {}",
             self.pid,
             self.display,
@@ -130,7 +130,7 @@ const WATCH_LIMIT: Duration = Duration::from_secs(5);
 /// App `pid` closes its pop-ups when it leaves the front.
 pub(crate) fn learn(pid: i32) {
     if LEARNED.lock().insert(pid) {
-        log::info!("popups: app {pid} shows its pop-ups only while in front");
+        tracing::info!("popups: app {pid} shows its pop-ups only while in front");
     }
 }
 
@@ -193,7 +193,7 @@ fn watcher() {
             .name("popup-watch".into())
             .spawn(watching);
         if let Err(why) = spawned {
-            log::warn!("popups: no thread to watch pop-ups with: {why}");
+            tracing::warn!("popups: no thread to watch pop-ups with: {why}");
         }
     });
 }
@@ -487,7 +487,7 @@ pub(crate) fn opened_by_click(
             return Some(found);
         }
         if Instant::now() >= until || !ok.load(Ordering::Relaxed) {
-            log::debug!(
+            tracing::debug!(
                 "popups: no pop-up of app {pid} after the real click; its windows: {:?}",
                 listed
                     .iter()
