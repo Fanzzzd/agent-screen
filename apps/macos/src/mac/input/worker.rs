@@ -6,6 +6,7 @@ use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::Event as ClickEvent;
 use crate::mac::windows::Grab;
 use crate::model::WindowTarget;
+use agent_screen_model::viewer_gesture::GrabProgress;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
@@ -24,10 +25,6 @@ pub(super) struct PostedDown {
     pub(super) moved: bool,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is set by its own gesture step and read by the next"
-)]
 pub(super) struct Worker {
     pub(super) source: Option<CFRetained<CGEventSource>>,
     pub(super) focused: Option<WindowTarget>,
@@ -53,7 +50,7 @@ pub(super) struct Worker {
     /// The window the user holds by its title bar in the Viewer, and
     /// whether it has moved since the press.
     pub(super) grab: Option<Grab>,
-    pub(super) grab_watch: bool,
+    pub(super) grab_progress: GrabProgress,
     /// The window the user's press in the Viewer went to, as it was then.
     pub(super) pressed: Option<Grab>,
     pub(super) last_escape_check: Option<Instant>,
@@ -101,7 +98,7 @@ impl Worker {
 
             posted: None,
             grab: None,
-            grab_watch: false,
+            grab_progress: GrabProgress::Stationary,
             pressed: None,
             last_escape_check: None,
             drag_guard: None,

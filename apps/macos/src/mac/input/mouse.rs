@@ -11,7 +11,7 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
-use agent_screen_model::viewer_gesture::Token;
+use agent_screen_model::viewer_gesture::{GrabProgress, Token};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -317,7 +317,7 @@ impl Worker {
         source: PointerSource<'_>,
     ) -> bool {
         self.grab = None;
-        self.grab_watch = false;
+        self.grab_progress = GrabProgress::Stationary;
         if button != Button::Left {
             return false;
         }

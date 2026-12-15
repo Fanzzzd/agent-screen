@@ -72,8 +72,34 @@ pub struct Post {
 pub enum Cancel {
     Reset,
     Missed(i64),
+    Replaced { button: i64, next: Token },
     TapDisabled,
     Modal,
+}
+
+/// Only the worker knows which drag steps actually reached the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GrabProgress {
+    #[default]
+    Stationary,
+    Moved(Point),
+    Escaped(Point),
+}
+
+impl GrabProgress {
+    pub fn moved_to(&mut self, at: Point) {
+        *self = match self {
+            Self::Escaped(_) => Self::Escaped(at),
+            _ => Self::Moved(at),
+        };
+    }
+
+    pub fn recovery_point(self) -> Option<Point> {
+        match self {
+            Self::Stationary => None,
+            Self::Moved(at) | Self::Escaped(at) => Some(at),
+        }
+    }
 }
 
 struct Press {
@@ -269,6 +295,16 @@ impl ViewerGesture {
     /// not discard a complete click queued between the two callbacks.
     pub fn cancel(&mut self, cause: Cancel) -> Option<Post> {
         match cause {
+            Cancel::Replaced { button, next } => {
+                // A second physical down proves the matching up went missing.
+                // A duplicate or a deferred cleanup cannot end its successor.
+                if !self.current(next)
+                    || next.serial <= self.last_down
+                    || self.held() != Some(button)
+                {
+                    return None;
+                }
+            }
             Cancel::Missed(button) => {
                 self.menu.lost_release(Some(button));
                 if self.held() != Some(button) {
@@ -473,6 +509,52 @@ mod tests {
         assert_eq!(g.menu(Phase::Down, 2, true), MenuTake::Close);
         assert!(g.cancel(Cancel::TapDisabled).is_some());
         assert_eq!(g.menu(Phase::Up, 2, false), MenuTake::Swallow);
+    }
+
+    #[test]
+    fn a_second_down_releases_only_its_missing_predecessor() {
+        let (mut g, first) = captured();
+        let down = g.down(first, (1., 1.)).unwrap();
+        assert!(g.dispatch(down));
+        let second = g
+            .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
+            .unwrap();
+        let replacement = Cancel::Replaced {
+            button: second.button,
+            next: second.token,
+        };
+        let release = g.cancel(replacement).unwrap();
+        assert_eq!(release.phase, Phase::Up);
+        assert_eq!(release.token, first.token);
+        let next = g.down(second, (2., 2.)).unwrap();
+        assert!(g.cancel(replacement).is_none());
+        assert!(g.motion(first.token, (1., 1.), true).is_none());
+        let receipt = g.follow(0, true).unwrap();
+        let up = g.motion(receipt.token, (3., 3.), true).unwrap();
+        assert!(g.dispatch(release));
+        assert!(!g.dispatch(release));
+        assert!(g.dispatch(next));
+        assert!(g.dispatch(up));
+        assert!(g.held().is_none());
+    }
+
+    #[test]
+    fn cancelled_grab_recovers_only_the_last_applied_step() {
+        let (mut g, a) = captured();
+        let down = g.down(a, (1., 1.)).unwrap();
+        assert!(g.dispatch(down));
+        let drag = g.motion(a.token, (40., 50.), false).unwrap();
+        let up = g.cancel(Cancel::Reset).unwrap();
+        assert!(up.moved);
+        assert!(!g.dispatch(drag));
+        assert!(g.dispatch(up));
+        let mut grab = GrabProgress::default();
+        assert_eq!(grab.recovery_point(), None);
+        grab.moved_to((7., 8.));
+        assert_eq!(grab.recovery_point(), Some((7., 8.)));
+        let mut escaped = GrabProgress::Escaped((9., 10.));
+        escaped.moved_to((11., 12.));
+        assert_eq!(escaped.recovery_point(), Some((11., 12.)));
     }
 
     #[test]

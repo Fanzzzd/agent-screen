@@ -3,7 +3,7 @@ use super::ime_bridge::{
     routing_secrecy, source_now, take_for_commit, through_input_method,
 };
 use super::private_tap::{KeyHold, event_button, is_release, menu_takes};
-use super::release::release_lost_press_matching;
+use super::release::{release_lost_press_matching, release_replaced_press};
 use super::secure_found;
 use super::{Down, EVENT_AT, GESTURE, State, Through, event_time, given_up, note_route, report_input, touched};
 use super::{INJECTING, KEY_AT_PRESS, MARKED, REPLAYING, ROUTED, STATE, TAKE_KEY};
@@ -168,7 +168,14 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>
         release_lost_press_matching(epoch, None);
         return true;
     }
+    let down = matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    );
     if !REPLAYING.with(Cell::get) {
+        if down && let Some(next) = receipt {
+            release_replaced_press(next);
+        }
         // Before AppKit makes the Viewer key for this press.
         if event.r#type() == NSEventType::LeftMouseDown
             && let Some(window) = event.window(mtm)
@@ -188,12 +195,7 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>
     // Whether this press hits a list or panel on the display. Only key
     // events are replayed, so a replay never needs it.
     let mut list_press = false;
-    if !REPLAYING.with(Cell::get)
-        && matches!(
-            event.r#type(),
-            NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
-        )
-    {
+    if !REPLAYING.with(Cell::get) && down {
         // Outside the state: a window becoming key draws at once, and its
         // paint reports the layout here.
         if takes_key()

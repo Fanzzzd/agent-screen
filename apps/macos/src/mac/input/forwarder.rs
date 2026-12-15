@@ -11,7 +11,7 @@ use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
 use crate::mac::viewer_input::GESTURE;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
-use agent_screen_model::viewer_gesture::{Post, global};
+use agent_screen_model::viewer_gesture::{GrabProgress, Post, global};
 use agent_screen_model::viewer_keys::Secrecy;
 use agent_screen_model::viewer_press::Phase as Step;
 use futures::channel::oneshot;
@@ -125,8 +125,7 @@ pub(super) fn keys_target_now(focused: Option<WindowTarget>, within: Rect) -> Op
 }
 
 impl Worker {
-    /// Cancellation still owes a posted up and the delayed escape watch.
-    /// Only a stationary title-bar grab would invent a new click.
+    /// Cancellation owes a posted up and escape recovery, never a queued move.
     fn finish_viewer_press(
         &mut self,
         post: Post,
@@ -138,17 +137,22 @@ impl Worker {
     ) {
         self.drag_guard = None;
         let grab = self.grab.take();
+        let progress = std::mem::take(&mut self.grab_progress);
         let press = self.pressed.take();
         match grab {
+            Some(grab) if cancelled => {
+                if let Some(applied) = progress.recovery_point() {
+                    keep_on_display(grab, applied, true);
+                }
+            }
             Some(grab) if post.moved => {
-                if std::mem::take(&mut self.grab_watch) {
+                if matches!(progress, GrabProgress::Escaped(_)) {
                     grab.restore_to(at);
                     keep_on_display(grab, at, true);
                 } else {
                     grab.drag_to(at);
                 }
             }
-            Some(_) if cancelled => {}
             Some(grab) => {
                 // A stationary title-bar press becomes a click on release.
                 self.mouse_down(
@@ -301,8 +305,8 @@ impl Forwarder {
                 }),
                 Step::Drag => {
                     if let Some(grab) = &w.grab {
-                        if post.moved && source.allowed() {
-                            grab.drag_to(at);
+                        if post.moved && source.allowed() && grab.drag_to(at) {
+                            w.grab_progress.moved_to(at);
                         }
                         return;
                     }
@@ -337,7 +341,7 @@ impl Forwarder {
                             press.restore_to(at);
                             w.pressed = None;
                             w.grab = Some(press);
-                            w.grab_watch = true;
+                            w.grab_progress = GrabProgress::Escaped(at);
                         }
                     }
                 }

@@ -4,7 +4,7 @@ use super::{Down, Held, State, report_input_with, send_input};
 use crate::mac::click_diagnostics::Click;
 use crate::mac::input::Forwarder;
 use crate::mac::{cg, native};
-use agent_screen_model::viewer_gesture::{Cancel, Post};
+use agent_screen_model::viewer_gesture::{Admission, Cancel, Post};
 use objc2_app_kit::{NSEvent, NSEventType};
 use objc2_core_graphics::CGEventFlags;
 use std::collections::VecDeque;
@@ -353,6 +353,17 @@ pub(super) fn release_lost_press_matching(epoch: u64, only_button: Option<i64>) 
 
 pub(super) fn release_lost_press_after_disable(epoch: u64) {
     release_lost_press_inner(epoch, Cancel::TapDisabled);
+}
+
+pub(super) fn release_replaced_press(next: Admission) {
+    let epoch = super::GESTURE.lock().epoch();
+    release_lost_press_inner(
+        epoch,
+        Cancel::Replaced {
+            button: next.button,
+            next: next.token,
+        },
+    );
 }
 
 fn release_lost_press_inner(epoch: u64, cause: Cancel) {
