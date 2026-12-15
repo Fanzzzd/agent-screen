@@ -202,7 +202,7 @@ pub struct Watch {
     /// The user answered Keep to a Control Request: no signal stands, and
     /// leaving the Viewer asks nothing, until they give the display input
     /// again.
-    kept: bool,
+    kept_at: Option<Instant>,
 }
 
 impl Watch {
@@ -237,9 +237,12 @@ impl Watch {
     }
 
     fn fresh_input(&mut self, at: Instant) {
+        if self.kept_at.is_some_and(|kept| at <= kept) {
+            return;
+        }
         self.quiet_since = Some(self.quiet_since.map_or(at, |t| t.max(at)));
         self.left = None;
-        self.kept = false;
+        self.kept_at = None;
         self.epoch += 1;
     }
 
@@ -247,8 +250,8 @@ impl Watch {
     /// issued so far is withdrawn, and none stands, the Viewer leaving
     /// included, until they give the display input again and a fresh
     /// collapse or quiet follows.
-    pub fn keep(&mut self) {
-        self.kept = true;
+    pub fn keep(&mut self, at: Instant) {
+        self.kept_at = Some(at);
         self.left = None;
         self.quiet_since = None;
         self.epoch += 1;
@@ -280,7 +283,7 @@ impl Watch {
             self.left = Some(signal);
             self.epoch += 1;
         }
-        !self.kept
+        self.kept_at.is_none()
     }
 
     /// The Viewer shows the display again at `at`: the user is back to
@@ -296,7 +299,7 @@ impl Watch {
 
     /// The signal that stands now, heard or not.
     pub fn current(&self, now: Instant) -> Option<Current> {
-        if self.kept {
+        if self.kept_at.is_some() {
             return None;
         }
         let signal = self.left.or_else(|| {
@@ -342,7 +345,7 @@ impl Watch {
 
     /// Whether the agent may end the Takeover now on signal `id`.
     pub fn may_resume(&self, id: u64, now: Instant) -> Result<Signal, Refused> {
-        if self.kept {
+        if self.kept_at.is_some() {
             return Err(Refused::Kept);
         }
         let current = self.current(now).ok_or(Refused::NoSignal)?;

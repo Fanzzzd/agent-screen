@@ -8,7 +8,7 @@ use super::{Activated, Press, STILL_THERE, Shared, WAKE, enabled, shared};
 use crate::model::DisplayId;
 use agent_screen_model::passthrough::{Activity, Holder, Point, State};
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, LazyLock, OnceLock, mpsc};
 use std::time::Instant;
 
 /// The activity a tapped event is, None for one the watch ignores.
@@ -54,39 +54,60 @@ pub(super) fn heard(os: &mut impl Os, s: &mut Shared, activity: Activity, now: I
         WAKE.notify_all();
     }
     if let Some(held) = s.reporter.note(activity, now) {
-        os.report(display, held);
+        os.report(display, held, now);
     }
 }
 
-/// From the HID callback until Core consumes the resolved activity, the
-/// key may belong to any Takeover. Resume and admission share this lock.
-static PENDING: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
+/// A key can belong to any display until focus resolves. A pointer event
+/// only blocks its own display. Resume and registration share this lock.
+#[derive(Default)]
+struct Pending {
+    keys: usize,
+    pointers: std::collections::HashMap<DisplayId, usize>,
+}
+
+static PENDING: LazyLock<parking_lot::Mutex<Pending>> = LazyLock::new(Default::default);
 
 #[derive(Debug)]
-pub(crate) struct PendingKey;
+pub(crate) struct PendingInput(Option<DisplayId>);
 
-impl PendingKey {
-    fn begin() -> std::sync::Arc<Self> {
-        *PENDING.lock() += 1;
-        std::sync::Arc::new(Self)
+impl PendingInput {
+    fn key() -> Arc<Self> {
+        PENDING.lock().keys += 1;
+        Arc::new(Self(None))
+    }
+
+    pub(super) fn pointer(display: DisplayId) -> Self {
+        *PENDING.lock().pointers.entry(display).or_default() += 1;
+        Self(Some(display))
     }
 }
 
-impl Drop for PendingKey {
+impl Drop for PendingInput {
     fn drop(&mut self) {
-        *PENDING.lock() -= 1;
+        let mut pending = PENDING.lock();
+        if let Some(display) = self.0 {
+            if let Some(count) = pending.pointers.get_mut(&display) {
+                *count -= 1;
+                if *count == 0 {
+                    pending.pointers.remove(&display);
+                }
+            }
+        } else {
+            pending.keys -= 1;
+        }
     }
 }
 
-pub(crate) fn with_resolved_keys<T>(resume: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn with_resolved_input<T>(display: DisplayId, resume: impl FnOnce() -> T) -> Option<T> {
     let pending = PENDING.lock();
-    (*pending == 0).then(resume)
+    (pending.keys == 0 && !pending.pointers.contains_key(&display)).then(resume)
 }
 
 struct Key {
     pid: i32,
     at: Instant,
-    pending: std::sync::Arc<PendingKey>,
+    pending: Arc<PendingInput>,
 }
 
 static KEYS: OnceLock<mpsc::Sender<Key>> = OnceLock::new();
@@ -136,7 +157,7 @@ fn report_key(event: Key, focused: Option<(f64, f64)>) {
 }
 
 pub(super) fn note_key(at: Instant) {
-    let pending = PendingKey::begin();
+    let pending = PendingInput::key();
     let Some(pid) = crate::mac::input::front() else {
         return;
     };
@@ -238,11 +259,47 @@ pub(super) fn is_activated(s: &Shared, pid: i32, now: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_screen_model::takeover_end::{Departure, Refused, Watch};
+    use agent_screen_model::takeover_end::{Departure, IDLE_DONE, Refused, Watch};
     use std::time::Duration;
+
+    static TEST_INPUT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    #[test]
+    fn pointer_input_blocks_idle_resume_until_core_consumes_the_report() {
+        let _test = TEST_INPUT.lock();
+        for held in [false, true] {
+            let mut watch = Watch::default();
+            let t = Instant::now();
+            watch.input(t);
+            let at = t + IDLE_DONE;
+            let id = watch.current(at).expect("idle").id;
+            assert!(watch.may_resume(id, at).is_ok());
+            let tapped = PendingInput::pointer(901);
+            assert_eq!(with_resolved_input(901, || watch.may_resume(id, at)), None);
+            let queued = super::super::os::pointer_report(901, held, at);
+            drop(tapped);
+            // The app has received the input. Core has not run yet.
+            assert_eq!(with_resolved_input(901, || watch.may_resume(id, at)), None);
+            assert_eq!(with_resolved_input(902, || 1), Some(1));
+            let crate::mac::native::Native::PassthroughPointer {
+                at, held, pending, ..
+            } = queued
+            else {
+                unreachable!("pointer report")
+            };
+            watch.press(at, held);
+            drop(pending);
+            assert_eq!(
+                with_resolved_input(901, || watch.may_resume(id, at)),
+                Some(Err(Refused::NoSignal))
+            );
+            assert_eq!(watch.current(at + IDLE_DONE).is_none(), held);
+        }
+    }
 
     #[test]
     fn resume_waits_for_focus_and_for_core_to_consume_the_key() {
+        let _test = TEST_INPUT.lock();
         let mut watch = Watch::default();
         let left = Instant::now();
         watch.viewer_left(left, Departure::Switched);
@@ -250,16 +307,22 @@ mod tests {
         let at = left + Duration::from_secs(1);
         let later = at + Duration::from_secs(6);
         assert!(watch.may_resume(id, later).is_ok());
-        let focus = PendingKey::begin();
-        let next = PendingKey::begin();
-        assert_eq!(with_resolved_keys(|| watch.may_resume(id, later)), None);
+        let focus = PendingInput::key();
+        let next = PendingInput::key();
+        assert_eq!(
+            with_resolved_input(888, || watch.may_resume(id, later)),
+            None
+        );
         drop(focus);
         // The focus worker has sent its report, still queued on the main thread.
-        assert_eq!(with_resolved_keys(|| watch.may_resume(id, later)), None);
+        assert_eq!(
+            with_resolved_input(888, || watch.may_resume(id, later)),
+            None
+        );
         watch.native_key(at);
         drop(next);
         assert_eq!(
-            with_resolved_keys(|| watch.may_resume(id, later)),
+            with_resolved_input(888, || watch.may_resume(id, later)),
             Some(Err(Refused::NoSignal))
         );
     }

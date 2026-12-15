@@ -87,7 +87,7 @@ proptest! {
                     held = false;
                 }
                 WatchOp::Keep => {
-                    watch.keep();
+                    watch.keep(now);
                     kept = true;
                 }
                 WatchOp::ViewerLeft(how) => {

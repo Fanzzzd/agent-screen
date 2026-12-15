@@ -250,10 +250,36 @@ fn input_draining_after_the_viewer_left_keeps_the_signal_and_keep() {
     assert_eq!(w.last_input, Some(t + secs(1)));
     w.viewer_back(t + secs(2));
     w.input(t + secs(2));
-    w.keep();
+    w.keep(t + secs(2));
     w.viewer_left(t + secs(3), Departure::Collapsed);
     w.input(t + secs(3));
-    assert!(w.kept, "a late input does not undo Keep");
+    assert!(w.kept_at.is_some(), "a late input does not undo Keep");
+}
+
+#[test]
+fn a_key_before_keep_resolved_afterward_does_not_restart_idle() {
+    let t = crate::test_instant();
+    let mut d = displays();
+    d.begin_takeover(7);
+    d.note_viewer_left(7, t, Departure::Switched);
+    let old = d.done_signal(7, t).expect("departure");
+    let kept = t + secs(2);
+    d.answer(7, Kind::Control, None, Answer::KeepControl(kept))
+        .unwrap();
+    for at in [t + secs(1), kept] {
+        d.note_native_key(7, at);
+        assert_eq!(d.done_signal(7, kept + IDLE_DONE), None);
+        assert_eq!(
+            d.agent_resume(7, old.id, kept + IDLE_DONE),
+            Err(Refused::Kept)
+        );
+    }
+    let fresh = kept + secs(1);
+    d.note_native_key(7, fresh);
+    assert_eq!(
+        d.done_signal(7, fresh + IDLE_DONE).map(|s| s.signal),
+        Some(Signal::Idle)
+    );
 }
 
 /// Review r5: Agent Screen's own card is not the agent's request, so
@@ -281,7 +307,8 @@ fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
     d.note_viewer_left(7, t, Departure::Collapsed);
     let heard = take_on(&mut d, t + secs(6)).unwrap();
     let mut rx = waiter(&mut d);
-    d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
+    d.answer(7, Kind::Control, None, Answer::KeepControl(t + secs(6)))
+        .unwrap();
     assert!(d.get(7).unwrap().takeover);
     assert_eq!(
         rx.try_recv().unwrap().map(|w| w.resolution),
@@ -366,7 +393,8 @@ fn a_signal_is_heard_only_when_it_stands_after_the_look() {
     };
     assert_ne!(again.id, found.id);
     let mut rx = waiter(&mut d);
-    d.answer(7, Kind::Control, None, Answer::Keep).unwrap();
+    d.answer(7, Kind::Control, None, Answer::KeepControl(t + secs(9)))
+        .unwrap();
     assert_eq!(
         rx.try_recv().unwrap().map(|w| w.resolution),
         Some(Resolution::Kept)

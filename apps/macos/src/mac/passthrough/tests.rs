@@ -22,16 +22,20 @@ fn bounds(_: DisplayId) -> Rect {
 }
 
 /// The picture: 800 x 500 at (100, 220), half the display's size.
-fn shared_with(holder: Holder) -> Shared {
-    let mut s = Shared::new();
-    s.bounds = bounds;
-    s.picture = Some(Picture {
+fn picture() -> Picture {
+    Picture {
         window: 1,
         frame: Rect::new(100.0, 200.0, 800.0, 520.0),
         content: [0.0, 20.0, 800.0, 500.0],
         display: D,
         blocked: false,
-    });
+    }
+}
+
+fn shared_with(holder: Holder) -> Shared {
+    let mut s = Shared::new();
+    s.bounds = bounds;
+    s.picture = Some(picture());
     s.displays.insert(D, holder);
     s
 }
@@ -119,7 +123,7 @@ impl Os for Fake {
     fn draw(&mut self, at: Option<Point>, _: Instant) {
         self.log.push(format!("draw {}", at.is_some()));
     }
-    fn report(&mut self, display: DisplayId, held: bool) {
+    fn report(&mut self, display: DisplayId, held: bool, _: Instant) {
         self.reports.push((display, held));
     }
 }
@@ -133,7 +137,8 @@ fn entry(input: Option<Input>, at: Point) -> Entry {
     Entry {
         input,
         at,
-        window: 1,
+        picture: picture(),
+        frame: picture().frame,
         held: false,
         locked: false,
     }
@@ -142,10 +147,16 @@ fn entry(input: Option<Input>, at: Point) -> Entry {
 /// Hover onto the picture at `at` of a display the user operates.
 fn hover_in(os: &mut Fake, s: &mut Shared, at: Point) -> Option<bool> {
     let event = mouse(CGEventType::MouseMoved, (at.x, at.y));
+    let picture = s.picture?;
+    let hover = Entry {
+        picture,
+        frame: picture.frame,
+        ..entry(None, at)
+    };
     try_enter(
         os,
         s,
-        &entry(None, at),
+        &hover,
         CGEventType::MouseMoved,
         &event,
         Instant::now(),

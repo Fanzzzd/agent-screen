@@ -253,8 +253,10 @@ pub enum Answer {
     Reply(String),
     /// Window: Hand Over.
     Give,
-    /// Control: Keep Control. Window: Keep.
+    /// Window: Keep.
     Keep,
+    /// Control: Keep Control, timed against native input still in flight.
+    KeepControl(std::time::Instant),
 }
 
 /// Why an answer changed nothing.

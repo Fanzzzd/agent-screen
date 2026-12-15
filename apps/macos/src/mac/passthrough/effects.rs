@@ -250,7 +250,7 @@ pub(super) fn note_leave(
     s.entered = None;
     s.saw_takeover = false;
     if let (Some(display), Some(held)) = (display, s.reporter.leave()) {
-        os.report(display, held);
+        os.report(display, held, Instant::now());
     }
 }
 

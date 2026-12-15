@@ -475,7 +475,7 @@ impl Core {
             Answer::Continue => "continue",
             Answer::Reply(_) => "reply",
             Answer::Give => "give",
-            Answer::Keep => "keep",
+            Answer::Keep | Answer::KeepControl(_) => "keep",
         };
         let kept_window = if kind == Kind::Window && matches!(answer, Answer::Keep) {
             self.displays

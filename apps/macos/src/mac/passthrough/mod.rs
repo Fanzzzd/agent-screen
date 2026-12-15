@@ -46,7 +46,7 @@ mod watch;
 pub(crate) use debug::{debug, debug_resize, preview_cursor};
 pub(crate) use effects::end;
 pub(crate) use heard::user_activated;
-pub(crate) use heard::{PendingKey, with_resolved_keys};
+pub(crate) use heard::{PendingInput, with_resolved_input};
 pub(crate) use os::MOVE_TAG;
 #[cfg(test)]
 pub(crate) use os::OWN_TAG as PRESS_TAG;
@@ -62,7 +62,6 @@ use agent_screen_model::passthrough::{
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -140,8 +139,17 @@ struct Activated {
     pid: i32,
 }
 
+bitflags::bitflags! {
+    /// Either surface can remain open when the other closes.
+    struct Blockers: u8 {
+        const GIVE_MENU = 1;
+        const MODAL = 2;
+    }
+}
+
 struct Shared {
     picture: Option<Picture>,
+    blockers: Blockers,
     displays: HashMap<DisplayId, Holder>,
     state: State,
     /// The holder when Passthrough came on, and whether a Takeover has
@@ -174,6 +182,7 @@ impl Shared {
     fn new() -> Self {
         Self {
             picture: None,
+            blockers: Blockers::empty(),
             displays: HashMap::new(),
             state: State::Off,
             entered: None,
@@ -216,15 +225,18 @@ static GUARD: Mutex<GuardView> = Mutex::new(GuardView {
     last_leave: None,
 });
 
-/// The Viewer's Give menu is open: a press on the picture closes it and
-/// goes nowhere, so nothing enters meanwhile.
-static VIEWER_MENU: AtomicBool = AtomicBool::new(false);
-
 /// The Viewer's Give menu opened or closed.
 pub(crate) fn set_viewer_menu(open: bool) {
-    VIEWER_MENU.store(open, Ordering::SeqCst);
-    if open && enabled() {
-        locked(|s, os| end_locked(os, s, Leave::NotOperable));
+    if enabled() {
+        locked(|s, os| s.set_blocker(os, Blockers::GIVE_MENU, open));
+    }
+}
+
+/// AppKit ignores presses outside an application-modal dialog even when
+/// it leaves the picture exposed. The outermost Modal owns this interval.
+pub(crate) fn set_modal(open: bool) {
+    if enabled() {
+        locked(|s, os| s.set_blocker(os, Blockers::MODAL, open));
     }
 }
 
@@ -260,11 +272,18 @@ impl Shared {
         })
     }
 
+    fn set_blocker(&mut self, os: &mut impl os::Os, blocker: Blockers, open: bool) {
+        self.blockers.set(blocker, open);
+        if open {
+            end_locked(os, self, Leave::NotOperable);
+        }
+    }
+
     fn holder(&self) -> Holder {
         let Some(picture) = self.picture else {
             return Holder::Blocked;
         };
-        if picture.blocked {
+        if picture.blocked || !self.blockers.is_empty() {
             return Holder::Blocked;
         }
         self.displays

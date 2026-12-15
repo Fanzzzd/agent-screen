@@ -429,7 +429,12 @@ fn control_requests_continue_and_keep() {
     );
     let mut rx = wait(&mut d);
     assert_eq!(
-        d.answer(7, Kind::Control, None, Answer::Keep),
+        d.answer(
+            7,
+            Kind::Control,
+            None,
+            Answer::KeepControl(crate::test_instant())
+        ),
         Ok(Vec::new())
     );
     assert_eq!(
@@ -456,7 +461,12 @@ fn control_requests_continue_and_keep() {
         Woken::of(Some(Kind::Control), Resolution::HandedBack)
     );
     assert_eq!(
-        d.answer(7, Kind::Control, None, Answer::Keep),
+        d.answer(
+            7,
+            Kind::Control,
+            None,
+            Answer::KeepControl(crate::test_instant())
+        ),
         Err(Unanswered::NotOpen)
     );
 }

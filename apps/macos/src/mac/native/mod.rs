@@ -125,7 +125,13 @@ pub(crate) enum Native {
     PassthroughKey {
         display: u32,
         at: std::time::Instant,
-        pending: std::sync::Arc<super::passthrough::PendingKey>,
+        pending: std::sync::Arc<super::passthrough::PendingInput>,
+    },
+    PassthroughPointer {
+        display: u32,
+        at: std::time::Instant,
+        held: bool,
+        pending: std::sync::Arc<super::passthrough::PendingInput>,
     },
     /// A left click on the menu bar strip of the display image, `x` in
     /// Viewer window points from its left edge.

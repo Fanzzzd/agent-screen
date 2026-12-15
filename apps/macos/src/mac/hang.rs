@@ -26,14 +26,18 @@ impl Modal {
     pub(crate) fn open() -> Self {
         use std::sync::atomic::Ordering::SeqCst;
         OPENED.fetch_add(1, SeqCst);
-        MODALS.fetch_add(1, SeqCst);
+        if MODALS.fetch_add(1, SeqCst) == 0 {
+            super::passthrough::set_modal(true);
+        }
         Self(())
     }
 }
 
 impl Drop for Modal {
     fn drop(&mut self) {
-        MODALS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if MODALS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            super::passthrough::set_modal(false);
+        }
     }
 }
 

@@ -4,7 +4,7 @@
 use super::effects::{Applied, apply, end_locked, note_leave, point_json};
 use super::heard::{activity, heard, note_key};
 use super::os::{OWN_TAG, Os};
-use super::{Seen, Shared, WAKE, locked, shared};
+use super::{PendingInput, Picture, Seen, Shared, WAKE, locked, shared};
 use crate::model::Rect;
 use agent_screen_model::passthrough::{
     self as rules, Effect, Geometry, Input, Leave, Point, State,
@@ -139,9 +139,15 @@ unsafe extern "C-unwind" fn seen(
     }
     // Only this thread enters: Off now stays Off until it does, so a move
     // far from the picture takes no turn.
-    let (state, picture) = {
+    let (state, picture, _pending) = {
         let s = shared();
-        (s.state, s.picture)
+        // Cover the window lookup and delivery until the queued report
+        // owns its own reservation, even for the first press after idle.
+        (
+            s.state,
+            s.picture,
+            s.state.display().map(PendingInput::pointer),
+        )
     };
     if let State::On { drawn, .. } = state {
         // Read outside both locks, even when the main thread hasn't
@@ -176,10 +182,10 @@ unsafe extern "C-unwind" fn seen(
 pub(super) fn check_target(
     os: &mut impl Os,
     s: &mut Shared,
-    old: super::Picture,
+    old: Picture,
     hit: &Result<Rect, String>,
 ) {
-    if super::VIEWER_MENU.load(std::sync::atomic::Ordering::SeqCst)
+    if !s.blockers.is_empty()
         || s.picture
             .is_none_or(|p| p.window != old.window || p.display != old.display)
     {
@@ -292,7 +298,7 @@ fn declined(s: &mut Shared, input: Option<Input>, at: Point, why: &str) {
 
 /// While Off, under the lock: whether the event could enter at all, and
 /// the Viewer's window to look above if so.
-fn candidate(s: &mut Shared, input: Option<Input>, at: Point) -> Option<u32> {
+fn candidate(s: &mut Shared, input: Option<Input>, at: Point) -> Option<Picture> {
     let g = s.geometry()?;
     if !rules::on_picture(at, g.picture) {
         // A press near the picture that misses it says where the picture
@@ -302,10 +308,6 @@ fn candidate(s: &mut Shared, input: Option<Input>, at: Point) -> Option<u32> {
         if input == Some(Input::Press) && near.contains((at.x, at.y)) {
             declined(s, input, at, &format!("not on the picture {p:?}"));
         }
-        return None;
-    }
-    if super::VIEWER_MENU.load(std::sync::atomic::Ordering::SeqCst) {
-        declined(s, input, at, "the Viewer's Give menu is open");
         return None;
     }
     let holder = s.holder();
@@ -318,7 +320,7 @@ fn candidate(s: &mut Shared, input: Option<Input>, at: Point) -> Option<u32> {
         declined(s, input, at, &format!("the display is {holder:?}"));
         return None;
     }
-    s.picture.map(|p| p.window)
+    s.picture
 }
 
 /// While Off: the move that enters, or the press or scroll that enters a
@@ -336,17 +338,23 @@ fn off_event(kind: CGEventType, cg: &CGEvent, tapped: Instant) -> Option<bool> {
     refresh_frame(input.is_some());
     let at = CGEvent::location(Some(cg));
     let at = Point::new(at.x, at.y);
-    let window = candidate(&mut shared(), input, at)?;
-    if let Err(why) = obstruction(window, at) {
-        declined(&mut shared(), input, at, &why);
-        return None;
-    }
+    let (picture, _pending) = {
+        let mut s = shared();
+        let picture = candidate(&mut s, input, at)?;
+        (picture, PendingInput::pointer(picture.display))
+    };
+    let frame = obstruction(picture.window, at)
+        .map_err(|why| {
+            declined(&mut shared(), input, at, &why);
+        })
+        .ok()?;
     // Another button already down: the observer runs after this tap, so
     // this press isn't counted yet.
     let entry = Entry {
         input,
         at,
-        window,
+        picture,
+        frame,
         held: crate::mac::real_input::user_button_down(),
         locked: crate::mac::cg::screen_locked(),
     };
@@ -357,8 +365,9 @@ fn off_event(kind: CGEventType, cg: &CGEvent, tapped: Instant) -> Option<bool> {
 pub(super) struct Entry {
     pub(super) input: Option<Input>,
     pub(super) at: Point,
-    /// The Viewer's window the event was checked against.
-    pub(super) window: u32,
+    /// Snapshot before the lookup and frame from the same list as its overlays.
+    pub(super) picture: Picture,
+    pub(super) frame: Rect,
     pub(super) held: bool,
     pub(super) locked: bool,
 }
@@ -375,14 +384,13 @@ pub(super) fn try_enter(
     cg: &CGEvent,
     tapped: Instant,
 ) -> Option<bool> {
-    if s.state.is_on() || s.needs_recovery() || s.picture.map(|p| p.window) != Some(e.window) {
+    if s.state.is_on() || s.needs_recovery() || s.picture != Some(e.picture) {
         return None;
     }
+    super::publish::refresh_bounds(os, s, e.picture, Some(e.frame), false);
     let g = s.geometry()?;
     let holder = s.holder();
-    if super::VIEWER_MENU.load(std::sync::atomic::Ordering::SeqCst)
-        || (e.input == Some(Input::Scroll) && !scroll_moves(cg))
-    {
+    if e.input == Some(Input::Scroll) && !scroll_moves(cg) {
         return None;
     }
     let seen = Seen {

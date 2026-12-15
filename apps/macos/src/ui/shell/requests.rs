@@ -37,7 +37,11 @@ impl Shell {
         give: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let answer = if give { Answer::Continue } else { Answer::Keep };
+        let answer = if give {
+            Answer::Continue
+        } else {
+            Answer::KeepControl(std::time::Instant::now())
+        };
         self.core
             .update(cx, |core, cx| {
                 core.answer(id, Kind::Control, None, answer, cx)

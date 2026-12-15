@@ -84,6 +84,18 @@ impl Shell {
                 self.core
                     .update(cx, |core, _| core.viewer_input(display, held));
             }
+            Native::PassthroughPointer {
+                display,
+                at,
+                held,
+                pending,
+            } => {
+                self.core.update(cx, |core, _| {
+                    core.displays.note_takeover_press(display, at, held);
+                    crate::transit::viewer_input(core, display);
+                });
+                drop(pending);
+            }
             Native::PassthroughKey {
                 display,
                 at,

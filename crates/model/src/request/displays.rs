@@ -318,7 +318,10 @@ impl<H> Displays<H> {
             (Kind::Help, Answer::Reply(text)) => {
                 Resolution::Instructions(reply_text(&text).ok_or(Unanswered::Unfit)?)
             }
-            (Kind::Control, Answer::Keep) => Resolution::Kept,
+            (Kind::Control, Answer::KeepControl(at)) => {
+                d.takeover_watch.keep(at);
+                Resolution::Kept
+            }
             (Kind::Window, Answer::Keep) => Resolution::Declined,
             (Kind::Window, Answer::Give) => {
                 let window = d.requests.window().cloned().ok_or(Unanswered::NotOpen)?;
@@ -346,11 +349,6 @@ impl<H> Displays<H> {
             _ => return Err(Unanswered::Unfit),
         };
         d.requests.resolve(kind, resolution.clone());
-        // The user keeps control on purpose: no Done Signal issued before
-        // it can end the Takeover (ADR 0027).
-        if resolution == Resolution::Kept {
-            d.takeover_watch.keep();
-        }
         d.requests.wake(Woken::of(Some(kind), resolution));
         Ok(Vec::new())
     }

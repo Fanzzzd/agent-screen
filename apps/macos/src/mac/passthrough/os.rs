@@ -49,7 +49,7 @@ pub(super) trait Os {
     /// Draw the cursor layer at `at`, or stop drawing it.
     fn draw(&mut self, at: Option<Point>, tapped: Instant);
     /// The Takeover's watch of `display` hears the user's input.
-    fn report(&mut self, display: DisplayId, held: bool);
+    fn report(&mut self, display: DisplayId, held: bool, at: Instant);
 }
 
 /// macOS itself, while pointer ownership is held.
@@ -127,15 +127,23 @@ impl Os for Real<'_> {
         layer::schedule(at, tapped);
     }
 
-    fn report(&mut self, display: DisplayId, held: bool) {
-        report(display, held);
+    fn report(&mut self, display: DisplayId, held: bool, at: Instant) {
+        let report = pointer_report(display, held, at);
+        crate::mac::native::main_async(move || crate::mac::native::send(report));
     }
 }
 
 /// The Takeover's watch of `display` hears the user's input, on the main
 /// thread.
-pub(super) fn report(display: DisplayId, held: bool) {
-    crate::mac::native::main_async(move || {
-        crate::mac::native::send(crate::mac::native::Native::ViewerInput { display, held });
-    });
+pub(super) fn pointer_report(
+    display: DisplayId,
+    held: bool,
+    at: Instant,
+) -> crate::mac::native::Native {
+    crate::mac::native::Native::PassthroughPointer {
+        display,
+        at,
+        held,
+        pending: std::sync::Arc::new(super::PendingInput::pointer(display)),
+    }
 }
