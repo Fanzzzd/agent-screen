@@ -6,11 +6,45 @@ use agent_screen_tests::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 const KEY: &str = "viewerchatlist";
-const CAPS: [u64; 6] = [0, 8, 16, 32, 64, 120];
-const N: usize = 15;
+const CAPS: [u64; 8] = [0, 8, 16, 32, 48, 64, 80, 120];
+const N: usize = 40;
+
+fn post_gap_ms(down: &Value, up: &Value) -> Result<f64> {
+    let start = down["postNs"].as_u64().context("missing down post")?;
+    let end = up["postNs"].as_u64().context("missing up post")?;
+    let ns = end.checked_sub(start).context("up posted before down")?;
+    Ok(Duration::from_nanos(ns).as_secs_f64() * 1000.)
+}
+
+// Nearest rank. Keep the maximum separate so one long stall stays visible.
+fn summary(ms: &mut [f64; N]) -> String {
+    ms.sort_by(f64::total_cmp);
+    let rank = |percent: usize| ms[(N * percent).div_ceil(100) - 1];
+    format!(
+        "p50={:.2} p95={:.2} max={:.2}",
+        rank(50),
+        rank(95),
+        ms[N - 1]
+    )
+}
+
+#[test]
+fn sweep_reports_a_stall_separately_from_the_read_delay() {
+    let down = json!({"postNs":2_437_571_177_327_666_u64});
+    let up = json!({"postNs":2_437_572_394_159_166_u64,"delayMs":112.97});
+    let mut gaps = [2.; N];
+    gaps[0] = post_gap_ms(&down, &up).unwrap();
+    gaps[1] = 40.;
+    gaps[2] = 9.;
+    assert_eq!(summary(&mut gaps), "p50=2.00 p95=9.00 max=1216.83");
+}
 
 fn main() -> ExitCode {
     run_e2e_only_en(|| {
@@ -175,12 +209,13 @@ impl List {
             let mut first = None;
             for (slot, ms) in CAPS.into_iter().enumerate() {
                 self.cap(ms)?;
-                let mut delays = Vec::new();
+                let mut delays = [0.; N];
+                let mut gaps = [0.; N];
                 let mut hits = 0;
                 for i in 0..N {
                     let (row, x, y) = &points[i % points.len()];
                     hid(&["click", x, y, "--stay"])?;
-                    let log = self.wait_up(index)?;
+                    let log = self.wait_up(index, load)?;
                     let up = &log["ups"][index];
                     let down = &log["downs"][index];
                     ensure!(
@@ -188,13 +223,18 @@ impl List {
                         "unexpected click {index}: {down} {up}"
                     );
                     hits += usize::from(up["pointerInside"] == true && log["selected"] == *row);
-                    delays.push(up["delayMs"].as_f64().context("missing read delay")?);
-                    e2e_println!("load={load} cap={ms} down={down} up={up}");
+                    delays[i] = up["delayMs"].as_f64().context("missing read delay")?;
+                    gaps[i] = post_gap_ms(down, up)?;
+                    e2e_println!(
+                        "load={load} cap={ms} postGapMs={:.3} down={down} up={up}",
+                        gaps[i]
+                    );
                     index += 1;
                 }
-                delays.sort_by(f64::total_cmp);
                 e2e_println!(
-                    "load={load} cap={ms}: {hits}/{N}, sorted read delays (ms) {delays:.2?}"
+                    "load={load} cap={ms}: {hits}/{N}, readMs {} postGapMs {}",
+                    summary(&mut delays),
+                    summary(&mut gaps)
                 );
                 both[slot] &= hits == N;
                 if hits == N {
@@ -211,15 +251,20 @@ impl List {
         Ok(())
     }
 
-    fn wait_up(&self, index: usize) -> Result<Value> {
-        for _ in 0..50 {
+    fn wait_up(&self, index: usize, load: u64) -> Result<Value> {
+        let timeout = Duration::from_secs(if load == 0 { 2 } else { 5 });
+        let began = Instant::now();
+        loop {
             let log = self.read()?;
             if !log["ups"][index].is_null() {
                 ensure!(log["ups"][index + 1].is_null(), "extra up at {index}");
                 return Ok(log);
             }
+            ensure!(
+                began.elapsed() < timeout,
+                "no mouseUp at index {index} after {timeout:?} with load={load}"
+            );
             sleep_ms(20);
         }
-        anyhow::bail!("no mouseUp at index {index}")
     }
 }

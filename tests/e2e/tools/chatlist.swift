@@ -118,15 +118,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
   let list = List()
 
   func applicationDidFinishLaunching(_ note: Notification) {
-    // Delay each turn before AppKit handles its events, including mouseUp.
+    // Charge one delay to each button event before AppKit dispatches it.
+    // A run loop observer also stalls unrelated turns and can starve input.
     if let raw = ProcessInfo.processInfo.environment["CHATLIST_IDLE_CLICKS"],
        let idle = Int(raw), idle > 0 {
-      let observer = CFRunLoopObserverCreateWithHandler(
-        nil, CFRunLoopActivity.beforeSources.rawValue, true, 0
-      ) { [weak self] _, _ in
+      NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
         if (self?.list.ups.count ?? 0) >= idle { Thread.sleep(forTimeInterval: 0.040) }
+        return event
       }
-      CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
     let height = rowHeight * CGFloat(names.count) + 20
     window = NSWindow(
