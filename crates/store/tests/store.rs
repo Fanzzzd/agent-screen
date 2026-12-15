@@ -682,10 +682,66 @@ fn permissions_seen_round_trips() {
     };
     let store = Store::open_in_memory();
     assert!(store.put(&seen));
-    assert_eq!(store.get::<PermissionsSeen>(), Some(seen));
-    assert_eq!(
+    pretty_assertions::assert_eq!(store.get::<PermissionsSeen>(), Some(seen));
+    pretty_assertions::assert_eq!(
         PermissionsSeen::decode("{}"),
         Some(PermissionsSeen::default())
     );
     assert_eq!(PermissionsSeen::decode("not json"), None);
+}
+
+#[test]
+fn state_dump_json_shape_matches_snapshot() {
+    let store = Store::open_in_memory();
+    assert!(store.put(&Count(2)));
+    assert!(store.put(&PermissionsSeen {
+        screen: true,
+        accessibility: false,
+    }));
+    let mut dump = store.dump().to_json();
+    for scope in dump["scopes"].as_array_mut().unwrap() {
+        for row in scope["rows"].as_array_mut().unwrap() {
+            assert!(row["updatedMs"].as_i64().unwrap() > 0);
+            row["updatedMs"] = serde_json::json!(0);
+        }
+    }
+    insta::with_settings!({ sort_maps => true }, {
+        insta::assert_json_snapshot!(dump, @r###"
+        {
+          "health": "ok",
+          "scopes": [
+            {
+              "health": "ok",
+              "path": null,
+              "rows": [
+                {
+                  "key": "count",
+                  "sealed": false,
+                  "updatedMs": 0,
+                  "value": 2
+                },
+                {
+                  "key": "permissions-seen",
+                  "sealed": false,
+                  "updatedMs": 0,
+                  "value": {
+                    "accessibility": false,
+                    "screen": true
+                  }
+                }
+              ],
+              "scope": "instance",
+              "version": 1
+            },
+            {
+              "health": "missing",
+              "path": null,
+              "rows": [],
+              "scope": "machine",
+              "version": null
+            }
+          ]
+        }
+        "###);
+    });
 }

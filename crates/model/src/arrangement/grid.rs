@@ -248,11 +248,10 @@ fn wrap_width(grid: &Grid) -> f64 {
     let widest = widths.clone().fold(0., f64::max);
     let total: f64 = widths.sum();
     let planned = grid.plan(grid.start + users_width);
+    let baseline = with_origins(grid.screens, &planned);
     let mut best = users_width;
-    let mut best_rank = (
-        moved(&planned),
-        score(&with_origins(grid.screens, &planned)),
-    );
+    let mut best_connected = connected(&baseline);
+    let mut best_rank = (moved(&planned), score(&baseline));
     for columns in 1..=grid.ours.len() {
         let row_width = count_f64(columns) * widest;
         if row_width <= users_width {
@@ -262,9 +261,11 @@ fn wrap_width(grid: &Grid) -> f64 {
         let after = with_origins(grid.screens, &planned);
         let rank = (moved(&planned), score(&after));
         if connected(&after)
-            && (rank.0 < best_rank.0 || (rank.0 == best_rank.0 && rank.1 < best_rank.1))
+            && (!best_connected
+                || rank.0 < best_rank.0
+                || (rank.0 == best_rank.0 && rank.1 < best_rank.1))
         {
-            (best, best_rank) = (row_width, rank);
+            (best, best_connected, best_rank) = (row_width, true, rank);
         }
         if row_width >= total {
             break;
@@ -314,6 +315,8 @@ fn place_grid(
                 x = hit.max_x();
                 continue;
             }
+            let candidate = settle_floating(candidate, start, top, &obstacles, screens);
+            let y = candidate.y;
             obstacles.push(candidate);
             placed.push((order, id, (x, y)));
             x += rect.width;
@@ -323,6 +326,53 @@ fn place_grid(
     }
     placed.sort_by_key(|&(order, id, _)| (order, id));
     placed.into_iter().map(|(_, id, at)| (id, at)).collect()
+}
+
+/// If `candidate` would float with an air gap above a shorter display in the
+/// previous row (touching neither an already-placed obstacle nor a user
+/// display), drop it straight down toward `top` until it rests on the highest
+/// obstacle under its horizontal span, or aligns with its left neighbor when
+/// nothing sits underneath.
+fn settle_floating(
+    candidate: Rect,
+    start: f64,
+    top: f64,
+    obstacles: &[Rect],
+    screens: &[Screen],
+) -> Rect {
+    let attached = obstacles.iter().any(|o| touches(&candidate, o))
+        || screens
+            .iter()
+            .any(|s| s.role == Role::User && touches(&candidate, &s.rect));
+    if attached {
+        return candidate;
+    }
+    let bottom = candidate.max_y();
+    let floor = obstacles
+        .iter()
+        .filter(|o| o.x < candidate.max_x() && o.max_x() > candidate.x && o.y >= bottom)
+        .map(|o| o.y)
+        .fold(top, f64::min);
+    let settled_bottom = if candidate.x > start {
+        #[expect(
+            clippy::float_cmp,
+            reason = "exact horizontal abutment from x += width / hit.max_x()"
+        )]
+        let left_support = obstacles
+            .iter()
+            .filter(|o| o.max_x() == candidate.x && o.y >= bottom)
+            .map(Rect::max_y)
+            .fold(top, f64::min);
+        floor.min(left_support)
+    } else {
+        floor
+    };
+    Rect::new(
+        candidate.x,
+        settled_bottom - candidate.height,
+        candidate.width,
+        candidate.height,
+    )
 }
 
 pub(super) fn with_origins(screens: &[Screen], origins: &[(u32, (f64, f64))]) -> Vec<Screen> {
