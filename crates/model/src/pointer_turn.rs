@@ -63,8 +63,18 @@ struct Placement {
     began: u64,
     recovering: bool,
     display: Rect,
-    home: Point,
+    origin: Point,
+    delta: Point,
     serial: ReleasePointer,
+}
+
+impl Placement {
+    fn point(&self, users: &[Rect]) -> Option<Point> {
+        visible(
+            (self.origin.0 + self.delta.0, self.origin.1 + self.delta.1),
+            users,
+        )
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -147,7 +157,8 @@ impl PointerTurn {
             began,
             recovering: false,
             display,
-            home,
+            origin: home,
+            delta: (0., 0.),
             serial,
         });
         Some(serial)
@@ -164,7 +175,7 @@ impl PointerTurn {
     pub fn drawn(&self, users: &[Rect]) -> Option<Point> {
         let p = self.viewer.as_ref()?;
         p.held.as_ref()?;
-        visible(p.home, users)
+        p.point(users)
     }
 
     pub fn expiry(&self, serial: ReleasePointer) -> Option<u64> {
@@ -202,10 +213,11 @@ impl PointerTurn {
     }
 
     /// Revalidate on every return, including retries after a display change.
-    pub fn return_point(&mut self, serial: ReleasePointer, users: &[Rect]) -> Option<Point> {
-        let p = self.viewer.as_mut().filter(|p| p.serial == serial)?;
-        p.home = visible(p.home, users)?;
-        Some(p.home)
+    pub fn return_point(&self, serial: ReleasePointer, users: &[Rect]) -> Option<Point> {
+        self.viewer
+            .as_ref()
+            .filter(|p| p.serial == serial)?
+            .point(users)
     }
 
     /// Only the first failure arms recovery. Its callback consumes the
@@ -247,24 +259,27 @@ impl PointerTurn {
         };
         let delta = input.return_delta();
         let (dx, dy) = delta.unwrap_or_default();
-        // While the layout is unavailable keep the last known safe point.
-        p.home = visible((p.home.0 + dx, p.home.1 + dy), users).unwrap_or(p.home);
+        p.delta.0 += dx;
+        p.delta.1 += dy;
+        // During reconfiguration only event routing falls back to the
+        // captured origin. Drawing and restoration require a valid layout.
+        let home = p.point(users).unwrap_or(p.origin);
         // Location belongs to the placement even on up or a zero-delta
         // drag. Only a live placement may move the cursor or return it.
         Some(if completed || p.recovering {
-            PointerAction::Remap(p.home)
+            PointerAction::Remap(home)
         } else if let Some(held) = &p.held
             && matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
         {
             if timestamp < held.expires {
-                PointerAction::Follow(p.home)
+                PointerAction::Follow(home)
             } else {
-                PointerAction::Interrupt(p.home)
+                PointerAction::Interrupt(home)
             }
         } else if delta.is_some() {
-            PointerAction::Interrupt(p.home)
+            PointerAction::Interrupt(home)
         } else {
-            PointerAction::Remap(p.home)
+            PointerAction::Remap(home)
         })
     }
 

@@ -95,6 +95,7 @@ pub(crate) fn post_viewer(
     let now = uptime_ns();
     let ready = gesture.can_place(post, bounds, now)
         && bounds.contains(at)
+        && (!continuing || with_user_displays(|users| !users.is_empty()))
         && (!up || global(post.at, bounds) == Some(at));
     let serial = if !ready {
         None
@@ -209,11 +210,13 @@ fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
         turn.released(serial, Some(end));
         super::release_log::returned(serial, end);
         cursor::hide();
-    } else if !schedule(serial, Duration::from_millis(16), Timer::Retry) {
+        return Some(point);
+    }
+    if !schedule(serial, Duration::from_millis(16), Timer::Retry) {
         turn.recovery(serial, false);
         tracing::error!("viewer: could not schedule pointer recovery");
     }
-    home
+    None
 }
 
 pub(crate) fn cancel_release() {

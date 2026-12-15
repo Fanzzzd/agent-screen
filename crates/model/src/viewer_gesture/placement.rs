@@ -170,13 +170,51 @@ mod tests {
         assert_eq!(turn.drawn(&users), Some((499., 99.)));
         assert_eq!(
             turn.pointer_input(LeftDrag((-505., 0.)), 13, hidden.mid(), &users),
+            follow((5., 99.))
+        );
+        assert_eq!(
+            turn.pointer_input(LeftDrag((-11., 0.)), 14, hidden.mid(), &users),
             follow((-6., 99.))
         );
-        assert!(turn.track(id, a.token, 14, true));
+        assert!(turn.track(id, a.token, 15, true));
         assert_eq!(turn.return_point(id, &[]), None);
         assert_eq!(turn.placement(), Some(id));
         // The left screen disappeared before the return.
         assert_eq!(turn.return_point(id, &users[..1]), Some((0., 99.)));
+    }
+
+    #[test]
+    fn rejected_layout_does_not_move_the_drag_origin() {
+        let (_, a) = captured();
+        let mut turn = PointerTurn::default();
+        let id = turn.place(a.picture.bounds, (30., 40.), 10, USERS).unwrap();
+        assert!(turn.track(id, a.token, 11, false));
+        let at = a.picture.bounds.mid();
+        turn.pointer_input(LeftDrag((5., -8.)), 12, at, USERS);
+        let transient = [Rect::new(-500., 0., 500., 500.)];
+        // The display generation changed before this candidate could be used.
+        assert_eq!(turn.return_point(id, &transient), Some((-1., 32.)));
+        assert_eq!(turn.drawn(USERS), Some((35., 32.)));
+        assert_eq!(turn.return_point(id, USERS), Some((35., 32.)));
+    }
+
+    #[test]
+    fn motion_during_an_empty_layout_survives_recovery_once() {
+        let (_, a) = captured();
+        let mut turn = PointerTurn::default();
+        let id = turn.place(a.picture.bounds, (30., 40.), 10, USERS).unwrap();
+        assert!(turn.track(id, a.token, 11, false));
+        let at = a.picture.bounds.mid();
+        turn.pointer_input(LeftDrag((5., -8.)), 12, at, &[]);
+        assert_eq!(turn.drawn(&[]), None);
+        assert!(turn.recovery(id, true));
+        assert_eq!(turn.return_point(id, &[]), None);
+        turn.pointer_input(Motion((-2., 3.)), 13, at, &[]);
+        assert!(turn.recovery(id, false));
+        assert_eq!(turn.drawn(USERS), Some((33., 35.)));
+        assert_eq!(turn.return_point(id, USERS), Some((33., 35.)));
+        turn.released(id, Some(14));
+        assert_eq!(turn.placement(), None);
     }
 
     #[test]
