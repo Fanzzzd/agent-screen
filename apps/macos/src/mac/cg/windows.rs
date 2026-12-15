@@ -375,7 +375,10 @@ pub(crate) fn is_remote_view_service(pid: i32) -> bool {
 pub(crate) fn window_frames(ids: &[u32]) -> std::collections::HashMap<u32, Rect> {
     let mut frames = std::collections::HashMap::new();
     list_raw(ALL_BUT_DESKTOP, 0, |_, window_id, _, bounds, _| {
-        if ids.contains(&window_id) {
+        // An entry without readable bounds is no frame (`usable_frame`).
+        if ids.contains(&window_id)
+            && let Some(bounds) = agent_screen_model::stranding::usable_frame(bounds)
+        {
             frames.insert(window_id, bounds);
         }
     });

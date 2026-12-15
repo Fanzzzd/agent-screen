@@ -99,6 +99,7 @@ pub mod settings;
 pub mod shared_app;
 pub mod spaces;
 pub mod spares;
+pub mod stranding;
 pub mod substitute;
 pub mod sync;
 pub mod takeover_end;

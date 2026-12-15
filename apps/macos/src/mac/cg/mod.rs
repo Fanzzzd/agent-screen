@@ -322,7 +322,7 @@ pub(crate) fn main_display() -> DisplayId {
 /// the main display while it is the user's, else another active display of
 /// the user's. None while only Agent Displays are active, as with the lid
 /// closed and an Agent Display made main (`give_back_display`).
-pub(crate) fn user_screen() -> Option<crate::model::DisplayId> {
+pub(crate) fn user_screen() -> Option<DisplayId> {
     let active: Vec<_> = active_displays()
         .into_iter()
         .map(|d| {

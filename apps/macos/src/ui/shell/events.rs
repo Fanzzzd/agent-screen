@@ -586,12 +586,14 @@ impl Shell {
 
 /// The displays changed: a window claimed for an Agent Display may now sit
 /// on the user's screen, as when the built-in display comes back after the
-/// lid was closed. Looked at now and again once the grace is over, so its
-/// claim goes without waiting for the next tidy (`claims::heal`).
+/// lid was closed. Looked at once the layout settled and again once the
+/// grace is over, so its claim goes without waiting for the next tidy
+/// (`claims::heal`).
 fn heal_claims_soon<T: 'static>(cx: &mut Context<T>) {
     let executor = cx.background_executor().clone();
     cx.background_executor()
         .spawn(async move {
+            executor.timer(std::time::Duration::from_secs(3)).await;
             crate::mac::claims::heal();
             executor.timer(std::time::Duration::from_secs(4)).await;
             crate::mac::claims::heal();

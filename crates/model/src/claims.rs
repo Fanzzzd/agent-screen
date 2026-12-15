@@ -9,13 +9,17 @@
 
 use crate::model::{DisplayRole, Rect};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Claims {
     displays: BTreeSet<u32>,
     /// Each claimed window, by the display it is on or on its way to.
     windows: BTreeMap<u32, u32>,
+    /// Each claimed window's generation, new at every claim, the same
+    /// display again included: a claim that changed since it was looked at
+    /// is not the one looked at (`stranding`).
+    generations: BTreeMap<u32, u64>,
+    next_generation: u64,
 }
 
 impl Claims {
@@ -23,6 +27,8 @@ impl Claims {
         Self {
             displays: BTreeSet::new(),
             windows: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            next_generation: 0,
         }
     }
 
@@ -35,6 +41,8 @@ impl Claims {
         let had = self.displays.remove(&display);
         let before = self.windows.len();
         self.windows.retain(|_, d| *d != display);
+        let windows = &self.windows;
+        self.generations.retain(|w, _| windows.contains_key(w));
         had || self.windows.len() != before
     }
 
@@ -49,7 +57,29 @@ impl Claims {
     /// Claim a window going onto one of the claimed displays. A window going
     /// anywhere else isn't claimed.
     pub fn claim(&mut self, window: u32, display: u32) -> bool {
-        self.displays.contains(&display) && self.windows.insert(window, display) != Some(display)
+        if !self.displays.contains(&display) {
+            return false;
+        }
+        self.next_generation += 1;
+        self.generations.insert(window, self.next_generation);
+        self.windows.insert(window, display) != Some(display)
+    }
+
+    /// The generation of a window's claim, None when it isn't claimed.
+    pub fn generation_of(&self, window: u32) -> Option<u64> {
+        self.generations.get(&window).copied()
+    }
+
+    /// The claimed windows with the display each is claimed for, in id
+    /// order.
+    pub fn windows(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.windows.iter().map(|(&w, &d)| (w, d))
+    }
+
+    /// Release a window's claim only while it is still the claim of
+    /// `generation`: one made again since stays.
+    pub fn release_if(&mut self, window: u32, generation: u64) -> bool {
+        self.generation_of(window) == Some(generation) && self.release(window)
     }
 
     /// The claimed display whose bounds are `target`, among the `online`
@@ -80,6 +110,7 @@ impl Claims {
     }
 
     pub fn release(&mut self, window: u32) -> bool {
+        self.generations.remove(&window);
         self.windows.remove(&window).is_some()
     }
 
@@ -182,78 +213,6 @@ pub fn give_back_display(main: u32, active: &[(u32, DisplayRole)]) -> Option<u32
         .map(|&(display, _)| display)
 }
 
-impl Claims {
-    /// The claimed windows, in id order.
-    pub fn windows(&self) -> impl Iterator<Item = u32> + '_ {
-        self.windows.keys().copied()
-    }
-
-    /// Claimed windows that sit on a display of the user's while the
-    /// display they are claimed for is still `online`: no move of Agent
-    /// Screen's is coming to release them, and `AeroSpace` keeps them out of
-    /// every workspace. A window whose middle is on a claimed display, on
-    /// no display (parked off screen), or whose frame can't be read keeps
-    /// its claim, and so does one claimed for a display that is offline.
-    pub fn stranded(
-        &self,
-        frame_of: impl Fn(u32) -> Option<Rect>,
-        online: &[(u32, Rect)],
-    ) -> Vec<u32> {
-        let unclaimed: Vec<Rect> = online
-            .iter()
-            .filter(|(display, _)| !self.displays.contains(display))
-            .map(|&(_, bounds)| bounds)
-            .collect();
-        let is_online = |display: u32| online.iter().any(|&(d, _)| d == display);
-        self.windows
-            .iter()
-            .filter(|&(_, &display)| self.displays.contains(&display) && is_online(display))
-            .filter(|&(&window, _)| {
-                frame_of(window).is_some_and(|frame| {
-                    let mid = frame.mid();
-                    unclaimed.iter().any(|b| b.contains(mid))
-                })
-            })
-            .map(|(&window, _)| window)
-            .collect()
-    }
-}
-
-/// Stranded claims wait `grace` before they go, so a window claimed just
-/// before it moves onto its Agent Display isn't released on the way.
-#[derive(Clone, Debug, Default)]
-pub struct Strandings {
-    since: BTreeMap<u32, Instant>,
-}
-
-impl Strandings {
-    pub const fn new() -> Self {
-        Self {
-            since: BTreeMap::new(),
-        }
-    }
-
-    /// The windows of `stranded` seen stranded for `grace` without a break:
-    /// their claims go, and they are forgotten. A window no longer stranded
-    /// starts again.
-    pub fn due(&mut self, stranded: &[u32], now: Instant, grace: Duration) -> Vec<u32> {
-        self.since.retain(|window, _| stranded.contains(window));
-        for &window in stranded {
-            self.since.entry(window).or_insert(now);
-        }
-        let due: Vec<u32> = self
-            .since
-            .iter()
-            .filter(|&(_, &since)| now.saturating_duration_since(since) >= grace)
-            .map(|(&window, _)| window)
-            .collect();
-        for window in &due {
-            self.since.remove(window);
-        }
-        due
-    }
-}
-
 /// Desired claims survive a failed publication. Only `published` describes
 /// the last successful file, so even an idempotent later operation retries
 /// while desired state and that snapshot differ.
@@ -276,6 +235,17 @@ impl Publication {
     }
     pub fn published(&self) -> &Claims {
         &self.published
+    }
+
+    /// Whether the last publication failed and the file lags behind.
+    pub fn is_dirty(&self) -> bool {
+        self.desired.to_json() != self.published.to_json()
+    }
+
+    /// Write the desired claims again if the file lags behind them, as
+    /// after a failed write no later change retried.
+    pub fn retry<E>(&mut self, persist: impl FnOnce(&Claims) -> Result<(), E>) -> Result<(), E> {
+        self.publish(false, |_| false, persist)
     }
 
     pub fn publish<E>(
@@ -326,10 +296,6 @@ pub fn stale_claim_files(
 mod tests {
     use super::*;
 
-    fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
-        Rect::new(x, y, w, h)
-    }
-
     #[test]
     fn only_an_agents_move_onto_a_claimed_display_claims() {
         assert_eq!(move_claim(MoveFor::Agent, true), MoveClaim::Claim);
@@ -354,57 +320,6 @@ mod tests {
         );
         // A user display that is main wins over an earlier one in the list.
         assert_eq!(give_back_display(3, &[(2, User), (3, User)]), Some(3));
-    }
-
-    #[test]
-    fn windows_claimed_for_a_spare_but_back_on_the_built_in_are_stranded() {
-        let mut claims = Claims::new();
-        for display in [733, 734, 735, 736, 737] {
-            claims.add_display(display);
-        }
-        // 2028 is an agent's window on 735; 153103 and 166832 were given
-        // back to spare 736 while it was main; 166_935 is parked off screen.
-        claims.claim(2028, 735);
-        claims.claim(153_103, 736);
-        claims.claim(166_832, 736);
-        claims.claim(166_935, 736);
-        claims.claim(170_000, 737);
-        let online = [
-            (1, rect(0.0, 0.0, 1512.0, 982.0)),
-            (735, rect(5000.0, 0.0, 1280.0, 800.0)),
-            (736, rect(7000.0, 0.0, 1280.0, 800.0)),
-        ];
-        let frames = |window| match window {
-            2028 => Some(rect(5100.0, 100.0, 800.0, 600.0)),
-            153_103 => Some(rect(10.0, 30.0, 1400.0, 900.0)),
-            166_832 => Some(rect(200.0, 100.0, 900.0, 700.0)),
-            166_935 => Some(rect(-30_000.0, -30_000.0, 800.0, 600.0)),
-            // 737 is offline: macOS moved its window to the built-in, and
-            // the claim waits for the display to come back or go.
-            170_000 => Some(rect(100.0, 100.0, 800.0, 600.0)),
-            _ => None,
-        };
-        assert_eq!(claims.stranded(frames, &online), vec![153_103, 166_832]);
-        // Its frame unreadable, a window keeps its claim.
-        assert!(claims.stranded(|_| None, &online).is_empty());
-    }
-
-    #[test]
-    fn a_stranded_claim_goes_only_after_the_grace() {
-        let grace = Duration::from_secs(3);
-        let start = crate::test_instant();
-        let mut strandings = Strandings::new();
-        assert!(strandings.due(&[7, 8], start, grace).is_empty());
-        // 8 reached its Agent Display in between: it starts again.
-        assert!(
-            strandings
-                .due(&[7], start + Duration::from_secs(1), grace)
-                .is_empty()
-        );
-        let later = start + Duration::from_secs(4);
-        assert_eq!(strandings.due(&[7, 8], later, grace), vec![7]);
-        assert!(strandings.due(&[8], later, grace).is_empty());
-        assert_eq!(strandings.due(&[8], later + grace, grace), vec![8]);
     }
 
     #[test]

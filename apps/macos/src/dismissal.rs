@@ -198,8 +198,8 @@ pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome
 
 /// A window returns to where it came from when we know that, otherwise to
 /// the main display, or another of the user's displays while an Agent
-/// Display is main (`cg::user_screen`). True once it is off every Agent Display; a window that
-/// isn't stays claimed where it is. Blocking.
+/// Display is main (`cg::user_screen`). True once it is off every Agent
+/// Display; a window that isn't stays claimed where it is. Blocking.
 pub(crate) fn give_back(
     target: WindowTarget,
     home: Option<&Home>,
@@ -330,6 +330,14 @@ pub(crate) fn give_back(
             }
         }
     }
+    to_user_screen(target, main_name)
+}
+
+/// A window with no home left to go to: to the user's screen
+/// (`cg::user_screen`), and released once it is off every Agent Display.
+/// While no display of the user's is active it stays where it is. Blocking.
+fn to_user_screen(target: WindowTarget, main_name: Option<&str>) -> bool {
+    let window = target.window_id;
     let main = cg::main_display();
     let Some(screen) = cg::user_screen() else {
         tracing::info!(

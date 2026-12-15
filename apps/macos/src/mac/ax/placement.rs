@@ -133,6 +133,9 @@ pub(crate) fn move_element_into_if(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
+    // Moving until the move and its claim's check are done: `claims::heal`
+    // leaves it alone meanwhile.
+    let _moving = id.map(crate::mac::claims::moving);
     let claim = id.map(|id| crate::mac::claims::moving_into(id, bounds));
     if claim == Some(MoveClaim::Refuse) {
         return Err(MoveError::Rejected);

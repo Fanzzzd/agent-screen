@@ -1,0 +1,129 @@
+//! Claims stranded on the user's screen: a window claimed for an Agent
+//! Display that sits on one of the user's displays while that Agent Display
+//! is still online. No move of Agent Screen's is coming to release it, and
+//! `AeroSpace` keeps a claimed window out of every workspace, as when a
+//! window was given back while an Agent Display was the main display.
+
+use crate::claims::Claims;
+use crate::model::{DisplayRole, Rect};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// An active display, by its hardware role: another Agent Screen
+/// instance's displays are Agent Displays too, though this one doesn't
+/// claim them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub id: u32,
+    pub bounds: Rect,
+    pub role: DisplayRole,
+}
+
+/// A frame the window list gave, when it is one. An entry without bounds,
+/// or whose bounds didn't parse, reads as an empty rect at 0,0, which
+/// would sit on the user's main display.
+pub fn usable_frame(frame: Rect) -> Option<Rect> {
+    let finite = [frame.x, frame.y, frame.width, frame.height]
+        .iter()
+        .all(|v| v.is_finite());
+    (finite && frame.width > 0.0 && frame.height > 0.0).then_some(frame)
+}
+
+/// A claim seen stranded: the window and the generation of its claim.
+pub type Sighting = (u32, u64);
+
+/// The claimed windows whose middle is on a display of the user's and on
+/// no other display, while the display they are claimed for is online. A
+/// window whose middle is also on an Agent Display, on `AeroSpace`'s closet
+/// or on no display (parked off screen), or whose frame can't be read,
+/// keeps its claim, and so does one claimed for a display that is offline.
+pub fn stranded(
+    claims: &Claims,
+    frame_of: impl Fn(u32) -> Option<Rect>,
+    screens: &[Screen],
+) -> Vec<Sighting> {
+    let online = |display: u32| screens.iter().any(|s| s.id == display);
+    claims
+        .windows()
+        .filter(|&(_, display)| claims.has_display(display) && online(display))
+        .filter(|&(window, _)| {
+            frame_of(window)
+                .and_then(usable_frame)
+                .is_some_and(|frame| only_users_at(frame.mid(), claims, screens))
+        })
+        .filter_map(|(window, _)| claims.generation_of(window).map(|g| (window, g)))
+        .collect()
+}
+
+/// Whether `point` is on a display of the user's and on no display that
+/// isn't, where displays overlap.
+fn only_users_at(point: (f64, f64), claims: &Claims, screens: &[Screen]) -> bool {
+    let mut user = false;
+    for screen in screens.iter().filter(|s| s.bounds.contains(point)) {
+        if screen.role != DisplayRole::User || claims.has_display(screen.id) {
+            return false;
+        }
+        user = true;
+    }
+    user
+}
+
+/// Stranded claims wait `grace` within one display layout before they go,
+/// so a window claimed just before it moves onto its Agent Display isn't
+/// released on the way, and a layout that changes starts every wait again.
+#[derive(Clone, Debug, Default)]
+pub struct Strandings {
+    layout: Option<u64>,
+    since: BTreeMap<u32, (Instant, u64)>,
+}
+
+impl Strandings {
+    pub const fn new() -> Self {
+        Self {
+            layout: None,
+            since: BTreeMap::new(),
+        }
+    }
+
+    /// Forget every sighting, as while the displays change.
+    pub fn reset(&mut self) {
+        self.layout = None;
+        self.since.clear();
+    }
+
+    /// The sightings of `stranded`, seen in display layout `layout`, that
+    /// were stranded for `grace` without a break, in the same layout and
+    /// with the same claim: their claims go, and they are forgotten. A
+    /// window no longer stranded, claimed again (for the same display or
+    /// another), or seen in a new layout starts again.
+    pub fn due(
+        &mut self,
+        layout: u64,
+        stranded: &[Sighting],
+        now: Instant,
+        grace: Duration,
+    ) -> Vec<Sighting> {
+        if self.layout != Some(layout) {
+            self.since.clear();
+            self.layout = Some(layout);
+        }
+        self.since
+            .retain(|&window, &mut (_, generation)| stranded.contains(&(window, generation)));
+        for &(window, generation) in stranded {
+            self.since.entry(window).or_insert((now, generation));
+        }
+        let due: Vec<Sighting> = self
+            .since
+            .iter()
+            .filter(|&(_, &(since, _))| now.saturating_duration_since(since) >= grace)
+            .map(|(&window, &(_, generation))| (window, generation))
+            .collect();
+        for (window, _) in &due {
+            self.since.remove(window);
+        }
+        due
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,226 @@
+use super::*;
+use crate::claims::{Claims, Publication};
+use DisplayRole::{Agent, Closet, User};
+
+const GRACE: Duration = Duration::from_secs(3);
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect::new(x, y, w, h)
+}
+
+fn screen(id: u32, bounds: Rect, role: DisplayRole) -> Screen {
+    Screen { id, bounds, role }
+}
+
+/// The 0.1.54 incident: spares 733 to 737, the built-in back at 0,0.
+fn incident() -> (Claims, Vec<Screen>) {
+    let mut claims = Claims::new();
+    for display in [733, 734, 735, 736, 737] {
+        claims.add_display(display);
+    }
+    claims.claim(2028, 735);
+    claims.claim(153_103, 736);
+    claims.claim(166_832, 736);
+    claims.claim(166_935, 736);
+    claims.claim(170_000, 737);
+    let screens = vec![
+        screen(1, rect(0.0, 0.0, 1512.0, 982.0), User),
+        screen(735, rect(5000.0, 0.0, 1280.0, 800.0), Agent),
+        screen(736, rect(7000.0, 0.0, 1280.0, 800.0), Agent),
+    ];
+    (claims, screens)
+}
+
+fn ids(sightings: &[Sighting]) -> Vec<u32> {
+    sightings.iter().map(|&(w, _)| w).collect()
+}
+
+#[test]
+fn windows_claimed_for_a_spare_but_back_on_the_built_in_are_stranded() {
+    let (claims, screens) = incident();
+    // 2028 is an agent's window on 735; 153103 and 166832 were given back
+    // to spare 736 while it was main; 166935 is parked off screen; 737 is
+    // offline, and its window's claim waits for it to come back or go.
+    let frames = |window| match window {
+        2028 => Some(rect(5100.0, 100.0, 800.0, 600.0)),
+        153_103 => Some(rect(10.0, 30.0, 1400.0, 900.0)),
+        166_832 => Some(rect(200.0, 100.0, 900.0, 700.0)),
+        166_935 => Some(rect(-30_000.0, -30_000.0, 800.0, 600.0)),
+        170_000 => Some(rect(100.0, 100.0, 800.0, 600.0)),
+        _ => None,
+    };
+    assert_eq!(
+        ids(&stranded(&claims, frames, &screens)),
+        vec![153_103, 166_832]
+    );
+    // Its frame unreadable, a window keeps its claim.
+    assert!(stranded(&claims, |_| None, &screens).is_empty());
+}
+
+#[test]
+fn an_empty_or_broken_frame_is_no_frame() {
+    // A list entry whose bounds didn't parse reads as a zero rect at 0,0,
+    // the user's main display.
+    assert_eq!(usable_frame(rect(0.0, 0.0, 0.0, 0.0)), None);
+    assert_eq!(usable_frame(rect(10.0, 10.0, -5.0, 100.0)), None);
+    assert_eq!(usable_frame(rect(f64::NAN, 0.0, 100.0, 100.0)), None);
+    assert_eq!(usable_frame(rect(0.0, f64::INFINITY, 100.0, 100.0)), None);
+    let frame = rect(10.0, 30.0, 1400.0, 900.0);
+    assert_eq!(usable_frame(frame), Some(frame));
+    let (claims, screens) = incident();
+    let zero = |_| Some(rect(0.0, 0.0, 0.0, 0.0));
+    assert!(stranded(&claims, zero, &screens).is_empty());
+}
+
+#[test]
+fn another_instances_agent_display_and_overlaps_are_no_users_screen() {
+    let mut claims = Claims::new();
+    claims.add_display(736);
+    claims.claim(7, 736);
+    claims.claim(8, 736);
+    claims.claim(9, 736);
+    let screens = [
+        screen(1, rect(0.0, 0.0, 1512.0, 982.0), User),
+        screen(736, rect(7000.0, 0.0, 1280.0, 800.0), Agent),
+        // The e2e instance's display: unclaimed here, an Agent Display all
+        // the same.
+        screen(900, rect(9000.0, 0.0, 1280.0, 800.0), Agent),
+        // A user display that overlaps the closet.
+        screen(2, rect(12_000.0, 0.0, 1920.0, 1080.0), User),
+        screen(3, rect(12_000.0, 0.0, 800.0, 600.0), Closet),
+    ];
+    let frames = |window| match window {
+        7 => Some(rect(9100.0, 100.0, 800.0, 600.0)),
+        8 => Some(rect(12_100.0, 100.0, 400.0, 300.0)),
+        9 => Some(rect(13_000.0, 500.0, 400.0, 300.0)),
+        _ => None,
+    };
+    // Only 9 is on the user's display alone.
+    assert_eq!(ids(&stranded(&claims, frames, &screens)), vec![9]);
+    // A user display overlapping a claimed one: the claim stays.
+    let overlap = [
+        screen(1, rect(0.0, 0.0, 1512.0, 982.0), User),
+        screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent),
+    ];
+    let at_origin = |_| Some(rect(100.0, 100.0, 400.0, 300.0));
+    assert!(stranded(&claims, at_origin, &overlap).is_empty());
+}
+
+#[test]
+fn a_stranded_claim_goes_only_after_the_grace() {
+    let start = crate::test_instant();
+    let mut strandings = Strandings::new();
+    assert!(
+        strandings
+            .due(1, &[(7, 1), (8, 2)], start, GRACE)
+            .is_empty()
+    );
+    // 8 reached its Agent Display in between: it starts again.
+    let second = start + Duration::from_secs(1);
+    assert!(strandings.due(1, &[(7, 1)], second, GRACE).is_empty());
+    let later = start + Duration::from_secs(4);
+    assert_eq!(
+        strandings.due(1, &[(7, 1), (8, 2)], later, GRACE),
+        vec![(7, 1)]
+    );
+    assert!(strandings.due(1, &[(8, 2)], later, GRACE).is_empty());
+    assert_eq!(
+        strandings.due(1, &[(8, 2)], later + GRACE, GRACE),
+        vec![(8, 2)]
+    );
+}
+
+#[test]
+fn a_claim_made_again_while_stranded_is_not_released() {
+    let (mut claims, screens) = incident();
+    let start = crate::test_instant();
+    let on_built_in = |_| Some(rect(100.0, 100.0, 400.0, 300.0));
+    let mut strandings = Strandings::new();
+    let seen = stranded(&claims, on_built_in, &screens);
+    let first = seen
+        .iter()
+        .find(|s| s.0 == 153_103)
+        .copied()
+        .unwrap_or_default();
+    assert!(strandings.due(1, &seen, start, GRACE).is_empty());
+    // An agent claims it again for the same display, then for another one
+    // (a transfer), each just before it moves it.
+    claims.claim(153_103, 736);
+    let same = claims.generation_of(153_103);
+    assert_ne!(same, Some(first.1));
+    let later = start + GRACE;
+    let seen = stranded(&claims, on_built_in, &screens);
+    assert!(!ids(&strandings.due(1, &seen, later, GRACE)).contains(&153_103));
+    claims.claim(153_103, 735);
+    // Its frame was read before either claim: the release finds a newer
+    // claim and leaves it.
+    assert!(!claims.release_if(153_103, first.1));
+    assert_eq!(claims.display_of(153_103), Some(735));
+    let current = claims.generation_of(153_103).unwrap_or_default();
+    assert!(claims.release_if(153_103, current));
+    assert_eq!(claims.display_of(153_103), None);
+}
+
+#[test]
+fn a_new_display_layout_starts_every_wait_again() {
+    let start = crate::test_instant();
+    let mut strandings = Strandings::new();
+    assert!(strandings.due(1, &[(7, 1)], start, GRACE).is_empty());
+    // The displays changed meanwhile, as a repark does: what was the
+    // user's screen may be an Agent Display now.
+    let later = start + GRACE;
+    assert!(strandings.due(2, &[(7, 1)], later, GRACE).is_empty());
+    assert_eq!(
+        strandings.due(2, &[(7, 1)], later + GRACE, GRACE),
+        vec![(7, 1)]
+    );
+    strandings.due(2, &[(8, 1)], later + GRACE, GRACE);
+    strandings.reset();
+    assert!(
+        strandings
+            .due(2, &[(8, 1)], later + GRACE + GRACE, GRACE)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_failed_release_write_is_retried_with_no_change_after_it() {
+    let (claims, _) = incident();
+    let mut state = Publication::new();
+    state
+        .publish(
+            false,
+            |c| {
+                *c = claims.clone();
+                true
+            },
+            |_| Ok::<_, &str>(()),
+        )
+        .ok();
+    assert!(!state.is_dirty());
+    let generation = state.desired().generation_of(153_103).unwrap_or_default();
+    assert!(
+        state
+            .publish(
+                false,
+                |c| c.release_if(153_103, generation),
+                |_| Err("disk full")
+            )
+            .is_err()
+    );
+    // The desired claims lost it; the file still names it.
+    assert_eq!(state.desired().display_of(153_103), None);
+    assert_eq!(state.published().display_of(153_103), Some(736));
+    assert!(state.is_dirty());
+    // The next round changes nothing and still writes it.
+    let mut file = String::new();
+    state
+        .retry(|c| {
+            file = c.to_json();
+            Ok::<_, &str>(())
+        })
+        .ok();
+    assert!(!state.is_dirty());
+    assert!(!file.contains("153103"));
+    assert!(file.contains("166832"));
+}
