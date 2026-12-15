@@ -10,7 +10,7 @@ use crate::i18n::t;
 use crate::mac::aerospace::AeroSpace;
 use crate::mac::{ax, cg, claims, windows};
 use crate::model::{Display, Disposition, Fate, Home, Origin, Rect, WindowTarget, default_fate};
-use agent_screen_model::stranding::Return;
+use agent_screen_model::stranding::{Placement, Return};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -307,7 +307,7 @@ pub(crate) fn give_back(
         }
         // Its screen may have gone since, as when a monitor is unplugged,
         // and an Agent Display may sit where it was, as when the lid closed.
-        let back = cg::return_to(Some(home.frame));
+        let back = cg::return_to(Placement::Restore(home.frame));
         // One an agent recovered from another macOS Space, and not
         // AeroSpace's to file, goes back to that Space with its frame
         // (#413), while it is still one of the user's desktops.
@@ -330,17 +330,22 @@ pub(crate) fn give_back(
             return to_user_screen(target, main_name, back);
         }
     }
-    to_user_screen(target, main_name, cg::return_to(None))
+    let centered = Placement::Centered {
+        size: cg::window_size(window),
+        near: None,
+    };
+    to_user_screen(target, main_name, cg::return_to(centered))
 }
 
-/// A window with no home left to go to: centered on the user's screen
-/// `back` gives (`cg::return_to`), and released once it is off every
-/// Agent Display. While no display of the user's is clear it stays where
-/// it is. Blocking.
+/// A window with no home left to go to: at the frame `back` gives on the
+/// user's screen (`cg::return_to`), and released once it is off every
+/// Agent Display. AeroSpace, when it has the main display, files the
+/// window in that display's workspace and lays it out itself. While no
+/// display of the user's is clear it stays where it is. Blocking.
 fn to_user_screen(target: WindowTarget, main_name: Option<&str>, back: Return) -> bool {
     let window = target.window_id;
     let main = cg::main_display();
-    let Return::Centered(screen) = back else {
+    let Return::Placed { frame, screen } = back else {
         tracing::info!(
             "window {window} not returned yet: no display of the user's is active, and main display {main} is an Agent Display"
         );
@@ -348,7 +353,7 @@ fn to_user_screen(target: WindowTarget, main_name: Option<&str>, back: Return) -
     };
     // `main_name` names the main display; another screen goes by its frame.
     let name = main_name.filter(|_| screen.id == main);
-    match windows::place(target, screen.id, name) {
+    match windows::place_returning(target, frame, name) {
         Ok(()) if claims::release_once_off(window, true) => true,
         Ok(()) => {
             tracing::warn!(

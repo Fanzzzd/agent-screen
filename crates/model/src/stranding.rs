@@ -99,32 +99,55 @@ pub fn stranded(
         .collect()
 }
 
+/// How a window going back to the user is laid on a display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    /// Back to this exact frame while its middle is clear, otherwise
+    /// centered at its size, on the display it was on first.
+    Restore(Rect),
+    /// Centered and shrunk to fit inside a 40-point margin, as
+    /// `ax::move_into` lays a window, on the display at `near` first.
+    Centered {
+        size: (f64, f64),
+        near: Option<(f64, f64)>,
+    },
+    /// Centered at its size, its top at least `inset` below the display's:
+    /// a macOS prompt.
+    BelowTop { size: (f64, f64), inset: f64 },
+}
+
+/// The margin a centered window keeps from each edge of its display.
+pub const CENTERED_MARGIN: f64 = 40.0;
+
 /// Where a window going back to the user goes, for every return: a
 /// give-back, an evacuated stray, a caught window of the user's app, a
-/// reopened window, a macOS prompt. The caller carries it out as given.
+/// reopened window, a macOS prompt. The caller sets `frame` as given and
+/// adjusts nothing: `return_to` checked that frame's middle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Return {
-    /// Back to `frame` exactly: its middle is on `screen`, a user display,
-    /// and on no Agent Display or closet.
+    /// The frame `Placement::Restore` asked for, on `screen`.
     Home { frame: Rect, screen: Screen },
-    /// Centered on `screen`, a user display whose middle is on no Agent
-    /// Display or closet now.
-    Centered(Screen),
+    /// `frame` laid on `screen` by the placement.
+    Placed { frame: Rect, screen: Screen },
     /// No user display is clear, as with the lid closed and an Agent
     /// Display made main: the window waits where it is. A window sent onto
     /// an Agent Display would be claimed there.
     Stay,
 }
 
-/// The first of: `home` itself while its middle is clear, then centered
-/// on the user display `home` was on, the `main` display, or another user
-/// display, the first whose current middle is clear. A point counts as
-/// clear on a user display and on no Agent Display or closet.
-pub fn return_to(home: Option<Rect>, main: u32, screens: &[Screen]) -> Return {
+/// The first of: the restored frame itself, then the frame laid on the
+/// user display the window was on (or `near`), the `main` display, or
+/// another user display. Each counts only if the final frame's middle is
+/// on a user display and on no Agent Display or closet.
+pub fn return_to(placement: Placement, main: u32, screens: &[Screen]) -> Return {
     let users = || screens.iter().filter(|s| s.role == DisplayRole::User);
-    let clear = |s: &&Screen| users_only_at(s.bounds.mid(), screens);
-    let came_from = home.and_then(|frame| users().find(|s| s.bounds.contains(frame.mid())));
-    if let (Some(frame), Some(screen)) = (home, came_from)
+    let (near, size) = match placement {
+        Placement::Restore(frame) => (Some(frame.mid()), (frame.width, frame.height)),
+        Placement::Centered { size, near } => (near, size),
+        Placement::BelowTop { size, .. } => (None, size),
+    };
+    let came_from = near.and_then(|point| users().find(|s| s.bounds.contains(point)));
+    if let (Placement::Restore(frame), Some(screen)) = (placement, came_from)
         && users_only_at(frame.mid(), screens)
     {
         return Return::Home {
@@ -132,11 +155,36 @@ pub fn return_to(home: Option<Rect>, main: u32, screens: &[Screen]) -> Return {
             screen: *screen,
         };
     }
+    let laid = |screen: &Screen| {
+        let frame = lay(placement, size, screen.bounds);
+        users_only_at(frame.mid(), screens).then_some(Return::Placed {
+            frame,
+            screen: *screen,
+        })
+    };
     came_from
-        .filter(clear)
-        .or_else(|| users().filter(clear).find(|s| s.id == main))
-        .or_else(|| users().find(clear))
-        .map_or(Return::Stay, |screen| Return::Centered(*screen))
+        .and_then(&laid)
+        .or_else(|| users().filter(|s| s.id == main).find_map(&laid))
+        .or_else(|| users().find_map(&laid))
+        .unwrap_or(Return::Stay)
+}
+
+/// The frame a window of `size` takes on a display at `bounds`.
+fn lay(placement: Placement, (width, height): (f64, f64), bounds: Rect) -> Rect {
+    let (mid_x, mid_y) = bounds.mid();
+    match placement {
+        Placement::BelowTop { inset, .. } => Rect::new(
+            mid_x - width / 2.0,
+            (mid_y - height / 2.0).max(bounds.y + inset),
+            width,
+            height,
+        ),
+        Placement::Restore(_) | Placement::Centered { .. } => {
+            let area = bounds.inset(CENTERED_MARGIN, CENTERED_MARGIN);
+            let (width, height) = (width.min(area.width), height.min(area.height));
+            Rect::new(mid_x - width / 2.0, mid_y - height / 2.0, width, height)
+        }
+    }
 }
 
 /// Whether `point` is on a display of the user's and on no Agent Display

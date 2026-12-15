@@ -58,12 +58,20 @@ pub(crate) fn keep_inside_window_if(
     })
 }
 
-pub(crate) fn place(
+/// Put a window going back to the user at `frame`, the frame
+/// `cg::return_to` checked: filed by AeroSpace on the monitor `screen_name`
+/// names, which lays it out itself, otherwise at exactly `frame`.
+pub(crate) fn place_returning(
     target: WindowTarget,
-    display: DisplayId,
+    frame: Rect,
     screen_name: Option<&str>,
 ) -> Result<(), String> {
-    place_if(target, display, screen_name, || true)
+    place_with(
+        target,
+        screen_name,
+        || true,
+        |still_valid| ax::set_frame_into_if(target, frame, still_valid),
+    )
 }
 
 pub(crate) fn place_if(
@@ -71,6 +79,19 @@ pub(crate) fn place_if(
     display: DisplayId,
     screen_name: Option<&str>,
     still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    place_with(target, screen_name, still_valid, |still_valid| {
+        ax::move_into_if(target, cg::display_bounds(display), still_valid)
+    })
+}
+
+/// AeroSpace's move to the monitor `screen_name` names when it manages the
+/// window, otherwise or when it refuses, `direct`.
+fn place_with<V: Fn() -> bool>(
+    target: WindowTarget,
+    screen_name: Option<&str>,
+    still_valid: V,
+    direct: impl Fn(&dyn Fn() -> bool) -> Result<(), ax::MoveError>,
 ) -> Result<(), String> {
     if !still_valid() {
         return Err("the display ended".into());
@@ -98,12 +119,11 @@ pub(crate) fn place_if(
         if !still_valid() {
             return Err("the display ended".into());
         }
-        return ax::move_into_if(target, cg::display_bounds(display), &still_valid)
+        return direct(&still_valid)
             .map_err(|e| format!("AeroSpace refused ({refused}) and Accessibility refused ({e})"));
     }
     if !still_valid() {
         return Err("the display ended".into());
     }
-    ax::move_into_if(target, cg::display_bounds(display), &still_valid)
-        .map_err(|e| format!("Accessibility refused: {e}"))
+    direct(&still_valid).map_err(|e| format!("Accessibility refused: {e}"))
 }

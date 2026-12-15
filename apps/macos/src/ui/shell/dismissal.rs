@@ -7,7 +7,7 @@ use crate::mac::windows;
 use crate::model::{DisplayId, EndReason, GivenBack, WindowTarget};
 use crate::ui::peek;
 use crate::ui::viewer::Sheet;
-use agent_screen_model::stranding::Return;
+use agent_screen_model::stranding::{Placement, Return};
 use gpui::{Context, Task};
 use std::time::Duration;
 
@@ -371,8 +371,16 @@ impl Shell {
         let main_name = main_screen_name();
         // The app's new windows go to the screen this window came from.
         // The catch picks again when a window opens (`cg::return_to`).
-        let screen = match crate::mac::cg::return_to(home.as_ref().map(|h| h.frame)) {
-            Return::Home { screen, .. } | Return::Centered(screen) => screen.bounds,
+        // It is the catch's hint only: the catch lays each window itself.
+        let placement = home.as_ref().map_or_else(
+            || Placement::Centered {
+                size: crate::mac::cg::window_size(target.window_id),
+                near: None,
+            },
+            |h| Placement::Restore(h.frame),
+        );
+        let screen = match crate::mac::cg::return_to(placement) {
+            Return::Home { screen, .. } | Return::Placed { screen, .. } => screen.bounds,
             Return::Stay => crate::mac::cg::display_bounds(crate::mac::cg::main_display()),
         };
         cx.spawn(async move |this, cx| {

@@ -568,6 +568,14 @@ pub(crate) fn evacuate_window_to_user(
     false
 }
 
+/// A window centered on a display: its middle is the display's, so this
+/// asks whether some user display's middle is clear.
+const CLEAR_CENTER: agent_screen_model::stranding::Placement =
+    agent_screen_model::stranding::Placement::Centered {
+        size: (800.0, 600.0),
+        near: None,
+    };
+
 pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
     static BACKOFF: std::sync::LazyLock<parking_lot::Mutex<FxHashMap<u32, (u32, Instant)>>> =
         std::sync::LazyLock::new(|| parking_lot::Mutex::new(FxHashMap::default()));
@@ -579,7 +587,9 @@ pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
     let stage = crate::mac::cg::user_stage().is_some();
     #[cfg(not(debug_assertions))]
     let stage = false;
-    if !stage && crate::mac::cg::return_to(None) == agent_screen_model::stranding::Return::Stay {
+    if !stage
+        && crate::mac::cg::return_to(CLEAR_CENTER) == agent_screen_model::stranding::Return::Stay
+    {
         return;
     }
     let now = Instant::now();

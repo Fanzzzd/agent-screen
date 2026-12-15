@@ -128,6 +128,72 @@ pub(crate) fn move_element_into_if(
     if bounds.width <= 80.0 || bounds.height <= 80.0 {
         return Err(MoveError::Rejected);
     }
+    move_element_with(window, bounds, still_valid, || {
+        fit_into_if(window, bounds, still_valid)
+    })
+}
+
+/// Put a window going back to the user at exactly `frame`, the frame
+/// `cg::return_to` checked, with the claim rules of `move_element_into`.
+/// Position, size, then position again, as `set_frame_asked_if`. Blocking.
+pub(crate) fn set_element_frame_if(
+    window: &AXUIElement,
+    frame: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    if frame.width <= 0.0 || frame.height <= 0.0 {
+        return Err(MoveError::Rejected);
+    }
+    move_element_with(window, frame, still_valid, || {
+        let at = || set_position_if(window, frame.x, frame.y, still_valid);
+        match at() {
+            None if !still_valid() => return Err(MoveError::Cancelled),
+            None | Some(false) => return Err(MoveError::Rejected),
+            Some(true) => {}
+        }
+        // An app that keeps windows on one screen clamps a size against
+        // where the window was: place it again at its size.
+        if (set_size_if(window, frame.width, frame.height, still_valid).is_none() || at().is_none())
+            && !still_valid()
+        {
+            return Err(MoveError::Cancelled);
+        }
+        Ok(())
+    })
+}
+
+/// `set_element_frame_if` for a window by its target. Blocking.
+pub(crate) fn set_frame_into_if(
+    target: WindowTarget,
+    frame: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
+    if !still_valid() {
+        return Err(MoveError::Cancelled);
+    }
+    let window = window_element(target).ok_or(MoveError::NoWindow)?;
+    set_element_frame_if(&window, frame, still_valid)
+}
+
+/// A window element's size, as Accessibility reports it.
+pub(crate) fn element_size(window: &AXUIElement) -> Option<(f64, f64)> {
+    attribute(window, "AXSize")
+        .and_then(|v| size_value(&v))
+        .map(|size| (size.width, size.height))
+}
+
+/// Move a window onto `bounds` with `write`, claiming it first when it
+/// goes onto a claimed display for an agent, refusing a return to the
+/// user there (`claims::returning`), and releasing a claim once it is off
+/// every claimed display. Blocking.
+fn move_element_with(
+    window: &AXUIElement,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+    write: impl FnOnce() -> Result<(), MoveError>,
+) -> Result<(), MoveError> {
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
@@ -143,9 +209,7 @@ pub(crate) fn move_element_into_if(
         return Err(MoveError::Rejected);
     }
     let onto_claimed = claim == Some(MoveClaim::Claim);
-    let moved = with_moves_direct_if(window, None, still_valid, || {
-        fit_into_if(window, bounds, still_valid)
-    });
+    let moved = with_moves_direct_if(window, None, still_valid, write);
     match id {
         Some(id) if !onto_claimed && crate::mac::claims::display_of(id).is_some() => {
             let off = crate::mac::claims::release_once_off(id, moved.is_ok());

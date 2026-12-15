@@ -8,6 +8,7 @@
 
 use super::cg;
 use crate::model::{DisplayId, Rect};
+use agent_screen_model::stranding::{Placement, Return};
 use std::collections::BTreeSet;
 
 /// AeroSpace's closet displays online now.
@@ -34,11 +35,6 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
     if agents.is_empty() && closet.is_empty() {
         return Vec::new();
     }
-    // An Agent Display made main, as with the lid closed, is no home.
-    let agent_screen_model::stranding::Return::Centered(home) = cg::return_to(None) else {
-        return Vec::new();
-    };
-    let home = home.bounds;
     let mut moved = Vec::new();
     for window in cg::on_screen_windows() {
         let mid = window.bounds.mid();
@@ -62,13 +58,18 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
             );
             continue;
         };
-        let (mid_x, mid_y) = home.mid();
-        let at = (
-            mid_x - window.bounds.width / 2.0,
-            (mid_y - window.bounds.height / 2.0).max(home.y + 40.0),
-        );
+        // Centered, its title bar clear of the menu bar, where its middle is
+        // clear. An Agent Display made main, as with the lid closed, is no
+        // home: the prompt waits.
+        let placement = Placement::BelowTop {
+            size: (window.bounds.width, window.bounds.height),
+            inset: 40.0,
+        };
+        let Return::Placed { frame, .. } = cg::return_to(placement) else {
+            continue;
+        };
         let moving = super::claims::moving(id);
-        let placed = super::ax::set_position(&element, at.0, at.1);
+        let placed = super::ax::set_position(&element, frame.x, frame.y);
         drop(moving);
         if placed {
             if on_closet {

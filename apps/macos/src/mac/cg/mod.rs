@@ -336,11 +336,19 @@ pub(crate) fn screens() -> Vec<agent_screen_model::stranding::Screen> {
         .collect()
 }
 
-/// Where a window going back to the user goes, `home` itself first
-/// (`stranding::return_to`). Every return asks here and carries out the
-/// answer as given. Blocking.
-pub(crate) fn return_to(home: Option<Rect>) -> agent_screen_model::stranding::Return {
-    agent_screen_model::stranding::return_to(home, main_display(), &screens())
+/// Where a window going back to the user goes, laid by `placement`
+/// (`stranding::return_to`). Every return asks here and sets the frame it
+/// answers as given. Blocking.
+pub(crate) fn return_to(
+    placement: agent_screen_model::stranding::Placement,
+) -> agent_screen_model::stranding::Return {
+    agent_screen_model::stranding::return_to(placement, main_display(), &screens())
+}
+
+/// A window's size by the window list, for a return's placement: the size
+/// a centered move assumes when the list doesn't have it. Blocking.
+pub(crate) fn window_size(window: u32) -> (f64, f64) {
+    window_bounds(window).map_or((800.0, 600.0), |b| (b.width, b.height))
 }
 
 /// Whether one of the user's own displays is awake. While all of them

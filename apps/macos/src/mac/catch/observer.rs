@@ -571,19 +571,19 @@ fn follow_aerospace_unless(
 /// the user never claims (`claims::returning`). With no display of the
 /// user's clear, the window stays. Blocking.
 fn return_users_window(window: &AXUIElement, home: Rect) {
-    use agent_screen_model::stranding::Return;
-    let area = match crate::mac::cg::return_to(Some(home)) {
-        Return::Home { frame, .. } => frame,
-        Return::Centered(screen) => screen.bounds,
-        Return::Stay => {
-            tracing::info!(
-                "catch: a window of the user's app stays: no display of the user's is clear"
-            );
-            return;
-        }
+    use agent_screen_model::stranding::{Placement, Return};
+    let placement = Placement::Centered {
+        size: ax::element_size(window).unwrap_or((800.0, 600.0)),
+        near: Some(home.mid()),
+    };
+    let Return::Placed { frame, .. } = crate::mac::cg::return_to(placement) else {
+        tracing::info!(
+            "catch: a window of the user's app stays: no display of the user's is clear"
+        );
+        return;
     };
     let _returning = crate::mac::claims::returning();
-    let moved = ax::move_element_into(window, area).is_ok();
+    let moved = ax::set_element_frame_if(window, frame, &|| true).is_ok();
     tracing::debug!("catch: returned a window of the user's app: {moved}");
 }
 
