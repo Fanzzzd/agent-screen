@@ -36,16 +36,15 @@ use serde_json::{Map, Value, json};
 use std::time::Instant;
 
 pub(super) use access::transfer::{transfer_window, transfer_window_with_seq};
+pub(super) use access::withdrawn_error;
 pub(super) use displays::changes::{ChangeCountHold, hold_change_counting};
 pub(super) use displays::lifetime::{display, ended_during_lifetime, ended_during_lifetime_in};
-pub(crate) use input::keyboard_borrow::sync_glow;
 pub(super) use input::popups::AIMED_POPUP;
 pub(crate) use input::release_hold;
 pub(super) use input::{replay, target};
 pub(super) use int_gate::whole as whole_int;
 pub(super) use queue::front_drive::{Drive, Step};
 pub(super) use queue::resolve_queue_intent;
-pub(crate) use windows::place_lifecycle::place;
 pub(crate) use windows::place_lifecycle::place_and_hold;
 pub(crate) use windows::reopen::{
     begin_reopen_handover, forget_reopened, forget_reopened_for_pid, keep_reopened_with_user,
@@ -87,6 +86,42 @@ impl Drop for CallGuard {
     }
 }
 
+struct CallMeta {
+    pointer: Option<DisplayId>,
+    shown: Option<DisplayId>,
+    turn: Option<agent_screen_model::window_turn::Turn>,
+    purpose: Option<String>,
+    promise: agent_screen_model::window_turn::Promise,
+    turn_window: Option<u32>,
+    only_turn: bool,
+}
+
+fn parse_call_meta(parsed: Option<ControlMethod>, p: &Params) -> Result<CallMeta, ControlError> {
+    let args = Args::new(p);
+    let shown = wire::opt_display_id(&args);
+    let pointer = parsed
+        .is_some_and(ControlMethod::focuses_target_window)
+        .then_some(shown)
+        .flatten();
+    // Window Turn (ADR 0030) and structured negotiation (#412): the state,
+    // purpose, promise, and expected duration the call carries.
+    let turn = wire::turn_arg(&args)?;
+    let purpose = wire::purpose_arg(&args)?;
+    let promise = wire::promise_arg(&args, turn)?;
+    let _expect_secs = wire::expect_seconds_arg(&args)?;
+    let turn_window = wire::window_id_arg(&args).map(cast::id32);
+    let only_turn = parsed == Some(ControlMethod::SetDisposition) && !wire::has_disposition(&args);
+    Ok(CallMeta {
+        pointer,
+        shown,
+        turn,
+        purpose,
+        promise,
+        turn_window,
+        only_turn,
+    })
+}
+
 pub(crate) async fn handle(
     core: Entity<Core>,
     connection: u64,
@@ -107,26 +142,21 @@ pub(crate) async fn handle(
     // A click, drag, scroll, element action or launch focuses the agent's
     // window too: hand key focus back to the user's window in a shared app
     // once it's done, as after keys.
-    let pointer = parsed
-        .is_some_and(ControlMethod::focuses_target_window)
-        .then(|| wire::opt_display_id(&Args::new(&p)))
-        .flatten();
+    let CallMeta {
+        pointer,
+        shown,
+        turn,
+        purpose,
+        promise,
+        turn_window,
+        only_turn,
+    } = parse_call_meta(parsed, &p)?;
     let timeline = recorded(parsed, &p);
-    let shown = wire::opt_display_id(&Args::new(&p));
     let user_disp = shown.is_some_and(|id| is_user_display(&core, id, cx));
     let call_guard = (!method.starts_with("debug"))
         .then(|| begin_session_call(&core, connection, &p, shown, cx))
         .flatten();
-    // Window Turn (ADR 0030) and structured negotiation (#412): the state,
-    // purpose, promise, and expected duration the call carries.
-    let turn = crate::control::turn::turn_arg(&p)?;
-    let purpose = crate::control::turn::purpose_arg(&p)?;
-    let promise = crate::control::turn::promise_arg(&p, turn)?;
-    let _expect_secs = crate::control::turn::expect_seconds_arg(&p)?;
-    let turn_window = wire::window_id_arg(&Args::new(&p)).map(cast::id32);
     let agent_call = !method.starts_with("debug") && !user_disp;
-    let only_turn =
-        parsed == Some(ControlMethod::SetDisposition) && !wire::has_disposition(&Args::new(&p));
     // A call that names a window away on a visit fails at once.
     if agent_call
         && let (Some(id), Some(window)) = (shown, turn_window)

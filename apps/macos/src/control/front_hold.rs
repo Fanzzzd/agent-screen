@@ -239,7 +239,7 @@ pub(crate) async fn hold(
     // glow with it.
     let _clear = Clear(core.clone(), cx.clone());
     // The glow first: the front isn't taken without it.
-    if !super::agent::sync_glow(cx) {
+    if !super::ui_bridge::sync_glow(cx) {
         tracing::warn!("front hold: the red glow didn't show; nothing runs");
         core.update(cx, |c, _| c.input_queue.end_hold());
         drop(keys);
@@ -342,7 +342,7 @@ impl Drop for Clear {
             c.input_queue.clear_hold();
             cx.notify();
         });
-        super::agent::sync_glow(&mut self.1);
+        super::ui_bridge::sync_glow(&mut self.1);
     }
 }
 

@@ -25,6 +25,13 @@ use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
+/// Error answered when a newer `place_window` request supersedes an in-flight one.
+pub(in crate::control) fn withdrawn_error(app: &str) -> ControlError {
+    ControlError::failed(format!(
+        "your request for the {app} window was withdrawn: you asked for another window"
+    ))
+}
+
 /// How long a wait for control's look at the display may take before it
 /// tells the agent without a screenshot (ADR 0027).
 pub(super) const LOOK_LIMIT: Duration = Duration::from_secs(3);

@@ -3,17 +3,17 @@
 use super::super::displays::lifetime::ended_during_lifetime;
 use super::ask::Asked;
 use super::current_window::{Now, where_now, window_autonomy_state};
+use super::held::take_review_by_mode;
 use super::request::{card_note, take_by_mode};
-use super::transfer::transfer_window_inner;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::windows;
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::held::Held;
 use agent_screen_model::user_activity::Hands;
-use agent_screen_model::{autonomy, held, window_turn};
+use agent_screen_model::{autonomy, held};
 use gpui::{AsyncApp, Entity};
-use serde_json::{Map, json};
+use serde_json::Map;
 use std::time::Instant;
 
 struct Grant<'a> {
@@ -40,10 +40,7 @@ impl Grant<'_> {
     }
 
     fn replaced(&self) -> ControlError {
-        ControlError::failed(format!(
-            "your request for the {} window was withdrawn: you asked for another window",
-            self.app
-        ))
+        super::withdrawn_error(self.app)
     }
 
     fn ended(&self, cx: &mut AsyncApp) -> ControlError {
@@ -176,40 +173,20 @@ impl Grant<'_> {
                 &hands,
             ));
         }
-        match transfer_window_inner(
+        match take_review_by_mode(
             core,
-            holder.display,
-            &holder.label,
             id,
             initial,
             target,
             app,
-            window_turn::Why::User,
-            None,
-            true,
+            &holder,
+            live_mode,
             Some(self.seq),
             cx,
         )
         .await
         {
-            Ok(mut reply) => {
-                let line = format!(
-                    "autonomy: took {app} window {} from {} for display {id} ({}, review)",
-                    target.window_id,
-                    holder.label,
-                    live_mode.as_str()
-                );
-                tracing::info!("{line}");
-                crate::lifecycle::line(&line);
-                crate::mac::recording::note(
-                    id,
-                    json!({ "action": "placeWindow", "by": "mode", "autonomyMode": live_mode.as_str(), "windowId": target.window_id }),
-                );
-                reply.insert("by".into(), json!("mode"));
-                reply.insert("authority".into(), json!("mode"));
-                reply.insert("autonomyMode".into(), json!(live_mode.as_str()));
-                Ok(Asked::Done(reply))
-            }
+            Ok(reply) => Ok(Asked::Done(reply)),
             Err(err) => self.review_take_failed(err, cx).await,
         }
     }

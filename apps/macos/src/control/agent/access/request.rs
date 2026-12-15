@@ -4,7 +4,7 @@ use super::super::displays::lifetime::ended_during_lifetime_in;
 use super::ask::Asked;
 use super::current_window::{Now, window_autonomy_state};
 use super::handover::hand_over;
-use super::transfer::transfer_window_inner;
+use super::held::take_review_by_mode;
 use super::wait::{request_window_loop, wait_for_window};
 use crate::control::off;
 use crate::control::server::ControlError;
@@ -251,36 +251,18 @@ pub(in crate::control::agent) async fn ask_from_now(
                 if autonomy::decide(mode, autonomy::Crossing::ReviewWindow, subject, &hands)
                     == autonomy::Decision::Go
                 {
-                    let mut reply = transfer_window_inner(
+                    let reply = take_review_by_mode(
                         core,
-                        current.display,
-                        &current.label,
                         id,
                         initial,
                         target,
                         app,
-                        window_turn::Why::User,
-                        None,
-                        true,
+                        &current,
+                        mode,
                         Some(seq),
                         cx,
                     )
                     .await?;
-                    let line = format!(
-                        "autonomy: took {app} window {} from {} for display {id} ({}, review)",
-                        target.window_id,
-                        current.label,
-                        mode.as_str()
-                    );
-                    tracing::info!("{line}");
-                    crate::lifecycle::line(&line);
-                    crate::mac::recording::note(
-                        id,
-                        json!({ "action": "placeWindow", "by": "mode", "autonomyMode": mode.as_str(), "windowId": target.window_id }),
-                    );
-                    reply.insert("by".into(), json!("mode"));
-                    reply.insert("authority".into(), json!("mode"));
-                    reply.insert("autonomyMode".into(), json!(mode.as_str()));
                     return Ok(ByMode::Took(reply, target));
                 }
                 return Ok(ByMode::Ask {
@@ -389,9 +371,7 @@ pub(in crate::control::agent) async fn request_window_with(
         }
         let seq = match existing_seq {
             Some(seq) if !c.is_current_window_request(id, seq) => {
-                return Err(ControlError::failed(format!(
-                    "your request for the {app} window was withdrawn: you asked for another window"
-                )));
+                return Err(super::withdrawn_error(&app));
             }
             Some(seq) => seq,
             None => c.begin_window_request(id),

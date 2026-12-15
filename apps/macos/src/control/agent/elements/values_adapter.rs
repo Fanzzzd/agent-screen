@@ -95,12 +95,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         facts
     }
 
-    async fn choose_in_page(
-        &mut self,
-        title: &str,
-        shown: &str,
-    ) -> crate::control::values::PageChoice {
-        use crate::control::values::PageChoice;
+    async fn choose_in_page(&mut self, title: &str, shown: &str) -> devtools::SelectChoice {
         use devtools::SelectChoice;
         let item = ax::Sendable(self.element.clone());
         let fallback = self.window;
@@ -110,30 +105,20 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         let within = self.bounds;
         off(self.cx, move || {
             let Some(target) = popup_window(item.get(), fallback) else {
-                return PageChoice::Unpiped;
+                return SelectChoice::Unpiped;
             };
             let (Some(bounds), Some(frame)) =
                 (cg::window_bounds(target.window_id), ax::frame(item.get()))
             else {
-                return PageChoice::Unpiped;
+                return SelectChoice::Unpiped;
             };
             let at = frame.mid();
             if !within.contains(at) {
-                return PageChoice::Unpiped;
+                return SelectChoice::Unpiped;
             }
-            match devtools::choose_option(target, bounds, at, &title, &shown, || {
+            devtools::choose_option(target, bounds, at, &title, &shown, || {
                 forwarder.agent_stopped()
-            }) {
-                SelectChoice::Unpiped => PageChoice::Unpiped,
-                SelectChoice::NotSelect => PageChoice::NotSelect,
-                SelectChoice::Elsewhere => PageChoice::Elsewhere,
-                SelectChoice::Chosen => PageChoice::Chosen,
-                SelectChoice::Already => PageChoice::Already,
-                SelectChoice::Missing { shown, near } => PageChoice::Missing { shown, near },
-                SelectChoice::Disabled => PageChoice::Disabled,
-                SelectChoice::Unknown(why) => PageChoice::Unknown(why),
-                SelectChoice::Stopped => PageChoice::Stopped,
-            }
+            })
         })
         .await
     }

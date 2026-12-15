@@ -411,9 +411,7 @@ pub(crate) fn clients() -> BTreeSet<String> {
 /// Whether the app of process `pid` is on the Protected Apps list, ignoring
 /// the `unrestricted` override. Any thread.
 pub(crate) fn is_protected_pid_raw(pid: i32) -> bool {
-    let bundle = crate::mac::app::bundle_id(pid);
-    let added = ADDED.lock().clone();
-    autonomy::protected(bundle.as_deref(), &clients(), &added)
+    is_protected_raw(crate::mac::app::bundle_id(pid).as_deref())
 }
 
 /// Whether the app of process `pid` is a Protected App now (false when
@@ -422,24 +420,13 @@ pub(crate) fn protected_pid(pid: i32) -> bool {
     !unrestricted() && is_protected_pid_raw(pid)
 }
 
-fn mono_ms() -> u64 {
-    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn wall_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 /// What the Input Queue reads: this Mac's mode, Protected Apps, and clocks.
 pub(crate) fn gate() -> agent_screen_model::input_queue::Gate {
     agent_screen_model::input_queue::Gate {
         mode,
         protected: protected_pid,
-        mono_ms,
-        wall_ms,
+        mono_ms: crate::num::mono_ms,
+        wall_ms: crate::reports::now_ms,
     }
 }
 

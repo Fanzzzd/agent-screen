@@ -1,6 +1,7 @@
 use super::Core;
 use crate::mac::{ax, display, windows};
 use crate::model::DisplayId;
+use crate::num::mono_ms;
 use gpui::{App, AsyncApp, Context, Entity, Task};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::{Duration, Instant};
@@ -524,12 +525,6 @@ pub(crate) fn watch_uc(core: Entity<Core>, cx: &mut App) {
         }
     })
     .detach();
-}
-
-/// Milliseconds on a clock that only goes forward, for retry waits.
-fn mono_ms() -> u64 {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 #[derive(Clone, Copy)]

@@ -11,6 +11,7 @@
 
 use super::server::ControlError;
 use crate::mac::ax::StringRead;
+use crate::mac::devtools::SelectChoice;
 use agent_screen_model::devtools::Engine;
 use agent_screen_model::selection::{ValueRoute, value_route};
 use std::time::Duration;
@@ -60,30 +61,6 @@ pub(super) enum Typed {
     NotSent(ControlError),
 }
 
-/// What became of choosing a web page's select option through the pipe.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PageChoice {
-    /// No pipe, or the point is in a frame from another site, which the
-    /// pipe's script can't reach: nothing is typed instead.
-    Unpiped,
-    /// The pipe reached the page or frame at the point and found no
-    /// select there, as for a button that opens a menu.
-    NotSelect,
-    /// The select at the point shows something other than accessibility
-    /// said: nothing was chosen.
-    Elsewhere,
-    Chosen,
-    Already,
-    Missing {
-        shown: String,
-        near: Option<String>,
-    },
-    Disabled,
-    /// The page didn't answer; the choice may have run.
-    Unknown(String),
-    Stopped,
-}
-
 /// What a closed pop-up is, read without opening it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PopupFacts {
@@ -112,7 +89,7 @@ pub(super) trait ValueAccess {
     /// Choose the option of a Chromium page's select through the app's
     /// DevTools pipe; `shown` is what accessibility says it shows, to make
     /// sure the pipe found the same select.
-    async fn choose_in_page(&mut self, title: &str, shown: &str) -> PageChoice;
+    async fn choose_in_page(&mut self, title: &str, shown: &str) -> SelectChoice;
     /// Type `keys`, which hold no space, into the closed pop-up.
     async fn type_popup(&mut self, keys: &str) -> Typed;
     async fn set(&mut self, value: &str) -> Set;
@@ -433,12 +410,6 @@ pub(super) fn inserted(
     )
 }
 
-/// `act`, unless the user took over since the caller looked.
-#[cfg(test)]
-pub(super) fn unless_stopped<T>(stopped: impl Fn() -> bool, act: impl FnOnce() -> T) -> Option<T> {
-    (!stopped()).then(act)
-}
-
 fn check(access: &impl ValueAccess, display: u32) -> Result<(), ControlError> {
     if access.stopped() {
         return Err(ControlError::takeover(format!(
@@ -457,7 +428,7 @@ fn shown_text(shown: Option<&str>) -> String {
 }
 
 fn same(shown: &str, value: &str) -> bool {
-    shown.replace('\r', "\n") == value.replace('\r', "\n")
+    normalize_newlines(shown) == normalize_newlines(value)
 }
 
 /// Set the value; on success, a note for the agent, if any.

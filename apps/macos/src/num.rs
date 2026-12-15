@@ -3,6 +3,7 @@
 //! Narrowing and float-to-integer casts live in this leaf module with their
 //! invariants stated once, instead of being duplicated across subsystems.
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// This process's id as the `pid_t` (`i32`) that macOS APIs take.
@@ -18,6 +19,12 @@ pub(crate) fn millis(span: Duration) -> u64 {
 /// Whole milliseconds elapsed since `since`, saturating at `u64::MAX`.
 pub(crate) fn elapsed_ms(since: Instant) -> u64 {
     millis(since.elapsed())
+}
+
+/// Whole milliseconds on a process-wide monotonic clock, saturating at `u64::MAX`.
+pub(crate) fn mono_ms() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    elapsed_ms(*START)
 }
 
 /// A buffer's length as the `u32` a C API takes, saturating at `u32::MAX`.

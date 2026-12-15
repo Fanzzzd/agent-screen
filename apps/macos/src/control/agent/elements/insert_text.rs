@@ -201,56 +201,42 @@ pub(super) fn insert_verdict(
     forwarder: &crate::mac::input::Forwarder,
     id: DisplayId,
 ) -> Result<(), ControlError> {
+    use crate::control::values::InsertOutcome;
+    let stopped_after = || {
+        ControlError::takeover(format!(
+            "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
+        ))
+    };
     match attempt {
         InsertAttempt::StoppedBeforeWrite => {
             return Err(ControlError::takeover(format!(
                 "the user took over display {id} during insert_text, and nothing was sent. Call wait_for_control to wait until they hand it back."
             )));
         }
-        InsertAttempt::Polled(crate::control::values::InsertOutcome::Stopped) => {
-            return Err(ControlError::takeover(format!(
-                "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
-            )));
-        }
-        InsertAttempt::Polled(crate::control::values::InsertOutcome::Applied) => {
-            if forwarder.agent_stopped() {
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
-                )));
-            }
-        }
-        InsertAttempt::Polled(crate::control::values::InsertOutcome::ChangedOther) => {
-            if forwarder.agent_stopped() {
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
-                )));
-            }
+        InsertAttempt::Polled(InsertOutcome::Stopped) => return Err(stopped_after()),
+        InsertAttempt::Polled(
+            InsertOutcome::Applied
+            | InsertOutcome::ChangedOther
+            | InsertOutcome::TimedOut
+            | InsertOutcome::WriteUncertain,
+        ) if forwarder.agent_stopped() => return Err(stopped_after()),
+        InsertAttempt::Polled(InsertOutcome::Applied) => {}
+        InsertAttempt::Polled(InsertOutcome::ChangedOther) => {
             return Err(ControlError::failed(
                 "inserted text into the element and its value changed or became unreadable without confirming the exact text; inspect the field before retrying so text isn't typed twice",
             ));
         }
-        InsertAttempt::Polled(crate::control::values::InsertOutcome::TimedOut) => {
-            if forwarder.agent_stopped() {
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
-                )));
-            }
+        InsertAttempt::Polled(InsertOutcome::TimedOut) => {
             return Err(ControlError::failed(
                 "inserted text into the element, but Accessibility timed out verifying the updated value; inspect the field before retrying so text isn't typed twice",
             ));
         }
-        InsertAttempt::Polled(crate::control::values::InsertOutcome::WriteUncertain) => {
-            if forwarder.agent_stopped() {
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {id} during insert_text, and nothing more was sent; the text may already be in. Call wait_for_control to wait until they hand it back."
-                )));
-            }
+        InsertAttempt::Polled(InsertOutcome::WriteUncertain) => {
             return Err(ControlError::failed(
                 "Accessibility reported an error or timeout while inserting text and did not confirm the updated value; inspect the field before retrying so text isn't typed twice",
             ));
         }
-        InsertAttempt::Refused
-        | InsertAttempt::Polled(crate::control::values::InsertOutcome::Unchanged) => {
+        InsertAttempt::Refused | InsertAttempt::Polled(InsertOutcome::Unchanged) => {
             return Err(ControlError::failed(
                 "the element takes no inserted text; focus it and type instead",
             ));

@@ -54,11 +54,7 @@ pub(in crate::control::agent) async fn wait_for_window(
             return Err(ended_during_lifetime_in(c, id, initial));
         }
         c.wait_for_window(id, named, expected_seq, cx)
-            .ok_or_else(|| {
-                ControlError::failed(format!(
-                    "your request for the {app} window was withdrawn: you asked for another window"
-                ))
-            })
+            .ok_or_else(|| super::withdrawn_error(&app))
     })?;
     tracing::info!(
         "display {id}: window {} ({app}) is in use; waiting in auto",
@@ -178,10 +174,7 @@ struct WaitLine<'a> {
 
 impl WaitLine<'_> {
     fn withdrawn(&self) -> ControlError {
-        ControlError::failed(format!(
-            "your request for the {} window was withdrawn: you asked for another window",
-            self.window.app
-        ))
+        super::withdrawn_error(&self.window.app)
     }
 
     fn in_use_error(&self) -> ControlError {
@@ -371,10 +364,7 @@ impl Requesting<'_> {
     }
 
     fn withdrawn(&self) -> ControlError {
-        ControlError::failed(format!(
-            "your request for the {} window was withdrawn: you asked for another window",
-            self.app()
-        ))
+        super::withdrawn_error(self.app())
     }
 
     fn is_current(&self, cx: &AsyncApp) -> bool {
@@ -389,26 +379,15 @@ impl Requesting<'_> {
     }
 
     async fn timed_out(&self, held: Option<&Held>, cx: &mut AsyncApp) -> ControlError {
-        let review_held = held.is_some_and(|h| h.place == held::Place::Review);
-        let crossing = if review_held {
-            autonomy::Crossing::ReviewWindow
-        } else {
-            autonomy::Crossing::UserWindow
-        };
-        let (mode, subject, hands) =
-            window_autonomy_state(self.core, self.window.target, held.is_none(), cx).await;
-        let reason = if held.is_some() && !review_held && subject.protected && !hands.unrestricted {
-            Some(autonomy::AskReason::ProtectedApp)
-        } else {
-            autonomy::ask_reason(mode, crossing, subject, &hands)
-        };
-        ControlError::failed(held::timed_out_message_with(
+        super::current_window::window_timed_out(
+            self.core,
+            self.window.target,
             self.app(),
             self.total_seconds,
             held,
-            mode,
-            reason,
-        ))
+            cx,
+        )
+        .await
     }
 
     fn note(&self, why: Option<crate::autonomy::CardNote>, cx: &mut AsyncApp) {

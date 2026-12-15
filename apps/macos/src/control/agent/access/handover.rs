@@ -190,9 +190,7 @@ impl Moving<'_> {
         };
         if request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)) {
             c.displays.abandon_hand_over(id, ticket);
-            return Err(ControlError::failed(format!(
-                "your request for the {app_name} window was withdrawn: you asked for another window"
-            )));
+            return Err(super::withdrawn_error(app_name));
         }
         let seq_guard = request_seq.map(|seq| (c.window_request_atomic(id), seq));
         match c.displays.confirm_hand_over(id, target, ticket) {
@@ -279,9 +277,7 @@ impl Moving<'_> {
             return Err(err);
         }
         if superseded {
-            return Err(ControlError::failed(format!(
-                "your request for the {app_name} window was withdrawn: you asked for another window"
-            )));
+            return Err(super::withdrawn_error(app_name));
         }
         if e == windows::NOW_ON_SCREEN {
             return Err(ControlError::with_code(NOW_ON_SCREEN, e));
@@ -381,9 +377,7 @@ impl Claim<'_> {
             return Err(ended_during_lifetime_in(c, id, initial));
         }
         if request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)) {
-            return Err(ControlError::failed(format!(
-                "your request for the {app_name} window was withdrawn: you asked for another window"
-            )));
+            return Err(super::withdrawn_error(app_name));
         }
         if let Some(other) = c.displays.held_by(id, target, physical_on) {
             return Err(ControlError::with_code(

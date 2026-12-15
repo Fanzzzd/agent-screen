@@ -2,11 +2,10 @@
 
 use super::super::access::request::same_lifetime_in;
 use super::super::displays::lifetime::{ended_during, takes_windows};
-use super::super::place;
 use super::opened::same_action;
 use super::place_lifecycle::{
-    REOPEN_USER_TAKEN_MSG, ReopenCheck, claim, guard_placed_with, held, place_once_for_lifetime,
-    replacement,
+    REOPEN_USER_TAKEN_MSG, ReopenCheck, claim, guard_placed_with, held, place,
+    place_once_for_lifetime, replacement,
 };
 use super::reopen::{
     forget_reopened_for_pid, forget_reopened_if_token, keep_reopened_with_user,
@@ -123,9 +122,7 @@ impl<'a> Settling<'a> {
             .await
         {
             forget_reopened_if_token(target, tok);
-            return Err(ControlError::failed(
-                "the user activated or interacted with the app before its window reached the display; it stays with them",
-            ));
+            return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
         }
         let origin = core.read_with(cx, |c, _| c.displays.adopted_origin(id, target.pid));
         let (claimed_serial, moved_stale) = match reopen_token {
@@ -178,9 +175,9 @@ impl<'a> Settling<'a> {
 
     fn release_claim(&self, cx: &mut AsyncApp) {
         self.core.update(cx, |c, cx| {
-            if same_lifetime_in(c, self.id, Some(self.initial)) {
+            if self.claimed_serial.is_none() && same_lifetime_in(c, self.id, Some(self.initial)) {
                 c.displays
-                    .forget_on_if(self.id, self.target.window_id, self.claimed_serial);
+                    .forget_on_if(self.id, self.target.window_id, None);
             }
             release_reopen_claim(
                 c,

@@ -1,4 +1,4 @@
-use super::{Engine, Fake, PageChoice, PopupFacts, Typed, VecDeque, run};
+use super::{Duration, Engine, Fake, PopupFacts, SelectChoice, Typed, VecDeque, run};
 
 /// A native pop-up that shows Apple, then `after`.
 fn popup(after: &'static str) -> Fake {
@@ -197,7 +197,7 @@ fn a_select_of_another_engine_gets_no_key() {
 #[test]
 fn a_reachable_page_without_a_select_there_gets_no_key() {
     let mut fake = select("Cherry");
-    fake.page = PageChoice::NotSelect;
+    fake.page = SelectChoice::NotSelect;
     let error = run(&mut fake, "Cherry").unwrap_err();
     assert!(error.message.contains("no select"), "{}", error.message);
     assert!(!fake.trace.contains(&"type"));
@@ -206,7 +206,7 @@ fn a_reachable_page_without_a_select_there_gets_no_key() {
 #[test]
 fn a_web_select_with_a_pipe_is_chosen_without_typing() {
     let mut fake = select("Cherry");
-    fake.page = PageChoice::Chosen;
+    fake.page = SelectChoice::Chosen;
     run(&mut fake, "Cherry").unwrap();
     assert_eq!(fake.trace, ["role", "read", "facts", "pipe", "read"]);
 }
@@ -214,7 +214,7 @@ fn a_web_select_with_a_pipe_is_chosen_without_typing() {
 #[test]
 fn a_pipe_that_finds_another_select_chooses_nothing() {
     let mut fake = select("Cherry");
-    fake.page = PageChoice::Elsewhere;
+    fake.page = SelectChoice::Elsewhere;
     assert!(run(&mut fake, "Cherry").is_err());
     assert!(!fake.trace.contains(&"type"));
 }
@@ -222,7 +222,7 @@ fn a_pipe_that_finds_another_select_chooses_nothing() {
 #[test]
 fn a_web_select_without_the_option_says_so() {
     let mut fake = select("Apple");
-    fake.page = PageChoice::Missing {
+    fake.page = SelectChoice::Missing {
         shown: "Apple".into(),
         near: Some("Cherry".into()),
     };
@@ -237,7 +237,7 @@ fn a_web_select_without_the_option_says_so() {
 #[test]
 fn an_unanswered_pipe_is_not_retried_by_typing() {
     let mut fake = select("Apple");
-    fake.page = PageChoice::Unknown("no answer".into());
+    fake.page = SelectChoice::Unknown("no answer".into());
     let error = run(&mut fake, "Cherry").unwrap_err();
     assert!(error.message.contains("may or may not have run"));
     assert!(!fake.trace.contains(&"type"));
@@ -262,7 +262,7 @@ fn a_takeover_during_the_role_lookup_sends_nothing() {
 #[test]
 fn a_takeover_before_the_pipe_sends_nothing() {
     let mut fake = select("Cherry");
-    fake.page = PageChoice::Chosen;
+    fake.page = SelectChoice::Chosen;
     fake.stop_at = Some("facts");
     assert_eq!(run(&mut fake, "Cherry").unwrap_err().code, "takeover");
     assert!(!fake.trace.contains(&"pipe"));
@@ -337,4 +337,18 @@ fn an_unsafe_popup_title_sends_nothing() {
         assert_eq!(run(&mut fake, title).unwrap_err().code, "invalid");
         assert_eq!(fake.trace, ["role"]);
     }
+}
+
+#[test]
+fn an_unreadable_popup_after_typing_reports_no_readable_value() {
+    let mut fake = Fake::new("AXPopUpButton");
+    fake.reads = VecDeque::from([Some("Apple"), None]);
+    let error = run(&mut fake, "Cherry").unwrap_err();
+    assert!(
+        error.message.contains("no readable value"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("shows \"\""), "{}", error.message);
+    assert!(fake.clock >= Duration::from_millis(600));
 }

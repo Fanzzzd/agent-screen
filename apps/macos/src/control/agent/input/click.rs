@@ -180,13 +180,7 @@ impl ClickCall<'_> {
         let target_pid = hit_user_display_at(point, cx).await?;
         let area = cg::display_bounds(id);
         let (x, y) = real_click::display_point(point, area);
-        let verb = match click.verb() {
-            real_click::Verb::Click => "Click",
-            real_click::Verb::DoubleClick => "Double-click",
-            real_click::Verb::TripleClick => "Triple-click",
-            real_click::Verb::RightClick => "Right-click",
-            real_click::Verb::MiddleClick => "Middle-click",
-        };
+        let verb = super::super::queue::gestures::click_verb_label(click.verb());
         Ok(Arm::Early(
             queued_direct_input(
                 core,

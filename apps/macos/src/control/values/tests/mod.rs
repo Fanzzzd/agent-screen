@@ -5,6 +5,10 @@ mod popup;
 use super::*;
 use std::collections::VecDeque;
 
+fn unless_stopped<T>(stopped: impl Fn() -> bool, act: impl FnOnce() -> T) -> Option<T> {
+    (!stopped()).then(act)
+}
+
 /// Stands in for the element and the display's input. `stop_at` names
 /// the step during which the user takes over.
 struct Fake {
@@ -21,7 +25,7 @@ struct Fake {
     read_budgets: Vec<Duration>,
     pauses: Vec<Duration>,
     facts: PopupFacts,
-    page: PageChoice,
+    page: SelectChoice,
     typed: Option<Typed>,
     keys: Option<String>,
     trace: Vec<&'static str>,
@@ -50,7 +54,7 @@ impl Fake {
                 shared: false,
                 holds_menu: false,
             },
-            page: PageChoice::Unpiped,
+            page: SelectChoice::Unpiped,
             typed: None,
             keys: None,
             trace: Vec::new(),
@@ -74,10 +78,10 @@ impl Fake {
         self.step("facts");
         self.facts.clone()
     }
-    fn choose_in_page_now(&mut self) -> PageChoice {
+    fn choose_in_page_now(&mut self) -> SelectChoice {
         self.step("pipe");
         if self.stopped {
-            return PageChoice::Stopped;
+            return SelectChoice::Stopped;
         }
         self.page.clone()
     }
@@ -159,7 +163,7 @@ impl ValueAccess for Fake {
     fn popup_facts(&mut self) -> impl Future<Output = PopupFacts> {
         std::future::ready(self.popup_facts_now())
     }
-    fn choose_in_page(&mut self, _: &str, _: &str) -> impl Future<Output = PageChoice> {
+    fn choose_in_page(&mut self, _: &str, _: &str) -> impl Future<Output = SelectChoice> {
         std::future::ready(self.choose_in_page_now())
     }
     fn type_popup(&mut self, keys: &str) -> impl Future<Output = Typed> {

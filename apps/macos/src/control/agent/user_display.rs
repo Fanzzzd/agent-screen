@@ -1,7 +1,8 @@
 //! Physical User Display attachment and authorization (ADR 0032).
 
 use super::displays::lifetime::ended_error;
-use super::queue::{input_queue_action_as, mode_note, resolve_queue_intent};
+use super::elements::{format_read_text, read_element_text};
+use super::queue::{mode_note, submit_with_intent, wait_submitted_request};
 use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -451,20 +452,21 @@ pub(super) async fn queued_direct_input(
             .input_queue
             .owner(id, connection)
             .map_err(ControlError::invalid)?;
-        let req = c
-            .input_queue
-            .submit(owner.clone(), operation, reason, Some(plan))
-            .map_err(ControlError::invalid)?;
-        let (eff_purpose, eff_expect) =
-            resolve_queue_intent(c, id, purpose.as_deref(), expect_secs);
-        if eff_purpose.is_some() || eff_expect.is_some() {
-            c.input_queue
-                .set_intent(&owner, req, eff_purpose.as_deref(), eff_expect);
-        }
+        let req = submit_with_intent(
+            c,
+            id,
+            &owner,
+            operation,
+            reason,
+            Some(plan),
+            purpose.as_deref(),
+            expect_secs,
+            cx,
+        )
+        .map_err(ControlError::invalid)?;
         for tok in c.input_queue.drain_retired_element_tokens() {
             crate::loan::release_direct_element(tok);
         }
-        cx.notify();
         Ok((owner, req))
     }) {
         Ok(pair) => pair,
@@ -473,15 +475,7 @@ pub(super) async fn queued_direct_input(
             return Err(err);
         }
     };
-    let params = json!({ "displayId": id, "action": "wait", "requestId": request, "timeout": 60 });
-    let state = input_queue_action_as(
-        core,
-        connection,
-        &Args::new(params.as_object().expect("queue params")),
-        true,
-        cx,
-    )
-    .await?;
+    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
     let r = &state["requests"][0];
     let ran = match r["state"].as_str() {
         Some("completed") => true,
@@ -554,22 +548,11 @@ pub(super) async fn user_element_action(
     ) {
         return Err(ControlError::with_code("blocked", why));
     }
-    let e = ax::Sendable(element.clone());
     if kind == ElementOpKind::ReadOnly {
         verify_user_display_window_read(core, binding, window, cx).await?;
-        let (val, sel) = off(cx, move || {
-            let e = e.get();
-            (
-                ax::string_attribute(e, "AXValue"),
-                ax::string_attribute(e, "AXSelectedText"),
-            )
-        })
-        .await;
+        let (val, sel) = read_element_text(element, cx).await;
         verify_user_display_window_read(core, binding, window, cx).await?;
-        if val.is_none() && sel.is_none() {
-            return Err(ControlError::not_found("the element has no text to read"));
-        }
-        return reply(json!({ "text": val, "selected": sel.filter(|s| !s.is_empty()) }));
+        return format_read_text(val.as_deref(), sel.as_deref());
     }
     if matches!(action, "set_value" | "insert_text") && value.is_none() {
         return Err(ControlError::invalid(format!(

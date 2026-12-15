@@ -1,6 +1,5 @@
 //! Routes a Placement to an owned window, a stray, recovery, or a Window Request.
 
-use super::super::Args;
 use super::super::access::handover::hand_over;
 use super::super::access::held::{held_window, take_held};
 use super::super::access::request::{ByMode, by_mode, request_window, same_lifetime_in};
@@ -8,6 +7,7 @@ use super::super::displays::lifetime::{
     ended_during_lifetime, ended_during_lifetime_in, input_display,
 };
 use super::super::displays::sync_user_made;
+use super::super::wire::{self, PlaceConsentParams, PlaceTargetParams};
 use super::place_lifecycle::{ReopenCheck, place_and_hold_for_lifetime_with};
 use super::recovery::{
     Recovery, closed_app, no_app_window, no_such_window, put_away_candidates, recover_onto,
@@ -21,10 +21,9 @@ use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, FrameRequest, Moved, Origin, WindowTarget};
-use agent_screen_model::access::{Authority, Refusal};
+use agent_screen_model::access::{self, Authority, Refusal};
 use agent_screen_model::held::Held;
 use agent_screen_model::placement::{NamedApp, frame_in_place};
-use agent_screen_model::{access, window_turn};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value};
 
@@ -32,13 +31,12 @@ type Placed = Map<String, Value>;
 
 pub(in crate::control::agent) async fn place_window_action(
     core: &Entity<Core>,
-    p: &Args<'_>,
+    p: &super::super::Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
     let id = input_display(core, p, cx).await?;
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
-    let super::super::wire::PlaceTargetParams { wanted, app, asked } =
-        super::super::wire::place_target_params(p)?;
+    let PlaceTargetParams { wanted, app, asked } = wire::place_target_params(p)?;
     let mut place = Place {
         core,
         id,
@@ -57,16 +55,7 @@ pub(in crate::control::agent) async fn place_window_action(
     if let Some(done) = place.move_from_own_displays(cx).await? {
         return Ok(done);
     }
-    let super::super::wire::PlaceConsentParams {
-        words,
-        timeout,
-        intent,
-    } = super::super::wire::place_consent_params(p)?;
-    let consent = Consent {
-        words,
-        timeout,
-        intent,
-    };
+    let consent = wire::place_consent_params(p)?;
     // A window of an app the agent started is its own to place.
     let mut ids = AppIds::default();
     let stray = strays(core, id, cx)
@@ -77,12 +66,6 @@ pub(in crate::control::agent) async fn place_window_action(
         Some(window) => place.place_stray(window, cx).await,
         None => place.ask_for_other(&consent, cx).await,
     }
-}
-
-struct Consent {
-    words: Option<String>,
-    timeout: Option<f64>,
-    intent: window_turn::Intent,
 }
 
 struct Place<'a> {
@@ -371,7 +354,7 @@ impl Place<'_> {
         })
     }
 
-    async fn ask_for_other(&mut self, consent: &Consent, cx: &mut AsyncApp) -> Reply {
+    async fn ask_for_other(&mut self, consent: &PlaceConsentParams, cx: &mut AsyncApp) -> Reply {
         // Any other window is the user's until they hand it over.
         let mut candidates = self.candidates(cx).await;
         let mut recovering = false;
@@ -479,7 +462,7 @@ impl Place<'_> {
     async fn hand_over_one(
         &self,
         candidates: Vec<(windows::Window, Option<String>)>,
-        consent: &Consent,
+        consent: &PlaceConsentParams,
         cx: &mut AsyncApp,
     ) -> Reply {
         let (core, id, initial) = (self.core, self.id, self.initial);
@@ -540,7 +523,7 @@ impl Place<'_> {
         theirs: windows::Window,
         bundle_id: Option<String>,
         ask: Asking,
-        consent: &Consent,
+        consent: &PlaceConsentParams,
         cx: &mut AsyncApp,
     ) -> Result<Handed, ControlError> {
         let (core, id, initial) = (self.core, self.id, self.initial);
