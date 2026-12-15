@@ -162,8 +162,7 @@ pub(super) fn cancel<F: Clone>(
         plan.after = s.front_after_release.take();
     }
     if notify
-        && (end.is_some()
-            || (cause == Cancel::Reset && s.reported.is_some_and(|(_, held)| held)))
+        && (end.is_some() || (cause == Cancel::Reset && s.reported.is_some_and(|(_, held)| held)))
     {
         report_input_with(s, |f, d, held| {
             plan.notify = Some((f.clone(), d, held));

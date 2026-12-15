@@ -82,7 +82,7 @@ pub enum Cancel {
 pub enum GrabProgress {
     #[default]
     Stationary,
-    Moved(Point),
+    Moved,
     Escaped(Point),
 }
 
@@ -90,14 +90,16 @@ impl GrabProgress {
     pub fn moved_to(&mut self, at: Point) {
         *self = match self {
             Self::Escaped(_) => Self::Escaped(at),
-            _ => Self::Moved(at),
+            _ => Self::Moved,
         };
     }
 
+    /// A title-bar move stays on its display. Watching it after cancellation
+    /// could undo a subsequent Take Back.
     pub fn recovery_point(self) -> Option<Point> {
         match self {
-            Self::Stationary => None,
-            Self::Moved(at) | Self::Escaped(at) => Some(at),
+            Self::Stationary | Self::Moved => None,
+            Self::Escaped(at) => Some(at),
         }
     }
 }
@@ -105,6 +107,18 @@ impl GrabProgress {
 struct Press {
     admission: Admission,
     last: Post,
+}
+
+impl Press {
+    /// A replacement down may already have overwritten the tap receipt
+    /// while the main thread still holds the preceding press.
+    fn interrupted_by(&self, batch: &[Option<Token>; 3]) -> bool {
+        let token = self.last.token;
+        usize::try_from(self.last.button)
+            .ok()
+            .and_then(|slot| batch.get(slot).copied().flatten())
+            .is_some_and(|lost| lost.epoch == token.epoch && token.serial <= lost.serial)
+    }
 }
 
 struct Delivery {
@@ -164,18 +178,17 @@ impl ViewerGesture {
         // Unlike handback, losing the tap says nothing about completed
         // clicks still waiting on the main queue or the display worker.
         let lost = core::mem::take(&mut self.captured);
+        let batch = lost.map(|a| a.map(|r| r.token));
+        if let Some(press) = &self.press
+            && press.interrupted_by(&batch)
+            && let Some(job) = self.jobs.iter_mut().find(|j| j.token == press.last.token)
+        {
+            job.cancelled = true;
+        }
         for receipt in lost.iter().flatten() {
-            if self
-                .press
-                .as_ref()
-                .is_some_and(|p| p.last.token == receipt.token)
-                && let Some(job) = self.jobs.iter_mut().find(|j| j.token == receipt.token)
-            {
-                job.cancelled = true;
-            }
             self.menu.lost_release(Some(receipt.button));
         }
-        self.interrupted.push_back(lost.map(|a| a.map(|r| r.token)));
+        self.interrupted.push_back(batch);
         Some(self.epoch)
     }
 
@@ -316,7 +329,7 @@ impl ViewerGesture {
                 let lost = self
                     .press
                     .as_ref()
-                    .is_some_and(|p| batch.contains(&Some(p.last.token)));
+                    .is_some_and(|p| p.interrupted_by(&batch));
                 for token in batch.into_iter().flatten() {
                     self.last_down = self.last_down.max(token.serial);
                 }
@@ -438,6 +451,45 @@ mod tests {
     }
 
     #[test]
+    fn lost_replacement_before_main_dispatch_releases_its_predecessor_once() {
+        let (mut g, first) = captured();
+        let down = g.down(first, (1., 1.)).unwrap();
+        assert!(g.dispatch(down));
+        let replacement = g
+            .capture(0, Some((g.snapshot().unwrap(), (20., 30.))))
+            .unwrap();
+        g.disable().unwrap();
+        assert!(!g.current(replacement.token));
+        assert!(!g.live(first.token));
+        let up = g.cancel(Cancel::TapDisabled).unwrap();
+        assert_eq!((up.phase, up.token), (Phase::Up, first.token));
+        assert!(g.dispatch(up));
+        assert!(!g.dispatch(up));
+        assert!(g.cancel(Cancel::TapDisabled).is_none());
+        assert!(g.held().is_none());
+    }
+
+    #[test]
+    fn tap_loss_spares_other_buttons_and_newer_presses() {
+        let (mut g, _) = captured();
+        let right = g.admit(g.snapshot().unwrap(), 1, (0., 0.)).unwrap();
+        g.down(right, (1., 1.)).unwrap();
+        g.capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+            .unwrap();
+        g.disable().unwrap();
+        assert!(g.cancel(Cancel::TapDisabled).is_none());
+        assert!(g.live(right.token));
+        g.motion(right.token, (1., 1.), true).unwrap();
+        g.capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+            .unwrap();
+        g.disable().unwrap();
+        let newer = g.admit(g.snapshot().unwrap(), 0, (0., 0.)).unwrap();
+        g.down(newer, (1., 1.)).unwrap();
+        assert!(g.cancel(Cancel::TapDisabled).is_none());
+        assert!(g.live(newer.token));
+    }
+
+    #[test]
     fn tap_loss_during_second_click_preserves_the_first_queued_click() {
         let (mut g, a) = captured();
         let first = g.down(a, (1., 1.)).unwrap();
@@ -539,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_grab_recovers_only_the_last_applied_step() {
+    fn cancellation_watches_only_escaped_grabs_at_the_last_applied_step() {
         let (mut g, a) = captured();
         let down = g.down(a, (1., 1.)).unwrap();
         assert!(g.dispatch(down));
@@ -551,7 +603,7 @@ mod tests {
         let mut grab = GrabProgress::default();
         assert_eq!(grab.recovery_point(), None);
         grab.moved_to((7., 8.));
-        assert_eq!(grab.recovery_point(), Some((7., 8.)));
+        assert_eq!(grab.recovery_point(), None);
         let mut escaped = GrabProgress::Escaped((9., 10.));
         escaped.moved_to((11., 12.));
         assert_eq!(escaped.recovery_point(), Some((11., 12.)));

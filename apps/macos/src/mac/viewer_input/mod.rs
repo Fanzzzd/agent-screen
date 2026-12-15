@@ -96,7 +96,7 @@ struct State<F = Forwarder> {
     /// A wait ran out before any lookup answered: keys go as keys until
     /// one does, or the focus may have moved again.
     gave_up: bool,
-    /// The last time a Takeover's watch heard of input here: the display,
+    /// The last input a Takeover's watch heard of here: the display and
     /// whether a press was held (`report_input`).
     reported: Option<(u32, bool)>,
 }

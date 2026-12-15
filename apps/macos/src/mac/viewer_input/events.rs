@@ -5,7 +5,10 @@ use super::ime_bridge::{
 use super::private_tap::{KeyHold, event_button, is_release, menu_takes};
 use super::release::{release_lost_press_matching, release_replaced_press};
 use super::secure_found;
-use super::{Down, EVENT_AT, GESTURE, State, Through, event_time, given_up, note_route, report_input, touched};
+use super::{
+    Down, EVENT_AT, GESTURE, State, Through, event_time, given_up, note_route, report_input,
+    touched,
+};
 use super::{INJECTING, KEY_AT_PRESS, MARKED, REPLAYING, ROUTED, STATE, TAKE_KEY};
 use super::{window_at, window_number};
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};

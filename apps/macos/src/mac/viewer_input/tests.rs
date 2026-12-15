@@ -244,7 +244,10 @@ mod held_release_tests {
         s.reported = Some((10, true));
         let plan2 = apply_show_plan(&mut s, Some((10, 102)), &[]);
         assert!(plan2.release.is_none());
-        assert_eq!(plan2.notify.map(|(_, d, held)| (d, held)), Some((10, false)));
+        assert_eq!(
+            plan2.notify.map(|(_, d, held)| (d, held)),
+            Some((10, false))
+        );
     }
 
     #[test]
@@ -327,7 +330,10 @@ mod held_release_tests {
         let mut plan_mid = ReleasePlan::default();
         cancel(&mut s, true, Cancel::Missed(2), &mut plan_mid);
         assert!(plan_mid.release.is_some());
-        assert_eq!(plan_mid.notify.map(|(_, d, held)| (d, held)), Some((10, false)));
+        assert_eq!(
+            plan_mid.notify.map(|(_, d, held)| (d, held)),
+            Some((10, false))
+        );
 
         assert!(s.gesture.lock().held().is_none());
     }

@@ -442,7 +442,10 @@ fn send_text(text: &str) {
         return;
     }
     let shown = STATE.with(|s| match s.try_borrow() {
-        Ok(s) if !s.blocked => Ok(s.display.clone().map(|d| (d, s.gesture.lock().held().is_some()))),
+        Ok(s) if !s.blocked => Ok(s
+            .display
+            .clone()
+            .map(|d| (d, s.gesture.lock().held().is_some()))),
         Ok(_) => Ok(None),
         Err(_) => Err(()),
     });
