@@ -5,9 +5,12 @@
 //! window was given back while an Agent Display was the main display.
 
 use crate::claims::Claims;
+use crate::host::Instant;
 use crate::model::{DisplayRole, Displays, Rect};
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
+use core::time::Duration;
 
 /// An active display, by its hardware role: another Agent Screen
 /// instance's displays are Agent Displays too, though this one doesn't
