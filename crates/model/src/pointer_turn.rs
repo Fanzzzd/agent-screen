@@ -51,8 +51,14 @@ pub struct PointerTurn {
 }
 
 impl PointerTurn {
+    fn available(&self) -> bool {
+        self.grant.is_none() && self.session.is_none() && self.hold.is_none() && !self.detached
+    }
+
+    /// Allow reserves the snapshot while the user still controls the mouse.
+    /// Keep protecting hidden displays until the grant actually arms.
     pub fn guards(&self, at: Point) -> bool {
-        self.grant.is_none()
+        !self.armed()
             && self.session.is_none()
             && self.hold.is_none()
             && !self.detached
@@ -60,7 +66,7 @@ impl PointerTurn {
     }
 
     pub fn place(&mut self, display: Rect, home: Point) -> Option<ReleasePointer> {
-        if self.viewer.is_some() || !self.guards(home) {
+        if self.viewer.is_some() || !self.available() {
             return None;
         }
         let lost = Arc::new(AtomicBool::new(false));
@@ -88,10 +94,10 @@ impl PointerTurn {
 
     /// A placement's home wins over the sampled cursor on an Agent Display.
     pub fn save(&mut self, sampled: Point) -> Option<(Grant, Option<Point>)> {
-        let home = self.preempt();
-        if !self.guards(sampled) {
+        if !self.available() {
             return None;
         }
+        let home = self.preempt();
         self.generation = self.generation.wrapping_add(1);
         let id = Grant(self.generation);
         self.grant = Some((id, home.unwrap_or(sampled)));
@@ -134,9 +140,7 @@ impl PointerTurn {
             return None;
         }
         let allowed = match session {
-            Session::KeyboardBorrow => {
-                self.grant.is_none() && self.hold.is_none() && !self.detached
-            }
+            Session::KeyboardBorrow => self.available(),
             Session::Input { .. } => self.armed(),
         };
         if !allowed {
@@ -184,6 +188,10 @@ impl PointerTurn {
     pub fn attached(&mut self) {
         self.detached = false;
     }
+
+    pub fn needs_reconnect(&self) -> bool {
+        self.detached && self.grant.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +221,48 @@ mod tests {
         turns.end(grant);
         assert_eq!(turns.restore(grant, true), None);
         assert_eq!(turns.restore(next, true), Some((3., 4.)));
+    }
+
+    #[test]
+    fn reservation_blocks_competitors_but_guards_until_arming() {
+        let mut turns = PointerTurn::default();
+        let (grant, _) = turns.save(HOME).unwrap();
+        assert!(turns.guards((11., 11.)));
+        assert!(turns.save(HOME).is_none());
+        assert!(turns.place(SCREEN, HOME).is_none());
+        assert!(turns.start(Session::KeyboardBorrow).is_none());
+        turns.arm(grant);
+        assert!(!turns.guards((11., 11.)));
+        turns.end(grant);
+        assert!(turns.guards((11., 11.)));
+    }
+
+    #[test]
+    fn borrow_returns_a_placement_before_taking_the_session() {
+        let mut turns = PointerTurn::default();
+        let viewer = turns.place(SCREEN, HOME).unwrap();
+        let borrow = turns.start(Session::KeyboardBorrow).unwrap();
+        assert_eq!(borrow.return_to, Some(HOME));
+        assert!(viewer.preempted());
+        assert_eq!(turns.release(&viewer), None);
+        assert!(turns.place(SCREEN, HOME).is_none());
+        turns.finish();
+        assert!(turns.place(SCREEN, HOME).is_some());
+    }
+
+    #[test]
+    fn failed_reconnect_keeps_exclusion_past_grant_end() {
+        let mut turns = PointerTurn::default();
+        let (grant, _) = turns.save(HOME).unwrap();
+        turns.arm(grant);
+        assert!(turns.detach());
+        assert!(!turns.needs_reconnect());
+        turns.end(grant);
+        assert!(turns.needs_reconnect());
+        assert!(!turns.guards(HOME));
+        assert!(turns.save(HOME).is_none());
+        turns.attached();
+        assert!(turns.guards(HOME));
     }
 
     #[test]

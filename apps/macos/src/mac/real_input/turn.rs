@@ -54,10 +54,19 @@ pub(crate) struct Detached;
 impl Drop for Detached {
     fn drop(&mut self) {
         let mut turn = TURN.lock();
-        // SAFETY: reconnect the session mouse while the same turn excludes the guard.
-        unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+        if !reconnect(&mut turn) && !reconnect(&mut turn) {
+            tracing::error!("input queue: mouse still detached, retaining pointer ownership");
+        }
+    }
+}
+
+fn reconnect(turn: &mut PointerTurn) -> bool {
+    // SAFETY: reconnect the session mouse under TURN, excluding other holders.
+    let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(true) == 0 };
+    if ok {
         turn.attached();
     }
+    ok
 }
 
 pub(crate) fn detach_mouse() -> Option<Detached> {
@@ -80,7 +89,10 @@ pub(crate) fn try_cursor_guard_turn<R>(at: (f64, f64), f: impl FnOnce() -> R) ->
 }
 
 pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce((f64, f64)) -> Option<R>) -> Option<R> {
-    let turn = TURN.lock();
+    let mut turn = TURN.lock();
+    if turn.needs_reconnect() {
+        reconnect(&mut turn);
+    }
     let at = super::cursor_location()?;
     if turn.guards(at) { f(at) } else { None }
 }
