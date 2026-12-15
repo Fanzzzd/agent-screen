@@ -85,6 +85,8 @@ pub(crate) fn move_into_if(
     bounds: Rect,
     still_valid: impl Fn() -> bool,
 ) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     // A removed display has empty bounds; the window would land in a
     // corner of the main screen.
     if bounds.width <= 80.0 || bounds.height <= 80.0 {
@@ -130,6 +132,9 @@ pub(crate) fn move_element_into_if(
         return Err(MoveError::Cancelled);
     }
     let id = window_id(window);
+    // Moving before its claim is published, and until the claim's check
+    // after the move is done (`claims::moving`).
+    let _moving = id.map(crate::mac::claims::moving);
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
@@ -188,6 +193,8 @@ fn fit_into_if(
 /// drag does. Called on every Viewer drag tick, which discards the error,
 /// so it never waits on the lock-shield check (#423).
 pub(crate) fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, x, y) {
@@ -201,6 +208,8 @@ pub(crate) fn set_window_position(target: WindowTarget, x: f64, y: f64) -> Resul
 /// keep-inside tidy) only log or discard the error, so it never waits on
 /// the lock-shield check (#423).
 pub(crate) fn set_frame(target: WindowTarget, frame: Rect) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     with_moves_direct(&window, None, || {
         if !set_position(&window, frame.x, frame.y) {
@@ -261,6 +270,8 @@ pub(crate) fn set_frame_asked_if(
     frame: Rect,
     still_valid: impl Fn() -> bool,
 ) -> Result<(), MoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
@@ -316,6 +327,8 @@ pub(crate) fn set_frame_repark_if(
     timeout_secs: f32,
     still_valid: impl Fn() -> bool,
 ) -> Result<(), ReparkMoveError> {
+    // Moving from the start to the end of the move (`claims::moving`).
+    let _moving = crate::mac::claims::moving(target.window_id);
     if !still_valid() {
         return Ok(());
     }

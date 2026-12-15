@@ -336,3 +336,55 @@ fn an_app_launch_app_started_holds_its_windows_until_taken_back() {
     assert!(!held.holds(166_832, 77));
     assert!(!held.holds(153_103, 78));
 }
+
+#[test]
+fn a_claim_published_before_a_delayed_write_keeps_it_past_the_grace() {
+    let (mut claims, screens) = incident();
+    let start = crate::test_instant();
+    // A Handover's launcher path: the move registers, then the claim is
+    // published, then the write waits on an App Turn for 15 s while the
+    // window still shows on the built-in.
+    claims.begin_move(2028);
+    claims.claim(2028, 736);
+    let on_built_in = |_| Some(rect(100.0, 100.0, 400.0, 300.0));
+    let mut strandings = Strandings::new();
+    for secs in [0, 3, 7, 15] {
+        let seen = strand(&claims, on_built_in, &screens);
+        assert!(!ids(&seen).contains(&2028));
+        let now = start + Duration::from_secs(secs);
+        assert!(!ids(&strandings.due(1, &seen, now, GRACE)).contains(&2028));
+    }
+    // The write lands it on 736: still claimed, no longer stranded.
+    claims.end_move(2028);
+    let on_736 = |_| Some(rect(7100.0, 100.0, 400.0, 300.0));
+    assert!(!ids(&strand(&claims, on_736, &screens)).contains(&2028));
+    assert_eq!(claims.display_of(2028), Some(736));
+}
+
+#[test]
+fn a_returning_window_goes_to_a_user_display_that_is_still_one() {
+    let built_in = rect(0.0, 0.0, 1512.0, 982.0);
+    let external = rect(1512.0, 0.0, 1920.0, 1080.0);
+    let users = [screen(1, built_in, User), screen(2, external, User)];
+    assert_eq!(
+        return_area(built_in, &users, Some(external)),
+        Some(built_in)
+    );
+    // The lid closed: a spare moved to 0,0 where the built-in was.
+    let spare_at_origin = [
+        screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent),
+        screen(2, external, User),
+    ];
+    assert_eq!(
+        return_area(built_in, &spare_at_origin, Some(external)),
+        Some(external)
+    );
+    // Only Agent Displays: the window stays where it opened.
+    let only_spares = [screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent)];
+    assert_eq!(return_area(built_in, &only_spares, None), None);
+    // The noted screen is gone altogether.
+    assert_eq!(
+        return_area(built_in, &[screen(2, external, User)], Some(external)),
+        Some(external)
+    );
+}

@@ -96,6 +96,25 @@ pub fn stranded(
         .collect()
 }
 
+/// Where a window of the user's app that opened on an Agent Display goes
+/// back to, decided when it opens: `home`, the user's screen its watch
+/// noted, while it is still one of the user's displays and no Agent
+/// Display overlaps its middle, else `user_screen`, the bounds of the
+/// display `cg::user_screen` picks now. None while there is none: after a
+/// reconfiguration `home` may be an Agent Display's place, and moving the
+/// window there would claim it.
+pub fn return_area(home: Rect, screens: &[Screen], user_screen: Option<Rect>) -> Option<Rect> {
+    let mid = home.mid();
+    let mut on_user = false;
+    for screen in screens.iter().filter(|s| s.bounds.contains(mid)) {
+        if screen.role != DisplayRole::User {
+            return user_screen;
+        }
+        on_user = true;
+    }
+    if on_user { Some(home) } else { user_screen }
+}
+
 /// Whether `point` is on a display of the user's and on no display that
 /// isn't, where displays overlap.
 fn only_users_at(point: (f64, f64), claims: &Claims, screens: &[Screen]) -> bool {

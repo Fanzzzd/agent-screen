@@ -140,7 +140,7 @@ impl Drop for Moving {
 }
 
 /// The active displays by their hardware role, the closet left out.
-fn screens() -> Vec<Screen> {
+pub(crate) fn screens() -> Vec<Screen> {
     super::cg::active_displays()
         .into_iter()
         .map(|id| {

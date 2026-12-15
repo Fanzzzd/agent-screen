@@ -420,8 +420,7 @@ extern "C" fn created(
         if on_display
             && (!acted_recently(target.display, target.pid) || user_acted_recently(target.pid))
         {
-            let moved = ax::move_element_into(window, home).is_ok();
-            tracing::debug!("catch: returned a window of the user's app: {moved}");
+            return_users_window(window, home);
         }
         return;
     }
@@ -564,6 +563,25 @@ fn follow_aerospace_unless(
             }
         }
     }))
+}
+
+/// Send a window of the user's app that opened on an Agent Display back to
+/// where the user's screen is now: the noted `home` may be an Agent
+/// Display's place since a reconfiguration (`return_area`). A move to the
+/// user never claims (`claims::returning`). With no display of the user's
+/// active, the window stays. Blocking.
+fn return_users_window(window: &AXUIElement, home: Rect) {
+    let user_screen = crate::mac::cg::user_screen().map(crate::mac::cg::display_bounds);
+    let screens = crate::mac::claims::screens();
+    let Some(area) = agent_screen_model::stranding::return_area(home, &screens, user_screen) else {
+        tracing::info!(
+            "catch: a window of the user's app stays: no display of the user's is active"
+        );
+        return;
+    };
+    let _returning = crate::mac::claims::returning();
+    let moved = ax::move_element_into(window, area).is_ok();
+    tracing::debug!("catch: returned a window of the user's app: {moved}");
 }
 
 #[cfg(test)]
