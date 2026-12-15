@@ -30,7 +30,7 @@ pub(crate) use policy::{
 use policy::{record, refusal_after, secs, wall};
 use unmirror::{
     landed, mode_settings, online_screens, release_if_on_user, release_on_user, snapshot_users,
-    unmirror, use_mode,
+    unmirror,
 };
 pub(crate) use unmirror::{native_pixels, restore_mode};
 
@@ -46,8 +46,6 @@ pub(crate) struct VirtualDisplay {
     pub id: u32,
     /// Keeps the display alive; macOS removes it when this is released.
     handle: Option<Retained<AnyObject>>,
-    /// The size it runs at, in points.
-    size: (u32, u32),
     /// Its serial, free again once the display has gone.
     serial: Option<Serial>,
 }
@@ -228,7 +226,7 @@ impl VirtualDisplay {
             // blurry. Ask for this size at 2x, once it is clear of the
             // user's displays: in a mirror set the user's display would
             // take the size too.
-            settle_mode(display.id, width, height);
+            let _ = restore_mode(display.id, width, height);
             let Some(twin) = cg::unit_twin(display.id).or_else(|| forced_twin(&twinned)) else {
                 twinned.push(display);
                 if let Some(unit) = release_if_on_user(&mut twinned, others, before) {
@@ -272,13 +270,7 @@ impl VirtualDisplay {
         if !apply_mode(handle, width, height) {
             return false;
         }
-        settle_mode(self.id, width, height);
-        let now = cg::display_bounds(self.id);
-        self.size = (width, height);
-        (
-            crate::num::trunc_u32(now.width),
-            crate::num::trunc_u32(now.height),
-        ) == (width, height)
+        restore_mode(self.id, width, height)
     }
 
     fn create_once(name: &str, width: u32, height: u32, serial: u32) -> Option<Self> {
@@ -327,7 +319,6 @@ impl VirtualDisplay {
             Some(Self {
                 id,
                 handle: Some(handle),
-                size: (width, height),
                 serial: None,
             })
         }
@@ -372,19 +363,6 @@ fn apply_mode(handle: &AnyObject, width: u32, height: u32) -> bool {
         let _: () = msg_send![&settings, setModes: &*modes];
         let applied: Bool = msg_send![handle, applySettings: &*settings];
         applied.as_bool()
-    }
-}
-
-/// Wait for the display to run at its size at 2x, asking for it if macOS
-/// picked another mode. A display WindowServer has only just added may
-/// ignore the request, so try for a moment.
-fn settle_mode(id: u32, width: u32, height: u32) {
-    let (_, scale) = mode_settings();
-    for _ in 0..25 {
-        if scale == 1 || use_mode(id, width, height, 2) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
 

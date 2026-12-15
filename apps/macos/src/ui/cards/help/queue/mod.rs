@@ -11,7 +11,7 @@ use super::HelpCard;
 use crate::core::Core;
 use crate::i18n::t;
 use crate::ui::kit::{
-    BUTTONS, Badge, GAP, PADDING, Panel, RADIUS, Tone, card_button, clock, label_row, painted,
+    Badge, GAP, PADDING, Panel, RADIUS, Tone, button_row, card_button, clock, label_row, painted,
     reason_text, title_row, zh,
 };
 use crate::ui::shell::{hint, tell};
@@ -143,7 +143,8 @@ impl HelpCard {
             ))
             // With one request, the reason is the request.
             .child(
-                reason_text(reason, zh).when(count == 1, |d| d.child(painted("input-request"))),
+                reason_text("help-reason", reason, zh)
+                    .when(count == 1, |d| d.child(painted("input-request"))),
             )
             .children(picture)
             .when(count <= 1, |d| {
@@ -166,12 +167,8 @@ impl HelpCard {
             .children(waiting)
             .child(scope)
             .child(
-                div()
-                    .flex_none()
-                    .h(px(BUTTONS))
+                button_row()
                     .mt(px(if zh { 3. } else { 2. }))
-                    .flex()
-                    .gap(px(8.))
                     .child(
                         card_button("input-allow", t("Allow", "允许"), Tone::Orange, theme)
                             .flex_1()
@@ -260,24 +257,19 @@ impl HelpCard {
         let revoke = self.shell.clone();
         queue_window(
             root.child(title_row("icons/pointer.svg", theme.red, title, None))
-                .child(reason_text(reason, zh))
+                .child(reason_text("help-reason", reason, zh))
                 .children(picture)
                 .child(label_row(label, right, theme))
                 .children(waiting)
                 .child(scope_lines(None, stop_hint(), zh, theme))
                 .child(
-                    div()
-                        .flex_none()
-                        .h(px(BUTTONS))
-                        .mt(px(if zh { 3. } else { 2. }))
-                        .flex()
-                        .child(
-                            card_button("input-revoke", t("Stop", "停止"), Tone::Stop, theme)
-                                .flex_1()
-                                .on_click(move |_, _, cx| {
-                                    tell(&revoke, cx, crate::ui::shell::Shell::revoke_input);
-                                }),
-                        ),
+                    button_row().mt(px(if zh { 3. } else { 2. })).child(
+                        card_button("input-revoke", t("Stop", "停止"), Tone::Stop, theme)
+                            .flex_1()
+                            .on_click(move |_, _, cx| {
+                                tell(&revoke, cx, crate::ui::shell::Shell::revoke_input);
+                            }),
+                    ),
                 ),
         )
     }

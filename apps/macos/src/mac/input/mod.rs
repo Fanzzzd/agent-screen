@@ -131,6 +131,9 @@ pub(crate) enum Sent {
     Typed(usize),
     /// All the text went out, but the field shows this, without some of it.
     Dropped(String),
+    /// All the text went out, but the field stopped answering accessibility
+    /// before the text could be read back.
+    Unverified,
     /// The target's app came to the front partway through text, where its
     /// focused window may be the user's: how many characters went in
     /// before (#110).

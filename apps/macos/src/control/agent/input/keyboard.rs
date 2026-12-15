@@ -112,6 +112,12 @@ pub(in crate::control::agent) async fn type_action(
                         "sent {typed} of {total} characters, but the field holds {shown:?}, without some of them: the app dropped keys that came too fast, or changed the text. Typing stopped there. Select the field's text and type it again in shorter calls, a word or a few characters each, then check the field."
                     )));
                 }
+                Sent::Unverified => {
+                    let typed = done + length;
+                    return Err(ControlError::failed(format!(
+                        "sent {typed} of {total} characters, then the field stopped answering accessibility before the text could be read back. Typing stopped there. Take a screenshot before you type the rest."
+                    )));
+                }
                 Sent::Typed(typed) => {
                     let typed = done + typed;
                     return Err(ControlError::takeover(format!(
@@ -119,7 +125,7 @@ pub(in crate::control::agent) async fn type_action(
                     )));
                 }
                 Sent::Fronted(typed) => done += typed,
-                _ => done += length,
+                Sent::All | Sent::Stopped(_) => done += length,
             }
         }
         // Return and Tab move on from what the last click picked.

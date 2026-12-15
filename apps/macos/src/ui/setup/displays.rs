@@ -365,39 +365,31 @@ impl Setup {
         }
     }
 
-    pub(super) fn colorsync_detail(&self) -> String {
-        use crate::mac::colorsync::Helper;
-        match &self.colorsync_error {
-            Some(error) => tf!("Didn't work: {error}", "未成功：{error}"),
-            None if self.colorsync == Some(Helper::Ready) => t(
+    fn colorsync_summary(&self) -> &'static str {
+        if self.colorsync == Some(crate::mac::colorsync::Helper::Ready) {
+            t(
                 "Keeps many displays from making your Mac stutter",
                 "多块显示器时保持系统流畅",
             )
-            .into(),
-            None => t(
+        } else {
+            t(
                 "Prevents stutter. Needs admin password once",
                 "防止卡顿。需输入一次管理员密码",
             )
-            .into(),
+        }
+    }
+
+    pub(super) fn colorsync_detail(&self) -> String {
+        match &self.colorsync_error {
+            Some(error) => tf!("Didn't work: {error}", "未成功：{error}"),
+            None => self.colorsync_summary().into(),
         }
     }
 
     fn colorsync_row(&self, theme: &Theme) -> AnyElement {
-        use crate::mac::colorsync::Helper;
-        let on = self.colorsync == Some(Helper::Ready);
         let mut row = widgets::row()
             .title(t("Smooth Display Changes", "流畅切换显示器"))
-            .detail(if on {
-                t(
-                    "Keeps many displays from making your Mac stutter",
-                    "多块显示器时保持系统流畅",
-                )
-            } else {
-                t(
-                    "Prevents stutter. Needs admin password once",
-                    "防止卡顿。需输入一次管理员密码",
-                )
-            })
+            .detail(self.colorsync_summary())
             .action(self.colorsync_action(theme))
             .flash(self.flashing("colorsync"));
         if let Some(error) = &self.colorsync_error {
@@ -430,21 +422,25 @@ impl Setup {
         }
     }
 
-    pub(super) fn aerospace_detail(&self) -> String {
-        if !self.pinned.is_empty() {
-            self.pinned_line()
-        } else if self.aerospace == Some(Ignoring::Yes) {
+    fn aerospace_summary(&self) -> &'static str {
+        if self.aerospace == Some(Ignoring::Yes) {
             t(
                 "Leaves Agent Screen's displays alone",
                 "忽略 Agent Screen 的显示器",
             )
-            .into()
         } else {
             t(
                 "Otherwise it puts your workspaces on agents' displays",
                 "否则会把你的工作区放到 agent 的显示器上",
             )
-            .into()
+        }
+    }
+
+    pub(super) fn aerospace_detail(&self) -> String {
+        if !self.pinned.is_empty() {
+            self.pinned_line()
+        } else {
+            self.aerospace_summary().into()
         }
     }
 
@@ -458,23 +454,12 @@ impl Setup {
 
     /// AeroSpace, when it runs: whether it leaves Agent Displays alone.
     fn aerospace_row(&self, theme: &Theme) -> AnyElement {
-        let ignoring = self.aerospace == Some(Ignoring::Yes);
         let mut row = widgets::row()
             .title(t(
                 "Keep AeroSpace Off Agent Displays",
                 "让 AeroSpace 忽略 Agent 显示器",
             ))
-            .detail(if ignoring {
-                t(
-                    "Leaves Agent Screen's displays alone",
-                    "忽略 Agent Screen 的显示器",
-                )
-            } else {
-                t(
-                    "Otherwise it puts your workspaces on agents' displays",
-                    "否则会把你的工作区放到 agent 的显示器上",
-                )
-            })
+            .detail(self.aerospace_summary())
             .action(self.aerospace_action(theme))
             .flash(self.flashing("aerospace"));
         if !self.pinned.is_empty() {

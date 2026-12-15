@@ -396,18 +396,22 @@ pub(crate) fn finish_label(look: Look, wears: bool, mtm: MainThreadMarker) -> bo
     finish(look, wears, mtm)
 }
 
+fn screen_number(screen: &NSScreen) -> Option<u32> {
+    let number = screen
+        .deviceDescription()
+        .objectForKey(&NSString::from_str("NSScreenNumber"))?;
+    Some(number.downcast::<NSNumber>().ok()?.unsignedIntValue())
+}
+
 fn start(
     display: DisplayId,
     mtm: MainThreadMarker,
     due: impl Fn(&agent_screen_model::wallpaper::Labels, &str) -> bool,
 ) -> Step {
-    let Some(screen) = NSScreen::screens(mtm).iter().find(|screen| {
-        screen
-            .deviceDescription()
-            .objectForKey(&NSString::from_str("NSScreenNumber"))
-            .and_then(|n| n.downcast::<NSNumber>().ok())
-            .is_some_and(|n| n.unsignedIntValue() == display)
-    }) else {
+    let Some(screen) = NSScreen::screens(mtm)
+        .iter()
+        .find(|screen| screen_number(screen) == Some(display))
+    else {
         return Step::Done(false);
     };
     let Some(picture) = chosen_picture(&screen, display) else {
@@ -557,11 +561,7 @@ pub(crate) fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<S
         return Some(name);
     }
     let found = NSScreen::screens(mtm).iter().find_map(|screen| {
-        let number = screen
-            .deviceDescription()
-            .objectForKey(&NSString::from_str("NSScreenNumber"))?;
-        let number = number.downcast::<NSNumber>().ok()?;
-        (number.unsignedIntValue() == display).then(|| screen.localizedName().to_string())
+        (screen_number(&screen) == Some(display)).then(|| screen.localizedName().to_string())
     });
     if let Some(ref name) = found {
         SCREEN_NAMES.with(|c| {

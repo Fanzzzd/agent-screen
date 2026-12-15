@@ -157,23 +157,42 @@ impl Shell {
             );
         }
         for &window_id in &windows {
-            let target = WindowTarget { pid, window_id };
-            let given = self.core.update(cx, |core, cx| {
-                cx.notify();
-                core.displays.give_back(t, target)
-            });
-            let task = self.send_home(target, t, given, cx);
-            let core = self.core.clone();
-            cx.spawn(async move |_, cx| {
-                let home = task.await;
-                tracing::info!(
-                    "transit: window {window_id} went home on the user's activation: {home}"
-                );
-                core.update(cx, Core::sweep_ended);
-            })
-            .detach();
+            self.send_transit_home(
+                WindowTarget { pid, window_id },
+                t,
+                true,
+                "on the user's activation",
+                cx,
+            );
         }
         windows
+    }
+
+    fn send_transit_home(
+        &mut self,
+        target: WindowTarget,
+        display: DisplayId,
+        notify_core: bool,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let given = self.core.update(cx, |core, cx| {
+            if notify_core {
+                cx.notify();
+            }
+            core.displays.give_back(display, target)
+        });
+        let task = self.send_home(target, display, given, cx);
+        let core = self.core.clone();
+        cx.spawn(async move |_, cx| {
+            let home = task.await;
+            tracing::info!(
+                "transit: window {} went home {reason}: {home}",
+                target.window_id
+            );
+            core.update(cx, Core::sweep_ended);
+        })
+        .detach();
     }
 
     /// The Transit Display's setting, as Settings' row turns it (ADR
@@ -192,20 +211,7 @@ impl Shell {
         tracing::info!("transit: setting {}", if on { "on" } else { "off" });
         if let (false, Some(t)) = (on, t) {
             for target in waiting {
-                let given = self
-                    .core
-                    .update(cx, |core, _| core.displays.give_back(t, target));
-                let task = self.send_home(target, t, given, cx);
-                let core = self.core.clone();
-                cx.spawn(async move |_, cx| {
-                    let home = task.await;
-                    tracing::info!(
-                        "transit: window {} went home as the setting went off: {home}",
-                        target.window_id
-                    );
-                    core.update(cx, Core::sweep_ended);
-                })
-                .detach();
+                self.send_transit_home(target, t, false, "as the setting went off", cx);
             }
         }
         self.core.update(cx, |core, cx| {

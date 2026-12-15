@@ -6,10 +6,12 @@ mod card;
 pub(crate) mod elevation;
 mod hint;
 
-pub(crate) use button::{Keyboard, button, click_button, key_button, key_button_if};
+pub(crate) use button::{
+    Keyboard, button, click_button, key_button, key_button_if, small_key_button,
+};
 pub(crate) use card::{
-    card_button, forget_painted, label_row, painted, painted_button, painted_buttons, reason_text,
-    title_row,
+    button_row, card_button, dialog, display_thumb, forget_painted, label_row, painted,
+    painted_button, painted_buttons, reason_text, title_row,
 };
 pub(crate) use elevation::Panel;
 pub(crate) use hint::{HINT_DELAY, hint};

@@ -34,7 +34,6 @@ fn captured_remote_panel_keeps_window_local_coordinates() {
         title: String::new(),
         bounds,
         layer: 0,
-        alpha: 1.0,
     };
     let remote = window(target("remote"));
     let hits = hit_list(

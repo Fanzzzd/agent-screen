@@ -189,6 +189,18 @@ pub(crate) fn forget_screens() {
 }
 
 /// Every screen: display id, frame and visible frame, Cocoa coordinates.
+pub(super) fn screen_number(screen: &objc2_app_kit::NSScreen) -> Option<u32> {
+    let number = screen
+        .deviceDescription()
+        .objectForKey(&NSString::from_str("NSScreenNumber"))?;
+    Some(
+        number
+            .downcast::<objc2_foundation::NSNumber>()
+            .ok()?
+            .unsignedIntValue(),
+    )
+}
+
 pub(crate) fn screens() -> Vec<(u32, NSRect, NSRect)> {
     let Some(mtm) = MainThreadMarker::new() else {
         return Vec::new();
@@ -205,18 +217,11 @@ pub(crate) fn screens() -> Vec<(u32, NSRect, NSRect)> {
     let list: Vec<(u32, NSRect, NSRect)> = objc2_app_kit::NSScreen::screens(mtm)
         .iter()
         .filter_map(|screen| {
-            let number = screen
-                .deviceDescription()
-                .objectForKey(&NSString::from_str("NSScreenNumber"))?;
-            let number = number.downcast::<objc2_foundation::NSNumber>().ok()?;
-            if crate::mac::cg::is_closet(number.unsignedIntValue()) {
+            let id = screen_number(&screen)?;
+            if crate::mac::cg::is_closet(id) {
                 return None;
             }
-            Some((
-                number.unsignedIntValue(),
-                screen.frame(),
-                screen.visibleFrame(),
-            ))
+            Some((id, screen.frame(), screen.visibleFrame()))
         })
         .collect();
     SCREENS_CACHE.with(|c| *c.borrow_mut() = Some((stamp, list.clone())));

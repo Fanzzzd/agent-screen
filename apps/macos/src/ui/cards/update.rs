@@ -7,13 +7,14 @@
 
 use crate::i18n::t;
 use crate::ui::kit::{
-    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
+    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, button_row, card_button, dialog,
+    reason_text, title_row,
 };
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div, px,
 };
 
 /// The card's height: fixed, so the panel can be placed before it paints.
@@ -89,6 +90,7 @@ impl UpdateCard {
                 .child(warning(n)),
             None => div().child(
                 reason_text(
+                    "update-reason",
                     t(
                         "Restart now, or it installs by itself once no display is in use or waiting for review.",
                         "现在重启即可更新。否则会在没有显示器使用中或待查看时自动安装。",
@@ -100,28 +102,11 @@ impl UpdateCard {
                 .text_color(theme.secondary),
             ),
         };
-        div()
-            .id("update-card")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(title.clone()))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .p(px(PADDING - 1.))
-            .bg(theme.card)
-            .border_2()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
-            .text_color(theme.label)
+        dialog("update-card", title.clone(), false, &theme)
             .child(title_row("icons/check.svg", theme.accent, title, None))
             .child(line)
             .child(
-                div()
-                    .h(px(BUTTONS))
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
+                button_row()
                     .child(
                         card_button(
                             "update-restart",

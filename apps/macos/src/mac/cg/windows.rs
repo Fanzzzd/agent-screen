@@ -48,7 +48,6 @@ pub(crate) struct WindowInfo {
     /// Global bounds, top-left origin, points.
     pub bounds: Rect,
     pub layer: i64,
-    pub alpha: f64,
 }
 
 /// On-screen windows of other processes, front to back, desktop elements left out.
@@ -536,7 +535,6 @@ fn window_list_where(
             title: title_of(info),
             bounds,
             layer,
-            alpha: alpha_of(info),
         });
     });
     out

@@ -1,10 +1,10 @@
 //! One window's turn in a regather pass (`Shell::schedule_regather`): what
 //! each step of `agent_screen_model::regather` does to it.
 
+use super::super::spaces::Reopen;
 use super::{RegatherRecord, Shell, main_screen_name, user_screens};
 use crate::control::agent::{
-    forget_reopened_for_pid, keep_reopened_with_user, reopened_can_return, reopened_token,
-    reopened_user_took_for,
+    forget_reopened_for_pid, keep_reopened_with_user, reopened_can_return,
 };
 use crate::dismissal;
 use crate::mac::{cg, windows};
@@ -36,24 +36,11 @@ pub(super) struct Look {
     pub(super) on_hidden_space: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Reopen {
-    token: Option<u64>,
-    serial: Option<u64>,
-    lifetime: Option<u64>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UsersReopenCheck {
     Proceed,
     KeepWithUser,
     Abort,
-}
-
-async fn user_took(cx: &AsyncApp, target: WindowTarget, token: u64) -> bool {
-    cx.background_executor()
-        .spawn(async move { reopened_user_took_for(target, Some(token)) })
-        .await
 }
 
 impl Subject<'_> {
@@ -135,20 +122,9 @@ impl Subject<'_> {
     /// record, unless the user used its app since the reopen.
     pub(super) async fn on_hidden_space(&self, cx: &mut AsyncApp) {
         let window = self.window();
-        let (reopen_tok, expected_serial) = self
-            .this
-            .update(cx, |shell, cx| {
-                let serial = shell
-                    .core
-                    .read(cx)
-                    .displays
-                    .get(self.id)
-                    .and_then(|d| d.record_serial(window));
-                (reopened_token(self.target), serial)
-            })
-            .unwrap_or((None, None));
-        if let Some(tok) = reopen_tok
-            && user_took(cx, self.target, tok).await
+        let reopen = Reopen::read(self.this, self.id, self.target, cx);
+        if let Some(tok) = reopen.token
+            && Reopen::user_took(cx, self.target, tok).await
         {
             // Verify live hidden-Space status and commit
             // `keep_reopened_with_user` atomically while holding both `Core`
@@ -158,7 +134,7 @@ impl Subject<'_> {
                 .this
                 .update(cx, |shell, cx| {
                     windows::try_in_window_lane(window, || {
-                        if !self.returnable(shell, tok, expected_serial, cx) {
+                        if !self.returnable(shell, tok, reopen.serial, cx) {
                             return false;
                         }
                         let frame = cg::routing_window_bounds(self.target);
@@ -200,24 +176,10 @@ impl Subject<'_> {
         place: Place,
     ) -> Flow {
         let (id, target, window) = (self.id, self.target, self.window());
-        let reopen = self
-            .this
-            .update(cx, |shell, cx| {
-                let d = shell.core.read(cx).displays.get(id);
-                Reopen {
-                    token: reopened_token(target),
-                    serial: d.and_then(|d| d.record_serial(window)),
-                    lifetime: d.map(|d| d.lifetime),
-                }
-            })
-            .unwrap_or(Reopen {
-                token: None,
-                serial: None,
-                lifetime: None,
-            });
+        let reopen = Reopen::read(self.this, id, target, cx);
         if place == Place::Users
             && let Some(tok) = reopen.token
-            && user_took(cx, target, tok).await
+            && Reopen::user_took(cx, target, tok).await
         {
             match self.users_reopen_check(cx, tok, reopen.serial) {
                 UsersReopenCheck::KeepWithUser => {
@@ -325,7 +287,7 @@ impl Subject<'_> {
         else {
             return false;
         };
-        if !user_took(cx, target, tok).await {
+        if !Reopen::user_took(cx, target, tok).await {
             return false;
         }
         let off_id = cx
@@ -448,37 +410,18 @@ impl Subject<'_> {
 fn may_put_back(
     id: DisplayId,
     target: WindowTarget,
-    window: u32,
+    _window: u32,
     reopen: Reopen,
     users: &[Rect],
 ) -> bool {
-    let (Some(ser), Some(lt)) = (reopen.serial, reopen.lifetime) else {
-        return false;
-    };
-    if !windows::has_record_serial(id, lt, window, ser, None) {
-        return false;
-    }
-    let Some(tok) = reopen.token else {
-        return true;
-    };
-    if !reopened_can_return(target, tok) {
-        return false;
-    }
-    let user_took = reopened_user_took_for(target, Some(tok));
-    if !reopened_can_return(target, tok) || !windows::has_record_serial(id, lt, window, ser, None) {
-        return false;
-    }
-    if !user_took {
-        return true;
-    }
-    // Live location check inside the move lane so a window that moved onto
-    // the user's screen while waiting is never pulled away (#413).
-    let live_place = regather::place(
-        cg::routing_window_bounds(target),
-        cg::display_bounds(id),
-        users,
-    );
-    live_place != Place::Users
-        && reopened_can_return(target, tok)
-        && windows::has_record_serial(id, lt, window, ser, None)
+    reopen.may_return(id, target, || {
+        // Live location check inside the move lane so a window that moved onto
+        // the user's screen while waiting is never pulled away (#413).
+        let live_place = regather::place(
+            cg::routing_window_bounds(target),
+            cg::display_bounds(id),
+            users,
+        );
+        live_place != Place::Users
+    })
 }

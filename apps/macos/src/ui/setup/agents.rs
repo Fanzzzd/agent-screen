@@ -17,10 +17,9 @@ use gpui::{
 
 /// docs/clients.md: each client's config.
 pub(super) fn open_client_guide() {
-    std::process::Command::new("/usr/bin/open")
-        .arg("https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md")
-        .spawn()
-        .ok();
+    crate::ui::shell::open_with(&[std::ffi::OsStr::new(
+        "https://github.com/Fanzzzd/agent-screen/blob/main/docs/clients.md",
+    )]);
 }
 
 /// A client's state in words and its color.

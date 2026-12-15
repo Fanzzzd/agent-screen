@@ -542,7 +542,18 @@ pub(crate) fn choose_option(
     let Some(text) = value["result"]["value"].as_str() else {
         return SelectChoice::Unknown("the page's script returned nothing".into());
     };
-    let answer: Value = serde_json::from_str(text).unwrap_or_default();
+    parse_choose_choice(text)
+}
+
+fn parse_choose_choice(text: &str) -> SelectChoice {
+    let answer: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(error) => {
+            return SelectChoice::Unknown(format!(
+                "the page's script returned invalid JSON: {error}"
+            ));
+        }
+    };
     let string = |key: &str| answer[key].as_str().map(String::from);
     match answer["kind"].as_str() {
         Some("chosen") => SelectChoice::Chosen,
@@ -550,11 +561,14 @@ pub(crate) fn choose_option(
         Some("disabled") => SelectChoice::Disabled,
         Some("elsewhere") => SelectChoice::Elsewhere,
         Some("none") => SelectChoice::NotSelect,
+        Some("unreachable") => SelectChoice::Unpiped,
         Some("missing") => SelectChoice::Missing {
             shown: string("shown").unwrap_or_default(),
             near: string("near"),
         },
-        _ => SelectChoice::Unpiped,
+        other => SelectChoice::Unknown(format!(
+            "the page's script returned an unexpected result ({other:?})"
+        )),
     }
 }
 
@@ -564,4 +578,40 @@ pub(crate) fn refused_message(app: &str) -> String {
     format!(
         "{app} shows a web page there, and a drag in a web page needs a DevTools pipe into the app, which {app} doesn't have: launch_app didn't start it with one. Agent Screen won't press the user's own mouse button for it, so nothing was sent. To drag here, start a new instance with launch_app (for a browser, with arguments such as --user-data-dir=/tmp/profile, as a browser's default profile takes no pipe). A fresh profile has separate sign-ins and does not keep the user's existing login session. If that session is required, keep this window and call request_help for the user to do the drag; starting another profile will not add a pipe to this window. To select text, click and then shift-click, or use the keyboard."
     )
+}
+
+#[cfg(test)]
+mod choose_tests {
+    use super::{SelectChoice, parse_choose_choice};
+
+    #[test]
+    fn only_unreachable_maps_to_unpiped_and_malformed_or_unknown_stop_safely() {
+        assert_eq!(
+            parse_choose_choice(r#"{"kind":"unreachable"}"#),
+            SelectChoice::Unpiped
+        );
+        assert_eq!(
+            parse_choose_choice(r#"{"kind":"chosen"}"#),
+            SelectChoice::Chosen
+        );
+        assert_eq!(
+            parse_choose_choice(r#"{"kind":"missing","shown":"Apple","near":"Cherry"}"#),
+            SelectChoice::Missing {
+                shown: "Apple".into(),
+                near: Some("Cherry".into()),
+            }
+        );
+        assert!(matches!(
+            parse_choose_choice("not-json"),
+            SelectChoice::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_choose_choice(r#"{"kind":"bogus"}"#),
+            SelectChoice::Unknown(_)
+        ));
+        assert!(matches!(
+            parse_choose_choice("{}"),
+            SelectChoice::Unknown(_)
+        ));
+    }
 }

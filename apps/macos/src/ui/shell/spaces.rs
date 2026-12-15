@@ -209,10 +209,76 @@ struct Stray<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Reopen {
-    token: Option<u64>,
-    serial: Option<u64>,
-    lifetime: Option<u64>,
+pub(in crate::ui::shell) struct Reopen {
+    pub(in crate::ui::shell) token: Option<u64>,
+    pub(in crate::ui::shell) serial: Option<u64>,
+    pub(in crate::ui::shell) lifetime: Option<u64>,
+}
+
+impl Reopen {
+    pub(in crate::ui::shell) fn read(
+        this: &WeakEntity<Shell>,
+        id: DisplayId,
+        target: WindowTarget,
+        cx: &mut AsyncApp,
+    ) -> Self {
+        this.update(cx, |shell, cx| {
+            let d = shell.core.read(cx).displays.get(id);
+            Self {
+                token: reopened_token(target),
+                serial: d.and_then(|d| d.record_serial(target.window_id)),
+                lifetime: d.map(|d| d.lifetime),
+            }
+        })
+        .unwrap_or(Self {
+            token: None,
+            serial: None,
+            lifetime: None,
+        })
+    }
+
+    pub(in crate::ui::shell) async fn user_took(
+        cx: &AsyncApp,
+        target: WindowTarget,
+        token: u64,
+    ) -> bool {
+        cx.background_executor()
+            .spawn(async move { reopened_user_took_for(target, Some(token)) })
+            .await
+    }
+
+    pub(in crate::ui::shell) fn may_return(
+        self,
+        id: DisplayId,
+        target: WindowTarget,
+        allow_if_user_took: impl FnOnce() -> bool,
+    ) -> bool {
+        let window = target.window_id;
+        let (Some(ser), Some(lt)) = (self.serial, self.lifetime) else {
+            return false;
+        };
+        if !windows::has_record_serial(id, lt, window, ser, None) {
+            return false;
+        }
+        let Some(tok) = self.token else {
+            return true;
+        };
+        if !reopened_can_return(target, tok) {
+            return false;
+        }
+        let user_took = reopened_user_took_for(target, Some(tok));
+        if !reopened_can_return(target, tok)
+            || !windows::has_record_serial(id, lt, window, ser, None)
+        {
+            return false;
+        }
+        if !user_took {
+            return true;
+        }
+        allow_if_user_took()
+            && reopened_can_return(target, tok)
+            && windows::has_record_serial(id, lt, window, ser, None)
+    }
 }
 
 fn next_stray<'a>(
@@ -302,28 +368,11 @@ impl Stray<'_> {
     }
 
     fn reopen(&self, cx: &mut AsyncApp) -> Reopen {
-        let (id, window, target) = (self.id, self.window, self.target());
-        self.this
-            .update(cx, |shell, cx| {
-                let d = shell.core.read(cx).displays.get(id);
-                Reopen {
-                    token: reopened_token(target),
-                    serial: d.and_then(|d| d.record_serial(window)),
-                    lifetime: d.map(|d| d.lifetime),
-                }
-            })
-            .unwrap_or(Reopen {
-                token: None,
-                serial: None,
-                lifetime: None,
-            })
+        Reopen::read(self.this, self.id, self.target(), cx)
     }
 
     async fn user_took(&self, cx: &AsyncApp, token: u64) -> bool {
-        let target = self.target();
-        cx.background_executor()
-            .spawn(async move { reopened_user_took_for(target, Some(token)) })
-            .await
+        Reopen::user_took(cx, self.target(), token).await
     }
 
     fn returnable(&self, shell: &Shell, token: u64, serial: Option<u64>, cx: &App) -> bool {
@@ -386,7 +435,7 @@ impl Stray<'_> {
                     seen,
                     &epoch_ref,
                     epoch,
-                    move || may_move(id, target, window, reopen),
+                    move || reopen.may_return(id, target, || false),
                 )
             })
             .await
@@ -418,23 +467,4 @@ impl Stray<'_> {
             })
             .ok();
     }
-}
-
-fn may_move(id: DisplayId, target: WindowTarget, window: u32, reopen: Reopen) -> bool {
-    let (Some(ser), Some(lt)) = (reopen.serial, reopen.lifetime) else {
-        return false;
-    };
-    if !windows::has_record_serial(id, lt, window, ser, None) {
-        return false;
-    }
-    let Some(tok) = reopen.token else {
-        return true;
-    };
-    if !reopened_can_return(target, tok) {
-        return false;
-    }
-    let user_took = reopened_user_took_for(target, Some(tok));
-    !user_took
-        && reopened_can_return(target, tok)
-        && windows::has_record_serial(id, lt, window, ser, None)
 }

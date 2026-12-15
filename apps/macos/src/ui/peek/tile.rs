@@ -10,10 +10,10 @@ use crate::ui::kit;
 use crate::ui::pointer;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{AccessLine, Status, Wait};
-use crate::ui::theme::{self, Theme};
+use crate::ui::theme::Theme;
 use gpui::{
-    AnimationExt, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Role,
-    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, surface, svg,
+    AnimationExt, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
+    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, svg,
 };
 
 /// Thumbnail height for a tile width, at the 208×130 proportions.
@@ -111,15 +111,6 @@ pub(super) fn tile(
             .into_any_element(),
         None => status.line(&status.short, 10.5).into_any_element(),
     };
-    let picture = match frame.filter(|_| crate::mac::permissions::last().screen) {
-        Some(frame) => surface(frame)
-            .object_fit(ObjectFit::Contain)
-            .size_full()
-            .into_any_element(),
-        None => waiting(id, 10.5).into_any_element(),
-    };
-    // The thumbnail takes the display's shape inside the tile's box, so a
-    // portrait display gets round corners and a ring of its own size.
     let thumb = thumb_height(width);
     let fit = (width / to_f32(size.0)).min(thumb / to_f32(size.1));
     let fit = (to_f32(size.0) * fit, to_f32(size.1) * fit);
@@ -170,15 +161,7 @@ pub(super) fn tile(
                 .items_center()
                 .justify_center()
                 .child(
-                    div()
-                        .relative()
-                        .w(px(fit.0))
-                        .h(px(fit.1))
-                        .rounded(px(9.))
-                        .overflow_hidden()
-                        .bg(theme.screen_empty)
-                        .child(picture)
-                        .child(theme::round_corners(9., theme.card))
+                    kit::display_thumb(id, frame, fit, theme)
                         .child(pointer::layer(id, pointer, size, theme.accent))
                         .when_some(remind, |d, remind| {
                             d.child(reminder(remind, size, fit, theme, shell))

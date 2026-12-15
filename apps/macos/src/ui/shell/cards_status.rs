@@ -80,10 +80,16 @@ impl Shell {
         if !self.previews.crash {
             crate::crash::mark_shown();
         }
-        let (w, h) = (
-            f64::from(cards::help::WIDTH),
-            f64::from(cards::crash::height()),
-        );
+        self.drop_status_card(window, screen, f64::from(cards::crash::height()));
+    }
+
+    fn drop_status_card(
+        &self,
+        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        screen: objc2_foundation::NSRect,
+        h: f64,
+    ) {
+        let w = f64::from(cards::help::WIDTH);
         let anchor = self.anchor();
         let (mid, top) = (
             anchor.origin.x + anchor.size.width / 2.0,
@@ -292,15 +298,6 @@ impl Shell {
             f64::from(cards::help::WIDTH),
             f64::from(cards::report::height(want.expanded)),
         );
-        let anchor = self.anchor();
-        let (mid, top) = (
-            anchor.origin.x + anchor.size.width / 2.0,
-            anchor.origin.y - 6.0,
-        );
-        let x = (mid - w / 2.0)
-            .min(screen.origin.x + screen.size.width - w - 8.0)
-            .max(screen.origin.x + 8.0);
-        let frame = rect(x.round(), (top - h).round(), w, h);
         match was {
             // The same card grew or shrank: it stays where it is, with its
             // top edge in place.
@@ -313,12 +310,7 @@ impl Shell {
             }
             // Another report in the same card: its content changed, not its place.
             Some(_) => {}
-            None => native::later(move || {
-                native::set_alpha(&window, 0.0);
-                native::set_frame(&window, offset(frame, 10.0));
-                native::order_front(&window);
-                native::animate(&window, frame, 1.0, 0.24);
-            }),
+            None => self.drop_status_card(window, screen, h),
         }
     }
 
@@ -433,25 +425,7 @@ impl Shell {
             self.update_card_shown = false;
             return;
         };
-        let (w, h) = (
-            f64::from(cards::help::WIDTH),
-            f64::from(cards::update::height()),
-        );
-        let anchor = self.anchor();
-        let (mid, top) = (
-            anchor.origin.x + anchor.size.width / 2.0,
-            anchor.origin.y - 6.0,
-        );
-        let x = (mid - w / 2.0)
-            .min(screen.origin.x + screen.size.width - w - 8.0)
-            .max(screen.origin.x + 8.0);
-        let frame = rect(x.round(), (top - h).round(), w, h);
-        native::later(move || {
-            native::set_alpha(&window, 0.0);
-            native::set_frame(&window, offset(frame, 10.0));
-            native::order_front(&window);
-            native::animate(&window, frame, 1.0, 0.24);
-        });
+        self.drop_status_card(window, screen, f64::from(cards::update::height()));
     }
 
     /// The Update card and its update for `debugCard` and

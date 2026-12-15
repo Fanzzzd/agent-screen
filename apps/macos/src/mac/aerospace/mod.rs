@@ -229,13 +229,18 @@ impl AeroSpace {
 
     /// Where the user had a workspace, as a monitor AeroSpace can move it
     /// to now: the remembered monitor if it is still there, else the main.
-    pub(crate) fn home_of(&self, workspace: &str) -> String {
+    /// Returns `Err` if querying AeroSpace fails so callers abort instead of
+    /// guessing `"main"`.
+    pub(crate) fn home_of(&self, workspace: &str) -> Result<String, String> {
         let monitor = remembered()
             .as_ref()
             .and_then(|l| l.monitor_of.get(workspace).cloned());
-        monitor
-            .and_then(|name| self.monitor_id(&name).ok().flatten())
-            .unwrap_or_else(|| "main".to_string())
+        let Some(name) = monitor else {
+            return Ok("main".to_string());
+        };
+        Ok(self
+            .monitor_id(&name)?
+            .unwrap_or_else(|| "main".to_string()))
     }
 
     /// After workspaces moved back from Agent Displays: show on each of the

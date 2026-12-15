@@ -25,6 +25,11 @@ typedef int32_t (*GetConnectionPSNFn)(uint32_t, SSProcessSerialNumber *);
 typedef int32_t (*PostEventRecordToFn)(const SSProcessSerialNumber *, const uint8_t *);
 typedef int32_t (*GetFrontProcessFn)(SSProcessSerialNumber *);
 typedef int32_t (*GetProcessForPIDFn)(pid_t, SSProcessSerialNumber *);
+typedef int32_t (*GetProcessPIDFn)(const SSProcessSerialNumber *, pid_t *);
+typedef int32_t (*SetFrontProcessFn)(SSProcessSerialNumber *, CGWindowID, uint32_t);
+typedef CFArrayRef (*CopySpacesForWindowsFn)(uint32_t, int32_t, CFArrayRef);
+typedef int32_t (*GetSpaceManagementModeFn)(uint32_t);
+typedef CFArrayRef (*CopyManagedDisplaySpacesFn)(uint32_t);
 typedef id (*AuthFactoryFn)(Class, SEL, void *, int32_t, uint32_t);
 typedef AXError (*AXGetWindowFn)(AXUIElementRef, CGWindowID *);
 typedef void (*PerformBridgedFn)(id);
@@ -40,6 +45,11 @@ static struct {
     PostEventRecordToFn postEventRecordTo;
     GetFrontProcessFn getFrontProcess;
     GetProcessForPIDFn getProcessForPID;
+    GetProcessPIDFn getProcessPID;
+    SetFrontProcessFn setFrontProcess;
+    CopySpacesForWindowsFn copySpacesForWindows;
+    GetSpaceManagementModeFn getSpaceManagementMode;
+    CopyManagedDisplaySpacesFn copyManagedDisplaySpaces;
     AXGetWindowFn axGetWindow;
     PerformBridgedFn performBridged;
 } SS;
@@ -60,6 +70,11 @@ static void SSResolve(void) {
         SS.postEventRecordTo = (PostEventRecordToFn)dlsym(RTLD_DEFAULT, "SLPSPostEventRecordTo");
         SS.getFrontProcess = (GetFrontProcessFn)dlsym(RTLD_DEFAULT, "_SLPSGetFrontProcess");
         SS.getProcessForPID = (GetProcessForPIDFn)dlsym(RTLD_DEFAULT, "GetProcessForPID");
+        SS.getProcessPID = (GetProcessPIDFn)dlsym(RTLD_DEFAULT, "GetProcessPID");
+        SS.setFrontProcess = (SetFrontProcessFn)dlsym(RTLD_DEFAULT, "_SLPSSetFrontProcessWithOptions");
+        SS.copySpacesForWindows = (CopySpacesForWindowsFn)dlsym(RTLD_DEFAULT, "SLSCopySpacesForWindows");
+        SS.getSpaceManagementMode = (GetSpaceManagementModeFn)dlsym(RTLD_DEFAULT, "SLSGetSpaceManagementMode");
+        SS.copyManagedDisplaySpaces = (CopyManagedDisplaySpacesFn)dlsym(RTLD_DEFAULT, "SLSCopyManagedDisplaySpaces");
         SS.axGetWindow = (AXGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
         // Moving another app's window between Spaces: macOS 14.5 made
         // SLSMoveWindowsToManagedSpace do nothing for those, and yabai
@@ -92,7 +107,7 @@ static void SSAttachAuthMessage(pid_t pid, CGEventRef event) {
     if (SS.setAuthMessage == NULL) return;
     Class cls = objc_getClass("SLSEventAuthenticationMessage");
     SEL sel = sel_registerName("messageWithEventRecord:pid:version:");
-    // The class exists on macOS 14 but the factory only appeared in 15.
+    // Guard against future macOS versions removing or renaming the private factory.
     if (cls == Nil || !class_respondsToSelector(object_getClass(cls), sel)) return;
     void *record = SSEventRecord(event);
     if (record == NULL) return;
@@ -176,10 +191,8 @@ int SSFrontPid(void) {
     SSResolve();
     SSProcessSerialNumber front = {0, 0};
     if (SS.getFrontProcess == NULL || SS.getFrontProcess(&front) != 0) return -1;
-    typedef int32_t (*GetPIDFn)(const SSProcessSerialNumber *, pid_t *);
-    GetPIDFn getPID = (GetPIDFn)dlsym(RTLD_DEFAULT, "GetProcessPID");
     pid_t pid = -2;
-    if (getPID != NULL) getPID(&front, &pid);
+    if (SS.getProcessPID != NULL) SS.getProcessPID(&front, &pid);
     return pid;
 }
 
@@ -187,13 +200,7 @@ int SSFrontPid(void) {
 // key window: a click in the Viewer activates Agent Screen, a menu bar
 // app, without taking that from the app that had it.
 bool SSMakeSelfFront(CGWindowID windowID) {
-    SSResolve();
-    typedef int32_t (*SetFrontFn)(SSProcessSerialNumber *, CGWindowID, uint32_t);
-    SetFrontFn setFront = (SetFrontFn)dlsym(RTLD_DEFAULT, "_SLPSSetFrontProcessWithOptions");
-    SSProcessSerialNumber own = {0, 0};
-    if (setFront == NULL || SS.getProcessForPID == NULL || SS.getProcessForPID(getpid(), &own) != 0) return false;
-    // 0x200: user generated.
-    return setFront(&own, windowID, 0x200) == 0;
+    return SSSetFrontProcess(getpid(), windowID);
 }
 
 // Make `pid` WindowServer's front process, with `windowID` its key
@@ -201,12 +208,10 @@ bool SSMakeSelfFront(CGWindowID windowID) {
 // window key, as their click on it would.
 bool SSSetFrontProcess(pid_t pid, CGWindowID windowID) {
     SSResolve();
-    typedef int32_t (*SetFrontFn)(SSProcessSerialNumber *, CGWindowID, uint32_t);
-    SetFrontFn setFront = (SetFrontFn)dlsym(RTLD_DEFAULT, "_SLPSSetFrontProcessWithOptions");
     SSProcessSerialNumber psn = {0, 0};
-    if (setFront == NULL || SS.getProcessForPID == NULL || SS.getProcessForPID(pid, &psn) != 0) return false;
+    if (SS.setFrontProcess == NULL || SS.getProcessForPID == NULL || SS.getProcessForPID(pid, &psn) != 0) return false;
     // 0x200: user generated.
-    return setFront(&psn, windowID, 0x200) == 0;
+    return SS.setFrontProcess(&psn, windowID, 0x200) == 0;
 }
 
 // Make `windowID` its process `pid`'s key window, as a click on it would:
@@ -249,12 +254,10 @@ bool SSMakeKeyWindow(pid_t pid, CGWindowID windowID) {
 // on another Space is on one the user isn't looking at.
 int SSWindowSpaceCount(CGWindowID windowID) {
     SSResolve();
-    typedef CFArrayRef (*CopySpacesFn)(uint32_t, int32_t, CFArrayRef);
-    CopySpacesFn copySpaces = (CopySpacesFn)dlsym(RTLD_DEFAULT, "SLSCopySpacesForWindows");
-    if (copySpaces == NULL || SS.mainConnectionID == NULL) return -1;
+    if (SS.copySpacesForWindows == NULL || SS.mainConnectionID == NULL) return -1;
     NSArray *windows = @[@(windowID)];
     // 0x7: the current Spaces, the others, and the user's.
-    CFArrayRef spaces = copySpaces(SS.mainConnectionID(), 0x7, (__bridge CFArrayRef)windows);
+    CFArrayRef spaces = SS.copySpacesForWindows(SS.mainConnectionID(), 0x7, (__bridge CFArrayRef)windows);
     if (spaces == NULL) return -1;
     int count = (int)CFArrayGetCount(spaces);
     CFRelease(spaces);
@@ -267,10 +270,8 @@ int SSWindowSpaceCount(CGWindowID windowID) {
 // every display, -1 if SkyLight can't say. Reads only.
 int SSSpaceManagementMode(void) {
     SSResolve();
-    typedef int32_t (*ModeFn)(uint32_t);
-    ModeFn mode = (ModeFn)dlsym(RTLD_DEFAULT, "SLSGetSpaceManagementMode");
-    if (mode == NULL || SS.mainConnectionID == NULL) return -1;
-    return mode(SS.mainConnectionID());
+    if (SS.getSpaceManagementMode == NULL || SS.mainConnectionID == NULL) return -1;
+    return SS.getSpaceManagementMode(SS.mainConnectionID());
 }
 
 // The display identifier of each entry of the window server's managed
@@ -279,10 +280,8 @@ int SSSpaceManagementMode(void) {
 // number of entries, or -1 if SkyLight can't say. Reads only.
 int SSManagedDisplayIdentifiers(char *out, int size) {
     SSResolve();
-    typedef CFArrayRef (*CopyFn)(uint32_t);
-    CopyFn copy = (CopyFn)dlsym(RTLD_DEFAULT, "SLSCopyManagedDisplaySpaces");
-    if (copy == NULL || SS.mainConnectionID == NULL || out == NULL || size < 1) return -1;
-    CFArrayRef list = copy(SS.mainConnectionID());
+    if (SS.copyManagedDisplaySpaces == NULL || SS.mainConnectionID == NULL || out == NULL || size < 1) return -1;
+    CFArrayRef list = SS.copyManagedDisplaySpaces(SS.mainConnectionID());
     if (list == NULL) return -1;
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     for (id entry in (__bridge NSArray *)list) {
@@ -329,18 +328,14 @@ static uint64_t SSSpaceID(id space) {
 int SSWindowSpaces(CGWindowID windowID, int *unshown) {
     SSResolve();
     if (unshown != NULL) *unshown = -1;
-    typedef CFArrayRef (*CopySpacesFn)(uint32_t, int32_t, CFArrayRef);
-    typedef CFArrayRef (*CopyManagedFn)(uint32_t);
-    CopySpacesFn copySpaces = (CopySpacesFn)dlsym(RTLD_DEFAULT, "SLSCopySpacesForWindows");
-    CopyManagedFn copyManaged = (CopyManagedFn)dlsym(RTLD_DEFAULT, "SLSCopyManagedDisplaySpaces");
-    if (copySpaces == NULL || SS.mainConnectionID == NULL) return -1;
+    if (SS.copySpacesForWindows == NULL || SS.mainConnectionID == NULL) return -1;
     NSArray *windows = @[@(windowID)];
     // 0x7: the current Spaces, the others, and the user's.
-    CFArrayRef spaces = copySpaces(SS.mainConnectionID(), 0x7, (__bridge CFArrayRef)windows);
+    CFArrayRef spaces = SS.copySpacesForWindows(SS.mainConnectionID(), 0x7, (__bridge CFArrayRef)windows);
     if (spaces == NULL) return -1;
     NSArray *held = (__bridge_transfer NSArray *)spaces;
-    if (unshown != NULL && copyManaged != NULL) {
-        CFArrayRef managed = copyManaged(SS.mainConnectionID());
+    if (unshown != NULL && SS.copyManagedDisplaySpaces != NULL) {
+        CFArrayRef managed = SS.copyManagedDisplaySpaces(SS.mainConnectionID());
         if (managed != NULL) {
             NSMutableSet *shown = [NSMutableSet set];
             for (id entry in (__bridge NSArray *)managed) {
@@ -485,10 +480,8 @@ static void *SSFindLocalSymbol(const void *inImage, const char *symbol) {
 // can't say or `size < 0`. Reads only.
 int SSDisplaySpaces(char *out, int size) {
     SSResolve();
-    typedef CFArrayRef (*CopyFn)(uint32_t);
-    CopyFn copy = (CopyFn)dlsym(RTLD_DEFAULT, "SLSCopyManagedDisplaySpaces");
-    if (copy == NULL || SS.mainConnectionID == NULL || size < 0) return -1;
-    CFArrayRef list = copy(SS.mainConnectionID());
+    if (SS.copyManagedDisplaySpaces == NULL || SS.mainConnectionID == NULL || size < 0) return -1;
+    CFArrayRef list = SS.copyManagedDisplaySpaces(SS.mainConnectionID());
     if (list == NULL) return -1;
     NSArray *displays = (__bridge_transfer NSArray *)list;
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
@@ -526,12 +519,10 @@ int SSDisplaySpaces(char *out, int size) {
 // how many hold it, or -1 if SkyLight can't say. Reads only.
 int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity) {
     SSResolve();
-    typedef CFArrayRef (*CopySpacesFn)(uint32_t, int32_t, CFArrayRef);
-    CopySpacesFn copySpaces = (CopySpacesFn)dlsym(RTLD_DEFAULT, "SLSCopySpacesForWindows");
-    if (copySpaces == NULL || SS.mainConnectionID == NULL) return -1;
+    if (SS.copySpacesForWindows == NULL || SS.mainConnectionID == NULL) return -1;
     NSArray *windows = @[@(windowID)];
     // 0x7: the current Spaces, the others, and the user's.
-    CFArrayRef spaces = copySpaces(SS.mainConnectionID(), 0x7, (__bridge CFArrayRef)windows);
+    CFArrayRef spaces = SS.copySpacesForWindows(SS.mainConnectionID(), 0x7, (__bridge CFArrayRef)windows);
     if (spaces == NULL) return -1;
     NSArray *held = (__bridge_transfer NSArray *)spaces;
     int count = 0;

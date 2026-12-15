@@ -10,11 +10,7 @@ use objc2_app_kit::NSEventModifierFlags;
 
 /// "Safari — Flights", or just the app when the title adds nothing.
 pub(super) fn name(app: &str, title: &str) -> String {
-    if title.is_empty() || title == app {
-        app.to_string()
-    } else {
-        format!("{app} — {title}")
-    }
+    crate::ui::window_picker::window_label(app, title)
 }
 
 impl Shell {

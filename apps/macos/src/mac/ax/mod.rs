@@ -22,7 +22,7 @@ pub(crate) use ffi::{
     elements_attribute, ensure_web_tree, focused_app_pid, is_trusted, pid_of, same, set_attribute,
     set_attribute_if, set_attribute_result_if, set_enhanced_ui, set_global_timeout, settable,
     string_attribute, try_element_attribute, try_elements_attribute, try_string_attribute_until,
-    window_id,
+    try_string_attribute_with_timeout, window_id,
 };
 pub(crate) use focus::{
     enclosing_window_id, focused_secure_field, focused_window_id, is_secure_field,

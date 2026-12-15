@@ -215,7 +215,7 @@ impl Setup {
                 t("Turn On YOLO", "开启 YOLO"),
                 false,
                 theme,
-                move |cx| tell(&cancel, cx, super::super::shell::Shell::cancel_yolo),
+                move |cx| tell(&cancel, cx, super::super::shell::Shell::close_confirm),
                 move |cx| tell(&go, cx, |shell, cx| shell.confirm_yolo(Source::Settings, cx)),
             )
         });
@@ -352,7 +352,7 @@ impl Setup {
                 t("Turn On", "开启"),
                 true,
                 theme,
-                move |cx| tell(&cancel, cx, super::super::shell::Shell::cancel_unrestricted),
+                move |cx| tell(&cancel, cx, super::super::shell::Shell::close_confirm),
                 move |cx| {
                     tell(&go, cx, |shell, cx| {
                         shell.confirm_unrestricted(Source::Settings, cx);

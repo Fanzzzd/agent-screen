@@ -149,19 +149,7 @@ impl Setup {
                         ),
                 )
         });
-        div()
-            .w(px(super::SIDEBAR))
-            .flex_none()
-            .h_full()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.card_border)
-            .flex()
-            .flex_col()
-            .pt(px(48.))
-            .px(px(10.))
-            .pb(px(14.))
-            .text_color(theme.label)
+        super::sidebar::sidebar_shell(theme)
             .child(div().flex().flex_col().gap(px(4.)).children(items))
             .child(
                 div()

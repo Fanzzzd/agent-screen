@@ -167,55 +167,14 @@ pub(super) fn resolve_focused_window_or_sheet(
     }
 }
 
-pub(super) fn strict_owner_walk<T>(
-    start: T,
-    mut read_window_id: impl FnMut(&T) -> Option<u32>,
-    mut read_role: impl FnMut(&T) -> Result<Option<String>, AXError>,
-    mut read_parent: impl FnMut(&T) -> Result<Option<T>, AXError>,
-) -> Option<u32> {
-    let mut current = start;
-    for _ in 0..=64 {
-        if let Some(id) = read_window_id(&current) {
-            return Some(id);
-        }
-        // Only climb past elements whose role is affirmatively read and not
-        // `AXSheet`. If `AXRole` fails or is absent, we cannot tell whether
-        // this node is a sheet, so stop instead of climbing to the host window.
-        match read_role(&current) {
-            Ok(Some(role)) if role != "AXSheet" => {}
-            _ => return None,
-        }
-        match read_parent(&current) {
-            Ok(Some(parent)) => current = parent,
-            Ok(None) | Err(_) => return None,
-        }
-    }
-    None
-}
-
 fn focused_element_owner(app: &AXUIElement) -> FocusedElementOwner {
     match try_element_attribute(app, "AXFocusedUIElement") {
         Ok(None) => FocusedElementOwner::Absent,
         Err(_) => FocusedElementOwner::Unresolved,
-        Ok(Some(el)) => {
-            let mut is_first = true;
-            match strict_owner_walk(
-                el,
-                |cur| {
-                    if !is_first {
-                        // SAFETY: `cur` is a live AX element, and setting its messaging timeout only stores the value on it.
-                        unsafe { cur.set_messaging_timeout(0.1) };
-                    }
-                    is_first = false;
-                    window_id(cur)
-                },
-                |cur| try_string_attribute(cur, "AXRole"),
-                |cur| try_element_attribute(cur, "AXParent"),
-            ) {
-                Some(id) => FocusedElementOwner::Window(id),
-                None => FocusedElementOwner::Unresolved,
-            }
-        }
+        Ok(Some(el)) => match strict_enclosing_window_id(&el) {
+            Some(id) => FocusedElementOwner::Window(id),
+            None => FocusedElementOwner::Unresolved,
+        },
     }
 }
 
@@ -283,7 +242,7 @@ fn main_window_id(pid: i32) -> Option<u32> {
 /// while `AXFocusedUIElement` sits inside the sheet or `AXMainWindow` names
 /// the sheet's host window.
 pub(crate) fn is_window_or_sheet_focused(target: WindowTarget) -> bool {
-    let host_id = host_window_element(target).and_then(|w| window_id(&w));
+    let host_id = host_window_id(target);
     if let Some(focused) = focused_window_or_sheet_id(target.pid) {
         return focused == target.window_id || host_id == Some(focused);
     }

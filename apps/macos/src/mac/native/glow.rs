@@ -1,4 +1,5 @@
 use super::BORDER_LEVEL;
+use super::monitors::screen_number;
 use agent_screen_model::glow;
 use agent_screen_model::glow::Glow;
 use objc2::rc::Retained;
@@ -79,18 +80,6 @@ pub(crate) fn screen_names() -> HashMap<u32, String> {
         .iter()
         .filter_map(|screen| Some((screen_number(&screen)?, screen.localizedName().to_string())))
         .collect()
-}
-
-fn screen_number(screen: &objc2_app_kit::NSScreen) -> Option<u32> {
-    let number = screen
-        .deviceDescription()
-        .objectForKey(&NSString::from_str("NSScreenNumber"))?;
-    Some(
-        number
-            .downcast::<objc2_foundation::NSNumber>()
-            .ok()?
-            .unsignedIntValue(),
-    )
 }
 
 #[expect(

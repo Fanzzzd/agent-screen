@@ -489,31 +489,11 @@ pub(crate) fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bo
     if stopped() {
         return false;
     }
-    let Some(mut text) = string_attribute(&focused, "AXValue") else {
+    let Some(text) = string_attribute(&focused, "AXValue") else {
         return false;
     };
-    // Typing just before can still be landing, and text checking such as
-    // TextEdit's automatic capitals rewrites a word late and moves the
-    // caret: wait until the text holds still for 100 ms, at most 600 ms.
-    let mut still = 0;
-    for _ in 0..12 {
-        if stopped() {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        if stopped() {
-            return false;
-        }
-        let now = string_attribute(&focused, "AXValue").unwrap_or_default();
-        if now == text {
-            still += 1;
-            if still >= 2 {
-                break;
-            }
-        } else {
-            still = 0;
-            text = now;
-        }
+    if !wait_for_text_to_settle(&focused, text, &stopped) {
+        return false;
     }
     if stopped() || !settable(&focused, "AXSelectedTextRange") {
         return false;
@@ -579,6 +559,40 @@ pub(crate) fn select_all(target: WindowTarget, stopped: impl Fn() -> bool) -> bo
         unsafe { AXValue::new(AXValueType::CFRange, NonNull::from(&range).cast::<c_void>()) }
     })
     .unwrap_or(false)
+}
+
+/// Typing just before can still be landing, and text checking such as
+/// `TextEdit`'s automatic capitals rewrites a word late and moves the caret:
+/// wait until `AXValue` holds still for 100 ms, at most 600 ms.
+fn wait_for_text_to_settle(
+    focused: &AXUIElement,
+    mut text: String,
+    stopped: &dyn Fn() -> bool,
+) -> bool {
+    let mut still = 0;
+    for _ in 0..12 {
+        if stopped() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if stopped() {
+            return false;
+        }
+        let Some(now) = string_attribute(focused, "AXValue") else {
+            still = 0;
+            continue;
+        };
+        if now == text {
+            still += 1;
+            if still >= 2 {
+                break;
+            }
+        } else {
+            still = 0;
+            text = now;
+        }
+    }
+    true
 }
 
 /// The first text area or field under `element`, depth first.

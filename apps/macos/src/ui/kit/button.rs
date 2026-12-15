@@ -77,13 +77,15 @@ impl Fill {
     }
 }
 
-/// The two sizes of pill.
+/// The three sizes of pill.
 #[derive(Clone, Copy)]
 enum Size {
     /// A card's: 30 pt, with an optional mark (path, size) before the title.
     Card(Option<(&'static str, f32)>),
     /// A Settings button's: 28 pt.
     Compact,
+    /// A list row's button: 24 pt.
+    Small,
 }
 
 fn pill(
@@ -95,10 +97,12 @@ fn pill(
     let height = match size {
         Size::Card(_) => BUTTONS,
         Size::Compact => 28.,
+        Size::Small => 24.,
     };
     let text = match size {
         Size::Card(_) => 13.,
         Size::Compact => 12.,
+        Size::Small => 11.5,
     };
     let pill = div()
         .id(id)
@@ -133,6 +137,11 @@ fn pill(
         Size::Compact => pill
             .flex_none()
             .px(px(14.))
+            .whitespace_nowrap()
+            .child(title),
+        Size::Small => pill
+            .flex_none()
+            .px(px(11.))
             .whitespace_nowrap()
             .child(title),
     }
@@ -179,6 +188,23 @@ pub(crate) fn key_button(
         id,
         title.into(),
         Size::Compact,
+        Fill::prominent(prominent, theme),
+    )
+    .keyboard(action, theme)
+}
+
+/// A compact list-row button: 24 pt, keyboard-reachable.
+pub(crate) fn small_key_button(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    prominent: Option<Hsla>,
+    theme: &Theme,
+    action: impl Fn(&mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    pill(
+        id,
+        title.into(),
+        Size::Small,
         Fill::prominent(prominent, theme),
     )
     .keyboard(action, theme)

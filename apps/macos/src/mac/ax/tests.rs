@@ -1,7 +1,7 @@
 use super::ffi::{application, element_attribute, elements_attribute, string_attribute};
 use super::focus::{
     AttachedSheet, FocusedElementOwner, resolve_focused_window_or_sheet,
-    strict_enclosing_window_id_walk, strict_owner_walk,
+    strict_enclosing_window_id_walk,
 };
 use super::menus::{Cancel, cancel_walk, collect_new_window_entries, shortcut};
 use super::text::{SelectAllTarget, classify_select_all_focus, select_all_target};
@@ -10,15 +10,6 @@ use super::{Element, MenuEntry, pick_new_window};
 use objc2_application_services::{AXError, AXUIElement};
 
 type RoleSpec = Result<Option<&'static str>, AXError>;
-
-fn sheet_chain_owner(ids: [Option<u32>; 3], roles: [RoleSpec; 3]) -> Option<u32> {
-    strict_owner_walk(
-        0usize,
-        |&n| ids[n],
-        |&n| roles[n].map(|r| r.map(str::to_owned)),
-        |&n| Ok((n < 2).then_some(n + 1)),
-    )
-}
 
 fn sheet_chain_enclosing(ids: [Option<u32>; 3], roles: [RoleSpec; 3]) -> Option<u32> {
     strict_enclosing_window_id_walk(
@@ -198,28 +189,6 @@ mod batch_tests {
             );
         }
     }
-
-    #[test]
-    fn strict_owner_walk_stops_at_sheet_or_role_error_instead_of_returning_host_window() {
-        // 0 (button) -> 1 (AXSheet / error / missing role) -> 2 (AXWindow host, id 10).
-        let (btn, sheet, win) = (
-            Ok(Some("AXButton")),
-            Ok(Some("AXSheet")),
-            Ok(Some("AXWindow")),
-        );
-        for (ids, roles, want) in [
-            ([None, Some(99), Some(10)], [btn, sheet, win], Some(99)),
-            ([None, None, Some(10)], [btn, sheet, win], None),
-            (
-                [None, None, Some(10)],
-                [btn, Err(AXError::CannotComplete), win],
-                None,
-            ),
-            ([None, None, Some(10)], [btn, Ok(None), win], None),
-        ] {
-            assert_eq!(sheet_chain_owner(ids, roles), want);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -266,6 +235,7 @@ mod focus_tests {
                 [field, Err(AXError::CannotComplete), win],
                 None,
             ),
+            ([None, None, Some(20)], [field, Ok(None), win], None),
         ] {
             assert_eq!(sheet_chain_enclosing(ids, roles), want);
         }

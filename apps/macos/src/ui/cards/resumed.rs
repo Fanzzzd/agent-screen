@@ -9,13 +9,14 @@
 use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::ui::kit::{
-    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, card_button, reason_text, title_row,
+    self, BUTTONS, GAP, PADDING, RADIUS, REASON, TITLE, Tone, button_row, card_button, dialog,
+    reason_text, title_row,
 };
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div, px,
 };
 
 /// One line under the reason: what Take Over does.
@@ -63,22 +64,9 @@ impl ResumedCard {
         let (take, ok) = (self.shell.clone(), self.shell.clone());
         let display = shown.display;
         let title = tf!("{} continued", "{} 已继续", shown.agent);
-        div()
-            .id("resumed-card")
-            .role(Role::Dialog)
-            .aria_label(SharedString::from(title.clone()))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(GAP))
-            .p(px(PADDING - 1.))
-            .bg(theme.card)
-            .border_2()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
-            .text_color(theme.label)
+        dialog("resumed-card", title.clone(), false, &theme)
             .child(title_row("icons/alert.svg", theme.orange, title, None))
-            .child(reason_text(shown.reason, zh).h(px(REASON)))
+            .child(reason_text("resumed-reason", shown.reason, zh).h(px(REASON)))
             .child(
                 div()
                     .h(px(NOTE))
@@ -94,11 +82,7 @@ impl ResumedCard {
                     )),
             )
             .child(
-                div()
-                    .h(px(BUTTONS))
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
+                button_row()
                     .child(
                         card_button(
                             "resumed-take-over",
