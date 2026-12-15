@@ -58,23 +58,58 @@ pub(super) fn heard(os: &mut impl Os, s: &mut Shared, activity: Activity, now: I
     }
 }
 
-/// AX can take 100 ms. Keep it off the tap and the pointer recovery
-/// thread. Coalesce bursts, passing only the front PID and time.
-static KEYS: OnceLock<mpsc::SyncSender<(i32, Instant)>> = OnceLock::new();
+/// From the HID callback until Core consumes the resolved activity, the
+/// key may belong to any Takeover. Resume and admission share this lock.
+static PENDING: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
 
+#[derive(Debug)]
+pub(crate) struct PendingKey;
+
+impl PendingKey {
+    fn begin() -> std::sync::Arc<Self> {
+        *PENDING.lock() += 1;
+        std::sync::Arc::new(Self)
+    }
+}
+
+impl Drop for PendingKey {
+    fn drop(&mut self) {
+        *PENDING.lock() -= 1;
+    }
+}
+
+pub(crate) fn with_resolved_keys<T>(resume: impl FnOnce() -> T) -> Option<T> {
+    let pending = PENDING.lock();
+    (*pending == 0).then(resume)
+}
+
+struct Key {
+    pid: i32,
+    at: Instant,
+    pending: std::sync::Arc<PendingKey>,
+}
+
+static KEYS: OnceLock<mpsc::Sender<Key>> = OnceLock::new();
+
+/// AX can take 100 ms. Query off the HID and cursor recovery threads.
+/// A burst from one process needs only its latest timestamp, whose ticket
+/// remains outstanding while the earlier tickets drop.
 pub(super) fn install_keys() {
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (tx, rx) = mpsc::channel::<Key>();
     let worker = std::thread::Builder::new()
         .name("passthrough-keys".into())
         .spawn(move || {
-            while let Ok((pid, at)) = rx.recv() {
+            while let Ok(first) = rx.recv() {
+                let mut batch = std::collections::HashMap::from([(first.pid, first)]);
+                for next in rx.try_iter().take(64) {
+                    batch.insert(next.pid, next);
+                }
                 resolve_press();
-                let focused = crate::mac::ax::focused_window_id(pid)
-                    .and_then(crate::mac::cg::window_bounds)
-                    .map(|frame| frame.mid());
-                let mut s = shared();
-                if let Some((display, held)) = key(&mut s, Some(pid), focused, at) {
-                    super::os::report(display, held);
+                for event in batch.into_values() {
+                    let focused = crate::mac::ax::focused_window_id(event.pid)
+                        .and_then(crate::mac::cg::window_bounds)
+                        .map(|frame| frame.mid());
+                    report_key(event, focused);
                 }
             }
         });
@@ -86,32 +121,52 @@ pub(super) fn install_keys() {
     }
 }
 
+fn report_key(event: Key, focused: Option<(f64, f64)>) {
+    let Key { pid, at, pending } = event;
+    let Some(display) = key(&shared(), Some(pid), focused) else {
+        return;
+    };
+    crate::mac::native::main_async(move || {
+        crate::mac::native::send(crate::mac::native::Native::PassthroughKey {
+            display,
+            at,
+            pending,
+        });
+    });
+}
+
 pub(super) fn note_key(at: Instant) {
+    let pending = PendingKey::begin();
     let Some(pid) = crate::mac::input::front() else {
         return;
     };
     if pid == crate::num::own_pid() {
         return;
     }
-    let mut s = shared();
-    if !s.displays.values().any(|h| *h == Holder::Takeover) && s.entered != Some(Holder::Live) {
-        return;
+    {
+        let s = shared();
+        if !s.displays.values().any(|h| *h == Holder::Takeover) && s.entered != Some(Holder::Live) {
+            return;
+        }
     }
-    if let Some(tx) = KEYS.get() {
-        tx.try_send((pid, at)).ok();
-    } else if let Some((display, held)) = key(&mut s, Some(pid), None, at) {
-        super::os::report(display, held);
-    }
+    let event = Key { pid, at, pending };
+    let unsent = match KEYS.get() {
+        Some(tx) => match tx.send(event) {
+            Ok(()) => return,
+            Err(error) => error.0,
+        },
+        None => event,
+    };
+    report_key(unsent, None);
 }
 
 /// A focused window wins even when the same process owns windows on
 /// several displays. Only fall back to its last click if AX has no frame.
 pub(super) fn key(
-    s: &mut Shared,
+    s: &Shared,
     front: Option<i32>,
     focused: Option<(f64, f64)>,
-    now: Instant,
-) -> Option<(DisplayId, bool)> {
+) -> Option<DisplayId> {
     let pid = front?;
     let display = if let Some(mid) = focused {
         s.displays
@@ -122,13 +177,7 @@ pub(super) fn key(
         let a = s.activated?;
         (pid == a.pid && s.displays.contains_key(&a.display)).then_some(a.display)?
     };
-    // A different picture's motion and buttons never affect the keyboard.
-    let held = if s.state.display() == Some(display) {
-        s.reporter.note(Activity::Key, now)?
-    } else {
-        false
-    };
-    Some((display, held))
+    Some(display)
 }
 
 /// The topmost window's app at `point` on the display, Agent Screen's own
@@ -184,4 +233,34 @@ pub(crate) fn user_activated(pid: i32) -> bool {
 pub(super) fn is_activated(s: &Shared, pid: i32, now: Instant) -> bool {
     s.activated
         .is_some_and(|a| a.pid == pid && now.saturating_duration_since(a.at) < STILL_THERE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_screen_model::takeover_end::{Departure, Refused, Watch};
+    use std::time::Duration;
+
+    #[test]
+    fn resume_waits_for_focus_and_for_core_to_consume_the_key() {
+        let mut watch = Watch::default();
+        let left = Instant::now();
+        watch.viewer_left(left, Departure::Switched);
+        let id = watch.current(left).expect("switch").id;
+        let at = left + Duration::from_secs(1);
+        let later = at + Duration::from_secs(6);
+        assert!(watch.may_resume(id, later).is_ok());
+        let focus = PendingKey::begin();
+        let next = PendingKey::begin();
+        assert_eq!(with_resolved_keys(|| watch.may_resume(id, later)), None);
+        drop(focus);
+        // The focus worker has sent its report, still queued on the main thread.
+        assert_eq!(with_resolved_keys(|| watch.may_resume(id, later)), None);
+        watch.native_key(at);
+        drop(next);
+        assert_eq!(
+            with_resolved_keys(|| watch.may_resume(id, later)),
+            Some(Err(Refused::NoSignal))
+        );
+    }
 }

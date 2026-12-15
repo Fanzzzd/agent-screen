@@ -46,6 +46,7 @@ mod watch;
 pub(crate) use debug::{debug, debug_resize, preview_cursor};
 pub(crate) use effects::end;
 pub(crate) use heard::user_activated;
+pub(crate) use heard::{PendingKey, with_resolved_keys};
 pub(crate) use os::MOVE_TAG;
 #[cfg(test)]
 pub(crate) use os::OWN_TAG as PRESS_TAG;
@@ -64,10 +65,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
-
-/// How long after a leave the cursor guard leaves the pointer alone: it
-/// may read the cursor on the display just before the leave's warp lands.
-const LEAVE_SETTLES: Duration = Duration::from_millis(500);
 
 /// How long after the user's press through Passthrough the app it
 /// reached counts as the one they brought forward (`user_activated`).
@@ -211,7 +208,7 @@ static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| Mutex::new(Shared::new
 struct GuardView {
     on: Option<DisplayId>,
     /// When and where the last leave put the pointer back.
-    last_leave: Option<(Instant, Point)>,
+    last_leave: Option<(Instant, DisplayId, Point)>,
 }
 
 static GUARD: Mutex<GuardView> = Mutex::new(GuardView {
@@ -226,6 +223,9 @@ static VIEWER_MENU: AtomicBool = AtomicBool::new(false);
 /// The Viewer's Give menu opened or closed.
 pub(crate) fn set_viewer_menu(open: bool) {
     VIEWER_MENU.store(open, Ordering::SeqCst);
+    if open && enabled() {
+        locked(|s, os| end_locked(os, s, Leave::NotOperable));
+    }
 }
 
 /// Wakes the watch when Passthrough comes on.
@@ -440,18 +440,29 @@ impl Guard {
 
 /// The cursor guard asks before it pulls the cursor off an Agent Display.
 /// Never waits on the tap.
-pub(crate) fn guard(at: (f64, f64)) -> Option<Guard> {
+pub(crate) fn guard(at: (f64, f64), sampled: Instant) -> Option<Guard> {
     if !enabled() {
         return None;
     }
     let view = *GUARD.lock();
+    guard_sample(view, at, sampled, super::cg::display_bounds)
+}
+
+fn guard_sample(
+    view: GuardView,
+    at: (f64, f64),
+    sampled: Instant,
+    bounds: fn(DisplayId) -> Rect,
+) -> Option<Guard> {
     if let Some(display) = view.on
-        && super::cg::display_bounds(display).contains(at)
+        && bounds(display).contains(at)
     {
         return Some(Guard::Hold);
     }
     match view.last_leave {
-        Some((when, back)) if when.elapsed() < LEAVE_SETTLES => Some(Guard::Left((back.x, back.y))),
+        Some((when, display, back)) if sampled < when && bounds(display).contains(at) => {
+            Some(Guard::Left((back.x, back.y)))
+        }
         _ => None,
     }
 }

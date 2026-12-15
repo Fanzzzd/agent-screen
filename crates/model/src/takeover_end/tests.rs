@@ -56,6 +56,31 @@ fn waiter(d: &mut Displays<()>) -> futures_channel::oneshot::Receiver<crate::req
 }
 
 #[test]
+fn native_typing_after_a_switch_withdraws_the_signal_but_delayed_reports_do_not() {
+    let mut d = displays();
+    d.begin_takeover(7);
+    let t = crate::test_instant();
+    d.note_viewer_left(7, t + secs(1), Departure::Switched);
+    let old = d.done_signal(7, t + secs(1)).expect("switch");
+    d.note_native_key(7, t);
+    d.note_takeover_press(7, t + secs(2), true);
+    assert_eq!(d.done_signal(7, t + secs(2)), Some(old));
+    d.note_native_key(7, t + secs(3));
+    assert_eq!(d.done_signal(7, t + secs(9)), None);
+    assert!(matches!(
+        d.agent_resume(7, old.id, t + secs(9)),
+        Err(Refused::NoSignal)
+    ));
+    let quiet = t + secs(3) + IDLE_DONE;
+    let new = d.done_signal(7, quiet).expect("fresh quiet");
+    assert_ne!(old.id, new.id);
+    assert!(matches!(
+        d.agent_resume(7, old.id, quiet),
+        Err(Refused::Stale)
+    ));
+}
+
+#[test]
 fn no_signal_until_the_viewer_leaves_or_the_user_goes_quiet() {
     let t = crate::test_instant();
     let mut w = Watch::default();

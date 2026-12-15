@@ -148,10 +148,10 @@ unsafe extern "C-unwind" fn seen(
         // published a move yet. Never send a stale hidden cursor point.
         let frame = picture
             .filter(|_| is_entry_input(kind))
-            .map(|p| (p, crate::mac::cg::window_bounds(p.window)));
+            .map(|p| (p, obstruction(p.window, drawn)));
         locked(|s, os| {
-            if let Some((old, bounds)) = frame {
-                super::publish::refresh_bounds(os, s, old, bounds, false);
+            if let Some((old, hit)) = frame {
+                check_target(os, s, old, &hit);
             }
             if !s.state.is_on() {
                 os.set_location(cg, drawn);
@@ -170,6 +170,25 @@ unsafe extern "C-unwind" fn seen(
     match off_event(kind, cg, tapped) {
         Some(true) => std::ptr::null_mut(),
         Some(false) | None => event.as_ptr(),
+    }
+}
+
+pub(super) fn check_target(
+    os: &mut impl Os,
+    s: &mut Shared,
+    old: super::Picture,
+    hit: &Result<Rect, String>,
+) {
+    if super::VIEWER_MENU.load(std::sync::atomic::Ordering::SeqCst)
+        || s.picture
+            .is_none_or(|p| p.window != old.window || p.display != old.display)
+    {
+        end_locked(os, s, Leave::NotOperable);
+        return;
+    }
+    match hit {
+        Ok(frame) => super::publish::refresh_bounds(os, s, old, Some(*frame), false),
+        Err(_) => end_locked(os, s, Leave::NotOperable),
     }
 }
 
@@ -212,10 +231,10 @@ fn refresh_frame(entry: bool) {
 /// it. Agent Screen's own windows at the Red Glow's level and above let
 /// clicks through; its own panels at the pop-up menu level (Peek, the
 /// cards) are no menu, and keep the press only where they cover it.
-fn obstruction(window: u32, at: Point) -> Option<String> {
+fn obstruction(window: u32, at: Point) -> Result<Rect, String> {
     let me = crate::num::own_pid();
-    let Some((_, above)) = crate::mac::cg::over(window) else {
-        return Some("the Viewer's window is not on screen".into());
+    let Some((frame, above)) = crate::mac::cg::over(window) else {
+        return Err("the Viewer's window is not on screen".into());
     };
     for w in above {
         if w.pid == me && w.layer >= crate::mac::native::BORDER_LEVEL as i64 {
@@ -234,13 +253,13 @@ fn obstruction(window: u32, at: Point) -> Option<String> {
             } else {
                 "a window covers it:"
             };
-            return Some(format!(
+            return Err(format!(
                 "{what} {} (pid {}, window {}, layer {}, {:?})",
                 w.owner, w.pid, w.id, w.layer, w.bounds
             ));
         }
     }
-    None
+    Ok(frame)
 }
 
 fn input_name(input: Option<Input>) -> &'static str {
@@ -318,7 +337,7 @@ fn off_event(kind: CGEventType, cg: &CGEvent, tapped: Instant) -> Option<bool> {
     let at = CGEvent::location(Some(cg));
     let at = Point::new(at.x, at.y);
     let window = candidate(&mut shared(), input, at)?;
-    if let Some(why) = obstruction(window, at) {
+    if let Err(why) = obstruction(window, at) {
         declined(&mut shared(), input, at, &why);
         return None;
     }
@@ -361,6 +380,11 @@ pub(super) fn try_enter(
     }
     let g = s.geometry()?;
     let holder = s.holder();
+    if super::VIEWER_MENU.load(std::sync::atomic::Ordering::SeqCst)
+        || (e.input == Some(Input::Scroll) && !scroll_moves(cg))
+    {
+        return None;
+    }
     let seen = Seen {
         held: e.held,
         grant: os.loan(),
@@ -401,6 +425,24 @@ pub(super) fn try_enter(
         heard(os, s, activity, tapped);
     }
     Some(e.input.is_some())
+}
+
+pub(super) fn scroll_moves(cg: &CGEvent) -> bool {
+    use CGEventField as F;
+    // The CG phase corresponding to NSEventPhase::MayBegin (viewer_input).
+    const MAY_BEGIN: i64 = 128;
+    let phase = CGEvent::integer_value_field(Some(cg), F::ScrollWheelEventScrollPhase);
+    phase & MAY_BEGIN == 0
+        && [
+            F::ScrollWheelEventPointDeltaAxis1,
+            F::ScrollWheelEventPointDeltaAxis2,
+            F::ScrollWheelEventDeltaAxis1,
+            F::ScrollWheelEventDeltaAxis2,
+            F::ScrollWheelEventFixedPtDeltaAxis1,
+            F::ScrollWheelEventFixedPtDeltaAxis2,
+        ]
+        .iter()
+        .any(|&field| CGEvent::double_value_field(Some(cg), field) != 0.0)
 }
 
 fn note_enter(

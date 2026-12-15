@@ -122,6 +122,11 @@ pub(crate) enum Native {
         display: u32,
         held: bool,
     },
+    PassthroughKey {
+        display: u32,
+        at: std::time::Instant,
+        pending: std::sync::Arc<super::passthrough::PendingKey>,
+    },
     /// A left click on the menu bar strip of the display image, `x` in
     /// Viewer window points from its left edge.
     MenuBarClick {

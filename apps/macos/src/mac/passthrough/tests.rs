@@ -1,5 +1,7 @@
 //! The effects' interpreter against a fake macOS that refuses on cue.
 
+mod routing;
+
 use super::effects::{end_locked, recover};
 use super::heard::{heard, is_activated, key};
 use super::os::Os;
@@ -514,26 +516,11 @@ fn keys_reach_the_watch_of_the_display_the_user_typed_into() {
         display: D,
         pid: 42,
     });
-    os.reports.extend(key(&mut s, Some(42), None, t));
-    assert_eq!(os.reports, vec![(D, false)]);
-    // Another app in front takes the keys: nothing to hear.
-    os.reports
-        .extend(key(&mut s, Some(43), None, t + Duration::from_millis(200)));
-    assert_eq!(os.reports.len(), 1);
-    // Hover gives no keyboard focus. Only the focused app's keys count.
+    assert_eq!(key(&s, Some(42), None), Some(D));
+    assert_eq!(key(&s, Some(43), None), None);
     hover_in(&mut os, &mut s, Point::new(300.0, 400.0)).expect("entered");
-    os.reports.clear();
-    assert_eq!(
-        key(&mut s, None, None, t + Duration::from_millis(300)),
-        None
-    );
-    os.reports
-        .extend(key(&mut s, Some(42), None, t + Duration::from_millis(400)));
-    os.reports
-        .extend(key(&mut s, Some(42), None, t + Duration::from_millis(420)));
-    os.reports
-        .extend(key(&mut s, Some(42), None, t + Duration::from_millis(520)));
-    assert_eq!(os.reports, vec![(D, false), (D, false)]);
+    assert_eq!(key(&s, None, None), None);
+    assert_eq!(key(&s, Some(42), None), Some(D));
     assert!(matches!(s.state, State::On { .. }));
 }
 
@@ -577,8 +564,10 @@ fn typing_into_a_while_hovering_review_b_withdraws_the_idle_signal_on_a() {
     });
     let mut a = Watch::default();
     a.press(t, false);
-    let quiet = t + IDLE_DONE;
-    assert!(a.current(quiet).is_some());
+    let left = t + IDLE_DONE;
+    a.viewer_left(left, agent_screen_model::takeover_end::Departure::Switched);
+    let signal = a.current(left).expect("departure");
+    let quiet = left + Duration::from_secs(1);
     let other = D + 1;
     s.bounds = |id| {
         if id == D {
@@ -594,21 +583,20 @@ fn typing_into_a_while_hovering_review_b_withdraws_the_idle_signal_on_a() {
     for i in 0..25 {
         let now = quiet + Duration::from_secs(i);
         heard(&mut os, &mut s, Activity::Motion, now);
-        let (display, held) =
-            key(&mut s, Some(42), Some((3300.0, 400.0)), now).expect("A hears its key");
-        assert_eq!((display, held), (D, false));
-        a.press(now, held);
+        assert_eq!(key(&s, Some(42), Some((3300.0, 400.0))), Some(D));
+        a.native_key(now);
+        assert!(
+            a.may_resume(signal.id, now + Duration::from_secs(6))
+                .is_err()
+        );
         assert!(a.current(now).is_none());
     }
     assert!(os.reports.iter().all(|(d, _)| *d == other));
     // The same process can have a different window on the user's screen.
-    assert_eq!(key(&mut s, Some(42), Some((200.0, 100.0)), quiet), None);
+    assert_eq!(key(&s, Some(42), Some((200.0, 100.0))), None);
     // The focused window also wins when the last click was on B.
     s.activated.as_mut().expect("last click").display = other;
-    assert_eq!(
-        key(&mut s, Some(42), Some((3300.0, 400.0)), quiet),
-        Some((D, false))
-    );
+    assert_eq!(key(&s, Some(42), Some((3300.0, 400.0))), Some(D));
 }
 
 #[test]
@@ -705,7 +693,10 @@ fn a_failed_copy_leaves_press_and_scroll_for_the_synthetic_viewer() {
             ..Fake::default()
         };
         let at = Point::new(300.0, 400.0);
-        let event = mouse(CGEventType::LeftMouseDown, (at.x, at.y));
+        let event = match input {
+            Input::Press => mouse(CGEventType::LeftMouseDown, (at.x, at.y)),
+            Input::Scroll => routing::scroll(2, 3),
+        };
         assert_eq!(
             try_enter(
                 &mut os,
@@ -719,6 +710,10 @@ fn a_failed_copy_leaves_press_and_scroll_for_the_synthetic_viewer() {
         );
         assert!(!s.state.is_on() && !s.needs_recovery());
         assert_eq!(s.stats.enters, 0);
+        assert_eq!(
+            s.stats.last_decline.as_ref().expect("decline")["why"],
+            "could not copy the entering event"
+        );
         assert!(os.log.is_empty() && os.main_queue.is_empty() && os.reports.is_empty());
         assert!(os.delivered_stopped.is_empty());
     }

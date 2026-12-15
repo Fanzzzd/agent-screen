@@ -191,7 +191,7 @@ pub struct Watch {
     held: bool,
     /// The Viewer stopped showing the display and hasn't come back: no
     /// press can be held there, whatever a report still on its way says.
-    away: bool,
+    away_since: Option<Instant>,
     /// The user took the Viewer off the display since that input.
     left: Option<Signal>,
     /// Bumped by every change that withdraws or makes a signal: the id of
@@ -221,9 +221,22 @@ impl Watch {
         // Input that drains after the Viewer left was on its way before:
         // it counts for the touch guard, but withdraws neither the
         // departure's signal nor a Keep.
-        if self.away {
+        if self.away_since.is_some() {
             return;
         }
+        self.fresh_input(at);
+    }
+
+    /// A focused app can still receive native keys after the Viewer left.
+    /// Use the HID time, since focus resolution can outlast the switch.
+    pub fn native_key(&mut self, at: Instant) {
+        self.last_input = Some(self.last_input.map_or(at, |t| t.max(at)));
+        if self.away_since.is_none_or(|left| at > left) {
+            self.fresh_input(at);
+        }
+    }
+
+    fn fresh_input(&mut self, at: Instant) {
         self.quiet_since = Some(self.quiet_since.map_or(at, |t| t.max(at)));
         self.left = None;
         self.kept = false;
@@ -247,7 +260,7 @@ impl Watch {
     /// holds nothing, as its release could never come.
     pub fn press(&mut self, at: Instant, held: bool) {
         self.input(at);
-        self.held = held && !self.away;
+        self.held = held && self.away_since.is_none();
     }
 
     /// The Viewer stopped showing the display at `at`. No press reaches
@@ -259,7 +272,7 @@ impl Watch {
         if self.held {
             self.press(at, false);
         }
-        self.away = true;
+        self.away_since = Some(at);
         let Some(signal) = how.signal() else {
             return false;
         };
@@ -273,7 +286,7 @@ impl Watch {
     /// The Viewer shows the display again at `at`: the user is back to
     /// watch. Any signal is withdrawn, and the quiet starts over.
     pub fn viewer_back(&mut self, at: Instant) {
-        self.away = false;
+        self.away_since = None;
         self.left = None;
         if let Some(t) = self.quiet_since {
             self.quiet_since = Some(t.max(at));
@@ -400,6 +413,12 @@ impl<H> Displays<H> {
     pub fn note_takeover_input(&mut self, id: DisplayId, at: Instant) {
         if let Some(w) = self.watched(id) {
             w.input(at);
+        }
+    }
+
+    pub fn note_native_key(&mut self, id: DisplayId, at: Instant) {
+        if let Some(w) = self.watched(id) {
+            w.native_key(at);
         }
     }
 

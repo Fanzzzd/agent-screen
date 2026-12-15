@@ -331,6 +331,7 @@ unsafe extern "C-unwind" fn cursor_event_seen(
     {
         return event.as_ptr();
     }
+    let sampled = Instant::now();
     let loc = CGEvent::location(Some(cg_event));
     let at = (loc.x, loc.y);
     let mut wake_worker = false;
@@ -341,7 +342,7 @@ unsafe extern "C-unwind" fn cursor_event_seen(
         if !state.tap_ready(cg::display_change_state()) {
             return;
         }
-        if let Some(held) = super::passthrough::guard(at) {
+        if let Some(held) = super::passthrough::guard(at, sampled) {
             state.last_good = held.last_good(state.last_good);
             return;
         }
@@ -477,10 +478,11 @@ fn check_and_pull_back(
     {
         return None;
     }
+    let sampled = Instant::now();
     let event = CGEvent::new(None)?;
     let loc = CGEvent::location(Some(&event));
     let at = (loc.x, loc.y);
-    if let Some(held) = super::passthrough::guard(at) {
+    if let Some(held) = super::passthrough::guard(at, sampled) {
         return held.last_good(last_good);
     }
     match layout.decide(at, last_good) {
@@ -491,6 +493,7 @@ fn check_and_pull_back(
             // moved back onto a visible screen during `read_layout` is observed
             // on the visible screen and never warped.
             let live_layout = read_layout(owned_virtual);
+            let live_sample = Instant::now();
             let live_event = CGEvent::new(None)?;
             let live_loc = CGEvent::location(Some(&live_event));
             let live_at = (live_loc.x, live_loc.y);
@@ -498,7 +501,7 @@ fn check_and_pull_back(
             if !geometry_unchanged(layout, &live_layout, layout_generation, current) {
                 return None;
             }
-            if let Some(held) = super::passthrough::guard(live_at) {
+            if let Some(held) = super::passthrough::guard(live_at, live_sample) {
                 return held.last_good(last_good);
             }
             match live_layout.decide(live_at, last_good) {

@@ -84,6 +84,17 @@ impl Shell {
                 self.core
                     .update(cx, |core, _| core.viewer_input(display, held));
             }
+            Native::PassthroughKey {
+                display,
+                at,
+                pending,
+            } => {
+                self.core.update(cx, |core, _| {
+                    core.displays.note_native_key(display, at);
+                    crate::transit::viewer_input(core, display);
+                });
+                drop(pending);
+            }
             Native::LauncherTyped => self.launcher_typed(cx),
             Native::Activated { pid, previous, at } => self.activated(pid, previous, at, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),

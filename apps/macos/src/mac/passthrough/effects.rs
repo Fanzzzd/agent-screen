@@ -242,7 +242,7 @@ pub(super) fn note_leave(
         "ms": crate::mac::activity::now_ms(),
     });
     tracing::info!("passthrough: off ({why:?}) at {warp:?}");
-    GUARD.lock().last_leave = Some((Instant::now(), warp.unwrap_or(drawn)));
+    GUARD.lock().last_leave = display.map(|id| (Instant::now(), id, warp.unwrap_or(drawn)));
     s.stats.leaves.push(leave);
     if s.stats.leaves.len() > 32 {
         s.stats.leaves.remove(0);

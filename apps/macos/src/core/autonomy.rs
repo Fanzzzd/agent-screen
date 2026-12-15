@@ -157,9 +157,13 @@ impl Core {
         cx: &mut Context<Self>,
     ) -> Result<agent_screen_model::takeover_end::Signal, agent_screen_model::takeover_end::Refused>
     {
-        let (signal, effects) =
+        let (signal, effects) = crate::mac::passthrough::with_resolved_keys(|| {
             self.displays
-                .agent_resume(id, signal, std::time::Instant::now())?;
+                .agent_resume(id, signal, std::time::Instant::now())
+        })
+        .ok_or(agent_screen_model::takeover_end::Refused::RecentInput(
+            std::time::Duration::ZERO,
+        ))??;
         tracing::info!(
             "display {id}: the agent ended the Takeover after a Done Signal ({}): {reason:?}",
             signal.tag()
