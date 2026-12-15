@@ -60,7 +60,6 @@ pub mod model;
 pub mod new_window;
 pub mod numbers;
 pub mod open_menu;
-pub mod passthrough;
 pub mod physical_display;
 pub mod placement;
 pub mod popup_hold;

@@ -19,7 +19,7 @@ pub enum GuardRole {
     /// instance's). The pointer must not stay here.
     Guarded,
     /// Display the guard neither blocks nor treats as a user screen (`AeroSpace`'s
-    /// closet, or a display temporarily allowed for Viewer Passthrough).
+    /// closet, or a display temporarily allowed for Release Pointer).
     Ignored,
 }
 

@@ -26,7 +26,7 @@ One state machine owns a Takeover's signals: `agent_screen_model::takeover_end::
 - the user collapsing the Viewer, or switching it to another display, after their last input on this display;
 - the user giving the display input, then none for 20 s (`IDLE_DONE`), with no button held.
 
-Every event the Viewer forwards counts as input: a press, each step of a drag, a release, a scroll, a key, and pointer motion over the picture. All of it reaches the watch through one function, `viewer_input::report_input`, so Viewer Passthrough can later replace it with the system's idle time in one place. A Takeover the user started with Take Over and never touched is never idle. Reopening the Viewer on the display, or any input on it, withdraws every signal and starts the 20 s over. Each signal has an id, new with every change.
+Every event the Viewer forwards counts as input: a press, each step of a drag, a release, a scroll, a key, and pointer motion over the picture. All of it reaches the watch through one function, `viewer_input::report_input`. A Takeover the user started with Take Over and never touched is never idle. Reopening the Viewer on the display, or any input on it, withdraws every signal and starts the 20 s over. Each signal has an id, new with every change.
 
 The Viewer leaving a display ends a press held there, whoever moved it, because no release can reach the display any more. That end counts as the user's input at that moment. Until the Viewer is back, a press reported for that display holds nothing.
 
