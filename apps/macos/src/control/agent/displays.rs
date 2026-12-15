@@ -27,20 +27,21 @@ pub(super) async fn create_display(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let session_key = p
-        .string("sessionKey")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ControlError::invalid("sessionKey is required"))?;
+    let params = super::wire::create_display_params(p)?;
     if core.read_with(cx, |c, _| c.closed.contains(&connection)) {
         return Err(ControlError::failed("the connection closed"));
     }
+    let super::wire::CreateDisplayParams {
+        session_key,
+        asked,
+        new,
+        orphans,
+        title,
+        client,
+    } = params;
     core.update(cx, |c, _| {
         c.sessions.insert(connection, session_key.clone());
     });
-    let asked = (p.number("width"), p.number("height"));
-    // Another display for the session, beside the ones it has (ADR 0016).
-    let new = p.flag("new");
-    let orphans = orphans_param(p);
     if !new && let Some(existing) = reuse(core, connection, &session_key, &orphans, asked, cx) {
         return Ok(existing);
     }
@@ -60,10 +61,9 @@ pub(super) async fn create_display(
     let clamped = asked.0.is_some_and(|a| (a.round() - width).abs() >= 0.5)
         || asked.1.is_some_and(|a| (a.round() - height).abs() >= 0.5);
     // The model numbers a second display's title as it joins.
-    let title = p.string("title").unwrap_or_else(|| "Untitled".into());
     let owner = Owner {
         session_key,
-        client: p.string("client").unwrap_or_else(|| "Agent".into()),
+        client,
         title,
         connection,
     };
@@ -242,47 +242,6 @@ async fn evacuate_unowned_windows(core: &Entity<Core>, id: DisplayId, cx: &mut A
     .await;
 }
 
-/// createDisplay's `adoptGroups`: the apps the session started on displays
-/// that ended when the app quit, by the display they were on. An MCP
-/// server built before ADR 0016 sends only `adopt`, bare pids, which go to
-/// the display this call makes or reuses.
-fn orphans_param(p: &Args) -> Vec<Orphans> {
-    let pids = |v: &Value| -> Vec<i32> {
-        v.as_array()
-            .map(|pids| {
-                pids.iter()
-                    .filter_map(Value::as_i64)
-                    .filter_map(|pid| i32::try_from(pid).ok().filter(|p| *p > 0))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    // `adoptGroups` names the display each group was on; `adopt` is the
-    // same pids flat, for an app older than ADR 0016 (ADR 0005).
-    if let Some(groups) = p.0.get("adoptGroups").and_then(Value::as_array) {
-        return groups
-            .iter()
-            .filter_map(Value::as_object)
-            .map(|group| Orphans {
-                display: group
-                    .get("display")
-                    .and_then(Value::as_u64)
-                    .and_then(|d| DisplayId::try_from(d).ok())
-                    .unwrap_or_default(),
-                pids: group.get("pids").map(pids).unwrap_or_default(),
-            })
-            .collect();
-    }
-    let bare = p.0.get("adopt").map(pids).unwrap_or_default();
-    if bare.is_empty() {
-        return Vec::new();
-    }
-    vec![Orphans {
-        display: 0,
-        pids: bare,
-    }]
-}
-
 /// Give the session's orphaned apps to its displays (`session::adoption`):
 /// each to the display it was on when that one was made again, otherwise
 /// to `id`. A pid a display already holds, or one no longer running, stays
@@ -315,23 +274,7 @@ fn adopt_orphans(c: &mut Core, key: &str, id: DisplayId, orphans: &[Orphans]) {
 /// display that adopted each window's app (ADR 0030), and any return of
 /// another session's that waited for this session to be back.
 fn restore_turns(core: &Entity<Core>, id: DisplayId, p: &Args, cx: &mut AsyncApp) {
-    let turns: Vec<window_turn::Saved> =
-        p.0.get("turns")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|t| {
-                Some(window_turn::Saved {
-                    holder: id,
-                    window: u32::try_from(t["window"].as_u64()?).ok()?,
-                    pid: i32::try_from(t["pid"].as_i64()?).ok()?,
-                    app: t["app"].as_str().unwrap_or_default().to_string(),
-                    turn: t["turn"].as_str().and_then(window_turn::Turn::parse)?,
-                    from: t["from"].as_str().map(str::to_string),
-                    purpose: t["purpose"].as_str().map(str::to_string),
-                })
-            })
-            .collect();
+    let turns: Vec<window_turn::Saved> = super::wire::saved_turns_params(id, p);
     let (restored, resolved) = core.update(cx, |c, cx| {
         let now = c.elapsed_ms();
         let key = c

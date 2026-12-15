@@ -37,20 +37,8 @@ pub(in crate::control::agent) async fn place_window_action(
 ) -> Reply {
     let id = input_display(core, p, cx).await?;
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
-    let wanted = p.int("windowId");
-    let app = p.string("app").filter(|a| !a.is_empty());
-    if wanted.is_none() && app.is_none() {
-        return Err(ControlError::invalid("window_id or app is required"));
-    }
-    let asked = FrameRequest {
-        x: p.number("x"),
-        y: p.number("y"),
-        width: p.number("width"),
-        height: p.number("height"),
-    };
-    if asked.width.is_some_and(|w| w <= 0.0) || asked.height.is_some_and(|h| h <= 0.0) {
-        return Err(ControlError::invalid("width and height must be above 0"));
-    }
+    let super::super::wire::PlaceTargetParams { wanted, app, asked } =
+        super::super::wire::place_target_params(p)?;
     let mut place = Place {
         core,
         id,
@@ -69,17 +57,15 @@ pub(in crate::control::agent) async fn place_window_action(
     if let Some(done) = place.move_from_own_displays(cx).await? {
         return Ok(done);
     }
+    let super::super::wire::PlaceConsentParams {
+        words,
+        timeout,
+        intent,
+    } = super::super::wire::place_consent_params(p)?;
     let consent = Consent {
-        words: p
-            .string("userInstruction")
-            .map(|w| access::user_instruction(&w))
-            .transpose()
-            .map_err(ControlError::invalid)?,
-        timeout: p.number("timeoutSeconds"),
-        intent: window_turn::Intent {
-            purpose: crate::control::turn::purpose_arg(p.0)?,
-            expect_secs: crate::control::turn::expect_seconds_arg(p.0)?,
-        },
+        words,
+        timeout,
+        intent,
     };
     // A window of an app the agent started is its own to place.
     let mut ids = AppIds::default();

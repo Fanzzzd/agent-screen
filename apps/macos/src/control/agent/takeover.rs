@@ -22,7 +22,7 @@ pub(super) async fn report_context(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let key = p.string("sessionKey").unwrap_or_default();
+    let key = super::wire::report_context_session_key(p);
     let (ids, labels) = core.read_with(cx, |c, _| {
         let ids = c.displays.of_session(&key);
         let labels: Vec<String> = ids
@@ -74,33 +74,8 @@ pub(super) async fn report_context(
 /// Queue a redacted bug report for the menu bar (ADR 0024). A relay may
 /// submit immediately when the user has already agreed on the card.
 pub(super) async fn file_report(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
-    use agent_screen_model::report::{self as model, Filed, Via};
-    let prefix = format!(
-        "https://github.com/{}/issues/new?template={}&",
-        model::REPO,
-        model::TEMPLATE
-    );
-    let filing = model::Filing {
-        agent: p.string("agent").unwrap_or_else(|| "An agent".into()),
-        title: p
-            .string("title")
-            .ok_or_else(|| ControlError::invalid("title is required"))?,
-        fingerprint: p.string("fingerprint").unwrap_or_default(),
-        url: p
-            .string("url")
-            .filter(|u| u.starts_with(&prefix) && u.len() <= model::MAX_URL)
-            .ok_or_else(|| ControlError::invalid(format!("url must start with {prefix}")))?,
-        body: p
-            .string("body")
-            .unwrap_or_default()
-            .chars()
-            .take(20_000)
-            .collect(),
-    };
-    let via = match p.string("via").as_deref() {
-        Some("relay") => Via::Relay,
-        _ => Via::Form,
-    };
+    use agent_screen_model::report::Filed;
+    let (filing, via) = super::wire::file_report_params(p)?;
     let filed = crate::control::ui_bridge::file_report(filing, via, cx)?;
     Ok(match filed {
         Filed::Off => json!({ "status": "off" }),
@@ -152,9 +127,7 @@ pub(super) async fn reset_permissions(
 pub(super) fn agent_ready(p: &Args<'_>, cx: &mut AsyncApp) -> Value {
     // Stored and logged in English; `shell::shown_client` says it
     // in the UI's language.
-    let client = p
-        .string("client")
-        .unwrap_or_else(|| crate::control::ui_bridge::UNNAMED_CLIENT.into());
+    let client = super::wire::agent_ready_client(p);
     crate::control::ui_bridge::agent_ready(client, cx);
     json!({})
 }
@@ -165,26 +138,11 @@ pub(super) async fn request_help(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
-    let reason = p
-        .string("reason")
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| ControlError::invalid("reason is required"))?;
-    let steps = match p.0.get("steps") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(String::from)
-                    .ok_or_else(|| ControlError::invalid("steps are strings"))
-            })
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err(ControlError::invalid("steps is a list of strings")),
-    };
-    let steps = agent_screen_model::model::help_steps(steps).map_err(ControlError::invalid)?;
-    // The asker's MCP server understands answers other than a
-    // Takeover (ADR 0015). One built earlier doesn't say so.
-    let answers = p.flag("answers");
+    let super::wire::RequestHelpParams {
+        reason,
+        steps,
+        answers,
+    } = super::wire::request_help_params(p)?;
     let asked = core.update(cx, |c, cx| {
         let asked = c.displays.request_help(id, reason, steps, answers);
         cx.notify();
@@ -221,10 +179,7 @@ pub(super) fn answer_help(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
-    let words = p
-        .string("userInstruction")
-        .filter(|w| !w.trim().is_empty())
-        .ok_or_else(|| ControlError::invalid("userInstruction is required"))?;
+    let words = super::wire::answer_help_params(p)?;
     core.update(cx, |c, cx| {
         c.answer(id, Kind::Help, None, Answer::Continue, cx)
             .map_err(|why| ControlError::failed(why.message()))?;
@@ -246,36 +201,31 @@ pub(super) fn request_control(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    if let Some(words) = p.string("userInstruction") {
-        let id = display(core, p, true, cx)?;
-        return chat_control(core, id, &words, p.string("control").as_deref(), cx);
-    }
-    let id = display(core, p, false, cx)?;
-    // The agent saw its step done after a Done Signal and ends the
-    // Takeover itself (ADR 0027). Refused, it says why and asks
-    // the user nothing.
-    if let Some(why) = p.string("resume").filter(|r| !r.trim().is_empty()) {
-        let signal = p
-            .int("signalId")
-            .and_then(|n| u64::try_from(n).ok())
-            .ok_or_else(|| ControlError::invalid("signalId is required with resume"))?;
-        return Ok(resume_control(core, id, signal, why, cx));
-    }
-    let reason = p
-        .string("reason")
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| ControlError::invalid("reason is required"))?;
-    let asked = core.update(cx, |c, cx| {
-        let asked = c.displays.request_control(id, reason);
-        if asked == ControlAsk::Asked {
-            cx.notify();
+    let id = display(core, p, super::wire::request_control_is_chat(p), cx)?;
+    match super::wire::request_control_params(p)? {
+        super::wire::RequestControlParams::Chat { words, control } => {
+            chat_control(core, id, &words, control.as_deref(), cx)
         }
-        asked
-    });
-    Ok(json!({
-        "requested": asked != ControlAsk::NotNeeded,
-        "alreadyAsked": asked == ControlAsk::AlreadyAsked,
-    }))
+        // The agent saw its step done after a Done Signal and ends the
+        // Takeover itself (ADR 0027). Refused, it says why and asks
+        // the user nothing.
+        super::wire::RequestControlParams::Resume { signal, reason } => {
+            Ok(resume_control(core, id, signal, reason, cx))
+        }
+        super::wire::RequestControlParams::Ask { reason } => {
+            let asked = core.update(cx, |c, cx| {
+                let asked = c.displays.request_control(id, reason);
+                if asked == ControlAsk::Asked {
+                    cx.notify();
+                }
+                asked
+            });
+            Ok(json!({
+                "requested": asked != ControlAsk::NotNeeded,
+                "alreadyAsked": asked == ControlAsk::AlreadyAsked,
+            }))
+        }
+    }
 }
 
 pub(super) fn withdraw_control_request(
@@ -300,14 +250,14 @@ pub(super) async fn wait_for_control(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, false, cx)?;
+    let super::wire::WaitForControlParams {
+        timeout_seconds,
+        done_signals,
+    } = super::wire::wait_for_control_params(p);
     // The MCP server tells the agent when the user may be done
     // with a Takeover (ADR 0027). One built earlier doesn't know
     // that answer, and hears only the hand-back.
-    let hearing = Hearing::new(
-        std::time::Instant::now(),
-        p.number("timeoutSeconds"),
-        p.flag("doneSignals"),
-    );
+    let hearing = Hearing::new(std::time::Instant::now(), timeout_seconds, done_signals);
     let wait = core.update(cx, |c, _| c.displays.wait_for_control(id));
     // What still waits for the user, when the wait ends unanswered.
     let unanswered = |cx: &mut AsyncApp| {

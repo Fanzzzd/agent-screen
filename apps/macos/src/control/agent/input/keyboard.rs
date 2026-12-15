@@ -30,15 +30,17 @@ pub(in crate::control::agent) async fn type_action(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
-    let text = p
-        .string("text")
-        .ok_or_else(|| ControlError::invalid("text is required"))?;
+    let super::super::wire::TypeParams {
+        text,
+        via_input_method,
+        input_source,
+    } = super::super::wire::type_params(p)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
         agent_screen_model::direct_input::reject_ime_flags(
-            p.flag("viaInputMethod"),
-            p.string("inputSource").as_deref(),
+            via_input_method,
+            input_source.as_deref(),
         )
         .map_err(ControlError::invalid)?;
         let target_pid = direct_keyboard_target_pid(cx).await?;
@@ -59,14 +61,14 @@ pub(in crate::control::agent) async fn type_action(
             .await,
         ));
     }
-    if p.flag("viaInputMethod") {
+    if via_input_method {
         let keys = crate::keychord::keys_for_text(&text).map_err(|c| {
             ControlError::invalid(format!(
                 "{c:?} has no key on a US keyboard. Through the input method, type the keys it composes from, such as pinyin letters."
             ))
         })?;
         return Ok(Arm::Early(
-            through_input_method(core, id, keys, p.string("inputSource"), cx).await,
+            through_input_method(core, id, keys, input_source, cx).await,
         ));
     }
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
@@ -138,22 +140,24 @@ pub(in crate::control::agent) async fn key_action(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
-    let keys = p
-        .string("keys")
-        .ok_or_else(|| ControlError::invalid("keys is required"))?;
-    let chords =
-        KeyChord::parse_sequence(&keys).map_err(|e| ControlError::invalid(e.to_string()))?;
+    let params = super::super::wire::key_params(p)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        return queue_user_keys(core, connection, &binding, p, chords, keys, cx).await;
+        return queue_user_keys(core, connection, &binding, p, params, cx).await;
     }
-    if p.flag("viaInputMethod") {
+    let super::super::wire::KeyParams {
+        keys,
+        chords,
+        via_input_method,
+        input_source,
+        repeat,
+    } = params;
+    if via_input_method {
         return Ok(Arm::Early(
-            through_input_method(core, id, chords, p.string("inputSource"), cx).await,
+            through_input_method(core, id, chords, input_source, cx).await,
         ));
     }
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
-    let repeat = p.int("repeat").unwrap_or(1);
     let bounds = cg::display_bounds(id);
     let names: Vec<&str> = keys.split_whitespace().collect();
     let run = KeyRun {
@@ -195,18 +199,21 @@ async fn queue_user_keys(
     connection: u64,
     binding: &DisplayBinding,
     p: &Args<'_>,
-    chords: Vec<KeyChord>,
-    keys: String,
+    params: super::super::wire::KeyParams,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
+    let super::super::wire::KeyParams {
+        keys,
+        chords,
+        via_input_method,
+        input_source,
+        repeat,
+    } = params;
     let id = binding.id;
     live_user_display_guard(core, binding, cx)?;
-    agent_screen_model::direct_input::reject_ime_flags(
-        p.flag("viaInputMethod"),
-        p.string("inputSource").as_deref(),
-    )
-    .map_err(ControlError::invalid)?;
-    let repeat = cast::count(p.int("repeat").unwrap_or(1).clamp(1, 50));
+    agent_screen_model::direct_input::reject_ime_flags(via_input_method, input_source.as_deref())
+        .map_err(ControlError::invalid)?;
+    let repeat = cast::count(repeat.clamp(1, 50));
     let mut expanded = Vec::with_capacity(chords.len() * repeat);
     for chord in &chords {
         for _ in 0..repeat {
@@ -521,14 +528,14 @@ pub(in crate::control::agent) async fn hold_key(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
-    let keys = p
-        .string("keys")
-        .ok_or_else(|| ControlError::invalid("keys is required"))?;
-    let chord = KeyChord::parse(&keys).map_err(|e| ControlError::invalid(e.to_string()))?;
+    let super::super::wire::HoldKeyParams {
+        keys,
+        chord,
+        seconds,
+    } = super::super::wire::hold_key_params(p)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
-        let seconds = p.number("seconds").unwrap_or(1.0);
         if !seconds.is_finite() || seconds <= 0.0 {
             return Err(ControlError::invalid(
                 "duration must be between 1 ms and 10000 ms",
@@ -557,7 +564,7 @@ pub(in crate::control::agent) async fn hold_key(
             .await,
         ));
     }
-    let held = Duration::from_secs_f64(p.number("seconds").unwrap_or(1.0).clamp(0.05, 10.0));
+    let held = Duration::from_secs_f64(seconds.clamp(0.05, 10.0));
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let within = cg::display_bounds(id);
     // The app's turn from the press to the release (ADR 0030).

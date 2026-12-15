@@ -141,7 +141,7 @@ fn on_stage_or_waiting(
 ) -> Result<Option<Value>, ControlError> {
     #[cfg(debug_assertions)]
     if surface == "userStage" {
-        usable(core, connection, p, id, "debugShow", cx)?;
+        usable(core, connection, p, id, None, cx)?;
         let shell = crate::ui::shell::current().ok_or_else(|| ControlError::failed("no UI"))?;
         let selected = shell
             .update(cx, |shell, cx| shell.stage_display(cx) == Some(id))
@@ -168,7 +168,7 @@ fn on_stage_or_waiting(
     // An action that has waited 30 s for the user to leave an app, as
     // its display's card and the Viewer header say. It never runs.
     if surface == "waiting-line" {
-        usable(core, connection, p, id, "debugShow", cx)?;
+        usable(core, connection, p, id, None, cx)?;
         let app = p.string("app").unwrap_or_else(|| "Dia".into());
         core.update(cx, |c, cx| -> Result<(), ControlError> {
             let owner = c
@@ -233,7 +233,7 @@ fn queue_previews(
             | "input-queue-decline"
             | "input-bar-stop"
     ) {
-        usable(core, connection, p, id, "debugShow", cx)?;
+        usable(core, connection, p, id, None, cx)?;
         // A new preview's steps replace an earlier preview's.
         if !matches!(
             surface,

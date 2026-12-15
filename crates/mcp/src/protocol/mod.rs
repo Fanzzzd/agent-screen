@@ -10,6 +10,8 @@ pub mod requests;
 
 pub use requests::*;
 
+use agent_screen_model::display_policy::ControlOp;
+use agent_screen_model::input_queue::FrontMethod;
 use strum::{AsRefStr, EnumIter, EnumString, IntoStaticStr};
 
 /// Every production NDJSON method spoken over the local control socket (ADR 0005).
@@ -294,6 +296,79 @@ impl ControlMethod {
             Self::Type => "typing",
             Self::Key => "key",
             _ => "click",
+        }
+    }
+
+    /// True when the owning session may still call this method after its
+    /// display has ended (#326).
+    pub const fn allowed_on_ended_display(self) -> bool {
+        matches!(self, Self::EndDisplay | Self::WaitForControl)
+    }
+
+    /// Exhaustive mapping from every production control method to its
+    /// display-scoped [`ControlOp`], or `None` for non-display-scoped methods.
+    pub const fn display_op(self) -> Option<ControlOp> {
+        match self {
+            Self::EndDisplay => Some(ControlOp::EndDisplay),
+            Self::Settle => Some(ControlOp::Settle),
+            Self::RecordStart => Some(ControlOp::RecordStart),
+            Self::RecordStop => Some(ControlOp::RecordStop),
+            Self::Screenshot => Some(ControlOp::Screenshot),
+            Self::CursorPosition => Some(ControlOp::CursorPosition),
+            Self::Click => Some(ControlOp::Click),
+            Self::Drag => Some(ControlOp::Drag),
+            Self::Move => Some(ControlOp::Move),
+            Self::Scroll => Some(ControlOp::Scroll),
+            Self::Type => Some(ControlOp::Type),
+            Self::Key => Some(ControlOp::Key),
+            Self::HoldKey => Some(ControlOp::HoldKey),
+            Self::MouseDown => Some(ControlOp::MouseDown),
+            Self::MouseUp => Some(ControlOp::MouseUp),
+            Self::ListWindows => Some(ControlOp::ListWindows),
+            Self::WindowState => Some(ControlOp::WindowState),
+            Self::ElementAction => Some(ControlOp::ElementAction),
+            Self::WaitForChange => Some(ControlOp::WaitForChange),
+            Self::PlaceWindow => Some(ControlOp::PlaceWindow),
+            Self::LaunchApp => Some(ControlOp::LaunchApp),
+            Self::SetDisposition => Some(ControlOp::SetDisposition),
+            Self::RequestHelp => Some(ControlOp::RequestHelp),
+            Self::WithdrawHelp => Some(ControlOp::WithdrawHelp),
+            Self::AnswerHelp => Some(ControlOp::AnswerHelp),
+            Self::RequestControl => Some(ControlOp::RequestControl),
+            Self::WithdrawControlRequest => Some(ControlOp::WithdrawControlRequest),
+            Self::WaitForControl => Some(ControlOp::WaitForControl),
+            Self::WindowAccess => Some(ControlOp::WindowAccess),
+            Self::InputQueue => Some(ControlOp::InputQueue),
+            Self::GetDiagnostics
+            | Self::CreateDisplay
+            | Self::UseDisplay
+            | Self::CancelWaitForChange
+            | Self::ReportContext
+            | Self::FileReport
+            | Self::ResetPermissions
+            | Self::AgentReady
+            | Self::AppNotesGet
+            | Self::AppNotesSet
+            | Self::AppNotesDelete => None,
+        }
+    }
+
+    /// Narrow to a front-queueable action (`click`, `type`, `key`).
+    pub const fn front_method(self) -> Option<FrontMethod> {
+        match self {
+            Self::Click => Some(FrontMethod::Click),
+            Self::Type => Some(FrontMethod::Type),
+            Self::Key => Some(FrontMethod::Key),
+            _ => None,
+        }
+    }
+
+    /// Map a queued [`FrontMethod`] back to its [`ControlMethod`].
+    pub const fn from_front_method(method: FrontMethod) -> Self {
+        match method {
+            FrontMethod::Click => Self::Click,
+            FrontMethod::Type => Self::Type,
+            FrontMethod::Key => Self::Key,
         }
     }
 }

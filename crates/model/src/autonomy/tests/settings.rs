@@ -199,7 +199,7 @@ fn user_displays_and_unrestricted_persist_and_fail_closed() {
     let ask =
         Setting::from_json(r#"{"mode":"ask","protected":[],"yoloEnded":null,"unrestricted":true}"#);
     assert!(ask.unrestricted);
-    // A round-1 file's `unrestrictedEnded` line is ignored.
+    // Legacy settings files may contain `unrestrictedEnded`, which is ignored.
     let ended = Setting::from_json(
         r#"{"mode":"auto","protected":[],"yoloEnded":null,"unrestrictedEnded":"locked"}"#,
     );

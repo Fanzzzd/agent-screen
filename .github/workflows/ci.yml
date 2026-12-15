@@ -48,6 +48,8 @@ jobs:
         run: .github/scripts/check-architecture.py
       - name: Do the architecture rules hold?
         run: .github/scripts/test-architecture.sh
+      - name: Does crates/model reject OS, thread, and socket calls?
+        run: .github/scripts/test-model-isolation.sh
       - name: Do the ratchet comparison rules hold?
         run: .github/scripts/test-ratchets-shrink.sh
       # Ratchets only shrink: a pull request may lower a budget, never add

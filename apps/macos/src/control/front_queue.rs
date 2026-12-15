@@ -16,7 +16,7 @@ use super::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::model::DisplayId;
 use agent_screen_mcp::protocol::ControlMethod;
-use agent_screen_model::input_queue::{Front, Look};
+use agent_screen_model::input_queue::{Front, FrontMethod, Look};
 use agent_screen_model::input_queue::{RequestId, Status, Stop};
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::bound_click_reaches;
@@ -98,12 +98,13 @@ pub(super) fn operation(method: ControlMethod, p: &Args<'_>) -> String {
 pub(super) async fn queue_if_blocked(
     core: &Entity<Core>,
     connection: u64,
-    method: ControlMethod,
+    method: FrontMethod,
     p: &Args<'_>,
     first: Reply,
     operation: Option<String>,
     cx: &mut AsyncApp,
 ) -> Reply {
+    let control = ControlMethod::from_front_method(method);
     let why = match &first {
         Err(e) if e.code == "front_blocked" => e.message.clone(),
         _ => {
@@ -125,7 +126,7 @@ pub(super) async fn queue_if_blocked(
     // A click runs later only if what is under its point is still there:
     // without a first look, nothing can tell, so it isn't queued.
     let look = match method {
-        ControlMethod::Click => match look_at(core, p, cx).await {
+        FrontMethod::Click => match look_at(core, p, cx).await {
             Some(look) => Some(look),
             None => {
                 return Err(ControlError::failed(format!(
@@ -134,18 +135,18 @@ pub(super) async fn queue_if_blocked(
                 )));
             }
         },
-        _ => None,
+        FrontMethod::Type | FrontMethod::Key => None,
     };
     let params = Value::Object(p.0.clone());
-    let operation = operation.unwrap_or_else(|| self::operation(method, p));
+    let operation = operation.unwrap_or_else(|| self::operation(control, p));
     let call_purpose = super::turn::purpose_arg(p.0)?;
     let call_expect = super::turn::expect_seconds_arg(p.0)?;
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
-        method.front_queue_verb()
+        control.front_queue_verb()
     );
     let front = Front {
-        method: method.as_ref().into(),
+        method,
         params,
         pid,
         app,
@@ -369,8 +370,8 @@ pub(in crate::control) async fn drive(
                 "input request {request} was replaced by a newer action of yours, or its display ended, so it was not sent. Take a screenshot before you act again."
             )));
         };
-        let action = ControlMethod::parse(&front.method)
-            .map_or("Typing", ControlMethod::front_queue_verb)
+        let action = ControlMethod::from_front_method(front.method)
+            .front_queue_verb()
             .to_lowercase();
         match status {
             Status::Queued => {}

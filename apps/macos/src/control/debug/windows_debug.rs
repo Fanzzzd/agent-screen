@@ -122,7 +122,7 @@ pub(super) async fn debug_user_window(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = cast::display_id(p.require_int("displayId")?);
-    usable(core, connection, p, id, "debugUserWindow", cx)?;
+    usable(core, connection, p, id, None, cx)?;
     if !cg::window_display_role(id).accepts_window_request() {
         return Err(ControlError::invalid(
             "debugUserWindow needs this session's user stand-in stage (debugShow userStage)",

@@ -214,7 +214,7 @@ fn a_click_refused_for_changing_content_counts_its_repeats() {
 fn a_retried_element_action_finds_its_queued_click_even_past_the_operation_cut() {
     let (mut input, a) = one();
     let req = front(
-        "click",
+        FrontMethod::Click,
         serde_json::json!({ "displayId": 1, "x": 10, "y": 20 }),
         42,
         "Dia",
@@ -231,7 +231,7 @@ fn a_retried_element_action_finds_its_queued_click_even_past_the_operation_cut()
 fn a_front_request_runs_when_its_app_leaves_the_front_without_asking() {
     let (mut input, a) = one();
     let req = front(
-        "click",
+        FrontMethod::Click,
         serde_json::json!({ "displayId": 1, "x": 10, "y": 20 }),
         42,
         "Dia",
@@ -272,7 +272,7 @@ fn a_waiting_line_shows_after_30_s_and_goes_with_the_next_action() {
 fn a_failed_front_request_says_why() {
     let (mut input, a) = one();
     let req = front(
-        "key",
+        FrontMethod::Key,
         serde_json::json!({ "displayId": 1, "keys": "cmd+l" }),
         42,
         "Dia",
@@ -289,7 +289,7 @@ fn a_failed_front_request_says_why() {
 fn a_background_run_keeps_its_outcome_for_the_next_call() {
     let (mut input, a) = one();
     let req = front(
-        "key",
+        FrontMethod::Key,
         serde_json::json!({ "displayId": 1, "keys": "x" }),
         42,
         "Dia",
@@ -318,7 +318,14 @@ fn a_background_run_keeps_its_outcome_for_the_next_call() {
 #[test]
 fn a_front_hold_counts_the_actions_on_its_app_and_stops_new_ones_as_it_ends() {
     let (mut input, a, b) = two();
-    let dia = |pid| front("key", serde_json::json!({ "keys": "x" }), pid, "Dia");
+    let dia = |pid| {
+        front(
+            FrontMethod::Key,
+            serde_json::json!({ "keys": "x" }),
+            pid,
+            "Dia",
+        )
+    };
     let on_dia = submit_front(&mut input, &a, "key x", "Keys in Dia", dia(42));
     submit_front(&mut input, &b, "key y", "Keys in Notes", dia(43));
     // Scripts see the waiting line at once.

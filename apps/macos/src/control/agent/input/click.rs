@@ -12,7 +12,7 @@ use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
 use super::{
-    Arm, foreign_point_error, guard_agent_point, guard_prompt_point, modifiers, outside_menu_bar,
+    Arm, foreign_point_error, guard_agent_point, guard_prompt_point, outside_menu_bar,
     show_pointer, stopped_input, target,
 };
 use crate::control::server::ControlError;
@@ -34,15 +34,12 @@ pub(in crate::control::agent) async fn click_action(
 ) -> Result<Arm, ControlError> {
     let (id, point) = target(core, p, cx).await?;
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
-    let button =
-        Button::parse(p.string("button").as_deref().unwrap_or("left")).ok_or_else(|| {
-            ControlError::invalid(format!(
-                "unknown button {}",
-                p.string("button").unwrap_or_default()
-            ))
-        })?;
-    let modifiers = modifiers(p)?;
-    let count = p.int("count").unwrap_or(1);
+    let super::super::wire::ClickParams {
+        button,
+        modifiers,
+        count,
+        real_input,
+    } = super::super::wire::click_params(p)?;
     let binding = display_binding(core, id, cx);
     let mut call = ClickCall {
         core,
@@ -69,7 +66,7 @@ pub(in crate::control::agent) async fn click_action(
     // The agent saw a background click have no effect and asks for
     // the user's pointer (ADR 0013, "Clicks"). Nothing goes out on
     // the background route meanwhile.
-    if p.flag("realInput") {
+    if real_input {
         return call.queue_real(aim, cx).await;
     }
     // Check foreign-display ownership and find the top window in one

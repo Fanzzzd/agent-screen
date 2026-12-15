@@ -170,8 +170,8 @@ async fn admit(
         && let Some(id) = p.int("displayId")
     {
         let id = cast::display_id(id);
-        usable(core, connection, p, id, method, cx)?;
-        if let Some(op) = agent_screen_model::display_policy::ControlOp::from_method(method)
+        usable(core, connection, p, id, parsed, cx)?;
+        if let Some(op) = parsed.and_then(ControlMethod::display_op)
             && let Some(kind) = core.read_with(cx, |c, _| c.displays.get(id).map(|d| d.kind))
             && let Err(reason) = agent_screen_model::display_policy::admit(kind, op)
         {
@@ -304,14 +304,29 @@ async fn route_acting(
 ) -> Option<Reply> {
     Some(match method {
         ControlMethod::Click | ControlMethod::Type | ControlMethod::Key => {
-            let first = match method {
-                ControlMethod::Click => click_action(core, connection, p, cx).await,
-                ControlMethod::Type => type_action(core, connection, p, cx).await,
-                _ => key_action(core, connection, p, cx).await,
+            let (front_method, first) = match method {
+                ControlMethod::Click => (
+                    agent_screen_model::input_queue::FrontMethod::Click,
+                    click_action(core, connection, p, cx).await,
+                ),
+                ControlMethod::Type => (
+                    agent_screen_model::input_queue::FrontMethod::Type,
+                    type_action(core, connection, p, cx).await,
+                ),
+                _ => (
+                    agent_screen_model::input_queue::FrontMethod::Key,
+                    key_action(core, connection, p, cx).await,
+                ),
             };
             let first = finish_arm(first, refresh_acted);
             crate::control::front_queue::queue_if_blocked(
-                core, connection, method, p, first, None, cx,
+                core,
+                connection,
+                front_method,
+                p,
+                first,
+                None,
+                cx,
             )
             .await
         }
@@ -362,7 +377,9 @@ async fn route_plain(
         ControlMethod::Screenshot => screenshot(core, p, cx).await,
         ControlMethod::InputQueue => input_queue_action(core, connection, p, cx).await,
         ControlMethod::CursorPosition => cursor_position(core, p, cx).await,
-        ControlMethod::ListWindows if p.flag("strays") => list_strays(core, p, cx).await,
+        ControlMethod::ListWindows if super::wire::list_windows_strays(p) => {
+            list_strays(core, p, cx).await
+        }
         ControlMethod::ListWindows => list_windows(core, p, cx).await,
         ControlMethod::SetDisposition => set_disposition(core, p, cx).await,
         ControlMethod::WindowState => window_state_action(core, p, cx).await,

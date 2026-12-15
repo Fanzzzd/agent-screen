@@ -378,8 +378,10 @@ fn identity_summary(build: &BuildIdentity) -> String {
 }
 
 async fn request(reader: Reader, mut writer: Writer) -> Result<AppReport, AppStatus> {
+    let method = crate::protocol::ControlMethod::GetDiagnostics.as_ref();
+    let wire = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{{}}}}\n");
     writer
-        .write_all(b"{\"id\":1,\"method\":\"getDiagnostics\",\"params\":{}}\n")
+        .write_all(wire.as_bytes())
         .await
         .map_err(|_| AppStatus::Unavailable)?;
     let mut line = String::new();
@@ -395,10 +397,13 @@ async fn request(reader: Reader, mut writer: Writer) -> Result<AppReport, AppSta
         return Err(AppStatus::Malformed);
     }
     if let Some(error) = reply.get("error") {
+        let unknown_current = format!("unknown method {method}");
         return Err(
             if error.get("code").and_then(Value::as_str) == Some("invalid")
-                && error.get("message").and_then(Value::as_str)
-                    == Some("unknown method getDiagnostics")
+                && error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m == "unknown method getDiagnostics" || m == unknown_current)
             {
                 AppStatus::Unsupported
             } else {
@@ -501,14 +506,15 @@ mod tests {
             let mut request = String::new();
             BufReader::new(read).read_line(&mut request).await.unwrap();
             let request: Value = serde_json::from_str(&request).unwrap();
-            assert_eq!(
-                request,
-                serde_json::json!({"id": 1, "method": "getDiagnostics", "params": {}})
-            );
-            let mut result = app_identity(env!("CARGO_PKG_VERSION"));
-            result["window_title"] = serde_json::json!("PRIVATE CONTENT");
-            result["build"]["path"] = serde_json::json!("/Users/private");
-            let reply = serde_json::json!({"id": 1, "result": result});
+            assert_eq!(request["params"], serde_json::json!({}));
+            let mut reply = control_reply(
+                request["id"].clone(),
+                request["method"].as_str().expect("request method string"),
+                env!("CARGO_PKG_VERSION"),
+            )
+            .expect("control_reply must accept the method sent by diagnostics::request");
+            reply["result"]["window_title"] = serde_json::json!("PRIVATE CONTENT");
+            reply["result"]["build"]["path"] = serde_json::json!("/Users/private");
             write
                 .write_all(format!("{reply}\n").as_bytes())
                 .await

@@ -4,7 +4,6 @@ use super::displays::lifetime::ended_error;
 use super::queue::{input_queue_action_as, mode_note, resolve_queue_intent};
 use super::{Args, reply};
 use crate::control::off;
-use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
@@ -297,10 +296,14 @@ pub(super) async fn use_display(
     if !crate::autonomy::user_displays() {
         return Err(user_displays_off());
     }
-    let session_key = p
-        .string("sessionKey")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ControlError::invalid("sessionKey is required"))?;
+    let super::wire::UseScreenParams {
+        session_key,
+        selector,
+        title,
+        client,
+        purpose,
+        expect_secs,
+    } = super::wire::use_screen_params(p)?;
     if core.read_with(cx, |c, _| c.closed.contains(&connection)) {
         return Err(ControlError::failed("the connection closed"));
     }
@@ -308,13 +311,6 @@ pub(super) async fn use_display(
         c.sessions.insert(connection, session_key.clone());
     });
     let screens = collect_physical_screens(core, cx);
-    let selector = agent_screen_model::physical_display::Selector {
-        screen: p.string("screen"),
-        screen_id: p
-            .int("screenId")
-            .or_else(|| p.int("displayId"))
-            .map(cast::display_id),
-    };
     let chosen = agent_screen_model::physical_display::select(&screens, &selector)
         .map_err(|err| {
             if err.is_invalid() {
@@ -328,12 +324,10 @@ pub(super) async fn use_display(
     let name = chosen.name.clone();
     let size = (chosen.width, chosen.height);
     let scale = shot_scale(size);
-    let title = p.string("title").unwrap_or_else(|| name.clone());
-    let purpose = crate::control::turn::purpose_arg(p.0)?;
-    let expect_secs = crate::control::turn::expect_seconds_arg(p.0)?;
+    let title = title.unwrap_or_else(|| name.clone());
     let owner = Owner {
         session_key,
-        client: p.string("client").unwrap_or_else(|| "Agent".into()),
+        client,
         title,
         connection,
     };

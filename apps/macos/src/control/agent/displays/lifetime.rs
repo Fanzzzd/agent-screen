@@ -4,7 +4,7 @@ use super::super::Args;
 use super::super::input::{ensure_still_acting, live_generation};
 use super::super::user_display::is_user_display;
 use super::super::windows::opened::watch_opened;
-use crate::control::server::{ControlError, cast};
+use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::cg;
 use crate::model::{DisplayId, EndReason};
@@ -25,10 +25,7 @@ pub(in crate::control) fn display(
     live: bool,
     cx: &mut AsyncApp,
 ) -> Result<DisplayId, ControlError> {
-    let id = cast::display_id(
-        p.int("displayId")
-            .ok_or_else(|| ControlError::invalid("displayId is required"))?,
-    );
+    let id = super::super::wire::display_id_arg(p)?;
     let named = p.string("sessionKey").filter(|k| !k.is_empty());
     let own = |key: Option<&String>| named.is_some() && key == named.as_ref();
     core.read_with(cx, |c, _| match c.displays.get(id) {

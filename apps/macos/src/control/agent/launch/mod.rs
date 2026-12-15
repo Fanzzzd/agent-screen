@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 /// Arguments and environment for a new instance of an app.
 #[derive(Clone, Default)]
 pub(super) struct Start {
-    arguments: Vec<String>,
-    environment: Vec<(String, String)>,
+    pub(in crate::control::agent) arguments: Vec<String>,
+    pub(in crate::control::agent) environment: Vec<(String, String)>,
     /// The agents' instance of a browser the user runs, which takes the
     /// new window (ADR 0022).
     agents: Option<AgentsInstance>,
@@ -116,7 +116,7 @@ struct PendingWindow {
 
 /// Open an app in the background and place its new window on a display.
 /// A URL with a scheme, or an existing file; `~/` means the home folder.
-fn open_target(text: &str) -> Result<String, ControlError> {
+pub(super) fn open_target(text: &str) -> Result<String, ControlError> {
     let text = text.trim();
     if let Some(rest) = text.strip_prefix("~/") {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -684,10 +684,10 @@ pub(super) async fn launch_app(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = input_display(core, p, cx).await?;
-    let name = p
-        .string("app")
-        .ok_or_else(|| ControlError::invalid("app is required"))?;
-    let target = p.string("open").map(|t| open_target(&t)).transpose()?;
+    let super::wire::LaunchTargetParams {
+        app: name,
+        open: target,
+    } = super::wire::launch_target_params(p)?;
     let start = Start::parse(p)?;
     let launched = launch(core, id, &name, target.as_deref(), &start, cx).await?;
     // The window's App Note (ADR 0037), shown once per session.

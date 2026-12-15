@@ -534,10 +534,7 @@ pub(super) async fn set_disposition(
             "no window with that id on display {id}; call list_windows for its windows"
         ))
     })?;
-    let disposition = p
-        .string("disposition")
-        .and_then(|d| Disposition::parse(&d))
-        .ok_or_else(|| ControlError::invalid("disposition must be keep or close"))?;
+    let disposition = super::wire::disposition_arg(p)?;
     let handed_over = core.update(cx, |c, cx| {
         let d = c.displays.get_mut(id)?;
         d.set_disposition(window.target, disposition);

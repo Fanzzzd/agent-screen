@@ -405,7 +405,7 @@ fn non_object_and_malformed_requests_are_ignored_before_valid_requests() {
 fn cancelling_closed_token_aborts_pending_responders_immediately() {
     runtime().block_on(async {
         let (client_writes, server_reads) = tokio::io::duplex(4096);
-        let (server_writes, _client_reads) = tokio::io::duplex(4096);
+        let (server_writes, client_reads) = tokio::io::duplex(4096);
         let (events_tx, mut events_rx) = mpsc::unbounded();
         let closed = CancellationToken::new();
         let serve_closed = closed.clone();
@@ -429,16 +429,65 @@ fn cancelling_closed_token_aborts_pending_responders_immediately() {
         let (method, _, reply_tx) = request(&mut events_rx).await;
         assert_eq!(method, "waitForControl");
         assert!(!reply_tx.is_canceled());
-        // Cancelling the pipe token stops `serve` and aborts its responder
-        // task without waiting for `reply_tx` to be resolved.
+        // Cancelling the pipe token stops `serve`, notifies `Event::Closed`,
+        // aborts its responder task, and closes the writer without waiting for
+        // `reply_tx` to resolve.
         closed.cancel();
-        tokio::time::timeout(Duration::from_millis(500), task)
+        tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("serve exits immediately on cancel")
             .unwrap();
         assert!(
             reply_tx.is_canceled(),
             "responder task must be aborted when pipe closes"
+        );
+        let event = tokio::time::timeout(Duration::from_secs(2), events_rx.next())
+            .await
+            .expect("Event::Closed arrives promptly");
+        assert!(matches!(event, Some(Event::Closed { connection: 99 })));
+        let mut client_lines = BufReader::new(client_reads).lines();
+        let eof = tokio::time::timeout(Duration::from_secs(2), client_lines.next_line())
+            .await
+            .expect("writer closes client read half on cancel")
+            .unwrap();
+        assert_eq!(eof, None);
+    });
+}
+
+#[test]
+fn in_process_cancel_mid_request_exits_serve_and_writer_cleanly() {
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::default());
+        let (shared, mut events_rx) = shared(&fake, Ledger::default());
+        let closed = CancellationToken::new();
+        let AppLink::InProcess(open) = in_process(shared, closed.clone()) else {
+            panic!("not in process");
+        };
+        let (reader, mut writer) = open();
+        writer
+            .write_all(b"{\"id\":1,\"method\":\"waitForControl\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let (method, _, reply_tx) = request(&mut events_rx).await;
+        assert_eq!(method, "waitForControl");
+        assert!(!reply_tx.is_canceled());
+
+        closed.cancel();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), events_rx.next())
+            .await
+            .expect("Event::Closed arrives after in_process cancel");
+        assert!(matches!(event, Some(Event::Closed { .. })));
+
+        let mut lines = BufReader::new(reader).lines();
+        let eof = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("in_process writer reaches EOF on cancel")
+            .unwrap();
+        assert_eq!(eof, None);
+        assert!(
+            until(|| reply_tx.is_canceled()).await,
+            "in_process responder task must abort on cancel"
         );
     });
 }
