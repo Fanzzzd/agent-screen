@@ -117,7 +117,9 @@ impl Shell {
                     }
                     return;
                 }
-                let used = crate::mac::catch::user_acted_recently(pid);
+                // A click through Viewer Passthrough is the user's own.
+                let used = crate::mac::catch::user_acted_recently(pid)
+                    || crate::mac::passthrough::user_is_there();
                 if used {
                     return;
                 }

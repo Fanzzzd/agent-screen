@@ -194,6 +194,7 @@ pub(super) async fn handle(
             Ok(json!({ "moved": moved }))
         }
         "debugViewer" => debug_viewer(core, cx),
+        "debugPassthrough" | "debugPassthroughEnd" => debug_passthrough(method, p, cx),
         "debugStreams" => {
             // Each display's capture stream: running, showing another
             // screen, frames delivered, restarts.
@@ -645,4 +646,27 @@ async fn app_methods(
         _ => return phone::handle(core, method, p, cx).await,
     };
     Some(result)
+}
+
+/// Viewer Passthrough (ADR 0029). `debugPassthrough`: its state and
+/// measures; `action` `reset` starts the measures anew.
+/// `debugPassthroughEnd`: `why` ends it as a lock, an Input Grant, a
+/// Keyboard Borrow or a collapse would, or `resize` with `width` and
+/// `height` sizes the Viewer, keeping its top-left corner.
+fn debug_passthrough(method: &str, p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
+    use crate::mac::passthrough;
+    if method == "debugPassthrough" {
+        let action = p.string("action");
+        return Ok(passthrough::debug(action.as_deref()));
+    }
+    if p.string("action").as_deref() == Some("resize") {
+        let width = p.number("width").unwrap_or(900.0);
+        let height = p.number("height").unwrap_or(600.0);
+        cx.update(|_| passthrough::debug_resize(width, height))
+            .map_err(ControlError::failed)?;
+    } else {
+        let why = p.string("why").unwrap_or_else(|| "lock".into());
+        passthrough::end(&why).map_err(ControlError::invalid)?;
+    }
+    Ok(passthrough::debug(None))
 }

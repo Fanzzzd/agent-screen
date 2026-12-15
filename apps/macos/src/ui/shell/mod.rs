@@ -539,6 +539,33 @@ fn cursor_guard(core: &Entity<Core>, cx: &mut App) {
         crate::mac::cursor_guard::set_owned_virtual_ids(core.read(cx).virtual_ids());
     })
     .detach();
+    watch_passthrough(core, cx);
+}
+
+/// Tell Viewer Passthrough who holds each Agent Display, on every change
+/// (ADR 0029).
+fn watch_passthrough(core: &Entity<Core>, cx: &mut App) {
+    use agent_screen_model::passthrough::Holder;
+    if !crate::mac::passthrough::enabled() {
+        return;
+    }
+    let publish = |core: &Core| {
+        let displays = core
+            .displays
+            .virtual_displays()
+            .map(|d| {
+                let shown = crate::mac::passthrough::Shown {
+                    holder: Holder::of(d.is_ended(), d.owner.is_some(), d.takeover),
+                    keyboard_borrow: d.keyboard_borrowed(),
+                };
+                (d.id, shown)
+            })
+            .collect();
+        crate::mac::passthrough::publish_displays(displays);
+    };
+    publish(core.read(cx));
+    cx.observe(core, move |core, cx| publish(core.read(cx)))
+        .detach();
 }
 
 /// `debugShow` previews: of the setup window and its panes, of the crash

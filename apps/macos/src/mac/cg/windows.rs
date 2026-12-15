@@ -457,6 +457,53 @@ pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<(Rect, bool, bool)> {
     bounds.map(|b| (b, covered, menu))
 }
 
+/// One on-screen window above another, as `over` lists it.
+#[derive(Clone, Debug)]
+pub(crate) struct Over {
+    pub(crate) pid: i32,
+    pub(crate) id: u32,
+    pub(crate) layer: i64,
+    pub(crate) bounds: Rect,
+    pub(crate) alpha: f64,
+    pub(crate) owner: String,
+    /// Its middle is on an Agent Display.
+    pub(crate) on_agent_screen: bool,
+}
+
+/// `window`'s bounds and the on-screen windows above it, front to back,
+/// with what `above` decides from: Viewer Passthrough decides from them
+/// itself and says which window kept a press. Any thread; one window
+/// list call.
+pub(crate) fn over(window: u32) -> Option<(Rect, Vec<Over>)> {
+    let agent_screens: Vec<Rect> = active_displays()
+        .into_iter()
+        .filter(|&id| window_display_role(id) == crate::model::DisplayRole::Agent)
+        .map(display_bounds)
+        .collect();
+    let mut bounds = None;
+    let mut above = Vec::new();
+    list_raw(
+        CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::OptionIncludingWindow,
+        window,
+        |pid, id, layer, b, info| {
+            if id == window {
+                bounds = Some(b);
+                return;
+            }
+            above.push(Over {
+                pid,
+                id,
+                layer,
+                bounds: b,
+                alpha: alpha_of(info),
+                owner: owner_of(info),
+                on_agent_screen: agent_screens.iter().any(|s| s.contains(b.mid())),
+            });
+        },
+    );
+    bounds.map(|b| (b, above))
+}
+
 fn window_list(options: CGWindowListOption) -> Vec<WindowInfo> {
     window_list_where(options, 0, |_, _, _| true)
 }

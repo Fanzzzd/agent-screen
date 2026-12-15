@@ -78,6 +78,22 @@ impl Holder {
     pub fn operable(self) -> bool {
         !matches!(self, Self::Blocked)
     }
+
+    /// The holder of a display as Core keeps it: a Review Display once
+    /// `ended`, Manual with no Agent Session `owned` it, Takeover while
+    /// the user has it, else Live. Blocked comes from the Viewer, which
+    /// knows of the sheet.
+    pub fn of(ended: bool, owned: bool, takeover: bool) -> Self {
+        if ended {
+            Self::Review
+        } else if !owned {
+            Self::Manual
+        } else if takeover {
+            Self::Takeover
+        } else {
+            Self::Live
+        }
+    }
 }
 
 /// What the macOS side knows when the pointer moves onto the picture.

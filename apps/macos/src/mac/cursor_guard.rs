@@ -364,6 +364,10 @@ unsafe extern "C-unwind" fn cursor_event_seen(
         if !state.tap_ready(cg::display_change_state()) {
             return;
         }
+        if let Some(held) = super::passthrough::guard(at) {
+            state.last_good = held.last_good(state.last_good);
+            return;
+        }
         match state.layout.decide(at, state.last_good) {
             Decision::Keep { last_good } => {
                 state.last_good = Some(last_good);
@@ -499,6 +503,9 @@ fn check_and_pull_back(
     let event = CGEvent::new(None)?;
     let loc = CGEvent::location(Some(&event));
     let at = (loc.x, loc.y);
+    if let Some(held) = super::passthrough::guard(at) {
+        return held.last_good(last_good);
+    }
     match layout.decide(at, last_good) {
         Decision::Keep { last_good } => Some(last_good),
         Decision::Ignore => None,
@@ -513,6 +520,9 @@ fn check_and_pull_back(
             let current = cg::display_change_state();
             if !geometry_unchanged(layout, &live_layout, layout_generation, current) {
                 return None;
+            }
+            if let Some(held) = super::passthrough::guard(live_at) {
+                return held.last_good(last_good);
             }
             match live_layout.decide(live_at, last_good) {
                 Decision::Keep { last_good } => Some(last_good),

@@ -425,3 +425,16 @@ fn off_does_nothing() {
     assert_eq!(s.display(), None);
     assert_eq!(on_at(Point::new(300.0, 400.0), &g).display(), Some(7));
 }
+
+#[test]
+fn holder_follows_the_display() {
+    // An ended display is a Review Display, whoever had it.
+    assert_eq!(Holder::of(true, true, true), Holder::Review);
+    assert_eq!(Holder::of(true, false, false), Holder::Review);
+    // Made from Peek: no Agent Session.
+    assert_eq!(Holder::of(false, false, false), Holder::Manual);
+    assert_eq!(Holder::of(false, true, true), Holder::Takeover);
+    assert_eq!(Holder::of(false, true, false), Holder::Live);
+    // Hover enters every one of them but a live display.
+    assert!(Holder::of(false, true, false).operable());
+}

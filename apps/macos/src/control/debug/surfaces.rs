@@ -94,6 +94,17 @@ pub(super) async fn debug_show(
         }
         None => surface,
     };
+    // Viewer Passthrough's cursor layer (ADR 0029) at `x`, `y`, global
+    // top-left points, for `ms`, with Passthrough off.
+    if surface == "passthrough-cursor" {
+        let at = (
+            p.number("x").unwrap_or(200.0),
+            p.number("y").unwrap_or(200.0),
+        );
+        let ms = u64::try_from(p.int("ms").unwrap_or(2000)).unwrap_or(0);
+        cx.update(|_| crate::mac::passthrough::preview_cursor(at, ms));
+        return Ok(json!({ "shown": at }));
+    }
     if let Some(shown) = on_stage_or_waiting(core, connection, p, id, &surface, cx)? {
         return Ok(shown);
     }

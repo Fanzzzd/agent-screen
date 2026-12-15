@@ -233,6 +233,8 @@ use Drive::{Agent, Hook, Real};
 use Tier::{Core, Full};
 
 const MEASURES: &str = "a measurement: it prints numbers and checks nothing";
+const PASSTHROUGH: &str =
+    "Viewer Passthrough's measures: it moves your pointer for a minute, run it while you are away";
 const NEEDS_APP: &str = "it needs a debug build already running, and starts none";
 const HOLDS_KEYS: &str =
     "it holds your keys for up to 3 s and moves your pointer: run it when the user is away or asks";
@@ -414,6 +416,12 @@ pub const SCRIPTS: &[Script] = &[
     script("panelfront", &[Windows, AgentInput], Full, Agent, 1).hands_off(),
     script("panelshadow", &[Peek, Viewer, Settings], Core, Hook, 0).hands_off(),
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
+    // It moves the pointer through the Viewer for a minute: the suite
+    // leaves it to a run while the user is away.
+    script("passthrough", &[ViewerInput, Viewer], Full, Real, 1)
+        .hands_off()
+        .manual(PASSTHROUGH),
+    script("viewerchatlist", &[ViewerInput], Core, Real, 2).hands_off(),
     script("viewerdrag", &[ViewerInput], Full, Hook, 2),
     script("viewerheader", &[Viewer, Takeover], Full, Hook, 1).hands_off(),
     script("viewerime", &[InputMethod, ViewerInput], Core, Hook, 2).hands_off(),

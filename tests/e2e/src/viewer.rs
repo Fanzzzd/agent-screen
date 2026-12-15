@@ -213,3 +213,41 @@ pub fn put_back_wallpaper(saved: Option<(PathBuf, Vec<u8>)>) {
         fs_err::write(path, bytes).ok();
     }
 }
+
+/// Give the window titled `prefix` on display `id` the frame `frame`
+/// (x, y, width, height in display points), listing it again before each
+/// try. A just-launched app can leave its window out of `AXWindows` for a
+/// moment while it is busy, and placeWindow then says "no such window"
+/// though CoreGraphics lists it: try for up to 5 s.
+pub fn place_titled(
+    control: &Control,
+    key: &str,
+    id: u64,
+    prefix: &str,
+    frame: (f64, f64, f64, f64),
+) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let placed = window_titled(control, key, id, prefix).and_then(|w| {
+            control.call(
+                "placeWindow",
+                json!({
+                    "sessionKey": key,
+                    "displayId": id,
+                    "windowId": w["windowId"],
+                    "x": frame.0, "y": frame.1, "width": frame.2, "height": frame.3,
+                }),
+            )
+        });
+        match placed {
+            Ok(placed) => return Ok(placed),
+            Err(e) if started.elapsed() < std::time::Duration::from_secs(5) => {
+                crate::e2e_println!("note: placing the {prefix} window, try {tries}: {e:#}");
+                sleep_ms(500);
+            }
+            Err(e) => bail!("placing the {prefix} window failed {tries} times: {e:#}"),
+        }
+    }
+}

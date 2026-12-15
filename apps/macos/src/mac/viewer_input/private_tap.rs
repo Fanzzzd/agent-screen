@@ -141,6 +141,12 @@ pub(super) fn publish_picture_and_bump(s: &State, bump: bool) {
             Some((window_number(window), content))
         });
     PRIVATE_GATE.lock().publish(picture, bump);
+    crate::mac::passthrough::publish_picture(
+        window_at(s.window),
+        s.content,
+        s.display.as_ref().map(|(d, _)| *d),
+        s.blocked,
+    );
 }
 
 /// Whether the private press's tap is installed and enabled.
@@ -235,6 +241,8 @@ pub(crate) fn install_private_press() {
 /// The Give menu opened or closed: a press on the picture closes it
 /// meanwhile, and goes nowhere.
 pub(crate) fn set_menu_open(open: bool) {
+    // The press that closes it takes the synthetic path (ADR 0029).
+    crate::mac::passthrough::set_viewer_menu(open);
     MENU.with(|m| {
         let mut menu = m.get();
         menu.set_open(open);

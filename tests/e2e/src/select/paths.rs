@@ -87,6 +87,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/mux.rs", &[Recording]),
     ("apps/macos/src/mac/native/**", &[Peek, InputQueue]),
     ("apps/macos/src/mac/notify.rs", &[Takeover, WindowAccess]),
+    ("apps/macos/src/mac/passthrough/**", &[ViewerInput, Viewer]),
     ("apps/macos/src/mac/permissions.rs", &[Settings]),
     ("apps/macos/src/mac/playback.rs", &[Recording]),
     ("apps/macos/src/mac/popups.rs", &[InputQueue, AgentInput]),

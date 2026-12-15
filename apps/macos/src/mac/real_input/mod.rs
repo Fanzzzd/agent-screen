@@ -87,6 +87,11 @@ unsafe extern "C" {
 /// Watch for the user's own input from now on, or stop. Either clears a
 /// touch from an earlier grant.
 pub(crate) fn arm(on: bool) {
+    if on {
+        // The grant takes the pointer: the user's leaves the display
+        // first (ADR 0029).
+        super::passthrough::grant_starts();
+    }
     let _guard = POINTER_OWNERSHIP.lock();
     TOUCHED.store(false, Ordering::SeqCst);
     ARMED.store(on, Ordering::SeqCst);
@@ -145,6 +150,9 @@ pub(crate) fn is_ours(event: &NSEvent) -> bool {
 /// can't bend a drag's path, or attach it again (ADR 0025). Whether
 /// WindowServer took it.
 pub(crate) fn associate_mouse(connected: bool) -> bool {
+    if !connected {
+        super::passthrough::grant_starts();
+    }
     let _guard = POINTER_OWNERSHIP.lock();
     // SAFETY: a plain bool in; the call only attaches or detaches the cursor from the mouse, under `POINTER_OWNERSHIP`.
     let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 };
@@ -154,6 +162,19 @@ pub(crate) fn associate_mouse(connected: bool) -> bool {
         DETACHED.store(false, Ordering::SeqCst);
     }
     ok
+}
+
+/// Viewer Passthrough (ADR 0029) detaches the mouse from the cursor while
+/// the user's pointer is on a display through the Viewer, or attaches it
+/// again. Unlike `associate_mouse` it marks no loan, so `in_use` stays
+/// false, and it never attaches a mouse a YOLO loan holds detached.
+pub(crate) fn associate_for_passthrough(connected: bool) -> bool {
+    let _guard = POINTER_OWNERSHIP.lock();
+    if connected && DETACHED.load(Ordering::SeqCst) {
+        return false;
+    }
+    // SAFETY: a plain bool in; the call only attaches or detaches the cursor from the mouse, under `POINTER_OWNERSHIP`.
+    unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +331,7 @@ struct Holding;
 
 impl Holding {
     fn new(pid: i32) -> Self {
+        super::passthrough::grant_starts();
         let _guard = POINTER_OWNERSHIP.lock();
         HOLDING.store(pid, Ordering::SeqCst);
         Self

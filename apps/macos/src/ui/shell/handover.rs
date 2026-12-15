@@ -57,7 +57,10 @@ impl Shell {
                 .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
             docked,
         );
-        if places.is_empty() || recent || pid == crate::num::own_pid() {
+        // The user clicked the app on a display through Viewer Passthrough
+        // (ADR 0029): they are looking at it in the Viewer.
+        let there = !docked && crate::mac::passthrough::user_is_there();
+        if places.is_empty() || recent || there || pid == crate::num::own_pid() {
             return gpui::Task::ready(Vec::new());
         }
         cx.spawn(async move |this, cx| {

@@ -1,0 +1,145 @@
+// A chat list that switches its selection the way WeCom's sidebar does
+// (ADR 0029): a row highlights on mouseDown, and on mouseUp the selection
+// moves to it only if +[NSEvent mouseLocation], the pointer itself, is
+// inside the row. The event's own location doesn't count. A click Agent
+// Screen sends while the real pointer is elsewhere flashes the row and
+// leaves the selection where it was.
+//
+// The title says "chatlist selected=<row>". CHATLIST_STATE names a JSON
+// file the app rewrites on each change:
+//
+//   selected   the selected row's name
+//   rows       each row's frame [x, y, width, height] in points from the
+//              window's top-left corner
+//   downs      how many presses each row took
+//   ups        each mouse up: the row, whether the event's location and the
+//              pointer itself were inside it, and the pointer in global
+//              top-left points
+import AppKit
+
+let rowHeight: CGFloat = 52
+let names = ["alice", "bob", "carol", "dave"]
+let statePath = ProcessInfo.processInfo.environment["CHATLIST_STATE"]
+
+/// The pointer itself, in global top-left points.
+func pointerTopLeft() -> [Double] {
+  let p = NSEvent.mouseLocation
+  let primary = NSScreen.screens.first?.frame.height ?? 0
+  return [Double(p.x), Double(primary - p.y)]
+}
+
+final class Row: NSView {
+  let name: String
+  weak var list: List?
+  var pressed = false { didSet { needsDisplay = true } }
+
+  init(_ name: String) {
+    self.name = name
+    super.init(frame: .zero)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override var isFlipped: Bool { true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func draw(_ dirty: NSRect) {
+    let on = list?.selected == name
+    (pressed ? NSColor(white: 0.65, alpha: 1) : on ? NSColor.systemBlue : NSColor(white: 0.92, alpha: 1)).setFill()
+    bounds.insetBy(dx: 4, dy: 3).fill()
+    name.draw(at: NSPoint(x: 18, y: 16), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 15)])
+  }
+
+  /// Whether the pointer itself is inside, as WeCom's mouseUp: reads it.
+  func pointerInside() -> Bool {
+    guard let window else { return false }
+    let at = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+    return bounds.contains(at)
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    pressed = true
+    list?.downs[name, default: 0] += 1
+    list?.save()
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    pressed = false
+    let eventInside = bounds.contains(convert(event.locationInWindow, from: nil))
+    let real = pointerInside()
+    list?.ups.append([
+      "row": name, "eventInside": eventInside, "pointerInside": real, "pointer": pointerTopLeft(),
+    ])
+    if real {
+      list?.select(name)
+    } else {
+      list?.save()
+    }
+  }
+}
+
+final class List: NSView {
+  var rows: [Row] = []
+  var selected = names[0]
+  var downs: [String: Int] = [:]
+  var ups: [[String: Any]] = []
+
+  override var isFlipped: Bool { true }
+
+  func select(_ name: String) {
+    selected = name
+    rows.forEach { $0.needsDisplay = true }
+    window?.title = "chatlist selected=\(name)"
+    save()
+  }
+
+  func save() {
+    guard let statePath, let window, let content = window.contentView else { return }
+    var frames: [String: [Double]] = [:]
+    for row in rows {
+      // The window's top-left corner, title bar included.
+      let inContent = row.convert(row.bounds, to: content)
+      let titleBar = window.frame.height - content.frame.height
+      let top = Double(content.frame.height - inContent.maxY + titleBar)
+      frames[row.name] = [Double(inContent.minX), top, Double(inContent.width), Double(inContent.height)]
+    }
+    let state: [String: Any] = ["selected": selected, "rows": frames, "downs": downs, "ups": ups]
+    if let data = try? JSONSerialization.data(withJSONObject: state) {
+      try? data.write(to: URL(fileURLWithPath: statePath))
+    }
+  }
+}
+
+final class Delegate: NSObject, NSApplicationDelegate {
+  var window: NSWindow!
+  let list = List()
+
+  func applicationDidFinishLaunching(_ note: Notification) {
+    let height = rowHeight * CGFloat(names.count) + 20
+    window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 320, height: height),
+      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.title = "chatlist selected=\(list.selected)"
+    list.frame = NSRect(x: 0, y: 0, width: 320, height: height)
+    for (i, name) in names.enumerated() {
+      let row = Row(name)
+      row.list = list
+      row.frame = NSRect(x: 10, y: 10 + rowHeight * CGFloat(i), width: 300, height: rowHeight)
+      list.addSubview(row)
+      list.rows.append(row)
+    }
+    window.contentView = list
+    window.makeKeyAndOrderFront(nil)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.list.save() }
+    // The window may move; the frames are from its corner and stay true.
+    NotificationCenter.default.addObserver(
+      forName: NSWindow.didResizeNotification, object: window, queue: .main
+    ) { _ in self.list.save() }
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+}
+
+let app = NSApplication.shared
+let delegate = Delegate()
+app.delegate = delegate
+app.setActivationPolicy(.regular)
+app.run()

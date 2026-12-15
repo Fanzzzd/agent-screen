@@ -94,6 +94,19 @@ pub fn menu_choice_app() -> Result<PathBuf> {
     swift_app("menuchoice", "MenuChoice")
 }
 
+/// tools/chatlist.swift as an app: a chat list that switches its
+/// selection on the mouse up only when the pointer itself is in the row,
+/// as WeCom's sidebar does (ADR 0029).
+pub fn chat_list_app() -> Result<PathBuf> {
+    swift_app("chatlist", "ChatList")
+}
+
+/// tools/pad.swift as an app: a plain window that writes where each mouse
+/// event and the pointer itself are, for Viewer Passthrough's measures.
+pub fn pad_app() -> Result<PathBuf> {
+    swift_app("pad", "Pad")
+}
+
 /// tools/dropdown.swift as an app: a results list in a window of its own
 /// over the main window's rows, closed by any press in another app, as
 /// a Qt pop-up is.
