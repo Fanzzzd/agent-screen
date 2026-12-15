@@ -182,6 +182,17 @@ git commit -qm "chore(release): Agent Screen 0.1.55 (#551)"
 squash="$(git rev-parse HEAD)"
 git push -q origin main
 git push -q origin "$r1:refs/pull/551/head"
+# A run picked the nightly before this merge, and knope pushes after it.
+git checkout -q --detach "$n1"
+run knope prepare-release
+if [[ "$ran_status" != 0 && "$ran_out" == *"main is at 0.1.55 now, not 0.1.54"* &&
+  "$(git rev-parse refs/remotes/origin/release)" == "$r1" ]]; then
+  pass "a release merged after the pick stops the push"
+else
+  fail "a release merged after the pick stops the push" "exit $ran_status: $ran_out"
+fi
+git checkout -q main
+git branch -q -D release
 if [[ -f .changeset/second-fix.md && ! -f .changeset/first-fix.md ]]; then
   pass "a changeset added after the nightly stays for the next release"
 else
@@ -278,6 +289,11 @@ git reset -q --hard "$n3^"
 nightly 0.1.56-nightly.20261215.0 4
 git reset -q --hard "$n3"
 expect "keeps the newer nightly skip_soak chose" 0 "keeping it" "$pick"
+# knope pushed the skip_soak branch, then failed to open the pull request.
+FAKE_NO_PR=1 expect "a failed skip_soak pull request is rebuilt on its nightly" 0 "commit=$n3" "$pick"
+git checkout -q main
+expect "a plain --regenerate keeps the newer nightly" 0 "commit=$n3" "$pick" --regenerate
+git checkout -q main
 
 # A soaked nightly with no changesets has nothing to release.
 git push -q origin --delete release

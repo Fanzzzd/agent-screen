@@ -18,13 +18,14 @@
 # Prints, and writes to $GITHUB_OUTPUT when set:
 #   update=true|false
 #   commit=<sha>, nightly=<tag>   with update=true
-# update=false when no nightly qualifies, or when origin's release branch
-# already sits on that nightly or on a newer one of main's version, as
-# after --skip-soak, and an open pull request has that branch's head. knope
-# pushes the branch before it opens the pull request, so a run after a
-# failed opening rebuilds it. --regenerate rebuilds it anyway. With
-# update=true it checks the nightly's commit out, detached, for
-# `knope prepare-release`.
+# When origin's release branch sits on a newer nightly of main's version,
+# as after --skip-soak, that nightly stays the pick. update=false when no
+# nightly qualifies, or when the branch already sits on the pick and an
+# open pull request has its head. knope pushes the branch before it opens
+# the pull request, so a run after a failed opening rebuilds it.
+# --regenerate rebuilds it anyway. With update=true it checks the pick out,
+# detached, for `knope prepare-release`, and installs a pre-push hook that
+# refuses the push when main's version changed meanwhile.
 #
 # Usage: release-nightly.sh [--skip-soak] [--regenerate]
 # Needs GITHUB_REPOSITORY and gh with a token that reads pull requests.
@@ -110,6 +111,20 @@ fi
 echo "$picked_tag at $picked is the newest soaked nightly of main since $version."
 [[ -n "$fresh" ]] && echo "The newer $fresh."
 
+# A newer nightly the branch carries, as --skip-soak leaves it, stays
+# until a newer one soaks, even when the branch is rebuilt.
+base="$(git rev-parse -q --verify 'refs/remotes/origin/release^1^{commit}' || true)"
+if [[ -n "$base" && "$base" != "$picked" ]] && git merge-base --is-ancestor "$picked" "$base" &&
+  current "$base"; then
+  base_tag="$(git for-each-ref --sort=-taggerdate --count=1 --format='%(refname:short)' \
+    --points-at "$base" refs/tags/nightly-build/)"
+  if [[ -n "$base_tag" ]]; then
+    echo "The release branch sits on a newer nightly, $base_tag; keeping it."
+    picked="$base"
+    picked_tag="$base_tag"
+  fi
+fi
+
 if ! git ls-tree --name-only "$picked" .changeset/ | grep -q '\.md$'; then
   echo "$picked_tag has no changesets: nothing to release."
   out "update=false"
@@ -128,24 +143,35 @@ pull_request_open() {
   grep -qxF "$head" <<< "$heads"
 }
 
-base="$(git rev-parse -q --verify 'refs/remotes/origin/release^1^{commit}' || true)"
-if [[ "$regenerate" != true && -n "$base" ]] && ! pull_request_open; then
-  echo "No open pull request has the release branch's head; rebuilding it."
-elif [[ "$regenerate" != true && -n "$base" ]]; then
-  if [[ "$base" == "$picked" ]]; then
+if [[ "$regenerate" != true && "$base" == "$picked" ]]; then
+  if pull_request_open; then
     echo "The release branch already sits on $picked_tag."
     out "update=false"
     exit 0
   fi
-  # A newer nightly the branch carries, as --skip-soak leaves it, stays
-  # until a newer one soaks.
-  if git merge-base --is-ancestor "$picked" "$base" && current "$base" &&
-    [[ -n "$(git for-each-ref --points-at "$base" refs/tags/nightly-build/)" ]]; then
-    echo "The release branch sits on a newer nightly, at $base; keeping it."
-    out "update=false"
-    exit 0
-  fi
+  echo "No open pull request has the release branch's head; rebuilding it."
 fi
+
+# knope pushes the release branch itself. A release pull request merged
+# since this run read main bumps main's version, and the branch built here
+# would bring an old release back: the hook re-reads main just before the
+# push and refuses it then.
+hook="$(git rev-parse --git-path hooks/pre-push)"
+mkdir -p "$(dirname "$hook")"
+cat > "$hook" << HOOK
+#!/usr/bin/env bash
+set -euo pipefail
+# Only an update of the release branch, not its deletion.
+updates="\$(awk '\$3 == "refs/heads/release" && \$2 !~ /^0+\$/')"
+[[ -n "\$updates" ]] || exit 0
+git fetch -q --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+now="\$(git show refs/remotes/origin/main:apps/macos/Cargo.toml | awk -F'"' '/^version/ { print \$2; exit }')"
+if [[ "\$now" != "$version" ]]; then
+  echo "::error::main is at \$now now, not $version: a release merged since $picked_tag was picked. Not pushing the release branch."
+  exit 1
+fi
+HOOK
+chmod +x "$hook"
 
 git checkout -q --detach "$picked"
 out "update=true"
