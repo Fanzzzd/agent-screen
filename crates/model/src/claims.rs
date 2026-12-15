@@ -20,6 +20,9 @@ pub struct Claims {
     /// is not the one looked at (`stranding`).
     generations: BTreeMap<u32, u64>,
     next_generation: u64,
+    /// Windows a move of Agent Screen's is taking somewhere now, each with
+    /// how many moves.
+    moving: BTreeMap<u32, usize>,
 }
 
 impl Claims {
@@ -29,6 +32,7 @@ impl Claims {
             windows: BTreeMap::new(),
             generations: BTreeMap::new(),
             next_generation: 0,
+            moving: BTreeMap::new(),
         }
     }
 
@@ -63,6 +67,37 @@ impl Claims {
         self.next_generation += 1;
         self.generations.insert(window, self.next_generation);
         self.windows.insert(window, display) != Some(display)
+    }
+
+    /// A move of a window begins. A claimed window's claim gets a new
+    /// generation, so whatever was read of it before isn't trusted.
+    pub fn begin_move(&mut self, window: u32) {
+        *self.moving.entry(window).or_insert(0) += 1;
+        self.renew(window);
+    }
+
+    /// A move of a window ended, done or not. A claimed window's claim gets
+    /// a new generation: a frame read while it moved is stale.
+    pub fn end_move(&mut self, window: u32) {
+        if let Some(count) = self.moving.get_mut(&window) {
+            *count -= 1;
+            if *count == 0 {
+                self.moving.remove(&window);
+            }
+        }
+        self.renew(window);
+    }
+
+    /// Whether a move of the window is under way.
+    pub fn is_moving(&self, window: u32) -> bool {
+        self.moving.contains_key(&window)
+    }
+
+    fn renew(&mut self, window: u32) {
+        if let Some(generation) = self.generations.get_mut(&window) {
+            self.next_generation += 1;
+            *generation = self.next_generation;
+        }
     }
 
     /// The generation of a window's claim, None when it isn't claimed.

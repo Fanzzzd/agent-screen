@@ -122,15 +122,14 @@ static STRANDINGS: Mutex<Strandings> = Mutex::new(Strandings::new());
 /// How long after a display change `heal` waits for the layout to settle.
 const SETTLE: Duration = Duration::from_secs(2);
 
-/// Windows a move of ours is taking somewhere now, each with how many
-/// moves: `heal` leaves their claims alone.
-static MOVING: Mutex<std::collections::BTreeMap<u32, usize>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
-/// Note a window as moving for as long as the guard lives. Take it before
-/// [`moving_into`], so the claim it makes and the move both count.
+/// Note a window as moving for as long as the guard lives
+/// (`Claims::begin_move`). Take it before [`moving_into`], so the claim it
+/// makes and the move both count.
 pub(crate) fn moving(window: u32) -> Moving {
-    *MOVING.lock().entry(window).or_insert(0) += 1;
+    change(|c| {
+        c.begin_move(window);
+        false
+    });
     Moving(window)
 }
 
@@ -138,13 +137,11 @@ pub(crate) struct Moving(u32);
 
 impl Drop for Moving {
     fn drop(&mut self) {
-        let mut moving = MOVING.lock();
-        if let Some(count) = moving.get_mut(&self.0) {
-            *count -= 1;
-            if *count == 0 {
-                moving.remove(&self.0);
-            }
-        }
+        let window = self.0;
+        change(|c| {
+            c.end_move(window);
+            false
+        });
     }
 }
 
@@ -190,12 +187,10 @@ pub(crate) fn heal() {
         return;
     }
     let screens = screens();
+    // The claims, with their generations and moves, before the frames.
+    let before = CLAIMS.lock().desired().clone();
     let frames = super::cg::window_frames(&claimed);
-    let seen = stranded(
-        CLAIMS.lock().desired(),
-        |w| frames.get(&w).copied(),
-        &screens,
-    );
+    let seen = stranded(&before, |w| frames.get(&w).copied(), &screens);
     let due = STRANDINGS
         .lock()
         .due(layout.generation, &seen, Instant::now(), STRANDED_GRACE);
@@ -204,20 +199,21 @@ pub(crate) fn heal() {
     }
     // Looked at again just before: one an agent moved meanwhile stays.
     let ids: Vec<u32> = due.iter().map(|&(w, _)| w).collect();
+    let before = CLAIMS.lock().desired().clone();
     let frames = super::cg::window_frames(&ids);
+    let still = stranded(&before, |w| frames.get(&w).copied(), &screens);
     let mut released = Vec::new();
     let mut relaid = false;
     change(|c| {
-        // Under the claims lock, so no claim slips in between.
+        // Under the claims lock, so no claim or move slips in between: a
+        // move begun or ended since `before` renewed the generation.
         if super::cg::display_change_state() != layout || super::cg::displays_changed_within(SETTLE)
         {
             relaid = true;
             return false;
         }
-        let still = stranded(c, |w| frames.get(&w).copied(), &screens);
-        let moving = MOVING.lock();
         for &(window, generation) in due.iter().filter(|s| still.contains(s)) {
-            if !moving.contains_key(&window) && c.release_if(window, generation) {
+            if !c.is_moving(window) && c.release_if(window, generation) {
                 released.push(window);
             }
         }

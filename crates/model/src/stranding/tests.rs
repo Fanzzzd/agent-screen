@@ -224,3 +224,52 @@ fn a_failed_release_write_is_retried_with_no_change_after_it() {
     assert!(!file.contains("153103"));
     assert!(file.contains("166832"));
 }
+
+#[test]
+fn a_move_that_ends_after_the_second_read_keeps_its_claim() {
+    let (mut claims, screens) = incident();
+    let start = crate::test_instant();
+    let on_built_in = |_| Some(rect(100.0, 100.0, 400.0, 300.0));
+    let mut strandings = Strandings::new();
+    // First round: seen stranded.
+    let seen = stranded(&claims, on_built_in, &screens);
+    assert!(strandings.due(1, &seen, start, GRACE).is_empty());
+    // Second round, after the grace: the claims are read, then the frames,
+    // while the window still sits on the built-in.
+    let before = claims.clone();
+    let seen = stranded(&before, on_built_in, &screens);
+    let due = strandings.due(1, &seen, start + GRACE, GRACE);
+    let sighting = due.iter().find(|s| s.0 == 153_103).copied();
+    assert!(sighting.is_some());
+    let (window, generation) = sighting.unwrap_or_default();
+    // An agent's move, waiting on an App Turn, begins and ends before the
+    // release: the window is on its Agent Display now.
+    claims.begin_move(window);
+    claims.claim(window, 736);
+    claims.end_move(window);
+    assert!(!claims.release_if(window, generation));
+    assert_eq!(claims.display_of(window), Some(736));
+}
+
+#[test]
+fn a_window_moving_when_the_claims_are_read_is_not_stranded() {
+    let (mut claims, screens) = incident();
+    let on_built_in = |_| Some(rect(100.0, 100.0, 400.0, 300.0));
+    claims.begin_move(153_103);
+    let generation = claims.generation_of(153_103);
+    let before = claims.clone();
+    // Its frame still shows the built-in: the move hasn't landed.
+    assert!(!ids(&stranded(&before, on_built_in, &screens)).contains(&153_103));
+    assert!(ids(&stranded(&before, on_built_in, &screens)).contains(&166_832));
+    // Its move ends: the claim is new, and a frame read meanwhile is stale.
+    claims.end_move(153_103);
+    assert!(!claims.is_moving(153_103));
+    assert_ne!(claims.generation_of(153_103), generation);
+    // Two moves at once: still moving until both end.
+    claims.begin_move(7);
+    claims.begin_move(7);
+    claims.end_move(7);
+    assert!(claims.is_moving(7));
+    claims.end_move(7);
+    assert!(!claims.is_moving(7));
+}

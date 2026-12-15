@@ -36,7 +36,9 @@ pub type Sighting = (u32, u64);
 /// no other display, while the display they are claimed for is online. A
 /// window whose middle is also on an Agent Display, on `AeroSpace`'s closet
 /// or on no display (parked off screen), or whose frame can't be read,
-/// keeps its claim, and so does one claimed for a display that is offline.
+/// keeps its claim, and so does one claimed for a display that is offline
+/// or one a move is taking somewhere. Read `claims` before the frames:
+/// a claim that moved since then has a newer generation.
 pub fn stranded(
     claims: &Claims,
     frame_of: impl Fn(u32) -> Option<Rect>,
@@ -45,7 +47,9 @@ pub fn stranded(
     let online = |display: u32| screens.iter().any(|s| s.id == display);
     claims
         .windows()
-        .filter(|&(_, display)| claims.has_display(display) && online(display))
+        .filter(|&(window, display)| {
+            claims.has_display(display) && online(display) && !claims.is_moving(window)
+        })
         .filter(|&(window, _)| {
             frame_of(window)
                 .and_then(usable_frame)
