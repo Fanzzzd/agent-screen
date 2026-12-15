@@ -128,6 +128,15 @@ impl Claims {
             .map(|&(display, _)| display)
     }
 
+    /// Whether `point` is on a claimed display among the `online` ones: a
+    /// window going back to the user whose frame's middle is there would
+    /// land on an Agent Display, whatever its size.
+    pub fn claimed_at(&self, point: (f64, f64), online: &[(u32, Rect)]) -> bool {
+        self.claimed_bounds(online)
+            .iter()
+            .any(|b| b.contains(point))
+    }
+
     /// The bounds of the claimed displays among the `online` ones.
     pub fn claimed_bounds(&self, online: &[(u32, Rect)]) -> Vec<Rect> {
         online
@@ -331,6 +340,19 @@ mod tests {
         assert_eq!(move_claim(MoveFor::User, false), MoveClaim::Leave);
         // Main was spare 736: giving a user window back there claimed it.
         assert_eq!(move_claim(MoveFor::User, true), MoveClaim::Refuse);
+    }
+
+    #[test]
+    fn a_smaller_window_inside_a_claimed_display_is_on_it() {
+        let mut claims = Claims::new();
+        claims.add_display(736);
+        // The built-in went after the return picked it, and spare 736 took
+        // its place: an 800x600 frame there is no display's whole bounds.
+        let online = [(736, Rect::new(0.0, 0.0, 1280.0, 800.0))];
+        let frame = Rect::new(240.0, 100.0, 800.0, 600.0);
+        assert_eq!(claims.display_at(frame, &online), None);
+        assert!(claims.claimed_at(frame.mid(), &online));
+        assert!(!claims.claimed_at((1500.0, 400.0), &online));
     }
 
     #[test]

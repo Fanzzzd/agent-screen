@@ -311,7 +311,7 @@ pub(crate) fn return_reopened_if(
         }
         // Never onto an Agent Display macOS made main, and never claimed.
         let placement = Placement::Centered {
-            size: cg::window_size(target.window_id),
+            size: ax::return_size(target),
             near: None,
         };
         let Return::Placed { frame, .. } = cg::return_to(placement) else {

@@ -102,7 +102,11 @@ pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> MoveClaim 
     };
     let mut decision = MoveClaim::Leave;
     change(|c| {
-        decision = move_claim(purpose, c.display_at(bounds, &online).is_some());
+        // A return refuses any frame whose middle is on a claimed display,
+        // a window smaller than the display included (`Claims::claimed_at`).
+        let onto = c.display_at(bounds, &online).is_some()
+            || (purpose == MoveFor::User && c.claimed_at(bounds.mid(), &online));
+        decision = move_claim(purpose, onto);
         decision == MoveClaim::Claim && c.moving_into(window, bounds, &online)
     });
     if decision == MoveClaim::Refuse {

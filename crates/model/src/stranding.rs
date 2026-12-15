@@ -116,6 +116,20 @@ pub enum Placement {
     BelowTop { size: (f64, f64), inset: f64 },
 }
 
+/// The size a return assumes when neither the window list nor
+/// Accessibility gives one.
+pub const DEFAULT_SIZE: (f64, f64) = (800.0, 600.0);
+
+/// A window's size for its return: the window list's frame when it is one
+/// (`usable_frame`), else Accessibility's size when that is one, else
+/// `DEFAULT_SIZE`.
+pub fn window_size(listed: Option<Rect>, ax: impl FnOnce() -> Option<(f64, f64)>) -> (f64, f64) {
+    listed
+        .and_then(usable_frame)
+        .or_else(|| ax().and_then(|(w, h)| usable_frame(Rect::new(0.0, 0.0, w, h))))
+        .map_or(DEFAULT_SIZE, |frame| (frame.width, frame.height))
+}
+
 /// The margin a centered window keeps from each edge of its display.
 pub const CENTERED_MARGIN: f64 = 40.0;
 
@@ -189,7 +203,7 @@ fn lay(placement: Placement, (width, height): (f64, f64), bounds: Rect) -> Rect 
 
 /// Whether `point` is on a display of the user's and on no Agent Display
 /// or closet.
-fn users_only_at(point: (f64, f64), screens: &[Screen]) -> bool {
+pub fn users_only_at(point: (f64, f64), screens: &[Screen]) -> bool {
     let mut on_user = false;
     for screen in screens.iter().filter(|s| s.bounds.contains(point)) {
         if screen.role != DisplayRole::User {

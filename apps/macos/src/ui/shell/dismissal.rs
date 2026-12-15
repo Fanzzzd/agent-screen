@@ -369,26 +369,30 @@ impl Shell {
         // Keys typed in the Viewer must not follow the window home.
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
         let main_name = main_screen_name();
-        // The app's new windows go to the screen this window came from.
-        // The catch picks again when a window opens (`cg::return_to`).
-        // It is the catch's hint only: the catch lays each window itself.
-        let placement = home.as_ref().map_or_else(
-            || Placement::Centered {
-                size: crate::mac::cg::window_size(target.window_id),
-                near: None,
-            },
-            |h| Placement::Restore(h.frame),
-        );
-        let screen = match crate::mac::cg::return_to(placement) {
-            Return::Home { screen, .. } | Return::Placed { screen, .. } => screen.bounds,
-            Return::Stay => crate::mac::cg::display_bounds(crate::mac::cg::main_display()),
-        };
         cx.spawn(async move |this, cx| {
             // After the agent's input already queued for the display.
             forwarder.forget_target(target).await;
-            let left = cx
+            let (left, screen) = cx
                 .background_executor()
                 .spawn(async move {
+                    // The app's new windows go to the screen this window came
+                    // from (`cg::return_to`). It is the catch's hint only: the
+                    // catch lays each window itself.
+                    let placement = home.as_ref().map_or(
+                        Placement::Centered {
+                            size: agent_screen_model::stranding::DEFAULT_SIZE,
+                            near: None,
+                        },
+                        |h| Placement::Restore(h.frame),
+                    );
+                    let screen = match crate::mac::cg::return_to(placement) {
+                        Return::Home { screen, .. } | Return::Placed { screen, .. } => {
+                            screen.bounds
+                        }
+                        Return::Stay => {
+                            crate::mac::cg::display_bounds(crate::mac::cg::main_display())
+                        }
+                    };
                     // Only on evidence it left: on screen, off the display.
                     // A minimized window, or one of a hidden app, is off the
                     // on-screen list and still moves home.
@@ -400,7 +404,7 @@ impl Shell {
                             "display {id}: window {} already left the display; it stays where it is",
                             target.window_id
                         );
-                        return true;
+                        return (true, screen);
                     }
                     let left = windows::return_home(target.window_id, || {
                         dismissal::give_back(target, home.as_ref(), main_name.as_deref())
@@ -408,7 +412,9 @@ impl Shell {
                     // A window that closed meanwhile has left too: nothing
                     // to show again. Minimized and hidden windows are off
                     // the on-screen list, so ask for this one by id.
-                    left || crate::mac::cg::window_bounds(target.window_id).is_none()
+                    let left =
+                        left || crate::mac::cg::window_bounds(target.window_id).is_none();
+                    (left, screen)
                 })
                 .await;
             if !left {

@@ -604,3 +604,22 @@ fn a_prompt_below_the_top_is_checked_where_it_lands() {
         }
     );
 }
+
+#[test]
+fn a_window_list_entry_without_a_frame_takes_the_accessibility_size() {
+    let listed = rect(100.0, 100.0, 640.0, 480.0);
+    assert_eq!(
+        window_size(Some(listed), || Some((1.0, 1.0))),
+        (640.0, 480.0)
+    );
+    // Missing or zero bounds: Accessibility's size, which can move it.
+    assert_eq!(window_size(None, || Some((700.0, 500.0))), (700.0, 500.0));
+    let zero = rect(0.0, 0.0, 0.0, 0.0);
+    assert_eq!(
+        window_size(Some(zero), || Some((700.0, 500.0))),
+        (700.0, 500.0)
+    );
+    // Neither gives one: the default.
+    assert_eq!(window_size(Some(zero), || None), DEFAULT_SIZE);
+    assert_eq!(window_size(None, || Some((0.0, 0.0))), DEFAULT_SIZE);
+}

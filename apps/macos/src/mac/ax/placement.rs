@@ -145,6 +145,10 @@ pub(crate) fn set_element_frame_if(
         return Err(MoveError::Rejected);
     }
     move_element_with(window, frame, still_valid, || {
+        // The displays may have changed since `cg::return_to` checked it.
+        if !crate::mac::cg::still_clear(frame) {
+            return Err(MoveError::Cancelled);
+        }
         let at = || set_position_if(window, frame.x, frame.y, still_valid);
         match at() {
             None if !still_valid() => return Err(MoveError::Cancelled),
@@ -178,10 +182,25 @@ pub(crate) fn set_frame_into_if(
 }
 
 /// A window element's size, as Accessibility reports it.
-pub(crate) fn element_size(window: &AXUIElement) -> Option<(f64, f64)> {
+fn element_size(window: &AXUIElement) -> Option<(f64, f64)> {
     attribute(window, "AXSize")
         .and_then(|v| size_value(&v))
         .map(|size| (size.width, size.height))
+}
+
+/// A window's size for its return (`stranding::window_size`): the window
+/// list's frame, else Accessibility's size, else the default. Blocking.
+pub(crate) fn return_size(target: WindowTarget) -> (f64, f64) {
+    agent_screen_model::stranding::window_size(
+        crate::mac::cg::window_bounds(target.window_id),
+        || window_element(target).and_then(|w| element_size(&w)),
+    )
+}
+
+/// `return_size` for a window element. Blocking.
+pub(crate) fn element_return_size(window: &AXUIElement) -> (f64, f64) {
+    let listed = window_id(window).and_then(crate::mac::cg::window_bounds);
+    agent_screen_model::stranding::window_size(listed, || element_size(window))
 }
 
 /// Move a window onto `bounds` with `write`, claiming it first when it

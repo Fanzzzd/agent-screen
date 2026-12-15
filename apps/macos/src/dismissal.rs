@@ -331,7 +331,7 @@ pub(crate) fn give_back(
         }
     }
     let centered = Placement::Centered {
-        size: cg::window_size(window),
+        size: ax::return_size(target),
         near: None,
     };
     to_user_screen(target, main_name, cg::return_to(centered))

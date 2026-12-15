@@ -573,7 +573,7 @@ fn follow_aerospace_unless(
 fn return_users_window(window: &AXUIElement, home: Rect) {
     use agent_screen_model::stranding::{Placement, Return};
     let placement = Placement::Centered {
-        size: ax::element_size(window).unwrap_or((800.0, 600.0)),
+        size: ax::element_return_size(window),
         near: Some(home.mid()),
     };
     let Return::Placed { frame, .. } = crate::mac::cg::return_to(placement) else {
