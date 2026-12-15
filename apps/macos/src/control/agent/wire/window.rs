@@ -229,12 +229,13 @@ pub(in crate::control) fn set_disposition_params(
     })
 }
 
-/// Optional traversal scope is strict even on the raw control socket.
+/// Optional traversal scope is strict even on the raw control socket,
+/// matching `int_gate::whole` so whole floats such as `2.0` behave the same
+/// as integer literals.
 pub(in crate::control) fn read_scope(p: &Args<'_>) -> Result<Scope, ControlError> {
     let number = |key: &str| match p.raw().get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
+        Some(value) => crate::control::agent::int_gate::whole(value)
             .and_then(|n| usize::try_from(n).ok())
             .map(Some)
             .ok_or_else(|| ControlError::invalid(format!("{key} must be a non-negative integer"))),

@@ -38,12 +38,12 @@ Use `CONTEXT.md` for domain terminology and this table to jump straight to the r
 | **Web Preview (ADR 0019)** | `web_preview.rs` | `screenshot/` | `web/{mod,feed,encode,http}.rs` | — |
 | **Recording** | `recording_playback.rs` | `recording/`, `mux.rs`, `playback.rs` | `control/agent/screenshot.rs` | `recordings.rs` |
 | **Settings, Setup, Notes, Reports & Updates** | `settings.rs`, `app_notes.rs`, `report/`, `crash.rs`, `uc/`, `update.rs`, `assist.rs`, `location.rs`, `wallpaper.rs` | `permissions.rs`, `assist.rs`, `uc.rs`, `update.rs`, `relocate.rs`, `keychain.rs` | `state.rs`, `app_notes.rs`, `control/app_notes.rs`, `reports.rs`, `crash.rs`, `logger.rs` | `setup/`, `cards/{crash,report,update}.rs`, `shell/{setup,setup_clients,setup_permissions}.rs` |
-| **Phone Screens (ADR 0033)** | `phone.rs`, `phone_tree.rs`, `scrcpy.rs`, `display_policy.rs` | `native/` (`ProcSocket.m`, `VideoDecoder.m`) | `phone/`, `control/phone.rs`, `core/phones.rs` | `device_card.rs`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
+| **Phone Screens (ADR 0033)** | `phone.rs`, `phone_tree.rs`, `scrcpy.rs`, `display_policy.rs` | `native/` (`ProcSocket.m`, `VideoDecoder.m`) | `phone/`, `control/phone/`, `core/phones.rs` | `device_card.rs`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
 | **MCP Pipe & Tools** | `mcp_process.rs`, `diagnostics.rs` | — | `crates/mcp/src/{pipe,host,tools,install,ledger,report}/` | — |
 
 ## Module Conventions
 
 - **800-line ceiling**: every source file outside `vendor/` must stay at or below 800 lines (`.github/scripts/check-file-lines.py`).
 - **One feature, one folder**: group related state, logic, and tests inside a module directory (`mod.rs` as the narrow interface, private/crate-internal submodules, no `#[path]` test includes).
-- **Explicit dependencies, no silent fallbacks**: pass OS/policy adapters explicitly (like `input_queue::Gate`), validate required control parameters with `Args::require_str` / `require_int`, and surface errors rather than mapping failures to empty defaults.
+- **Explicit dependencies, no silent fallbacks**: pass OS/policy adapters explicitly (like `input_queue::Gate`), decode production control parameters through sealed `Args` in `control/agent/wire/` (and debug parameters with `DebugArgs::require_str` / `require_int`), and surface errors rather than mapping failures to empty defaults.
 - **Keep `tests/e2e/src/select/paths.rs` in sync**: every source file or folder maps to its e2e test areas (`select::tests::every_source_file_is_mapped`).

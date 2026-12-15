@@ -61,6 +61,25 @@ pub(in crate::control) fn click_params(p: &Args<'_>) -> Result<ClickParams, Cont
     })
 }
 
+/// Phone `click` decoder: refuses `realInput` first and any non-empty
+/// `modifiers` array (including whitespace or non-string entries) second,
+/// before decoding button and click count.
+pub(in crate::control) fn phone_click_params(p: &Args<'_>) -> Result<ClickParams, ControlError> {
+    if p.flag("realInput") {
+        return Err(ControlError::invalid(
+            "real_input doesn't apply to a phone: input already goes straight to it",
+        ));
+    }
+    if p.raw()
+        .get("modifiers")
+        .and_then(Value::as_array)
+        .is_some_and(|m| !m.is_empty())
+    {
+        return Err(ControlError::invalid("a tap on a phone takes no modifiers"));
+    }
+    click_params(p)
+}
+
 pub(in crate::control) fn drag_button_or_left(p: &Args<'_>) -> Button {
     Button::parse(p.string("button").as_deref().unwrap_or("left")).unwrap_or(Button::Left)
 }

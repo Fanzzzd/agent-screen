@@ -209,3 +209,76 @@ fn set_disposition_and_queue_helpers_preserve_contract() {
     ))));
     assert!(!has_phone_arg(&Args::new(&params(json!({})))));
 }
+
+#[test]
+fn phone_click_rejects_real_input_and_nonempty_modifiers_before_button() {
+    let real_first = params(json!({
+        "x": 10,
+        "y": 20,
+        "realInput": true,
+        "modifiers": ["shift"],
+        "button": "bogus"
+    }));
+    assert_eq!(
+        phone_click_params(&Args::new(&real_first))
+            .unwrap_err()
+            .message,
+        "real_input doesn't apply to a phone: input already goes straight to it"
+    );
+
+    for bad_mods in [json!([" "]), json!([1]), json!(["shift"])] {
+        let p = params(json!({
+            "x": 10,
+            "y": 20,
+            "modifiers": bad_mods,
+            "button": "bogus"
+        }));
+        let err = phone_click_params(&Args::new(&p)).unwrap_err();
+        assert_eq!(err.code, "invalid");
+        assert_eq!(err.message, "a tap on a phone takes no modifiers");
+    }
+
+    for ok in [
+        json!({ "x": 10, "y": 20 }),
+        json!({ "x": 10, "y": 20, "modifiers": [] }),
+    ] {
+        let p = params(ok);
+        let parsed = phone_click_params(&Args::new(&p)).unwrap();
+        assert_eq!(parsed.button, crate::mac::input::Button::Left);
+        assert_eq!(parsed.count, 1);
+        assert!(!parsed.real_input);
+    }
+
+    let bad_button = params(json!({ "x": 10, "y": 20, "button": "bogus" }));
+    assert_eq!(
+        phone_click_params(&Args::new(&bad_button))
+            .unwrap_err()
+            .message,
+        "unknown button bogus"
+    );
+}
+
+#[test]
+fn scope_accepts_integers_and_whole_floats_and_rejects_malformed() {
+    let whole_floats = params(json!({ "windowId": 1, "root": 1.0, "maxDepth": 2.0 }));
+    let scope = read_scope(&Args::new(&whole_floats)).unwrap();
+    assert_eq!((scope.root, scope.max_depth), (Some(1), Some(2)));
+
+    let ints = params(json!({ "windowId": 1, "root": 0, "maxDepth": 3 }));
+    let scope = read_scope(&Args::new(&ints)).unwrap();
+    assert_eq!((scope.root, scope.max_depth), (Some(0), Some(3)));
+
+    let omitted = params(json!({ "windowId": 1, "root": null }));
+    let scope = read_scope(&Args::new(&omitted)).unwrap();
+    assert_eq!((scope.root, scope.max_depth), (None, None));
+
+    for bad in [
+        json!({ "root": -1.0 }),
+        json!({ "maxDepth": 2.5 }),
+        json!({ "root": "1" }),
+        json!({ "maxDepth": true }),
+    ] {
+        let p = params(bad);
+        assert_eq!(read_scope(&Args::new(&p)).unwrap_err().code, "invalid");
+    }
+}

@@ -16,15 +16,7 @@ pub(super) async fn click(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let click = wire::click_params(p)?;
-    if click.real_input {
-        return Err(ControlError::invalid(
-            "real_input doesn't apply to a phone: input already goes straight to it",
-        ));
-    }
-    if click.modifiers != crate::keychord::Modifiers::default() {
-        return Err(ControlError::invalid("a tap on a phone takes no modifiers"));
-    }
+    let click = wire::phone_click_params(p)?;
     let kind = match (click.button, click.count) {
         (Button::Left, 1) => ActionKind::Tap,
         (Button::Left, 2) => ActionKind::DoubleTap,
