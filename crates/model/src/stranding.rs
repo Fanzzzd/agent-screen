@@ -5,8 +5,8 @@
 //! window was given back while an Agent Display was the main display.
 
 use crate::claims::Claims;
-use crate::model::{DisplayRole, Rect};
-use std::collections::BTreeMap;
+use crate::model::{DisplayRole, Displays, Rect};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 /// An active display, by its hardware role: another Agent Screen
@@ -29,6 +29,38 @@ pub fn usable_frame(frame: Rect) -> Option<Rect> {
     (finite && frame.width > 0.0 && frame.height > 0.0).then_some(frame)
 }
 
+/// The windows Agent Screen still holds, whose claims a self-heal leaves
+/// alone wherever they are: recorded on a display (one waiting for a
+/// repark included), on the Transit Display, or made by an app
+/// `launch_app` started for a display, unless the user took it back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub windows: BTreeSet<u32>,
+    pub pids: BTreeSet<i32>,
+    pub returned: BTreeSet<u32>,
+}
+
+impl Held {
+    /// What `displays` hold.
+    pub fn of<H>(displays: &Displays<H>) -> Self {
+        let mut held = Self::default();
+        held.windows.extend(displays.recorded_owners().into_keys());
+        held.windows
+            .extend(displays.transit.windows().map(|w| w.target.window_id));
+        for display in &displays.list {
+            held.pids.extend(display.started.iter().copied());
+            held.returned.extend(display.returned.iter().copied());
+        }
+        held
+    }
+
+    /// Whether window `window` of process `pid` is held.
+    pub fn holds(&self, window: u32, pid: i32) -> bool {
+        self.windows.contains(&window)
+            || (self.pids.contains(&pid) && !self.returned.contains(&window))
+    }
+}
+
 /// A claim seen stranded: the window and the generation of its claim.
 pub type Sighting = (u32, u64);
 
@@ -37,11 +69,14 @@ pub type Sighting = (u32, u64);
 /// window whose middle is also on an Agent Display, on `AeroSpace`'s closet
 /// or on no display (parked off screen), or whose frame can't be read,
 /// keeps its claim, and so does one claimed for a display that is offline
-/// or one a move is taking somewhere. Read `claims` before the frames:
-/// a claim that moved since then has a newer generation.
+/// or one a move is taking somewhere, and every window Agent Screen holds
+/// (`held`). `listed` gives a window's owner pid and frame. Read `claims`
+/// and `held` before the frames: a claim that moved since then has a
+/// newer generation.
 pub fn stranded(
     claims: &Claims,
-    frame_of: impl Fn(u32) -> Option<Rect>,
+    held: &Held,
+    listed: impl Fn(u32) -> Option<(i32, Rect)>,
     screens: &[Screen],
 ) -> Vec<Sighting> {
     let online = |display: u32| screens.iter().any(|s| s.id == display);
@@ -51,9 +86,11 @@ pub fn stranded(
             claims.has_display(display) && online(display) && !claims.is_moving(window)
         })
         .filter(|&(window, _)| {
-            frame_of(window)
-                .and_then(usable_frame)
-                .is_some_and(|frame| only_users_at(frame.mid(), claims, screens))
+            listed(window).is_some_and(|(pid, frame)| {
+                !held.holds(window, pid)
+                    && usable_frame(frame)
+                        .is_some_and(|frame| only_users_at(frame.mid(), claims, screens))
+            })
         })
         .filter_map(|(window, _)| claims.generation_of(window).map(|g| (window, g)))
         .collect()

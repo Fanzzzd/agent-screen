@@ -89,10 +89,12 @@ pub(crate) fn place_if(
         // learns of a new window a moment late: move those directly. Run the
         // CG PID check BEFORE the final `still_valid()` ownership check (#413).
         let aero_valid = || pid_matches() && still_valid();
+        let moving = crate::mac::claims::moving(target.window_id);
         let Err(refused) = aerospace.move_to_monitor_if(target.window_id, &monitor, aero_valid)
         else {
             return Ok(());
         };
+        drop(moving);
         if !still_valid() {
             return Err("the display ended".into());
         }

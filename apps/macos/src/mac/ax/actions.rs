@@ -254,6 +254,8 @@ pub(super) fn with_moves_direct_if<T>(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
+    // Every Accessibility move counts as one for the claims' self-heal.
+    let _moving = window_id(window).map(crate::mac::claims::moving);
     let mut pid = 0;
     // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     let app = (unsafe { window.pid(NonNull::from(&mut pid)) } == AXError::Success).then(|| {
@@ -289,12 +291,15 @@ pub(super) fn with_moves_direct_if<T>(
 }
 
 /// While `VoiceOver`'s `AXEnhancedUserInterface` is on, Chromium animates
-/// window moves and resizes, slowly. Turn it off around a move.
+/// window moves and resizes, slowly. Turn it off around a move. The window
+/// counts as moving meanwhile (`claims::moving`), as with
+/// `with_moves_direct_if`: every Accessibility move comes through these two.
 pub(super) fn with_moves_direct<T>(
     window: &AXUIElement,
     timeout_secs: Option<f32>,
     f: impl FnOnce() -> T,
 ) -> T {
+    let _moving = window_id(window).map(crate::mac::claims::moving);
     let mut pid = 0;
     // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
     let app = (unsafe { window.pid(NonNull::from(&mut pid)) } == AXError::Success).then(|| {

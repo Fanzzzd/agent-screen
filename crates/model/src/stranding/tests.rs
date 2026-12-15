@@ -31,6 +31,23 @@ fn incident() -> (Claims, Vec<Screen>) {
     (claims, screens)
 }
 
+/// The pid every window in these tests belongs to, unless one says.
+const PID: i32 = 400;
+
+/// `stranded` for windows Agent Screen holds none of.
+fn strand(
+    claims: &Claims,
+    frames: impl Fn(u32) -> Option<Rect>,
+    screens: &[Screen],
+) -> Vec<Sighting> {
+    stranded(
+        claims,
+        &Held::default(),
+        |w| frames(w).map(|r| (PID, r)),
+        screens,
+    )
+}
+
 fn ids(sightings: &[Sighting]) -> Vec<u32> {
     sightings.iter().map(|&(w, _)| w).collect()
 }
@@ -50,11 +67,11 @@ fn windows_claimed_for_a_spare_but_back_on_the_built_in_are_stranded() {
         _ => None,
     };
     assert_eq!(
-        ids(&stranded(&claims, frames, &screens)),
+        ids(&strand(&claims, frames, &screens)),
         vec![153_103, 166_832]
     );
     // Its frame unreadable, a window keeps its claim.
-    assert!(stranded(&claims, |_| None, &screens).is_empty());
+    assert!(strand(&claims, |_| None, &screens).is_empty());
 }
 
 #[test]
@@ -69,7 +86,7 @@ fn an_empty_or_broken_frame_is_no_frame() {
     assert_eq!(usable_frame(frame), Some(frame));
     let (claims, screens) = incident();
     let zero = |_| Some(rect(0.0, 0.0, 0.0, 0.0));
-    assert!(stranded(&claims, zero, &screens).is_empty());
+    assert!(strand(&claims, zero, &screens).is_empty());
 }
 
 #[test]
@@ -96,14 +113,14 @@ fn another_instances_agent_display_and_overlaps_are_no_users_screen() {
         _ => None,
     };
     // Only 9 is on the user's display alone.
-    assert_eq!(ids(&stranded(&claims, frames, &screens)), vec![9]);
+    assert_eq!(ids(&strand(&claims, frames, &screens)), vec![9]);
     // A user display overlapping a claimed one: the claim stays.
     let overlap = [
         screen(1, rect(0.0, 0.0, 1512.0, 982.0), User),
         screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent),
     ];
     let at_origin = |_| Some(rect(100.0, 100.0, 400.0, 300.0));
-    assert!(stranded(&claims, at_origin, &overlap).is_empty());
+    assert!(strand(&claims, at_origin, &overlap).is_empty());
 }
 
 #[test]
@@ -136,7 +153,7 @@ fn a_claim_made_again_while_stranded_is_not_released() {
     let start = crate::test_instant();
     let on_built_in = |_| Some(rect(100.0, 100.0, 400.0, 300.0));
     let mut strandings = Strandings::new();
-    let seen = stranded(&claims, on_built_in, &screens);
+    let seen = strand(&claims, on_built_in, &screens);
     let first = seen
         .iter()
         .find(|s| s.0 == 153_103)
@@ -149,7 +166,7 @@ fn a_claim_made_again_while_stranded_is_not_released() {
     let same = claims.generation_of(153_103);
     assert_ne!(same, Some(first.1));
     let later = start + GRACE;
-    let seen = stranded(&claims, on_built_in, &screens);
+    let seen = strand(&claims, on_built_in, &screens);
     assert!(!ids(&strandings.due(1, &seen, later, GRACE)).contains(&153_103));
     claims.claim(153_103, 735);
     // Its frame was read before either claim: the release finds a newer
@@ -232,12 +249,12 @@ fn a_move_that_ends_after_the_second_read_keeps_its_claim() {
     let on_built_in = |_| Some(rect(100.0, 100.0, 400.0, 300.0));
     let mut strandings = Strandings::new();
     // First round: seen stranded.
-    let seen = stranded(&claims, on_built_in, &screens);
+    let seen = strand(&claims, on_built_in, &screens);
     assert!(strandings.due(1, &seen, start, GRACE).is_empty());
     // Second round, after the grace: the claims are read, then the frames,
     // while the window still sits on the built-in.
     let before = claims.clone();
-    let seen = stranded(&before, on_built_in, &screens);
+    let seen = strand(&before, on_built_in, &screens);
     let due = strandings.due(1, &seen, start + GRACE, GRACE);
     let sighting = due.iter().find(|s| s.0 == 153_103).copied();
     assert!(sighting.is_some());
@@ -259,8 +276,8 @@ fn a_window_moving_when_the_claims_are_read_is_not_stranded() {
     let generation = claims.generation_of(153_103);
     let before = claims.clone();
     // Its frame still shows the built-in: the move hasn't landed.
-    assert!(!ids(&stranded(&before, on_built_in, &screens)).contains(&153_103));
-    assert!(ids(&stranded(&before, on_built_in, &screens)).contains(&166_832));
+    assert!(!ids(&strand(&before, on_built_in, &screens)).contains(&153_103));
+    assert!(ids(&strand(&before, on_built_in, &screens)).contains(&166_832));
     // Its move ends: the claim is new, and a frame read meanwhile is stale.
     claims.end_move(153_103);
     assert!(!claims.is_moving(153_103));
@@ -272,4 +289,50 @@ fn a_window_moving_when_the_claims_are_read_is_not_stranded() {
     assert!(claims.is_moving(7));
     claims.end_move(7);
     assert!(!claims.is_moving(7));
+}
+
+#[test]
+fn a_window_waiting_for_a_repark_keeps_its_claim_past_the_grace() {
+    let (claims, screens) = incident();
+    let start = crate::test_instant();
+    // 2028 is recorded on 735; a layout change left it on the built-in,
+    // and its repark retries at 1, 2, 4 and 8 s.
+    let on_built_in = |_| Some((PID, rect(100.0, 100.0, 400.0, 300.0)));
+    let held = Held {
+        windows: [2028].into(),
+        ..Held::default()
+    };
+    let mut strandings = Strandings::new();
+    for secs in [0, 3, 7, 15] {
+        let seen = stranded(&claims, &held, on_built_in, &screens);
+        assert!(!ids(&seen).contains(&2028));
+        let now = start + Duration::from_secs(secs);
+        assert!(!ids(&strandings.due(1, &seen, now, GRACE)).contains(&2028));
+    }
+    // The user's windows next to it still heal.
+    let seen = stranded(&claims, &held, on_built_in, &screens);
+    assert!(ids(&seen).contains(&153_103));
+}
+
+#[test]
+fn an_app_launch_app_started_holds_its_windows_until_taken_back() {
+    let (claims, screens) = incident();
+    let held = Held {
+        pids: [77].into(),
+        returned: [166_832].into(),
+        ..Held::default()
+    };
+    // 153103 and 166832 are windows of the started app 77; the user took
+    // 166832 back, so it is theirs.
+    let listed = |w| match w {
+        153_103 | 166_832 => Some((77, rect(100.0, 100.0, 400.0, 300.0))),
+        _ => None,
+    };
+    assert_eq!(
+        ids(&stranded(&claims, &held, listed, &screens)),
+        vec![166_832]
+    );
+    assert!(held.holds(153_103, 77));
+    assert!(!held.holds(166_832, 77));
+    assert!(!held.holds(153_103, 78));
 }

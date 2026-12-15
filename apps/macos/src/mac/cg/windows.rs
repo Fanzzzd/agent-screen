@@ -370,16 +370,16 @@ pub(crate) fn is_remote_view_service(pid: i32) -> bool {
     remote
 }
 
-/// The global bounds of those of `ids` that exist, on screen or not, from
-/// one read of the window list.
-pub(crate) fn window_frames(ids: &[u32]) -> std::collections::HashMap<u32, Rect> {
+/// The owner pid and global bounds of those of `ids` that exist, on screen
+/// or not, from one read of the window list.
+pub(crate) fn window_frames(ids: &[u32]) -> std::collections::HashMap<u32, (i32, Rect)> {
     let mut frames = std::collections::HashMap::new();
-    list_raw(ALL_BUT_DESKTOP, 0, |_, window_id, _, bounds, _| {
+    list_raw(ALL_BUT_DESKTOP, 0, |pid, window_id, _, bounds, _| {
         // An entry without readable bounds is no frame (`usable_frame`).
         if ids.contains(&window_id)
             && let Some(bounds) = agent_screen_model::stranding::usable_frame(bounds)
         {
-            frames.insert(window_id, bounds);
+            frames.insert(window_id, (pid, bounds));
         }
     });
     frames

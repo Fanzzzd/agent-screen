@@ -272,6 +272,12 @@ impl Publication {
         &self.published
     }
 
+    /// Change what the claim file never shows, such as which windows are
+    /// moving: nothing is written.
+    pub fn note(&mut self, apply: impl FnOnce(&mut Claims)) {
+        apply(&mut self.desired);
+    }
+
     /// Whether the last publication failed and the file lags behind.
     pub fn is_dirty(&self) -> bool {
         self.desired.to_json() != self.published.to_json()

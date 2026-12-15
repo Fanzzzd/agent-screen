@@ -18,7 +18,7 @@ mod spares;
 pub(crate) use lifecycle::{WakeTx, wake_channel};
 pub(crate) use repark::{park_fillers, watch_uc};
 pub(crate) use spares::evacuate_window_to_user;
-pub(crate) use spares::{make_display, watch_idle};
+pub(crate) use spares::{heal_claims, make_display, watch_idle};
 
 #[cfg(test)]
 mod tests;

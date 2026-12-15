@@ -516,15 +516,24 @@ pub(crate) fn watch_idle(core: Entity<Core>, cx: &mut App) {
         loop {
             cx.background_executor().timer(tidy_every()).await;
             cx.background_executor()
-                .spawn(async {
-                    crate::mac::real_input::check_tap_health();
-                    crate::mac::claims::heal();
-                })
+                .spawn(async { crate::mac::real_input::check_tap_health() })
                 .await;
+            heal_claims(&core, cx).await;
             core.update(cx, Core::tidy);
         }
     })
     .detach();
+}
+
+/// One round of `claims::heal`, off the main thread, with the windows the
+/// displays hold read first: those keep their claims wherever they are.
+pub(crate) async fn heal_claims(core: &Entity<Core>, cx: &mut AsyncApp) {
+    let held = core.read_with(cx, |c, _| {
+        agent_screen_model::stranding::Held::of(&c.displays)
+    });
+    cx.background_executor()
+        .spawn(async move { crate::mac::claims::heal(&held) })
+        .await;
 }
 
 /// Return an unowned window that strayed onto a spare or newly created virtual

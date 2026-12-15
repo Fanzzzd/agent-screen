@@ -10,7 +10,7 @@
 use agent_screen_model::claims::{
     AfterLeaving, Claims, MoveClaim, MoveFor, Publication, after_leaving, move_claim,
 };
-use agent_screen_model::stranding::{Screen, Strandings, stranded};
+use agent_screen_model::stranding::{Held, Screen, Strandings, stranded};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
@@ -126,10 +126,7 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// (`Claims::begin_move`). Take it before [`moving_into`], so the claim it
 /// makes and the move both count.
 pub(crate) fn moving(window: u32) -> Moving {
-    change(|c| {
-        c.begin_move(window);
-        false
-    });
+    CLAIMS.lock().note(|c| c.begin_move(window));
     Moving(window)
 }
 
@@ -138,10 +135,7 @@ pub(crate) struct Moving(u32);
 impl Drop for Moving {
     fn drop(&mut self) {
         let window = self.0;
-        change(|c| {
-            c.end_move(window);
-            false
-        });
+        CLAIMS.lock().note(|c| c.end_move(window));
     }
 }
 
@@ -164,11 +158,13 @@ fn screens() -> Vec<Screen> {
 /// while the Agent Display they are claimed for is still online, as after
 /// a window was given back while an Agent Display was the main display.
 /// AeroSpace keeps a claimed window out of every workspace, and no move of
-/// ours is coming to release it. Run at display changes and every tidy.
+/// ours is coming to release it. Windows Agent Screen still holds
+/// (`held`, read before this round) keep their claims wherever they are,
+/// as one waiting for a repark does. Run at display changes and every tidy.
 /// Each round first writes a claim file a failed write left behind. A
 /// round that sees the displays change, or a claim made again since it was
 /// seen, releases nothing. Blocking: it reads the window list.
-pub(crate) fn heal() {
+pub(crate) fn heal(held: &Held) {
     {
         let mut claims = CLAIMS.lock();
         if claims.is_dirty()
@@ -190,7 +186,7 @@ pub(crate) fn heal() {
     // The claims, with their generations and moves, before the frames.
     let before = CLAIMS.lock().desired().clone();
     let frames = super::cg::window_frames(&claimed);
-    let seen = stranded(&before, |w| frames.get(&w).copied(), &screens);
+    let seen = stranded(&before, held, |w| frames.get(&w).copied(), &screens);
     let due = STRANDINGS
         .lock()
         .due(layout.generation, &seen, Instant::now(), STRANDED_GRACE);
@@ -201,7 +197,7 @@ pub(crate) fn heal() {
     let ids: Vec<u32> = due.iter().map(|&(w, _)| w).collect();
     let before = CLAIMS.lock().desired().clone();
     let frames = super::cg::window_frames(&ids);
-    let still = stranded(&before, |w| frames.get(&w).copied(), &screens);
+    let still = stranded(&before, held, |w| frames.get(&w).copied(), &screens);
     let mut released = Vec::new();
     let mut relaid = false;
     change(|c| {
