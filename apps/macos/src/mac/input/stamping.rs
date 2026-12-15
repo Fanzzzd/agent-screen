@@ -55,8 +55,8 @@ pub(super) fn stamp_routing_using(
 
 /// Post an event to `pid` in this display's turn at it (ADR 0030): an
 /// event refused the turn is dropped.
-pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) {
-    deliver_if(event, pid, authenticate, || true);
+pub(super) fn deliver(event: &CGEvent, pid: i32, authenticate: bool) -> bool {
+    deliver_if(event, pid, authenticate, || true)
 }
 
 /// The permission check also runs during a wait for another display.
@@ -128,13 +128,15 @@ pub(super) fn viewer_release(
     event: &CGEvent,
     pid: i32,
     post: agent_screen_model::viewer_gesture::Post,
-) {
-    if crate::mac::app_turn::take(pid, What::Pointer) {
-        prepare_post(event, pid);
-        crate::mac::real_input::post_release(post, CGEvent::location(Some(event)), || {
-            send_event(event, pid, false);
-        });
+) -> bool {
+    if !crate::mac::app_turn::take(pid, What::Pointer) {
+        return false;
     }
+    prepare_post(event, pid);
+    crate::mac::real_input::post_release(post, CGEvent::location(Some(event)), || {
+        send_event(event, pid, false);
+    });
+    true
 }
 
 fn send_event(event: &CGEvent, pid: i32, authenticate: bool) {

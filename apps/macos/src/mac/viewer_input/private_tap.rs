@@ -320,7 +320,8 @@ fn restore_before_input(
         }
         T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown => PointerInput::Down,
         T::ScrollWheel => PointerInput::Scroll,
-        _ => PointerInput::Other,
+        T::LeftMouseUp | T::RightMouseUp | T::OtherMouseUp => PointerInput::Up,
+        _ => return,
     };
     let at = CGEvent::location(Some(event));
     if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(

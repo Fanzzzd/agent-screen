@@ -513,12 +513,11 @@ impl Worker {
         let sent = release_button(&mut self.posted, |press| {
             let Some(event) = event else { return false };
             let posted = if let Some(post) = viewer.filter(|p| GESTURE.lock().release_pending(p.token)) {
-                super::stamping::viewer_release(&event, press.target.pid, post);
-                true
+                super::stamping::viewer_release(&event, press.target.pid, post)
             } else {
-                deliver_if(&event, press.target.pid, false, || true)
+                super::stamping::deliver(&event, press.target.pid, false)
             };
-            if let Press::Viewer(token) = press.press {
+            if posted && let Press::Viewer(token) = press.press {
                 crate::mac::real_input::release_log::posted(
                     token,
                     false,

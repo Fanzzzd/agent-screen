@@ -7,7 +7,7 @@ use crate::mac::{
     viewer_input::{GESTURE, private_press},
 };
 use agent_screen_model::{
-    pointer_turn::{Pause, PointerTurn, ReleasePointer},
+    pointer_turn::{Pause, PointerAction, PointerTurn, ReleasePointer},
     viewer_gesture::{PointerInput, Post, Token, global},
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
@@ -114,16 +114,20 @@ pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
 
 /// Invalidate even a queued up before the tap tests the next press.
 pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: u64, at: Point) -> Option<Point> {
-    let delta = input.return_delta()?;
     if CAP.load(Ordering::Relaxed) == u64::MAX {
         return None;
     }
     let mut gesture = GESTURE.lock();
-    gesture.interrupt_release();
-    let mut turn = TURN.lock();
-    if let Some(home) = turn.delayed_input(timestamp, at, delta) {
-        return Some(home);
+    // Even a delayed down can overtake another up on the worker.
+    if input.return_delta().is_some() {
+        gesture.interrupt_release();
     }
-    let serial = turn.placement()?;
-    restore(&mut turn, serial, delta)
+    let mut turn = TURN.lock();
+    match turn.pointer_input(input, timestamp, at)? {
+        PointerAction::Remap(home) => Some(home),
+        PointerAction::Interrupt(delta) => {
+            let serial = turn.placement()?;
+            restore(&mut turn, serial, delta)
+        }
+    }
 }

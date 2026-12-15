@@ -109,7 +109,7 @@ pub enum PointerInput {
     Motion(Point),
     Down,
     Scroll,
-    Other,
+    Up,
 }
 
 impl PointerInput {
@@ -117,7 +117,7 @@ impl PointerInput {
         match self {
             Self::Motion(delta) if delta != (0., 0.) => Some(delta),
             Self::Down | Self::Scroll => Some((0., 0.)),
-            Self::Motion(_) | Self::Other => None,
+            Self::Motion(_) | Self::Up => None,
         }
     }
 }
@@ -473,12 +473,12 @@ mod tests {
 
     #[test]
     fn motion_carries_only_physical_delta_and_the_next_press_or_scroll_returns_first() {
-        use PointerInput::{Down, Motion, Other, Scroll};
+        use PointerInput::{Down, Motion, Scroll, Up};
         assert_eq!(Motion((2., -4.)).return_delta(), Some((2., -4.)));
         for input in [Down, Scroll] {
             assert_eq!(input.return_delta(), Some((0., 0.)));
         }
-        for input in [Other, Motion((0., 0.))] {
+        for input in [Up, Motion((0., 0.))] {
             assert_eq!(input.return_delta(), None);
         }
         let (mut g, a) = captured();

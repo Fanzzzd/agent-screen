@@ -2,6 +2,7 @@
 //! and one session operation. A Keyboard Borrow takes the session instead.
 //! Run transitions and their pointer effects under the same adapter lock.
 use crate::model::Rect;
+use crate::viewer_gesture::PointerInput;
 
 type Point = (f64, f64);
 
@@ -23,6 +24,12 @@ pub enum Pause {
     Lock = 1,
     Sleep = 2,
     SwitchedOut = 4,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PointerAction {
+    Remap(Point),
+    Interrupt(Point),
 }
 
 struct Placement {
@@ -143,14 +150,25 @@ impl PointerTurn {
 
     /// A queued HID event may still carry the hidden display's point
     /// after the timer returned the pointer. Never warp again for it.
-    pub fn delayed_input(&mut self, timestamp: u64, at: Point, delta: Point) -> Option<Point> {
-        let (p, end) = self.returned.as_mut()?;
-        if !(p.began..=*end).contains(&timestamp) || !p.display.contains(at) {
-            return None;
+    pub fn pointer_input(
+        &mut self,
+        input: PointerInput,
+        timestamp: u64,
+        at: Point,
+    ) -> Option<PointerAction> {
+        let delta = input.return_delta();
+        if let Some((p, end)) = self.returned.as_mut()
+            && (p.began..=*end).contains(&timestamp)
+            && p.display.contains(at)
+        {
+            // Even an up or a zero-delta drag still needs its location rewritten.
+            if let Some((dx, dy)) = delta {
+                p.home.0 += dx;
+                p.home.1 += dy;
+            }
+            return Some(PointerAction::Remap(p.home));
         }
-        p.home.0 += delta.0;
-        p.home.1 += delta.1;
-        Some(p.home)
+        delta.map(PointerAction::Interrupt)
     }
 
     /// A grant must first return any placement under the same turn.
@@ -277,19 +295,37 @@ mod tests {
     };
 
     #[test]
-    fn deadline_before_tap_still_retargets_the_second_down() {
+    fn deadline_before_tap_retargets_both_halves_of_the_second_click() {
+        use PointerAction::{Interrupt, Remap};
+        use PointerInput::{Down, Motion, Scroll, Up};
         let mut turn = PointerTurn::default();
         let id = turn.place(SCREEN, HOME, 10).unwrap();
         turn.released(id, Some(20));
         let target = (15., 15.);
         let refused = turn.place(SCREEN, HOME, 21).unwrap();
         turn.released(refused, None);
-        assert_eq!(turn.delayed_input(9, target, (0., 0.)), None);
-        assert_eq!(turn.delayed_input(12, HOME, (0., 0.)), None);
-        assert_eq!(turn.delayed_input(15, target, (0., 0.)), Some(HOME));
-        assert_eq!(turn.delayed_input(18, target, (2., 1.)), Some((3., 3.)));
-        assert_eq!(turn.delayed_input(20, target, (0., 0.)), Some((3., 3.)));
-        assert_eq!(turn.delayed_input(21, target, (0., 0.)), None);
+        assert_eq!(
+            turn.pointer_input(Down, 9, target),
+            Some(Interrupt((0., 0.)))
+        );
+        assert_eq!(turn.pointer_input(Up, 12, HOME), None);
+        // Both events were captured before the timer ran at 20.
+        assert_eq!(turn.pointer_input(Down, 14, target), Some(Remap(HOME)));
+        assert_eq!(turn.pointer_input(Up, 15, target), Some(Remap(HOME)));
+        assert_eq!(
+            turn.pointer_input(Motion((0., 0.)), 16, target),
+            Some(Remap(HOME))
+        );
+        assert_eq!(
+            turn.pointer_input(Motion((2., 1.)), 18, target),
+            Some(Remap((3., 3.)))
+        );
+        assert_eq!(
+            turn.pointer_input(Scroll, 19, target),
+            Some(Remap((3., 3.)))
+        );
+        assert_eq!(turn.pointer_input(Up, 20, target), Some(Remap((3., 3.))));
+        assert_eq!(turn.pointer_input(Up, 21, target), None);
         assert_eq!(turn.placement(), None);
     }
 
