@@ -5,9 +5,9 @@ Two levels:
 
 1. Crates (hard rules, no ratchet). `cargo metadata` must show each
    workspace crate depending only on the workspace crates CRATE_DEPS allows.
-   `crates/model` may not depend on OS/IO/runtime crates
-   (MODEL_FORBIDDEN_CRATES); `crates/{model,store,mcp}` may use no macOS
-   binding crate (MACOS_CRATES).
+   `crates/model` may not depend (directly or transitively) on OS/IO/runtime
+   crates (MODEL_TRANSITIVE_FORBIDDEN / MODEL_DIRECT_FORBIDDEN);
+   `crates/{model,store,mcp}` may use no macOS binding crate (MACOS_CRATES).
 2. App modules (ratcheted). Inside apps/macos/src a lower layer must not
    reach up: `mac/` is the OS bridge and names no runtime or UI module,
    `control/` names no `ui/` module, and so on (FORBIDDEN). Existing
@@ -27,7 +27,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ratchet_lib import (  # noqa: E402
@@ -70,23 +70,28 @@ CRATE_DEPS: Dict[str, Set[str]] = {
 
 # crates/model holds OS-free domain rules: pure crates (serde, thiserror,
 # rustc-hash, hex, bitflags, strum, smol_str, ...) are allowed, while
-# OS/syscall/FFI (`*-sys`), I/O, async-runtime, storage, logging, network,
-# GPU/windowing, and CLI crates are forbidden in normal dependencies.
-MODEL_FORBIDDEN_CRATES = re.compile(
+# OS/syscall/FFI (`*-sys`), I/O, terminal, async-runtime, storage, logging,
+# network, GPU/windowing, and CLI crates are forbidden both directly and
+# transitively through `cargo metadata`'s resolved normal dependency graph.
+MODEL_TRANSITIVE_FORBIDDEN = re.compile(
     r"^(.*[-_]sys|libc|rustix|nix|errno|mach2|redox_syscall|redox_users|"
     r"libredox|ntapi|windows.*|winapi.*|winreg|wio|uds_windows|wasi.*|"
-    r"android_system_properties|hermit-abi|fs[-_]err|dunce|same-file|dirs|"
-    r"home|tempfile|walkdir|glob|plist|memmap2|libloading|dlib|which|"
-    r"notify.*|fsevent.*|signal-hook.*|ctrlc|sysinfo|sys-locale|"
-    r"iana-time-zone.*|web-time|tauri-winrt-notification|oo7|ashpd|zbus.*|"
-    r"atspi.*|accesskit_(macos|unix|windows|atspi_common)|x11|xcb|wayland.*|"
-    r"dwrote|calloop|async-(fs|io|net|process|signal|executor|std|"
-    r"global-executor)|smol|tokio.*|pollster|blocking|futures-executor|"
-    r"scheduler|mio|polling|socket2|rusqlite|rsqlite-vfs|sqlite.*|sqlx.*|"
-    r"sled|redb|reqwest|hyper.*|http_client|tungstenite|rmcp|clap.*|log|"
-    r"zlog|tracing.*|ztracing.*|env_logger|fern|slog.*|wgpu.*|ash|glow|"
-    r"khronos-egl|raw-window-handle|winit.*)$"
+    r"android_system_properties|hermit-abi|getrandom|num_cpus|backtrace|"
+    r"console|anstyle-wincon|anstyle-query|anstream|termcolor|"
+    r"is_terminal_polyfill|fs[-_]err|dunce|same-file|dirs|home|tempfile|"
+    r"walkdir|glob|plist|memmap2|libloading|dlib|which|notify.*|fsevent.*|"
+    r"signal-hook.*|ctrlc|sysinfo|sys-locale|iana-time-zone.*|web-time|"
+    r"tauri-winrt-notification|oo7|ashpd|zbus.*|atspi.*|"
+    r"accesskit_(macos|unix|windows|atspi_common)|x11|xcb|wayland.*|dwrote|"
+    r"calloop|async-(fs|io|net|process|signal|executor|std|global-executor)|"
+    r"smol|tokio.*|pollster|blocking|scheduler|mio|polling|socket2|rusqlite|"
+    r"rsqlite-vfs|sqlite.*|sqlx.*|sled|redb|reqwest|hyper.*|http_client|"
+    r"tungstenite|rmcp|clap.*|log|zlog|tracing.*|ztracing.*|env_logger|fern|"
+    r"slog.*|wgpu.*|ash|glow|khronos-egl|raw-window-handle|winit.*)$"
 )
+# Additional crates forbidden as direct normal dependencies of model even when
+# a permitted crate (e.g. `futures`) re-exports an internal helper transitively.
+MODEL_DIRECT_FORBIDDEN = re.compile(r"^(futures-executor)$")
 
 PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp"}
 MACOS_CRATES = re.compile(
@@ -208,18 +213,58 @@ def scan_modules(root: Path) -> Set[Site]:
     return sites
 
 
+def check_model_transitive(meta: Dict[str, Any]) -> List[str]:
+    resolve = meta.get("resolve")
+    if not resolve:
+        return []
+    pkgs = {p["id"]: p["name"] for p in meta["packages"] if "id" in p}
+    nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+    model_id = next((pid for pid, pname in pkgs.items() if pname == "agent-screen-model"), None)
+    if model_id is None or model_id not in nodes:
+        return []
+    seen: Set[str] = {model_id}
+    stack: List[Tuple[str, List[str]]] = [(model_id, ["agent-screen-model"])]
+    errors: List[str] = []
+    while stack:
+        cur, chain = stack.pop()
+        for dep in nodes.get(cur, {}).get("deps", []):
+            kinds = dep.get("dep_kinds")
+            if kinds is not None and not any(dk.get("kind") is None for dk in kinds):
+                continue
+            pid = dep["pkg"]
+            if pid in seen:
+                continue
+            seen.add(pid)
+            dname = pkgs.get(pid, pid)
+            path = chain + [dname]
+            if MACOS_CRATES.match(dname) or MODEL_TRANSITIVE_FORBIDDEN.match(dname):
+                errors.append(
+                    f"agent-screen-model must stay OS-free; transitive dependency "
+                    f"{' -> '.join(path)} is forbidden ({SCRIPT})"
+                )
+            else:
+                stack.append((pid, path))
+    return errors
+
+
 def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
     if metadata is not None:
         raw = metadata.read_text()
     else:
         raw = subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"],
+            ["cargo", "metadata", "--format-version", "1", "--locked"],
             cwd=root,
             stdout=subprocess.PIPE,
             text=True,
             check=True,
         ).stdout
-    packages = json.loads(raw)["packages"]
+    meta = json.loads(raw)
+    all_packages = meta["packages"]
+    if "workspace_members" in meta:
+        member_ids = set(meta["workspace_members"])
+        packages = [p for p in all_packages if p.get("id") in member_ids]
+    else:
+        packages = all_packages
     names = {p["name"] for p in packages}
     errors: List[str] = []
     for pkg in packages:
@@ -236,11 +281,11 @@ def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
             if name in PORTABLE_CRATES and MACOS_CRATES.match(dname):
                 errors.append(f"{name} must stay portable but depends on {dname}")
             if name == "agent-screen-model" and dep.get("kind") is None:
-                if MODEL_FORBIDDEN_CRATES.match(dname):
+                if MODEL_TRANSITIVE_FORBIDDEN.match(dname) or MODEL_DIRECT_FORBIDDEN.match(dname):
                     errors.append(
-                        f"agent-screen-model must stay OS-free; {dname} is forbidden by "
-                        f"MODEL_FORBIDDEN_CRATES ({SCRIPT})"
+                        f"agent-screen-model must stay OS-free; {dname} is forbidden ({SCRIPT})"
                     )
+    errors.extend(check_model_transitive(meta))
     return errors
 
 
