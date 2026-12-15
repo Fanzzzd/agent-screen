@@ -1,7 +1,10 @@
 //! The HID tap: the move that enters, motion while on, and the leave.
+//! Keys pass untouched; the Takeover's watch hears of them (`heard`).
 
-use super::effects::{apply, end_locked, note_leave, point_json};
-use super::{OWN_TAG, Shared, WAKE, shared};
+use super::effects::{Applied, apply, end_locked, note_leave, point_json};
+use super::heard::{activity, heard, key};
+use super::os::{OWN_TAG, Os};
+use super::{Seen, Shared, WAKE, locked, shared};
 use crate::model::Rect;
 use agent_screen_model::passthrough::{
     self as rules, Effect, Geometry, Input, Leave, Point, State,
@@ -15,9 +18,6 @@ use serde_json::json;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-
-/// How often a Takeover's watch hears of motion while Passthrough is on.
-const REPORT_EVERY: Duration = Duration::from_millis(100);
 
 /// How old the picture's window bounds may be when a move could enter.
 /// The Viewer moves without a repaint, as its open animation's last steps
@@ -40,7 +40,8 @@ pub(super) fn tap_on() -> bool {
 }
 
 /// Make the tap on its own thread, at the head, so it sees each mouse
-/// event before the private press and the cursor guard.
+/// event before the private press and the cursor guard. Returns once the
+/// tap is made or could not be.
 pub(super) fn install() {
     let kinds = [
         CGEventType::MouseMoved,
@@ -54,8 +55,12 @@ pub(super) fn install() {
         CGEventType::OtherMouseUp,
         CGEventType::OtherMouseDragged,
         CGEventType::ScrollWheel,
+        CGEventType::KeyDown,
+        CGEventType::KeyUp,
+        CGEventType::FlagsChanged,
     ];
     let mask = kinds.iter().fold(0, |mask, kind| mask | (1_u64 << kind.0));
+    let (mut ready, made) = crate::mac::ready::channel();
     let spawned = std::thread::Builder::new()
         .name("passthrough".into())
         .spawn(move || {
@@ -86,10 +91,13 @@ pub(super) fn install() {
                 return;
             }
             log::info!("passthrough: on");
+            crate::mac::ready::registered(crate::mac::ready::PASSTHROUGH);
+            ready.signal();
             CFRunLoop::run();
         });
-    if let Err(error) = spawned {
-        log::warn!("passthrough: no tap thread: {error}");
+    match spawned {
+        Ok(_) => made.wait("passthrough"),
+        Err(error) => log::warn!("passthrough: no tap thread: {error}"),
     }
 }
 
@@ -116,35 +124,40 @@ unsafe extern "C-unwind" fn seen(
         return event.as_ptr();
     }
     let tapped = Instant::now();
-    let mut s = shared();
-    let swallow = if s.state.is_on() {
-        match s.geometry() {
-            Some(g) => {
-                let effects = on_event(&mut s, kind, cg, &g);
-                finish(&mut s, kind, &effects, cg, tapped);
-            }
-            None => end_locked(&mut s, Leave::ViewerCollapsed),
+    if matches!(
+        kind,
+        CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
+    ) {
+        // Only a report: no turn, so typing never waits on a loan's start.
+        let front = crate::mac::input::front();
+        if let Some((display, held)) = key(&mut shared(), front, tapped) {
+            super::os::report(display, held);
         }
-        false
-    } else {
-        drop(s);
-        match off_event(kind, cg, tapped) {
-            Some(swallow) => swallow,
-            None => return event.as_ptr(),
-        }
-    };
-    if swallow {
-        std::ptr::null_mut()
-    } else {
-        event.as_ptr()
+        return event.as_ptr();
     }
-}
-
-/// Apply what was decided, and tell the Takeover's watch while on.
-fn finish(s: &mut Shared, kind: CGEventType, effects: &[Effect], cg: &CGEvent, tapped: Instant) {
-    apply(s, effects, Some(cg), tapped);
-    if s.state.is_on() {
-        report(s, kind);
+    // Only this thread enters: Off now stays Off until it does, so a move
+    // far from the picture takes no turn.
+    let was_on = shared().state.is_on();
+    let on = was_on
+        && locked(|s, os| {
+            if !s.state.is_on() {
+                return false;
+            }
+            match s.geometry() {
+                Some(g) => {
+                    let effects = on_event(os, s, kind, cg, &g, tapped);
+                    apply(os, s, &effects, Some(cg), tapped, false);
+                }
+                None => end_locked(os, s, Leave::ViewerCollapsed),
+            }
+            true
+        });
+    if on {
+        return event.as_ptr();
+    }
+    match off_event(kind, cg, tapped) {
+        Some(true) => std::ptr::null_mut(),
+        Some(false) | None => event.as_ptr(),
     }
 }
 
@@ -232,6 +245,9 @@ fn declined(s: &mut Shared, input: Option<Input>, at: Point, why: &str) {
         }
         s.declined_noted = Some(Instant::now());
     }
+    s.stats.last_decline = Some(json!({
+        "by": input_name(input), "pointer": point_json(at), "why": why,
+    }));
     log::debug!(
         "passthrough: a {} at {at:?} stays off: {why}",
         input_name(input)
@@ -291,31 +307,71 @@ fn off_event(kind: CGEventType, cg: &CGEvent, tapped: Instant) -> Option<bool> {
     }
     // Another button already down: the observer runs after this tap, so
     // this press isn't counted yet.
-    let held = crate::mac::real_input::user_button_down();
-    let grant = crate::mac::real_input::in_use();
-    let locked = crate::mac::cg::screen_locked();
-    let mut s = shared();
-    if s.state.is_on() || s.picture.map(|p| p.window) != Some(window) {
+    let entry = Entry {
+        input,
+        at,
+        window,
+        held: crate::mac::real_input::user_button_down(),
+        locked: crate::mac::cg::screen_locked(),
+    };
+    locked(|s, os| try_enter(os, s, &entry, kind, cg, tapped))
+}
+
+/// An event that may enter, with what was read outside the lock.
+pub(super) struct Entry {
+    pub(super) input: Option<Input>,
+    pub(super) at: Point,
+    /// The Viewer's window the event was checked against.
+    pub(super) window: u32,
+    pub(super) held: bool,
+    pub(super) locked: bool,
+}
+
+/// While Off, with the turn held and the lock taken: enter, unless an
+/// Input Loan or a Keyboard Borrow holds the pointer or the keyboard now,
+/// both read under the turn. Whether to swallow the original;
+/// None lets it go on untouched.
+pub(super) fn try_enter(
+    os: &mut impl Os,
+    s: &mut Shared,
+    e: &Entry,
+    kind: CGEventType,
+    cg: &CGEvent,
+    tapped: Instant,
+) -> Option<bool> {
+    if s.state.is_on() || s.needs_recovery() || s.picture.map(|p| p.window) != Some(e.window) {
         return None;
     }
     let g = s.geometry()?;
     let holder = s.holder();
-    let mut c = s.conditions(held, grant)?;
-    c.screen_locked = locked;
-    let decided = match input {
-        None => s.state.enter(at, &g, &c),
-        Some(input) => s.state.input(input, at, &g, &c),
+    let seen = Seen {
+        held: e.held,
+        grant: os.loan(),
+        borrow: os.borrowing(),
+        locked: e.locked,
+    };
+    let c = s.conditions(seen)?;
+    let decided = match e.input {
+        None => s.state.enter(e.at, &g, &c),
+        Some(input) => s.state.input(input, e.at, &g, &c),
     };
     let effects = match decided {
         Ok(effects) => effects,
         Err(refusal) => {
-            log::debug!("passthrough: refused: {refusal:?}");
+            declined(s, e.input, e.at, &format!("{refusal:?}"));
             return None;
         }
     };
-    note_enter(&mut s, holder, input, at, &g);
-    finish(&mut s, kind, &effects, cg, tapped);
-    Some(input.is_some())
+    s.reporter.leave();
+    if apply(os, s, &effects, Some(cg), tapped, true) == Applied::EntryFailed {
+        declined(s, e.input, e.at, "macOS refused the cursor transition");
+        return None;
+    }
+    note_enter(s, holder, e.input, e.at, &g);
+    if let Some(activity) = activity(kind, cg) {
+        heard(os, s, activity, tapped);
+    }
+    Some(e.input.is_some())
 }
 
 fn note_enter(
@@ -345,23 +401,37 @@ fn note_enter(
 }
 
 /// While On: motion moves `drawn`; presses, releases and scrolls go to
-/// the display point.
-fn on_event(s: &mut Shared, kind: CGEventType, cg: &CGEvent, g: &Geometry) -> Vec<Effect> {
+/// the display point. The Takeover's watch hears each first, a release
+/// before the leave it may cause.
+pub(super) fn on_event(
+    os: &mut impl Os,
+    s: &mut Shared,
+    kind: CGEventType,
+    cg: &CGEvent,
+    g: &Geometry,
+    tapped: Instant,
+) -> Vec<Effect> {
     use CGEventType as T;
-    let State::On { drawn, .. } = s.state else {
+    let State::On { drawn, display } = s.state else {
         return Vec::new();
     };
+    if let Some(activity) = activity(kind, cg) {
+        if matches!(activity, agent_screen_model::passthrough::Activity::Down(_)) {
+            s.display_point = Some(rules::map(drawn, g));
+        }
+        heard(os, s, activity, tapped);
+    }
     match kind {
         T::MouseMoved | T::LeftMouseDragged | T::RightMouseDragged | T::OtherMouseDragged => {
             let delta = delta_of(s, cg, drawn, g);
-            let held = kind != T::MouseMoved;
+            let held = s.reporter.held() || kind != T::MouseMoved;
             let effects = s.state.motion(delta, held, g);
             if s.state.is_on() {
                 s.stats.delta.0 += delta.x;
                 s.stats.delta.1 += delta.y;
             } else {
                 let after = Point::new(drawn.x + delta.x, drawn.y + delta.y);
-                note_leave(s, Leave::Exited, after, &effects);
+                note_leave(os, s, Leave::Exited, Some(display), after, &effects);
             }
             effects
         }
@@ -371,9 +441,12 @@ fn on_event(s: &mut Shared, kind: CGEventType, cg: &CGEvent, g: &Geometry) -> Ve
         }
         T::LeftMouseUp | T::RightMouseUp | T::OtherMouseUp => {
             let mut effects = vec![Effect::SetEventLocation(rules::map(drawn, g))];
+            if s.reporter.held() {
+                return effects;
+            }
             let released = s.state.release(g);
             if !s.state.is_on() {
-                note_leave(s, Leave::Exited, drawn, &released);
+                note_leave(os, s, Leave::Exited, Some(display), drawn, &released);
             }
             effects.extend(released);
             effects
@@ -400,42 +473,4 @@ fn delta_of(s: &mut Shared, cg: &CGEvent, drawn: Point, g: &Geometry) -> Point {
         CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX),
         CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaY),
     )
-}
-
-/// A Takeover's watch hears of input while Passthrough is on, at most
-/// every `REPORT_EVERY`, and at once for a press or release.
-fn report(s: &mut Shared, kind: CGEventType) {
-    use CGEventType as T;
-    let Some(display) = s.state.display() else {
-        return;
-    };
-    let edge = matches!(
-        kind,
-        T::LeftMouseDown
-            | T::LeftMouseUp
-            | T::RightMouseDown
-            | T::RightMouseUp
-            | T::OtherMouseDown
-            | T::OtherMouseUp
-    );
-    let now = Instant::now();
-    if !edge
-        && s.reported
-            .is_some_and(|at| now.saturating_duration_since(at) < REPORT_EVERY)
-    {
-        return;
-    }
-    s.reported = Some(now);
-    let held = matches!(
-        kind,
-        T::LeftMouseDown
-            | T::RightMouseDown
-            | T::OtherMouseDown
-            | T::LeftMouseDragged
-            | T::RightMouseDragged
-            | T::OtherMouseDragged
-    );
-    crate::mac::native::main_async(move || {
-        crate::mac::native::send(crate::mac::native::Native::ViewerInput { display, held });
-    });
 }

@@ -18,6 +18,37 @@ use std::time::{Duration, Instant};
 
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
+/// The HID tap can get ahead of Core, even before the first input queue
+/// for this display exists. Registering a queue and marking a display
+/// pending share this lock. The tap never waits for the worker or Core.
+#[derive(Default)]
+struct Stops {
+    pending: std::collections::HashSet<crate::model::DisplayId>,
+    flags: Vec<(
+        crate::model::DisplayId,
+        std::sync::Weak<std::sync::atomic::AtomicBool>,
+    )>,
+}
+
+static STOPS: std::sync::LazyLock<parking_lot::Mutex<Stops>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn user_takes(display: crate::model::DisplayId) {
+    let mut stops = STOPS.lock();
+    stops.pending.insert(display);
+    for (_, flag) in stops.flags.iter().filter(|(d, _)| *d == display) {
+        if let Some(flag) = flag.upgrade() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Core has applied its normal Takeover effects. Only undo a provisional
+/// stop when the display is still live and Core declined the Takeover.
+pub(crate) fn acknowledged(display: crate::model::DisplayId) -> bool {
+    STOPS.lock().pending.remove(&display)
+}
+
 /// One display's input queue. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Forwarder {
@@ -84,6 +115,16 @@ impl Forwarder {
                 }
             })
             .expect("input thread");
+        if let Some(display) = display {
+            let mut stops = STOPS.lock();
+            if stops.pending.contains(&display) {
+                stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            stops.flags.retain(|(_, stop)| stop.strong_count() > 0);
+            stops
+                .flags
+                .push((display, std::sync::Arc::downgrade(&stopped)));
+        }
         let probe = std::sync::Arc::<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>::default();
         let weak = std::sync::Arc::downgrade(&probe);
         thread::Builder::new()

@@ -57,10 +57,7 @@ impl Shell {
                 .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
             docked,
         );
-        // The user clicked the app on a display through Viewer Passthrough
-        // (ADR 0029): they are looking at it in the Viewer.
-        let there = !docked && crate::mac::passthrough::user_is_there();
-        if places.is_empty() || recent || there || pid == crate::num::own_pid() {
+        if places.is_empty() || recent || pid == crate::num::own_pid() {
             return gpui::Task::ready(Vec::new());
         }
         cx.spawn(async move |this, cx| {
@@ -68,6 +65,12 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     if agents && !docked && !crate::mac::catch::user_acted_recently(pid) {
+                        return None;
+                    }
+                    // The user clicked this app on a display through Viewer
+                    // Passthrough (ADR 0029): they are looking at it in the
+                    // Viewer.
+                    if !docked && crate::mac::passthrough::user_activated(pid) {
                         return None;
                     }
                     // Windows on screen: an app keeps windows it never

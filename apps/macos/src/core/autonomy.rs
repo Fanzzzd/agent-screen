@@ -122,6 +122,18 @@ impl Core {
     /// display over, and the Takeover's watch notes it (ADR 0027).
     pub(crate) fn user_touched(&mut self, id: DisplayId, cx: &mut Context<Self>) -> bool {
         let changed = self.take_over(id, cx);
+        // Viewer Passthrough stopped the agent's input before the user's
+        // press went (`input::user_takes`): it goes on when no Takeover
+        // came of it.
+        if crate::mac::input::acknowledged(id)
+            && self
+                .displays
+                .get(id)
+                .is_some_and(|d| d.is_live() && !d.takeover)
+            && let Some(forwarder) = self.forwarders.get(&id)
+        {
+            forwarder.stop_agent(false);
+        }
         self.displays
             .note_takeover_input(id, std::time::Instant::now());
         changed

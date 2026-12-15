@@ -23,7 +23,7 @@ pub(crate) use click_target::{
 };
 pub(crate) use drag::ViewerDragGuard;
 pub(crate) use drag::{DragScene, DragSight, viewer_watching_window};
-pub(crate) use forwarder::Forwarder;
+pub(crate) use forwarder::{Forwarder, acknowledged, user_takes};
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
     aimed_press_reaches, click_check_at, foreign_window_at, on_list, press_hit_at, reachable_listed,

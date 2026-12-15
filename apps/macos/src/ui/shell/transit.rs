@@ -117,9 +117,10 @@ impl Shell {
                     }
                     return;
                 }
-                // A click through Viewer Passthrough is the user's own.
+                // A click through Viewer Passthrough that reached this
+                // app is the user's own; any other app gives the front back.
                 let used = crate::mac::catch::user_acted_recently(pid)
-                    || crate::mac::passthrough::user_is_there();
+                    || crate::mac::passthrough::user_activated(pid);
                 if used {
                     return;
                 }

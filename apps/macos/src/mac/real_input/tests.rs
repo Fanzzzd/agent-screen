@@ -195,6 +195,7 @@ fn observer_ignores_agent_screen_and_hold_replay_tags() {
         crate::mac::key_hold::replay_tag(7),
         crate::mac::key_hold::replay_tag(u64::MAX),
         crate::mac::armed_hold::TAG,
+        crate::mac::passthrough::MOVE_TAG,
     ] {
         let here = noted_here();
         observe_tap_event(CGEventType::KeyDown, tag);
@@ -207,6 +208,27 @@ fn observer_ignores_agent_screen_and_hold_replay_tags() {
     let here = noted_here();
     observe_tap_event(CGEventType::KeyDown, 0);
     assert_eq!(noted_here(), here + 1, "untagged user event must count");
+}
+
+/// Viewer Passthrough's move that puts the cursor back after a forced end
+/// is Agent Screen's own, so it can't revoke the grant that ended it; the
+/// press it reposts for the user is the user's, and counts.
+#[test]
+fn passthrough_moves_are_ours_and_its_reposted_press_is_the_users() {
+    let moved = noted_here();
+    observe_tap_event(CGEventType::MouseMoved, crate::mac::passthrough::MOVE_TAG);
+    assert_eq!(noted_here(), moved, "the corrective move is not user input");
+    let pressed = noted_here();
+    observe_tap_event(
+        CGEventType::LeftMouseDown,
+        crate::mac::passthrough::PRESS_TAG,
+    );
+    observe_tap_event(CGEventType::LeftMouseUp, crate::mac::passthrough::PRESS_TAG);
+    assert_eq!(
+        noted_here(),
+        pressed + 2,
+        "the reposted press is the user's"
+    );
 }
 
 #[test]

@@ -33,6 +33,7 @@ pub(crate) mod passthrough;
 pub(crate) mod permissions;
 pub(crate) mod playback;
 pub(crate) mod popups;
+pub(crate) mod ready;
 pub(crate) mod real_input;
 pub(crate) mod recording;
 pub(crate) mod relocate;

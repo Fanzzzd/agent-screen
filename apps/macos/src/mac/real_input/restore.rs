@@ -23,9 +23,14 @@ pub(crate) struct Saved {
 }
 
 pub(crate) fn save() -> Saved {
-    let pointer = CGEvent::new(None)
-        .map(|e| CGEvent::location(Some(&e)))
-        .map_or((0.0, 0.0), |p| (p.x, p.y));
+    // Where the user sees their pointer: while Viewer Passthrough has it
+    // on a display, the system cursor is hidden there, and the grant's
+    // end must not warp it back there (ADR 0029).
+    let pointer = crate::mac::passthrough::user_pointer(|| {
+        CGEvent::new(None)
+            .map(|e| CGEvent::location(Some(&e)))
+            .map_or((0.0, 0.0), |p| (p.x, p.y))
+    });
     let front = crate::mac::app::frontmost_pid();
     let theirs = front.filter(|&p| p != crate::num::own_pid());
     let window = theirs.and_then(crate::mac::ax::focused_window_id);
@@ -109,6 +114,12 @@ pub(crate) fn cursor_location() -> Option<(f64, f64)> {
     })
 }
 
+impl Saved {
+    pub(crate) fn restore_pointer(self, warp: impl FnOnce(CGPoint)) {
+        warp(CGPoint::new(self.pointer.0, self.pointer.1));
+    }
+}
+
 fn restore_with(saved: Saved, touched: fn() -> bool) {
     let now = CGEvent::new(None).map(|e| CGEvent::location(Some(&e)));
     tracing::info!(
@@ -119,10 +130,10 @@ fn restore_with(saved: Saved, touched: fn() -> bool) {
         return;
     }
     // SAFETY: both calls take plain values and only move and reattach the cursor, as the loan's end must (ADR 0025).
-    unsafe {
-        CGWarpMouseCursorPosition(CGPoint::new(saved.pointer.0, saved.pointer.1));
+    saved.restore_pointer(|point| unsafe {
+        CGWarpMouseCursorPosition(point);
         CGAssociateMouseAndMouseCursorPosition(true);
-    }
+    });
     if !touched()
         && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())
     {

@@ -114,7 +114,7 @@ impl Shell {
                     shell.mode_blocked(Blocker::ArmedHold, cx);
                     return;
                 }
-                real_input::arm(true);
+                let saved = real_input::arm_by_mode(saved);
                 let opened = shell.core.update(cx, |core, cx| {
                     let opened = core.input_queue.open_by_mode(mode);
                     cx.notify();

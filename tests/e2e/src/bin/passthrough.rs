@@ -309,6 +309,13 @@ fn cases(stage: &mut Stage) -> Result<()> {
         pt["enabled"] == true && pt["tap"] == true,
         pt.to_string(),
     );
+    // Both taps at the head of the HID chain: Passthrough's registered
+    // last, so it sees each press before the private press can take it.
+    check(
+        "Passthrough's tap runs before the private press's",
+        pt["aheadOfPrivatePress"] == true,
+        format!("taps registered in order {}", pt["taps"]),
+    );
     let viewer = stage.control.call("debugViewer", json!({}))?;
     let image = rect(&viewer["image"]).context("debugViewer image")?;
     let picture = stage.picture()?;

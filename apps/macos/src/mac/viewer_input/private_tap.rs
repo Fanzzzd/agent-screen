@@ -169,7 +169,8 @@ pub(crate) fn private_press() -> bool {
 /// picture and while a menu is open, which the press then closes. Installed
 /// after `real_input::watch`, so this tap runs first; it tells that observer
 /// about each press it swallows right on the tap thread so stale main-thread
-/// drops can never hide a release from `real_input`.
+/// drops can never hide a release from `real_input`. Returns once the tap
+/// is registered or could not be.
 pub(crate) fn install_private_press() {
     use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopDefaultMode};
     use objc2_core_graphics::{
@@ -200,6 +201,7 @@ pub(crate) fn install_private_press() {
         .iter()
         .chain(&keys)
         .fold(0, |mask, kind| mask | (1_u64 << kind.0));
+    let (mut ready, made) = crate::mac::ready::channel();
     let spawned = std::thread::Builder::new()
         .name("private-press".into())
         .spawn(move || {
@@ -231,10 +233,16 @@ pub(crate) fn install_private_press() {
             if PRIVATE_TAP.set(PrivateTap(tap)).is_err() {
                 tracing::debug!("viewer: the private press tap was already set");
             }
+            crate::mac::ready::registered(crate::mac::ready::PRIVATE_PRESS);
+            ready.signal();
             CFRunLoop::run();
         });
-    if let Err(error) = spawned {
-        tracing::warn!("viewer: private press unavailable: {error}");
+    // Registered, or failed, before Viewer Passthrough inserts its own tap
+    // ahead of it (ADR 0029): one registered after would run first and
+    // take the first press on a live display's picture.
+    match spawned {
+        Ok(_) => made.wait("viewer: private press"),
+        Err(error) => tracing::warn!("viewer: private press unavailable: {error}"),
     }
 }
 

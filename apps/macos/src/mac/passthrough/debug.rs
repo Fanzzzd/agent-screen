@@ -79,6 +79,8 @@ pub(crate) fn debug(action: Option<&str>) -> Value {
     json!({
         "enabled": enabled(),
         "tap": tap::tap_on(),
+        "taps": crate::mac::ready::order(),
+        "aheadOfPrivatePress": super::ahead_of_private_press(),
         "state": if s.state.is_on() { "on" } else { "off" },
         "display": s.state.display(),
         "holder": format!("{:?}", s.holder()),
@@ -90,6 +92,7 @@ pub(crate) fn debug(action: Option<&str>) -> Value {
         "disassociated": s.disassociated,
         "enters": s.stats.enters,
         "lastEnter": s.stats.last_enter,
+        "lastDecline": s.stats.last_decline,
         "enterLayer": s.stats.enter_layer.map(point_json),
         "leaves": s.stats.leaves,
         "layer": {

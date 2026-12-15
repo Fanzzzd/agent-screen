@@ -15,24 +15,31 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e viewerwetype
 //!
-//! It takes the pointer and the keyboard for about 10 s: the Viewer opens
+//! It takes the pointer and the keyboard for about 20 s: the Viewer opens
 //! on your screen and becomes the key window, and your front app comes back
 //! after. `imetype` stops and presses Escape when you touch the keyboard or
 //! pointer. The script skips unless a pinyin input method is selected,
 //! never changes the input source, and types nothing once the source is a
 //! keyboard layout. It fails when the input method is in its English mode.
-//! Makes 1 display. Needs Field.app, which `cargo e2e ime` makes.
+//! Needs Field.app, which `cargo e2e ime` makes.
 //!
 //! After a Return, Field reports its caret through the line break before
 //! it, at the end of the line above, and the candidates show there; the
 //! script checks them against the caret the Viewer reports, not the line.
+//!
+//! It runs twice. First with `AGENTSCREEN_NO_PASSTHROUGH=1`, the Viewer's
+//! synthetic path, with the checks above. Then with Viewer Passthrough
+//! (ADR 0029), where the click reaches Field natively: Field is the front
+//! app and has the keyboard, no key goes through the Viewer, Field
+//! composes the letters itself, and it gets the candidate's Chinese text
+//! with no letter left. Makes 2 displays, one at a time.
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
     Control, check, command, debug_pid, e2e_main, e2e_println, field_app, hid, json, kill_ours,
-    locked, now_ms, our_binary, out, own_input_now, probe, run, sign_step, skip, sleep_ms,
+    locked, now_ms, our_binary, out, own_input_now, pid_of, probe, run, sign_step, skip, sleep_ms,
     start_test_app, stop_test_app, tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
@@ -67,12 +74,35 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| out().join("viewerwetype-app.log").display().to_string());
             // SAFETY: the script is still single-threaded here: no thread that reads the environment has started yet.
             unsafe { std::env::set_var("E2E_LOG", &log) };
-            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-            let control = Control::connect()?;
             let pointer = hid(&["where"])?;
             let front = probe(&["frontpid"])?;
             let mut typed = false;
-            let result = test(&control, &field, &source, &mut typed);
+            let mut control = None;
+            let mut result = Ok(());
+            // The Viewer's synthetic path first, then Passthrough's native
+            // input: each pass starts its own test app.
+            for native in [false, true] {
+                e2e_println!(
+                    "   {}",
+                    if native {
+                        "with Viewer Passthrough"
+                    } else {
+                        "with AGENTSCREEN_NO_PASSTHROUGH=1"
+                    }
+                );
+                let off = if native { "" } else { "1" };
+                start_test_app(&[
+                    ("AGENTSCREEN_LANG", "en"),
+                    ("AGENTSCREEN_NO_PASSTHROUGH", off),
+                ])?;
+                let pass = Control::connect()?;
+                result = test(&pass, &field, &source, &mut typed, native);
+                control = Some(pass);
+                if result.is_err() {
+                    break;
+                }
+            }
+            let control = control.context("no test app")?;
             // A composition left in the Viewer, or anywhere the keys went, is
             // cancelled, so no letter stays typed.
             let left = control.call("debugViewer", json!({})).ok();
@@ -196,6 +226,8 @@ fn viewer(control: &Control) -> Value {
 
 struct Bench<'a> {
     control: &'a Control,
+    /// Viewer Passthrough is on: keys go to Field natively.
+    native: bool,
     saved: PathBuf,
     at: (f64, f64),
     imetype: PathBuf,
@@ -262,16 +294,30 @@ fn cases() -> [Case; 4] {
 fn prepare_case(b: &Bench, case: &Case) -> Result<(Value, usize, String)> {
     let name = case.name;
     if case.click {
-        hid(&["click", &b.at.0.to_string(), &b.at.1.to_string()])?;
+        let (x, y) = (b.at.0.to_string(), b.at.1.to_string());
+        if b.native {
+            hid(&["click", &x, &y, "--stay"])?;
+        } else {
+            hid(&["click", &x, &y])?;
+        }
         // The click's focus lookup, so the letters go straight on.
         for _ in 0..15 {
-            if b.viewer()["secrecy"] == "open" {
+            let ready = if b.native {
+                b.control.call("debugPassthrough", json!({}))?["state"] == "on"
+                    && b.viewer()["key"] != true
+            } else {
+                b.viewer()["secrecy"] == "open"
+            };
+            if ready {
                 break;
             }
             sleep_ms(100);
         }
     }
     let before = b.viewer();
+    if b.native {
+        return prepare_native(b, case, before);
+    }
     // Never type unless the keyboard is the test app's: the keys would
     // go to the user's own window.
     let front = probe(&["frontpid"])?;
@@ -306,6 +352,84 @@ fn prepare_case(b: &Bench, case: &Case) -> Result<(Value, usize, String)> {
         b.read()
     };
     Ok((before, routes_before, text_before))
+}
+
+/// With Passthrough the click went to Field itself: Field is in front and
+/// has the keyboard, and the Viewer isn't the key window.
+fn prepare_native(b: &Bench, case: &Case, before: Value) -> Result<(Value, usize, String)> {
+    let name = case.name;
+    let pt = b.control.call("debugPassthrough", json!({}))?;
+    if pt["state"] != "on" || pt["holder"] != "Takeover" {
+        bail!("{name}: no native Takeover, nothing typed: {pt}");
+    }
+    let field = pid_of(&our_binary("Field").to_string_lossy()).map(|pid| pid.to_string());
+    let front = probe(&["frontpid"])?;
+    check(
+        &format!("{name}: Field is the front app and has the keyboard"),
+        field.as_deref() == Some(front.trim()),
+        format!("the front app is {front}, Field is {field:?}"),
+    );
+    // Never type unless the keyboard is Field's: the keys would go to the
+    // user's own window.
+    if field.as_deref() != Some(front.trim()) {
+        bail!("{name}: Field is not in front; nothing typed");
+    }
+    check(
+        &format!("{name}: the Viewer is not the key window"),
+        before["key"] != true,
+        format!("key {}", before["key"]),
+    );
+    // The user may have switched since the script began.
+    let source = probe(&["source"]).unwrap_or_default();
+    if source != b.source {
+        bail!("{name}: the input source is now {source}; nothing typed");
+    }
+    let routes_before = before["routes"].as_array().map_or(0, Vec::len);
+    sleep_ms(150);
+    let (text_before, _) = b.read();
+    Ok((before, routes_before, text_before))
+}
+
+/// With Passthrough: no key went through the Viewer, Field composed the
+/// letters itself, and it got the candidate's Chinese text.
+fn check_native(case: &Case, run: &Run) {
+    let name = case.name;
+    let routes = run.after["routes"].as_array().map_or(0, Vec::len);
+    check(
+        &format!("{name}: no key went through the Viewer"),
+        routes == run.routes_before,
+        format!("{} routes before, {routes} after", run.routes_before),
+    );
+    let composed = run.held.iter().any(|(_, _, marked)| !marked.is_empty());
+    check(
+        &format!("{name}: Field composed the letters itself"),
+        composed,
+        format!("{:?}", run.held.last()),
+    );
+    let prefix = if case.after_return {
+        format!("{}\n", run.text_before)
+    } else {
+        run.text_before.clone()
+    };
+    let got = run.text.strip_prefix(&prefix);
+    let chinese =
+        |t: &str| !t.is_empty() && t.chars().all(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
+    e2e_println!("     {name}: Field {:?} → {:?}", run.text_before, run.text);
+    check(
+        &format!("{name}: Field got the candidate's Chinese text, and no letter"),
+        got.is_some_and(chinese),
+        format!("{:?} → {:?}", run.text_before, run.text),
+    );
+    let marked = run
+        .held
+        .last()
+        .map(|(_, _, m)| m.as_str())
+        .unwrap_or_default();
+    check(
+        &format!("{name}: Field's composition ended"),
+        marked.is_empty(),
+        format!("marked {marked:?}"),
+    );
 }
 
 fn type_case(
@@ -584,7 +708,13 @@ fn check_candidates(b: &Bench, case: &Case, run: &Run) {
     );
 }
 
-fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> Result<()> {
+fn test(
+    control: &Control,
+    field: &Path,
+    source: &str,
+    any_typed: &mut bool,
+    native: bool,
+) -> Result<()> {
     let saved = out().join("viewerwetype-field.txt");
     fs_err::remove_file(&saved).ok();
     kill_ours(our_binary("Field"));
@@ -629,6 +759,7 @@ fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> 
     );
     let bench = Bench {
         control,
+        native,
         saved,
         at,
         imetype: tool("imetype")?,
@@ -643,6 +774,10 @@ fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> 
     for (index, case) in cases().iter().enumerate() {
         let prepared = prepare_case(&bench, case)?;
         let run = type_case(&bench, index, case, prepared, any_typed)?;
+        if native {
+            check_native(case, &run);
+            continue;
+        }
         check_routes(case, &run);
         check_field_text(case, &run);
         check_candidates(&bench, case, &run);

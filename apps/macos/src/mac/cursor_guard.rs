@@ -25,7 +25,7 @@
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashSet;
 use std::ptr::NonNull;
-use std::sync::{LazyLock, Once, OnceLock, mpsc};
+use std::sync::{LazyLock, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use agent_screen_model::cursor_guard::{Decision, GuardDisplay, GuardLayout, classify_display};
@@ -164,25 +164,6 @@ static SHARED: LazyLock<Shared> = LazyLock::new(|| Shared {
     wake: Condvar::new(),
 });
 
-/// Signals `install_tap` once tap creation either succeeded or failed on the
-/// tap thread, before entering `CFRunLoop::run`.
-struct SignalOnDrop(Option<mpsc::SyncSender<()>>);
-
-impl SignalOnDrop {
-    fn signal(&mut self) {
-        if let Some(tx) = self.0.take() {
-            // The installer stops waiting once it gives up; nobody then needs this.
-            tx.send(()).ok();
-        }
-    }
-}
-
-impl Drop for SignalOnDrop {
-    fn drop(&mut self) {
-        self.signal();
-    }
-}
-
 /// Start the off-main-thread cursor-guard worker, once.
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
@@ -216,11 +197,10 @@ pub(crate) fn install_tap() {
         let mask = kinds
             .iter()
             .fold(0_u64, |mask, kind| mask | (1_u64 << kind.0));
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        let (mut ready, made) = super::ready::channel();
         let spawned = std::thread::Builder::new()
             .name("cursor-guard-tap".into())
             .spawn(move || {
-                let mut ready = SignalOnDrop(Some(ready_tx));
                 // SAFETY: `cursor_event_seen` has the callback signature `CGEventTapCallBack` wants and only reads the
                 // event it is handed. The user-info pointer is null because the callback ignores it.
                 let Some(tap) = (unsafe {
@@ -248,15 +228,12 @@ pub(crate) fn install_tap() {
                 if TAP.set(GuardTap(tap)).is_err() {
                     tracing::warn!("cursor guard: a tap was already installed");
                 }
+                super::ready::registered("cursor guard");
                 ready.signal();
                 CFRunLoop::run();
             });
         match spawned {
-            Ok(_) => {
-                if ready_rx.recv().is_err() {
-                    tracing::warn!("cursor guard: the tap thread ended before it reported");
-                }
-            }
+            Ok(_) => made.wait("cursor guard"),
             Err(error) => {
                 tracing::warn!("cursor guard: HID tap unavailable: {error}");
             }

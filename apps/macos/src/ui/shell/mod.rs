@@ -554,11 +554,8 @@ fn watch_passthrough(core: &Entity<Core>, cx: &mut App) {
             .displays
             .virtual_displays()
             .map(|d| {
-                let shown = crate::mac::passthrough::Shown {
-                    holder: Holder::of(d.is_ended(), d.owner.is_some(), d.takeover),
-                    keyboard_borrow: d.keyboard_borrowed(),
-                };
-                (d.id, shown)
+                let holder = Holder::of(d.is_ended(), d.owner.is_some(), d.takeover);
+                (d.id, holder)
             })
             .collect();
         crate::mac::passthrough::publish_displays(displays);

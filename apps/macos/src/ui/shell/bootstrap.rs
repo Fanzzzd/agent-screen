@@ -81,9 +81,10 @@ pub(super) fn watch_input() {
         // After real_input::watch, before private_press: a tap inserted later
         // runs first, so Viewer private presses stay first (ADR 0014).
         crate::mac::cursor_guard::install_tap();
+        // Returns once its tap is registered, or could not be.
         viewer_input::install_private_press();
-        // After the private press: Passthrough's tap sees each event first
-        // (ADR 0029).
+        // After the private press has registered: Passthrough's tap sees
+        // each event first (ADR 0029).
         crate::mac::passthrough::install();
     });
 }

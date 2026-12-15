@@ -14,7 +14,11 @@
 //!   the system cursor's own image at `drawn`, on the main thread
 //!   (`layer`);
 //! - a watch that ends Passthrough when its conditions go while no event
-//!   comes (Input Grant, lock, the Viewer moving under a drag).
+//!   comes (Input Grant, Keyboard Borrow, lock, the Viewer moving under a
+//!   drag), retries what macOS refused at a leave, and finds the app a
+//!   press reached (`watch`);
+//! - what a Takeover's watch for Done Signals hears: presses, motion and
+//!   keys, with the buttons held (`heard`).
 //!
 //! The main thread publishes where the picture is and who holds each
 //! display (`publish`); the tap reads them under one lock. Every leave,
@@ -22,20 +26,38 @@
 //! back the same way. When Passthrough can't enter (a sheet, an Input
 //! Grant, a Keyboard Borrow, a lock, another button held), the event goes
 //! on untouched and the Viewer's synthetic path takes it.
+//!
+//! Locks: `real_input::pointer_turn` first, then `SHARED`, then `GUARD`.
+//! Every step that may apply effects holds the turn, so an Input Loan
+//! never starts between Passthrough's check and its warp, and the loan's
+//! start ends Passthrough in the same turn.
 
 mod debug;
 mod effects;
+mod heard;
 mod layer;
+mod os;
 mod publish;
 mod tap;
+#[cfg(test)]
+mod tests;
+mod watch;
 
 pub(crate) use debug::{debug, debug_resize, preview_cursor};
 pub(crate) use effects::end;
-pub(crate) use publish::{Shown, publish_displays, publish_picture, takeover_ended};
+pub(crate) use heard::user_activated;
+pub(crate) use os::MOVE_TAG;
+#[cfg(test)]
+pub(crate) use os::OWN_TAG as PRESS_TAG;
+pub(crate) use publish::{publish_displays, publish_picture, takeover_ended};
 
 use self::effects::end_locked;
+use self::os::Real;
+use crate::mac::real_input::{PointerTurn, pointer_turn};
 use crate::model::{DisplayId, Rect};
-use agent_screen_model::passthrough::{Conditions, Geometry, Holder, Leave, Point, State};
+use agent_screen_model::passthrough::{
+    Conditions, Geometry, Holder, Leave, Point, Reporter, State,
+};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -43,18 +65,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Marks the presses, scrolls and moves this module posts, so its own tap
-/// and the private press let them through: "ASPT".
-const OWN_TAG: i64 = 0x4153_5054;
-
-/// How often the watch checks the conditions while Passthrough is on.
-const WATCH_EVERY: Duration = Duration::from_millis(50);
-
 /// How long after a leave the cursor guard leaves the pointer alone: it
 /// may read the cursor on the display just before the leave's warp lands.
 const LEAVE_SETTLES: Duration = Duration::from_millis(500);
 
-/// How long after a leave the user counts as still at the display.
+/// How long after the user's press through Passthrough the app it
+/// reached counts as the one they brought forward (`user_activated`).
 const STILL_THERE: Duration = Duration::from_secs(2);
 
 /// Whether Passthrough runs: unless `AGENTSCREEN_NO_PASSTHROUGH=1` at
@@ -93,6 +109,7 @@ struct Stats {
     enters: u64,
     leaves: Vec<Value>,
     last_enter: Option<Value>,
+    last_decline: Option<Value>,
     /// The hot spot the layer drew right after the last enter.
     enter_layer: Option<Point>,
     awaiting_enter_layer: bool,
@@ -109,9 +126,26 @@ struct Stats {
     display_max: Option<Point>,
 }
 
+/// A press of the user's that reached a display, until the watch finds
+/// the app under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Press {
+    at: Instant,
+    display: DisplayId,
+    point: Point,
+}
+
+/// The app the user's latest press through Passthrough reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Activated {
+    at: Instant,
+    display: DisplayId,
+    pid: i32,
+}
+
 struct Shared {
     picture: Option<Picture>,
-    displays: HashMap<DisplayId, Shown>,
+    displays: HashMap<DisplayId, Holder>,
     state: State,
     /// The holder when Passthrough came on, and whether a Takeover has
     /// shown since: a live display enters before Core starts its Takeover.
@@ -119,31 +153,56 @@ struct Shared {
     saw_takeover: bool,
     hidden: bool,
     disassociated: bool,
+    /// A leave's warp macOS refused: retried by the watch, with the mouse
+    /// kept detached so the user's motion can't carry the cursor off on
+    /// the display meanwhile.
+    pending_warp: Option<Point>,
+    /// The watch's tries at what a leave left undone.
+    recovery_tries: u32,
     display_point: Option<Point>,
-    reported: Option<Instant>,
+    /// What the Takeover's watch heard last, and the buttons held.
+    reporter: Reporter,
+    pressed: Option<Press>,
+    activated: Option<Activated>,
     /// When the picture's window bounds were last read.
     frame_read: Option<Instant>,
     /// When a move that could enter was last declined in the log.
     declined_noted: Option<Instant>,
+    /// A display's bounds, `cg::display_bounds` but in tests.
+    bounds: fn(DisplayId) -> Rect,
     stats: Stats,
 }
 
-static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| {
-    Mutex::new(Shared {
-        picture: None,
-        displays: HashMap::new(),
-        state: State::Off,
-        entered: None,
-        saw_takeover: false,
-        hidden: false,
-        disassociated: false,
-        display_point: None,
-        reported: None,
-        frame_read: None,
-        declined_noted: None,
-        stats: Stats::default(),
-    })
-});
+impl Shared {
+    fn new() -> Self {
+        Self {
+            picture: None,
+            displays: HashMap::new(),
+            state: State::Off,
+            entered: None,
+            saw_takeover: false,
+            hidden: false,
+            disassociated: false,
+            pending_warp: None,
+            recovery_tries: 0,
+            display_point: None,
+            reporter: Reporter::default(),
+            pressed: None,
+            activated: None,
+            frame_read: None,
+            declined_noted: None,
+            bounds: super::cg::display_bounds,
+            stats: Stats::default(),
+        }
+    }
+
+    /// What a leave left undone that the watch retries.
+    fn needs_recovery(&self) -> bool {
+        !self.state.is_on() && (self.disassociated || self.hidden || self.pending_warp.is_some())
+    }
+}
+
+static SHARED: LazyLock<Mutex<Shared>> = LazyLock::new(|| Mutex::new(Shared::new()));
 
 /// What the cursor guard asks of Passthrough, apart from `SHARED`, which
 /// the tap holds across a window list call: the guard's own tap never
@@ -176,12 +235,20 @@ fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock()
 }
 
+/// Run `f` with pointer ownership held and `SHARED` locked, with macOS as
+/// the effects' interpreter: every step that may apply effects.
+fn locked<R>(f: impl FnOnce(&mut Shared, &mut Real<'_>) -> R) -> R {
+    let turn = pointer_turn();
+    let mut s = shared();
+    f(&mut s, &mut Real::new(&turn))
+}
+
 impl Shared {
     fn geometry(&self) -> Option<Geometry> {
         let picture = self.picture?;
         Some(Geometry {
             picture: picture.rect(),
-            display: super::cg::display_bounds(picture.display),
+            display: (self.bounds)(picture.display),
         })
     }
 
@@ -202,23 +269,38 @@ impl Shared {
         }
         self.displays
             .get(&picture.display)
-            .map_or(Holder::Blocked, |d| d.holder)
+            .copied()
+            .unwrap_or(Holder::Blocked)
     }
 
-    fn conditions(&self, button_held: bool, input_grant: bool) -> Option<Conditions> {
+    fn conditions(&self, seen: Seen) -> Option<Conditions> {
         let picture = self.picture?;
         Some(Conditions {
             display: picture.display,
             holder: self.holder(),
-            input_grant,
-            keyboard_borrow: self
-                .displays
-                .get(&picture.display)
-                .is_some_and(|d| d.keyboard_borrow),
-            button_held,
-            screen_locked: false,
+            input_grant: seen.grant,
+            keyboard_borrow: seen.borrow,
+            button_held: seen.held,
+            screen_locked: seen.locked,
         })
     }
+}
+
+/// What the tap or the watch read outside `SHARED`, apart from the turn's
+/// own `grant`, read under it.
+#[derive(Clone, Copy, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the moment"
+)]
+struct Seen {
+    /// A button of the user's was down before this event.
+    held: bool,
+    grant: bool,
+    /// A Keyboard Borrow on any display: the keyboard and the front app
+    /// are the whole Mac's.
+    borrow: bool,
+    locked: bool,
 }
 
 /// Install the tap and the watch, once Accessibility is on, after the
@@ -234,12 +316,35 @@ pub(crate) fn install() {
     #[expect(deprecated, reason = "the only call that sets the warp's suppression")]
     let _ = objc2_core_graphics::CGSetLocalEventsSuppressionInterval(0.0);
     tap::install();
+    match ahead_of_private_press() {
+        Some(true) => {}
+        Some(false) => log::error!(
+            "passthrough: the private press's tap registered after this one and takes presses first: {:?}",
+            crate::mac::ready::order()
+        ),
+        None => log::warn!(
+            "passthrough: missing or disabled HID tap: {:?}",
+            crate::mac::ready::order()
+        ),
+    }
     if let Err(error) = std::thread::Builder::new()
         .name("passthrough-watch".into())
-        .spawn(watch)
+        .spawn(watch::run)
     {
         log::warn!("passthrough: no watch thread: {error}");
     }
+}
+
+/// Whether Passthrough's tap sees each event before the private press's:
+/// both are enabled and Passthrough registered last.
+pub(crate) fn ahead_of_private_press() -> Option<bool> {
+    if !tap::tap_on() || !crate::mac::viewer_input::private_press() {
+        return None;
+    }
+    crate::mac::ready::runs_before(
+        crate::mac::ready::PASSTHROUGH,
+        crate::mac::ready::PRIVATE_PRESS,
+    )
 }
 
 /// Let this app hide the cursor while another app is in front:
@@ -291,13 +396,23 @@ fn background_cursor() {
 }
 
 /// An Input Grant, a loan or a YOLO detach is about to take the pointer:
-/// the user's leaves the display first, by the one exit path. Called
-/// before `real_input` takes its pointer lock.
-pub(crate) fn grant_starts() {
+/// the user's leaves the display first, by the one exit path, in the
+/// turn the grant takes the pointer in.
+pub(crate) fn grant_starts(turn: &PointerTurn) {
     if !enabled() {
         return;
     }
-    end_locked(&mut shared(), Leave::InputGrant);
+    end_locked(&mut Real::new(turn), &mut shared(), Leave::InputGrant);
+}
+
+/// A Keyboard Borrow starts, on any display: the keyboard and the front
+/// app are the whole Mac's, so the user's pointer leaves the display
+/// Passthrough is on, whichever display the borrow types to.
+pub(crate) fn borrow_starts() {
+    if !enabled() {
+        return;
+    }
+    locked(|s, os| end_locked(os, s, Leave::KeyboardBorrow));
 }
 
 /// What the cursor guard does with the cursor at `at` on an Agent Display.
@@ -340,60 +455,19 @@ pub(crate) fn guard(at: (f64, f64)) -> Option<Guard> {
     }
 }
 
-/// The user is working on a display through the Viewer: Passthrough is
-/// on, or went off moments ago. An app they clicked there comes to the
-/// front by their own click, and needs no reminder of where it is.
-pub(crate) fn user_is_there() -> bool {
+/// Where the user's pointer is as they see it: `drawn` while Passthrough
+/// is on, where the system cursor is hidden on the display; else `read`.
+/// Under the lock, so Passthrough can't enter between the two.
+pub(crate) fn user_pointer(read: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
     if !enabled() {
-        return false;
+        return read();
     }
-    let view = *GUARD.lock();
-    view.on.is_some()
-        || view
-            .last_leave
-            .is_some_and(|(when, _)| when.elapsed() < STILL_THERE)
+    user_point(&shared(), read)
 }
 
-/// Ends Passthrough when a condition goes while no event comes, and keeps
-/// the picture's place current when the Viewer moves without a repaint.
-/// Sleeps while Off.
-fn watch() {
-    loop {
-        let window = {
-            let mut s = shared();
-            while !s.state.is_on() {
-                WAKE.wait(&mut s);
-            }
-            s.picture.map(|p| p.window)
-        };
-        std::thread::sleep(WATCH_EVERY);
-        let bounds = window.and_then(super::cg::window_bounds);
-        let locked = super::cg::screen_locked();
-        let grant = super::real_input::in_use();
-        let held = super::real_input::user_button_down();
-        let mut s = shared();
-        if !s.state.is_on() {
-            continue;
-        }
-        if grant {
-            end_locked(&mut s, Leave::InputGrant);
-            continue;
-        }
-        if locked {
-            end_locked(&mut s, Leave::ScreenLocked);
-            continue;
-        }
-        if let (Some(bounds), Some(picture)) = (bounds, s.picture.as_mut()) {
-            let moved = (bounds.x, bounds.y) != (picture.frame.x, picture.frame.y);
-            picture.frame = Rect::new(
-                bounds.x,
-                bounds.y,
-                picture.frame.width,
-                picture.frame.height,
-            );
-            if moved && held {
-                end_locked(&mut s, Leave::ViewerCollapsed);
-            }
-        }
+fn user_point(s: &Shared, read: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
+    match s.state {
+        State::On { drawn, .. } => (drawn.x, drawn.y),
+        State::Off => s.pending_warp.map_or_else(read, |p| (p.x, p.y)),
     }
 }

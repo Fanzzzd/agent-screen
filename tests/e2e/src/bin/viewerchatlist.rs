@@ -158,6 +158,13 @@ fn test() -> Result<()> {
 }
 
 fn cases(list: &List) -> Result<()> {
+    let rows = list.state()["rows"].clone();
+    let ys = ["alice", "bob", "carol", "dave"].map(|name| rows[name][1].as_f64());
+    check(
+        "the fixture reports the rows from the top of the window down",
+        ys.iter().all(Option::is_some) && ys.windows(2).all(|pair| pair[0] < pair[1]),
+        rows.to_string(),
+    );
     // An agent's click, sent in the background with the pointer elsewhere:
     // the row reads the pointer and stays unselected. Printed, not
     // checked: an agent's click on such a row is `real_input`'s job
@@ -184,6 +191,13 @@ fn cases(list: &List) -> Result<()> {
         "Viewer Passthrough is on, with its tap",
         pt["enabled"] == true && pt["tap"] == true,
         pt.to_string(),
+    );
+    // Both taps at the head of the HID chain: Passthrough's registered
+    // last, so it sees each press before the private press can take it.
+    check(
+        "Passthrough's tap runs before the private press's",
+        pt["aheadOfPrivatePress"] == true,
+        format!("taps registered in order {}", pt["taps"]),
     );
 
     sign_step("clicks on three rows of the chat list / 点聊天列表的三行");

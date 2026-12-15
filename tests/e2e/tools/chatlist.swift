@@ -96,9 +96,12 @@ final class List: NSView {
     var frames: [String: [Double]] = [:]
     for row in rows {
       // The window's top-left corner, title bar included.
+      // The content view is the flipped list, so its y already grows
+      // down; a bottom-up content view counts from its bottom edge.
       let inContent = row.convert(row.bounds, to: content)
       let titleBar = window.frame.height - content.frame.height
-      let top = Double(content.frame.height - inContent.maxY + titleBar)
+      let fromTop = content.isFlipped ? inContent.minY : content.frame.height - inContent.maxY
+      let top = Double(fromTop + titleBar)
       frames[row.name] = [Double(inContent.minX), top, Double(inContent.width), Double(inContent.height)]
     }
     let state: [String: Any] = ["selected": selected, "rows": frames, "downs": downs, "ups": ups]

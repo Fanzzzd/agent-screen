@@ -165,10 +165,10 @@ fn a_press_or_scroll_on_a_live_display_starts_the_takeover_and_arrives() {
             s.input(input, p, &g, &ok(Holder::Live)).unwrap(),
             vec![
                 Effect::Disassociate,
-                Effect::StartTakeover(7),
                 Effect::DrawCursor(p),
                 Effect::HideSystemCursor,
                 Effect::WarpTo(at),
+                Effect::StartTakeover(7),
                 Effect::Deliver(input, at),
             ],
             "{input:?}"

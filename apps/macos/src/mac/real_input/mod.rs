@@ -59,9 +59,15 @@ pub(crate) static SESSION_INPUT: parking_lot::Mutex<()> = parking_lot::Mutex::ne
 pub(crate) const TAG: i64 = 0x4153_5121;
 
 /// Whether `EventSourceUserData` marks an event Agent Screen itself posted
-/// or replayed (`real_input::TAG`, `key_hold::TAG`, or `armed_hold::TAG`).
+/// or replayed (`real_input::TAG`, `key_hold::TAG`, `armed_hold::TAG`, or
+/// the move Viewer Passthrough posts to put the cursor back,
+/// `passthrough::MOVE_TAG`). The press Passthrough reposts for the user
+/// carries its own tag, not one of these: it is the user's input.
 pub(crate) fn is_agent_screen_tag(mark: i64) -> bool {
-    mark == TAG || super::key_hold::is_replay(mark) || mark == super::armed_hold::TAG
+    mark == TAG
+        || super::key_hold::is_replay(mark)
+        || mark == super::armed_hold::TAG
+        || mark == super::passthrough::MOVE_TAG
 }
 
 /// The app a loan is pressing in, 0 for none. The guard that gives the
@@ -87,12 +93,26 @@ unsafe extern "C" {
 /// Watch for the user's own input from now on, or stop. Either clears a
 /// touch from an earlier grant.
 pub(crate) fn arm(on: bool) {
+    let turn = pointer_turn();
+    arm_locked(&turn, on);
+}
+
+/// The background focus query can take long enough for the pointer to
+/// move. Sample the visible cursor again at the actual mode handoff.
+pub(crate) fn arm_by_mode(mut saved: Saved) -> Saved {
+    let turn = pointer_turn();
+    saved.pointer = super::passthrough::user_pointer(|| cursor_location().unwrap_or(saved.pointer));
+    arm_locked(&turn, true);
+    saved
+}
+
+fn arm_locked(turn: &PointerTurn, on: bool) {
     if on {
         // The grant takes the pointer: the user's leaves the display
-        // first (ADR 0029).
-        super::passthrough::grant_starts();
+        // first, in the same turn, so Passthrough can't enter between
+        // (ADR 0029).
+        super::passthrough::grant_starts(turn);
     }
-    let _guard = POINTER_OWNERSHIP.lock();
     TOUCHED.store(false, Ordering::SeqCst);
     ARMED.store(on, Ordering::SeqCst);
 }
@@ -111,6 +131,63 @@ pub(crate) fn touched() -> bool {
 /// detached.
 pub(crate) fn in_use() -> bool {
     armed() || HOLDING.load(Ordering::SeqCst) != 0 || DETACHED.load(Ordering::SeqCst)
+}
+
+/// Pointer ownership, held. Viewer Passthrough (ADR 0029) checks for an
+/// Input Loan and enters, and changes the mouse's association, under it;
+/// arming a grant, holding a loan and detaching for YOLO end Passthrough
+/// under it before they take the pointer. So no loan starts between
+/// Passthrough's check and its warp.
+pub(crate) struct PointerTurn {
+    _held: parking_lot::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn pointer_turn() -> PointerTurn {
+    PointerTurn {
+        _held: POINTER_OWNERSHIP.lock(),
+    }
+}
+
+/// What became of Passthrough's call to attach or detach the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Associated {
+    Done,
+    /// WindowServer refused.
+    Failed,
+    /// A YOLO loan holds the mouse detached, and attaches it at its end.
+    LoanHolds,
+}
+
+impl PointerTurn {
+    /// An Input Loan owns the pointer: an armed grant, a loan pressing, or
+    /// a YOLO loan's detached mouse.
+    #[expect(
+        clippy::unused_self,
+        reason = "the turn proves the read happens under pointer ownership"
+    )]
+    pub(crate) fn loan(&self) -> bool {
+        in_use()
+    }
+
+    /// Viewer Passthrough detaches the mouse from the cursor while the
+    /// user's pointer is on a display through the Viewer, or attaches it
+    /// again. Unlike `associate_mouse` it marks no loan, so `in_use` stays
+    /// false, and it never attaches a mouse a YOLO loan holds detached.
+    #[expect(
+        clippy::unused_self,
+        reason = "the turn proves the call happens under pointer ownership"
+    )]
+    pub(crate) fn associate(&self, connected: bool) -> Associated {
+        if connected && DETACHED.load(Ordering::SeqCst) {
+            return Associated::LoanHolds;
+        }
+        // SAFETY: a plain bool in; the call only attaches or detaches the cursor from the mouse, under `POINTER_OWNERSHIP`, which the turn holds.
+        if unsafe { CGAssociateMouseAndMouseCursorPosition(connected) } == 0 {
+            Associated::Done
+        } else {
+            Associated::Failed
+        }
+    }
 }
 
 /// Run `f` while pointer ownership cannot transition into an Input Loan
@@ -150,10 +227,10 @@ pub(crate) fn is_ours(event: &NSEvent) -> bool {
 /// can't bend a drag's path, or attach it again (ADR 0025). Whether
 /// WindowServer took it.
 pub(crate) fn associate_mouse(connected: bool) -> bool {
+    let turn = pointer_turn();
     if !connected {
-        super::passthrough::grant_starts();
+        super::passthrough::grant_starts(&turn);
     }
-    let _guard = POINTER_OWNERSHIP.lock();
     // SAFETY: a plain bool in; the call only attaches or detaches the cursor from the mouse, under `POINTER_OWNERSHIP`.
     let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 };
     if ok {
@@ -162,19 +239,6 @@ pub(crate) fn associate_mouse(connected: bool) -> bool {
         DETACHED.store(false, Ordering::SeqCst);
     }
     ok
-}
-
-/// Viewer Passthrough (ADR 0029) detaches the mouse from the cursor while
-/// the user's pointer is on a display through the Viewer, or attaches it
-/// again. Unlike `associate_mouse` it marks no loan, so `in_use` stays
-/// false, and it never attaches a mouse a YOLO loan holds detached.
-pub(crate) fn associate_for_passthrough(connected: bool) -> bool {
-    let _guard = POINTER_OWNERSHIP.lock();
-    if connected && DETACHED.load(Ordering::SeqCst) {
-        return false;
-    }
-    // SAFETY: a plain bool in; the call only attaches or detaches the cursor from the mouse, under `POINTER_OWNERSHIP`.
-    unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,8 +395,8 @@ struct Holding;
 
 impl Holding {
     fn new(pid: i32) -> Self {
-        super::passthrough::grant_starts();
-        let _guard = POINTER_OWNERSHIP.lock();
+        let turn = pointer_turn();
+        super::passthrough::grant_starts(&turn);
         HOLDING.store(pid, Ordering::SeqCst);
         Self
     }

@@ -195,6 +195,11 @@ impl Borrow {
     /// A borrow starts. Whether no other one was running.
     pub(crate) fn start() -> (Self, bool) {
         let before = BORROWS.fetch_add(1, Ordering::SeqCst);
+        // The keyboard and the front app are the whole Mac's: the user's
+        // pointer leaves a display Passthrough has it on, whichever display
+        // this borrow types to (ADR 0029). Counted first, so no entry
+        // comes after this end.
+        super::passthrough::borrow_starts();
         (Self(()), before == 0)
     }
 }

@@ -20,6 +20,9 @@ use crate::model::{DisplayId, Rect};
 #[cfg(not(test))]
 use crate::prelude::*;
 
+mod report;
+pub use report::{Activity, REPORT_EVERY, Reporter};
+
 /// A point in global screen points.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Point {
@@ -152,6 +155,9 @@ pub enum Leave {
     InputGrant,
     KeyboardBorrow,
     ScreenLocked,
+    /// macOS refused the entry's association or warp: the entry is undone
+    /// and the event goes on as if Passthrough had never come on.
+    EntryFailed,
 }
 
 /// One instruction for the macOS side, applied in the order given.
@@ -161,7 +167,8 @@ pub enum Effect {
     /// no cursor by itself; the event tap moves it.
     Disassociate,
     HideSystemCursor,
-    /// The Takeover of a live display starts when a press or scroll enters.
+    /// The Takeover of a live display starts when a press or scroll
+    /// enters, once the pointer is there and just before the input goes.
     StartTakeover(DisplayId),
     /// The location the tapped motion event carries on: to the app on the
     /// display, or, on the move that exits, to the user's screen.
@@ -174,7 +181,9 @@ pub enum Effect {
     ClearDrawnCursor,
     /// Post the press or scroll that entered at this display point, at the
     /// HID level as the user's own input. The event tap swallows the
-    /// original on the user's screen, so the input arrives once.
+    /// original on the user's screen, so the input arrives once. Always
+    /// after the warp, and after `StartTakeover` on a live display: the
+    /// agent's input stops before the user's arrives.
     Deliver(Input, Point),
     Reassociate,
     ShowSystemCursor,
@@ -295,6 +304,9 @@ impl State {
         let at = map(pointer, g);
         let mut effects = self.turn_on(pointer, c);
         effects.push(Effect::WarpTo(at));
+        if c.holder == Holder::Live {
+            effects.push(Effect::StartTakeover(c.display));
+        }
         effects.push(Effect::Deliver(input, at));
         Ok(effects)
     }
@@ -336,12 +348,11 @@ impl State {
         };
         // The drawn cursor appears where the system cursor is before that
         // hides.
-        let mut effects = vec![Effect::Disassociate];
-        if c.holder == Holder::Live {
-            effects.push(Effect::StartTakeover(c.display));
-        }
-        effects.extend([Effect::DrawCursor(pointer), Effect::HideSystemCursor]);
-        effects
+        vec![
+            Effect::Disassociate,
+            Effect::DrawCursor(pointer),
+            Effect::HideSystemCursor,
+        ]
     }
 
     /// A mouse event moved the pointer by `delta`, the event's own delta,
