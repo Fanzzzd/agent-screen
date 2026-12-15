@@ -24,7 +24,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 /// The control protocol version of a pipe's connection. Version 1 is the
@@ -182,6 +182,10 @@ struct Pending {
 /// app's connection closed.
 type Inflight = Arc<Mutex<Option<HashMap<String, Pending>>>>;
 
+/// Pending synthetic `initialize` replay on one connection, cleared as soon as
+/// `forward` consumes its reply (or exits on EOF).
+type ReplayPending = Arc<Mutex<Option<oneshot::Sender<()>>>>;
+
 /// An answer to a request the app can't serve: an error result the model
 /// can read for a tool call, a JSON-RPC error for anything else.
 fn failure(id: &Value, method: &str, message: &str) -> Vec<u8> {
@@ -216,6 +220,27 @@ const TOO_OLD: &str = "The running Agent Screen app is older than this MCP serve
 struct App {
     writer: Writer,
     inflight: Inflight,
+    replay: ReplayPending,
+    replay_done: Option<oneshot::Receiver<()>>,
+}
+
+/// If a client request uses the same JSON-RPC id as an in-flight synthetic
+/// `initialize` replay on this connection, wait for the app's replay reply to
+/// arrive first so the two replies can never collide or be swapped.
+async fn await_colliding_replay(
+    current: &mut App,
+    request_id: Option<&Value>,
+) -> Result<(), &'static str> {
+    if request_id != Some(&json!(REPLAY_ID)) {
+        return Ok(());
+    }
+    let Some(done) = current.replay_done.take() else {
+        return Ok(());
+    };
+    match tokio::time::timeout(HELLO_TIMEOUT, done).await {
+        Ok(Ok(()) | Err(_)) => Ok(()),
+        Err(_) => Err(NO_ANSWER),
+    }
 }
 
 /// Forward lines between the client and the app until the client closes its
@@ -290,15 +315,22 @@ where
                 match open(&connect, &hello, &to_client, &mut forwarders).await {
                     Ok(mut opened) => {
                         connected_before = true;
-                        pending_sets.retain(|set| set.lock().is_some());
-                        pending_sets.push(opened.inflight.clone());
-                        if hello.resumed {
+                        if hello.resumed && initialize.is_some() {
                             // The line about to go is the client's own
                             // notifications/initialized: send it once.
                             let notify = initialized
                                 && method.as_deref() != Some("notifications/initialized");
-                            replay(&mut opened.writer, initialize.as_ref(), notify).await;
+                            let (done_tx, done_rx) = oneshot::channel();
+                            *opened.replay.lock() = Some(done_tx);
+                            if replay(&mut opened.writer, initialize.as_ref(), notify).await {
+                                opened.replay_done = Some(done_rx);
+                            } else {
+                                opened.replay.lock().take();
+                                continue;
+                            }
                         }
+                        pending_sets.retain(|set| set.lock().is_some());
+                        pending_sets.push(opened.inflight.clone());
                         app = Some(opened);
                     }
                     Err(message) => {
@@ -311,6 +343,14 @@ where
                 }
             }
             let current = app.as_mut().expect("connected");
+            if let Err(message) = await_colliding_replay(current, id.as_ref()).await {
+                if let Some((id, method)) = &request {
+                    to_client.send(failure(id, method, message)).ok();
+                }
+                app = None;
+                replied = true;
+                break;
+            }
             {
                 let mut inflight = current.inflight.lock();
                 if let Some(map) = inflight.as_mut() {
@@ -433,15 +473,26 @@ where
         return Err(TOO_OLD.into());
     }
     let inflight: Inflight = Arc::new(Mutex::new(Some(HashMap::new())));
-    forwarders.spawn(forward(reader, inflight.clone(), to_client.clone()));
-    Ok(App { writer, inflight })
+    let replay: ReplayPending = Arc::new(Mutex::new(None));
+    forwarders.spawn(forward(
+        reader,
+        inflight.clone(),
+        replay.clone(),
+        to_client.clone(),
+    ));
+    Ok(App {
+        writer,
+        inflight,
+        replay,
+        replay_done: None,
+    })
 }
 
 /// The client's handshake again, for a restarted app, under the pipe's own
-/// id.
-async fn replay(writer: &mut Writer, initialize: Option<&Value>, initialized: bool) {
+/// id. Returns whether the replay write succeeded.
+async fn replay(writer: &mut Writer, initialize: Option<&Value>, initialized: bool) -> bool {
     let Some(mut initialize) = initialize.cloned() else {
-        return;
+        return false;
     };
     initialize["id"] = json!(REPLAY_ID);
     let mut lines = reply_line(&initialize);
@@ -450,7 +501,7 @@ async fn replay(writer: &mut Writer, initialize: Option<&Value>, initialized: bo
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         ));
     }
-    writer.write_all(&lines).await.ok();
+    writer.write_all(&lines).await.is_ok()
 }
 
 /// The app's lines to the client, until the app closes the connection;
@@ -458,6 +509,7 @@ async fn replay(writer: &mut Writer, initialize: Option<&Value>, initialized: bo
 async fn forward(
     mut reader: BufReader<Reader>,
     inflight: Inflight,
+    replay: ReplayPending,
     to_client: mpsc::UnboundedSender<Vec<u8>>,
 ) {
     let mut line = Vec::new();
@@ -467,24 +519,34 @@ async fn forward(
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+        if line.last() != Some(&b'\n') {
+            // EOF arrived mid-line: forward only if the final bytes form a
+            // complete JSON object; discard truncated fragments so
+            // `fail_leftover` emits a single clean JSON-RPC error.
+            if !matches!(serde_json::from_slice::<Value>(&line), Ok(Value::Object(_))) {
+                break;
+            }
+            line.push(b'\n');
+        }
         let Head { id, method, .. } = head(&line);
         if method.is_none()
             && let Some(id) = id
         {
-            if id == json!(REPLAY_ID) {
+            if id == json!(REPLAY_ID)
+                && let Some(done) = replay.lock().take()
+            {
+                done.send(()).ok();
                 continue;
             }
             if let Some(map) = inflight.lock().as_mut() {
                 map.remove(&id.to_string());
             }
         }
-        if line.last() != Some(&b'\n') {
-            line.push(b'\n');
-        }
         if to_client.send(line.clone()).is_err() {
             break;
         }
     }
+    replay.lock().take();
     fail_leftover(&inflight, &to_client);
 }
 

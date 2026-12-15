@@ -217,10 +217,11 @@ impl Part {
         // Shared with every other opener, so none opens the file while a
         // process sets it aside; dropped before `recover` takes it alone.
         let opened = match file_lock(path, Lock::Shared) {
+            Ok(_lock) => open_retrying(path, legacy, false),
             Err(LockError::Busy) => Err(Failure::Other(
                 "another process is still recovering it".into(),
             )),
-            _lock => open_retrying(path, legacy, false),
+            Err(error) => Err(Failure::Other(error.to_string())),
         };
         match opened {
             Ok(conn) => Opened {
@@ -285,7 +286,10 @@ impl Part {
             (None, Some(path)) => {
                 // Shared with openers, never beside a recovery. The lock
                 // file is made only beside a database that exists.
-                let _lock = file_lock(path, Lock::Shared).ok();
+                let Ok(_lock) = file_lock(path, Lock::Shared) else {
+                    dump.health = Health::Unreadable;
+                    return dump;
+                };
                 (
                     Health::Ok,
                     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(
@@ -402,10 +406,10 @@ enum LockError {
     /// The lock file couldn't be created or opened, such as in a state folder
     /// that isn't a directory.
     #[error("could not open recovery lock: {0}")]
-    Open(#[source] std::io::Error),
+    Open(std::io::Error),
     /// The OS refused the `flock` syscall on the opened lock file.
     #[error("could not acquire recovery lock: {0}")]
-    Lock(#[source] std::io::Error),
+    Lock(std::io::Error),
     /// The database path had no filename component.
     #[error("database path has no filename")]
     MissingName,
@@ -464,12 +468,13 @@ const READ_BUSY: Duration = Duration::from_millis(100);
 /// made here, and asked to write nothing.
 fn open_reader(path: &Path) -> Result<Connection, Failure> {
     let _lock = match file_lock(path, Lock::Shared) {
+        Ok(lock) => lock,
         Err(LockError::Busy) => {
             return Err(Failure::Other(
                 "another process is still recovering it".into(),
             ));
         }
-        lock => lock,
+        Err(error) => return Err(Failure::Other(error.to_string())),
     };
     let conn = Connection::open_with_flags(
         path,
@@ -744,5 +749,21 @@ fn remove_file_logged(path: &Path) {
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::warn!("store: remove {}: {error}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_reader_refuses_to_open_when_recovery_lock_cannot_be_acquired() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite3");
+        let conn = open_retrying(&db, &[], false).unwrap();
+        drop(conn);
+        fs_err::remove_file(dir.path().join("state.sqlite3.recover.lock")).ok();
+        fs_err::create_dir_all(dir.path().join("state.sqlite3.recover.lock")).unwrap();
+        assert!(matches!(open_reader(&db), Err(Failure::Other(_))));
     }
 }
