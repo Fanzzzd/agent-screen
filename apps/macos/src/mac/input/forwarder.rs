@@ -5,11 +5,15 @@ use super::mouse::PointerSource;
 use super::probe::{Probe, inspect_loop};
 use super::routing::hits;
 use super::worker::Worker;
+use crate::mac::cg;
 use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
+use crate::mac::viewer_input::GESTURE;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
+use agent_screen_model::viewer_gesture::{GrabProgress, Post, global};
 use agent_screen_model::viewer_keys::Secrecy;
+use agent_screen_model::viewer_press::Phase as Step;
 use futures::channel::oneshot;
 use objc2_core_graphics::CGEventFlags;
 use std::sync::mpsc;
@@ -120,6 +124,60 @@ pub(super) fn keys_target_now(focused: Option<WindowTarget>, within: Rect) -> Op
         })
 }
 
+impl Worker {
+    /// Cancellation owes a posted up and escape recovery, never a queued move.
+    fn finish_viewer_press(
+        &mut self,
+        post: Post,
+        at: (f64, f64),
+        button: Button,
+        clicks: i64,
+        flags: CGEventFlags,
+        cancelled: bool,
+    ) {
+        self.drag_guard = None;
+        let grab = self.grab.take();
+        let progress = std::mem::take(&mut self.grab_progress);
+        let press = self.pressed.take();
+        match grab {
+            Some(grab) if cancelled => {
+                if let Some(applied) = progress.recovery_point() {
+                    keep_on_display(grab, applied, true);
+                }
+            }
+            Some(grab) if post.moved => {
+                if matches!(progress, GrabProgress::Escaped(_)) {
+                    grab.restore_to(at);
+                    keep_on_display(grab, at, true);
+                } else {
+                    grab.drag_to(at);
+                }
+            }
+            Some(grab) => {
+                // A stationary title-bar press becomes a click on release.
+                self.mouse_down(
+                    grab.from(),
+                    button,
+                    clicks,
+                    flags,
+                    PointerSource::Release(post.token),
+                );
+                if self.posted_for(post.token) {
+                    self.mouse_up(grab.from(), button, clicks, flags);
+                }
+            }
+            None => {
+                if self.posted_for(post.token) {
+                    self.mouse_up(at, button, clicks, flags);
+                }
+                if let Some(press) = press {
+                    keep_on_display(press, at, post.moved);
+                }
+            }
+        }
+    }
+}
+
 impl Forwarder {
     /// Whether the user is in control and the agent's input stops.
     pub(crate) fn agent_stopped(&self) -> bool {
@@ -188,105 +246,116 @@ impl Forwarder {
     // NSEvent's own modifier flags, whose bits match CGEventFlags, so Caps
     // Lock and the left/right device bits survive.
 
-    pub(crate) fn mouse_down(
+    pub(crate) fn viewer_post(
         &self,
-        at: (f64, f64),
-        button: Button,
+        post: Post,
         clicks: i64,
         flags: CGEventFlags,
         trace: Option<Click>,
     ) {
-        self.probe.0.lock().press(at);
+        if post.phase == Step::Down
+            && let Some(at) = global(post.at, cg::display_bounds(post.display))
+        {
+            self.probe.0.lock().press(at);
+        }
         self.send(move |w| {
-            diagnostics::within(trace, Phase::Down, || {
+            let locate = |point| global(point, cg::display_bounds(post.display));
+            let point = locate(post.at);
+            if point.is_none() && post.phase != Step::Up {
+                return;
+            }
+            let cancelled = {
+                let mut g = GESTURE.lock();
+                let cancelled = !g.live(post.token);
+                if !g.dispatch(post) {
+                    return;
+                }
+                cancelled
+            };
+            let button = match post.button {
+                0 => Button::Left,
+                1 => Button::Right,
+                _ => Button::Middle,
+            };
+            // An offline display has no origin. Only finish an existing
+            // delivery, at its last known point, never at the main origin.
+            let Some(at) = point
+                .or_else(|| w.posted.as_ref().map(|p| p.at))
+                .or_else(|| w.grab.as_ref().map(crate::mac::windows::Grab::from))
+            else {
                 w.drag_guard = None;
-                let grabbed = w.grab(at, button);
-                if grabbed && let Some(grab) = w.grab {
-                    w.drag_guard = Some(ViewerDragGuard::new(grab.target.window_id));
-                }
-                diagnostics::emit(|| ClickEvent::Grab { held: grabbed });
-                if !grabbed {
-                    let target = w.mouse_down(at, button, clicks, flags, PointerSource::Viewer);
-                    w.pressed_moved = false;
+                w.pressed = None;
+                return;
+            };
+            let source = PointerSource::Press(post.token);
+            match post.phase {
+                Step::Down => diagnostics::within(trace, Phase::Down, || {
+                    w.drag_guard = None;
+                    w.pressed = None;
                     w.last_escape_check = None;
-                    w.pressed = target.and_then(|t| held(t, at));
-                }
-            });
-        });
-    }
-
-    pub(crate) fn mouse_dragged(&self, to: (f64, f64), button: Button, flags: CGEventFlags) {
-        self.send(move |w| {
-            if let Some(grab) = &w.grab {
-                if grab.moved(to) || w.grab_moved {
-                    w.grab_moved = true;
-                    grab.drag_to(to);
-                }
-            } else {
-                if let Some(press) = w.pressed {
-                    w.pressed_moved |= press.moved(to);
-                    if w.pressed_moved && w.drag_guard.is_none() {
+                    let grabbed = w.grab(at, button, source);
+                    if grabbed && let Some(grab) = w.grab {
+                        w.drag_guard = Some(ViewerDragGuard::new(grab.target.window_id));
+                    }
+                    diagnostics::emit(|| ClickEvent::Grab { held: grabbed });
+                    if !grabbed && source.allowed() {
+                        let target = w.mouse_down(at, button, clicks, flags, source);
+                        w.pressed = target.and_then(|t| held(t, at));
+                    }
+                }),
+                Step::Drag => {
+                    if let Some(grab) = &w.grab {
+                        if post.moved && source.allowed() && grab.drag_to(at) {
+                            w.grab_progress.moved_to(at);
+                        }
+                        return;
+                    }
+                    if !w.posted_for(post.token) {
+                        return;
+                    }
+                    if post.moved
+                        && let Some(press) = w.pressed
+                        && w.drag_guard.is_none()
+                    {
                         w.drag_guard = Some(ViewerDragGuard::new(press.target.window_id));
                     }
-                }
-                w.mouse_dragged(to, button, flags);
-                if w.pressed_moved
-                    && let Some(press) = w.pressed
-                    && w.last_escape_check
-                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
-                {
-                    w.last_escape_check = Some(Instant::now());
-                    if press.left_display() {
-                        w.mouse_up(to, button, 1, flags);
-                        press.restore_to(to);
-                        w.pressed = None;
-                        w.pressed_moved = false;
-                        w.last_escape_check = None;
-                        w.grab = Some(press);
-                        w.grab_moved = true;
-                        w.grab_watch = true;
+                    w.drag_steps(
+                        post.from,
+                        post.at,
+                        button,
+                        flags,
+                        || source.allowed(),
+                        locate,
+                    );
+                    if post.moved
+                        && let Some(press) = w.pressed
+                        && w.last_escape_check
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
+                    {
+                        w.last_escape_check = Some(Instant::now());
+                        if press.left_display()
+                            && source.allowed()
+                            && let Some(at) = locate(post.at)
+                        {
+                            w.mouse_up(at, button, 1, flags);
+                            press.restore_to(at);
+                            w.pressed = None;
+                            w.grab = Some(press);
+                            w.grab_progress = GrabProgress::Escaped(at);
+                        }
                     }
                 }
+                Step::Up => diagnostics::within(trace, Phase::Up, || {
+                    w.finish_viewer_press(
+                        post,
+                        at,
+                        button,
+                        clicks,
+                        flags,
+                        cancelled || point.is_none(),
+                    );
+                }),
             }
-        });
-    }
-
-    pub(crate) fn mouse_up(
-        &self,
-        at: (f64, f64),
-        button: Button,
-        clicks: i64,
-        flags: CGEventFlags,
-        trace: Option<Click>,
-    ) {
-        self.send(move |w| {
-            diagnostics::within(trace, Phase::Up, || {
-                w.drag_guard = None;
-                match w.grab.take() {
-                    Some(grab) if std::mem::take(&mut w.grab_moved) => {
-                        if std::mem::take(&mut w.grab_watch) {
-                            grab.restore_to(at);
-                            keep_on_display(grab, at, true);
-                        } else {
-                            grab.drag_to(at);
-                        }
-                    }
-                    // Pressed and released in place: a click on the title bar,
-                    // such as a double click that zooms the window.
-                    Some(grab) => {
-                        w.grab_watch = false;
-                        w.mouse_down(grab.from(), button, clicks, flags, PointerSource::Viewer);
-                        w.mouse_up(grab.from(), button, clicks, flags);
-                    }
-                    None => {
-                        w.mouse_up(at, button, clicks, flags);
-                        let drag_moved = std::mem::take(&mut w.pressed_moved);
-                        if let Some(press) = w.pressed.take() {
-                            keep_on_display(press, at, drag_moved);
-                        }
-                    }
-                }
-            });
         });
     }
 

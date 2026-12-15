@@ -6,15 +6,17 @@ use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::Event as ClickEvent;
 use crate::mac::windows::Grab;
 use crate::model::WindowTarget;
+use agent_screen_model::viewer_gesture::GrabProgress;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
 };
 use std::time::{Duration, Instant};
 
-pub(super) struct Gesture {
+pub(super) struct PostedDown {
     pub(super) target: WindowTarget,
     pub(super) group: i64,
+    pub(super) viewer: Option<agent_screen_model::viewer_gesture::Token>,
     /// Pressed by an agent's `left_mouse_down`, which holds it across calls.
     pub(super) agent: bool,
     /// Where the pointer last was in this gesture.
@@ -23,10 +25,6 @@ pub(super) struct Gesture {
     pub(super) moved: bool,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is set by its own gesture step and read by the next"
-)]
 pub(super) struct Worker {
     pub(super) source: Option<CFRetained<CGEventSource>>,
     pub(super) focused: Option<WindowTarget>,
@@ -48,15 +46,13 @@ pub(super) struct Worker {
     /// the Agent Displays.
     pub(super) refused: Option<Refused>,
 
-    pub(super) gesture: Option<Gesture>,
+    pub(super) posted: Option<PostedDown>,
     /// The window the user holds by its title bar in the Viewer, and
     /// whether it has moved since the press.
     pub(super) grab: Option<Grab>,
-    pub(super) grab_moved: bool,
-    pub(super) grab_watch: bool,
+    pub(super) grab_progress: GrabProgress,
     /// The window the user's press in the Viewer went to, as it was then.
     pub(super) pressed: Option<Grab>,
-    pub(super) pressed_moved: bool,
     pub(super) last_escape_check: Option<Instant>,
     pub(super) drag_guard: Option<ViewerDragGuard>,
     pub(super) cache: Option<(Vec<Hit>, Instant)>,
@@ -100,12 +96,10 @@ impl Worker {
             pressed_panels: Vec::new(),
             refused: None,
 
-            gesture: None,
+            posted: None,
             grab: None,
-            grab_moved: false,
-            grab_watch: false,
+            grab_progress: GrabProgress::Stationary,
             pressed: None,
-            pressed_moved: false,
             last_escape_check: None,
             drag_guard: None,
             cache: None,

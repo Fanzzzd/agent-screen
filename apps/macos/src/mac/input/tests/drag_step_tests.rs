@@ -1,5 +1,5 @@
 use super::super::Button;
-use super::super::worker::{Gesture, Worker};
+use super::super::worker::{PostedDown, Worker};
 use crate::mac::app_turn;
 use crate::model::WindowTarget;
 use objc2_core_graphics::CGEventFlags;
@@ -10,13 +10,14 @@ const PREVIOUS: (f64, f64) = (27.0, 32.0);
 // name a process or a window on this Mac.
 fn dragging(pid: i32, moved: bool) -> Worker {
     let mut worker = Worker::new();
-    worker.gesture = Some(Gesture {
+    worker.posted = Some(PostedDown {
         target: WindowTarget {
             pid,
             window_id: u32::MAX - 1,
         },
         group: 1,
         agent: true,
+        viewer: None,
         at: PREVIOUS,
         moved,
     });
@@ -31,7 +32,7 @@ fn a_refused_drag_step_keeps_the_last_point_for_takeover() {
     app_turn::note(refusal);
     let mut worker = dragging(pid, true);
     worker.mouse_dragged((220.0, 80.0), Button::Left, CGEventFlags::empty());
-    let released_at = worker.gesture.take().map(|g| g.at);
+    let released_at = worker.posted.take().map(|g| g.at);
     assert_eq!(app_turn::job_done(), Some(refusal));
     assert_eq!(released_at, Some(PREVIOUS));
 }
@@ -48,7 +49,7 @@ fn takeover_after_the_turn_prevents_the_first_drag_step() {
     assert_eq!(app_turn::job_done(), None);
     assert!(!sent);
     assert_eq!(
-        worker.gesture.take().map(|g| (g.at, g.moved)),
+        worker.posted.take().map(|g| (g.at, g.moved)),
         Some((PREVIOUS, false))
     );
 }

@@ -2,19 +2,20 @@ use super::ime_bridge::{
     flush_before_click, hold, input_method_sees, inspect_for_input_method, press_of,
     routing_secrecy, source_now, take_for_commit, through_input_method,
 };
-use super::private_tap::{KeyHold, PRIVATE_GATE, event_button, is_release, menu_takes};
-use super::release::release_lost_press_matching;
+use super::private_tap::{KeyHold, event_button, is_release, menu_takes};
+use super::release::{release_lost_press_matching, release_replaced_press};
 use super::secure_found;
 use super::{
-    Down, EVENT_AT, State, Through, drop_list_hold, event_time, given_up, note_route, report_input,
-    set_pressed, touched,
+    Down, EVENT_AT, GESTURE, State, Through, event_time, given_up, note_route, report_input,
+    touched,
 };
 use super::{INJECTING, KEY_AT_PRESS, MARKED, REPLAYING, ROUTED, STATE, TAKE_KEY};
 use super::{window_at, window_number};
 use crate::mac::click_diagnostics::{Click, Event as ClickEvent, Phase};
-use crate::mac::input::{Button, Forwarder};
+use crate::mac::input::Forwarder;
 use crate::mac::native::Native;
 use crate::mac::{cg, click_diagnostics as diagnostics, menubar_height, native};
+use agent_screen_model::viewer_gesture::{Admission, Picture, global};
 use agent_screen_model::viewer_keys;
 use agent_screen_model::viewer_keys::{Route, Secrecy, Source};
 use objc2::MainThreadMarker;
@@ -117,17 +118,67 @@ fn normalized_point(
     agent_screen_model::viewer_press::normalize_viewer_point(at, height, content, clamp)
 }
 
-/// Handle one event; false lets it go on to GPUI. Input it forwards is
-/// stamped with when the user made it.
+/// Handle one event; false lets it go on to GPUI.
 pub(super) fn handle(event: &NSEvent, mtm: MainThreadMarker) -> bool {
+    handle_admitted(event, mtm, None)
+}
+
+fn local(event: &NSEvent) -> (f64, f64) {
+    let p = event.locationInWindow();
+    (p.x, p.y)
+}
+
+fn admission(event: &NSEvent, mtm: MainThreadMarker) -> Option<Admission> {
+    let number = event_button(event)?;
+    let window = event.window(mtm)?;
+    let id = window_number(&window);
+    let mut g = GESTURE.lock();
+    match event.r#type() {
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown => {
+            let snapshot = g.snapshot()?;
+            if snapshot.0.window != id {
+                return None;
+            }
+            g.admit(snapshot, number, (0., 0.))
+        }
+        _ => g.active(number).filter(|a| a.picture.window == id),
+    }
+}
+
+pub(super) fn handle_admitted(
+    event: &NSEvent,
+    mtm: MainThreadMarker,
+    taken: Option<Admission>,
+) -> bool {
     let outer = EVENT_AT.replace(Some(event_time(event)));
-    let handled = handle_event(event, mtm);
+    let handled = handle_event(event, mtm, taken);
     EVENT_AT.set(outer);
     handled
 }
 
-fn handle_event(event: &NSEvent, mtm: MainThreadMarker) -> bool {
+fn handle_event(event: &NSEvent, mtm: MainThreadMarker, taken: Option<Admission>) -> bool {
+    let receipt = taken.or_else(|| admission(event, mtm));
+    let target = receipt.and_then(|a| {
+        let at = a.picture.map_local(local(event), false)?;
+        global(at, cg::display_bounds(a.picture.display))
+    });
+    if receipt.is_some()
+        && objc2_app_kit::NSApplication::sharedApplication(mtm)
+            .modalWindow()
+            .is_some()
+    {
+        let epoch = GESTURE.lock().epoch();
+        release_lost_press_matching(epoch, None);
+        return true;
+    }
+    let down = matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+    );
     if !REPLAYING.with(Cell::get) {
+        if down && let Some(next) = receipt {
+            release_replaced_press(next);
+        }
         // Before AppKit makes the Viewer key for this press.
         if event.r#type() == NSEventType::LeftMouseDown
             && let Some(window) = event.window(mtm)
@@ -140,26 +191,24 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker) -> bool {
         }
         // With the Give menu open, a press on the picture closes it and
         // reaches nothing, through the private press or AppKit alike.
-        if menu_takes(event, mtm) {
+        if menu_takes(event, target.is_some() && takes_key()) {
             return true;
         }
     }
     // Whether this press hits a list or panel on the display. Only key
     // events are replayed, so a replay never needs it.
     let mut list_press = false;
-    if !REPLAYING.with(Cell::get)
-        && matches!(
-            event.r#type(),
-            NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
-        )
-    {
+    if !REPLAYING.with(Cell::get) && down {
         // Outside the state: a window becoming key draws at once, and its
         // paint reports the layout here.
-        if let Some(window) = pressed_viewer(event, mtm) {
+        if takes_key()
+            && let Some(at) = target
+            && let Some(window) = event.window(mtm)
+        {
             // A list or panel there may close as its app loses active, and
             // the Viewer becoming key activates Agent Screen: the press and
             // its release reach the list first (`viewer_press`).
-            list_press = press_hits_list(event, &window);
+            list_press = crate::mac::input::on_list(at);
             if !list_press {
                 native::make_key(&window);
             }
@@ -172,7 +221,7 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker) -> bool {
         secure_found();
     }
     let mut after = None;
-    let handled = handle_in(event, mtm, list_press, &mut after);
+    let handled = handle_in(event, mtm, list_press, receipt, &mut after);
     // Every event the Viewer took (press, drag, release, scroll, key) is
     // the user at the display. Motion, which AppKit gets too, reports
     // where it is forwarded.
@@ -186,13 +235,9 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     // A release the handler let go, as with a sheet up mid-press or an up on
     // another Agent Screen window, only releases a matching held button so an
     // unrelated local mouse-up never cancels a live Viewer drag or menu press.
-    if is_release(event.r#type()) {
-        if !handled {
-            let epoch = PRIVATE_GATE.lock().epoch;
-            release_lost_press_matching(epoch, event_button(event));
-        } else {
-            drop_list_hold();
-        }
+    if is_release(event.r#type()) && !handled && taken.is_none() {
+        let epoch = GESTURE.lock().epoch();
+        release_lost_press_matching(epoch, event_button(event));
     }
     // Outside the state: the input method calls back into the Viewer.
     match after {
@@ -201,21 +246,6 @@ fn handle_event(event: &NSEvent, mtm: MainThreadMarker) -> bool {
         None => {}
     }
     handled
-}
-
-/// Whether a press on the Viewer's picture lands on a list or panel of an
-/// app on the display (`viewer_press`).
-fn press_hits_list(event: &NSEvent, window: &NSWindow) -> bool {
-    let mapped = STATE.with(|s| {
-        let s = s.try_borrow().ok()?;
-        let (display, _) = s.display.clone()?;
-        Some((display, s.content?, s.frame_pixels))
-    });
-    let Some((display, content, frame_pixels)) = mapped else {
-        return false;
-    };
-    remote(event, window, content, display, false, frame_pixels)
-        .is_some_and(crate::mac::input::on_list)
 }
 
 /// What a press on a list owes once its release is delivered.
@@ -248,32 +278,8 @@ fn take_keyboard_after_list(after: &AfterList) {
     }
 }
 
-/// The Viewer's window, when `event` is a press on its picture that takes
-/// the keyboard: the user's, or a test's that stands in for one. The window
-/// becomes key before the press is handled, as handling it makes Agent
-/// Screen WindowServer's front process (`note_viewer_press`). The other
-/// way round, AppKit takes that for an activation by a click and waits for
-/// the press to finish it, and the monitor keeps the press from AppKit: the
-/// app then has no key window, the Viewer's input context is never the
-/// current one, and the input method composes nothing (ADR 0008).
-pub(super) fn pressed_viewer(event: &NSEvent, mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
-    if INJECTING.with(Cell::get) && !TAKE_KEY.with(Cell::get) {
-        return None;
-    }
-    let window = event.window(mtm)?;
-    let height = window.contentView()?.frame().size.height;
-    let at = event.locationInWindow();
-    let on_picture = STATE.with(|s| {
-        s.try_borrow().is_ok_and(|s| {
-            s.window == &raw const *window as usize
-                && !s.blocked
-                && s.display.is_some()
-                && s.content.is_some_and(|content| {
-                    normalized_point((at.x, at.y), height, content, false).is_some()
-                })
-        })
-    });
-    on_picture.then_some(window)
+fn takes_key() -> bool {
+    !INJECTING.with(Cell::get) || TAKE_KEY.with(Cell::get)
 }
 
 /// Work for after the event's state borrow, as it may come back into it.
@@ -308,6 +314,7 @@ fn handle_in(
     event: &NSEvent,
     mtm: MainThreadMarker,
     list_press: bool,
+    receipt: Option<Admission>,
     after: &mut Option<After>,
 ) -> bool {
     STATE.with(|state| {
@@ -318,7 +325,8 @@ fn handle_in(
         if s.window == 0 || &raw const *window as usize != s.window || s.blocked {
             return false;
         }
-        let (Some((display, forwarder)), Some(content)) = (s.display.clone(), s.content) else {
+        let content = receipt.map(|a| a.picture.content).or(s.content);
+        let (Some((display, forwarder)), Some(content)) = (s.display.clone(), content) else {
             return false;
         };
         let view = Viewer {
@@ -344,12 +352,16 @@ fn handle_in(
         match kind {
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
-            | NSEventType::OtherMouseDown => mouse_down(&mut s, event, &view, list_press),
+            | NSEventType::OtherMouseDown => {
+                receipt.is_some_and(|a| mouse_down(&mut s, event, &view, list_press, a))
+            }
             NSEventType::LeftMouseDragged
             | NSEventType::RightMouseDragged
-            | NSEventType::OtherMouseDragged => mouse_dragged(&mut s, event, &view),
+            | NSEventType::OtherMouseDragged => {
+                receipt.is_some_and(|a| motion(&mut s, event, &view, a, false))
+            }
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
-                mouse_up(&mut s, event, &view)
+                receipt.is_some_and(|a| motion(&mut s, event, &view, a, true))
             }
             NSEventType::MouseMoved => mouse_moved(&mut s, event, &view),
             NSEventType::ScrollWheel => scrolled(&mut s, event, &view),
@@ -361,7 +373,13 @@ fn handle_in(
     })
 }
 
-fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -> bool {
+fn mouse_down(
+    s: &mut State,
+    event: &NSEvent,
+    view: &Viewer,
+    list_press: bool,
+    a: Admission,
+) -> bool {
     let Viewer {
         window,
         display,
@@ -369,13 +387,16 @@ fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -
         ..
     } = view;
     let display = *display;
-    let Some(pressed) = event_button(event) else {
+    if display != a.picture.display || !s.gesture.lock().current(a.token) {
         return false;
-    };
+    }
     let click = Click::begin();
-    let Some(at) = diagnostics::within(click, Phase::Down, || view.remote(event, false, s)) else {
+    let Some((at, bounds)) = trace_mapping(click, Phase::Down, a, event, view, s) else {
         return false;
     };
+    if s.gesture.lock().held().is_some() {
+        return true;
+    }
     // A test's press never takes the user's keyboard. A press
     // on a list takes it once the release is delivered.
     s.front_after_release = None;
@@ -393,9 +414,7 @@ fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -
     }
     // The menu bar strip: only a click that opens a menu takes
     // the display over, which the shell decides.
-    if pressed.button == Button::Left
-        && at.1 - cg::display_bounds(display).y < menubar_height(display)
-    {
+    if a.button == 0 && at.1 - bounds.y < menubar_height(display) {
         native::send(Native::MenuBarClick {
             display,
             x: event.locationInWindow().x,
@@ -404,74 +423,102 @@ fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -
         s.front_after_release = None;
         return true;
     }
+    let point = local(event);
+    let Some(post) = s.gesture.lock().down(a, point) else {
+        s.front_after_release = None;
+        return true;
+    };
     // A click commits a composition, where the keys went, before
     // the focus moves.
     if MARKED.with(|m| m.borrow().is_some())
         && let Some(text) = take_for_commit()
     {
-        forwarder.text(text, cg::display_bounds(display));
+        forwarder.text(text, bounds);
     }
     // The user's first input takes the display over from its agent.
     touched(s);
     crate::mac::catch::agent_acted(display);
     // The focus may move: a new wait may begin.
     s.gave_up = false;
-    set_pressed(s, Some(pressed));
-    s.last_remote = Some(at);
     s.click = click;
-    forwarder.mouse_down(
-        at,
-        pressed.button,
-        event.clickCount() as i64,
-        flags(event),
-        click,
-    );
+    forwarder.viewer_post(post, event.clickCount() as i64, flags(event), click);
     true
 }
 
-fn mouse_dragged(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
-    let Some(pressed) = s.pressed else {
-        return false;
-    };
-    if event_button(event) != Some(pressed) {
-        return false;
-    }
-    if let Some(at) = view.remote(event, true, s) {
-        s.last_remote = Some(at);
-        view.forwarder
-            .mouse_dragged(at, pressed.button, flags(event));
-    }
-    true
+/// Emit rejected downs too. Off-picture points need no display query.
+pub(super) fn press_point(
+    picture: Picture,
+    point: (f64, f64),
+    clamp: bool,
+    live: impl FnOnce() -> crate::model::Rect,
+    metadata: impl FnOnce(Option<crate::model::Rect>, Option<(f64, f64)>) -> ClickEvent,
+) -> Option<((f64, f64), crate::model::Rect)> {
+    let local = picture.map_local(point, clamp);
+    let bounds = local.map(|_| live());
+    let mapped = local.zip(bounds).and_then(|(at, area)| global(at, area));
+    diagnostics::emit(|| metadata(bounds, mapped));
+    mapped.zip(bounds)
 }
 
-fn mouse_up(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
-    let Some(pressed) = s.pressed else {
+fn trace_mapping(
+    click: Option<Click>,
+    phase: Phase,
+    receipt: Admission,
+    event: &NSEvent,
+    view: &Viewer,
+    s: &State,
+) -> Option<((f64, f64), crate::model::Rect)> {
+    diagnostics::within(click, phase, || {
+        press_point(
+            receipt.picture,
+            local(event),
+            matches!(phase, Phase::Up),
+            || cg::display_bounds(receipt.picture.display),
+            |bounds, mapped| {
+                let frame = view.window.frame();
+                let (x, y) = local(event);
+                ClickEvent::Mapping {
+                    display: receipt.picture.display,
+                    window_frame: [
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.size.width,
+                        frame.size.height,
+                    ],
+                    frame_pixels: s.frame_pixels,
+                    content: receipt.picture.content,
+                    view_height: receipt.picture.height,
+                    point: [x, y],
+                    display_bounds: bounds,
+                    global: mapped,
+                }
+            },
+        )
+    })
+}
+
+fn motion(s: &mut State, event: &NSEvent, view: &Viewer, a: Admission, up: bool) -> bool {
+    let point = local(event);
+    let Some(post) = s.gesture.lock().motion(a.token, point, up) else {
         return false;
     };
-    if event_button(event) != Some(pressed) {
-        return false;
+    if !up {
+        view.forwarder.viewer_post(post, 1, flags(event), None);
+        return true;
     }
-    set_pressed(s, None);
-    let last_remote = s.last_remote.take();
     let click = s.click.take();
-    if let Some(at) =
-        diagnostics::within(click, Phase::Up, || view.remote(event, true, s)).or(last_remote)
-    {
-        view.forwarder.mouse_up(
-            at,
-            pressed.button,
-            event.clickCount() as i64,
-            flags(event),
-            click,
-        );
-    }
+    trace_mapping(click, Phase::Up, a, event, view, s);
+    view.forwarder
+        .viewer_post(post, event.clickCount() as i64, flags(event), click);
     if let Some(after) = s.front_after_release.take() {
         // Once the release is delivered. Keys wait meanwhile,
         // at most `KEY_WAIT` each, and the hold ends however
         // the job ends, dropped with it included.
         view.forwarder.after(move || {
             dispatch2::DispatchQueue::main().exec_async(move || {
-                take_keyboard_after_list(&after);
+                if GESTURE.lock().current(a.token) {
+                    take_keyboard_after_list(&after);
+                }
                 drop(after);
             });
         });
@@ -482,7 +529,7 @@ fn mouse_up(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
 }
 
 fn mouse_moved(s: &mut State, event: &NSEvent, view: &Viewer) -> bool {
-    if s.pressed.is_none()
+    if s.gesture.lock().held().is_none()
         && let Some(at) = view.remote(event, false, s)
     {
         view.forwarder.mouse_moved(at, flags(event));

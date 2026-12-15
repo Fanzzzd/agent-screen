@@ -224,13 +224,6 @@ impl Grab {
         self.rebased(self.from).1
     }
 
-    /// Whether the pointer has gone far enough from the press to count as
-    /// a drag rather than a click.
-    pub(crate) fn moved(&self, to: (f64, f64)) -> bool {
-        let (_, from, to, _) = self.rebased(to);
-        (to.0 - from.0).hypot(to.1 - from.1) >= 3.0
-    }
-
     /// Move the window's origin as far as the pointer moved from the press,
     /// without mutating its size. Blocking.
     pub(crate) fn drag_to(&self, to: (f64, f64)) -> bool {

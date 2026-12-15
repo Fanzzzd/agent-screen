@@ -112,6 +112,7 @@ pub mod typing;
 pub mod uc;
 pub mod update;
 pub mod user_activity;
+pub mod viewer_gesture;
 pub mod viewer_keys;
 pub mod viewer_press;
 pub mod wallpaper;
