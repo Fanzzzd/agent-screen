@@ -23,6 +23,8 @@
 //! would resize the user's screen again.
 
 use crate::arrangement::{Role, Screen};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// What a new display's arrival did to the user's displays.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -129,16 +131,16 @@ pub const BAD_UNIT_SECS: u64 = 1800;
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct BadUnits {
     pub session: String,
-    pub units: std::collections::BTreeMap<u32, u64>,
-    pub counts: std::collections::BTreeMap<usize, u64>,
+    pub units: alloc::collections::BTreeMap<u32, u64>,
+    pub counts: alloc::collections::BTreeMap<usize, u64>,
 }
 
 impl BadUnits {
     pub const fn new() -> Self {
         Self {
             session: String::new(),
-            units: std::collections::BTreeMap::new(),
-            counts: std::collections::BTreeMap::new(),
+            units: alloc::collections::BTreeMap::new(),
+            counts: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -570,13 +572,13 @@ impl StoredSet {
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct StoredSets {
     /// `display_set` → what Agent Screen stored for it.
-    pub sets: std::collections::BTreeMap<String, StoredSet>,
+    pub sets: alloc::collections::BTreeMap<String, StoredSet>,
 }
 
 impl StoredSets {
     pub const fn new() -> Self {
         Self {
-            sets: std::collections::BTreeMap::new(),
+            sets: alloc::collections::BTreeMap::new(),
         }
     }
 

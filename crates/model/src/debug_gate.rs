@@ -8,6 +8,8 @@
 //! those only on an instance beside the user's (`AGENTSCREEN_INSTANCE`, or
 //! the `dev` bundle), and some only on the `e2e` instance.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// How far a method reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {

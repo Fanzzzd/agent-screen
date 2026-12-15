@@ -151,4 +151,32 @@ expect "control/debug test harness may reach ui" pass run
 printf 'fn a() { crate::ui::shell::current(); }\n' > "$src/control/agent/mod.rs"
 expect "production control/agent naming ui fails" fail run
 
+# Model no_std facade structural checks.
+rm -f "$src/control/agent/mod.rs"
+model_src="$tmp/crates/model/src"
+mkdir -p "$model_src"
+printf '#![cfg_attr(not(test), no_std)]\nmod host;\n' > "$model_src/lib.rs"
+printf 'extern crate std;\n' > "$model_src/host.rs"
+expect "model with no_std and private host.rs facade passes" pass run
+
+printf 'mod host;\n' > "$model_src/lib.rs"
+expect "model missing no_std attribute fails" fail run
+
+printf '#![cfg_attr(not(test), no_std)]\nmod host;\n' > "$model_src/lib.rs"
+printf 'pub extern crate std;\n' > "$model_src/host.rs"
+expect "model host.rs with pub extern crate std fails" fail run
+
+printf 'extern crate std;\npub(crate) use std::time::Instant;\n' > "$model_src/host.rs"
+expect "model host.rs with allowlisted std re-export passes" pass run
+
+printf 'extern crate std;\npub(crate) use std::fs::File;\n' > "$model_src/host.rs"
+expect "model host.rs with disallowed std::fs::File fails" fail run
+
+printf 'extern crate std;\npub(crate) fn leak() { let _ = std::fs::read("/"); }\n' > "$model_src/host.rs"
+expect "model host.rs with function body fails" fail run
+
+printf 'extern crate std;\n' > "$model_src/host.rs"
+printf 'extern crate std;\n' > "$model_src/leak.rs"
+expect "model extern crate std outside host.rs fails" fail run
+
 exit "$failed"

@@ -13,6 +13,8 @@
 //! keyboard. Everything else fails and names the window that holds focus.
 
 use crate::keychord::KeyChord;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The target app's state as the user sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

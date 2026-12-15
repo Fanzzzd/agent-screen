@@ -1,5 +1,7 @@
 use super::{Role, Screen, Side, user_bounds};
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// `rect` mirrored around x = 0. Mirroring twice gives `rect` back.
 pub(super) fn mirror(rect: &Rect) -> Rect {
@@ -95,8 +97,8 @@ fn corner_right(screens: &[Screen]) -> Option<(f64, f64)> {
         .filter(|s| s.role == Role::User)
         .map(|s| (s.rect.max_x(), s.rect.y))
         .reduce(|a, b| match b.0.total_cmp(&a.0) {
-            std::cmp::Ordering::Greater => b,
-            std::cmp::Ordering::Equal if b.1 < a.1 => b,
+            core::cmp::Ordering::Greater => b,
+            core::cmp::Ordering::Equal if b.1 < a.1 => b,
             _ => a,
         })
 }
@@ -205,7 +207,7 @@ impl<'a> Grid<'a> {
                     let (ra, rb) = (rect_of(a), rect_of(b));
                     (-ra.y, ra.x)
                         .partial_cmp(&(-rb.y, rb.x))
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .unwrap_or(core::cmp::Ordering::Equal)
                 });
             match drop_pin {
                 Some(id) => pinned_allowed.retain(|&p| p != id),

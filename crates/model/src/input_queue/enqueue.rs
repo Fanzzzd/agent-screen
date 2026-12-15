@@ -3,6 +3,8 @@ use super::{
     QueueEntry, Request, RequestId, Status, Stop, Times,
 };
 use crate::model::DisplayId;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl Queue {
     /// Called only by authoritative display creation, never by an input

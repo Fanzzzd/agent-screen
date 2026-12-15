@@ -1,6 +1,8 @@
 use super::REPO;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::VecDeque;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 
 // MARK: Duplicates and fixes
 

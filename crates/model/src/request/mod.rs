@@ -12,6 +12,8 @@
 //! ADR 0015).
 
 use crate::held::Held;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 use crate::model::{DisplayId, WindowTarget};
 

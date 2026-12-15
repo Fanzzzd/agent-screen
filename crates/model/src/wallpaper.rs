@@ -3,6 +3,8 @@
 //! user's. The choice is kept apart from the user's picture, so picking a
 //! built-in one and going back keeps the user's picture.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// A picture that ships inside the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuiltIn {
@@ -97,7 +99,7 @@ impl Choice {
     /// Every choice Settings shows, in its order; Custom only when the
     /// user has a picture.
     pub fn all(has_custom: bool) -> Vec<Self> {
-        std::iter::once(Self::Default)
+        core::iter::once(Self::Default)
             .chain(BUILT_IN.iter().map(|b| Self::BuiltIn(b.id)))
             .chain(has_custom.then_some(Self::Custom))
             .collect()

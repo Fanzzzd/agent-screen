@@ -4,6 +4,14 @@
 //! Nothing here touches the OS.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), no_std)]
+
+#[macro_use]
+extern crate alloc;
+
+mod host;
+#[cfg(not(test))]
+mod prelude;
 
 pub mod access;
 pub mod agent_browser;

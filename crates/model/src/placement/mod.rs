@@ -5,6 +5,8 @@
 //! `not_found`.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// An app as an agent named it for `place_window`, with the bundle id that
 /// name resolved to once, by a running app's name or bundle id, an

@@ -9,6 +9,8 @@
 use crate::arrangement::Side;
 use crate::inventory::{Class, Holder, Inventory, Online, UserDisplay};
 use crate::model::DisplayId;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// A property list as plain values.
 #[derive(Clone, Debug, PartialEq)]
@@ -350,7 +352,7 @@ pub fn inventory_line(inventory: &Inventory) -> String {
 
 /// Every diagnostics line: the inventory, then each diagnosis.
 pub fn diagnostics_lines(inventory: &Inventory, diagnoses: &[Diagnosis]) -> Vec<String> {
-    std::iter::once(inventory_line(inventory))
+    core::iter::once(inventory_line(inventory))
         .chain(diagnoses.iter().map(|d| d.line(inventory)))
         .collect()
 }

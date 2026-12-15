@@ -27,7 +27,9 @@
 //!     the display stopped being the Transit Display (#454).
 
 use crate::model::{DisplayId, Home, WindowId, WindowTarget};
-use std::collections::BTreeMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
 /// How recent the user's Dock click or launcher key must be
 /// for an activation to bring the app's windows home (rule 7).
@@ -312,7 +314,7 @@ impl Transit {
         if on {
             Vec::new()
         } else {
-            std::mem::take(&mut self.windows).into_values().collect()
+            core::mem::take(&mut self.windows).into_values().collect()
         }
     }
 

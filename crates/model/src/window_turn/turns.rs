@@ -2,7 +2,9 @@ use super::{
     Avail, Call, DisplayId, Event, Holder, IDLE_MS, Intent, MAX_NEGOTIATION_SECS, Promise, Slot,
     Turn, Usage, Waiter, WindowId, clean_purpose,
 };
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 /// Every window's turn, visit and line, and what each session has yet to
 /// hear.

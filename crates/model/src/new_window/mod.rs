@@ -5,8 +5,11 @@
 //! too busy to answer Accessibility, as `WeCom`'s main window is, or before
 //! the app takes observers.
 
+use crate::host::Instant;
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::time::Duration;
 use rustc_hash::FxHashSet;
-use std::time::{Duration, Instant};
 
 /// How long after an action a new window counts as its result.
 pub const ACTION_WINDOW: Duration = Duration::from_secs(3);
@@ -160,7 +163,7 @@ impl<K, T> LaunchMarks<K, T> {
 impl<K, T> LaunchMarks<K, T>
 where
     K: Copy + PartialEq,
-    T: Copy + Ord + std::ops::Add<Duration, Output = T>,
+    T: Copy + Ord + core::ops::Add<Duration, Output = T>,
 {
     /// Mark `key` for a launch beginning at `now`, until it is released or
     /// `LAUNCH_MARK_MAX` passes. Returns the launch's id.
@@ -483,7 +486,7 @@ impl LateScan {
     /// that look already came so late.
     pub fn last_look(&mut self, looked: Instant) -> Option<Instant> {
         let at = self.deadline() + LAST_LOOK_AFTER;
-        (looked < at && !std::mem::replace(&mut self.last_look, true)).then_some(at)
+        (looked < at && !core::mem::replace(&mut self.last_look, true)).then_some(at)
     }
 
     /// Take in what the same action's readings off the main thread have

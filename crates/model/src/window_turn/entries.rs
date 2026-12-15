@@ -4,6 +4,8 @@ use super::{
 };
 use crate::held::{Held, Place};
 use crate::model::Displays;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl<H> Displays<H> {
     /// The holder's state for a waiter.
@@ -31,7 +33,7 @@ impl<H> Displays<H> {
         now_ms: u64,
     ) -> Vec<Entry> {
         let mine = |d: &Self, id: DisplayId| id == reader || d.same_session(id, reader);
-        let (heard, kept): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.turns.events)
+        let (heard, kept): (Vec<Event>, Vec<Event>) = core::mem::take(&mut self.turns.events)
             .into_iter()
             .partition(|e| mine(self, e.to));
         self.turns.events = kept;

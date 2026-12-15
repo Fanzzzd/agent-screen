@@ -1,7 +1,9 @@
 use super::{Display, DisplayId, DisplayKind, Displays, EndReason, Owner};
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::request::Requests;
 use crate::takeover_end::Watch;
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet};
 
 impl<H> Displays<H> {
     /// Re-register `ids` in `queue` using each display's current `Owner` after
@@ -355,7 +357,7 @@ impl<H> Displays<H> {
         let Some(from) = self.get_mut(id) else {
             return;
         };
-        let started = std::mem::take(&mut from.started);
+        let started = core::mem::take(&mut from.started);
         let returned = from.returned.clone();
         let user_made = from.user_made.clone();
         let released = from.released.clone();

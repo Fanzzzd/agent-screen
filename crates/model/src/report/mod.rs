@@ -9,8 +9,10 @@
 //! Tool-call arguments keep only Agent Screen's own values. Free text it
 //! can't recognize stays, so the user reviews a report before it is sent.
 
+#[cfg(not(test))]
+use crate::prelude::*;
+use core::fmt::Write as _;
 use serde_json::{Map, Value, json};
-use std::fmt::Write as _;
 
 mod filing;
 mod redactor;
@@ -186,7 +188,7 @@ impl Report {
         const AGENT: &[&str] = &["steps", "expected", "actual", "logs", "more"];
         let agent = self.fields.iter().filter(|f| AGENT.contains(&f.id));
         let facts = self.fields.iter().filter(|f| !AGENT.contains(&f.id));
-        std::iter::once(format!("### Title\n\n{}", self.title))
+        core::iter::once(format!("### Title\n\n{}", self.title))
             .chain(
                 agent
                     .chain(facts)

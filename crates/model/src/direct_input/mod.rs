@@ -6,6 +6,8 @@
 //! post-wait target/focus verification) be tested without macOS.
 
 use crate::model::{DisplayId, Rect};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Maximum duration accepted for `hold_key` on a User Display, matching the
 /// MCP tool schema (10 seconds).

@@ -29,6 +29,8 @@
 //! screens mirrored around x = 0, so every rule above holds on both sides.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 mod grid;
 mod repark;

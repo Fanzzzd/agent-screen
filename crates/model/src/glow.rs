@@ -256,7 +256,7 @@ pub fn covers_all(expected: &[u32], windows: &[(u32, bool)]) -> bool {
 /// does not count toward the `Armed` lead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArmedLead {
-    armed_since: Option<std::time::Instant>,
+    armed_since: Option<crate::host::Instant>,
     served: bool,
 }
 
@@ -272,7 +272,7 @@ impl ArmedLead {
     /// `covered` is whether every user display currently has a visible glow
     /// window; `fresh` is whether glow windows were rebuilt or any glow window
     /// newly appeared during the sync.
-    pub fn sync(&mut self, state: Glow, covered: bool, fresh: bool, now: std::time::Instant) {
+    pub fn sync(&mut self, state: Glow, covered: bool, fresh: bool, now: crate::host::Instant) {
         if !covered || state == Glow::Off {
             self.armed_since = None;
             self.served = false;
@@ -303,9 +303,9 @@ impl ArmedLead {
     /// the lead is satisfied.
     pub fn remaining(
         &self,
-        now: std::time::Instant,
-        lead: std::time::Duration,
-    ) -> Option<std::time::Duration> {
+        now: crate::host::Instant,
+        lead: core::time::Duration,
+    ) -> Option<core::time::Duration> {
         if self.served {
             return None;
         }
@@ -325,7 +325,7 @@ impl ArmedLead {
 #[expect(clippy::float_cmp, reason = "exact float equality in glow scale tests")]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use core::time::Duration;
 
     #[test]
     fn coverage_needs_every_expected_display_visible() {

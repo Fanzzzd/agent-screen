@@ -9,6 +9,8 @@
 //! text. A password field, or secure input, never goes through the input
 //! method: composing there would show the password in the Viewer.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The kind of the user's current input source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {

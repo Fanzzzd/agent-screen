@@ -3,6 +3,8 @@
 //! app's menu titles last. A tree of a mail app ran to 200 elements, over
 //! 6,000 tokens, and every element action sent it again (#30).
 
+#[cfg(not(test))]
+use crate::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Which part of a window a read covers. Depth is relative to its root,
@@ -111,7 +113,7 @@ pub fn walk<E>(
 
 /// Whether a current parent chain reaches the requested window. Detached
 /// nodes, another window and malformed cycles fail closed.
-pub fn within<E: Clone + Eq + std::hash::Hash>(
+pub fn within<E: Clone + Eq + core::hash::Hash>(
     element: E,
     window: &E,
     mut parent: impl FnMut(&E) -> Option<E>,

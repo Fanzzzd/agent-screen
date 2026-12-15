@@ -11,7 +11,9 @@
 
 use crate::autonomy::Busy;
 use crate::model::WindowId;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 /// A window is In Use until this long after its last use.
 pub const WINDOW_QUIET_MS: u64 = 120_000;

@@ -3,6 +3,8 @@
 //! here: the shell runs each Input Loan this hands out through the executor,
 //! and reports back how it ended.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 mod grants;
 mod operations;
 mod status;
@@ -16,10 +18,10 @@ use crate::front_hold;
 use crate::input_queue::{Owner, Queue, RequestId};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use crate::popup_hold::Transient;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::sync::Arc;
+use core::sync::atomic::AtomicBool;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 pub(super) const EXECUTOR_AVAILABLE: bool = true;
 /// How long a front request waits before the display's card says so.

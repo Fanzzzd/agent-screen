@@ -5,6 +5,8 @@
 //! parentheses or an autocompletion do, or change its case, but a dropped
 //! key leaves one out.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The text as typed: a Windows line ending, \r\n, is one Return.
 pub fn typed_text(text: &str) -> String {
     text.replace("\r\n", "\n")

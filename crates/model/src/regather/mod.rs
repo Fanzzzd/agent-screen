@@ -60,6 +60,8 @@
 //!   The agent can place it again.
 
 use crate::model::{DisplayId, Rect, WindowId};
+#[cfg(not(test))]
+use crate::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// When the first passes run, in milliseconds after the one before; the

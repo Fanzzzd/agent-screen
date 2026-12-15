@@ -6,7 +6,9 @@
 //! command exists: only Agent Screen's own ids pass, and they reach the
 //! shell as arguments, never as script text.
 
-use std::path::{Path, PathBuf};
+use crate::host::{Path, PathBuf};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The privacy services reset, as `tccutil` names them: Screen Recording,
 /// Accessibility and Input Monitoring.

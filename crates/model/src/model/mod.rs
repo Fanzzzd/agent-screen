@@ -3,6 +3,8 @@
 //!
 //! `H` is the platform's handle that keeps a display alive. Tests use `()`.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 mod display;
 mod displays;
 mod displays_access;

@@ -1,4 +1,6 @@
 use super::{DisplayId, DisplayRole, Displays, Moved, Origin, Record, WindowId, WindowTarget};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 impl<H> Displays<H> {
     /// Whether a window off every Agent Display is display `id`'s to place:

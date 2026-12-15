@@ -5,6 +5,8 @@
 //! run in the background; it asks for the user's pointer instead.
 
 use crate::model::{Rect, WindowTarget};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Why a drag between two windows enters the Input Queue.
 pub const BETWEEN_WINDOWS: &str = "A drag from one window to another, such as a file onto a web page, needs a system drag session, which follows only the user's pointer, so it can't run in the background.";

@@ -2,6 +2,8 @@
 //! sidebar's marks, the order of the client list, the first-launch wizard,
 //! and the one inline confirmation open at a time. The app draws them.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// A page of Settings, in sidebar order; ⌘1 to ⌘7 select them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Pane {

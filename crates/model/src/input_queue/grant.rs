@@ -3,7 +3,9 @@ use super::{
 };
 use crate::autonomy::Mode;
 use crate::model::DisplayId;
-use std::collections::BTreeSet;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeSet;
 
 impl Queue {
     /// Only the user's approval calls this. Cleanup of an interrupted loan

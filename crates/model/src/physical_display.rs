@@ -2,6 +2,8 @@
 //! (ADR 0032).
 
 use crate::model::DisplayId;
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// Metadata for one active physical screen (excluding virtual Agent Displays
 /// and `AeroSpace`'s closet).

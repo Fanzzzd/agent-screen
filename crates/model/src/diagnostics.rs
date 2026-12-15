@@ -1,5 +1,7 @@
 //! Build comparison is evidence about source metadata, not binary equality.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 #[derive(Clone)]
 pub struct BuildEvidence<'a> {
     pub package_version: &'a str,

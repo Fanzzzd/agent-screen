@@ -80,6 +80,7 @@ disallowed-methods = [
     { path = "std::os::unix::net::UnixListener::bind", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::os::unix::net::UnixStream::connect", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::os::unix::net::UnixStream::pair", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::os::unix::process::parent_id", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::path::Path::canonicalize", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::path::Path::exists", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::path::Path::is_dir", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
@@ -103,6 +104,8 @@ disallowed-methods = [
     { path = "std::thread::sleep", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::thread::spawn", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::thread::yield_now", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::time::Instant::elapsed", reason = "crates/model holds pure deterministic domain rules; pass timestamps or clocks as parameters" },
     { path = "std::time::Instant::now", reason = "crates/model holds pure deterministic domain rules; pass timestamps or clocks as parameters" },
+    { path = "std::time::SystemTime::elapsed", reason = "crates/model holds pure deterministic domain rules; pass timestamps or clocks as parameters" },
     { path = "std::time::SystemTime::now", reason = "crates/model holds pure deterministic domain rules; pass timestamps or clocks as parameters" },
 ]

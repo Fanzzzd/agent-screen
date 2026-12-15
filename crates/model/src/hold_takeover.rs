@@ -8,7 +8,7 @@
 //! open menu.
 
 use crate::key_hold::{Destination, End, Kind};
-use std::time::Duration;
+use core::time::Duration;
 
 /// How long after the user's first input a yielding hold ends by itself.
 /// Its owner, the menu guard, ends it sooner, once it closed the menus

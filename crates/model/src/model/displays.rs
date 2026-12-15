@@ -1,9 +1,11 @@
 use super::{Display, DisplayId, WindowId};
 use crate::ended::Endings;
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::session::Sessions;
 use crate::transit::Transit;
 use crate::window_turn::Turns;
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
 
 /// Canonical owners of windows eligible for Space regather (`window_id -> (display_id, pid)`).
 pub type SpaceEligibleMap = BTreeMap<WindowId, (DisplayId, i32)>;
@@ -26,18 +28,18 @@ pub struct Displays<H> {
     /// Optional shared snapshot updated automatically whenever window records
     /// or display states change (L3).
     pub(super) owners_sink:
-        Option<std::sync::Arc<std::sync::RwLock<BTreeMap<WindowId, DisplayId>>>>,
+        Option<alloc::sync::Arc<crate::host::RwLock<BTreeMap<WindowId, DisplayId>>>>,
     /// Optional shared snapshot of windows eligible for Space regather:
     /// canonical owner is a live virtual display not in Takeover, record not
     /// returned/given/left (`window_id -> (display_id, pid)`).
-    pub(super) space_eligible_sink: Option<std::sync::Arc<std::sync::RwLock<SpaceEligibleMap>>>,
+    pub(super) space_eligible_sink: Option<alloc::sync::Arc<crate::host::RwLock<SpaceEligibleMap>>>,
     /// Optional shared snapshot of active per-display record serials and
     /// handover markers (`(display_id, window_id) -> (lifetime, record_serial,
     /// handing_over_serial)`).
-    pub(super) record_serials_sink: Option<std::sync::Arc<std::sync::RwLock<RecordSerialsMap>>>,
+    pub(super) record_serials_sink: Option<alloc::sync::Arc<crate::host::RwLock<RecordSerialsMap>>>,
     /// Optional shared snapshot of `unheld_ids`, for code off the main
     /// thread that returns a window to one of them.
-    pub(super) unheld_sink: Option<std::sync::Arc<std::sync::RwLock<Vec<DisplayId>>>>,
+    pub(super) unheld_sink: Option<alloc::sync::Arc<crate::host::RwLock<Vec<DisplayId>>>>,
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
     pub turns: Turns,

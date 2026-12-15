@@ -9,6 +9,8 @@
 //! Bug Report Card, redacted as `report_issue` redacts, for the user to
 //! review before anything is sent.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::report::{Draft, Facts, Redactor, Report, Reproducible, prepare};
 use serde_json::{Value, json};
 

@@ -23,6 +23,8 @@ use crate::input_queue::Opened;
 use crate::keychord::KeyChord;
 use crate::model::Rect;
 use crate::open_menu::{Listed, MENU_LAYER, Menu};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// The longest a held grant keeps the agent's app in front, in ms, from
 /// the click that began the hold or from the session's last typing.

@@ -7,6 +7,8 @@
 //! all go to one worker, which keeps their order. Past `MAX_WORKERS` a new
 //! app shares the least-loaded worker. A worker ends with its last catch.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// The most workers at once: more apps share them.
 pub const MAX_WORKERS: usize = 8;
 

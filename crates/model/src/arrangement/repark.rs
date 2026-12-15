@@ -1,6 +1,8 @@
 use super::window_belongs_to_area;
 use crate::model::{DisplayId, Rect, WindowTarget};
-use std::collections::BTreeMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
 pub type WindowShift = (WindowTarget, Rect);
 pub type DisplayMove = (DisplayId, Rect, Rect);
@@ -170,7 +172,7 @@ impl ReparkState {
             !arrived && same_frame(&cur_bounds, &ps.failed_bounds)
         });
         for ps in self.pending_shifts.values() {
-            if let std::collections::btree_map::Entry::Vacant(e) =
+            if let alloc::collections::btree_map::Entry::Vacant(e) =
                 self.planned_in_pass.entry(ps.target.window_id)
             {
                 e.insert((ps.display, ps.failed_bounds, ps.dest));
@@ -198,7 +200,7 @@ impl ReparkState {
         if !self.in_flight || generation != self.generation {
             return (false, Vec::new());
         }
-        let planned = std::mem::take(&mut self.planned_in_pass);
+        let planned = core::mem::take(&mut self.planned_in_pass);
         for &wid in planned.keys() {
             if !failed.iter().any(|t| t.window_id == wid) {
                 self.pending_shifts.remove(&wid);
@@ -236,7 +238,7 @@ impl ReparkState {
             }
         }
         self.in_flight = false;
-        (std::mem::take(&mut self.rerun), first_failures)
+        (core::mem::take(&mut self.rerun), first_failures)
     }
 }
 

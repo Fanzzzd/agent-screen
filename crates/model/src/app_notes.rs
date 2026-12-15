@@ -16,8 +16,10 @@
 //!    never secrets, personal data or message contents.
 //! 6. Every built-in note fits the limit and passes the credential check.
 
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 
 /// The most UTF-8 bytes one app's note holds.
 pub const NOTE_MAX_BYTES: usize = 2048;

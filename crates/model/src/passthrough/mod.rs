@@ -17,6 +17,8 @@
 //! bounds.
 
 use crate::model::{DisplayId, Rect};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// A point in global screen points.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]

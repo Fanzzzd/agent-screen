@@ -7,6 +7,8 @@
 //! now shown (`stray_moves`). It never changes the setting, which takes a
 //! logout, and never switches a Space.
 
+#[cfg(not(test))]
+use crate::prelude::*;
 /// What macOS says of its Spaces, read without changing anything: the
 /// window server's Space management mode (1 with separate Spaces, 0
 /// without), the display identifiers of its managed Spaces list, and the

@@ -27,6 +27,8 @@
 //! leaves by itself, and must not stop a key or a click elsewhere.
 
 use crate::model::Rect;
+#[cfg(not(test))]
+use crate::prelude::*;
 use crate::viewer_press::LIST_SHARE;
 
 /// The level of a pop-up menu window (kCGPopUpMenuWindowLevel).
@@ -35,7 +37,7 @@ pub const MENU_LAYER: i64 = 101;
 /// The levels of document windows, floating panels and modal panels: where
 /// an app puts a pop-up it draws itself. Above them are the menu bar, the
 /// Dock and tooltips.
-pub const PANEL_LAYERS: std::ops::RangeInclusive<i64> = 0..=8;
+pub const PANEL_LAYERS: core::ops::RangeInclusive<i64> = 0..=8;
 
 /// A pop-up an app draws itself is at least this wide and tall, in points:
 /// smaller windows are badges and resize handles.

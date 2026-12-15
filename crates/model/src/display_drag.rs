@@ -11,6 +11,8 @@
 //! user's displays have moved.
 
 use crate::model::{DisplayId, Rect};
+#[cfg(not(test))]
+use crate::prelude::*;
 
 /// How close, in points, an edge must come to an aligned position to
 /// catch on it.

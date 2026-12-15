@@ -8,7 +8,9 @@
 //! released while still on an Agent Display can stay there, out of sight.
 
 use crate::model::Rect;
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Claims {

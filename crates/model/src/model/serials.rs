@@ -1,5 +1,7 @@
 use super::Rect;
-use std::collections::BTreeMap;
+#[cfg(not(test))]
+use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
 /// A Help Request carries at most this many steps, each at most this long:
 /// the user reads them beside the display while doing them.
@@ -38,10 +40,10 @@ pub fn heard_apps(
     windows: &[(i32, Rect, bool)],
     display: &Rect,
 ) -> (
-    std::collections::BTreeSet<i32>,
-    std::collections::BTreeSet<i32>,
+    alloc::collections::BTreeSet<i32>,
+    alloc::collections::BTreeSet<i32>,
 ) {
-    use std::collections::BTreeSet;
+    use alloc::collections::BTreeSet;
     let here = |(_, b, shown): &&(i32, Rect, bool)| *shown && display.contains(b.mid());
     let on: BTreeSet<i32> = windows.iter().filter(here).map(|w| w.0).collect();
     let elsewhere: BTreeSet<i32> = windows.iter().filter(|w| !here(w)).map(|w| w.0).collect();
@@ -54,7 +56,7 @@ pub fn heard_apps(
 /// time displays change, giving up after 50 ms and asking again every 5 s.
 /// Counting serials up grows that list without end; reusing them bounds it
 /// to the most displays held at once.
-pub fn lowest_free_serial(first: u32, taken: &std::collections::BTreeSet<u32>) -> u32 {
+pub fn lowest_free_serial(first: u32, taken: &alloc::collections::BTreeSet<u32>) -> u32 {
     (first..=u32::MAX)
         .find(|serial| !taken.contains(serial))
         .expect("a free serial")
@@ -87,7 +89,7 @@ impl SerialSizes {
     pub fn serial_for(
         &self,
         first: u32,
-        taken: &std::collections::BTreeSet<u32>,
+        taken: &alloc::collections::BTreeSet<u32>,
         size: (u32, u32),
     ) -> u32 {
         let free: Vec<u32> = (first..first + SIZE_SLOTS)
@@ -167,7 +169,7 @@ impl SerialBook {
         &mut self,
         load: impl FnOnce() -> Result<Option<SerialSizes>, E>,
         first: u32,
-        taken: &std::collections::BTreeSet<u32>,
+        taken: &alloc::collections::BTreeSet<u32>,
         size: (u32, u32),
         at: u64,
     ) -> u32 {
