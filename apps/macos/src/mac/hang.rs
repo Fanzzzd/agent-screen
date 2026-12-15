@@ -114,7 +114,7 @@ pub(crate) fn watch() {
             }
         });
     if let Err(error) = spawned {
-        log::warn!("hang watcher did not start: {error}");
+        tracing::warn!("hang watcher did not start: {error}");
     }
 }
 
@@ -329,7 +329,7 @@ fn keep(waited: Duration, report: &str) {
         &file,
         format!("main thread busy {} ms\n{report}", waited.as_millis()),
     ) {
-        log::warn!("hang: writing {} failed: {error}", file.display());
+        tracing::warn!("hang: writing {} failed: {error}", file.display());
     }
     let mut old: Vec<_> = fs_err::read_dir(&folder)
         .into_iter()
@@ -345,7 +345,7 @@ fn keep(waited: Duration, report: &str) {
     while old.len() > SAMPLES_KEPT {
         let stale = old.remove(0);
         if let Err(error) = fs_err::remove_file(&stale) {
-            log::warn!("hang: removing {} failed: {error}", stale.display());
+            tracing::warn!("hang: removing {} failed: {error}", stale.display());
         }
     }
 }

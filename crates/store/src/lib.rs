@@ -254,7 +254,7 @@ impl Store {
                 if let Some(record) = R::decode(&text) {
                     Sealed::Good(record)
                 } else {
-                    log::warn!("store: sealed {} can't be read", R::KEY);
+                    tracing::warn!("store: sealed {} can't be read", R::KEY);
                     Sealed::Missing
                 }
             }
@@ -275,7 +275,7 @@ impl Store {
             .with_durable(R::KEY, |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let Some(seal) = sealer.seal(&domain, value.as_bytes()) else {
-                    log::warn!("store: no key to seal {}; nothing written", R::KEY);
+                    tracing::warn!("store: no key to seal {}; nothing written", R::KEY);
                     return Ok(false);
                 };
                 write(&tx, R::KEY, &value, Some(&seal))?;
@@ -304,7 +304,7 @@ impl Store {
             let sealed = self.judge(sealer, text.clone(), seal);
             let retired = sealer.retire(&domain);
             if !retired {
-                log::warn!("store: couldn't retire {}", R::KEY);
+                tracing::warn!("store: couldn't retire {}", R::KEY);
             }
             let sealed = match sealed {
                 Sealed::Good(_) if !retired => Sealed::Rejected {
@@ -334,7 +334,7 @@ impl Store {
                 tx.execute("DELETE FROM record WHERE key = ?1", [R::KEY])?;
                 let retired = sealer.retire(&domain);
                 if !retired {
-                    log::warn!("store: couldn't retire {}", R::KEY);
+                    tracing::warn!("store: couldn't retire {}", R::KEY);
                 }
                 tx.commit()?;
                 Ok(retired)
@@ -359,7 +359,7 @@ impl Store {
         debug_assert!(valid_key(R::KEY), "bad key {}", R::KEY);
         let retired = sealer.retire(&self.domain::<R>());
         if !retired {
-            log::warn!("store: couldn't void the seal of {}", R::KEY);
+            tracing::warn!("store: couldn't void the seal of {}", R::KEY);
         }
         retired
     }

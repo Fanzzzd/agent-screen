@@ -89,7 +89,7 @@ impl Shell {
         }
         self.core.update(cx, |core, cx| {
             if core.displays.note_viewer_back(id, Instant::now()) {
-                log::info!("display {id}: the user is back; the Control Request goes");
+                tracing::info!("display {id}: the user is back; the Control Request goes");
                 cx.notify();
             }
         });
@@ -132,7 +132,7 @@ impl Shell {
             // Watching only: the keyboard stays with the user's app until
             // they click into the display.
             let from = from.unwrap_or_else(|| self.anchor());
-            log::debug!(
+            tracing::debug!(
                 "viewer opens at {frame:?} from {from:?}, resting {:?}",
                 self.resting
             );
@@ -186,7 +186,7 @@ impl Shell {
         let how = agent_screen_model::takeover_end::Departure::of(by == By::User, switched);
         self.core.update(cx, |core, cx| {
             if core.displays.note_viewer_left(id, Instant::now(), how) {
-                log::info!("display {id}: the user left the Viewer in a Takeover; asking them");
+                tracing::info!("display {id}: the user left the Viewer in a Takeover; asking them");
                 cx.notify();
             }
         });

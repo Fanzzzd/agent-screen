@@ -53,7 +53,7 @@ pub(super) fn look_at(
                 Some(shot)
             }
             Err(e) => {
-                log::info!("display {id}: no screenshot for the Done Signal: {e}");
+                tracing::info!("display {id}: no screenshot for the Done Signal: {e}");
                 None
             }
         }
@@ -82,7 +82,7 @@ pub(super) fn resume_control(
             json!({ "resumed": true, "signal": signal.tag() })
         }
         Err(refused) => {
-            log::info!(
+            tracing::info!(
                 "display {id}: the agent's resume was refused: {}",
                 refused.tag()
             );
@@ -130,7 +130,7 @@ pub(super) fn chat_control(
         cx.notify();
         changed
     });
-    log::info!(
+    tracing::info!(
         "display {id}: {} on the user's words as the agent relayed them: {words:?} (changed: {changed})",
         action.as_str()
     );
@@ -293,7 +293,7 @@ impl AccessAsk<'_> {
             cx.notify();
             Some(changed)
         });
-        log::info!(
+        tracing::info!(
             "display {id}: window access granted for {} on the user's words as the agent relayed them: {words:?}",
             if all {
                 "all apps".to_string()
@@ -348,7 +348,7 @@ impl AccessAsk<'_> {
             cx.notify();
             Ok::<_, ControlError>(changed)
         })?;
-        log::info!("display {id}: window access revoked by the agent (changed: {changed})");
+        tracing::info!("display {id}: window access revoked by the agent (changed: {changed})");
         extra.insert("changed".into(), json!(changed));
         Ok(extra)
     }
@@ -408,7 +408,7 @@ impl AccessAsk<'_> {
                 stuck.push(window);
                 continue;
             }
-            log::info!(
+            tracing::info!(
                 "display {id}: window {window} returned on the user's words as the agent relayed them: {words:?}"
             );
             returned.push(window);

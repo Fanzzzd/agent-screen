@@ -49,7 +49,7 @@ pub(crate) fn release_fillers_twinning_ours(virtual_ids: &[u32]) {
     *fillers = kept;
     drop(fillers);
     for filler in gone {
-        log::warn!(
+        tracing::warn!(
             "released filler {}: it shared a unit number with an Agent Display",
             filler.id
         );
@@ -133,7 +133,7 @@ pub(super) fn tuck_away_restoring(
         }
     }
     if !restore.is_empty() {
-        log::info!("display {id}: putting back displays macOS moved for it: {restore:?}");
+        tracing::info!("display {id}: putting back displays macOS moved for it: {restore:?}");
     }
     if !moves.is_empty()
         && let Ok(mut config) = Config::begin()
@@ -217,16 +217,16 @@ pub(crate) fn arrange(
         );
         if err != 0 {
             config.cancel();
-            log::warn!("arrangement {origins:?}: stage display {d} refused ({err})");
+            tracing::warn!("arrangement {origins:?}: stage display {d} refused ({err})");
             return Err(ArrangeError::Refused(err));
         }
     }
     let code = config.complete(PERMANENTLY);
     if code != 0 {
-        log::warn!("arrangement {origins:?}: refused ({code})");
+        tracing::warn!("arrangement {origins:?}: refused ({code})");
         return Err(ArrangeError::Refused(code));
     }
-    log::info!("arrangement: user displays {origins:?}, Agent Displays {parked:?}");
+    tracing::info!("arrangement: user displays {origins:?}, Agent Displays {parked:?}");
     // WindowServer reports the new bounds a moment after the change.
     let started = std::time::Instant::now();
     loop {
@@ -237,7 +237,7 @@ pub(crate) fn arrange(
         match off {
             None => return Ok(()),
             Some(&(d, _)) if started.elapsed().as_secs() >= 3 => {
-                log::warn!(
+                tracing::warn!(
                     "arrangement: display {d} is at {:?}, not where it was put",
                     cg::display_bounds(d)
                 );

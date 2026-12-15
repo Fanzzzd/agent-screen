@@ -109,7 +109,7 @@ pub(crate) fn restore_state() {
     if let Some(state) = SERVER.get()
         && let Err(error) = write_state_file(state.port)
     {
-        log::warn!("web preview: couldn't write its state file again: {error}");
+        tracing::warn!("web preview: couldn't write its state file again: {error}");
     }
 }
 
@@ -158,7 +158,7 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                 let listener = match TcpListener::from_std(std_listener) {
                     Ok(listener) => listener,
                     Err(error) => {
-                        log::warn!("web preview listener failed: {error}");
+                        tracing::warn!("web preview listener failed: {error}");
                         return;
                     }
                 };
@@ -172,7 +172,7 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                     match listener.accept().await {
                         Ok((stream, _)) => {
                             let Ok(slot) = slots.clone().try_acquire_owned() else {
-                                log::debug!(
+                                tracing::debug!(
                                     "web preview: {MAX_CONNECTIONS} connections open; closing another"
                                 );
                                 drop(stream);
@@ -185,7 +185,7 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
                             });
                         }
                         Err(error) => {
-                            log::debug!("web preview accept failed: {error}");
+                            tracing::debug!("web preview accept failed: {error}");
                             tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                         }
                     }
@@ -194,7 +194,7 @@ pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
         })?;
 
     ready_rx.recv().ok();
-    log::info!("web preview listening on 127.0.0.1:{port}");
+    tracing::info!("web preview listening on 127.0.0.1:{port}");
     Ok(events_rx)
 }
 

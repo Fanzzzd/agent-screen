@@ -112,7 +112,7 @@ pub(super) async fn guard_prompt_point(
     let Some(prompt) = off(cx, move || {
         let prompt = crate::mac::alerts::prompt_at(at)?;
         let moved = crate::mac::alerts::send_home(&[id]);
-        log::info!("refused an agent's press on the system prompt {prompt}; moved {moved:?}");
+        tracing::info!("refused an agent's press on the system prompt {prompt}; moved {moved:?}");
         Some(prompt)
     })
     .await
@@ -134,7 +134,7 @@ pub(super) async fn guard_prompt_window(
     let Some(prompt) = off(cx, move || {
         let prompt = crate::mac::alerts::prompt_window(target)?;
         let moved = crate::mac::alerts::send_home(&[id]);
-        log::info!("refused an agent's action on the system prompt {prompt}; moved {moved:?}");
+        tracing::info!("refused an agent's action on the system prompt {prompt}; moved {moved:?}");
         Some(prompt)
     })
     .await

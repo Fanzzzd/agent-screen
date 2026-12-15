@@ -341,7 +341,7 @@ async fn borrow_wait(mode: autonomy::Mode, cx: &mut AsyncApp) -> bool {
             return true;
         }
         if Instant::now() >= until {
-            log::info!(
+            tracing::info!(
                 "autonomy: a Keyboard Borrow waited {BORROW_WAIT_MS} ms for quiet: {decision:?}"
             );
             return true;

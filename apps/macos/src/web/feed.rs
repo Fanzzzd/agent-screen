@@ -460,7 +460,7 @@ async fn run_feed(
     let bytes = match first_jpeg {
         Ok(bytes) => bytes,
         Err(error) => {
-            log::warn!(
+            tracing::warn!(
                 "web preview: first frame of display {} failed to encode: {error}",
                 feed.display
             );
@@ -517,7 +517,7 @@ async fn run_feed(
                     .ok();
             }
             // The next delivery is retried, paced like any other frame.
-            Err(error) => log::warn!(
+            Err(error) => tracing::warn!(
                 "web preview: a frame of display {} failed to encode: {error}",
                 feed.display
             ),

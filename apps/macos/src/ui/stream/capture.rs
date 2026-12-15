@@ -69,7 +69,7 @@ pub(super) fn start(
             broken.unbounded_send((id, serial)).ok();
         },
     );
-    log::debug!(
+    tracing::debug!(
         "capture of display {id} at {fps} fps, {pixels:?}: {:?}",
         started.elapsed()
     );

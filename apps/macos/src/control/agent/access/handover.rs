@@ -99,7 +99,7 @@ pub(in crate::control::agent) async fn hand_over(
             return Err(err);
         }
     };
-    log::info!(
+    tracing::info!(
         "display {id}: window {} ({app_name}) handed over by {by}{}",
         target.window_id,
         words
@@ -338,7 +338,7 @@ async fn recheck_mode(
         &hands,
     );
     if again != autonomy::Decision::Go {
-        log::info!(
+        tracing::info!(
             "display {id}: window {w} ({app_name}) not taken: the mode decided {again:?} at the move"
         );
         return Err(ControlError::failed(format!(

@@ -262,13 +262,13 @@ pub(crate) fn direct_drag(
                 release.at = safe_at;
             } else {
                 release.pressed = false;
-                log::warn!(
+                tracing::warn!(
                     "input queue: direct drag abort target became unsafe before release; suppressing mouse-up"
                 );
             }
         } else {
             release.pressed = false;
-            log::warn!(
+            tracing::warn!(
                 "input queue: direct drag abort found no unprotected off-destination release point on any display; suppressing mouse-up"
             );
         }

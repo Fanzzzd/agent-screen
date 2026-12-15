@@ -217,13 +217,13 @@ impl NoInteraction {
             counted();
             let got = SecKeychainGetUserInteractionAllowed(&raw mut was);
             if got != ERR_SEC_SUCCESS {
-                log::warn!("seal: couldn't read keychain interaction ({got})");
+                tracing::warn!("seal: couldn't read keychain interaction ({got})");
                 return None;
             }
             counted();
             let set = SecKeychainSetUserInteractionAllowed(0);
             if set != ERR_SEC_SUCCESS {
-                log::warn!("seal: couldn't turn keychain interaction off ({set})");
+                tracing::warn!("seal: couldn't turn keychain interaction off ({set})");
                 return None;
             }
         }
@@ -238,7 +238,7 @@ impl Drop for NoInteraction {
             // SAFETY: restores the flag read in `new`, which holds `KEYCHAIN`.
             let set = unsafe { SecKeychainSetUserInteractionAllowed(self.was) };
             if set != ERR_SEC_SUCCESS {
-                log::warn!("seal: couldn't restore keychain interaction ({set})");
+                tracing::warn!("seal: couldn't restore keychain interaction ({set})");
             }
         }
     }
@@ -634,7 +634,7 @@ impl KeychainSealer {
         // A locked keychain would make the legacy add path ask for, or
         // fall back to, another keychain.
         if !unlocked(kc) {
-            log::warn!("seal: the login keychain locked before the add");
+            tracing::warn!("seal: the login keychain locked before the add");
             return Added::No;
         }
         let mut access: SecAccessRef = std::ptr::null_mut();
@@ -648,7 +648,7 @@ impl KeychainSealer {
             )
         };
         let Some(access) = owned(access).filter(|_| status == ERR_SEC_SUCCESS) else {
-            log::warn!("seal: couldn't make the keychain item's access list ({status})");
+            tracing::warn!("seal: couldn't make the keychain item's access list ({status})");
             return Added::No;
         };
         let mut attributes = self.item();
@@ -667,12 +667,12 @@ impl KeychainSealer {
             ERR_SEC_SUCCESS => {}
             ERR_SEC_DUPLICATE_ITEM => return Added::Duplicate,
             status => {
-                log::warn!("seal: couldn't add the keychain item ({status})");
+                tracing::warn!("seal: couldn't add the keychain item ({status})");
                 return Added::No;
             }
         }
         let Some(added) = added else {
-            log::warn!("seal: the keychain added an item it didn't return");
+            tracing::warn!("seal: the keychain added an item it didn't return");
             return Added::No;
         };
         let why = if in_keychain(&added, path) {
@@ -683,10 +683,10 @@ impl KeychainSealer {
         let Some(why) = why else {
             return Added::Yes;
         };
-        log::warn!("seal: the keychain item just added can't be trusted ({why}); deleting it");
+        tracing::warn!("seal: the keychain item just added can't be trusted ({why}); deleting it");
         let deleted = delete(&added);
         if deleted != ERR_SEC_SUCCESS {
-            log::warn!("seal: couldn't delete it ({deleted})");
+            tracing::warn!("seal: couldn't delete it ({deleted})");
         }
         Added::No
     }
@@ -695,7 +695,7 @@ impl KeychainSealer {
     fn update(item: &CFType, state: &KeyState) -> bool {
         let json = state.to_json();
         let Ok(length) = u32::try_from(json.len()) else {
-            log::warn!("seal: the key state is too long to store");
+            tracing::warn!("seal: the key state is too long to store");
             return false;
         };
         counted();
@@ -709,7 +709,7 @@ impl KeychainSealer {
             )
         };
         if status != ERR_SEC_SUCCESS {
-            log::warn!("seal: couldn't update the keychain item ({status})");
+            tracing::warn!("seal: couldn't update the keychain item ({status})");
         }
         status == ERR_SEC_SUCCESS
     }
@@ -724,12 +724,12 @@ impl KeychainSealer {
         let (kc, path) = match login_keychain() {
             Ok(found) => found,
             Err(why) => {
-                log::warn!("seal: {why}");
+                tracing::warn!("seal: {why}");
                 return None;
             }
         };
         let Some((app, me)) = this_app() else {
-            log::warn!("seal: this app can't be named in a keychain access list");
+            tracing::warn!("seal: this app can't be named in a keychain access list");
             return None;
         };
         for _ in 0..2 {
@@ -740,17 +740,17 @@ impl KeychainSealer {
                 }
                 Read::Missing => {}
                 Read::Replace(item, why) => {
-                    log::warn!(
+                    tracing::warn!(
                         "seal: the keychain item can't be trusted ({why}); a new key voids every seal"
                     );
                     let deleted = delete(&item);
                     if deleted != ERR_SEC_SUCCESS && deleted != ERR_SEC_ITEM_NOT_FOUND {
-                        log::warn!("seal: couldn't delete it ({deleted})");
+                        tracing::warn!("seal: couldn't delete it ({deleted})");
                         return None;
                     }
                 }
                 Read::NoAccess(status) => {
-                    log::warn!(
+                    tracing::warn!(
                         "seal: the login keychain is locked or didn't answer without a dialog ({status})"
                     );
                     return None;
@@ -766,7 +766,7 @@ impl KeychainSealer {
                 Added::Duplicate => {}
             }
         }
-        log::warn!("seal: the keychain item kept changing under this app");
+        tracing::warn!("seal: the keychain item kept changing under this app");
         None
     }
 }

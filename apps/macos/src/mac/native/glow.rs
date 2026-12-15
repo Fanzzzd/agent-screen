@@ -158,7 +158,7 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
                 .collect();
             g.stale = false;
             g.shown = None;
-            log::info!("red glow: built for {} screen(s)", g.screens.len());
+            tracing::info!("red glow: built for {} screen(s)", g.screens.len());
         }
         let calm =
             objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
@@ -589,7 +589,7 @@ fn screen_shapes() -> Vec<(u32, NSRect, agent_screen_model::screen_edge::Screen)
                 notch,
             };
             if builtin {
-                log::info!(
+                tracing::info!(
                     "red glow: display {id}, panel {panel:?}, {}x{} pt, {bezel:?}, {notch:?}",
                     frame.size.width,
                     frame.size.height

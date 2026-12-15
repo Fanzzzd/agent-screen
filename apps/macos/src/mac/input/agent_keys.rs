@@ -335,7 +335,7 @@ impl Forwarder {
                 let now = clock(Instant::now());
                 pacer.checked(clock(checked_from), now);
                 if pacer.too_late(now) {
-                    log::info!(
+                    tracing::info!(
                         "input: pop-up key {typed} of {} would go out {:?} after the last, past {:?}; the slowest check took {:?}",
                         keys.chars().count(),
                         pacer.gap(now).unwrap_or_default(),
@@ -365,14 +365,17 @@ impl Forwarder {
         self.run(move |w| {
             let focused = crate::mac::ax::focused_window_id(pid);
             let agents = focused.is_some_and(on_agent_display);
-            match agent_screen_model::shared_app::user_window_to_remember(focused, agents) {
-                Some(id) => {
-                    log::debug!("input: pid {pid}'s user window {id} has focus; handing it back after");
-                    w.remember(WindowTarget { pid, window_id: id });
-                }
-                None => log::debug!(
+            if let Some(id) =
+                agent_screen_model::shared_app::user_window_to_remember(focused, agents)
+            {
+                tracing::debug!(
+                    "input: pid {pid}'s user window {id} has focus; handing it back after"
+                );
+                w.remember(WindowTarget { pid, window_id: id });
+            } else {
+                tracing::debug!(
                     "input: pid {pid}'s focused window {focused:?} isn't the user's; nothing to hand back"
-                ),
+                );
             }
         })
         .await;

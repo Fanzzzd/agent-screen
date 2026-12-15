@@ -372,7 +372,7 @@ fn mouse_down(s: &mut State, event: &NSEvent, view: &Viewer, list_press: bool) -
     s.front_after_release = None;
     let injected = INJECTING.with(Cell::get);
     if list_press {
-        log::debug!("viewer: a press on a list at {at:?} takes the front after its release");
+        tracing::debug!("viewer: a press on a list at {at:?} takes the front after its release");
         s.front_after_release = Some(AfterList {
             viewer: window_number(window),
             take_key: !injected || TAKE_KEY.with(Cell::get),

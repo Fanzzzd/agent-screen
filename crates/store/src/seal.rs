@@ -375,7 +375,7 @@ impl FileSealer {
                 if let Some(state) = KeyState::from_json(&text) {
                     (state, false)
                 } else {
-                    log::warn!(
+                    tracing::warn!(
                         "seal: {} can't be read; a new key voids every seal",
                         self.path.display()
                     );
@@ -384,7 +384,7 @@ impl FileSealer {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (KeyState::fresh()?, true),
             Err(e) => {
-                log::warn!("seal: {}: {e}", self.path.display());
+                tracing::warn!("seal: {}: {e}", self.path.display());
                 return None;
             }
         };
@@ -418,12 +418,12 @@ impl FileSealer {
                 Ok(file) => return Some((temp, file)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => {
-                    log::warn!("seal: temp {}: {e}", temp.display());
+                    tracing::warn!("seal: temp {}: {e}", temp.display());
                     return None;
                 }
             }
         }
-        log::warn!("seal: no free temp name beside {}", self.path.display());
+        tracing::warn!("seal: no free temp name beside {}", self.path.display());
         None
     }
 
@@ -440,9 +440,9 @@ impl FileSealer {
                 fs_err::File::open(self.path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
             });
         if let Err(e) = written {
-            log::warn!("seal: write {}: {e}", self.path.display());
+            tracing::warn!("seal: write {}: {e}", self.path.display());
             if let Err(e) = fs_err::remove_file(&temp) {
-                log::warn!("seal: remove {}: {e}", temp.display());
+                tracing::warn!("seal: remove {}: {e}", temp.display());
             }
             return false;
         }

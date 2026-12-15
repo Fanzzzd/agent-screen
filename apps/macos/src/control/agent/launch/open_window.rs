@@ -197,7 +197,7 @@ async fn reopen_windowless(
     if !caught_already {
         let (windowless, fresh_on_screen, fresh_all_ids) =
             off(cx, move || probe_windowless(pid)).await;
-        log::info!("launch: {name} has no new window ({reason}); {windowless:?}");
+        tracing::info!("launch: {name} has no new window ({reason}); {windowless:?}");
         let reopen_only = start.reopen_only;
         let bundle = off(cx, move || app::bundle_id(pid)).await;
         // A Protected App's window comes only with the
@@ -271,7 +271,7 @@ async fn reopen_windowless(
         before.extend(fresh_on_screen);
         all_before.extend(fresh_all_ids);
         if !reopen && windowless.may_reopen && (protected || users || needs_consent) {
-            log::info!(
+            tracing::info!(
                 "launch: {name} has no open window, but its window needs the user's word (protected {protected}, the user's {users}, consent {needs_consent}); not reopened"
             );
             state.refusal = Some("reopen_needs_consent");
@@ -285,7 +285,7 @@ async fn reopen_windowless(
             let watch = begin_reopen_watch(pid);
             let front_before = off(cx, app::frontmost_pid).await;
             let sent = off(cx, move || app::send_reopen_event(pid)).await;
-            log::info!(
+            tracing::info!(
                 "launch: {name} is running with no open windows; sent the reopen event: {sent:?}"
             );
             state.watch = Some(watch);
@@ -348,7 +348,7 @@ async fn open_url_in_window(
             "{name} could not open the URL in its window on this display"
         )));
     }
-    log::info!(
+    tracing::info!(
         "launch: {name} has no new window; opened the URL in its window {} on this display",
         window.target.window_id
     );
@@ -435,7 +435,7 @@ async fn no_window_reply(
                 _ => Vec::new(),
             };
             if !windows_on.is_empty() {
-                log::info!(
+                tracing::info!(
                     "launch: {name} opened no window ({reason}); its windows are on {windows_on:?}, none on the user's screen"
                 );
             }
@@ -488,7 +488,7 @@ async fn recover_put_away(
                 .await
                 .filter(|w| w.target == target);
             if let Some(window) = placed {
-                log::info!(
+                tracing::info!(
                     "launch: {name}'s window {} was off the user's screen; brought it onto display {id}",
                     target.window_id
                 );
@@ -504,13 +504,15 @@ async fn recover_put_away(
             }
         }
         Recovery::NeedsConsent(..) => {
-            log::info!(
+            tracing::info!(
                 "launch: {name}'s put-away window needs the user's word (Protected App, Kept Window, taken back or on their screen now)"
             );
             return Ok(Recovered::NeedsConsent);
         }
         Recovery::Failed(err) => {
-            log::info!("launch: {name}'s put-away windows didn't come onto the display: {err:?}");
+            tracing::info!(
+                "launch: {name}'s put-away windows didn't come onto the display: {err:?}"
+            );
         }
     }
     Ok(Recovered::Nothing)

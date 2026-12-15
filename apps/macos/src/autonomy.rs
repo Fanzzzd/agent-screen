@@ -123,7 +123,7 @@ fn load_setting() -> (Setting, SealStatus, bool) {
         Sealed::Good(setting) => (setting, SealStatus::Good, false),
         Sealed::Missing => (Setting::default(), SealStatus::Missing, false),
         Sealed::Rejected { why, raw } => {
-            log::warn!("autonomy: the stored setting's seal is {}", why.as_str());
+            tracing::warn!("autonomy: the stored setting's seal is {}", why.as_str());
             let asked = Setting::from_json(&raw);
             let granted = asked.mode() != Mode::Ask || asked.user_displays || asked.unrestricted;
             (
@@ -210,12 +210,14 @@ fn save(setting: &Setting, change: u64) -> bool {
         unsaved().saved(change);
         return true;
     }
-    log::warn!("autonomy: couldn't save the setting; it is saved again on quit");
+    tracing::warn!("autonomy: couldn't save the setting; it is saved again on quit");
     if setting.mode() == Mode::Ask && CHANGE.load(Ordering::Acquire) == change {
         if store.void_seal::<Setting>(sealer) {
-            log::info!("autonomy: voided the stored setting's seal, so it loads as ask");
+            tracing::info!("autonomy: voided the stored setting's seal, so it loads as ask");
         } else {
-            log::warn!("autonomy: couldn't void the stored setting's seal; tried again on quit");
+            tracing::warn!(
+                "autonomy: couldn't void the stored setting's seal; tried again on quit"
+            );
         }
     }
     false
@@ -235,13 +237,13 @@ fn save_soon(setting: Setting, change: u64) {
     match spawned {
         Ok(handle) => {
             if finished.recv_timeout(STOP_SAVE_WAIT).is_err() {
-                log::warn!("autonomy: the save is still waiting for the store");
+                tracing::warn!("autonomy: the save is still waiting for the store");
             }
             let mut pending = PENDING.lock();
             pending.retain(|h| !h.is_finished());
             pending.push(handle);
         }
-        Err(error) => log::warn!("autonomy: couldn't start the save: {error}"),
+        Err(error) => tracing::warn!("autonomy: couldn't start the save: {error}"),
     }
 }
 
@@ -256,13 +258,13 @@ pub(crate) fn drain_saves() {
     let Some((change, setting)) = unsaved().pending(CHANGE.load(Ordering::Acquire)) else {
         return;
     };
-    log::info!("autonomy: saving the setting again before quitting");
+    tracing::info!("autonomy: saving the setting again before quitting");
     for _ in 0..2 {
         if save(&setting, change) {
             return;
         }
     }
-    log::warn!("autonomy: the setting couldn't be saved before quitting");
+    tracing::warn!("autonomy: the setting couldn't be saved before quitting");
 }
 
 fn encode(mode: Mode) -> u8 {
@@ -385,16 +387,15 @@ pub(crate) fn client_connected(connection: u64, parent_pid: i32) {
             _ => break,
         }
     }
-    match bundle {
-        Some(bundle) => {
-            log::info!(
-                "autonomy: the client of pipe connection {connection} runs in {bundle}, which no mode acts on"
-            );
-            CLIENTS.lock().insert(connection, bundle);
-        }
-        None => log::info!(
+    if let Some(bundle) = bundle {
+        tracing::info!(
+            "autonomy: the client of pipe connection {connection} runs in {bundle}, which no mode acts on"
+        );
+        CLIENTS.lock().insert(connection, bundle);
+    } else {
+        tracing::info!(
             "autonomy: the client of pipe connection {connection} runs in no app with a bundle id"
-        ),
+        );
     }
 }
 
@@ -563,7 +564,7 @@ impl Autonomy {
             since: Instant::now(),
         };
         autonomy.publish();
-        log::info!(
+        tracing::info!(
             "autonomy: {} at launch (seal {})",
             autonomy.setting.mode().as_str(),
             seal.as_str()
@@ -605,7 +606,7 @@ impl Autonomy {
     fn commit(&mut self, line: &str, when: Save) {
         self.since = Instant::now();
         self.publish();
-        log::info!("{line}");
+        tracing::info!("{line}");
         crate::lifecycle::line(line);
         let change = CHANGE.fetch_add(1, Ordering::AcqRel) + 1;
         unsaved().mark(change, self.setting.clone());

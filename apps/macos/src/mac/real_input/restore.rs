@@ -111,7 +111,7 @@ pub(crate) fn cursor_location() -> Option<(f64, f64)> {
 
 fn restore_with(saved: Saved, touched: fn() -> bool) {
     let now = CGEvent::new(None).map(|e| CGEvent::location(Some(&e)));
-    log::info!(
+    tracing::info!(
         "input queue: restoring the pointer and front app; pointer at {:?}",
         now.map(|p| (p.x, p.y))
     );
@@ -137,7 +137,7 @@ fn restore_with(saved: Saved, touched: fn() -> bool) {
         if let Some(main) = saved.main
             && !crate::mac::ax::make_main(target(main))
         {
-            log::info!("input queue: window {main} could not be made main again");
+            tracing::info!("input queue: window {main} could not be made main again");
         }
         if let Some(focused) = saved.window.filter(|&w| Some(w) != saved.main) {
             let focused_again = crate::mac::ax::window_element(target(focused)).is_some_and(|w| {
@@ -152,7 +152,7 @@ fn restore_with(saved: Saved, touched: fn() -> bool) {
                 )
             });
             if !focused_again {
-                log::info!("input queue: window {focused} could not be focused again");
+                tracing::info!("input queue: window {focused} could not be focused again");
             }
         }
         // Some apps take AXFrontmost and stay behind, as Dia did behind
@@ -271,7 +271,7 @@ pub(crate) fn come_forward(
                     // window, not one of the user's.
                     activated = true;
                     since = std::time::Instant::now();
-                    log::info!(
+                    tracing::info!(
                         "input queue: pid {} ignored AXFrontmost; activating it",
                         target.pid
                     );
@@ -288,7 +288,7 @@ pub(crate) fn come_forward(
         } else if let Some(home) = home
             && crate::mac::cg::window_bounds(target.window_id) != Some(home)
         {
-            log::info!(
+            tracing::info!(
                 "input queue: window {} moved as its app came forward; putting it back",
                 target.window_id
             );

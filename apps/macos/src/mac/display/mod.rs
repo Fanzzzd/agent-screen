@@ -121,7 +121,7 @@ pub(crate) fn preload_serials() {
             SIZES.lock().load(|| read);
         });
     if let Err(error) = spawned {
-        log::warn!("serials: no preload thread: {error}");
+        tracing::warn!("serials: no preload thread: {error}");
     }
 }
 
@@ -246,9 +246,9 @@ impl VirtualDisplay {
                 }
                 return Ok(display);
             };
-            log::warn!(
-                "display {} got the unit number of display {twin}; making another",
-                display.id
+            let display_id = display.id;
+            tracing::warn!(
+                "display {display_id} got the unit number of display {twin}; making another"
             );
             twinned.push(display);
         }
@@ -405,7 +405,7 @@ pub(crate) async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send 
                 // the job ending without one.
                 for job in receive {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                        log::error!("display job panicked; the display thread goes on");
+                        tracing::error!("display job panicked; the display thread goes on");
                     }
                 }
             })
@@ -418,7 +418,7 @@ pub(crate) async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send 
         done.send(job()).ok();
     });
     if worker.lock().send(job).is_err() {
-        log::error!("display thread is gone; the job was dropped");
+        tracing::error!("display thread is gone; the job was dropped");
     }
     result.await.expect("display job panicked")
 }
@@ -499,7 +499,7 @@ async fn create_parked_inner(
             return Err(None);
         }
         if let Some(why) = creation_refusal() {
-            log::warn!("not making {name}: {why}");
+            tracing::warn!("not making {name}: {why}");
             return Err(Some(why));
         }
         let before = origins();
@@ -666,7 +666,7 @@ fn park_owned(
         }
     }
     let why = parking_failure(id, &ids, &fillers, before, &arriving);
-    log::warn!("display {id}: macOS did not verify a safe position ({why}); releasing it");
+    tracing::warn!("display {id}: macOS did not verify a safe position ({why}); releasing it");
     crate::lifecycle::note("released", id, &format!("parking failed: {why}"));
     Err(NotMade::Unparked)
 }

@@ -347,7 +347,7 @@ impl Core {
                         }
                     }
                     Err(error) => {
-                        log::warn!("ColorSync helper: {error}");
+                        tracing::warn!("ColorSync helper: {error}");
                         crate::lifecycle::line(&format!("colorsync failed: {error}"));
                     }
                 }
@@ -609,7 +609,7 @@ const CLOSET_LOOK: Duration = Duration::from_secs(5);
 
 fn log_sent_home(moved: Vec<String>) {
     for alert in moved {
-        log::info!(
+        tracing::info!(
             "moved the system prompt {alert} from an agent display or the closet to the main display"
         );
     }
@@ -663,7 +663,7 @@ fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
                 done(cx);
                 return;
             };
-            log::debug!(
+            tracing::debug!(
                 "display {id}: desktop picture {labelled} in {} ms",
                 labelling.elapsed().as_millis()
             );
@@ -672,7 +672,7 @@ fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
                 return;
             }
             if attempt == 10 {
-                log::info!(
+                tracing::info!(
                     "display {id}: no desktop picture after 3 s; trying again at the next screen change"
                 );
                 done(cx);

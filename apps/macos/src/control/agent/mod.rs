@@ -284,7 +284,7 @@ async fn end_popup_hold(
     let ended = core.update(cx, |c, cx| {
         let ended = c.input_queue.next_input(request, next, sent, open_after);
         if ended {
-            log::info!("input queue: the next input ran; the pop-up's hold ends");
+            tracing::info!("input queue: the next input ran; the pop-up's hold ends");
             cx.notify();
         }
         ended

@@ -435,7 +435,7 @@ pub(crate) fn recover_observer() {
             .spawn(|| {
                 watch();
                 if watching() {
-                    log::info!("input queue: input observer installed late");
+                    tracing::info!("input queue: input observer installed late");
                 }
                 RECOVERING.store(false, Ordering::Release);
             });
@@ -456,13 +456,13 @@ pub(crate) fn recover_observer() {
                 OBSERVER.publish_enabled(preparing, enabled, now_us())
             });
             if published {
-                log::info!("input queue: input observer recovered; a new approval is required");
+                tracing::info!("input queue: input observer recovered; a new approval is required");
             }
             RECOVERING.store(false, Ordering::Release);
         });
     // A guard left set would stop every later recovery.
     if let Err(why) = spawned {
-        log::warn!("input queue: could not start the observer's recovery: {why}");
+        tracing::warn!("input queue: could not start the observer's recovery: {why}");
         RECOVERING.store(false, Ordering::Release);
     }
 }
@@ -498,7 +498,7 @@ pub(crate) fn note_user_touch(kind: CGEventType) {
     if ARMED.load(Ordering::SeqCst) && !TOUCHED.swap(true, Ordering::SeqCst) {
         // Which input it was: a grant that ends "at the user's touch" says
         // what touched it.
-        log::info!("input queue: the user's input ({}) ends the grant", kind.0);
+        tracing::info!("input queue: the user's input ({}) ends the grant", kind.0);
         notify_user_took_input();
     }
 }
@@ -605,7 +605,9 @@ pub(crate) fn watch() {
                 )
             }) else {
                 if !UNAVAILABLE_SAID.swap(true, Ordering::Relaxed) {
-                    log::warn!("input queue: input observer unavailable; real input is disabled");
+                    tracing::warn!(
+                        "input queue: input observer unavailable; real input is disabled"
+                    );
                 }
                 // The installer may have stopped waiting; a failed send then needs no
                 // answer.

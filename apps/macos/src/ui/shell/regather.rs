@@ -94,7 +94,7 @@ impl Shell {
                     let flow = match state.step(window, id, place, marked) {
                         Step::Stay => Flow::Next,
                         Step::Back => {
-                            log::info!(
+                            tracing::info!(
                                 "window {window} is back on display {id} after the displays changed"
                             );
                             Flow::Next

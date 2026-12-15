@@ -171,7 +171,7 @@ pub(crate) fn install_private_press() {
     };
     // To tell a problem the tap causes from one it fixes.
     if std::env::var("AGENTSCREEN_NO_PRIVATE_PRESS").as_deref() == Ok("1") {
-        log::info!("viewer: private press off (AGENTSCREEN_NO_PRIVATE_PRESS)");
+        tracing::info!("viewer: private press off (AGENTSCREEN_NO_PRIVATE_PRESS)");
         return;
     }
     let kinds = [
@@ -208,7 +208,7 @@ pub(crate) fn install_private_press() {
                     std::ptr::null_mut(),
                 )
             }) else {
-                log::warn!(
+                tracing::warn!(
                     "viewer: private press unavailable; other apps see presses in the Viewer"
                 );
                 return;
@@ -223,12 +223,12 @@ pub(crate) fn install_private_press() {
             run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
             CGEvent::tap_enable(&tap, true);
             if PRIVATE_TAP.set(PrivateTap(tap)).is_err() {
-                log::debug!("viewer: the private press tap was already set");
+                tracing::debug!("viewer: the private press tap was already set");
             }
             CFRunLoop::run();
         });
     if let Err(error) = spawned {
-        log::warn!("viewer: private press unavailable: {error}");
+        tracing::warn!("viewer: private press unavailable: {error}");
     }
 }
 
@@ -322,7 +322,7 @@ unsafe extern "C-unwind" fn private_press_seen(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        log::warn!("viewer: private press tap disabled ({kind:?}); enabling it again");
+        tracing::warn!("viewer: private press tap disabled ({kind:?}); enabling it again");
         // Releases went by unseen meanwhile. A press still open never hears
         // its release: the main thread ends it, or the target keeps its
         // button down and every key waits behind a list's press (#287).
@@ -442,7 +442,7 @@ fn wait_for_presses() {
     }
     let waited = PRIVATE_DONE.wait_while_for(&mut pending, |p| *p > 0, KEY_WAIT);
     if waited.timed_out() {
-        log::debug!(
+        tracing::debug!(
             "viewer: a key went on with {} press(es) not handled yet",
             *pending
         );
@@ -467,7 +467,7 @@ fn point_on_picture(window: u32, [cx, cy, cw, ch]: [f64; 4], at: (f64, f64)) -> 
     }
     // On the picture but passed on: say why, as other apps see this press.
     if menu || covered {
-        log::debug!(
+        tracing::debug!(
             "viewer: a press on the picture passes: {}",
             if menu {
                 "a menu is open"

@@ -48,12 +48,12 @@ pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u
         Ok(Some(value)) => value.downcast::<AXUIElement>().ok(),
         Ok(None) => None,
         Err(error) => {
-            log::debug!("ax: {} gave no focused element: {error:?}", target.pid);
+            tracing::debug!("ax: {} gave no focused element: {error:?}", target.pid);
             return (Focus::Unanswered, None, None, None);
         }
     };
     let Some(element) = element else {
-        log::debug!("ax: {} reports no focused element", target.pid);
+        tracing::debug!("ax: {} reports no focused element", target.pid);
         let focus = if pending() {
             Focus::Unanswered
         } else {
@@ -72,7 +72,7 @@ pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u
         try_attribute(&element, "AXRole"),
         try_attribute(&element, "AXSubrole"),
     ) else {
-        log::debug!("ax: {} gave no role for its focused element", target.pid);
+        tracing::debug!("ax: {} gave no role for its focused element", target.pid);
         return (Focus::Unanswered, None, None, None);
     };
     let text = |v: Option<CFRetained<CFType>>| {
@@ -93,7 +93,7 @@ pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u
     let element_frame = frame(&element);
     let window = element_attribute(&element, "AXWindow").and_then(|w| window_id(&w));
     if window != Some(target.window_id) {
-        log::debug!(
+        tracing::debug!(
             "ax: the focused element of {} is {focus:?} in window {window:?}",
             target.pid
         );
@@ -113,7 +113,7 @@ pub(crate) fn text_focus(target: WindowTarget) -> (Focus, Option<Rect>, Option<u
         web_tree_ready(target.pid);
     }
     if focus != Focus::Text {
-        log::debug!(
+        tracing::debug!(
             "ax: the focused element of {} is {role:?} {subrole:?}",
             target.pid
         );

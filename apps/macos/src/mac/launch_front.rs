@@ -184,13 +184,13 @@ fn start(pid: i32, previous: Option<i32>, mut why: Why, since: Instant, now: Ins
         };
         let end = if let Some(to) = to {
             match why {
-                Why::Launch => log::info!(
+                Why::Launch => tracing::info!(
                     "launch: pid {pid} made itself the front app during its launch; giving the front back to pid {to}"
                 ),
-                Why::Panel => log::info!(
+                Why::Panel => tracing::info!(
                     "launch: system panel pid {pid} came to the front after an agent's action; giving the front back to pid {to}"
                 ),
-                Why::Input { .. } => log::info!(
+                Why::Input { .. } => tracing::info!(
                     "launch: pid {pid} made itself the front app {} ms after an agent's input to it; giving the front back to pid {to}, {} ms after it came",
                     now.duration_since(since).as_millis(),
                     now.elapsed().as_millis()
@@ -281,7 +281,7 @@ fn decide_input(
     activated_at: Instant,
 ) -> Option<i32> {
     if previous_agents {
-        log::info!(
+        tracing::info!(
             "launch: pid {pid} came to the front after an agent's input, over pid {previous:?}, an agent's app too; no give-back"
         );
         return None;
@@ -293,7 +293,7 @@ fn decide_input(
         || super::catch::ours_lately(pid);
     let user_chose = super::catch::user_brought_forward(pid, input_at);
     if user_chose {
-        log::info!("launch: the user brought pid {pid} forward; it stays in front");
+        tracing::info!("launch: the user brought pid {pid} forward; it stays in front");
     }
     let agents_window = !ours && !user_chose && input_window(pid, activated_at);
     input_front::give_back_after_input(
@@ -359,14 +359,14 @@ fn input_window(pid: i32, activated_at: Instant) -> bool {
             activated_at.elapsed(),
         ) {
             Some(true) => {
-                log::debug!(
+                tracing::debug!(
                     "launch: pid {pid}'s windows {windows:?}, focused {focused:?}, show the agent's input brought it, {} ms after it came to the front",
                     activated_at.elapsed().as_millis()
                 );
                 return true;
             }
             Some(false) => {
-                log::info!(
+                tracing::info!(
                     "launch: pid {pid} came to the front after an agent's input with windows {windows:?}, focused {focused:?} (read pending: {pending}), all there before and off the Agent Displays; it stays in front"
                 );
                 return false;
@@ -390,7 +390,9 @@ fn focus_answers(pid: i32, until: Instant) -> std::sync::mpsc::Receiver<u32> {
             let id = super::ax::focused_window_id(pid);
             let took = asked.elapsed().as_millis();
             if took >= 200 {
-                log::debug!("launch: pid {pid} named its focused window {id:?} after {took} ms");
+                tracing::debug!(
+                    "launch: pid {pid} named its focused window {id:?} after {took} ms"
+                );
             }
             if id.is_some_and(|id| tx.send(id).is_err()) {
                 return;
@@ -424,7 +426,7 @@ fn decide_panel(pid: i32, previous: Option<i32>, agent_at: Instant, now: Instant
     let user_at = super::catch::last_focus_press();
     let to = launch_front::panel_give_back_to(previous, pid, own, agent_at, user_at, ours, now);
     if to.is_none() {
-        log::info!(
+        tracing::info!(
             "launch: system panel pid {pid} came to the front within 3 s of the user's click, Tab or Command shortcut; it stays"
         );
     }
@@ -439,7 +441,7 @@ fn decide(pid: i32, previous: Option<i32>, since: Instant) -> Option<i32> {
         super::ime::holding(pid) || super::armed_hold::holding() || super::real_input::holding(pid);
     let user_chose = super::catch::user_brought_forward(pid, since);
     if user_chose {
-        log::info!("launch: the user brought pid {pid} forward; it stays in front");
+        tracing::info!("launch: the user brought pid {pid} forward; it stays in front");
     }
     launch_front::give_back_to(previous, pid, own, true, ours, user_chose)
 }
@@ -478,7 +480,7 @@ pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
                 })
                 .is_some_and(|w| super::input::make_key_window(to, w))
             });
-            log::info!(
+            tracing::info!(
                 "launch: pid {to} is in front again after {} ms, window {window:?} key: {key}",
                 asked.elapsed().as_millis()
             );
@@ -486,15 +488,15 @@ pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
         }
         // The user, or something else, moved the front on: that stands.
         if front != pid && front > 0 {
-            log::info!("launch: pid {front} came to the front instead of pid {to}; left as is");
+            tracing::info!("launch: pid {front} came to the front instead of pid {to}; left as is");
             return false;
         }
         if stop() {
-            log::info!("launch: the user brought pid {pid} forward; it stays in front");
+            tracing::info!("launch: the user brought pid {pid} forward; it stays in front");
             return false;
         }
         if asked.elapsed() >= GIVE_BACK {
-            log::warn!(
+            tracing::warn!(
                 "launch: pid {to} didn't come back to the front from pid {pid} (window {window:?}, asked: {sent})"
             );
             return false;

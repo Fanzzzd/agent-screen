@@ -199,7 +199,7 @@ impl Grant<'_> {
                     holder.label,
                     live_mode.as_str()
                 );
-                log::info!("{line}");
+                tracing::info!("{line}");
                 crate::lifecycle::line(&line);
                 crate::mac::recording::note(
                     id,

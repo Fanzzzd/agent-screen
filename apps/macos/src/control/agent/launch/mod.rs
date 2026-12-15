@@ -202,7 +202,7 @@ pub(super) async fn open_in_background(
             std::thread::spawn(move || {
                 let ok = child.wait().is_ok_and(|s| s.success());
                 if !ok {
-                    log::warn!("open failed for {}", app.display());
+                    tracing::warn!("open failed for {}", app.display());
                 }
                 // The reader may have stopped waiting for the outcome.
                 done.send(ok).ok();
@@ -227,7 +227,7 @@ pub(super) async fn wait_for_page(target: WindowTarget, cx: &mut AsyncApp) {
             ax::Page::Loaded | ax::Page::Unknown => true,
         };
         if done {
-            log::debug!(
+            tracing::debug!(
                 "launch: page {page:?} at {} ms",
                 started.elapsed().as_millis()
             );
@@ -237,7 +237,7 @@ pub(super) async fn wait_for_page(target: WindowTarget, cx: &mut AsyncApp) {
             .timer(Duration::from_millis(100))
             .await;
     }
-    log::info!("launch: page still loading after 10 s");
+    tracing::info!("launch: page still loading after 10 s");
 }
 
 /// Wait until `target`, a running browser's new window made at
@@ -255,7 +255,7 @@ pub(super) fn shows_url(target: WindowTarget, url: &str, created: Instant) -> bo
         if let Some(shown) = ax::web_url(target) {
             let first = first.get_or_insert_with(|| shown.clone());
             if agent_screen_model::launch::same_page(url, &shown) || shown != *first {
-                log::debug!(
+                tracing::debug!(
                     "launch: the new window shows {shown:?} at {} ms",
                     created.elapsed().as_millis()
                 );
@@ -264,7 +264,7 @@ pub(super) fn shows_url(target: WindowTarget, url: &str, created: Instant) -> bo
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    log::info!("launch: the new window didn't show the agent's page within 2 s");
+    tracing::info!("launch: the new window didn't show the agent's page within 2 s");
     false
 }
 
@@ -425,7 +425,7 @@ pub(super) async fn launch(
     };
     let file = file_target(target, browser)?;
     let target = file.as_deref().or(target);
-    log::debug!(
+    tracing::debug!(
         "launch: {name} found in {} ms",
         resolving.elapsed().as_millis()
     );
@@ -532,7 +532,7 @@ async fn replace_pipeless(
         return Ok(plan);
     };
     let old = *old;
-    log::info!("launch: the agents' {name} {old} has no pipe; quitting it to start anew");
+    tracing::info!("launch: the agents' {name} {old} has no pipe; quitting it to start anew");
     if !off(cx, move || quit_and_wait(old)).await {
         return Err(ControlError::failed(format!(
             "the agents' own {name} (pid {old}), left from an earlier run of Agent Screen, didn't quit within 5 s; ask the user to quit it, then call launch_app again"
@@ -546,7 +546,7 @@ async fn replace_pipeless(
 fn start_for(plan: Plan, has_profile: bool, start: &Start, name: &str) -> Start {
     match plan {
         Plan::Start(switches) => {
-            log::info!("launch: starting the agents' instance of {name}");
+            tracing::info!("launch: starting the agents' instance of {name}");
             let mut start = Start {
                 arguments: without_debugging_port(&start.arguments),
                 ..start.clone()
@@ -617,7 +617,7 @@ pub(super) async fn already_running(
     running: &[i32],
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
-    log::info!(
+    tracing::info!(
         "launch: {name} quit at once; it allows one instance, already running as {running:?}"
     );
     let on_display: std::collections::HashSet<u32> = core.read_with(cx, |c, _| {

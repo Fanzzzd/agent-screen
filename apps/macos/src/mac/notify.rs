@@ -291,9 +291,9 @@ pub(crate) fn request() {
     let done = RcBlock::new(|granted: Bool, error: *mut NSError| {
         // SAFETY: UserNotifications passes either null or a valid NSError that lives until the handler returns.
         if let Some(error) = unsafe { error.as_ref() } {
-            log::warn!("notifications: {}", error.localizedDescription());
+            tracing::warn!("notifications: {}", error.localizedDescription());
         }
-        log::info!("notifications allowed: {}", granted.as_bool());
+        tracing::info!("notifications allowed: {}", granted.as_bool());
         check();
     });
     center().requestAuthorizationWithOptions_completionHandler(
@@ -511,7 +511,7 @@ pub(crate) fn update(display: u32, agent: &str, task: &str, note: Option<Note>) 
         // SAFETY: UserNotifications passes either null or a valid NSError that lives until the handler returns.
         if let Some(error) = unsafe { error.as_ref() } {
             // Not allowed: the Help Card and the menu bar icon still show it.
-            log::info!("notification not posted: {}", error.localizedDescription());
+            tracing::info!("notification not posted: {}", error.localizedDescription());
             return;
         }
         let id = id.clone();

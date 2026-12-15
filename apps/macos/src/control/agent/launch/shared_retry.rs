@@ -56,7 +56,7 @@ impl SharedRetry<'_> {
             );
         match profile {
             Some(_) if refused && no_shared_fallback_for_tests() => {
-                log::info!(
+                tracing::info!(
                     "launch: {name} refused the agents' instance; the fallback is off for this test"
                 );
                 (
@@ -67,7 +67,7 @@ impl SharedRetry<'_> {
                 )
             }
             Some(profile) if refused && !agents_run(path, profile, cx).await => {
-                log::info!(
+                tracing::info!(
                     "launch: {name} refuses a second instance; opening the window in the user's"
                 );
                 off(cx, {

@@ -67,6 +67,7 @@ mod park_side;
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
+    clippy::disallowed_macros,
     clippy::disallowed_methods,
     clippy::disallowed_types,
     clippy::doc_markdown,
@@ -140,7 +141,7 @@ fn register_layer_hooks() {
                 && let Err(error) =
                     shell.update(cx, |_, cx| ui::shell::Shell::put_back_stranded(display, cx))
             {
-                log::debug!("put_back_stranded skipped: {error}");
+                tracing::debug!("put_back_stranded skipped: {error}");
             }
         },
         hand_over_with_seq: |target, frame, display, gave, req_seq, cx| {
@@ -149,7 +150,7 @@ fn register_layer_hooks() {
                     ui::shell::Shell::hand_over_with_seq(target, frame, display, gave, req_seq, cx);
                 })
             {
-                log::debug!("hand_over_with_seq skipped: {error}");
+                tracing::debug!("hand_over_with_seq skipped: {error}");
             }
         },
     });
@@ -163,7 +164,7 @@ fn build_ui_bridge() -> control::ui_bridge::UiBridge {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, |shell, cx| shell.agent_resumed(id, why, cx))
             {
-                log::debug!("agent_resumed skipped: {error}");
+                tracing::debug!("agent_resumed skipped: {error}");
             }
         },
         send_home: |target, id, given, cx| {
@@ -183,14 +184,14 @@ fn build_ui_bridge() -> control::ui_bridge::UiBridge {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, ui::shell::Shell::capture_works)
             {
-                log::debug!("capture_works skipped: {error}");
+                tracing::debug!("capture_works skipped: {error}");
             }
         },
         setup_for_agent: |state, cx| {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, |shell, cx| shell.setup_for_agent(state, cx))
             {
-                log::debug!("setup_for_agent skipped: {error}");
+                tracing::debug!("setup_for_agent skipped: {error}");
             }
         },
         report_context: |cx| {
@@ -215,14 +216,14 @@ fn build_ui_bridge() -> control::ui_bridge::UiBridge {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, ui::shell::Shell::ask_reset_in_settings)
             {
-                log::debug!("ask_reset_in_settings skipped: {error}");
+                tracing::debug!("ask_reset_in_settings skipped: {error}");
             }
         },
         agent_ready: |client, cx| {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, |shell, cx| shell.agent_ready(client, cx))
             {
-                log::debug!("agent_ready skipped: {error}");
+                tracing::debug!("agent_ready skipped: {error}");
             }
         },
         stream_available: || ui::stream::global().is_some(),
@@ -282,7 +283,7 @@ fn install_panic_hook() {
         mac::display::restore_connect_policy_after_panic();
         mac::claims::delete();
         web::delete_state();
-        log::logger().flush();
+        logger::flush();
         // A panic off the main thread may unwind and leave the app running,
         // as one on a thread of ours or in a tokio task does. The main
         // thread then puts back what this cleanup took (#288); after an
@@ -290,7 +291,7 @@ fn install_panic_hook() {
         // SAFETY: pthread_main_np has no preconditions.
         if unsafe { libc::pthread_main_np() } == 0 {
             mac::native::main_async(|| {
-                log::warn!("the app lives on after a panic: claims and state written again");
+                tracing::warn!("the app lives on after a panic: claims and state written again");
                 crash::lived_on();
                 mac::claims::republish();
                 web::restore_state();
@@ -301,11 +302,9 @@ fn install_panic_hook() {
 }
 
 fn start_logging() {
-    log::set_logger(&logger::Logger).ok();
-    log::set_max_level(log::LevelFilter::Debug);
     logger::tracing_layer::install();
     if logger::debug_switch() {
-        log::info!(
+        tracing::info!(
             "{}=1: debug lines on, also in {}",
             logger::DEBUG_SWITCH,
             logger::debug_file_path()
@@ -314,7 +313,7 @@ fn start_logging() {
         );
     }
     if mac::click_diagnostics::enabled() {
-        log::info!(target: mac::click_diagnostics::TARGET,
+        tracing::info!(target: mac::click_diagnostics::TARGET,
             "Viewer click diagnostics enabled. Metadata only; no text, titles, keys or screenshots. Stamps do not confirm that the app executed an action.");
     }
 }
@@ -327,12 +326,12 @@ fn clean_up_after_last_launch() {
     // A crash, or a quit that wasn't clean, of the last launch: the crash
     // card offers to report it.
     crash::at_launch();
-    log::debug!("language: {:?}", i18n::lang());
+    tracing::debug!("language: {:?}", i18n::lang());
     // An update brings a newer skill: the copies `mcp install` wrote follow.
     std::thread::spawn(|| {
         let exe = std::env::current_exe().unwrap_or_default();
         for path in agent_screen_mcp::install::refresh_skills(&exe) {
-            log::info!("skill updated to this version in {}", path.display());
+            tracing::info!("skill updated to this version in {}", path.display());
         }
     });
 }
@@ -389,7 +388,7 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     core::watch_idle(core.clone(), cx);
     core::watch_uc(core.clone(), cx);
     if let Err(error) = ui::shell::start(&core, reopen_setup, cx) {
-        log::error!("Agent Screen: UI failed: {error}");
+        tracing::error!("Agent Screen: UI failed: {error}");
     }
     start_web_preview(cx);
     mac::update::start();
@@ -432,7 +431,7 @@ fn start_web_preview(cx: &mut App) {
             })
             .detach();
         }
-        Err(error) => log::warn!("web preview server failed to start: {error}"),
+        Err(error) => tracing::warn!("web preview server failed to start: {error}"),
     }
 }
 
@@ -478,6 +477,6 @@ fn start_control_socket(core: gpui::Entity<core::Core>, cx: &mut App) {
             })
             .detach();
         }
-        Err(error) => log::error!("Agent Screen: control socket failed: {error}"),
+        Err(error) => tracing::error!("Agent Screen: control socket failed: {error}"),
     }
 }

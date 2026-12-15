@@ -309,11 +309,11 @@ pub(super) fn finish_matching_with_hooks(
         discarded,
     };
     if events == 0 {
-        log::info!("armed hold: off, nothing held");
+        tracing::info!("armed hold: off, nothing held");
     } else if still_confirmed {
-        log::info!("armed hold: off, sent on {stats:?}");
+        tracing::info!("armed hold: off, sent on {stats:?}");
     } else {
-        log::warn!(
+        tracing::warn!(
             "armed hold: off; the user's window couldn't be confirmed key, so the held key downs were dropped rather than sent to the agent's window: {stats:?}"
         );
     }

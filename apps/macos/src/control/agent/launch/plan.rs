@@ -175,16 +175,16 @@ pub(in crate::control::agent) fn record_refusal(
         let version = app::bundle_version_at(path).unwrap_or_default();
         let record = fs_err::read_to_string(&file).unwrap_or_default();
         if let Err(e) = fs_err::write(&file, with_refusal(&record, &id, &version)) {
-            log::warn!("launch: couldn't record that {id} refuses a second instance: {e}");
+            tracing::warn!("launch: couldn't record that {id} refuses a second instance: {e}");
         }
     }
     if made_profile && profile.exists() {
         match app::trash(profile) {
-            Ok(()) => log::info!(
+            Ok(()) => tracing::info!(
                 "launch: moved the unused profile {} to the Trash",
                 profile.display()
             ),
-            Err(e) => log::warn!(
+            Err(e) => tracing::warn!(
                 "launch: couldn't move {} to the Trash: {e}",
                 profile.display()
             ),
@@ -262,7 +262,7 @@ pub(in crate::control::agent) async fn fit_agents_window(
     let fitted = off(cx, move || {
         let set = devtools::channel(target.pid, Duration::from_secs(2))
             .is_some_and(|c| c.fit_window(current, display.inset(margin, margin)));
-        log::info!(
+        tracing::info!(
             "launch: window {} of the agents' instance was {}x{}, past the display; fitted through its pipe: {set}",
             target.window_id,
             size.0,

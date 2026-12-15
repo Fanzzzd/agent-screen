@@ -79,7 +79,7 @@ pub(crate) fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBu
             ],
         )
     {
-        log::warn!(
+        tracing::warn!(
             "clearing quarantine on {} failed: {e}",
             plan.staging.display()
         );
@@ -99,13 +99,13 @@ pub(crate) fn move_to(source: &Path, dir: &Path, replace: bool) -> Result<PathBu
             fail(format!("{}: {e}", plan.dest.display()))
         })?;
         if let Err(e) = fs_err::remove_dir_all(&plan.staging) {
-            log::warn!("the replaced copy stays at {}: {e}", plan.staging.display());
+            tracing::warn!("the replaced copy stays at {}: {e}", plan.staging.display());
         }
     } else if let Err(e) = fs_err::rename(&plan.staging, &plan.dest) {
         discard(&plan.staging);
         return Err(fail(format!("{}: {e}", plan.dest.display())));
     }
-    log::info!(
+    tracing::info!(
         "copied {} to {} (quarantine cleared: {quarantined}, replaced: {had})",
         source.display(),
         plan.dest.display()
@@ -117,7 +117,7 @@ fn discard(staging: &Path) {
     if let Err(e) = fs_err::remove_dir_all(staging)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("removing {} failed: {e}", staging.display());
+        tracing::warn!("removing {} failed: {e}", staging.display());
     }
 }
 

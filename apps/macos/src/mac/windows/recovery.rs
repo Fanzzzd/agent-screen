@@ -87,7 +87,7 @@ pub(crate) fn bring_out_if(
     }
     let minimized = ax::is_minimized(&window);
     let state = app_state(target, None);
-    log::info!(
+    tracing::info!(
         "bringing out window {} of pid {pid}: minimized {minimized}, app hidden {}, in front {}, other windows {:?}",
         target.window_id,
         state.hidden,
@@ -110,13 +110,13 @@ pub(crate) fn bring_out_if(
     {
         return Err(NOW_ON_SCREEN.into());
     }
-    log::info!("bring_out: window {} by {plan:?}", target.window_id);
+    tracing::info!("bring_out: window {} by {plan:?}", target.window_id);
     match plan {
         Plan::HideFirst => {
             let mut reached = None;
             let out = bring_out_steps_if(target, &window, bounds, &mut reached, still_valid);
             if let Err(error) = &out {
-                log::info!(
+                tracing::info!(
                     "bring_out: window {} failed after {reached:?}: {error}; undoing",
                     target.window_id
                 );
@@ -132,7 +132,7 @@ pub(crate) fn bring_out_if(
             let out =
                 while_hidden_steps_if(target, &window, bounds, minimized, &mut shown, still_valid);
             if let Err(error) = &out {
-                log::info!(
+                tracing::info!(
                     "bring_out: hidden app's window {} failed (shown {shown}): {error}; undoing",
                     target.window_id
                 );
@@ -144,7 +144,7 @@ pub(crate) fn bring_out_if(
         Plan::InPlace => {
             let out = in_place_steps_if(target, &window, bounds, still_valid);
             if let Err(error) = &out {
-                log::info!(
+                tracing::info!(
                     "bring_out: window {} failed in place: {error}; undoing",
                     target.window_id
                 );
@@ -236,7 +236,7 @@ fn in_place_steps_if(
     // Most apps take a frame for a minimized window, which it gets once
     // out of the Dock; one that doesn't is moved right after.
     if let Err(error) = ax::move_element_into_if(window, bounds, still_valid) {
-        log::debug!("recover minimized: frame before restore: {error:?}");
+        tracing::debug!("recover minimized: frame before restore: {error:?}");
     }
     if !still_valid() {
         return Err("the display ended".into());
@@ -260,7 +260,7 @@ fn in_place_steps_if(
     // it in: a raise orders it in, on the display, and activates nothing.
     if !wait_for_ms_if(400, on_screen, still_valid) && still_valid() {
         let raised = ax::perform(window, "AXRaise");
-        log::info!(
+        tracing::info!(
             "bring_out: window {} not on screen after leaving the Dock; raised: {raised}",
             target.window_id
         );
@@ -311,8 +311,9 @@ pub(crate) fn from_other_space_if(
     {
         return Err(NOW_ON_SCREEN.into());
     }
-    log::info!(
-        "recover: window {window} from Spaces {before:?} to Space {space} of display {display}"
+    let display_id = display;
+    tracing::info!(
+        "recover: window {window} from Spaces {before:?} to Space {space} of display {display_id}"
     );
     if !cg::move_window_to_space(window, space) {
         return Err("this macOS can't move another app's window between Spaces".into());
@@ -323,11 +324,11 @@ pub(crate) fn from_other_space_if(
             && let Some(frame) = frame_before
             && let Err(e) = ax::set_frame(target, frame)
         {
-            log::info!("recover: window {window}'s frame not restored: {e:?}");
+            tracing::info!("recover: window {window}'s frame not restored: {e:?}");
         }
         if let Some(back) = back {
             let ok = cg::move_window_to_space(window, back);
-            log::info!("recover: window {window} back to Space {back}: {ok}");
+            tracing::info!("recover: window {window} back to Space {back}: {ok}");
         }
         // The move onto the display claimed it before it could fail: off
         // the Agent Displays again, it is no longer theirs.
@@ -378,16 +379,16 @@ impl Recovered {
         if let Some(home) = self.docked
             && let Err(e) = put_back(target, home)
         {
-            log::warn!("window {}: {e}", target.window_id);
+            tracing::warn!("window {}: {e}", target.window_id);
         }
         if let Some(space) = self.space {
             if let Some(frame) = self.space_frame
                 && let Err(e) = ax::set_frame(target, frame)
             {
-                log::info!("window {}'s frame not restored: {e:?}", target.window_id);
+                tracing::info!("window {}'s frame not restored: {e:?}", target.window_id);
             }
             let ok = cg::move_window_to_space(target.window_id, space);
-            log::info!("window {} back to Space {space}: {ok}", target.window_id);
+            tracing::info!("window {} back to Space {space}: {ok}", target.window_id);
             // Off the Agent Displays again, it is no longer theirs; one still
             // on one keeps its claim.
             crate::mac::claims::release_once_off(target.window_id, false);

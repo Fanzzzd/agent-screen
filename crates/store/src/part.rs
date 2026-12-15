@@ -145,7 +145,7 @@ impl Part {
         match job(&mut opened.conn) {
             Ok(out) => Some(out),
             Err(error) => {
-                log::warn!("store: {} {key}: {error}", self.scope.as_str());
+                tracing::warn!("store: {} {key}: {error}", self.scope.as_str());
                 None
             }
         }
@@ -179,7 +179,7 @@ impl Part {
                 match open_reader(path) {
                     Ok(conn) => *reader = Some(conn),
                     Err(error) => {
-                        log::warn!("store: {} reader: {error:?}", self.scope.as_str());
+                        tracing::warn!("store: {} reader: {error:?}", self.scope.as_str());
                     }
                 }
             }
@@ -187,7 +187,7 @@ impl Part {
                 return match query(conn) {
                     Ok(text) => Found::from(text),
                     Err(error) => {
-                        log::warn!("store: {} {key}: {error}", self.scope.as_str());
+                        tracing::warn!("store: {} {key}: {error}", self.scope.as_str());
                         // Opened again next time: the file may have been
                         // set aside and made anew meanwhile.
                         *reader = None;
@@ -200,7 +200,7 @@ impl Part {
             Some(open) => open,
             // A write holds it; the first read waits for the first open.
             None if self.reads.get().is_some() => {
-                log::warn!("store: {} {key}: busy writing", self.scope.as_str());
+                tracing::warn!("store: {} {key}: busy writing", self.scope.as_str());
                 return Found::Unreadable;
             }
             None => self.lock(),
@@ -228,11 +228,11 @@ impl Part {
                 health: Health::Ok,
             },
             Err(Failure::Corrupt(why)) => {
-                log::warn!("store: {} is corrupt ({why})", path.display());
+                tracing::warn!("store: {} is corrupt ({why})", path.display());
                 recover(path, legacy)
             }
             Err(Failure::Other(error)) => {
-                log::warn!(
+                tracing::warn!(
                     "store: {}: {error}; in memory for this launch",
                     path.display()
                 );
@@ -340,7 +340,7 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
     let _lock = match file_lock(path, Lock::Exclusive) {
         Ok(lock) => lock,
         Err(error) => {
-            log::warn!(
+            tracing::warn!(
                 "store: cannot lock {} for recovery ({error}); in memory for this launch",
                 path.display()
             );
@@ -349,7 +349,7 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
     };
     match open_retrying(path, legacy, true) {
         Ok(conn) => {
-            log::info!("store: {} was made anew meanwhile", path.display());
+            tracing::info!("store: {} was made anew meanwhile", path.display());
             return Opened {
                 conn,
                 health: Health::Recovered,
@@ -357,14 +357,14 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
         }
         Err(Failure::Corrupt(_)) => {}
         Err(Failure::Other(error)) => {
-            log::warn!(
+            tracing::warn!(
                 "store: {}: {error}; in memory for this launch",
                 path.display()
             );
             return volatile(legacy, Health::Volatile, Import::NoGrants);
         }
     }
-    log::warn!("store: setting {} aside", path.display());
+    tracing::warn!("store: setting {} aside", path.display());
     let unix = now_ms() / 1000;
     if !quarantine(path, unix) {
         return volatile(legacy, Health::Volatile, Import::NoGrants);
@@ -380,7 +380,7 @@ fn recover(path: &Path, legacy: &[Legacy]) -> Opened {
             }
         }
         Err(error) => {
-            log::warn!(
+            tracing::warn!(
                 "store: {} again: {error:?}; in memory for this launch",
                 path.display()
             );
@@ -428,7 +428,7 @@ fn file_lock(path: &Path, lock: Lock) -> Result<std::fs::File, LockError> {
     if let Some(dir) = path.parent()
         && let Err(error) = make_private_dir(dir)
     {
-        log::warn!("store: make {} private: {error}", dir.display());
+        tracing::warn!("store: make {} private: {error}", dir.display());
     }
     let file = fs_err::OpenOptions::new()
         .read(true)
@@ -526,7 +526,7 @@ fn open_disk(
     conn.busy_timeout(OPEN_BUSY.min(left).max(Duration::from_millis(1)))?;
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("wal") {
-        log::warn!("store: {} journal mode is {mode}", path.display());
+        tracing::warn!("store: {} journal mode is {mode}", path.display());
     }
     conn.pragma_update(None, "synchronous", "FULL")?;
     let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -585,7 +585,7 @@ fn tighten(path: &Path) {
         return;
     }
     if let Err(error) = fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-        log::warn!("store: make {} private: {error}", path.display());
+        tracing::warn!("store: make {} private: {error}", path.display());
     }
 }
 
@@ -620,7 +620,7 @@ fn strip_prefix_icase<'a>(file: &'a str, prefix: &str) -> Option<&'a str> {
 fn volatile(legacy: &[Legacy], health: Health, import: Import) -> Opened {
     let mut conn = Connection::open_in_memory().expect("SQLite opens a database in memory");
     if let Err(error) = migrate(&mut conn, legacy, import) {
-        log::warn!("store: in memory: {error}");
+        tracing::warn!("store: in memory: {error}");
     }
     Opened { conn, health }
 }
@@ -695,7 +695,7 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
         .and_then(|()| fs_err::File::open(&marker)?.sync_all())
         .and_then(|()| fs_err::File::open(dir)?.sync_all());
     if let Err(error) = marked {
-        log::warn!("store: mark {} corrupt: {error}", path.display());
+        tracing::warn!("store: mark {} corrupt: {error}", path.display());
         return false;
     }
     let mut moved = true;
@@ -704,7 +704,7 @@ pub(super) fn quarantine(path: &Path, unix: i64) -> bool {
         if from.exists() {
             let to = dir.join(format!("{stem}.corrupt-{unix}"));
             if let Err(error) = fs_err::rename(&from, &to) {
-                log::warn!("store: set aside {}: {error}", from.display());
+                tracing::warn!("store: set aside {}: {error}", from.display());
                 remove_file_logged(&from);
                 if stem == &stems[2] {
                     moved = false;
@@ -743,6 +743,6 @@ fn remove_file_logged(path: &Path) {
     if let Err(error) = fs_err::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("store: remove {}: {error}", path.display());
+        tracing::warn!("store: remove {}: {error}", path.display());
     }
 }

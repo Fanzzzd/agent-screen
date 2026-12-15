@@ -316,7 +316,7 @@ pub(super) async fn use_phone(
             );
 
             if let (AccessDecision::Allow, Some(words)) = (&decision, &user_instruction) {
-                log::info!(
+                tracing::info!(
                     "phone {}: {} takes it on the user's words as the agent relayed them: {words:?}",
                     target.id,
                     owner.client
@@ -848,7 +848,7 @@ pub(super) async fn on_display(
                 .transpose()
                 .map_err(ControlError::invalid)?;
             if let Some(words) = &words {
-                log::info!(
+                tracing::info!(
                     "phone {}: help answered on the user's words as the agent relayed them: {words:?}",
                     info.id
                 );
@@ -1050,7 +1050,7 @@ fn request_control(
             cx.notify();
             changed
         });
-        log::info!(
+        tracing::info!(
             "phone {}: {} on the user's words as the agent relayed them: {words:?} (changed: {changed})",
             info.id,
             if to_user { "pause" } else { "handBack" }

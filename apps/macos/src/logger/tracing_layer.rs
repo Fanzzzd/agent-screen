@@ -3,10 +3,13 @@
 //! Spans (`mcp.tool`, `control.connection`, `control.request`, `control.dispatch`)
 //! carry correlation IDs across async boundaries without changing the non-blocking
 //! writer, debug file rotation, panic direct mode, or `displays.log` routing.
+//! Remaining `log::*` callers (such as GPUI and `phone/`) bridge into this layer
+//! through `tracing_log::LogTracer`.
 
 use std::fmt::Write as _;
 use tracing::field::{Field, Visit};
-use tracing::{Event, Id, Level, Subscriber};
+use tracing::{Event, Id, Level, Metadata, Subscriber};
+use tracing_log::NormalizeEvent as _;
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
@@ -51,15 +54,22 @@ impl TracingLayer {
     }
 }
 
-/// Install the structured tracing registry alongside `log::set_logger`.
+/// Install the structured tracing registry and bridge `log::*` records into it.
 pub(crate) fn install() {
     use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
 
-    tracing_subscriber::registry()
-        .with(TracingLayer::live())
-        .try_init()
-        .ok();
+    // Use `set_global_default` rather than `SubscriberInitExt::try_init`:
+    // feature unification enables `tracing-subscriber/tracing-log`, which would
+    // otherwise install a default `LogTracer` first and cause our explicit
+    // `LevelFilter::Debug` builder below to fail.
+    let subscriber = tracing_subscriber::registry().with(TracingLayer::live());
+    if tracing::subscriber::set_global_default(subscriber).is_ok()
+        && let Err(err) = tracing_log::LogTracer::builder()
+            .with_max_level(log::LevelFilter::Debug)
+            .init()
+    {
+        tracing::warn!("log bridge init failed: {err}");
+    }
 }
 
 struct SpanFields(String);
@@ -68,6 +78,13 @@ struct SpanFields(String);
 struct FieldVisitor {
     message: Option<String>,
     fields: String,
+}
+
+fn is_log_bridge_field(name: &str) -> bool {
+    matches!(
+        name,
+        "log.target" | "log.module_path" | "log.file" | "log.line"
+    )
 }
 
 impl FieldVisitor {
@@ -81,6 +98,9 @@ impl FieldVisitor {
 
 impl Visit for FieldVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
+        if is_log_bridge_field(field.name()) {
+            return;
+        }
         if field.name() == "message" {
             self.message = Some(value.to_string());
         } else {
@@ -89,6 +109,9 @@ impl Visit for FieldVisitor {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if is_log_bridge_field(field.name()) {
+            return;
+        }
         if field.name() == "message" {
             self.message = Some(format!("{value:?}"));
         } else {
@@ -107,14 +130,21 @@ fn to_log_level(level: Level) -> log::Level {
     }
 }
 
+fn is_own_target(target: &str) -> bool {
+    target.starts_with("AgentScreen")
+        || target.starts_with("agent_screen_mcp")
+        || target.starts_with("agent_screen_store")
+}
+
 fn allows_target(level: log::Level, target: &str, config: Config) -> bool {
-    // Never emit `rmcp` tracing events even under `AGENTSCREEN_LOG_ALL=1`:
-    // rmcp logs full JSON-RPC requests and responses at debug level, which can
-    // carry typed text, window titles, and base64 screenshots.
+    // Never emit `rmcp` tracing or bridged log events even under
+    // `AGENTSCREEN_LOG_ALL=1`: rmcp logs full JSON-RPC requests and responses
+    // at debug level, which can carry typed text, window titles, and base64
+    // screenshots.
     if target == "rmcp" || target.starts_with("rmcp::") {
         return false;
     }
-    if target.starts_with("AgentScreen") || target.starts_with("agent_screen_mcp") {
+    if is_own_target(target) {
         return super::Logger::allows(level, target, config.debug, config.diagnostics);
     }
     // Third-party libraries (such as GPUI) surface only warnings and errors
@@ -126,6 +156,22 @@ impl<S> Layer<S> for TracingLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        if metadata.is_span() {
+            return is_own_target(metadata.target());
+        }
+        // Bridged `log::*` events arrive at tracing-log's static callsite with
+        // `target == "log"`; their normalized target is checked in `on_event`.
+        if metadata.target() == "log" {
+            return true;
+        }
+        allows_target(
+            to_log_level(*metadata.level()),
+            metadata.target(),
+            (self.config)(),
+        )
+    }
+
     fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else {
             return;
@@ -156,7 +202,8 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let meta = event.metadata();
+        let normalized = event.normalized_metadata();
+        let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
         let level = to_log_level(*meta.level());
         let target = meta.target();
         if !allows_target(level, target, (self.config)()) {
@@ -165,8 +212,12 @@ where
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
 
+        // Machine-parsed targets (`displays.log` and `viewer_click` JSON) keep
+        // their raw line shape even when emitted inside an active span.
+        let raw_line =
+            target == crate::lifecycle::TARGET || target == crate::mac::click_diagnostics::TARGET;
         let mut scope = String::new();
-        if let Some(iter) = ctx.event_scope(event) {
+        if !raw_line && let Some(iter) = ctx.event_scope(event) {
             for span in iter.from_root() {
                 if !scope.is_empty() {
                     scope.push_str(" > ");
@@ -206,6 +257,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use log::Log as _;
     use parking_lot::Mutex;
     use std::sync::Arc;
     use tracing::Instrument as _;
@@ -242,6 +294,7 @@ mod tests {
             inner.record("display_id", 42_i64);
             let _inner_guard = inner.enter();
             tracing::debug!(target: "agent_screen_mcp::host", ok = true, "tool done");
+            tracing::warn!(target: "agent_screen_store::part", "store warn");
             // Third-party target is suppressed when `all == false`.
             tracing::warn!(target: "other_crate::net", "ignored third-party warn");
         });
@@ -249,11 +302,18 @@ mod tests {
         let captured = lines.lock().clone();
         assert_eq!(
             captured,
-            vec![(
-                log::Level::Debug,
-                "[control.connection{connection=7} > mcp.tool{tool=\"computer\" display_id=42}] tool done ok=true"
-                    .to_string()
-            )]
+            vec![
+                (
+                    log::Level::Debug,
+                    "[control.connection{connection=7} > mcp.tool{tool=\"computer\" display_id=42}] tool done ok=true"
+                        .to_string()
+                ),
+                (
+                    log::Level::Warn,
+                    "[control.connection{connection=7} > mcp.tool{tool=\"computer\" display_id=42}] store warn"
+                        .to_string()
+                ),
+            ]
         );
     }
 
@@ -276,6 +336,14 @@ mod tests {
             .build()
             .unwrap();
         let _guard = tracing::subscriber::set_default(subscriber);
+        assert!(!tracing::enabled!(
+            target: "AgentScreen::control",
+            Level::DEBUG
+        ));
+        assert!(tracing::enabled!(
+            target: "AgentScreen::control",
+            Level::WARN
+        ));
         rt.block_on(async {
             let span = tracing::info_span!(
                 target: "AgentScreen::control",
@@ -340,6 +408,117 @@ mod tests {
         assert_eq!(
             captured,
             vec![(log::Level::Error, "surface lost".to_string())]
+        );
+    }
+
+    #[test]
+    fn log_tracer_bridges_targets_cleanly_and_blocks_rmcp() {
+        let lines: Arc<Mutex<Vec<(String, log::Level, String)>>> = Arc::default();
+        let sink_lines = Arc::clone(&lines);
+        let subscriber = tracing_subscriber::registry().with(TracingLayer::with_sink(
+            Config {
+                debug: true,
+                diagnostics: false,
+                all: true,
+            },
+            move |target, level, body| {
+                sink_lines
+                    .lock()
+                    .push((target.to_string(), level, body.to_string()));
+            },
+        ));
+        let tracer = tracing_log::LogTracer::new();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                target: "AgentScreen::control",
+                "control.dispatch",
+                method = "useDisplay"
+            );
+            let _guard = span.enter();
+            let emit = |level: log::Level, target: &str, msg: &str| {
+                tracer.log(
+                    &log::Record::builder()
+                        .level(level)
+                        .target(target)
+                        .module_path(Some(target))
+                        .file(Some("src/example.rs"))
+                        .line(Some(42))
+                        .args(format_args!("{msg}"))
+                        .build(),
+                );
+            };
+            emit(log::Level::Warn, "AgentScreen::phone::ios_usb", "usb reset");
+            emit(log::Level::Error, "rmcp::service", "SECRET_PAYLOAD");
+            emit(log::Level::Debug, "gpui::platform", "gpui debug hidden");
+            emit(log::Level::Warn, "gpui::platform", "gpui warning shown");
+        });
+
+        let captured = lines.lock().clone();
+        assert_eq!(
+            captured,
+            vec![
+                (
+                    "AgentScreen::phone::ios_usb".to_string(),
+                    log::Level::Warn,
+                    "[control.dispatch{method=\"useDisplay\"}] usb reset".to_string(),
+                ),
+                (
+                    "gpui::platform".to_string(),
+                    log::Level::Warn,
+                    "[control.dispatch{method=\"useDisplay\"}] gpui warning shown".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn machine_parsed_targets_omit_span_prefixes() {
+        let lines: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let sink_lines = Arc::clone(&lines);
+        let subscriber = tracing_subscriber::registry().with(TracingLayer::with_sink(
+            Config {
+                debug: false,
+                diagnostics: true,
+                all: false,
+            },
+            move |target, _level, body| {
+                sink_lines
+                    .lock()
+                    .push((target.to_string(), body.to_string()));
+            },
+        ));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                target: "AgentScreen::control",
+                "control.dispatch",
+                method = "endDisplay"
+            );
+            let _guard = span.enter();
+            tracing::info!(
+                target: crate::lifecycle::TARGET,
+                "ended display=3 kind=virtual reason=agent"
+            );
+            tracing::info!(
+                target: crate::mac::click_diagnostics::TARGET,
+                "{{\"stage\":\"stamp\"}}"
+            );
+        });
+
+        let captured = lines.lock().clone();
+        assert_eq!(
+            captured,
+            vec![
+                (
+                    crate::lifecycle::TARGET.to_string(),
+                    "ended display=3 kind=virtual reason=agent".to_string(),
+                ),
+                (
+                    crate::mac::click_diagnostics::TARGET.to_string(),
+                    "{\"stage\":\"stamp\"}".to_string(),
+                ),
+            ]
         );
     }
 }

@@ -57,7 +57,7 @@ impl Shell {
         if self.notices.dismiss(id).is_none() {
             return;
         }
-        log::info!("display {id}: the user took the display over again from the Resumed card");
+        tracing::info!("display {id}: the user took the display over again from the Resumed card");
         self.open_for_help(id, cx);
         self.sync_card(cx);
     }
@@ -115,7 +115,7 @@ impl Shell {
             return;
         }
         let Some((screen, _)) = self.host_screen() else {
-            log::debug!("resumed card: no screen to show it on");
+            tracing::debug!("resumed card: no screen to show it on");
             self.resumed_card_shown = false;
             return;
         };

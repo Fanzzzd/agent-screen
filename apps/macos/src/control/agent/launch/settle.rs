@@ -92,7 +92,7 @@ pub(super) async fn settle_window(
         if let Some(watch_id) = pending.reopen_watch.as_ref().map(|w| w.id)
             && off(cx, move || reopen_watch_user_took(watch_id)).await
         {
-            log::info!(
+            tracing::info!(
                 "launch: the user used {} during its reopen; no further reopen step",
                 a.name
             );
@@ -118,7 +118,7 @@ pub(super) async fn settle_window(
                 }
                 None => None,
             };
-            log::debug!(
+            tracing::debug!(
                 "launch: {} file catch armed: {}",
                 a.name,
                 waiting.document_catch.is_some()
@@ -193,13 +193,13 @@ async fn undescribed_step(
         // A busy app lists the window only once it answers.
         super::watch::Undescribed::Busy => UndescribedStep::GaveUp(kept),
         super::watch::Undescribed::Unsure => {
-            log::info!(
+            tracing::info!(
                 "launch: {name} answered, but no window is surely the one it made; left where it is"
             );
             UndescribedStep::Passed
         }
         super::watch::Undescribed::Window { id: window, .. } if user_acted_in(pid, asked_at) => {
-            log::info!(
+            tracing::info!(
                 "launch: {name} window {window} came while the user acted in the app; left where it is"
             );
             UndescribedStep::Passed
@@ -260,7 +260,7 @@ async fn place_found(
         _ => None,
     };
     let placed = place_on_display(a, pending, fresh.target, cx).await?;
-    log::debug!(
+    tracing::debug!(
         "launch: {name} window at {found} ms, placed at {} ms",
         a.started.elapsed().as_millis()
     );
@@ -333,7 +333,7 @@ async fn place_found(
             cx,
         );
     }
-    log::debug!(
+    tracing::debug!(
         "launch: {name} answered at {} ms",
         a.started.elapsed().as_millis()
     );
@@ -360,7 +360,7 @@ async fn hold_keys_again(a: &LaunchAttempt<'_>, pending: &mut PendingWindow, cx:
             ended.detach();
         }
         pending.hold = start_key_hold(user, cx).await;
-        log::debug!(
+        tracing::debug!(
             "launch: keys held again for the late window: {}",
             pending.hold.is_some()
         );
@@ -433,7 +433,7 @@ async fn raise_agents_window(target: crate::model::WindowTarget, cx: &mut AsyncA
         Some((before, front))
     })
     .await;
-    log::debug!(
+    tracing::debug!(
         "launch: the agents' window {target:?}; in front of it before and after raising: {front:?}"
     );
 }
@@ -468,7 +468,7 @@ async fn next_reopen_step(
             (live, consented)
         });
         if !live || !consented {
-            log::info!(
+            tracing::info!(
                 "launch: {name}'s reopen stops before its next step (display live {live}, consented {consented})"
             );
             if !consented {
@@ -483,13 +483,13 @@ async fn next_reopen_step(
         let bundle_path = a.path.clone();
         let exited = off(cx, move || !app::is_bundle_pid_running(pid, &bundle_path)).await;
         if exited {
-            log::info!("launch: {name} exited before open -g; its reopen gives up");
+            tracing::info!("launch: {name} exited before open -g; its reopen gives up");
             step = ReopenStep::GiveUp;
         }
     }
     match step {
         ReopenStep::OpenInBackground => {
-            log::info!(
+            tracing::info!(
                 "launch: {name} showed no window for the reopen event; opening it with open -g"
             );
             // Its outcome doesn't matter: the next step follows on time.
@@ -498,13 +498,13 @@ async fn next_reopen_step(
         }
         ReopenStep::WindowMenu => {
             let pressed = off(cx, move || ax::press_reopen_item(pid, &app::names(pid))).await;
-            log::info!(
+            tracing::info!(
                 "launch: {name} showed no window for open -g; its Window menu item pressed: {pressed}"
             );
             false
         }
         ReopenStep::GiveUp => {
-            log::info!("launch: {name} showed no window for any reopen step");
+            tracing::info!("launch: {name} showed no window for any reopen step");
             let watch_id = pending.reopen_watch.as_ref().map(|w| w.id);
             let user_took = off(cx, move || watch_id.is_some_and(reopen_watch_user_took)).await;
             restore_reopen_front(pid, name, pending.reopen_cascade.as_ref(), user_took, cx).await;
@@ -568,7 +568,7 @@ async fn no_window(
         launched_at,
         ..
     } = attempt;
-    log::debug!(
+    tracing::debug!(
         "launch: {name} made no window of Agent Screen's (gave up early: {})",
         waiting.gave_up
     );

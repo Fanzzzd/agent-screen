@@ -191,7 +191,7 @@ pub(crate) fn start() {
             .name("cursor-guard".into())
             .spawn(worker_loop);
         if let Err(error) = spawned {
-            log::warn!("cursor guard: worker unavailable: {error}");
+            tracing::warn!("cursor guard: worker unavailable: {error}");
         }
     });
 }
@@ -203,7 +203,7 @@ pub(crate) fn start() {
 pub(crate) fn install_tap() {
     static INSTALLED: Once = Once::new();
     if std::env::var("AGENTSCREEN_NO_CURSOR_GUARD_TAP").as_deref() == Ok("1") {
-        log::info!("cursor guard: tap off (AGENTSCREEN_NO_CURSOR_GUARD_TAP)");
+        tracing::info!("cursor guard: tap off (AGENTSCREEN_NO_CURSOR_GUARD_TAP)");
         return;
     }
     INSTALLED.call_once(|| {
@@ -233,7 +233,7 @@ pub(crate) fn install_tap() {
                         std::ptr::null_mut(),
                     )
                 }) else {
-                    log::warn!("cursor guard: HID tap unavailable; using fallback poll only");
+                    tracing::warn!("cursor guard: HID tap unavailable; using fallback poll only");
                     return;
                 };
                 let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
@@ -246,7 +246,7 @@ pub(crate) fn install_tap() {
                 run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
                 CGEvent::tap_enable(&tap, true);
                 if TAP.set(GuardTap(tap)).is_err() {
-                    log::warn!("cursor guard: a tap was already installed");
+                    tracing::warn!("cursor guard: a tap was already installed");
                 }
                 ready.signal();
                 CFRunLoop::run();
@@ -254,11 +254,11 @@ pub(crate) fn install_tap() {
         match spawned {
             Ok(_) => {
                 if ready_rx.recv().is_err() {
-                    log::warn!("cursor guard: the tap thread ended before it reported");
+                    tracing::warn!("cursor guard: the tap thread ended before it reported");
                 }
             }
             Err(error) => {
-                log::warn!("cursor guard: HID tap unavailable: {error}");
+                tracing::warn!("cursor guard: HID tap unavailable: {error}");
             }
         }
     });
@@ -341,7 +341,7 @@ unsafe extern "C-unwind" fn cursor_event_seen(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        log::warn!("cursor guard: HID tap disabled ({kind:?}); enabling it again");
+        tracing::warn!("cursor guard: HID tap disabled ({kind:?}); enabling it again");
         if let Some(tap) = TAP.get() {
             CGEvent::tap_enable(&tap.0, true);
         }
@@ -524,7 +524,9 @@ fn check_and_pull_back(
                     }
                     CGWarpMouseCursorPosition(CGPoint::new(to.0, to.1));
                     CGAssociateMouseAndMouseCursorPosition(true);
-                    log::debug!("cursor pulled back from {live_at:?} to {to:?} (tap={from_tap})");
+                    tracing::debug!(
+                        "cursor pulled back from {live_at:?} to {to:?} (tap={from_tap})"
+                    );
                     Some(to)
                 }
             }

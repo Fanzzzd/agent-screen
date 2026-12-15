@@ -62,7 +62,7 @@ fn restore_saved_windows(
         .filter(|&w| front != target.pid || w != target.window_id)
         && !ax::make_main_if(make(main), ok)
     {
-        log::info!("ime: window {main} of pid {front} could not be made main again");
+        tracing::info!("ime: window {main} of pid {front} could not be made main again");
     }
     if !ok() {
         return;
@@ -76,7 +76,7 @@ fn restore_saved_windows(
                 || ax::set_attribute_if(&w, "AXMain", CFBoolean::new(true), ok).unwrap_or(false)
         });
         if !focused_again {
-            log::info!("ime: window {focused} of pid {front} could not be focused again");
+            tracing::info!("ime: window {focused} of pid {front} could not be focused again");
         }
     }
 }
@@ -134,7 +134,7 @@ pub(super) fn handback_confirmed_now(saved: SavedFront, target: WindowTarget) ->
         focused_window_now,
     );
     if !confirmed {
-        log::warn!(
+        tracing::warn!(
             "ime: hand-back couldn't confirm saved front {saved:?} (front_now={front_now:?}, focused_app_now={focused_app_now:?}, focused_window_now={focused_window_now:?}, target={target:?})"
         );
     }
@@ -341,7 +341,7 @@ pub(super) fn give_back(
         |confirmed| hand.finish_hold(confirmed),
     );
     if !confirmed && !hand.cancelled() {
-        log::warn!(
+        tracing::warn!(
             "ime: hand-back couldn't confirm saved front {saved:?} for target {target:?}; held key downs dropped if armed"
         );
     }
@@ -648,7 +648,7 @@ pub(crate) fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
         }
         if !fallback && asked.elapsed() > Duration::from_millis(200) {
             fallback = true;
-            log::debug!("front: pid {front} ignored AXFrontmost; activating it");
+            tracing::debug!("front: pid {front} ignored AXFrontmost; activating it");
             if stop() || !app::activate(front) {
                 // It quit, or macOS refused: waiting won't change that.
                 break;
@@ -657,6 +657,6 @@ pub(crate) fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
         thread::sleep(Duration::from_millis(20));
     }
     if app::frontmost_pid() != Some(front) && !stop() {
-        log::warn!("front: pid {front} didn't come back to the front");
+        tracing::warn!("front: pid {front} didn't come back to the front");
     }
 }

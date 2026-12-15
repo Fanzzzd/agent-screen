@@ -684,7 +684,7 @@ impl Borrow {
             });
         }
         let restored = self.give_back();
-        log::info!(
+        tracing::info!(
             "typed {} of {} keys through the input method into pid {} window {} ({typed:?}); front app back to {:?} (confirmed={restored})",
             typed.sent(keys.len()),
             keys.len(),

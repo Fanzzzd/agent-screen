@@ -98,7 +98,7 @@ impl Setup {
                     local(&this, cx, move |setup, cx| {
                         if let Err(error) = crate::app_notes::change(|notes| Ok(notes.delete(&id)))
                         {
-                            log::warn!("app notes: {error}");
+                            tracing::warn!("app notes: {error}");
                         }
                         setup.app_notes = crate::app_notes::all();
                         cx.notify();
@@ -137,7 +137,7 @@ impl Setup {
                         if let Err(error) =
                             crate::app_notes::change(|notes| Ok(notes.clear_learned()))
                         {
-                            log::warn!("app notes: {error}");
+                            tracing::warn!("app notes: {error}");
                         }
                         setup.app_notes = crate::app_notes::all();
                         cx.notify();
@@ -166,7 +166,7 @@ impl Setup {
                         if let Err(error) =
                             crate::app_notes::change(|notes| Ok(notes.restore_built_in()))
                         {
-                            log::warn!("app notes: {error}");
+                            tracing::warn!("app notes: {error}");
                         }
                         setup.app_notes = crate::app_notes::all();
                         cx.notify();

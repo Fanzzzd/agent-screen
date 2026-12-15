@@ -10,7 +10,7 @@ pub(crate) fn load() -> Reports {
 
 pub(crate) fn save(reports: &Reports) {
     if !crate::state::store().put(reports) {
-        log::warn!("bug reports: couldn't save them");
+        tracing::warn!("bug reports: couldn't save them");
     }
 }
 
@@ -70,12 +70,12 @@ pub(crate) fn open(url: &str) {
             .open(&file)
             .and_then(|mut f| writeln!(f, "{url}"));
         if let Err(error) = written {
-            log::warn!("bug reports: test opener: {error}");
+            tracing::warn!("bug reports: test opener: {error}");
         }
         return;
     }
     if let Err(error) = std::process::Command::new("/usr/bin/open").arg(url).spawn() {
-        log::warn!("bug reports: open: {error}");
+        tracing::warn!("bug reports: open: {error}");
     }
 }
 

@@ -111,7 +111,7 @@ impl Drive<'_> {
             let (connection, id, request) = (self.connection, self.id, self.request);
             cx.spawn(async move |cx: &mut AsyncApp| {
                 if let Err(e) = drive(&core, connection, id, request, None, cx).await {
-                    log::debug!(
+                    tracing::debug!(
                         "front queue: background request {request} ended: {}",
                         e.message
                     );

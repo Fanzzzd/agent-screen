@@ -310,7 +310,7 @@ pub(crate) fn return_reopened_if(
         }
         let main = cg::display_bounds(cg::main_display());
         if let Err(error) = ax::move_into_if(target, main, &still_ours) {
-            log::debug!("return reopened: move to main display: {error:?}");
+            tracing::debug!("return reopened: move to main display: {error:?}");
         }
         !physically_on_display(from_display, target)
             && confirmed_on_user_display(target)
@@ -509,7 +509,7 @@ pub(crate) fn place_handed_over_if(
         if let Err(error) = &placed
             && recovered != Recovered::default()
         {
-            log::info!(
+            tracing::info!(
                 "window {} not placed ({error}); back where it was",
                 target.window_id
             );

@@ -299,7 +299,7 @@ impl Capture {
             let on_broken = on_broken.clone();
             screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_stop(move |error| {
                 let error = error.unwrap_or_default();
-                log::warn!("display {display_id}: macOS stopped its stream: {error}");
+                tracing::warn!("display {display_id}: macOS stopped its stream: {error}");
                 crate::lifecycle::note("stream-stopped", display_id, &error);
                 stopped.store(true, Ordering::Relaxed);
                 on_broken(serial);
@@ -358,7 +358,7 @@ impl Capture {
                                 screen.size.height,
                                 super::cg::unit_twin(display_id),
                             );
-                            log::warn!(
+                            tracing::warn!(
                                 "display {display_id}: the stream {at}; its frames are dropped"
                             );
                             crate::lifecycle::note("misroute", display_id, &at);
@@ -368,7 +368,7 @@ impl Capture {
                     }
                 };
                 if flag.swap(false, Ordering::Relaxed) {
-                    log::info!("display {display_id}: the stream shows it again");
+                    tracing::info!("display {display_id}: the stream shows it again");
                 }
                 let raw = sample.image_buffer_ptr_borrowed();
                 if raw.is_null() {
@@ -431,7 +431,7 @@ impl Capture {
         if let Ok(filter) = super::screenshot::filter(display_id, false, false)
             && let Err(error) = self.stream.update_content_filter(&filter)
         {
-            log::debug!("capture filter of display {display_id} stays: {error}");
+            tracing::debug!("capture filter of display {display_id} stays: {error}");
         }
     }
 }
@@ -449,7 +449,7 @@ fn configuration(pixels: (u32, u32), fps: i32) -> SCStreamConfiguration {
     if let Err(error) = configuration.set_capture_resolution_type(
         screencapturekit::stream::configuration::SCCaptureResolutionType::Best,
     ) {
-        log::debug!("capture resolution stays automatic: {error:?}");
+        tracing::debug!("capture resolution stays automatic: {error:?}");
     }
     configuration
 }
@@ -457,7 +457,7 @@ fn configuration(pixels: (u32, u32), fps: i32) -> SCStreamConfiguration {
 impl Drop for Capture {
     fn drop(&mut self) {
         if let Err(error) = self.stream.stop_capture() {
-            log::debug!("capture: stopping the stream failed: {error:?}");
+            tracing::debug!("capture: stopping the stream failed: {error:?}");
         }
     }
 }

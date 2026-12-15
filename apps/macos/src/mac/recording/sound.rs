@@ -52,7 +52,7 @@ fn heard_apps(
         .collect();
     let area = crate::mac::cg::display_bounds(id);
     let (heard, left_out) = agent_screen_model::model::heard_apps(&windows, &area);
-    log::debug!("display {id} at {area:?}: hears pids {heard:?}, leaves out {left_out:?}");
+    tracing::debug!("display {id} at {area:?}: hears pids {heard:?}, leaves out {left_out:?}");
     let apps = content.applications();
     let name = |pid: &i32| {
         apps.iter()
@@ -176,14 +176,16 @@ pub(super) fn start_sound(id: DisplayId, file: &Path) -> Result<Sound, String> {
                     .and_then(|f| stream.update_content_filter(&f).map_err(|e| e.to_string()))
                 {
                     Ok(()) => {
-                        log::info!(
+                        tracing::info!(
                             "recording of display {id} hears {names:?}, leaves out {left:?}"
                         );
                         pids = now;
                         heard.lock().extend(names);
                         left_out.lock().extend(left);
                     }
-                    Err(error) => log::warn!("recording of display {id}: sound filter: {error}"),
+                    Err(error) => {
+                        tracing::warn!("recording of display {id}: sound filter: {error}");
+                    }
                 }
             }
         });
@@ -209,10 +211,10 @@ pub(super) fn stop_sound_stream(sound: Sound) -> StoppedSound {
         .running
         .store(false, std::sync::atomic::Ordering::Relaxed);
     if let Err(error) = sound.stream.remove_recording_output(&sound.output) {
-        log::debug!("recording sound: detaching the output failed: {error:?}");
+        tracing::debug!("recording sound: detaching the output failed: {error:?}");
     }
     if let Err(error) = sound.stream.stop_capture() {
-        log::debug!("recording sound: stopping the stream failed: {error:?}");
+        tracing::debug!("recording sound: stopping the stream failed: {error:?}");
     }
     let Sound {
         stream,
@@ -283,7 +285,7 @@ pub(super) fn finish_sound(
                     if let Err(error) =
                         fs_err::set_permissions(&joined, std::fs::Permissions::from_mode(mode))
                     {
-                        log::warn!("recording sound: setting permissions failed: {error}");
+                        tracing::warn!("recording sound: setting permissions failed: {error}");
                     }
                     match fs_err::rename(&joined, video) {
                         Ok(()) => None,
@@ -310,7 +312,7 @@ pub(super) fn finish_sound(
         super::discard(&file);
     }
     if let Some(problem) = &problem {
-        log::info!("recording sound: {problem}");
+        tracing::info!("recording sound: {problem}");
     }
     (heard, left_out, problem)
 }

@@ -33,7 +33,8 @@ const TICK: Duration = Duration::from_millis(20);
 pub(crate) fn press(core: Entity<Core>, display: DisplayId, window: u32, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         let end = hold(&core, display, None, window, Initiator::User, cx).await;
-        log::info!("front hold for display {display}: {end:?}");
+        let display_id = display;
+        tracing::info!("front hold for display {display_id}: {end:?}");
     })
     .detach();
 }
@@ -52,8 +53,9 @@ pub(crate) fn by_mode(
     let Some(window) = crate::mac::native::front_anchor() else {
         return;
     };
-    log::info!(
-        "autonomy: {} starts the front hold for display {display} (pid {expected_app})",
+    let display_id = display;
+    tracing::info!(
+        "autonomy: {} starts the front hold for display {display_id} (pid {expected_app})",
         mode.as_str()
     );
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -75,7 +77,7 @@ pub(crate) fn by_mode(
                 _ => {}
             }
         }
-        log::info!("front hold for display {display} by mode: {end:?}");
+        tracing::info!("front hold for display {display_id} by mode: {end:?}");
     })
     .detach();
 }
@@ -147,13 +149,13 @@ fn keys_for(
     own: i32,
 ) -> Result<Option<key_hold::Hold>, KeyHoldBusy> {
     let Some(user) = user else {
-        log::info!(
+        tracing::info!(
             "front hold: pid {app} has no window of the user's focused; the actions run and Agent Screen keeps the front"
         );
         return Ok(None);
     };
     let Some(keys) = key_hold::start_with(user, Some(own)) else {
-        log::info!("front hold: another key hold goes on; nothing runs");
+        tracing::info!("front hold: another key hold goes on; nothing runs");
         return Err(KeyHoldBusy);
     };
     Ok(Some(keys))
@@ -182,13 +184,13 @@ async fn back_target(
     })
     .await;
     if let Some(front) = blocked_front {
-        log::info!(
+        tracing::info!(
             "front hold: pid {app} became protected or front changed to {front}; mode hold aborted"
         );
         return None;
     }
     if back.is_none() {
-        log::info!("front hold: pid {app} has no window of the user's focused; nothing runs");
+        tracing::info!("front hold: pid {app} has no window of the user's focused; nothing runs");
     }
     back
 }
@@ -206,15 +208,16 @@ pub(crate) async fn hold(
     let own = crate::num::own_pid();
     let app = core.read_with(cx, |c, _| c.input_queue.waits_on(display))?;
     if expected_app.is_some_and(|want| want != app) {
-        log::info!(
-            "front hold: display {display} now waits on pid {app}, not approved pid {expected_app:?}; nothing runs"
+        let display_id = display;
+        tracing::info!(
+            "front hold: display {display_id} now waits on pid {app}, not approved pid {expected_app:?}; nothing runs"
         );
         return None;
     }
     let by_mode = matches!(initiator, Initiator::Mode(_));
     let start = front_hold::start(crate::mac::input::front(), own, app);
     if start == Start::NotNeeded {
-        log::info!("front hold: pid {app} isn't in front; its actions run by themselves");
+        tracing::info!("front hold: pid {app} isn't in front; its actions run by themselves");
         return None;
     }
     let back = back_target(app, own, start, initiator, cx).await?;
@@ -237,13 +240,13 @@ pub(crate) async fn hold(
     let _clear = Clear(core.clone(), cx.clone());
     // The glow first: the front isn't taken without it.
     if !super::agent::sync_glow(cx) {
-        log::warn!("front hold: the red glow didn't show; nothing runs");
+        tracing::warn!("front hold: the red glow didn't show; nothing runs");
         core.update(cx, |c, _| c.input_queue.end_hold());
         drop(keys);
         return None;
     }
     if by_mode && let Some(front) = mode_front_blocked(start, app, own) {
-        log::info!(
+        tracing::info!(
             "front hold: pid {app} became protected or front changed to {front} before taking front; mode hold aborted"
         );
         core.update(cx, |c, _| c.input_queue.end_hold());
@@ -254,7 +257,7 @@ pub(crate) async fn hold(
     let phase = Phase::Taking;
     if start == Start::Take {
         let taken = crate::mac::input::take_front(window);
-        log::info!("front hold: Agent Screen asks for the front from pid {app}: {taken}");
+        tracing::info!("front hold: Agent Screen asks for the front from pid {app}: {taken}");
     }
     let end = run_hold(
         core,
@@ -280,7 +283,7 @@ pub(crate) async fn hold(
         }
         _ => None,
     };
-    log::info!(
+    tracing::info!(
         "front hold: {end:?} after {held_ms} ms; pid {app} back in front with the user's window key: {given:?}"
     );
     // The keys typed meanwhile go to the user's window now, and a press
@@ -379,7 +382,7 @@ fn give_back(app: i32, user: WindowTarget) -> bool {
         // Some apps, Electron ones and Dia, stay behind: activate them.
         if !front && !activated && asked.elapsed() >= Duration::from_millis(200) {
             activated = true;
-            log::warn!(
+            tracing::warn!(
                 "front hold: pid {app} didn't take the front back (asked: {sent}); activating it"
             );
             crate::mac::app::activate(app);

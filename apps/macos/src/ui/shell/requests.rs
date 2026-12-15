@@ -107,7 +107,8 @@ impl Shell {
         if helping && request.is_some() && request != open {
             // Posted for a request the agent replaced since: the new one's
             // notification and card stand, and this answer goes nowhere.
-            log::info!("display {display}: notification answer for a replaced Help Request");
+            let display_id = display;
+            tracing::info!("display {display_id}: notification answer for a replaced Help Request");
             return;
         }
         let (answered, draft) = match action {
@@ -133,8 +134,9 @@ impl Shell {
         let Err(why) = answered else {
             return;
         };
-        log::info!(
-            "display {display}: notification answer not taken: {}",
+        let display_id = display;
+        tracing::info!(
+            "display {display_id}: notification answer not taken: {}",
             why.message()
         );
         // Too long to send: the card opens the field with what they typed,
@@ -205,7 +207,7 @@ impl Shell {
             if let Some(access) = core.displays.access_mut(id)
                 && access.revoke(None).unwrap_or(false)
             {
-                log::info!("display {id}: the user revoked window access");
+                tracing::info!("display {id}: the user revoked window access");
                 crate::mac::recording::note(
                     id,
                     serde_json::json!({ "action": "windowAccess", "revoke": "user" }),

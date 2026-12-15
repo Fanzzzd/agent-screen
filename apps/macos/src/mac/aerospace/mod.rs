@@ -43,7 +43,7 @@ impl AeroSpace {
         if !still_valid() {
             return Err("the display ended".into());
         }
-        log::debug!("aerospace: window {window} to workspace {workspace} on monitor {monitor}");
+        tracing::debug!("aerospace: window {window} to workspace {workspace} on monitor {monitor}");
         self.move_window(window, &workspace)
     }
 
@@ -166,7 +166,7 @@ impl AeroSpace {
     }
 
     pub(crate) fn move_workspace(&self, workspace: &str, monitor: &str) -> Result<(), String> {
-        log::debug!("aerospace: workspace {workspace} to monitor {monitor}");
+        tracing::debug!("aerospace: workspace {workspace} to monitor {monitor}");
         self.run(&[
             "move-workspace-to-monitor",
             "--workspace",
@@ -247,9 +247,9 @@ impl AeroSpace {
         };
         let Ok(now) = self.layout() else { return };
         for workspace in to_show(&before, &now) {
-            log::info!("aerospace: showing workspace {workspace} where it was");
+            tracing::info!("aerospace: showing workspace {workspace} where it was");
             if let Err(e) = self.focus_workspace(&workspace) {
-                log::warn!("aerospace: showing workspace {workspace} failed: {e}");
+                tracing::warn!("aerospace: showing workspace {workspace} failed: {e}");
             }
         }
         if let Some(focused) = before.focused
@@ -257,13 +257,13 @@ impl AeroSpace {
             && !is_agent_display(before.monitor_of.get(&focused).map_or("", |m| m))
             && let Err(e) = self.focus_workspace(&focused)
         {
-            log::warn!("aerospace: refocusing workspace {focused} failed: {e}");
+            tracing::warn!("aerospace: refocusing workspace {focused} failed: {e}");
         }
     }
 
     fn run(&self, args: &[&str]) -> Result<String, String> {
         // Each command makes AeroSpace refresh every window first.
-        log::debug!("aerospace {}", args.join(" "));
+        tracing::debug!("aerospace {}", args.join(" "));
         let mut child = Command::new(self.executable)
             .args(args)
             .stdout(Stdio::piped())
@@ -275,7 +275,7 @@ impl AeroSpace {
             std::thread::spawn(move || {
                 let mut output = String::new();
                 if let Err(e) = stdout.read_to_string(&mut output) {
-                    log::debug!("aerospace: reading output failed: {e}");
+                    tracing::debug!("aerospace: reading output failed: {e}");
                 }
                 output
             })
@@ -743,7 +743,7 @@ pub(crate) fn ignore_agent_displays() -> Result<Ignored, NotIgnored> {
             None => fs_err::remove_file(&path),
         };
         if let Err(e) = aerospace.run(&["reload-config", "--no-gui"]) {
-            log::warn!("aerospace: reloading the restored config failed: {e}");
+            tracing::warn!("aerospace: reloading the restored config failed: {e}");
         }
         return Err(NotIgnored {
             reason: refused,

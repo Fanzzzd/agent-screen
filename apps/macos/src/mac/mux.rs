@@ -153,7 +153,7 @@ fn remove_output(out: &Path) {
     if let Err(error) = fs_err::remove_file(out)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("mux: removing {} failed: {error}", out.display());
+        tracing::warn!("mux: removing {} failed: {error}", out.display());
     }
 }
 

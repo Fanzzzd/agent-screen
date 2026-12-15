@@ -251,7 +251,7 @@ impl Grab {
             Rect::new(x, y, frame.width, frame.height),
             || true,
         ) {
-            log::debug!("restore to dragged frame: {error:?}");
+            tracing::debug!("restore to dragged frame: {error:?}");
         }
         !self.left_display()
     }
@@ -426,7 +426,7 @@ fn away_why(
     let listed = minimized.is_some();
     let minimized = minimized.unwrap_or(false);
     let why = PutAway::of(listed, minimized, hidden, spaces);
-    log::debug!(
+    tracing::debug!(
         "window {window_id} off screen: {why:?} (listed {listed}, minimized {minimized}, app hidden {hidden}, on {held} Spaces, {unshown} unshown)"
     );
     why

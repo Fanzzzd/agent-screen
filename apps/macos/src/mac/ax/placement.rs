@@ -281,7 +281,7 @@ pub(crate) fn set_frame_asked_if(
     if answers.iter().all(|a| *a == AXError::Success) {
         Ok(())
     } else {
-        log::info!(
+        tracing::info!(
             "window {}: setting its frame, the app answered AXPosition {}, AXSize {}, AXPosition {}",
             target.window_id,
             answers[0].0,

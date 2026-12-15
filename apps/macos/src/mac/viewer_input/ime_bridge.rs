@@ -91,7 +91,7 @@ fn drop_marked() {
     COMPOSED_KEYS.with(|k| k.borrow_mut().clear());
     let had = MARKED.with(|m| m.borrow_mut().take()).is_some();
     if had {
-        log::debug!("viewer: composition dropped");
+        tracing::debug!("viewer: composition dropped");
         discard_in_input_context();
     }
 }
@@ -161,7 +161,7 @@ fn wait_ended(wait: u64) {
     match ended {
         Err(_) => native::main_async(move || wait_ended(wait)),
         Ok(true) => {
-            log::debug!(
+            tracing::debug!(
                 "viewer: no focus lookup answered in {} ms; held keys go as keys",
                 viewer_keys::HOLD_MS
             );
@@ -310,10 +310,10 @@ pub(super) fn take_for_commit() -> Option<String> {
     COMPOSED_KEYS.with(|k| k.borrow_mut().clear());
     discard_in_input_context();
     if started != GENERATION.with(Cell::get) {
-        log::warn!("viewer: a composition from an earlier Takeover dropped");
+        tracing::warn!("viewer: a composition from an earlier Takeover dropped");
         return None;
     }
-    log::debug!("viewer: composition committed by the Viewer");
+    tracing::debug!("viewer: composition committed by the Viewer");
     Some(text)
 }
 
@@ -396,7 +396,7 @@ pub(crate) fn secure_found() {
     }
     let keys = COMPOSED_KEYS.with(|k| std::mem::take(&mut *k.borrow_mut()));
     SECURE_FOUND.with(|c| c.set(c.get() + 1));
-    log::warn!(
+    tracing::warn!(
         "viewer: a password field has the keyboard; composition dropped, its {} key(s) sent as keys",
         keys.len()
     );
@@ -430,7 +430,7 @@ pub(crate) fn commit(text: &str) {
     let started = MARKED.with(|m| m.borrow_mut().take()).map(|(_, g)| g);
     COMPOSED_KEYS.with(|k| k.borrow_mut().clear());
     if started != Some(GENERATION.with(Cell::get)) {
-        log::warn!("viewer: input method text dropped, it belongs to no current composition");
+        tracing::warn!("viewer: input method text dropped, it belongs to no current composition");
         return;
     }
     send_text(text);
@@ -469,7 +469,7 @@ fn send_text(text: &str) {
                 });
             }
         }
-        Ok(None) => log::debug!("viewer: composed text dropped, no display to send it to"),
+        Ok(None) => tracing::debug!("viewer: composed text dropped, no display to send it to"),
         // Inside the event handler, which holds the state: after it.
         Err(()) => {
             let text = text.to_string();
@@ -622,7 +622,7 @@ fn run_script(window: &NSWindow, script: Script, characters: &str) {
         Script::Nothing => Ok(()),
     };
     if let Err(e) = result {
-        log::warn!("viewer: test input method failed: {e}");
+        tracing::warn!("viewer: test input method failed: {e}");
     }
 }
 

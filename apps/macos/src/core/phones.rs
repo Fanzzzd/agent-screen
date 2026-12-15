@@ -16,7 +16,7 @@ pub(super) fn save_dismissed_phones(phones: &Phones) {
     use agent_screen_store::records::DismissedPhones;
     let record = DismissedPhones(phones.dismissed_to_json());
     if !crate::state::store().put(&record) {
-        log::warn!("phones: couldn't save the dismissed phones");
+        tracing::warn!("phones: couldn't save the dismissed phones");
     }
 }
 

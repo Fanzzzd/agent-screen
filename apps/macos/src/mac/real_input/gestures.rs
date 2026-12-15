@@ -142,7 +142,7 @@ fn abort_release(
         CGEvent::post_to_pid(target_pid, Some(&release.event));
     }
     release.pressed = false;
-    log::warn!(
+    tracing::warn!(
         "input queue: drag abort found no unprotected release point on any display; avoiding global mouse-up over protected destination"
     );
 }
@@ -276,7 +276,7 @@ pub(crate) fn drag(
     thread::sleep(AFTER_RELEASE);
     let (count, spent) = checks.get();
     let ms = |d: Duration| d.as_millis();
-    log::info!(
+    tracing::info!(
         "input queue: drag of {:.0} pt took {} ms: window forward {} ms, press at {} ms, {} moves until {} ms, release at {} ms after {over_ms} ms over the drop window; {count} checks took {} ms; {}",
         (to.0 - from.0).hypot(to.1 - from.1),
         ms(began.elapsed()),
@@ -323,7 +323,7 @@ fn abort_click(
         CGEvent::post_to_pid(pid, Some(&held.event));
     }
     held.pressed = false;
-    log::warn!(
+    tracing::warn!(
         "input queue: click abort found no safe release point on any display; avoiding a global mouse-up"
     );
 }
@@ -508,7 +508,7 @@ pub(super) fn click(
                 CGEvent::post_to_pid(abort.pid, Some(&release.event));
             }
             release.pressed = false;
-            log::warn!(
+            tracing::warn!(
                 "input queue: menu click abort found no safe release point on any display; avoiding a global mouse-up"
             );
         }

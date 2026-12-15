@@ -69,7 +69,7 @@ fn signing_team() -> Option<&'static str> {
 fn make_sealer() -> Box<dyn Sealer> {
     let instance = agent_screen_mcp::endpoint::instance();
     let kind = sealer_kind();
-    log::info!("state: seal key in the {}", kind.as_str());
+    tracing::info!("state: seal key in the {}", kind.as_str());
     match signing_team() {
         None => Box::new(FileSealer::open(
             &agent_screen_mcp::endpoint::state_dir(),

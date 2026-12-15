@@ -155,7 +155,7 @@ pub(in crate::control::agent) async fn spawn_piped_browser(
                                 app::finish_launch(pid);
                                 c.new_window(&url, frame)
                             });
-                        log::info!(
+                        tracing::info!(
                             "launch: the agents' instance {pid}'s first window through its pipe: {made:?}"
                         );
                     })
@@ -167,7 +167,7 @@ pub(in crate::control::agent) async fn spawn_piped_browser(
             Some((pid, through_pipe, outcome))
         }
         Err(e) => {
-            log::warn!("launch: couldn't start {name} with a pipe ({e}); opening it");
+            tracing::warn!("launch: couldn't start {name} with a pipe ({e}); opening it");
             None
         }
     }
@@ -415,7 +415,7 @@ pub(in crate::control::agent) async fn open_url_in_new_window(
                 .background_executor()
                 .spawn(async move { ax::open_in_address_field(new_window, &url) })
                 .await;
-            log::debug!("launch: URL through the address field: {in_field}");
+            tracing::debug!("launch: URL through the address field: {in_field}");
             Some(
                 in_field
                     || match open_in_background(
@@ -469,7 +469,7 @@ pub(in crate::control::agent) fn spawn_url_handback(
             && ax::focused_window_id(user.pid) == Some(window.window_id)
         {
             let given = ax::make_main(user);
-            log::debug!("launch: key focus back to the user's window: {given}");
+            tracing::debug!("launch: key focus back to the user's window: {given}");
         }
         shown
     })

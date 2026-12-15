@@ -113,13 +113,13 @@ fn log_late_window(
     scan: &new_window::LateScan,
     (read, acted): (Instant, Instant),
 ) {
-    if !log::log_enabled!(log::Level::Debug) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
     let mut new: Vec<u32> = shown.difference(before).copied().collect();
     new.sort_unstable();
     let in_time: Vec<u32> = new.iter().copied().filter(|w| scan.may_adopt(*w)).collect();
-    log::debug!(
+    tracing::debug!(
         "late window: display {id} looked {} ms after its action: new on screen {new:?}, seen within {} ms {in_time:?}",
         read.duration_since(acted).as_millis(),
         new_window::ACTION_WINDOW.as_millis()
@@ -245,7 +245,7 @@ pub(in crate::control::agent) async fn adopt_opened(
         // place, as an older document of the user's. The action is checked
         // again before the claim and each move.
         if let Err(e) = settle_exact(core, target, id, acted, cx).await {
-            log::info!(
+            tracing::info!(
                 "could not bring an opened window to display {id}: {}",
                 e.message
             );

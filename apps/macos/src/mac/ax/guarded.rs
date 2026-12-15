@@ -70,7 +70,7 @@ pub(super) fn guarded(element: &AXUIElement, attempt: impl FnOnce() -> Option<AX
         return Outcome::NotTaken(AXError::InvalidUIElement);
     };
     if !crate::mac::app_turn::take(pid, agent_screen_model::app_turn::What::Pointer) {
-        log::debug!("App Turn of {pid} not taken: guarded write skipped");
+        tracing::debug!("App Turn of {pid} not taken: guarded write skipped");
         return Outcome::Busy;
     }
     attempt().map_or(Outcome::Aborted, Outcome::from_answer)

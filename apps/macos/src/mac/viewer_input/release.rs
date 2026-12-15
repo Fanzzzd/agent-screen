@@ -41,7 +41,7 @@ pub(super) fn release_after_takeover(display: u32) {
         return;
     };
     if plan.sent_keys {
-        log::debug!("viewer: keys released as the Takeover ended");
+        tracing::debug!("viewer: keys released as the Takeover ended");
     }
     execute_release_plan(plan, "takeover ended");
 }
@@ -63,7 +63,7 @@ pub(super) fn clear_held() {
         let keys = dropped_keys_from(&dropped);
         let mut plan = ReleasePlan::default();
         plan_forget_downs(&mut s, &keys, &mut plan);
-        log::debug!("viewer: {count} held key event(s) dropped");
+        tracing::debug!("viewer: {count} held key event(s) dropped");
         Some(plan)
     });
     if let Some(plan) = plan {
@@ -290,7 +290,7 @@ pub(super) fn execute_release_plan(plan: ReleasePlan<Forwarder>, reason: &str) {
         native::send(Native::ViewerInput { display, held });
     }
     if let Some(up) = plan.mouse_up {
-        log::debug!(
+        tracing::debug!(
             "viewer: released held mouse press on display {} ({reason})",
             up.display
         );
@@ -363,7 +363,7 @@ pub(super) fn apply_show_plan<F: Clone>(
         if let Some(old_id) = old_display
             && (plan.sent_keys || plan.had_dropped)
         {
-            log::debug!("viewer: keys released on display {old_id} (display changed)");
+            tracing::debug!("viewer: keys released on display {old_id} (display changed)");
         }
         plan
     } else {
@@ -400,10 +400,12 @@ pub(super) fn apply_layout_plan<F: Clone>(
     s.frame_pixels = frame_pixels;
     let plan = if newly_blocked {
         let plan = plan_release_all(s, true, dropped);
-        if let Some((display, _)) = &s.display
+        if let Some((display_id, _)) = &s.display
             && (plan.sent_keys || plan.had_dropped)
         {
-            log::debug!("viewer: keys released on display {display} (modal sheet blocked viewer)");
+            tracing::debug!(
+                "viewer: keys released on display {display_id} (modal sheet blocked viewer)"
+            );
         }
         plan
     } else {
@@ -458,7 +460,7 @@ fn release_lost_press_inner(
     let had_mouse = plan.had_mouse;
     execute_release_plan(plan, "private tap missed release");
     if had_mouse {
-        log::info!("viewer: released the press the private tap missed");
+        tracing::info!("viewer: released the press the private tap missed");
     } else {
         // Clears Give-menu dismissal press tracking only when `only_button`
         // matches the held menu button (or unconditionally when `None`), even

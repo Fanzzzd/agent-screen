@@ -157,7 +157,7 @@ pub(crate) fn start(
     shell.update(cx, |shell, cx| {
         let status = shell.permissions;
         shell.record_permissions_seen(status);
-        log::info!(
+        tracing::info!(
             "permissions at launch: screen={} (preflight={:?}), ax={} (preflight={:?})",
             status.screen,
             permissions::tcc_preflight_raw(Permission::ScreenRecording),
@@ -389,7 +389,7 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             crate::autonomy::drain_saves();
             // Display identities and serials queued to save.
             if !crate::state::store().settle(Duration::from_secs(1)) {
-                log::warn!("state: queued saves still waiting at quit");
+                tracing::warn!("state: queued saves still waiting at quit");
             }
             let plans: Vec<Item> = core
                 .read(cx)

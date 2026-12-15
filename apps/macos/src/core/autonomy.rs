@@ -148,7 +148,7 @@ impl Core {
         let (signal, effects) =
             self.displays
                 .agent_resume(id, signal, std::time::Instant::now())?;
-        log::info!(
+        tracing::info!(
             "display {id}: the agent ended the Takeover after a Done Signal ({}): {reason:?}",
             signal.tag()
         );

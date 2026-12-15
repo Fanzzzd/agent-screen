@@ -65,11 +65,11 @@ impl Shell {
         }
         self.confirm = None;
         if self.previews.update {
-            log::info!("update: preview, nothing installed");
+            tracing::info!("update: preview, nothing installed");
             self.push_setup(cx);
             return;
         }
-        log::info!("update: the user chose Restart to Update in Settings");
+        tracing::info!("update: the user chose Restart to Update in Settings");
         update::install();
     }
 
@@ -132,7 +132,7 @@ impl Shell {
                 Self::check_aerospace(cx);
                 cx.activate(true);
             }
-            Err(error) => log::info!("setup window: {error}"),
+            Err(error) => tracing::info!("setup window: {error}"),
         }
     }
 

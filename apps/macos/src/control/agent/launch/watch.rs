@@ -111,7 +111,7 @@ pub(in crate::control::agent) fn adopt_undescribed(
                 .timer(Duration::from_millis(250))
                 .await;
             if user_acted_in(pid, asked_at) {
-                log::info!(
+                tracing::info!(
                     "launch: the user acted in pid {pid} before its window {window:?} could be described; left where it is"
                 );
                 return;
@@ -125,7 +125,7 @@ pub(in crate::control::agent) fn adopt_undescribed(
             match off(cx, move || find_undescribed(pid, known, &before)).await {
                 Undescribed::Busy => {}
                 Undescribed::Unsure => {
-                    log::info!(
+                    tracing::info!(
                         "launch: no window of pid {pid} is surely the one it made, {window:?}; left where it is"
                     );
                     return;
@@ -137,7 +137,7 @@ pub(in crate::control::agent) fn adopt_undescribed(
                     }
                     // The look may have waited on the app.
                     if user_acted_in(pid, asked_at) {
-                        log::info!(
+                        tracing::info!(
                             "launch: the user acted in pid {pid} as its window {found} was described; left where it is"
                         );
                         return;
@@ -158,7 +158,7 @@ pub(in crate::control::agent) fn adopt_undescribed(
                         }
                         forwarder.keys_done().await;
                     }
-                    log::info!(
+                    tracing::info!(
                         "launch: window {found} of pid {pid}, described late, moved onto display {id}: {}",
                         placed.is_ok()
                     );
@@ -166,7 +166,7 @@ pub(in crate::control::agent) fn adopt_undescribed(
                 }
             }
         }
-        log::info!(
+        tracing::info!(
             "launch: window {window:?} of pid {pid} still undescribed after {} s; left where it is",
             UNDESCRIBED_ADOPT.as_secs()
         );
@@ -234,7 +234,7 @@ pub(in crate::control::agent) fn watch_cold_start(
                 Step::Stop => return,
                 Step::GiveUp => {
                     for window in first_seen.keys() {
-                        log::info!(
+                        tracing::info!(
                             "launch: pid {pid} never said what window {window} is; left where it is"
                         );
                     }
@@ -386,7 +386,7 @@ pub(in crate::control::agent) async fn watch_late_document(
 
 async fn place_logged(core: &Entity<Core>, target: WindowTarget, id: DisplayId, cx: &mut AsyncApp) {
     if let Err(e) = settle(core, target, id, cx).await {
-        log::debug!(
+        tracing::debug!(
             "launch: window {} was not placed: {}",
             target.window_id,
             e.message
@@ -489,14 +489,14 @@ impl ColdStart<'_> {
                 place_logged(core, target, id, cx).await;
             }
             Watch::Place => {
-                log::info!(
+                tracing::info!(
                     "launch: pid {pid} made window {} past its catch; the agent's ({facts:?})",
                     target.window_id
                 );
                 place_logged(core, target, id, cx).await;
             }
             Watch::Theirs => {
-                log::info!(
+                tracing::info!(
                     "launch: pid {pid} made window {} past its catch while the user acted on it; theirs",
                     target.window_id
                 );
@@ -507,7 +507,7 @@ impl ColdStart<'_> {
                 });
             }
             Watch::Undecided => {
-                log::info!(
+                tracing::info!(
                     "launch: pid {pid} made window {} past its catch ({facts:?}, {role:?}); left where it is",
                     target.window_id
                 );

@@ -94,7 +94,7 @@ impl Shell {
     /// The phone refused the user's input from its Viewer: logged, and the
     /// Viewer says why while it shows the phone.
     fn phone_refused(&mut self, id: &str, what: &str, why: String, cx: &mut Context<Self>) {
-        log::warn!("phone {id}: the Viewer's {what} failed: {why}");
+        tracing::warn!("phone {id}: the Viewer's {what} failed: {why}");
         let notice: SharedString = tf!(
             "The phone didn't take that: {why}",
             "手机未执行此操作：{why}"
@@ -109,7 +109,7 @@ impl Shell {
         info: &agent_screen_model::phone::PhoneInfo,
         cx: &mut Context<Self>,
     ) {
-        log::info!(
+        tracing::info!(
             "phone {}: the Viewer's input skipped, the phone is not available",
             info.id
         );

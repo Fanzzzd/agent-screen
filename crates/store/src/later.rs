@@ -39,7 +39,7 @@ impl Later {
             .spawn(move || {
                 for job in receiver {
                     if catch_unwind(AssertUnwindSafe(job)).is_err() {
-                        log::warn!("store: a queued write panicked");
+                        tracing::warn!("store: a queued write panicked");
                     }
                     let (count, done) = &*pending;
                     let mut count = count.lock();
@@ -59,7 +59,7 @@ impl Later {
             },
             Err(error) => {
                 // No thread: run it here rather than lose it.
-                log::warn!("store: no writer thread ({error}); writing now");
+                tracing::warn!("store: no writer thread ({error}); writing now");
                 drop(queue);
                 job();
                 self.done_one();

@@ -16,7 +16,7 @@ pub(crate) fn debug_appearance() {
     if let Ok(which @ ("light" | "dark")) = std::env::var("AGENTSCREEN_APPEARANCE").as_deref()
         && let Err(error) = set_appearance(which)
     {
-        log::warn!("AGENTSCREEN_APPEARANCE ignored: {error}");
+        tracing::warn!("AGENTSCREEN_APPEARANCE ignored: {error}");
     }
 }
 

@@ -247,7 +247,7 @@ pub(crate) fn watch_screens() {
     // Unlocking and waking the screens can leave streams showing another
     // display with no screen parameter change after it: look again then.
     let again = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| {
-        log::info!("the screens woke or unlocked; streams are checked");
+        tracing::info!("the screens woke or unlocked; streams are checked");
         forget_screens();
         crate::mac::app::forget_screen_names();
         send(Native::ScreensChanged);

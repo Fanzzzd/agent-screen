@@ -39,7 +39,7 @@ pub(crate) fn put_back(target: WindowTarget, home: Rect) -> Result<(), PutBackEr
             ..state.clone()
         });
     }
-    log::info!(
+    tracing::info!(
         "putting window {} back in the Dock: {undo:?}; app hidden {}, in front {}, other windows {:?}",
         target.window_id,
         state.hidden,
@@ -116,7 +116,7 @@ pub(super) fn run_undo(
             at += 1;
             continue;
         }
-        log::warn!("window {}: {step:?} didn't take", target.window_id);
+        tracing::warn!("window {}: {step:?} didn't take", target.window_id);
         let on_agent_display =
             agent_display.is_some_and(|b| ax::frame(window).is_some_and(|f| b.contains(f.mid())));
         plan = bring_out::after_failed(&plan, at, on_agent_display);

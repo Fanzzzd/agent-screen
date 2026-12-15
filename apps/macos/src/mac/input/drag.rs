@@ -107,7 +107,7 @@ pub(super) fn keep_on_display(press: Grab, at: (f64, f64), drag_moved: bool) {
                 thread::sleep(Duration::from_millis(wait));
             }
             if press.left_display() {
-                log::info!(
+                tracing::info!(
                     "input: window {} left its display in a drag, put back",
                     press.target.window_id
                 );

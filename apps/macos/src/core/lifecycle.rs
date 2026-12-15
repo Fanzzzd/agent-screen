@@ -89,7 +89,7 @@ impl Core {
         let mut virtual_ids = self.virtual_ids();
         virtual_ids.push(id);
         if !display::is_tucked(id, &virtual_ids) {
-            log::warn!("display {id}: refusing to adopt an unverified position");
+            tracing::warn!("display {id}: refusing to adopt an unverified position");
             crate::lifecycle::note("released", id, "unsafe at adoption");
             return None;
         }
@@ -645,7 +645,7 @@ impl Core {
                     let held_away = away.get(&id).copied().unwrap_or(0);
                     // Asked on every tick while it waits: debug only.
                     if held_away > 0 {
-                        log::debug!(
+                        tracing::debug!(
                             "display {id}: ended, still holding {held_away} window(s) off screen; it stays for review"
                         );
                     }
@@ -661,7 +661,7 @@ impl Core {
                     return;
                 };
                 for w in closed {
-                    log::info!("transit: window {w} closed or its app quit");
+                    tracing::info!("transit: window {w} closed or its app quit");
                     super::hooks::forget_reopened(w);
                     core.displays.forget_on(t, w);
                     core.displays.transit.leave(w);
@@ -671,7 +671,7 @@ impl Core {
                 // record left, keeps it: the sweep after its move closes it.
                 if core.displays.transit.closes() && snap.counts.get(&t) == Some(&0)
                 {
-                    log::info!("transit: display {t} is empty and closes");
+                    tracing::info!("transit: display {t} is empty and closes");
                     core.remove_with(t, &snap, cx);
                 }
             }).ok();

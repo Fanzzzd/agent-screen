@@ -246,7 +246,7 @@ pub(super) fn inspect_loop(
         let target = keys_target_now(focused, within);
         let (focus, reported, element, frame) =
             target.map_or((Focus::Other, None, None, None), crate::mac::ax::text_focus);
-        log::debug!("input: focus of {target:?} is {focus:?}, caret {reported:?}");
+        tracing::debug!("input: focus of {target:?} is {focus:?}, caret {reported:?}");
         let mut p = lock.lock();
         let seen = Seen {
             focus,

@@ -155,7 +155,7 @@ pub(super) async fn launch_now(
         pid,
     };
     let catch = catching.run(catch, cx).await;
-    log::debug!(
+    tracing::debug!(
         "launch: {name} is pid {pid} at {} ms, catching new windows: {}",
         started.elapsed().as_millis(),
         catch.is_some()
@@ -248,7 +248,7 @@ async fn before_launch(
     // The process place_window would reopen quit meanwhile: starting the
     // app again would be a cold start nobody asked for.
     if start.reopen_pid.is_some() && !was_running {
-        log::info!(
+        tracing::info!(
             "launch: pid {:?} to reopen is gone; not starting it again",
             start.reopen_pid
         );
@@ -424,7 +424,9 @@ impl PidSearch<'_> {
                 .await;
         }
         if pid.is_none() && other.is_some() {
-            log::info!("launch: no new instance of {name} matched its launch; taking {other:?}");
+            tracing::info!(
+                "launch: no new instance of {name} matched its launch; taking {other:?}"
+            );
         }
         let Some(pid) = pid.or(other) else {
             // Name a locked screen or a stuck lock-screen shield, which can
@@ -504,7 +506,7 @@ impl Catching<'_> {
                                 && let Err(e) =
                                     ax::move_into(WindowTarget { pid, window_id }, bounds)
                             {
-                                log::debug!("launch: couldn't move window {window_id} of pid {pid} into place: {e:?}");
+                                tracing::debug!("launch: couldn't move window {window_id} of pid {pid} into place: {e:?}");
                             }
                         }
                     }

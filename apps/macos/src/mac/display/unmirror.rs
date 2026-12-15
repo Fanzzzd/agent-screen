@@ -107,7 +107,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         return false;
     }
     let Some(key) = arrangement_key(before) else {
-        log::warn!("displays {new:?}: a display has no identity; releasing");
+        tracing::warn!("displays {new:?}: a display has no identity; releasing");
         return false;
     };
     if must_release(new, &key) {
@@ -143,7 +143,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
         &mirrors_now,
         new,
     );
-    log::info!("displays {new:?}: unmirroring, mirrors {mirrors_now:?}, plan {plan:?}");
+    tracing::info!("displays {new:?}: unmirroring, mirrors {mirrors_now:?}, plan {plan:?}");
     // One change: the new displays out of their mirror set, the user's own
     // mirrors kept, the user's displays back at their origins and modes,
     // the new ones parked, stored for this set of displays. The next time
@@ -173,7 +173,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
     drop(users);
     // A refused change leaves the mirror on: release at once, as 0.1.39.
     if completed != 0 {
-        log::warn!("displays {new:?}: unmirroring refused ({completed}); releasing");
+        tracing::warn!("displays {new:?}: unmirroring refused ({completed}); releasing");
         return false;
     }
     let stored_ms = started.elapsed().as_millis();
@@ -192,7 +192,7 @@ pub(super) fn unmirror(new: &[u32], others: &[u32], before: &[arrangement::Scree
     }
     let ms = started.elapsed().as_millis();
     if !clear() {
-        log::warn!("displays {new:?}: still on the user's screen {ms} ms after unmirroring");
+        tracing::warn!("displays {new:?}: still on the user's screen {ms} ms after unmirroring");
         return false;
     }
     let stored = arrangement_key(&[]).unwrap_or(key);
@@ -292,7 +292,7 @@ pub(super) fn release_on_user(
 ) -> u32 {
     let id = display.id;
     let unit = cg::unit_number(id);
-    log::warn!("display {id} landed on the user's screen ({landed:?}); releasing it at once");
+    tracing::warn!("display {id} landed on the user's screen ({landed:?}); releasing it at once");
     crate::lifecycle::note("released", id, &format!("on the user's screen: {landed:?}"));
     drop(display);
     // WindowServer removes it a moment later; until then the displays
@@ -333,7 +333,7 @@ pub(super) fn release_on_user(
             .map(|s| (s.id, (s.rect.x, s.rect.y)))
             .collect();
         if !moved.is_empty() {
-            log::info!("display {id}: putting back displays macOS moved for it: {moved:?}");
+            tracing::info!("display {id}: putting back displays macOS moved for it: {moved:?}");
             put_back(&moved);
         }
     }
@@ -413,7 +413,7 @@ pub(super) fn use_mode(id: u32, width: u32, height: u32, scale: u32) -> bool {
         return false;
     };
     let wanted = modes.iter().find(|&mode| is_wanted(mode));
-    log::debug!(
+    tracing::debug!(
         "display {id}: {} modes, {width}×{height} at {scale}x among them: {}",
         modes.len(),
         wanted.is_some()
@@ -428,7 +428,7 @@ pub(super) fn use_mode(id: u32, width: u32, height: u32, scale: u32) -> bool {
         // logout and restart. Each new display asks for its mode
         // anyway (`settle_mode`).
         let done = config.complete(FOR_SESSION);
-        log::debug!("display {id}: mode set {set}, completed {done}");
+        tracing::debug!("display {id}: mode set {set}, completed {done}");
     }
     false
 }

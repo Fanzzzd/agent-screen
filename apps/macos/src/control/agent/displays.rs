@@ -157,7 +157,7 @@ pub(super) async fn create_display(
     let tucked = started.elapsed().as_millis();
     wait_for_aerospace_to_leave(id, cx).await;
     evacuate_unowned_windows(core, id, cx).await;
-    log::debug!(
+    tracing::debug!(
         "createDisplay {id}: created {created} ms, parked {tucked} ms, clear of the user's workspaces {} ms",
         started.elapsed().as_millis()
     );
@@ -301,9 +301,11 @@ fn adopt_orphans(c: &mut Core, key: &str, id: DisplayId, orphans: &[Orphans]) {
                 || unsafe { libc::kill(pid, 0) } != 0
         })
     };
-    for (display, pid) in given {
-        if let Some(d) = c.displays.get_mut(display) {
-            log::info!("display {display}: adopts app {pid}, started on an earlier connection");
+    for (display_id, pid) in given {
+        if let Some(d) = c.displays.get_mut(display_id) {
+            tracing::info!(
+                "display {display_id}: adopts app {pid}, started on an earlier connection"
+            );
             d.started.insert(pid);
         }
     }
@@ -346,7 +348,7 @@ fn restore_turns(core: &Entity<Core>, id: DisplayId, p: &Args, cx: &mut AsyncApp
         (restored, resolved)
     });
     if restored > 0 {
-        log::info!("display {id}: {restored} window turn(s) restored from before the restart");
+        tracing::info!("display {id}: {restored} window turn(s) restored from before the restart");
     }
     if restored > 0 || resolved {
         crate::control::turn::kick(core, cx);

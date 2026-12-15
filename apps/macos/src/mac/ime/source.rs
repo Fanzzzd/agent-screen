@@ -208,7 +208,7 @@ pub(super) fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool 
         )
     });
     if let Err(why) = &result {
-        log::warn!("ime: {why}");
+        tracing::warn!("ime: {why}");
     }
     result.is_ok()
 }

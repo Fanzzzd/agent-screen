@@ -152,7 +152,7 @@ impl Shell {
                     }
                     calm = if sheets { 0 } else { calm + 1 };
                     if calm >= 6 {
-                        log::info!(
+                        tracing::info!(
                             "display {id}: a window stayed open without asking; keeping the display"
                         );
                         return;
@@ -160,7 +160,7 @@ impl Shell {
                 }
             }
             if !stayed.is_empty() {
-                log::warn!(
+                tracing::warn!(
                     "display {id}: {} window(s) couldn't leave; keeping the display",
                     stayed.len()
                 );
@@ -191,7 +191,9 @@ impl Shell {
                     // stays until the mover has taken it off, and the sweep
                     // removes it once empty (ADR 0030).
                     if core.displays.turn_waits_on(id) {
-                        log::info!("display {id}: stays until its windows have moved on by turn");
+                        tracing::info!(
+                            "display {id}: stays until its windows have moved on by turn"
+                        );
                         return;
                     }
                     core.remove_with(id, &snap, cx);
@@ -389,7 +391,7 @@ impl Shell {
                         && windows::find(target.window_id).is_some()
                         && !windows::physically_on_display(id, target)
                     {
-                        log::info!(
+                        tracing::info!(
                             "display {id}: window {} already left the display; it stays where it is",
                             target.window_id
                         );
@@ -405,7 +407,7 @@ impl Shell {
                 })
                 .await;
             if !left {
-                log::warn!(
+                tracing::warn!(
                     "display {id}: window {} didn't leave the display; it shows there again",
                     target.window_id
                 );

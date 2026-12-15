@@ -76,7 +76,7 @@ fn containment_ok(
         check()
     };
     if let Some(why) = why {
-        log::debug!("input queue containment: {why}");
+        tracing::debug!("input queue containment: {why}");
     }
     why.is_none()
 }

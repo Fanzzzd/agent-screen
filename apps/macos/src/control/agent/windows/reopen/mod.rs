@@ -259,7 +259,9 @@ pub(crate) fn note_reopen_pid_activated(pid: i32) {
         front,
         agent_screen_model::transit::Front::UserGesture { .. }
     ) {
-        log::info!("reopen: pid {pid} came to the front by itself ({front:?}); still the agent's");
+        tracing::info!(
+            "reopen: pid {pid} came to the front by itself ({front:?}); still the agent's"
+        );
         return;
     }
     REOPEN.lock().note_pid_activated(pid);
@@ -309,7 +311,7 @@ pub(in crate::control::agent) async fn restore_reopen_front(
     })
     .await;
     if restored {
-        log::info!(
+        tracing::info!(
             "launch: {name} activated itself during its reopen; the user's front app {front} is back"
         );
     }

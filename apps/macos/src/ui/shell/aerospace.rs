@@ -45,7 +45,7 @@ fn guard(aerospace: &AeroSpace, name: &str, ours: &HashSet<u32>) -> Guarded {
             break;
         }
         let home = aerospace.home_of(&workspace);
-        log::info!("aerospace: workspace {workspace} took {name}; back to monitor {home}");
+        tracing::info!("aerospace: workspace {workspace} took {name}; back to monitor {home}");
         if let Err(error) = aerospace.move_workspace(&workspace, &home) {
             // A slow AeroSpace isn't a pin; the next pass tries again.
             if error.contains("timed out") {
@@ -129,7 +129,7 @@ impl Shell {
             };
             match result {
                 Ok(done) => {
-                    log::info!("AeroSpace now ignores Agent Displays");
+                    tracing::info!("AeroSpace now ignores Agent Displays");
                     let old = match &done.backup {
                         Some(backup) => tf!(
                             "Your old config is at {}.",
@@ -158,7 +158,7 @@ impl Shell {
                     );
                 }
                 Err(failed) => {
-                    log::warn!("AeroSpace refused ignored-monitors: {}", failed.reason);
+                    tracing::warn!("AeroSpace refused ignored-monitors: {}", failed.reason);
                     let state = if failed.unchanged {
                         t("Your config is as it was.", "配置未改动。")
                     } else {
@@ -254,8 +254,8 @@ impl Shell {
                     })
                     .await;
                 this.update(cx, |shell, cx| {
-                    for (workspace, display) in &conflicts {
-                        log::warn!("AeroSpace pins workspace {workspace} to {display}");
+                    for (workspace, display_name) in &conflicts {
+                        tracing::warn!("AeroSpace pins workspace {workspace} to {display_name}");
                     }
                     if shell.conflicts != conflicts {
                         shell.conflicts = conflicts;
