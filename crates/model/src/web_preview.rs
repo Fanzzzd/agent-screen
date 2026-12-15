@@ -22,36 +22,21 @@ impl PreviewToken {
         &self.0
     }
 
-    pub fn parse(hex: &str) -> Option<Self> {
-        if hex.len() != TOKEN_HEX_LEN {
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.len() != TOKEN_HEX_LEN
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
             return None;
         }
-        let raw = hex.as_bytes();
         let mut out = [0u8; TOKEN_BYTES];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let hi = from_lower_hex(raw[i * 2])?;
-            let lo = from_lower_hex(raw[i * 2 + 1])?;
-            *slot = (hi << 4) | lo;
-        }
+        hex::decode_to_slice(raw, &mut out).ok()?;
         Some(Self(out))
     }
 
     pub fn to_hex(self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(TOKEN_HEX_LEN);
-        for b in self.0 {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        out
-    }
-}
-
-fn from_lower_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
+        hex::encode(self.0)
     }
 }
 

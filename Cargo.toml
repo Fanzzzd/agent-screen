@@ -18,11 +18,13 @@ agent-screen-store = { path = "crates/store" }
 
 anyhow = "1"
 base64 = "0.22"
+bitflags = "2"
 clap = { version = "4", features = ["derive"] }
 core-foundation = "0.10"
 dirs = "6"
 fs-err = "3"
 futures = "0.3"
+hex = "0.4"
 insta = { version = "1", features = ["json"] }
 libc = "0.2"
 log = "0.4"
@@ -30,6 +32,7 @@ parking_lot = "0.12"
 plist = "1"
 regex = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
+rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

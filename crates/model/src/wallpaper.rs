@@ -133,8 +133,8 @@ pub fn is_copy_of(file: &str, id: &str) -> bool {
 /// (`stamp`), as when the user picks one in Settings.
 #[derive(Clone, Debug, Default)]
 pub struct Labels {
-    shown: std::collections::HashMap<crate::model::DisplayId, (String, u64)>,
-    new: std::collections::HashSet<crate::model::DisplayId>,
+    shown: rustc_hash::FxHashMap<crate::model::DisplayId, (String, u64)>,
+    new: rustc_hash::FxHashSet<crate::model::DisplayId>,
     notes: u64,
 }
 
@@ -205,7 +205,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// asks macOS, as before.
 #[derive(Clone, Debug, Default)]
 pub struct MadeNames {
-    names: std::collections::HashMap<crate::model::DisplayId, String>,
+    names: rustc_hash::FxHashMap<crate::model::DisplayId, String>,
 }
 
 impl MadeNames {

@@ -94,9 +94,9 @@ fn core_session_wiring_reregisters_input_queue_owners_and_rejects_closed_connect
     let mut input_queue = agent_screen_model::input_queue::InputQueue::new(
         agent_screen_model::input_queue::Gate::ASK,
     );
-    let mut closed = HashSet::new();
+    let mut closed = FxHashSet::default();
     let mut closed_order = std::collections::VecDeque::new();
-    let mut sessions = HashMap::new();
+    let mut sessions = FxHashMap::default();
 
     // Session "s1" creates display 7 on connection 1 and registers in InputQueue.
     let owner1 = Owner {

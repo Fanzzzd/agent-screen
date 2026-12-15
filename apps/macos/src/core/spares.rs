@@ -7,6 +7,7 @@ use crate::mac::windows;
 use crate::model::DisplayId;
 use agent_screen_model::arrangement::OldSide;
 use gpui::{App, AsyncApp, Context, Entity};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -554,10 +555,10 @@ pub(crate) fn evacuate_window_to_user(
 }
 
 pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
-    static BACKOFF: std::sync::LazyLock<parking_lot::Mutex<HashMap<u32, (u32, Instant)>>> =
-        std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+    static BACKOFF: std::sync::LazyLock<parking_lot::Mutex<FxHashMap<u32, (u32, Instant)>>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(FxHashMap::default()));
     let now = Instant::now();
-    let mut present = HashSet::new();
+    let mut present = FxHashSet::default();
     for &spare in spares {
         for window in windows::on_display(spare) {
             let wid = window.target.window_id;

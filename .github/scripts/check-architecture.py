@@ -5,8 +5,9 @@ Two levels:
 
 1. Crates (hard rules, no ratchet). `cargo metadata` must show each
    workspace crate depending only on the workspace crates CRATE_DEPS allows.
-   `crates/model` may use only MODEL_EXTERNAL; `crates/{model,store,mcp}`
-   may use no macOS binding crate (MACOS_CRATES).
+   `crates/model` may not depend on OS/IO/runtime crates
+   (MODEL_FORBIDDEN_CRATES); `crates/{model,store,mcp}` may use no macOS
+   binding crate (MACOS_CRATES).
 2. App modules (ratcheted). Inside apps/macos/src a lower layer must not
    reach up: `mac/` is the OS bridge and names no runtime or UI module,
    `control/` names no `ui/` module, and so on (FORBIDDEN). Existing
@@ -67,8 +68,13 @@ CRATE_DEPS: Dict[str, Set[str]] = {
     },
 }
 
-# crates/model holds OS-free rules: its normal dependencies stay this small.
-MODEL_EXTERNAL = {"futures", "serde_json"}
+# crates/model holds OS-free domain rules: pure crates (serde, thiserror,
+# rustc-hash, hex, bitflags, strum, ...) are allowed, while OS/IO/async-runtime
+# and storage crates are forbidden in normal dependencies.
+MODEL_FORBIDDEN_CRATES = re.compile(
+    r"^(tokio.*|fs-err|dirs|libc|rusqlite|tempfile|plist|reqwest|hyper|mio|"
+    r"nix|signal-hook.*|notify|rmcp|tracing-subscriber|tracing-log|log)$"
+)
 
 PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp"}
 MACOS_CRATES = re.compile(
@@ -208,17 +214,17 @@ def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
             continue
         for dep in pkg["dependencies"]:
             dname = dep["name"]
-            if dname in names:
+            if dname in names or dname in CRATE_DEPS:
                 if dname not in CRATE_DEPS[name]:
                     errors.append(f"{name} must not depend on {dname} (ARCHITECTURE.md layers)")
                 continue
             if name in PORTABLE_CRATES and MACOS_CRATES.match(dname):
                 errors.append(f"{name} must stay portable but depends on {dname}")
             if name == "agent-screen-model" and dep.get("kind") is None:
-                if dname not in MODEL_EXTERNAL:
+                if MODEL_FORBIDDEN_CRATES.match(dname):
                     errors.append(
-                        f"agent-screen-model must stay OS-free and small; {dname} is not in "
-                        f"MODEL_EXTERNAL ({SCRIPT})"
+                        f"agent-screen-model must stay OS-free; {dname} is forbidden by "
+                        f"MODEL_FORBIDDEN_CRATES ({SCRIPT})"
                     )
     return errors
 

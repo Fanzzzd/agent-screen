@@ -3,7 +3,7 @@
 //! app's menu titles last. A tree of a mail app ran to 200 elements, over
 //! 6,000 tokens, and every element action sent it again (#30).
 
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Which part of a window a read covers. Depth is relative to its root,
 /// and counts numbered elements; unnamed containers do not add a level.
@@ -116,7 +116,7 @@ pub fn within<E: Clone + Eq + std::hash::Hash>(
     window: &E,
     mut parent: impl FnMut(&E) -> Option<E>,
 ) -> bool {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut current = Some(element);
     for _ in 0..MAX_VISITS {
         let Some(element) = current else { return false };
@@ -193,11 +193,11 @@ pub fn cut_depth(tree: &str, max_depth: usize) -> String {
 /// changed ones show their new line, gone ones their old line. None when
 /// nothing changed.
 pub fn changes(before: &str, after: &str) -> Option<String> {
-    let old: HashMap<usize, &str> = before
+    let old: FxHashMap<usize, &str> = before
         .lines()
         .filter_map(|l| Some((number(l)?, l.trim_start())))
         .collect();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut out = Vec::new();
     for line in after.lines() {
         let Some(n) = number(line) else { continue };

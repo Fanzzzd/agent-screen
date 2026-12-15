@@ -5,7 +5,7 @@
 //! too busy to answer Accessibility, as `WeCom`'s main window is, or before
 //! the app takes observers.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 use std::time::{Duration, Instant};
 
 /// How long after an action a new window counts as its result.
@@ -429,7 +429,7 @@ pub const LAST_LOOK_AFTER: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug)]
 pub struct LateScan {
     acted: Instant,
-    seen: HashSet<u32>,
+    seen: FxHashSet<u32>,
     last_look: bool,
 }
 
@@ -437,7 +437,7 @@ impl LateScan {
     pub fn new(acted: Instant) -> Self {
         Self {
             acted,
-            seen: HashSet::new(),
+            seen: FxHashSet::default(),
             last_look: false,
         }
     }

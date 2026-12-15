@@ -118,7 +118,7 @@ impl Presence {
 /// Accessibility read. Such a window is skipped until it shows on screen
 /// again, when its app brought it back.
 #[derive(Clone, Debug, Default)]
-pub struct ClosedMarks(std::collections::HashSet<u32>);
+pub struct ClosedMarks(rustc_hash::FxHashSet<u32>);
 
 impl ClosedMarks {
     /// Bounds what a long session marks.

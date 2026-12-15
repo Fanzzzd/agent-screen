@@ -18,19 +18,12 @@ pub struct KeyChord {
     pub modifiers: Modifiers,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
+    #[error("unknown key \"{0}\"")]
     UnknownKey(String),
+    #[error("empty key chord")]
     Empty,
-}
-
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownKey(name) => write!(f, "unknown key \"{name}\""),
-            Self::Empty => f.write_str("empty key chord"),
-        }
-    }
 }
 
 impl KeyChord {

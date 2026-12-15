@@ -11,7 +11,7 @@ fn a_call_after_the_connection_ended_does_not_wait_forever() {
         .block_on(async {
             let (app, ours) = tokio::io::duplex(1 << 16);
             let (reader, writer) = tokio::io::split(ours);
-            let pending: Arc<parking_lot::Mutex<HashMap<u64, oneshot::Sender<Reply>>>> =
+            let pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>> =
                 Arc::default();
             let open = Arc::new(AtomicBool::new(true));
             let connection = Connection {

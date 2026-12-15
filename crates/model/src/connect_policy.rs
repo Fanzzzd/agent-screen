@@ -16,7 +16,7 @@ pub const EXTEND: i32 = 0;
 /// A process holding the policy. Only a process with the same id, start
 /// time and login session is the same process: a pid is reused, after a
 /// restart often by a long-lived daemon.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Holder {
     pub pid: u32,
     /// The process's start, in microseconds since 1970.
@@ -28,7 +28,7 @@ pub struct Holder {
 }
 
 /// Who set the policy to `EXTEND` and what it was before.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PolicyHold {
     /// The value before Agent Screen set `EXTEND`. None while nothing is
     /// held.
@@ -205,41 +205,14 @@ impl PolicyHold {
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        let holders: Vec<_> = self
-            .holders
-            .iter()
-            .map(|h| {
-                serde_json::json!({
-                    "pid": h.pid,
-                    "started_us": h.started_us,
-                    "session": h.session,
-                    "instance": h.instance,
-                })
-            })
-            .collect();
-        serde_json::json!({ "previous": self.previous, "holders": holders })
+        serde_json::json!({ "previous": self.previous, "holders": self.holders })
     }
 
     /// None for anything but what `to_json` writes.
     pub fn from_json(value: &serde_json::Value) -> Option<Self> {
-        let previous = match value.get("previous")? {
-            serde_json::Value::Null => None,
-            v => Some(i32::try_from(v.as_i64()?).ok()?),
-        };
-        let holders = value
-            .get("holders")?
-            .as_array()?
-            .iter()
-            .map(|h| {
-                Some(Holder {
-                    pid: u32::try_from(h.get("pid")?.as_u64()?).ok()?,
-                    started_us: h.get("started_us")?.as_u64()?,
-                    session: h.get("session")?.as_str()?.to_string(),
-                    instance: h.get("instance")?.as_str()?.to_string(),
-                })
-            })
-            .collect::<Option<_>>()?;
-        Some(Self { previous, holders })
+        // `Option<i32>` defaults to `None` when absent; require the explicit key.
+        value.get("previous")?;
+        serde_json::from_value(value.clone()).ok()
     }
 }
 

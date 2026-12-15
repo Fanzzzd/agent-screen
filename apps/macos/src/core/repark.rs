@@ -2,7 +2,7 @@ use super::Core;
 use crate::mac::{ax, display, windows};
 use crate::model::DisplayId;
 use gpui::{App, AsyncApp, Context, Entity, Task};
-use std::collections::HashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::{Duration, Instant};
 
 impl Core {
@@ -217,7 +217,7 @@ impl Core {
         raw_windows: &[windows::Window],
     ) -> (
         Vec<agent_screen_model::arrangement::WindowShift>,
-        std::collections::HashMap<u32, ShiftGuard>,
+        FxHashMap<u32, ShiftGuard>,
     ) {
         let live_adopted = self.displays.parkable_ids();
         let owners = self.displays.recorded_owners();
@@ -243,7 +243,7 @@ impl Core {
             stationary,
             &annotated,
         );
-        let shift_guards: std::collections::HashMap<u32, ShiftGuard> = shifts
+        let shift_guards: FxHashMap<u32, ShiftGuard> = shifts
             .iter()
             .map(|(target, _)| {
                 let wid = target.window_id;
@@ -643,7 +643,7 @@ pub(super) fn execute_repark_writes(
         crate::model::Rect,
     ) -> Result<(), ax::ReparkMoveError>,
 ) -> Vec<crate::model::WindowTarget> {
-    let mut timed_out_pids = HashSet::new();
+    let mut timed_out_pids = FxHashSet::default();
     let mut failed = Vec::new();
     for (idx, &(target, next)) in shifts.iter().enumerate() {
         if elapsed() >= budget {

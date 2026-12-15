@@ -67,7 +67,7 @@ pub struct Candidate {
 /// agent can see it: neither moves. Nor does a window whose display shows
 /// a fullscreen Space or one an app made, where it would be lost.
 pub fn stray_moves(displays: &[DisplaySpaces], candidates: &[Candidate]) -> Vec<(u32, u64)> {
-    let shown: std::collections::HashSet<u64> = displays.iter().map(|d| d.current).collect();
+    let shown: rustc_hash::FxHashSet<u64> = displays.iter().map(|d| d.current).collect();
     candidates
         .iter()
         .filter(|c| !c.window_spaces.is_empty())
@@ -100,7 +100,7 @@ pub fn target_space(displays: &[DisplaySpaces], display_uuid: &str) -> Option<u6
 /// move is asked once per target Space, not at every look.
 #[derive(Clone, Debug, Default)]
 pub struct MoveTracker {
-    asked: std::collections::HashMap<u32, u64>,
+    asked: rustc_hash::FxHashMap<u32, u64>,
 }
 
 impl MoveTracker {

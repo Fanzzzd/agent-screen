@@ -19,8 +19,9 @@ use crate::process::{self, Identity};
 use agent_screen_model::model::DisplayKind;
 use agent_screen_store::{Record, Scope, Store};
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub struct Ledger {
     state: Mutex<State>,
@@ -80,7 +81,7 @@ impl Default for Ledger {
 struct State {
     run: u64,
     /// By display id and the run it was made in.
-    made: HashMap<(u64, u64), Made>,
+    made: FxHashMap<(u64, u64), Made>,
     /// The displays, with their session, seen in this run: made, or live in
     /// the app's model at a sync. One that ended in this run didn't end with
     /// the app, whatever an earlier run's entry for its id says.
@@ -278,7 +279,7 @@ impl Ledger {
     pub fn sync(&self, live: &[Live]) {
         let mut state = self.state.lock();
         let run = state.run;
-        let mut before: HashMap<u64, Made> = HashMap::new();
+        let mut before: FxHashMap<u64, Made> = FxHashMap::default();
         state.made.retain(|&(display, r), made| {
             if r == run {
                 before.insert(display, std::mem::take(made));

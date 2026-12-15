@@ -37,7 +37,7 @@ metadata() { # <package json>...
 }
 
 good_crates() {
-  metadata "$(pkg agent-screen-model futures serde_json)" \
+  metadata "$(pkg agent-screen-model futures serde serde_json thiserror rustc-hash hex)" \
     "$(pkg agent-screen-store agent-screen-model)" \
     "$(pkg agent-screen-mcp agent-screen-model agent-screen-store tokio)" \
     "$(pkg agent-screen agent-screen-model gpui objc2)"
@@ -56,7 +56,9 @@ expect "allowed crate and module edges pass; comments ignored" pass run
 metadata "$(pkg agent-screen-model agent-screen-store)"
 expect "model depending on store fails" fail run
 metadata "$(pkg agent-screen-model rusqlite)"
-expect "model taking an unlisted dependency fails" fail run
+expect "model taking an OS/storage dependency fails" fail run
+metadata "$(pkg agent-screen-model tokio)"
+expect "model taking an async runtime dependency fails" fail run
 metadata "$(pkg agent-screen-store agent-screen-model objc2-app-kit)"
 expect "store depending on a macOS binding fails" fail run
 metadata "$(pkg agent-screen-new)"
