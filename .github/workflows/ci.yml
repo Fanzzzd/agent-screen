@@ -133,6 +133,10 @@ jobs:
       # The promotion gate of release.yml and the release pull request.
       - name: Does the promotion rule hold?
         run: .github/scripts/test-promoted.sh
+      # Which nightly the release pull request carries, and which commit
+      # release.yml builds from it.
+      - name: Does the release start from a soaked nightly?
+        run: .github/scripts/test-release-from-nightly.sh
 
       # The checks behind pr-evidence.yml.
       - name: Do the before and after screenshot rules hold?
@@ -309,10 +313,12 @@ jobs:
           ./AgentScreen --version
 
   # The release pull request's push runs: its code ran as a nightly for 2
-  # hours first (ADR 0012, Promotion). release.yml checks it again after
-  # the merge and refuses to publish otherwise. Not part of `CI passed`,
-  # so a security fix can still merge and publish with "skip_soak"; a
-  # failure here means wait. Re-run this job once the nightly has soaked.
+  # hours first (ADR 0012, Promotion). prepare-release.yml builds the
+  # branch on a soaked nightly, so this passes at once; it fails only after
+  # a "skip_soak" run of Prepare release. release.yml checks the same
+  # commit again after the merge and refuses to publish otherwise. Not part
+  # of `CI passed`, so a security fix can still merge and publish with
+  # "skip_soak".
   promoted:
     name: Promoted from a nightly
     if: github.event_name == 'push' && github.ref == 'refs/heads/release'
