@@ -227,7 +227,21 @@ fn move_element_with(
         return Err(MoveError::Rejected);
     }
     let onto_claimed = claim == Some(MoveClaim::Claim);
-    let moved = with_moves_direct_if(window, None, still_valid, write);
+    let moved = match with_moves_direct_if(window, None, still_valid, write) {
+        // A return cut short, as by a display reconfiguration after its
+        // first write, is done once the window is with the user anyway.
+        Err(error) if crate::mac::claims::is_returning() => {
+            if id.is_some_and(crate::mac::cg::landed) {
+                tracing::info!(
+                    "window {id:?}: a return was cut short ({error}) but it is back with the user"
+                );
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        moved => moved,
+    };
     match id {
         Some(id) if !onto_claimed && crate::mac::claims::display_of(id).is_some() => {
             let off = crate::mac::claims::release_once_off(id, moved.is_ok());

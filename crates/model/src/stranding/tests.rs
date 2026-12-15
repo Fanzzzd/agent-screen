@@ -660,3 +660,23 @@ fn a_window_list_entry_without_a_frame_takes_the_accessibility_size() {
     assert_eq!(window_size(Some(zero), || None), DEFAULT_SIZE);
     assert_eq!(window_size(None, || Some((0.0, 0.0))), DEFAULT_SIZE);
 }
+
+#[test]
+fn a_return_cut_short_after_its_first_write_landed() {
+    // The return's first write put the window at its frame on the
+    // built-in; a reconfiguration then cancelled the size and second
+    // position writes. A spare appeared elsewhere meanwhile.
+    let built_in = screen(1, rect(0.0, 0.0, 1512.0, 982.0), User);
+    let spare = screen(736, rect(1512.0, 0.0, 1280.0, 800.0), Agent);
+    let at = Some(rect(356.0, 241.0, 800.0, 500.0));
+    assert!(landed(at, &[built_in, spare]));
+    // Still on the spare, or under the closet, or unreadable: not back.
+    assert!(!landed(
+        Some(rect(1700.0, 100.0, 800.0, 500.0)),
+        &[built_in, spare]
+    ));
+    let closet = screen(3, rect(500.0, 300.0, 600.0, 400.0), Closet);
+    assert!(!landed(at, &[built_in, closet]));
+    assert!(!landed(None, &[built_in]));
+    assert!(!landed(Some(rect(0.0, 0.0, 0.0, 0.0)), &[built_in]));
+}

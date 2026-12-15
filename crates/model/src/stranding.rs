@@ -198,6 +198,16 @@ fn lay(placement: Placement, (width, height): (f64, f64), bounds: Rect) -> Rect 
     }
 }
 
+/// Whether a return to the user's screen landed, by where the window is
+/// after it: its frame's middle on a user display and on no Agent Display
+/// or closet. That holds however its writes went, as when a display
+/// reconfiguration cancelled the rest after the first one moved it.
+pub fn landed(frame: Option<Rect>, screens: &[Screen]) -> bool {
+    frame
+        .and_then(usable_frame)
+        .is_some_and(|frame| users_only_at(frame.mid(), screens))
+}
+
 /// Whether `point` is on a display of the user's and on no Agent Display
 /// or closet.
 pub fn users_only_at(point: (f64, f64), screens: &[Screen]) -> bool {

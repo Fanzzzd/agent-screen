@@ -345,6 +345,12 @@ pub(crate) fn return_to(
     agent_screen_model::stranding::return_to(placement, main_display(), &screens())
 }
 
+/// Whether window `window` is back with the user now, by its frame in the
+/// window list (`stranding::landed`). Blocking.
+pub(crate) fn landed(window: u32) -> bool {
+    agent_screen_model::stranding::landed(window_bounds(window), &screens())
+}
+
 /// Whether `frame`'s middle is still the user's alone, on the displays now:
 /// rechecked just before a return writes it. Blocking.
 pub(crate) fn still_clear(frame: Rect) -> bool {

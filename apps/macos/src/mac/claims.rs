@@ -77,6 +77,11 @@ thread_local! {
 /// While the guard lives, the moves this thread makes return windows to
 /// the user: none claims, and one onto a claimed display is refused
 /// (`move_claim`).
+/// Whether the moves on this thread return windows to the user.
+pub(crate) fn is_returning() -> bool {
+    RETURNING.get()
+}
+
 pub(crate) fn returning() -> Returning {
     Returning(RETURNING.replace(true))
 }
