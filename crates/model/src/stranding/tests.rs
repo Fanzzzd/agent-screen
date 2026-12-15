@@ -388,3 +388,70 @@ fn a_returning_window_goes_to_a_user_display_that_is_still_one() {
         Some(external)
     );
 }
+
+#[test]
+fn held_reads_records_and_the_transit_display_from_real_displays() {
+    use crate::model::{Origin, WindowTarget};
+    use crate::transit::InTransit;
+    let (claims, screens) = incident();
+    let mut displays: Displays<()> = Displays::default();
+    displays.add(736, "d736".into(), (1280.0, 800.0), None, ());
+    if let Some(display) = displays.get_mut(736) {
+        display.claim(
+            WindowTarget {
+                pid: PID,
+                window_id: 2028,
+            },
+            Origin::Launched,
+            None,
+        );
+    }
+    displays.transit.arrive(
+        736,
+        InTransit {
+            target: WindowTarget {
+                pid: PID,
+                window_id: 153_103,
+            },
+            home: None,
+            from_label: "d735".into(),
+            since_ms: 0,
+        },
+    );
+    let on_built_in = |_| Some((PID, rect(100.0, 100.0, 400.0, 300.0)));
+    let start = crate::test_instant();
+    let mut strandings = Strandings::new();
+    // Recorded and in transit: both keep their claims past the grace.
+    let held = Held::of(&displays);
+    for secs in [0, 3, 7] {
+        let seen = stranded(&claims, &held, on_built_in, &screens);
+        let now = start + Duration::from_secs(secs);
+        let due = ids(&strandings.due(1, &seen, now, GRACE));
+        assert!(!due.contains(&2028));
+        assert!(!due.contains(&153_103));
+    }
+    // It leaves the Transit Display, and no record holds it: it heals.
+    displays.transit.leave(153_103);
+    let held = Held::of(&displays);
+    let seen = stranded(&claims, &held, on_built_in, &screens);
+    assert!(ids(&seen).contains(&153_103));
+    assert!(!ids(&seen).contains(&2028));
+    let later = start + Duration::from_secs(10);
+    strandings.due(1, &seen, later, GRACE);
+    let due = ids(&strandings.due(1, &seen, later + GRACE, GRACE));
+    assert!(due.contains(&153_103));
+}
+
+#[test]
+fn the_closet_is_never_where_a_window_returns() {
+    let external = rect(1512.0, 0.0, 1920.0, 1080.0);
+    let home = rect(0.0, 0.0, 1512.0, 982.0);
+    let screens = [
+        screen(1, home, User),
+        screen(3, rect(0.0, 0.0, 800.0, 600.0), Closet),
+        screen(2, external, User),
+    ];
+    // The closet overlaps the noted screen's middle: back to the user's
+    // screen instead.
+    assert_eq!(return_area(home, &screens, Some(external)), Some(external));
+}

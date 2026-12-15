@@ -139,10 +139,17 @@ impl Drop for Moving {
     }
 }
 
-/// The active displays by their hardware role, the closet left out.
+/// The active displays by their hardware role, and AeroSpace's closet as
+/// a region that is no user's screen (`DisplayRole::Closet`): a window on
+/// a user display that overlaps it keeps its claim, and nothing returns
+/// there.
 pub(crate) fn screens() -> Vec<Screen> {
+    let closets = super::cg::online()
+        .into_iter()
+        .filter(|&id| super::cg::is_closet(id));
     super::cg::active_displays()
         .into_iter()
+        .chain(closets)
         .map(|id| {
             let (vendor, model) = super::cg::vendor_model(id);
             Screen {
