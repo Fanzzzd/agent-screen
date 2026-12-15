@@ -93,7 +93,7 @@ pub(super) async fn reset_permissions(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     use agent_screen_model::tcc_reset::{SocketReset, socket_reset};
-    let confirmed = p.0.get("confirmed").and_then(Value::as_bool) == Some(true);
+    let confirmed = super::wire::reset_permissions_confirmed(p);
     let script = crate::mac::permissions::reset_script().map_err(ControlError::failed)?;
     let skip_settings = agent_screen_model::debug_gate::allow_socket_reset(
         cfg!(debug_assertions),
@@ -203,8 +203,8 @@ pub(super) fn request_control(
 ) -> Result<Value, ControlError> {
     let id = display(core, p, super::wire::request_control_is_chat(p), cx)?;
     match super::wire::request_control_params(p)? {
-        super::wire::RequestControlParams::Chat { words, control } => {
-            chat_control(core, id, &words, control.as_deref(), cx)
+        super::wire::RequestControlParams::Chat { words, to_user } => {
+            Ok(chat_control(core, id, &words, to_user, cx))
         }
         // The agent saw its step done after a Done Signal and ends the
         // Takeover itself (ADR 0027). Refused, it says why and asks

@@ -18,10 +18,8 @@ use super::user_display::{
 };
 use super::{Args, reply};
 use crate::control::off;
-use crate::control::server::cast;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
-use crate::keychord::KeyChord;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
@@ -51,7 +49,7 @@ pub(in crate::control) async fn replay(
     cx: &mut AsyncApp,
 ) -> Reply {
     use agent_screen_model::input_queue::FrontMethod;
-    let acted = p.int("displayId").map(cast::display_id);
+    let acted = super::wire::opt_display_id(p);
     let refresh = || {
         if let Some(id) = acted {
             crate::mac::catch::agent_acted(id);
@@ -378,14 +376,7 @@ pub(super) fn show_pointer(
 }
 
 pub(super) fn modifiers(p: &Args) -> Result<crate::keychord::Modifiers, ControlError> {
-    let names: Vec<String> = match p.0.get("modifiers") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-        _ => Vec::new(),
-    };
-    KeyChord::parse_modifiers(&names).map_err(|e| ControlError::invalid(e.to_string()))
+    super::wire::modifiers(p)
 }
 
 /// The user took over display `id` while the agent's input waited to go

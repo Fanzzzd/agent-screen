@@ -26,7 +26,7 @@ pub(in crate::control) fn display(
     cx: &mut AsyncApp,
 ) -> Result<DisplayId, ControlError> {
     let id = super::super::wire::display_id_arg(p)?;
-    let named = p.string("sessionKey").filter(|k| !k.is_empty());
+    let named = super::super::wire::session_key_arg(p);
     let own = |key: Option<&String>| named.is_some() && key == named.as_ref();
     core.read_with(cx, |c, _| match c.displays.get(id) {
         None => match c.displays.endings.get(id) {

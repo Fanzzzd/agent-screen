@@ -46,7 +46,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         "apps/macos/src/control/front_queue.rs",
         &[InputQueue, AgentInput],
     ),
-    ("apps/macos/src/control/phone.rs", &[Phones]),
+    ("apps/macos/src/control/phone/**", &[Phones]),
     ("apps/macos/src/control/mod.rs", &[]),
     ("apps/macos/src/control/server/**", &[]),
     ("apps/macos/src/control/shared_app/**", &[AgentInput]),

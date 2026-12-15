@@ -8,16 +8,6 @@ mod debug_visual;
 pub(crate) use debug::enabled as debug_methods;
 pub(crate) mod front_hold;
 mod front_queue;
-#[expect(
-    clippy::assigning_clones,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::doc_markdown,
-    clippy::ignored_unit_patterns,
-    clippy::needless_continue,
-    clippy::too_many_lines,
-    reason = "control/phone.rs is deferred for parallel branch feat/simplify-usb-phone-setup"
-)]
 pub(crate) mod phone;
 pub(crate) mod server;
 pub(crate) mod shared_app;

@@ -60,7 +60,7 @@ pub(super) fn malformed_int(p: &Params) -> Option<ControlError> {
 
 /// The integer a JSON number holds exactly, matching
 /// `crates/mcp/src/tools/args.rs`.
-pub(super) fn whole(value: &Value) -> Option<i64> {
+pub(in crate::control) fn whole(value: &Value) -> Option<i64> {
     const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
     value.as_i64().or_else(|| {
         value

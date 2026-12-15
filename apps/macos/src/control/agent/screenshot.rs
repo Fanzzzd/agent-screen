@@ -147,12 +147,8 @@ pub(super) fn zoom_region(
     scale: f64,
     pixels: (f64, f64),
 ) -> Result<Option<Rect>, ControlError> {
-    Ok(match p.0.get("region").and_then(Value::as_array) {
-        Some(r) => {
-            let [x0, y0, x1, y1] = r.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..]
-            else {
-                return Err(ControlError::invalid("region is [x0, y0, x1, y1]"));
-            };
+    Ok(match super::wire::region_arg(p)? {
+        Some([x0, y0, x1, y1]) => {
             // The screenshot's own size, rounded the same way.
             let (w, h) = pixels;
             if !(0.0 <= x0 && x0 < x1 && x1 <= w && 0.0 <= y0 && y0 < y1 && y1 <= h) {

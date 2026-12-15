@@ -38,11 +38,11 @@ use std::time::Instant;
 pub(super) use access::transfer::{transfer_window, transfer_window_with_seq};
 pub(super) use displays::changes::{ChangeCountHold, hold_change_counting};
 pub(super) use displays::lifetime::{display, ended_during_lifetime, ended_during_lifetime_in};
-pub(super) use elements::own_windows;
 pub(crate) use input::keyboard_borrow::sync_glow;
 pub(super) use input::popups::AIMED_POPUP;
 pub(crate) use input::release_hold;
 pub(super) use input::{replay, target};
+pub(super) use int_gate::whole as whole_int;
 pub(super) use queue::front_drive::{Drive, Step};
 pub(super) use queue::resolve_queue_intent;
 pub(crate) use windows::place_lifecycle::place;
@@ -53,8 +53,9 @@ pub(crate) use windows::reopen::{
     reopened_user_took_for,
 };
 pub(crate) use windows::strays::catch_again;
+pub(super) use wire::{Args, own_windows};
 
-type Params = Map<String, Value>;
+pub(super) type Params = Map<String, Value>;
 
 struct CallGuard {
     dropped: std::sync::Arc<parking_lot::Mutex<Vec<(String, u64)>>>,
@@ -108,11 +109,10 @@ pub(crate) async fn handle(
     // once it's done, as after keys.
     let pointer = parsed
         .is_some_and(ControlMethod::focuses_target_window)
-        .then(|| Args(&p).int("displayId"))
-        .flatten()
-        .map(cast::display_id);
+        .then(|| wire::opt_display_id(&Args::new(&p)))
+        .flatten();
     let timeline = recorded(parsed, &p);
-    let shown = Args(&p).int("displayId").map(cast::display_id);
+    let shown = wire::opt_display_id(&Args::new(&p));
     let user_disp = shown.is_some_and(|id| is_user_display(&core, id, cx));
     let call_guard = (!method.starts_with("debug"))
         .then(|| begin_session_call(&core, connection, &p, shown, cx))
@@ -123,9 +123,10 @@ pub(crate) async fn handle(
     let purpose = crate::control::turn::purpose_arg(&p)?;
     let promise = crate::control::turn::promise_arg(&p, turn)?;
     let _expect_secs = crate::control::turn::expect_seconds_arg(&p)?;
-    let turn_window = Args(&p).int("windowId").map(cast::id32);
+    let turn_window = wire::window_id_arg(&Args::new(&p)).map(cast::id32);
     let agent_call = !method.starts_with("debug") && !user_disp;
-    let only_turn = parsed == Some(ControlMethod::SetDisposition) && !p.contains_key("disposition");
+    let only_turn =
+        parsed == Some(ControlMethod::SetDisposition) && !wire::has_disposition(&Args::new(&p));
     // A call that names a window away on a visit fails at once.
     if agent_call
         && let (Some(id), Some(window)) = (shown, turn_window)
@@ -165,11 +166,7 @@ pub(crate) async fn handle(
     // What this input does to a held pop-up: typing keeps the hold
     // (`popup_hold::Next`).
     let display_op = parsed.and_then(ControlMethod::display_op);
-    let next = agent_screen_model::popup_hold::Next::of(
-        display_op,
-        p.get("keys").and_then(Value::as_str),
-        p.get("text").and_then(Value::as_str),
-    );
+    let next = wire::popup_hold_next(display_op, &Args::new(&p));
     // The menus open at the agent's last call, for this input.
     let seen = shown.map(open_menus).unwrap_or_default();
     let mut reply = handle_one(core.clone(), connection, method, p, cx).await;
@@ -243,7 +240,7 @@ fn begin_session_call(
     shown: Option<DisplayId>,
     cx: &mut AsyncApp,
 ) -> Option<CallGuard> {
-    let named_key = Args(p).string("sessionKey").filter(|s| !s.is_empty());
+    let named_key = wire::session_key_arg(&Args::new(p));
     core.update(cx, |c, cx| {
         c.drain_dropped_calls();
         let now_ms = c.elapsed_ms();
@@ -423,7 +420,7 @@ async fn before_input(
     if !user_disp
         && let Some(m) = parsed
         && m.checks_aimed_popup()
-        && let Some(aim) = popup_still_open(core, id, m, p, cx).await?
+        && let Some(aim) = popup_still_open(core, id, m, &Args::new(p), cx).await?
     {
         p.insert(AIMED_POPUP.into(), aim.to_json());
     }
@@ -452,7 +449,8 @@ async fn on_phone(
     if method.starts_with("debug") || parsed.is_some_and(ControlMethod::is_display_creation) {
         return None;
     }
-    let id = cast::display_id(Args(p).int("displayId")?);
+    let args = Args::new(p);
+    let id = wire::opt_display_id(&args)?;
     let phone = crate::control::phone::phone_for(core, id, cx)?;
     Some(
         crate::control::phone::on_display(
@@ -461,7 +459,7 @@ async fn on_phone(
             (method, parsed),
             id,
             &phone,
-            &Args(p),
+            &args,
             cx,
         )
         .await
@@ -473,7 +471,7 @@ async fn on_phone(
 /// the action and its arguments, in screenshot pixels as the agent gave them.
 fn recorded(method: Option<ControlMethod>, p: &Params) -> Option<(DisplayId, Value)> {
     let m = method.filter(|m| m.is_recorded_action())?;
-    let id = cast::display_id(Args(p).int("displayId")?);
+    let id = wire::opt_display_id(&Args::new(p))?;
     if !crate::mac::recording::is_recording(id) {
         return None;
     }
@@ -558,7 +556,7 @@ pub(super) fn usable(
     method: Option<ControlMethod>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
-    let named = p.string("sessionKey").filter(|k| !k.is_empty());
+    let named = wire::session_key_arg(p);
     core.read_with(cx, |c, _| {
         let Some(d) = c.displays.get(id) else {
             // Gone or never there: the method's own lookup says which.
@@ -614,46 +612,4 @@ fn reply(value: Value) -> Reply {
 pub(crate) fn forget_display(id: DisplayId) {
     forget_action(id);
     forget_grab(id);
-}
-
-/// Loosely typed request parameters from JSON.
-pub(super) struct Args<'a>(pub(super) &'a Params);
-
-impl Args<'_> {
-    pub(super) fn string(&self, key: &str) -> Option<String> {
-        self.0.get(key)?.as_str().map(String::from)
-    }
-    pub(super) fn number(&self, key: &str) -> Option<f64> {
-        self.0.get(key)?.as_f64()
-    }
-    /// `None` when the key is absent or not a whole number; `handle`'s
-    /// `int_gate` has refused a fractional one already.
-    pub(super) fn int(&self, key: &str) -> Option<i64> {
-        int_gate::whole(self.0.get(key)?)
-    }
-    pub(super) fn bool(&self, key: &str) -> Option<bool> {
-        self.0.get(key)?.as_bool()
-    }
-    pub(super) fn flag(&self, key: &str) -> bool {
-        self.bool(key) == Some(true)
-    }
-    pub(super) fn require(&self, key: &str) -> Result<f64, ControlError> {
-        self.number(key)
-            .ok_or_else(|| ControlError::invalid(format!("{key} is required")))
-    }
-    /// A string the method cannot run without: missing, empty or not a
-    /// string is an error, never an empty default.
-    pub(super) fn require_str(&self, key: &str) -> Result<&str, ControlError> {
-        self.0
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ControlError::invalid(format!("{key} must be a non-empty string")))
-    }
-    /// An integer the method cannot run without: missing or not a number
-    /// is an error, never `0`.
-    pub(super) fn require_int(&self, key: &str) -> Result<i64, ControlError> {
-        self.int(key)
-            .ok_or_else(|| ControlError::invalid(format!("{key} must be an integer")))
-    }
 }

@@ -5,9 +5,7 @@ use super::displays::changes::watch_for_changes;
 use super::displays::lifetime::ended_error;
 use super::displays::{create, end_display};
 use super::elements::watch::{cancel_wait_for_change, wait_for_change};
-use super::elements::{
-    add_app_note_placed, element_action, element_operation, window_state_action,
-};
+use super::elements::{add_app_note_placed, element_action, window_state_action};
 use super::input::keyboard::{hold_key, key_action, type_action};
 use super::input::mouse::{click_action, drag_action, mouse_button_action};
 use super::input::{cursor_position, finish_arm, move_pointer, scroll};
@@ -23,13 +21,13 @@ use super::user_display::{
 };
 use super::windows::place::place_window_action;
 use super::windows::{list_strays, list_windows, set_disposition};
-use super::{Args, Params, needs_permissions, permitted, reply, usable};
-use crate::control::server::cast;
+use super::{Args, Params, needs_permissions, permitted, reply, usable, wire};
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::cg;
 use crate::model::{DisplayId, EndReason};
 use agent_screen_mcp::protocol::ControlMethod;
+use agent_screen_model::input_queue::FrontMethod;
 use gpui::{AsyncApp, Entity};
 use serde_json::Value;
 use std::ops::ControlFlow;
@@ -42,7 +40,7 @@ pub(super) async fn handle_one(
     p: Params,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let display_id = p.get("displayId").and_then(Value::as_i64);
+    let display_id = wire::opt_display_id(&Args::new(&p));
     let span = tracing::debug_span!(
         "control.dispatch",
         connection,
@@ -69,11 +67,11 @@ async fn handle_one_inner(
     p: Params,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let p = Args(&p);
+    let args = Args::new(&p);
     let parsed = ControlMethod::parse(method);
     // A phone has its own access rules and needs no Mac permission.
-    if parsed == Some(ControlMethod::UseDisplay) && p.string("phone").is_some() {
-        return crate::control::phone::use_phone(&core, connection, &p, cx)
+    if parsed == Some(ControlMethod::UseDisplay) && wire::has_phone_arg(&args) {
+        return crate::control::phone::use_phone(&core, connection, &args, cx)
             .await
             .and_then(reply);
     }
@@ -81,8 +79,8 @@ async fn handle_one_inner(
     if parsed == Some(ControlMethod::UseDisplay) && !crate::autonomy::user_displays() {
         return Err(user_displays_off());
     }
-    admit(&core, connection, method, parsed, &p, cx).await?;
-    let (acting, acting_user) = match before_action(&core, connection, parsed, &p, cx).await {
+    admit(&core, connection, method, parsed, &args, cx).await?;
+    let (acting, acting_user) = match before_action(&core, connection, parsed, &args, cx).await {
         ControlFlow::Break(reply) => return reply,
         ControlFlow::Continue(acting) => acting,
     };
@@ -92,12 +90,12 @@ async fn handle_one_inner(
         }
     };
     if let Some(m) = parsed
-        && let Some(reply) = route_acting(&core, connection, m, &p, refresh_acted, cx).await
+        && let Some(reply) = route_acting(&core, connection, m, &args, refresh_acted, cx).await
     {
         return reply;
     }
     let result = match parsed {
-        Some(m) => route_plain(&core, connection, m, &p, cx).await,
+        Some(m) => route_plain(&core, connection, m, &args, cx).await,
         None => debug_or_unknown(&core, connection, method, &p, cx).await,
     };
     refresh_acted();
@@ -114,9 +112,8 @@ async fn admit(
 ) -> Result<(), ControlError> {
     let scoped_display = (!parsed.is_some_and(ControlMethod::is_display_creation)
         && !method.starts_with("debug"))
-    .then(|| p.int("displayId"))
-    .flatten()
-    .map(cast::display_id);
+    .then(|| wire::opt_display_id(p))
+    .flatten();
     // Capture the display's kind, lifetime, owner session, ended state, and any
     // recorded ending BEFORE any async wait (permissions or screen-lock check)
     // so a detach, dismissal, or handle reuse during that wait never binds a
@@ -167,9 +164,8 @@ async fn admit(
     }
     if !parsed.is_some_and(ControlMethod::is_display_creation)
         && !method.starts_with("debug")
-        && let Some(id) = p.int("displayId")
+        && let Some(id) = wire::opt_display_id(p)
     {
-        let id = cast::display_id(id);
         usable(core, connection, p, id, parsed, cx)?;
         if let Some(op) = parsed.and_then(ControlMethod::display_op)
             && let Some(kind) = core.read_with(cx, |c, _| c.displays.get(id).map(|d| d.kind))
@@ -191,7 +187,7 @@ fn check_binding(
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     if let Some(binding) = binding {
-        let named = p.string("sessionKey").filter(|k| !k.is_empty());
+        let named = wire::session_key_arg(p);
         let (unchanged, own, reason) = core.read_with(cx, |c, _| {
             let mine = named.as_ref().or_else(|| c.sessions.get(&connection));
             let own = mine.is_some() && binding.session.as_ref() == mine;
@@ -219,7 +215,7 @@ fn check_binding(
         }
     } else {
         // The display was not attached/created when the request arrived.
-        let named = p.string("sessionKey").filter(|k| !k.is_empty());
+        let named = wire::session_key_arg(p);
         let (exists_now, own_ending) = core.read_with(cx, |c, _| {
             let exists = c.displays.get(id).is_some();
             let mine = named.as_ref().or_else(|| c.sessions.get(&connection));
@@ -250,9 +246,8 @@ async fn before_action(
     // the agent's; the kept catches go by this.
     let acting = parsed
         .is_some_and(ControlMethod::is_acting)
-        .then(|| p.int("displayId"))
-        .flatten()
-        .map(cast::display_id);
+        .then(|| wire::opt_display_id(p))
+        .flatten();
     let acting_user = acting.is_some_and(|id| is_user_display(core, id, cx));
     // The same action again after input_pending: it waits on the queued front
     // request, or reads what came of it, and never sends input twice.
@@ -262,7 +257,7 @@ async fn before_action(
         && let Some(id) = acting
     {
         let op = if m == ControlMethod::ElementAction {
-            element_operation(p)
+            wire::element_operation(p)
         } else {
             crate::control::front_queue::operation(m, p)
         };
@@ -286,10 +281,10 @@ async fn before_action(
     // A queued key or type checks no target: a window launched or placed
     // since could take it, so these replace the queued request too.
     if parsed.is_some_and(ControlMethod::replaces_front_queue_on_window_move)
-        && let Some(id) = p.int("displayId")
-        && !is_user_display(core, cast::display_id(id), cx)
+        && let Some(id) = wire::opt_display_id(p)
+        && !is_user_display(core, id, cx)
     {
-        crate::control::front_queue::replaced_by(core, connection, cast::display_id(id), cx);
+        crate::control::front_queue::replaced_by(core, connection, id, cx);
     }
     ControlFlow::Continue((acting, acting_user))
 }
@@ -302,23 +297,14 @@ async fn route_acting(
     refresh_acted: impl Fn(),
     cx: &mut AsyncApp,
 ) -> Option<Reply> {
-    Some(match method {
-        ControlMethod::Click | ControlMethod::Type | ControlMethod::Key => {
-            let (front_method, first) = match method {
-                ControlMethod::Click => (
-                    agent_screen_model::input_queue::FrontMethod::Click,
-                    click_action(core, connection, p, cx).await,
-                ),
-                ControlMethod::Type => (
-                    agent_screen_model::input_queue::FrontMethod::Type,
-                    type_action(core, connection, p, cx).await,
-                ),
-                _ => (
-                    agent_screen_model::input_queue::FrontMethod::Key,
-                    key_action(core, connection, p, cx).await,
-                ),
-            };
-            let first = finish_arm(first, refresh_acted);
+    if let Some(front_method) = method.front_method() {
+        let first = match front_method {
+            FrontMethod::Click => click_action(core, connection, p, cx).await,
+            FrontMethod::Type => type_action(core, connection, p, cx).await,
+            FrontMethod::Key => key_action(core, connection, p, cx).await,
+        };
+        let first = finish_arm(first, refresh_acted);
+        return Some(
             crate::control::front_queue::queue_if_blocked(
                 core,
                 connection,
@@ -328,8 +314,10 @@ async fn route_acting(
                 None,
                 cx,
             )
-            .await
-        }
+            .await,
+        );
+    }
+    Some(match method {
         ControlMethod::Move => {
             finish_arm(move_pointer(core, connection, p, cx).await, refresh_acted)
         }
@@ -377,7 +365,7 @@ async fn route_plain(
         ControlMethod::Screenshot => screenshot(core, p, cx).await,
         ControlMethod::InputQueue => input_queue_action(core, connection, p, cx).await,
         ControlMethod::CursorPosition => cursor_position(core, p, cx).await,
-        ControlMethod::ListWindows if super::wire::list_windows_strays(p) => {
+        ControlMethod::ListWindows if wire::list_windows_strays(p) => {
             list_strays(core, p, cx).await
         }
         ControlMethod::ListWindows => list_windows(core, p, cx).await,
@@ -386,13 +374,12 @@ async fn route_plain(
         ControlMethod::WaitForChange => wait_for_change(core, connection, p, cx).await,
         ControlMethod::CancelWaitForChange => cancel_wait_for_change(connection, p),
         ControlMethod::LaunchApp => launch_app(core, p, cx).await,
-        other => route_help(core, connection, other, p, cx).await,
+        other => route_help(core, other, p, cx).await,
     }
 }
 
 async fn route_help(
     core: &Entity<Core>,
-    connection: u64,
     method: ControlMethod,
     p: &Args<'_>,
     cx: &mut AsyncApp,
@@ -409,7 +396,10 @@ async fn route_help(
         ControlMethod::WindowAccess => window_access(core, p, cx).await,
         ControlMethod::WithdrawControlRequest => withdraw_control_request(core, p, cx),
         ControlMethod::WaitForControl => wait_for_control(core, p, cx).await,
-        other => debug_or_unknown(core, connection, other.as_ref(), p, cx).await,
+        other => Err(ControlError::invalid(format!(
+            "unknown method {}",
+            other.as_ref()
+        ))),
     }
 }
 
@@ -430,7 +420,7 @@ async fn debug_or_unknown(
     core: &Entity<Core>,
     connection: u64,
     method: &str,
-    p: &Args<'_>,
+    p: &Params,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     match crate::control::debug::handle(core, connection, method, p, cx).await {

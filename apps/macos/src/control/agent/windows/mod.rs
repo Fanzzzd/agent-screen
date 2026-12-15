@@ -509,19 +509,17 @@ pub(super) async fn set_disposition(
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
     // Only a turn or purpose: `handle` applies it as the call ends (ADR 0030, #412).
-    if !p.0.contains_key("disposition") {
-        if crate::control::turn::turn_arg(p.0)?.is_none()
-            && crate::control::turn::purpose_arg(p.0)?.is_none()
-        {
-            return Err(ControlError::invalid(
-                "disposition, turn, or purpose is required",
-            ));
+    let (wanted, disposition) = match super::wire::set_disposition_params(p)? {
+        super::wire::SetDispositionParams::TurnOnly => {
+            // A window this display has no say in fails as the turn is
+            // applied, in the same step (#542).
+            return Ok(json!({}));
         }
-        // A window this display has no say in fails as the turn is
-        // applied, in the same step (#542).
-        return Ok(json!({}));
-    }
-    let wanted = p.int("windowId");
+        super::wire::SetDispositionParams::Disposition {
+            window_id,
+            disposition,
+        } => (window_id, disposition),
+    };
     let window = off(cx, move || {
         let w = wanted?;
         windows::on_display(id)
@@ -534,7 +532,6 @@ pub(super) async fn set_disposition(
             "no window with that id on display {id}; call list_windows for its windows"
         ))
     })?;
-    let disposition = super::wire::disposition_arg(p)?;
     let handed_over = core.update(cx, |c, cx| {
         let d = c.displays.get_mut(id)?;
         d.set_disposition(window.target, disposition);

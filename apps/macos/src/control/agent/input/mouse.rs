@@ -110,8 +110,7 @@ impl DragCall<'_> {
             self.modifiers,
         );
         live_user_display_guard(core, binding, cx)?;
-        let button =
-            Button::parse(p.string("button").as_deref().unwrap_or("left")).unwrap_or(Button::Left);
+        let button = super::super::wire::drag_button_or_left(p);
         let target_pid = hit_user_display_at(from, cx).await?;
         // Also reject dragging onto Agent Screen's own UI at enqueue time.
         let _ = hit_user_display_at(to, cx).await?;
@@ -267,10 +266,11 @@ impl DragCall<'_> {
             return Err(busy);
         }
         if dragged == Sent::Nowhere {
+            let (fx, fy) = super::super::wire::drag_origin_hint(p);
             return Err(ControlError::not_found(format!(
                 "nothing at ({}, {}) to drag",
-                crate::num::round_i64(p.number("fromX").unwrap_or(0.0)),
-                crate::num::round_i64(p.number("fromY").unwrap_or(0.0))
+                crate::num::round_i64(fx),
+                crate::num::round_i64(fy)
             )));
         }
         Ok(Arm::Finish(Ok(json!({ "route": "posted" }))))

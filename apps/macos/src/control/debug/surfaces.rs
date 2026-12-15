@@ -1,6 +1,5 @@
 use super::windows_debug::transit_state;
-use super::{Args, AsyncApp, ControlError, Core, Entity, Value, json, off};
-use crate::control::agent::{display, usable};
+use super::{Args, AsyncApp, ControlError, Core, Entity, Value, display, json, off, usable};
 use crate::control::server::cast;
 use crate::mac::cg;
 use crate::model::{DisplayId, WindowTarget};

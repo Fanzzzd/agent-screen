@@ -1,6 +1,6 @@
-use super::{Args, AsyncApp, ControlError, Core, Entity, Value, display, json, off};
 #[cfg(debug_assertions)]
-use crate::control::agent::usable;
+use super::usable;
+use super::{Args, AsyncApp, ControlError, Core, Entity, Value, display, json, off};
 use crate::control::server::cast;
 #[cfg(debug_assertions)]
 use crate::mac::cg;

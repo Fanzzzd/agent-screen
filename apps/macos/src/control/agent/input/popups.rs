@@ -1,6 +1,6 @@
 //! Keeps the pop-ups shown to an agent tied to its next input.
 
-use super::super::{Args, Params};
+use super::super::Args;
 use super::{global, takeover};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -61,7 +61,7 @@ impl Aimed {
 
 /// The pop-up a click, press or drag is aimed at (`AIMED_POPUP`), if any.
 pub(in crate::control::agent) fn aimed_popup(p: &Args<'_>) -> Option<Aimed> {
-    let aim = p.0.get(AIMED_POPUP)?;
+    let aim = super::super::wire::aimed_popup_value(p)?;
     Some(Aimed {
         window: u32::try_from(aim.get("window")?.as_u64()?).ok()?,
         at: (aim.get("x")?.as_f64()?, aim.get("y")?.as_f64()?),
@@ -97,31 +97,24 @@ fn press_point(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Option<(f64, f64)> {
-    let (x, y) = match method {
-        ControlMethod::Drag => (p.number("fromX"), p.number("fromY")),
-        _ => (p.number("x"), p.number("y")),
-    };
-    match (x, y) {
-        (Some(x), Some(y)) => global(core, id, x, y, cx).ok(),
-        _ if method == ControlMethod::MouseDown => pointer_point(core, id, cx),
-        _ => None,
+    match super::super::wire::popup_point(method, p) {
+        Some((x, y)) => global(core, id, x, y, cx).ok(),
+        None if method == ControlMethod::MouseDown => pointer_point(core, id, cx),
+        None => None,
     }
 }
 
 /// The refusal of a click, press or drag aimed at a pop-up that is no
 /// longer at its point, with nothing sent.
 pub(in crate::control::agent) fn popup_closed(id: DisplayId, p: &Args<'_>) -> ControlError {
-    let (action, x, y) = match (p.number("fromX"), p.number("fromY")) {
-        (Some(x), Some(y)) => ("drag", Some(x), Some(y)),
-        _ => ("click", p.number("x"), p.number("y")),
-    };
-    let at = match (x, y) {
-        (Some(x), Some(y)) => format!(
+    let (action, coords) = super::super::wire::popup_click_or_drag_point(p);
+    let at = match coords {
+        Some((x, y)) => format!(
             " at ({}, {})",
             crate::num::round_i64(x),
             crate::num::round_i64(y)
         ),
-        _ => " under the pointer".into(),
+        None => " under the pointer".into(),
     };
     ControlError::failed(format!(
         "{} It was a pop-up the app drew{at}, and the {action} would have landed on the window under it. Some apps show their pop-ups only while they are in front, and close them when the user's front app comes back. Take a screenshot and open the pop-up again, with real_input: true if a background click opens none: Agent Screen then keeps the app in front until your next action on this display. Choose in the pop-up in that next call",
@@ -243,12 +236,12 @@ pub(in crate::control::agent) async fn popup_still_open(
     core: &Entity<Core>,
     id: DisplayId,
     method: ControlMethod,
-    p: &Params,
+    p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Option<Aimed>, ControlError> {
     // A release aims at nothing, and a point outside the screenshot is
     // the call's own error.
-    let Some(at) = press_point(core, id, method, &Args(p), cx) else {
+    let Some(at) = press_point(core, id, method, p, cx) else {
         return Ok(None);
     };
     let aim = SHOWN.with(|m| {
@@ -267,7 +260,7 @@ pub(in crate::control::agent) async fn popup_still_open(
         }));
     }
     forget_shown(id);
-    Err(popup_closed(id, &Args(p)))
+    Err(popup_closed(id, p))
 }
 
 /// A click aimed at a pop-up was refused: the same click again goes to

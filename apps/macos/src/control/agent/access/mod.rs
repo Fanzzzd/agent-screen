@@ -101,15 +101,9 @@ pub(super) fn chat_control(
     core: &Entity<Core>,
     id: DisplayId,
     words: &str,
-    control: Option<&str>,
+    to_user: bool,
     cx: &mut AsyncApp,
-) -> Result<Value, ControlError> {
-    let words = access::user_instruction(words).map_err(ControlError::invalid)?;
-    let to_user = match control {
-        None | Some("agent") => false,
-        Some("user") => true,
-        Some(_) => return Err(ControlError::invalid("control must be agent or user")),
-    };
+) -> Value {
     let action = if to_user {
         ChatAction::Pause
     } else {
@@ -124,7 +118,7 @@ pub(super) fn chat_control(
         if let Some(access) = c.displays.access_mut(id) {
             access.last = Some(Instruction {
                 action,
-                text: words.clone(),
+                text: words.to_string(),
             });
         }
         cx.notify();
@@ -134,10 +128,10 @@ pub(super) fn chat_control(
         "display {id}: {} on the user's words as the agent relayed them: {words:?} (changed: {changed})",
         action.as_str()
     );
-    Ok(json!({
+    json!({
         "control": if to_user { "user" } else { "agent" },
         "changed": changed,
-    }))
+    })
 }
 
 /// The session's Window Access as the agent and scripts read it from
