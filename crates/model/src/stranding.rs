@@ -97,22 +97,34 @@ pub fn stranded(
 }
 
 /// Where a window of the user's app that opened on an Agent Display goes
-/// back to, decided when it opens: `home`, the user's screen its watch
-/// noted, while it is still one of the user's displays and no Agent
-/// Display overlaps its middle, else `user_screen`, the bounds of the
-/// display `cg::user_screen` picks now. None while there is none: after a
-/// reconfiguration `home` may be an Agent Display's place, and moving the
-/// window there would claim it.
+/// back to, decided when it opens: the first of `home` (the user's screen
+/// its watch noted), `user_screen` (the display `cg::user_screen` picks
+/// now) and the other user displays in `screens` whose middle is on a user
+/// display and on no Agent Display or closet. None while there is none:
+/// after a reconfiguration `home` may be an Agent Display's place, and
+/// moving the window there would claim it.
 pub fn return_area(home: Rect, screens: &[Screen], user_screen: Option<Rect>) -> Option<Rect> {
-    let mid = home.mid();
+    let users = screens
+        .iter()
+        .filter(|s| s.role == DisplayRole::User)
+        .map(|s| s.bounds);
+    std::iter::once(home)
+        .chain(user_screen)
+        .chain(users)
+        .find(|area| users_only_at(area.mid(), screens))
+}
+
+/// Whether `point` is on a display of the user's and on no Agent Display
+/// or closet.
+fn users_only_at(point: (f64, f64), screens: &[Screen]) -> bool {
     let mut on_user = false;
-    for screen in screens.iter().filter(|s| s.bounds.contains(mid)) {
+    for screen in screens.iter().filter(|s| s.bounds.contains(point)) {
         if screen.role != DisplayRole::User {
-            return user_screen;
+            return false;
         }
         on_user = true;
     }
-    if on_user { Some(home) } else { user_screen }
+    on_user
 }
 
 /// Whether `point` is on a display of the user's and on no display that

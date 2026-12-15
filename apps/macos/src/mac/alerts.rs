@@ -67,7 +67,10 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
             mid_x - window.bounds.width / 2.0,
             (mid_y - window.bounds.height / 2.0).max(home.y + 40.0),
         );
-        if super::ax::set_position(&element, at.0, at.1) {
+        let moving = super::claims::moving(id);
+        let placed = super::ax::set_position(&element, at.0, at.1);
+        drop(moving);
+        if placed {
             if on_closet {
                 FROM_CLOSET.lock().insert(id);
             }

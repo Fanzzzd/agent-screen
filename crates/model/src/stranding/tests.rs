@@ -455,3 +455,26 @@ fn the_closet_is_never_where_a_window_returns() {
     // screen instead.
     assert_eq!(return_area(home, &screens, Some(external)), Some(external));
 }
+
+#[test]
+fn a_fallback_on_the_closet_is_passed_over() {
+    let built_in = rect(0.0, 0.0, 1512.0, 982.0);
+    let external = rect(1512.0, 0.0, 1920.0, 1080.0);
+    let screens = [
+        screen(1, built_in, User),
+        screen(3, rect(0.0, 0.0, 800.0, 600.0), Closet),
+        screen(2, external, User),
+    ];
+    // The built-in is main, so `cg::user_screen` picks it, and the closet
+    // overlaps its middle: the external display takes the window.
+    assert_eq!(
+        return_area(built_in, &screens, Some(built_in)),
+        Some(external)
+    );
+    // With no user display clear of the closet, the window stays.
+    let only = [
+        screen(1, built_in, User),
+        screen(3, rect(0.0, 0.0, 800.0, 600.0), Closet),
+    ];
+    assert_eq!(return_area(built_in, &only, Some(built_in)), None);
+}

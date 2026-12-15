@@ -238,6 +238,7 @@ pub(crate) fn restore_frame(window: &AXUIElement, frame: Rect) -> bool {
 /// Put a window back at an exact frame for a caller that holds its
 /// process's input gate itself, as a real-input loan does.
 pub(crate) fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
+    let _moving = window_id(window).map(crate::mac::claims::moving);
     let write = |name: &str, value: Option<CFRetained<AXValue>>| {
         // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app only makes the request return an error.
         value.is_some_and(|v| unsafe {
