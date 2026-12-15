@@ -308,7 +308,7 @@ struct Seen {
 /// switch.
 pub(crate) fn install() {
     if !enabled() {
-        log::info!("passthrough: off (AGENTSCREEN_NO_PASSTHROUGH)");
+        tracing::info!("passthrough: off (AGENTSCREEN_NO_PASSTHROUGH)");
         return;
     }
     background_cursor();
@@ -319,11 +319,11 @@ pub(crate) fn install() {
     tap::install();
     match ahead_of_private_press() {
         Some(true) => {}
-        Some(false) => log::error!(
+        Some(false) => tracing::error!(
             "passthrough: the private press's tap registered after this one and takes presses first: {:?}",
             crate::mac::ready::order()
         ),
-        None => log::warn!(
+        None => tracing::warn!(
             "passthrough: missing or disabled HID tap: {:?}",
             crate::mac::ready::order()
         ),
@@ -332,7 +332,7 @@ pub(crate) fn install() {
         .name("passthrough-watch".into())
         .spawn(watch::run)
     {
-        log::warn!("passthrough: no watch thread: {error}");
+        tracing::warn!("passthrough: no watch thread: {error}");
     }
 }
 
@@ -372,7 +372,7 @@ fn background_cursor() {
         )
     };
     if main.is_null() || set.is_null() {
-        log::warn!("passthrough: no SLSSetConnectionProperty; the cursor may not hide");
+        tracing::warn!("passthrough: no SLSSetConnectionProperty; the cursor may not hide");
         return;
     }
     let key = objc2_core_foundation::CFString::from_static_str("SetsCursorInBackground");
@@ -392,7 +392,7 @@ fn background_cursor() {
         )
     };
     if error != 0 {
-        log::warn!("passthrough: SetsCursorInBackground failed ({error})");
+        tracing::warn!("passthrough: SetsCursorInBackground failed ({error})");
     }
 }
 

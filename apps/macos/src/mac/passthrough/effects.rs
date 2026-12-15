@@ -85,7 +85,7 @@ pub(super) fn apply(
             }
             Effect::WarpTo(p) => {
                 if !os.warp(p) {
-                    log::warn!("passthrough: the warp to {p:?} was refused");
+                    tracing::warn!("passthrough: the warp to {p:?} was refused");
                     if entering {
                         applied = Applied::EntryFailed;
                         break;
@@ -135,7 +135,7 @@ fn undo_entry(os: &mut impl Os, s: &mut Shared, event: Option<&CGEvent>, tapped:
     let mut effects = s.state.end(Leave::EntryFailed, &g);
     // The cursor never got to the display: it stays where it is.
     effects.retain(|e| !matches!(e, Effect::WarpTo(_)));
-    log::warn!("passthrough: macOS refused the entry at {drawn:?}; it is undone");
+    tracing::warn!("passthrough: macOS refused the entry at {drawn:?}; it is undone");
     s.reporter.leave();
     if let Some(event) = event {
         os.set_location(event, drawn);
@@ -156,7 +156,7 @@ fn reassociate(os: &mut impl Os, s: &mut Shared) {
             s.recovery_tries = 0;
         }
         Associated::Failed => {
-            log::warn!("passthrough: attaching the mouse again was refused; the watch retries");
+            tracing::warn!("passthrough: attaching the mouse again was refused; the watch retries");
         }
     }
 }
@@ -168,7 +168,7 @@ fn set_cursor_hidden(os: &mut impl Os, s: &mut Shared, hide: bool) {
     if os.cursor_hidden(hide) {
         s.hidden = hide;
     } else {
-        log::warn!(
+        tracing::warn!(
             "passthrough: the cursor's {} was refused",
             if hide { "hide" } else { "show" }
         );
@@ -191,7 +191,9 @@ pub(super) fn recover(os: &mut impl Os, s: &mut Shared) -> bool {
         if os.warp(p) {
             s.pending_warp = None;
         } else if s.recovery_tries >= WARP_TRIES {
-            log::warn!("passthrough: the warp to {p:?} kept failing; the mouse is attached anyway");
+            tracing::warn!(
+                "passthrough: the warp to {p:?} kept failing; the mouse is attached anyway"
+            );
             s.pending_warp = None;
         }
     }
@@ -204,7 +206,7 @@ pub(super) fn recover(os: &mut impl Os, s: &mut Shared) -> bool {
     let left = s.needs_recovery();
     if !left {
         s.recovery_tries = 0;
-        log::info!("passthrough: the leave's refused steps went through");
+        tracing::info!("passthrough: the leave's refused steps went through");
     }
     left
 }
@@ -239,7 +241,7 @@ pub(super) fn note_leave(
         "warp": warp.map(point_json),
         "ms": crate::mac::activity::now_ms(),
     });
-    log::info!("passthrough: off ({why:?}) at {warp:?}");
+    tracing::info!("passthrough: off ({why:?}) at {warp:?}");
     GUARD.lock().last_leave = Some((Instant::now(), warp.unwrap_or(drawn)));
     s.stats.leaves.push(leave);
     if s.stats.leaves.len() > 32 {

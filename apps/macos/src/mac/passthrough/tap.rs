@@ -75,7 +75,7 @@ pub(super) fn install() {
                     std::ptr::null_mut(),
                 )
             }) else {
-                log::warn!("passthrough: no event tap");
+                tracing::warn!("passthrough: no event tap");
                 return;
             };
             let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
@@ -90,14 +90,14 @@ pub(super) fn install() {
             if TAP.set(Tap(tap)).is_err() {
                 return;
             }
-            log::info!("passthrough: on");
+            tracing::info!("passthrough: on");
             crate::mac::ready::registered(crate::mac::ready::PASSTHROUGH);
             ready.signal();
             CFRunLoop::run();
         });
     match spawned {
         Ok(_) => made.wait("passthrough"),
-        Err(error) => log::warn!("passthrough: no tap thread: {error}"),
+        Err(error) => tracing::warn!("passthrough: no tap thread: {error}"),
     }
 }
 
@@ -115,7 +115,7 @@ unsafe extern "C-unwind" fn seen(
         kind,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        log::warn!("passthrough: tap disabled ({kind:?}); enabling it again");
+        tracing::warn!("passthrough: tap disabled ({kind:?}); enabling it again");
         locked(|s, os| disabled(os, s));
         if let Some(tap) = TAP.get() {
             CGEvent::tap_enable(&tap.0, true);
@@ -265,7 +265,7 @@ fn declined(s: &mut Shared, input: Option<Input>, at: Point, why: &str) {
     s.stats.last_decline = Some(json!({
         "by": input_name(input), "pointer": point_json(at), "why": why,
     }));
-    log::debug!(
+    tracing::debug!(
         "passthrough: a {} at {at:?} stays off: {why}",
         input_name(input)
     );
@@ -421,7 +421,7 @@ fn note_enter(
         "by": input_name(input),
         "displayPoint": point_json(rules::map(at, g)),
     }));
-    log::info!(
+    tracing::info!(
         "passthrough: on display {:?} by {} at {at:?}",
         s.state.display(),
         input_name(input)

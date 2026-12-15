@@ -82,7 +82,7 @@ pub(super) fn install_keys() {
         Ok(_) => {
             KEYS.set(tx).ok();
         }
-        Err(error) => log::warn!("passthrough: no keyboard focus worker: {error}"),
+        Err(error) => tracing::warn!("passthrough: no keyboard focus worker: {error}"),
     }
 }
 
@@ -161,7 +161,7 @@ pub(super) fn resolve_press() {
         pid,
     });
     if let Some(pid) = pid {
-        log::debug!(
+        tracing::debug!(
             "passthrough: the user's press on display {} reached pid {pid}",
             press.display
         );

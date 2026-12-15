@@ -30,7 +30,7 @@ impl Made {
     /// Wait for the tap thread's signal. `what` names the tap in the log.
     pub(crate) fn wait(self, what: &str) {
         if self.0.recv().is_err() {
-            log::warn!("{what}: the tap thread ended before it reported");
+            tracing::warn!("{what}: the tap thread ended before it reported");
         }
     }
 }
