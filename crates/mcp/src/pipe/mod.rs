@@ -325,7 +325,10 @@ where
                             if replay(&mut opened.writer, initialize.as_ref(), notify).await {
                                 opened.replay_done = Some(done_rx);
                             } else {
-                                opened.replay.lock().take();
+                                // Leave `opened.replay` intact so the abandoned
+                                // connection's forwarder still swallows a late
+                                // synthetic reply if `initialize` was delivered
+                                // before the write failed on `initialized`.
                                 continue;
                             }
                         }
