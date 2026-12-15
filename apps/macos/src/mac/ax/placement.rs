@@ -146,7 +146,8 @@ pub(crate) fn set_element_frame_if(
     }
     // The displays may change since `cg::return_to` checked the frame: each
     // write checks its middle again once it has the App Turn.
-    let guard = || still_valid() && crate::mac::cg::still_clear(frame);
+    // Ownership again after the display lookup, which blocks.
+    let guard = || still_valid() && crate::mac::cg::still_clear(frame) && still_valid();
     move_element_with(window, frame, still_valid, || {
         let at = || set_position_if(window, frame.x, frame.y, guard);
         match at() {
@@ -231,7 +232,7 @@ fn move_element_with(
         // A return cut short, as by a display reconfiguration after its
         // first write, is done once the window is with the user anyway.
         Err(error) if crate::mac::claims::is_returning() => {
-            if id.is_some_and(crate::mac::cg::landed) {
+            if id.is_some_and(crate::mac::cg::landed_settled) {
                 tracing::info!(
                     "window {id:?}: a return was cut short ({error}) but it is back with the user"
                 );

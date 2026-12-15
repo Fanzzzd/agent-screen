@@ -680,3 +680,37 @@ fn a_return_cut_short_after_its_first_write_landed() {
     assert!(!landed(None, &[built_in]));
     assert!(!landed(Some(rect(0.0, 0.0, 0.0, 0.0)), &[built_in]));
 }
+
+#[test]
+fn an_interrupted_return_lands_once_an_overlapping_layout_settles() {
+    let at = Some(rect(356.0, 241.0, 800.0, 500.0));
+    let built_in = screen(1, rect(0.0, 0.0, 1512.0, 982.0), User);
+    // For a moment a spare overlaps the built-in where the window is; the
+    // retry sees the built-in clear.
+    let overlapping = [built_in, screen(736, rect(0.0, 0.0, 1280.0, 800.0), Agent)];
+    let settled = [
+        built_in,
+        screen(736, rect(1512.0, 0.0, 1280.0, 800.0), Agent),
+    ];
+    let layouts = [&overlapping[..], &settled[..]];
+    let read = core::cell::Cell::new(0);
+    let landed_now = || landed(at, layouts[read.get().min(1)]);
+    let clock = core::cell::Cell::new(0);
+    let now = || clock.get();
+    let wait = || {
+        read.set(read.get() + 1);
+        clock.set(clock.get() + 50);
+    };
+    assert!(!landed(at, &overlapping));
+    assert!(landed_within(landed_now, now, 500, wait));
+    assert_eq!(read.get(), 1, "released on the first retry");
+    // Still overlapped at the deadline: not landed, and the claim stays.
+    let clock = core::cell::Cell::new(0);
+    let always = || landed(at, &overlapping);
+    assert!(!landed_within(
+        always,
+        || clock.get(),
+        500,
+        || clock.set(clock.get() + 50)
+    ));
+}

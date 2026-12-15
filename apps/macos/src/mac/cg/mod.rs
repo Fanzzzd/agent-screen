@@ -351,6 +351,18 @@ pub(crate) fn landed(window: u32) -> bool {
     agent_screen_model::stranding::landed(window_bounds(window), &screens())
 }
 
+/// [`landed`], asked again every 50 ms for up to 0.5 s, as a claim's
+/// release waits for a move to settle (`claims::is_off`). Blocking.
+pub(crate) fn landed_settled(window: u32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    agent_screen_model::stranding::landed_within(
+        || landed(window),
+        std::time::Instant::now,
+        deadline,
+        || std::thread::sleep(std::time::Duration::from_millis(50)),
+    )
+}
+
 /// Whether `frame`'s middle is still the user's alone, on the displays now:
 /// rechecked just before a return writes it. Blocking.
 pub(crate) fn still_clear(frame: Rect) -> bool {

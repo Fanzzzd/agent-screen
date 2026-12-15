@@ -208,6 +208,27 @@ pub fn landed(frame: Option<Rect>, screens: &[Screen]) -> bool {
         .is_some_and(|frame| users_only_at(frame.mid(), screens))
 }
 
+/// Whether an interrupted return landed (`landed`), asked again after each
+/// `wait` until `now` reaches `deadline`: a layout may overlap the window
+/// for a moment while a reconfiguration settles, as a position write may
+/// take a moment to show.
+pub fn landed_within<T: PartialOrd + Copy>(
+    mut landed: impl FnMut() -> bool,
+    mut now: impl FnMut() -> T,
+    deadline: T,
+    mut wait: impl FnMut(),
+) -> bool {
+    loop {
+        if landed() {
+            return true;
+        }
+        if now() >= deadline {
+            return false;
+        }
+        wait();
+    }
+}
+
 /// Whether `point` is on a display of the user's and on no Agent Display
 /// or closet.
 pub fn users_only_at(point: (f64, f64), screens: &[Screen]) -> bool {
