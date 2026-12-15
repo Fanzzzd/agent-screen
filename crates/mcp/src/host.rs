@@ -3,9 +3,10 @@
 //! `AgentScreen mcp --v1` runs one over stdio, as MCP processes before the
 //! pipe did.
 
-use crate::control::{self, AppLink, Control};
+use crate::control::{self, AbortOnDrop, AppLink, Control};
 use crate::ledger::Ledger;
 use crate::pipe::Hello;
+use crate::protocol::{AgentReadyRequest, ControlMethod};
 use crate::session::{self, ClientEnv};
 use crate::tools::{self, Output, text};
 use rmcp::model::{
@@ -74,6 +75,8 @@ struct Host {
     client: Client,
     /// Whether the app has heard that this client loaded the tools.
     announced: AtomicBool,
+    /// Aborts any in-flight `agentReady` greeting if `Host` drops early.
+    announce_task: parking_lot::Mutex<Option<AbortOnDrop>>,
 }
 
 impl Host {
@@ -85,11 +88,12 @@ impl Host {
         }
         let client = session::pretty_client_name(client_name);
         let control = self.control.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             control
-                .greet("agentReady", json!({ "client": client }))
+                .greet(ControlMethod::AgentReady, &AgentReadyRequest { client })
                 .await;
         });
+        *self.announce_task.lock() = Some(AbortOnDrop(task.abort_handle()));
     }
 }
 
@@ -331,6 +335,7 @@ where
         control: Arc::new(Control::new(link, ledger)),
         client,
         announced: AtomicBool::new(false),
+        announce_task: parking_lot::Mutex::default(),
     };
     let service = host.serve((reader, writer)).await?;
     service.waiting().await?;

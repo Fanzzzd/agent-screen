@@ -219,16 +219,8 @@ mod publication_tests {
 
     #[test]
     fn failed_display_write_recovers_on_claim_with_the_real_publisher() {
-        let root = std::env::temp_dir().join(format!(
-            "agent-screen-publication-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs_err::create_dir(&root).unwrap();
-        let path = root.join("claims.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("claims.json");
         let mut state = Publication::new();
         // A directory at the temporary-file path makes the canonical write
         // fail without changing any user path or permission.
@@ -267,6 +259,5 @@ mod publication_tests {
             fs_err::read_to_string(&path).unwrap(),
             state.published().to_json()
         );
-        fs_err::remove_dir_all(root).unwrap();
     }
 }

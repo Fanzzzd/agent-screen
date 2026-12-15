@@ -251,11 +251,9 @@ fn a_session_adopts_only_apps_whose_pid_still_has_the_same_process() {
             executable: "/Applications/App.app/Contents/MacOS/App".into(),
         })
     }
-    let dir = std::env::temp_dir().join(format!("as-server-ledger-{}", std::process::id()));
-    fs_err::remove_dir_all(&dir).ok();
-    fs_err::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     // An earlier version's ledger file, which the store imports.
-    let file = dir.join("ledger-test.json");
+    let file = dir.path().join("ledger-test.json");
     let then = json!({ "start_us": 1, "executable": "/Applications/App.app/Contents/MacOS/App" });
     // The previous run: pid 100 still runs that app; macOS gave 666 to
     // another process since.
@@ -268,7 +266,7 @@ fn a_session_adopts_only_apps_whose_pid_still_has_the_same_process() {
         .to_string(),
     )
     .unwrap();
-    let store = agent_screen_store::Store::open(&dir, Some("test"));
+    let store = agent_screen_store::Store::open(dir.path(), Some("test"));
     let ledger = Ledger::persistent_with(Box::leak(Box::new(store)), identify, None);
     runtime().block_on(async {
         let fake = Arc::new(Fake::default());
@@ -283,7 +281,6 @@ fn a_session_adopts_only_apps_whose_pid_still_has_the_same_process() {
         );
         assert_eq!(params["adopt"], json!([100]));
     });
-    fs_err::remove_dir_all(&dir).ok();
 }
 
 async fn until(what: impl Fn() -> bool) -> bool {

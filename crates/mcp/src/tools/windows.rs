@@ -6,7 +6,10 @@ use super::schema::windows::{
     ListWindowsParams, PlaceWindowParams, WindowAccessActionParam, WindowAccessParams,
 };
 use crate::control::{Control, ControlError, Object};
-use crate::protocol::{ControlMethod, ListWindowsRequest, SetDispositionRequest};
+use crate::protocol::{
+    ControlMethod, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest, SetDispositionRequest,
+    WindowAccessRequest,
+};
 use crate::session::Session;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -16,7 +19,7 @@ pub(super) async fn list_windows(
     control: &Control,
 ) -> Result<Output, ControlError> {
     let reply = control
-        .call_typed(
+        .call(
             ControlMethod::ListWindows,
             &ListWindowsRequest {
                 display_id: p.display_id.0,
@@ -45,23 +48,24 @@ pub(super) async fn place_window(
         }
     }
     let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
-    let mut params = json!({
-        "displayId": p.display_id.0,
-        "windowId": p.window_id,
-        "app": p.app,
-        "timeoutSeconds": p.timeout_seconds,
-        "userInstruction": parse_user_instruction(p.user_instruction)?,
-    });
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    for (key, value) in asked {
-        params[key] = json!(value);
-    }
-    let reply = control.call("placeWindow", params).await?;
+    let reply = control
+        .call(
+            ControlMethod::PlaceWindow,
+            &PlaceWindowRequest {
+                display_id: p.display_id.0,
+                window_id: p.window_id,
+                app: p.app,
+                timeout_seconds: p.timeout_seconds,
+                user_instruction: parse_user_instruction(p.user_instruction)?,
+                purpose,
+                expect_seconds,
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+            },
+        )
+        .await?;
     let mut out = place_output(&reply, &asked);
     add_app_note(&mut out, &reply, session, control);
     Ok(Output::Object(out))
@@ -82,14 +86,14 @@ pub(super) async fn launch_app(
     }
     let reply = control
         .call(
-            "launchApp",
-            json!({
-                "displayId": display,
-                "app": app,
-                "open": p.open,
-                "arguments": p.arguments,
-                "environment": p.environment,
-            }),
+            ControlMethod::LaunchApp,
+            &LaunchAppRequest {
+                display_id: display,
+                app,
+                open: p.open,
+                arguments: p.arguments,
+                environment: p.environment,
+            },
         )
         .await?;
     if let Some(pid) = reply.get("pid").and_then(Value::as_i64) {
@@ -126,9 +130,7 @@ pub(super) async fn set_disposition(
         in_seconds: turn.in_seconds,
         at_step_end: turn.at_step_end.then_some(true),
     };
-    let reply = control
-        .call_typed(ControlMethod::SetDisposition, &req)
-        .await?;
+    let reply = control.call(ControlMethod::SetDisposition, &req).await?;
     let mut out = json!({});
     if let Some(disposition) = p.disposition {
         out["disposition"] = json!(disposition);
@@ -172,7 +174,7 @@ pub(super) async fn window_access(
 ) -> Result<Output, ControlError> {
     let action = p.action;
     let params = window_access_params(p)?;
-    let reply = control.call("windowAccess", params).await?;
+    let reply = control.call(ControlMethod::WindowAccess, &params).await?;
     Ok(Output::Object(access_output(action.as_ref(), reply)))
 }
 
@@ -243,7 +245,9 @@ pub(super) fn place_output(reply: &Object, asked: &[(&str, Option<f64>); 4]) -> 
 
 /// `window_access`'s control call, checked here so a mistake costs no
 /// round trip: grant and return need the user's words and a target.
-pub(super) fn window_access_params(p: WindowAccessParams) -> Result<Value, ControlError> {
+pub(super) fn window_access_params(
+    p: WindowAccessParams,
+) -> Result<WindowAccessRequest, ControlError> {
     let all = p.all.unwrap_or(false);
     let apps = p
         .apps
@@ -298,14 +302,14 @@ pub(super) fn window_access_params(p: WindowAccessParams) -> Result<Value, Contr
         }
         WindowAccessActionParam::Revoke | WindowAccessActionParam::Status => {}
     }
-    Ok(json!({
-        "displayId": p.display_id.0,
-        "action": p.action,
-        "all": all,
-        "apps": apps,
-        "windowId": p.window_id,
-        "userInstruction": words,
-    }))
+    Ok(WindowAccessRequest {
+        display_id: p.display_id.0,
+        action: p.action.as_ref().to_string(),
+        all,
+        apps,
+        window_id: p.window_id,
+        user_instruction: words,
+    })
 }
 
 /// `window_access`'s result: the app's status, and a word on what changed.

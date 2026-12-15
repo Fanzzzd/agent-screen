@@ -203,21 +203,14 @@ mod tests {
 
     #[test]
     fn damaged_sidecar_does_not_hide_its_video_and_discovery_stays_local() {
-        let folder = std::env::temp_dir().join(format!(
-            "agent-screen-playback-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs_err::create_dir(&folder).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
         let video = folder.join("Fixture.mp4");
         fs_err::write(&video, b"synthetic placeholder, never opened by AVPlayer").unwrap();
         fs_err::write(folder.join("Fixture.timeline.jsonl"), b"invalid sidecar").unwrap();
         fs_err::write(folder.join(".sound.mov"), b"").unwrap();
         fs_err::create_dir(folder.join("directory.mp4")).unwrap();
-        let files = library(&folder).unwrap();
+        let files = library(folder).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, video);
         assert_eq!(timeline(&video).support, Support::Invalid);
@@ -231,11 +224,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(timeline(&video).support, Support::TooLarge);
-        assert_eq!(library(&folder).unwrap().len(), 1);
+        assert_eq!(library(folder).unwrap().len(), 1);
         std::os::unix::fs::symlink(&video, folder.join("Alias.mp4")).unwrap();
-        assert_eq!(library(&folder).unwrap().len(), 1);
+        assert_eq!(library(folder).unwrap().len(), 1);
         fs_err::write(folder.join("Uppercase.MP4"), b"synthetic").unwrap();
-        assert_eq!(library(&folder).unwrap().len(), 2);
+        assert_eq!(library(folder).unwrap().len(), 2);
         let companion = folder.join("Fixture.timeline.jsonl");
         fs_err::remove_file(&companion).unwrap();
         let linked_data = folder.join("linked-data.jsonl");
@@ -260,20 +253,12 @@ mod tests {
         fs_err::remove_file(&companion).unwrap();
         fs_err::create_dir(&companion).unwrap();
         assert_eq!(timeline(&video).support, Support::Invalid);
-        fs_err::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     fn library_lists_newest_recording_first_regardless_of_label() {
-        let folder = std::env::temp_dir().join(format!(
-            "agent-screen-playback-order-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs_err::create_dir(&folder).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
         for name in [
             "Zebra 2026-10-01 09-00-00.mp4",
             "Alpha 2026-10-27 08-03-09.mp4",
@@ -282,11 +267,10 @@ mod tests {
         ] {
             fs_err::write(folder.join(name), b"synthetic").unwrap();
         }
-        let files = library(&folder).unwrap();
+        let files = library(folder).unwrap();
         let labels: Vec<&str> = files.iter().map(|v| v.label.as_str()).collect();
         assert_eq!(labels, ["Alpha", "Middle", "Zebra", "untitled"]);
         assert_eq!(files[0].started.as_deref(), Some("2026-10-27 08:03:09"));
         assert_eq!(files[3].started, None);
-        fs_err::remove_dir_all(folder).unwrap();
     }
 }

@@ -3,6 +3,9 @@ use super::schema::apps::{AppNotesActionParam, AppNotesParams};
 use super::schema::input_queue::{InputQueueActionParam, InputQueueParams};
 use super::{Cancelled, Output};
 use crate::control::{self, Control, ControlError, Object};
+use crate::protocol::{
+    AppNotesDeleteRequest, AppNotesGetRequest, AppNotesSetRequest, ControlMethod, InputQueueRequest,
+};
 use crate::session::Session;
 use serde_json::{Value, json};
 
@@ -86,24 +89,22 @@ pub(super) async fn input_queue(
             "timeout_seconds must be between 0 and 60",
         ));
     }
-    let mut params = json!({
-        "displayId": p.display_id.0,
-        "action": p.action,
-        "requestId": p.request_id,
-        "operation": p.operation,
-        "reason": p.reason,
-        "timeout": timeout,
-    });
-    if let Some(after) = p.after {
-        params["after"] = json!(after);
-    }
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    let result = control.call("inputQueue", params).await?;
+    let result = control
+        .call(
+            ControlMethod::InputQueue,
+            &InputQueueRequest {
+                display_id: p.display_id.0,
+                action: p.action.as_ref().to_string(),
+                request_id: p.request_id,
+                operation: p.operation,
+                reason: p.reason,
+                timeout,
+                after: p.after,
+                purpose,
+                expect_seconds,
+            },
+        )
+        .await?;
     Ok(Output::Object(Value::Object(result)))
 }
 
@@ -154,11 +155,10 @@ pub(super) async fn app_notes(
     session: &Session,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    use crate::protocol::ControlMethod;
     use agent_screen_model::app_notes as notes;
     if p.action == AppNotesActionParam::List {
         let reply = control
-            .call(ControlMethod::AppNotesGet.as_ref(), json!({}))
+            .call(ControlMethod::AppNotesGet, &AppNotesGetRequest::default())
             .await?;
         return Ok(Output::Object(Value::Object(reply)));
     }
@@ -170,8 +170,10 @@ pub(super) async fn app_notes(
         AppNotesActionParam::Get => {
             control
                 .call(
-                    ControlMethod::AppNotesGet.as_ref(),
-                    json!({ "bundleId": bundle }),
+                    ControlMethod::AppNotesGet,
+                    &AppNotesGetRequest {
+                        bundle_id: Some(bundle),
+                    },
                 )
                 .await?
         }
@@ -181,16 +183,23 @@ pub(super) async fn app_notes(
             notes::note_text(&note).map_err(|e| ControlError::invalid(e.to_string()))?;
             control
                 .call(
-                    ControlMethod::AppNotesSet.as_ref(),
-                    json!({ "bundleId": bundle, "note": note, "append": p.action == AppNotesActionParam::Append }),
+                    ControlMethod::AppNotesSet,
+                    &AppNotesSetRequest {
+                        bundle_id: bundle,
+                        note,
+                        append: p.action == AppNotesActionParam::Append,
+                    },
                 )
                 .await?
         }
         AppNotesActionParam::Delete | AppNotesActionParam::Reset => {
             control
                 .call(
-                    ControlMethod::AppNotesDelete.as_ref(),
-                    json!({ "bundleId": bundle, "resetDefaults": p.action == AppNotesActionParam::Reset }),
+                    ControlMethod::AppNotesDelete,
+                    &AppNotesDeleteRequest {
+                        bundle_id: bundle,
+                        reset_defaults: p.action == AppNotesActionParam::Reset,
+                    },
                 )
                 .await?
         }

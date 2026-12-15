@@ -4,6 +4,10 @@ use super::schema::input_queue::{
 };
 use super::{Output, image};
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{
+    AnswerHelpRequest, ControlMethod, DisplayOnlyRequest, RequestControlRequest,
+    RequestHelpRequest, WaitForControlRequest,
+};
 use serde_json::{Value, json};
 
 pub(super) async fn wait(
@@ -23,8 +27,11 @@ pub(super) async fn request_help(
     if let Some(words) = parse_user_instruction(p.user_instruction)? {
         control
             .call(
-                "answerHelp",
-                json!({ "displayId": display, "userInstruction": words }),
+                ControlMethod::AnswerHelp,
+                &AnswerHelpRequest {
+                    display_id: display,
+                    user_instruction: words,
+                },
             )
             .await?;
         return Ok(Output::Object(json!({
@@ -36,7 +43,12 @@ pub(super) async fn request_help(
     }
     if p.withdraw.unwrap_or(false) {
         let reply = control
-            .call("withdrawHelp", json!({ "displayId": display }))
+            .call(
+                ControlMethod::WithdrawHelp,
+                &DisplayOnlyRequest {
+                    display_id: display,
+                },
+            )
             .await?;
         let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
         return Ok(Output::Object(json!({ "withdrawn": withdrawn })));
@@ -48,8 +60,13 @@ pub(super) async fn request_help(
     // is offered Continue, Reply and Give a Window (ADR 0015).
     let asked = control
         .call(
-            "requestHelp",
-            json!({ "displayId": display, "reason": reason, "steps": p.steps, "answers": true }),
+            ControlMethod::RequestHelp,
+            &RequestHelpRequest {
+                display_id: display,
+                reason,
+                steps: p.steps,
+                answers: true,
+            },
         )
         .await?;
     // The user answered the last Help Request after its wait ended:
@@ -76,8 +93,15 @@ pub(super) async fn request_control(
         let to = p.control.unwrap_or(ControlOwnerParam::Agent);
         let reply = control
             .call(
-                "requestControl",
-                json!({ "displayId": display, "userInstruction": words, "control": to }),
+                ControlMethod::RequestControl,
+                &RequestControlRequest {
+                    display_id: display,
+                    user_instruction: Some(words),
+                    control: Some(to.as_ref().to_string()),
+                    reason: None,
+                    resume: None,
+                    signal_id: None,
+                },
             )
             .await?;
         return Ok(Output::Object(chat_control_output(&reply, to.as_ref())));
@@ -89,7 +113,12 @@ pub(super) async fn request_control(
     }
     if p.withdraw.unwrap_or(false) {
         let reply = control
-            .call("withdrawControlRequest", json!({ "displayId": display }))
+            .call(
+                ControlMethod::WithdrawControlRequest,
+                &DisplayOnlyRequest {
+                    display_id: display,
+                },
+            )
             .await?;
         let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
         return Ok(Output::Object(json!({ "withdrawn": withdrawn })));
@@ -100,20 +129,32 @@ pub(super) async fn request_control(
         (None, Some(reason)) => reason,
         (None, None) => return Err(ControlError::invalid("reason is required")),
     };
-    let mut call = json!({ "displayId": display, "reason": reason });
     // resume: the agent saw its step done after the user seemed done, and
     // ends the Takeover itself, on the signal it heard (ADR 0027). Refused,
     // it asks the user nothing.
-    if resume.is_some() {
+    let (resume_reason, signal_id) = if resume.is_some() {
         let id = p.signal_id.ok_or_else(|| {
             ControlError::invalid(
                 "signal_id is required with resume: pass the signal_id from the user_may_be_done reply",
             )
         })?;
-        call["resume"] = json!(reason);
-        call["signalId"] = json!(id);
-    }
-    let asked = control.call("requestControl", call).await?;
+        (Some(reason.clone()), Some(id))
+    } else {
+        (None, None)
+    };
+    let asked = control
+        .call(
+            ControlMethod::RequestControl,
+            &RequestControlRequest {
+                display_id: display,
+                user_instruction: None,
+                control: None,
+                reason: Some(reason),
+                resume: resume_reason,
+                signal_id,
+            },
+        )
+        .await?;
     // An app built before ADR 0027 reads resume as a Control Request.
     if asked.get("resumed").is_some() {
         return Ok(Output::Object(resumed_output(&asked)));
@@ -140,8 +181,12 @@ pub(super) async fn wait_for_control(
 ) -> Result<(Value, Option<Value>), ControlError> {
     let reply = control
         .call(
-            "waitForControl",
-            json!({ "displayId": display, "timeoutSeconds": timeout, "doneSignals": true }),
+            ControlMethod::WaitForControl,
+            &WaitForControlRequest {
+                display_id: display,
+                timeout_seconds: timeout,
+                done_signals: true,
+            },
         )
         .await?;
     let out = describe_wait(&reply);

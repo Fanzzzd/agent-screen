@@ -4,6 +4,10 @@ use super::schema::displays::{
 };
 use super::{Output, image};
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{
+    AdoptGroup, ControlMethod, CreateDisplayRequest, DisplayOnlyRequest, UsePhoneDisplayRequest,
+    UseScreenDisplayRequest,
+};
 use crate::session::Session;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -23,7 +27,10 @@ pub(super) async fn create_display(
     let groups = orphans.as_ref().map(|groups| {
         groups
             .iter()
-            .map(|(display, pids)| json!({ "display": display, "pids": pids }))
+            .map(|(display, pids)| AdoptGroup {
+                display: *display,
+                pids: pids.clone(),
+            })
             .collect::<Vec<_>>()
     });
     // The same pids flat, for an app older than ADR 0016, which
@@ -37,27 +44,28 @@ pub(super) async fn create_display(
     // Its windows' Window Turns from before the restart, whenever there
     // are any (ADR 0030).
     let turns = Some(control.ledger().orphan_turns(&session.key)).filter(|t| !t.is_empty());
+    let has_turns = turns.is_some();
     let reply = control
         .call(
-            "createDisplay",
-            json!({
-                "sessionKey": session.key,
-                "client": session.client,
-                "title": title,
-                "width": p.width,
-                "height": p.height,
-                "new": new,
-                "adopt": adopt,
-                "adoptGroups": groups,
-                "turns": turns,
-            }),
+            ControlMethod::CreateDisplay,
+            &CreateDisplayRequest {
+                session_key: session.key.clone(),
+                client: session.client.clone(),
+                title,
+                width: p.width,
+                height: p.height,
+                new,
+                adopt,
+                adopt_groups: groups,
+                turns,
+            },
         )
         .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         // Only a display made takes the orphans: after a refusal, the
         // session's next create_display still hands them on.
-        if orphans.is_some() || turns.is_some() {
+        if orphans.is_some() || has_turns {
             control.ledger().adopted(&session.key);
         }
         control.ledger().made_display(
@@ -120,20 +128,20 @@ pub(super) async fn use_display(
         }
         return use_phone(p, session, control, title, purpose, expect_seconds).await;
     }
-    let mut params = json!({
-        "sessionKey": session.key,
-        "client": session.client,
-        "title": title,
-        "screen": p.screen,
-        "screenId": p.screen_id,
-    });
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    let reply = control.call("useDisplay", params).await?;
+    let reply = control
+        .call(
+            ControlMethod::UseDisplay,
+            &UseScreenDisplayRequest {
+                session_key: session.key.clone(),
+                client: session.client.clone(),
+                title,
+                screen: p.screen,
+                screen_id: p.screen_id,
+                purpose,
+                expect_seconds,
+            },
+        )
+        .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         control.ledger().made_display(
@@ -192,22 +200,22 @@ async fn use_phone(
     purpose: Option<String>,
     expect_seconds: Option<u64>,
 ) -> Result<Output, ControlError> {
-    let mut params = json!({
-        "sessionKey": session.key,
-        "client": session.client,
-        "title": title,
-        "phone": p.phone,
-        "userInstruction": parse_user_instruction(p.user_instruction)?,
-        "reason": p.reason,
-        "timeoutSeconds": p.timeout_seconds,
-    });
-    if let Some(purpose) = purpose {
-        params["purpose"] = json!(purpose);
-    }
-    if let Some(expect_seconds) = expect_seconds {
-        params["expectSeconds"] = json!(expect_seconds);
-    }
-    let reply = control.call("useDisplay", params).await?;
+    let reply = control
+        .call(
+            ControlMethod::UseDisplay,
+            &UsePhoneDisplayRequest {
+                session_key: session.key.clone(),
+                client: session.client.clone(),
+                title,
+                phone: p.phone,
+                user_instruction: parse_user_instruction(p.user_instruction)?,
+                reason: p.reason,
+                timeout_seconds: p.timeout_seconds,
+                purpose,
+                expect_seconds,
+            },
+        )
+        .await?;
     let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
     if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
         control.ledger().made_display(
@@ -269,13 +277,12 @@ pub(super) async fn record_display(
     p: RecordDisplayParams,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    use crate::protocol::{ControlMethod, DisplayOnlyRequest};
     let method = match p.action {
         RecordActionParam::Start => ControlMethod::RecordStart,
         RecordActionParam::Stop => ControlMethod::RecordStop,
     };
     let reply = control
-        .call_typed(
+        .call(
             method,
             &DisplayOnlyRequest {
                 display_id: p.display_id.0,
@@ -289,9 +296,8 @@ pub(super) async fn end_display(
     p: EndDisplayParams,
     control: &Control,
 ) -> Result<Output, ControlError> {
-    use crate::protocol::{ControlMethod, DisplayOnlyRequest};
     let reply = control
-        .call_typed(
+        .call(
             ControlMethod::EndDisplay,
             &DisplayOnlyRequest {
                 display_id: p.display_id.0,

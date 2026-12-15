@@ -28,7 +28,7 @@ fn a_call_after_the_connection_ended_does_not_wait_forever() {
             let control = Control::default();
             let answered = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                control.call_on(&connection, "listDisplays", json!({})),
+                control.call_on(&connection, ControlMethod::ListWindows, json!({})),
             )
             .await;
             drop(app_reads);

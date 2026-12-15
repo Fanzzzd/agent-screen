@@ -82,11 +82,11 @@ fn skips_comments_in_the_list() {
 
 #[test]
 fn writes_through_a_symlink() {
-    let dir = std::env::temp_dir().join(format!("agent-screen-link-{}", std::process::id()));
-    // A leftover directory from an earlier run may not exist.
-    fs_err::remove_dir_all(&dir).ok();
-    fs_err::create_dir_all(&dir).unwrap();
-    let (real, link) = (dir.join("real.toml"), dir.join("aerospace.toml"));
+    let dir = tempfile::tempdir().unwrap();
+    let (real, link) = (
+        dir.path().join("real.toml"),
+        dir.path().join("aerospace.toml"),
+    );
     fs_err::write(&real, "old").unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
     replace(&link, "new").unwrap();
@@ -97,7 +97,6 @@ fn writes_through_a_symlink() {
             .is_symlink()
     );
     assert_eq!(fs_err::read_to_string(&real).unwrap(), "new");
-    fs_err::remove_dir_all(&dir).unwrap();
 }
 
 /// Reads the AeroSpace running on this Mac; changes nothing.

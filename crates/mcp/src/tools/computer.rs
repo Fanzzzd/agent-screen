@@ -3,6 +3,10 @@ use super::schema::computer::{ComputerActionParam, ComputerParams, ScrollDirecti
 use super::windows::strayed_note;
 use super::{image, text};
 use crate::control::{Control, ControlError, Object};
+use crate::protocol::{
+    ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, FollowUpRequest, HoldKeyRequest,
+    KeyRequest, MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, ZoomScreenshotRequest,
+};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -98,16 +102,6 @@ impl<'a> Request<'a> {
         self.p.action != ComputerActionParam::Screenshot
     }
 
-    fn with_intent(&self, mut params: Value) -> Value {
-        if let Some(p) = &self.purpose {
-            params["purpose"] = json!(p);
-        }
-        if let Some(s) = self.expect_seconds {
-            params["expectSeconds"] = json!(s);
-        }
-        params
-    }
-
     async fn run(&self) -> Result<Step, ControlError> {
         use ComputerActionParam as A;
         match self.p.action {
@@ -122,8 +116,8 @@ impl<'a> Request<'a> {
             A::Zoom => self.zoom().await,
             A::CursorPosition => self.cursor_position().await,
             A::Scroll => self.scroll().await,
-            A::Type => self.keyboard("type").await,
-            A::Key => self.keyboard("key").await,
+            A::Type => self.keyboard(ControlMethod::Type).await,
+            A::Key => self.keyboard(ControlMethod::Key).await,
             A::Wait => self.wait().await,
         }
     }
@@ -143,8 +137,18 @@ impl<'a> Request<'a> {
         let result = self
             .control
             .call(
-                "click",
-                self.with_intent(json!({ "displayId": self.display(), "x": x, "y": y, "button": button, "count": count, "modifiers": self.modifiers, "realInput": self.real_input })),
+                ControlMethod::Click,
+                &ClickRequest {
+                    display_id: self.display(),
+                    x,
+                    y,
+                    button: button.to_string(),
+                    count,
+                    modifiers: self.modifiers.clone(),
+                    real_input: self.real_input,
+                    purpose: self.purpose.clone(),
+                    expect_seconds: self.expect_seconds,
+                },
             )
             .await?;
         Ok(Step::Done(Done {
@@ -158,8 +162,14 @@ impl<'a> Request<'a> {
         let (x, y) = require_coordinate(self.p.coordinate, self.p.action.as_ref())?;
         self.control
             .call(
-                "move",
-                self.with_intent(json!({ "displayId": self.display(), "x": x, "y": y })),
+                ControlMethod::Move,
+                &MoveRequest {
+                    display_id: self.display(),
+                    x,
+                    y,
+                    purpose: self.purpose.clone(),
+                    expect_seconds: self.expect_seconds,
+                },
             )
             .await?;
         Ok(Step::Done(Done::default()))
@@ -172,8 +182,18 @@ impl<'a> Request<'a> {
         let result = self
             .control
             .call(
-                "drag",
-                self.with_intent(json!({ "displayId": self.display(), "fromX": from_x, "fromY": from_y, "toX": to_x, "toY": to_y, "modifiers": self.modifiers, "realInput": self.real_input })),
+                ControlMethod::Drag,
+                &DragRequest {
+                    display_id: self.display(),
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    modifiers: self.modifiers.clone(),
+                    real_input: self.real_input,
+                    purpose: self.purpose.clone(),
+                    expect_seconds: self.expect_seconds,
+                },
             )
             .await?;
         Ok(Step::Done(Done {
@@ -184,30 +204,42 @@ impl<'a> Request<'a> {
 
     async fn mouse_button(&self) -> Result<Step, ControlError> {
         let method = if self.p.action == ComputerActionParam::LeftMouseDown {
-            "mouseDown"
+            ControlMethod::MouseDown
         } else {
-            "mouseUp"
+            ControlMethod::MouseUp
         };
-        let mut params = self.with_intent(
-            json!({ "displayId": self.display(), "modifiers": self.modifiers, "realInput": self.real_input }),
-        );
-        if let Some(c) = self.p.coordinate {
-            params["x"] = json!(c.0[0]);
-            params["y"] = json!(c.0[1]);
-        }
-        self.control.call(method, params).await?;
+        let (x, y) = match self.p.coordinate {
+            Some(c) => (Some(c.0[0]), Some(c.0[1])),
+            None => (None, None),
+        };
+        self.control
+            .call(
+                method,
+                &MouseButtonRequest {
+                    display_id: self.display(),
+                    modifiers: self.modifiers.clone(),
+                    real_input: self.real_input,
+                    x,
+                    y,
+                    purpose: self.purpose.clone(),
+                    expect_seconds: self.expect_seconds,
+                },
+            )
+            .await?;
         Ok(Step::Done(Done::default()))
     }
 
     async fn hold_key(&self) -> Result<Step, ControlError> {
         self.control
             .call(
-                "holdKey",
-                self.with_intent(json!({
-                    "displayId": self.display(),
-                    "keys": require_text(self.p.text.clone(), "hold_key")?,
-                    "seconds": duration(self.p.duration, "hold_key", 10.0)?
-                })),
+                ControlMethod::HoldKey,
+                &HoldKeyRequest {
+                    display_id: self.display(),
+                    keys: require_text(self.p.text.clone(), "hold_key")?,
+                    seconds: duration(self.p.duration, "hold_key", 10.0)?,
+                    purpose: self.purpose.clone(),
+                    expect_seconds: self.expect_seconds,
+                },
             )
             .await?;
         Ok(Step::Done(Done::default()))
@@ -219,18 +251,21 @@ impl<'a> Request<'a> {
             .p
             .region
             .ok_or_else(|| ControlError::invalid("region is required for zoom"))?;
-        let region = json!(region);
+        let region_json = json!(region);
         let shot = self
             .control
             .call(
-                "screenshot",
-                json!({ "displayId": display, "region": region }),
+                ControlMethod::Screenshot,
+                &ZoomScreenshotRequest {
+                    display_id: display,
+                    region: region.0,
+                },
             )
             .await?;
         let get = |key: &str| shot.get(key).cloned().unwrap_or(Value::Null);
         Ok(Step::Reply(vec![
             text(format!(
-                "{}×{} zoom of region {region} on display {display}. Its pixels are not screen coordinates.{}",
+                "{}×{} zoom of region {region_json} on display {display}. Its pixels are not screen coordinates.{}",
                 get("width"),
                 get("height"),
                 strayed_note(&shot)
@@ -242,7 +277,12 @@ impl<'a> Request<'a> {
     async fn cursor_position(&self) -> Result<Step, ControlError> {
         let at = self
             .control
-            .call("cursorPosition", json!({ "displayId": self.display() }))
+            .call(
+                ControlMethod::CursorPosition,
+                &DisplayOnlyRequest {
+                    display_id: self.display(),
+                },
+            )
             .await?;
         Ok(Step::Reply(vec![text(match (at.get("x"), at.get("y")) {
             (Some(x), Some(y)) => format!("The pointer is at ({x}, {y}) in screenshot pixels."),
@@ -275,23 +315,57 @@ impl<'a> Request<'a> {
         };
         self.control
             .call(
-                "scroll",
-                self.with_intent(json!({ "displayId": self.display(), "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": self.modifiers })),
+                ControlMethod::Scroll,
+                &ScrollRequest {
+                    display_id: self.display(),
+                    x,
+                    y,
+                    delta_x: dx,
+                    delta_y: dy,
+                    modifiers: self.modifiers.clone(),
+                    purpose: self.purpose.clone(),
+                    expect_seconds: self.expect_seconds,
+                },
             )
             .await?;
         Ok(Step::Done(Done::default()))
     }
 
-    async fn keyboard(&self, method: &str) -> Result<Step, ControlError> {
-        let mut params = json!({
-            "displayId": self.display(),
-            "viaInputMethod": self.p.via_input_method.unwrap_or(false),
-            "inputSource": self.p.input_source,
-        });
-        // `key` reads the chord from `keys`, `type` the text from `text`.
-        let field = if method == "key" { "keys" } else { "text" };
-        params[field] = json!(require_text(self.p.text.clone(), method)?);
-        let reply = self.control.call(method, self.with_intent(params)).await?;
+    async fn keyboard(&self, method: ControlMethod) -> Result<Step, ControlError> {
+        let text = require_text(self.p.text.clone(), method.as_ref())?;
+        let via_input_method = self.p.via_input_method.unwrap_or(false);
+        let reply = match method {
+            ControlMethod::Key => {
+                self.control
+                    .call(
+                        ControlMethod::Key,
+                        &KeyRequest {
+                            display_id: self.display(),
+                            keys: text,
+                            via_input_method,
+                            input_source: self.p.input_source.clone(),
+                            purpose: self.purpose.clone(),
+                            expect_seconds: self.expect_seconds,
+                        },
+                    )
+                    .await?
+            }
+            _ => {
+                self.control
+                    .call(
+                        ControlMethod::Type,
+                        &TypeRequest {
+                            display_id: self.display(),
+                            text,
+                            via_input_method,
+                            input_source: self.p.input_source.clone(),
+                            purpose: self.purpose.clone(),
+                            expect_seconds: self.expect_seconds,
+                        },
+                    )
+                    .await?
+            }
+        };
         Ok(Step::Done(Done {
             note: reply.get("note").cloned(),
             ..Done::default()
@@ -311,11 +385,15 @@ impl<'a> Request<'a> {
             .control
             .call(
                 if self.want_shot {
-                    "screenshot"
+                    ControlMethod::Screenshot
                 } else {
-                    "settle"
+                    ControlMethod::Settle
                 },
-                json!({ "displayId": display, "settle": settle, "news": true }),
+                &FollowUpRequest {
+                    display_id: display,
+                    settle,
+                    news: true,
+                },
             )
             .await;
         let shot = match followed {

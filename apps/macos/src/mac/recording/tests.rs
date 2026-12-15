@@ -40,12 +40,11 @@ fn failed_start_frees_its_slot() {
 
 #[test]
 fn partial_files_go_unless_kept() {
-    let dir = std::env::temp_dir().join(format!("as-recording-{}", std::process::id()));
-    fs_err::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let (gone_tl, gone_mp4, kept) = (
-        dir.join("gone.jsonl"),
-        dir.join("gone.mp4"),
-        dir.join("kept"),
+        dir.path().join("gone.jsonl"),
+        dir.path().join("gone.mp4"),
+        dir.path().join("kept"),
     );
     fs_err::write(&gone_tl, "x").unwrap();
     fs_err::write(&gone_mp4, "x").unwrap();
@@ -57,7 +56,6 @@ fn partial_files_go_unless_kept() {
     assert!(!gone_tl.exists());
     assert!(!gone_mp4.exists());
     assert!(kept.exists());
-    fs_err::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -254,15 +252,8 @@ fn shutdown_deadline_is_shared_and_never_blocked_by_active_io_or_deferred_cleanu
 
 #[test]
 fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
-    let dir = std::env::temp_dir();
-    let file = dir.join(format!(
-        "agent-screen-rec-test-{}-{}.mov",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("partial.mov");
     fs_err::write(&file, b"partial").unwrap();
 
     let (sink, handle, rx) = CallbackHandle::new();
@@ -293,14 +284,7 @@ fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
 
     // On normal terminal completion, the armed file is already unlinked
     // BEFORE `rx` observes `Ok(())`.
-    let file2 = dir.join(format!(
-        "agent-screen-rec-test2-{}-{}.mov",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let file2 = dir.path().join("partial2.mov");
     fs_err::write(&file2, b"partial2").unwrap();
     let (sink2, handle2, rx2) = CallbackHandle::new();
     assert!(!handle2.arm_delete(&file2));
@@ -314,14 +298,7 @@ fn callback_state_releases_sender_on_timeout_and_unlinks_only_on_terminal() {
     // Dropping the last `CallbackSink` after `release_sender()` (e.g.
     // delegate deallocating after the 30 s cleanup watcher already exited)
     // must still unlink any armed partial file via `CallbackSinkInner::drop`.
-    let file3 = dir.join(format!(
-        "agent-screen-rec-test3-{}-{}.mov",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let file3 = dir.path().join("partial3.mov");
     fs_err::write(&file3, b"partial3").unwrap();
     let (sink3, handle3, _rx3) = CallbackHandle::new();
     assert!(!handle3.arm_delete(&file3));
