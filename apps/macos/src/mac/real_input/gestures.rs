@@ -1,7 +1,7 @@
 use super::buttons::LEFT;
 use super::{
-    AFTER_RELEASE, HOVER, Holding, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP,
-    TAG, begin_poster, secure_blocked, touched,
+    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP, TAG,
+    begin_poster, secure_blocked, touched,
 };
 use super::{come_forward, cursor_location};
 use crate::model::{Rect, WindowTarget};
@@ -173,7 +173,7 @@ pub(crate) fn drag(
     can_escape: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(flags) {
+    let (_session, poster) = match begin_poster(Some(target.pid), flags) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -192,7 +192,6 @@ pub(crate) fn drag(
     // A click on an app in the background only brings it forward, and the
     // page never sees the press: the app comes to the front first. The
     // grant's end puts the user's app back.
-    let _holding = Holding::new(target.pid);
     if let Err(why) = come_forward(target, || allowed(from)) {
         return Outcome::Refused(why);
     }
@@ -352,7 +351,7 @@ pub(crate) fn click_at(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(flags) {
+    let (_session, poster) = match begin_poster(Some(target.pid), flags) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -366,7 +365,6 @@ pub(crate) fn click_at(
     // An app in the background takes a click as a click on its window to
     // bring it forward: the app comes to the front first. The grant's end
     // puts the user's app back.
-    let _holding = Holding::new(pid);
     if let Err(why) = come_forward(target, || allowed(at)) {
         return Outcome::Refused(why);
     }

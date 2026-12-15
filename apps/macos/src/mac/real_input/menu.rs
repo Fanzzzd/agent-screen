@@ -1,6 +1,6 @@
 use super::come_forward;
 use super::gestures::{Abort, click};
-use super::{Holding, Outcome, Poster, begin_poster, secure_blocked, touched};
+use super::{Outcome, Poster, begin_poster, secure_blocked, touched};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press;
 use objc2_core_graphics::{CGEventFlags, CGEventType};
@@ -155,7 +155,7 @@ pub(crate) fn pick_menu_item(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(CGEventFlags(0)) {
+    let (_session, poster) = match begin_poster(Some(target.pid), CGEventFlags(0)) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -179,7 +179,6 @@ pub(crate) fn pick_menu_item(
     if !allowed(area.mid()) {
         return Outcome::Refused("the approval ended before the click");
     }
-    let _holding = Holding::new(pid);
     if let Err(why) = come_forward(target, || allowed(area.mid())) {
         return Outcome::Refused(why);
     }

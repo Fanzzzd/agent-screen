@@ -378,12 +378,10 @@ pub(crate) fn type_keys(
     if cancelled() {
         return Ok(cancelled_outcome());
     }
-    let _session = crate::mac::real_input::SESSION_INPUT
-        .try_lock()
-        .ok_or_else(|| {
-            "an operation is using the session's keyboard or pointer; try again after it ends"
-                .to_string()
-        })?;
+    let _session = crate::mac::real_input::keyboard_borrow().ok_or_else(|| {
+        "an operation is using the session's keyboard or pointer; try again after it ends"
+            .to_string()
+    })?;
     let admitted = match admit(keys, source, mode, &*cancelled) {
         Ok(admitted) => admitted,
         Err(done) => return done,

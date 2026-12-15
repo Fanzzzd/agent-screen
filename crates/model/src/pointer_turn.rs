@@ -1,0 +1,254 @@
+//! One real pointer. A grant may contain an armed hold, a detached mouse
+//! and one session operation. A Keyboard Borrow takes the session instead.
+//! Run transitions and their pointer effects under the same adapter lock.
+use crate::model::Rect;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+type Point = (f64, f64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grant(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Session {
+    KeyboardBorrow,
+    Input { loan: Option<i32> },
+}
+
+/// Retained by the Viewer. A displaced holder must abandon its pending work.
+#[derive(Debug)]
+pub struct ReleasePointer {
+    lost: Arc<AtomicBool>,
+}
+
+impl ReleasePointer {
+    pub fn preempted(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+}
+
+pub struct Started {
+    pub return_to: Option<Point>,
+}
+
+struct Placement {
+    display: Rect,
+    home: Point,
+    notice: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub struct PointerTurn {
+    generation: u64,
+    grant: Option<(Grant, Point)>,
+    session: Option<Session>,
+    hold: Option<u64>,
+    detached: bool,
+    viewer: Option<Placement>,
+    // None before arming and after disarming, Some(true) after first touch.
+    touched: Option<bool>,
+}
+
+impl PointerTurn {
+    pub fn guards(&self, at: Point) -> bool {
+        self.grant.is_none()
+            && self.session.is_none()
+            && self.hold.is_none()
+            && !self.detached
+            && self.viewer.as_ref().is_none_or(|p| !p.display.contains(at))
+    }
+
+    pub fn place(&mut self, display: Rect, home: Point) -> Option<ReleasePointer> {
+        if self.viewer.is_some() || !self.guards(home) {
+            return None;
+        }
+        let lost = Arc::new(AtomicBool::new(false));
+        self.viewer = Some(Placement {
+            display,
+            home,
+            notice: lost.clone(),
+        });
+        Some(ReleasePointer { lost })
+    }
+
+    pub fn release(&mut self, holder: &ReleasePointer) -> Option<Point> {
+        if !Arc::ptr_eq(&self.viewer.as_ref()?.notice, &holder.lost) {
+            return None;
+        }
+        self.viewer.take().map(|p| p.home)
+    }
+
+    /// Return the user's pointer before sampling it for another holder.
+    fn preempt(&mut self) -> Option<Point> {
+        let p = self.viewer.take()?;
+        p.notice.store(true, Ordering::Release);
+        Some(p.home)
+    }
+
+    /// A placement's home wins over the sampled cursor on an Agent Display.
+    pub fn save(&mut self, sampled: Point) -> Option<(Grant, Option<Point>)> {
+        let home = self.preempt();
+        if !self.guards(sampled) {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let id = Grant(self.generation);
+        self.grant = Some((id, home.unwrap_or(sampled)));
+        Some((id, home))
+    }
+
+    pub fn arm(&mut self, id: Grant) {
+        if self.grant.is_some_and(|g| g.0 == id) {
+            self.touched.get_or_insert(false);
+        }
+    }
+
+    pub fn armed(&self) -> bool {
+        self.touched.is_some()
+    }
+    pub fn touched(&self) -> bool {
+        self.touched == Some(true)
+    }
+    pub fn touch(&mut self) -> bool {
+        self.touched
+            .as_mut()
+            .is_some_and(|t| !core::mem::replace(t, true))
+    }
+
+    pub fn restore(&self, id: Grant, by_mode: bool) -> Option<Point> {
+        let (current, point) = self.grant?;
+        (current == id && self.session.is_none() && !self.detached && (by_mode || !self.touched()))
+            .then_some(point)
+    }
+
+    pub fn end(&mut self, id: Grant) {
+        if self.grant.is_some_and(|g| g.0 == id) {
+            self.grant = None;
+            self.touched = None;
+        }
+    }
+
+    pub fn start(&mut self, session: Session) -> Option<Started> {
+        if self.session.is_some() {
+            return None;
+        }
+        let allowed = match session {
+            Session::KeyboardBorrow => {
+                self.grant.is_none() && self.hold.is_none() && !self.detached
+            }
+            Session::Input { .. } => self.armed(),
+        };
+        if !allowed {
+            return None;
+        }
+        self.session = Some(session);
+        Some(Started {
+            return_to: self.preempt(),
+        })
+    }
+
+    pub fn finish(&mut self) {
+        self.session = None;
+    }
+
+    pub fn holding(&self, pid: i32) -> bool {
+        pid != 0 && self.session == Some(Session::Input { loan: Some(pid) })
+    }
+
+    pub fn hold(&mut self, id: u64, borrow: bool) -> bool {
+        if self.hold.is_some()
+            || self.viewer.is_some()
+            || (if borrow {
+                self.session != Some(Session::KeyboardBorrow)
+            } else {
+                self.grant.is_none()
+            })
+        {
+            return false;
+        }
+        self.hold = Some(id);
+        true
+    }
+
+    pub fn drained(&mut self, id: u64) {
+        if self.hold == Some(id) {
+            self.hold = None;
+        }
+    }
+
+    pub fn detach(&mut self) -> bool {
+        self.armed() && !core::mem::replace(&mut self.detached, true)
+    }
+
+    pub fn attached(&mut self) {
+        self.detached = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const HOME: Point = (1., 2.);
+    const SCREEN: Rect = Rect {
+        x: 10.,
+        y: 10.,
+        width: 100.,
+        height: 100.,
+    };
+
+    #[test]
+    fn grant_preempts_only_after_return_and_stale_releases_cannot_warp() {
+        let mut turns = PointerTurn::default();
+        let viewer = turns.place(SCREEN, HOME).unwrap();
+        assert!(!turns.guards((11., 11.)));
+        assert!(turns.guards((111., 11.)));
+        let (grant, home) = turns.save((11., 11.)).unwrap();
+        assert_eq!(home, Some(HOME));
+        assert!(viewer.preempted());
+        assert_eq!(turns.release(&viewer), None);
+        assert_eq!(turns.restore(grant, false), Some(HOME));
+        turns.end(grant);
+        let (next, _) = turns.save((3., 4.)).unwrap();
+        turns.end(grant);
+        assert_eq!(turns.restore(grant, true), None);
+        assert_eq!(turns.restore(next, true), Some((3., 4.)));
+    }
+
+    #[test]
+    fn borrow_excludes_grants_through_drain() {
+        let mut turns = PointerTurn::default();
+        assert!(turns.start(Session::KeyboardBorrow).is_some());
+        assert!(!turns.guards(HOME));
+        assert!(turns.hold(1, true));
+        turns.finish();
+        turns.drained(2);
+        assert!(turns.save(HOME).is_none());
+        turns.drained(1);
+        assert!(turns.guards(HOME));
+    }
+
+    #[test]
+    fn only_mode_grants_restore_after_touch_and_only_after_cleanup() {
+        let mut turns = PointerTurn::default();
+        let (grant, _) = turns.save(HOME).unwrap();
+        assert!(turns.start(Session::KeyboardBorrow).is_none());
+        assert!(turns.hold(7, false));
+        turns.arm(grant);
+        assert!(turns.detach());
+        assert!(turns.start(Session::Input { loan: Some(42) }).is_some());
+        assert!(turns.holding(42));
+        assert!(turns.start(Session::Input { loan: None }).is_none());
+        assert!(turns.touch());
+        assert!(!turns.touch());
+        assert_eq!(turns.restore(grant, true), None);
+        turns.finish();
+        assert_eq!(turns.restore(grant, true), None);
+        turns.attached();
+        assert_eq!(turns.restore(grant, false), None);
+        assert_eq!(turns.restore(grant, true), Some(HOME));
+        turns.drained(7);
+        turns.end(grant);
+        assert!(turns.guards(HOME));
+    }
+}

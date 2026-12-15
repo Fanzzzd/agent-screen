@@ -273,6 +273,7 @@ pub(super) fn finish_matching_with_hooks(
                     std::mem::take(held)
                 }
                 State::Draining { id, .. } if *id == drain_id => {
+                    crate::mac::real_input::drained(drain_id);
                     *s = State::Idle;
                     if let Some(tap) = TAP.get() {
                         CGEvent::tap_enable(&tap.0, false);

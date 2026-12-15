@@ -44,7 +44,7 @@ fn start_refuses_while_draining_and_drain_never_clobbers_replacement_hold() {
         start_during_drain = start_id_with(
             Mode::Auto,
             false,
-            || {
+            |_| {
                 enable_called = true;
                 true
             },
@@ -55,7 +55,7 @@ fn start_refuses_while_draining_and_drain_never_clobbers_replacement_hold() {
     assert!(!enable_called);
 
     // Once draining finished and returned to `Idle`, a new hold starts cleanly.
-    let id2 = start_id_with(Mode::Auto, false, || true, || {}).expect("idle accepts new hold");
+    let id2 = start_id_with(Mode::Auto, false, |_| true, || {}).expect("idle accepts new hold");
     assert!(hold_active_with(id2, || true));
 
     // Defensive check: even if state is replaced mid-drain, the old drain

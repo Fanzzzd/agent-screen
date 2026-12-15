@@ -60,11 +60,11 @@ impl Shell {
                 .await;
             let decision = autonomy::decide(mode, Crossing::RealInput, Subject::default(), &hands);
             let saved = match decision {
-                Decision::Go => Some(
+                Decision::Go => {
                     cx.background_executor()
                         .spawn(async { real_input::save() })
-                        .await,
-                ),
+                        .await
+                }
                 _ => None,
             };
             this.update(cx, |shell, cx| {
@@ -114,7 +114,7 @@ impl Shell {
                     shell.mode_blocked(Blocker::ArmedHold, cx);
                     return;
                 }
-                real_input::arm(true);
+                saved.arm();
                 let opened = shell.core.update(cx, |core, cx| {
                     let opened = core.input_queue.open_by_mode(mode);
                     cx.notify();
@@ -122,7 +122,6 @@ impl Shell {
                 });
                 if !opened {
                     armed_hold::finish(None, true);
-                    real_input::arm(false);
                     shell.relook_mode(sample_ms, cx);
                     return;
                 }
@@ -299,7 +298,7 @@ impl Shell {
             armed_hold::held() > 0
         };
         let close = agent_screen_model::autonomy::grant_close_for_grant(
-            saved.and_then(|s| s.front),
+            saved.as_ref().and_then(|s| s.front),
             end.restore,
             only_direct,
             touched,
@@ -319,7 +318,7 @@ impl Shell {
                     let popup = popup.map(|held| {
                         crate::mac::popups::Held::at_end(held.pid, held.window, held.acted)
                     });
-                    let confirmed = match (close, saved) {
+                    let confirmed = match (close, saved.as_ref()) {
                         (GrantClose::Restore, Some(saved)) => real_input::restore_by_mode(saved),
                         (GrantClose::Verify, Some(saved)) => real_input::still_front(saved),
                         _ => false,
@@ -330,6 +329,7 @@ impl Shell {
                     // (`popup_hold::learned_from_hold`).
                     if let Some(popup) = popup {
                         let restored_to = saved
+                            .as_ref()
                             .filter(|_| close == GrantClose::Restore && confirmed)
                             .and_then(|saved| saved.front);
                         popup.learn_after(restored_to);
@@ -339,7 +339,10 @@ impl Shell {
                             "autonomy: the saved front isn't in front; held keys are dropped"
                         );
                     }
-                    armed_hold::finish(saved.map(|s| s.pointer), confirmed);
+                    armed_hold::finish(
+                        saved.as_ref().and_then(real_input::Saved::pointer),
+                        confirmed,
+                    );
                     activity::hold_ended();
                     if !touched {
                         activity::completed_untouched();
@@ -354,7 +357,6 @@ impl Shell {
                 shell.glow.restored(Some(started.elapsed()));
                 shell.restoring = false;
                 shell.sync_glow(cx);
-                real_input::arm(false);
                 shell.core.update(cx, |core, cx| {
                     core.input_queue.ended(end);
                     cx.notify();
@@ -371,6 +373,6 @@ impl Shell {
     /// The front app saved at the open grant's start, put back as it ends:
     /// for `debugAutonomy`.
     pub(crate) fn saved_front(&self) -> Option<i32> {
-        self.real_saved.and_then(|s| s.front)
+        self.real_saved.as_ref().and_then(|s| s.front)
     }
 }

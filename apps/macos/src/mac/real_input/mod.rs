@@ -41,19 +41,16 @@ pub(crate) use restore::{
 mod tests;
 
 use self::buttons::buttons;
-use self::observer::{ARMED, TOUCHED};
+mod turn;
+use agent_screen_model::pointer_turn::Session;
 use objc2_app_kit::NSEvent;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
     CGEventType, CGMouseButton,
 };
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
-
-/// Keyboard Borrow and a real-input loan use the same session input and
-/// cannot overlap, even if their target processes differ.
-pub(crate) static SESSION_INPUT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(crate) use turn::*;
 
 /// "ASQ!" in the event's source user data.
 pub(crate) const TAG: i64 = 0x4153_5121;
@@ -64,18 +61,6 @@ pub(crate) fn is_agent_screen_tag(mark: i64) -> bool {
     mark == TAG || super::key_hold::is_replay(mark) || mark == super::armed_hold::TAG
 }
 
-/// The app a loan is pressing in, 0 for none. The guard that gives the
-/// front back to the user's app and the reminder leave it alone.
-static HOLDING: AtomicI32 = AtomicI32::new(0);
-
-/// Whether a YOLO loan currently holds the mouse detached from the cursor.
-static DETACHED: AtomicBool = AtomicBool::new(false);
-
-/// Serializes pointer-ownership transitions (arming a grant, holding a loan,
-/// detaching the mouse for YOLO) against cursor-guard pull-backs so the guard
-/// can never warp an active loan's cursor or reattach a YOLO loan's mouse.
-static POINTER_OWNERSHIP: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
@@ -84,76 +69,11 @@ unsafe extern "C" {
     fn CGEventSourceFlagsState(state: CGEventSourceStateID) -> CGEventFlags;
 }
 
-/// Watch for the user's own input from now on, or stop. Either clears a
-/// touch from an earlier grant.
-pub(crate) fn arm(on: bool) {
-    let _guard = POINTER_OWNERSHIP.lock();
-    TOUCHED.store(false, Ordering::SeqCst);
-    ARMED.store(on, Ordering::SeqCst);
-}
-
-pub(crate) fn armed() -> bool {
-    ARMED.load(Ordering::SeqCst)
-}
-
-/// The user touched the mouse or keyboard while armed.
-pub(crate) fn touched() -> bool {
-    TOUCHED.load(Ordering::SeqCst) || !watching()
-}
-
-/// Whether the executor may move or detach the pointer now: during a grant it
-/// watches, while a loan presses, or while a YOLO loan holds the mouse
-/// detached.
-pub(crate) fn in_use() -> bool {
-    armed() || HOLDING.load(Ordering::SeqCst) != 0 || DETACHED.load(Ordering::SeqCst)
-}
-
-/// Run `f` while pointer ownership cannot transition into an Input Loan
-/// (armed grant, holding loan, or detached YOLO mouse). Returns `None` if an
-/// Input Loan already owns the pointer.
-pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
-    let _guard = POINTER_OWNERSHIP.lock();
-    if in_use() {
-        return None;
-    }
-    Some(f())
-}
-
-/// Non-blocking counterpart to `with_cursor_guard_turn` for the HID event tap:
-/// returns `None` immediately on lock contention or while an Input Loan owns
-/// the pointer.
-pub(crate) fn try_cursor_guard_turn<R>(f: impl FnOnce() -> R) -> Option<R> {
-    let _guard = POINTER_OWNERSHIP.try_lock()?;
-    if in_use() {
-        return None;
-    }
-    Some(f())
-}
-
-pub(crate) fn holding(pid: i32) -> bool {
-    pid != 0 && HOLDING.load(Ordering::SeqCst) == pid
-}
-
 /// An event this module posted.
 pub(crate) fn is_ours(event: &NSEvent) -> bool {
     event.CGEvent().is_some_and(|e| {
         CGEvent::integer_value_field(Some(&e), CGEventField::EventSourceUserData) == TAG
     })
-}
-
-/// Detach the mouse from the cursor for a YOLO loan, so the user's hand
-/// can't bend a drag's path, or attach it again (ADR 0025). Whether
-/// WindowServer took it.
-pub(crate) fn associate_mouse(connected: bool) -> bool {
-    let _guard = POINTER_OWNERSHIP.lock();
-    // SAFETY: a plain bool in; the call only attaches or detaches the cursor from the mouse, under `POINTER_OWNERSHIP`.
-    let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 };
-    if ok {
-        DETACHED.store(!connected, Ordering::SeqCst);
-    } else if connected {
-        DETACHED.store(false, Ordering::SeqCst);
-    }
-    ok
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,14 +106,8 @@ impl Outcome {
     }
 }
 
-fn begin_session() -> Result<
-    (
-        parking_lot::MutexGuard<'static, ()>,
-        CFRetained<CGEventSource>,
-    ),
-    Outcome,
-> {
-    let Some(session) = SESSION_INPUT.try_lock() else {
+fn begin_session(loan: Option<i32>) -> Result<(SessionTurn, CFRetained<CGEventSource>), Outcome> {
+    let Some(session) = session(Session::Input { loan }) else {
         return Err(Outcome::Refused(
             "another operation holds the session's keyboard or pointer",
         ));
@@ -209,10 +123,8 @@ fn begin_session() -> Result<
     Ok((session, source))
 }
 
-fn begin_poster(
-    flags: CGEventFlags,
-) -> Result<(parking_lot::MutexGuard<'static, ()>, Poster), Outcome> {
-    let (session, source) = begin_session()?;
+fn begin_poster(loan: Option<i32>, flags: CGEventFlags) -> Result<(SessionTurn, Poster), Outcome> {
+    let (session, source) = begin_session(loan)?;
     Ok((
         session,
         Poster {
@@ -300,26 +212,6 @@ impl Drop for Release {
             super::ime::note_posted();
             CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&self.event));
         }
-    }
-}
-
-/// While a loan works in an app: the guard that gives the front back to
-/// the user's app, and the one that keeps the cursor off Agent Displays,
-/// leave it alone until this drops.
-struct Holding;
-
-impl Holding {
-    fn new(pid: i32) -> Self {
-        let _guard = POINTER_OWNERSHIP.lock();
-        HOLDING.store(pid, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for Holding {
-    fn drop(&mut self) {
-        let _guard = POINTER_OWNERSHIP.lock();
-        HOLDING.store(0, Ordering::SeqCst);
     }
 }
 

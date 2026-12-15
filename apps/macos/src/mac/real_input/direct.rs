@@ -93,7 +93,7 @@ pub(crate) fn direct_click(
     flags: CGEventFlags,
     go: impl Fn() -> bool,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(flags) {
+    let (_session, poster) = match begin_poster(None, flags) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -147,7 +147,7 @@ pub(crate) fn direct_click(
 
 /// Direct pointer move to global point `at` on a physical User Display.
 pub(crate) fn direct_move(at: (f64, f64), flags: CGEventFlags, go: impl Fn() -> bool) -> Outcome {
-    let (_session, poster) = match begin_poster(flags) {
+    let (_session, poster) = match begin_poster(None, flags) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -181,7 +181,7 @@ pub(crate) fn direct_drag(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     verify_safe_release: impl Fn((f64, f64)) -> bool,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(flags) {
+    let (_session, poster) = match begin_poster(None, flags) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -288,7 +288,7 @@ pub(crate) fn direct_scroll(
     flags: CGEventFlags,
     go: impl Fn() -> bool,
 ) -> Outcome {
-    let (_session, source) = match begin_session() {
+    let (_session, source) = match begin_session(None) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -333,7 +333,7 @@ pub(crate) fn direct_scroll(
 /// Direct Unicode text typing into whatever currently has focus on the
 /// user's screen.
 pub(crate) fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
-    let (_session, source) = match begin_session() {
+    let (_session, source) = match begin_session(None) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -384,7 +384,7 @@ pub(crate) fn direct_type(text: &str, go: impl Fn() -> bool) -> Outcome {
 /// Direct key chord sequence into whatever currently has focus on the user's
 /// screen.
 pub(crate) fn direct_key(chords: &[crate::keychord::KeyChord], go: impl Fn() -> bool) -> Outcome {
-    let (_session, source) = match begin_session() {
+    let (_session, source) = match begin_session(None) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -414,7 +414,7 @@ pub(crate) fn direct_hold_key(
     duration_ms: u64,
     go: impl Fn() -> bool,
 ) -> Outcome {
-    let (_session, source) = match begin_session() {
+    let (_session, source) = match begin_session(None) {
         Ok(v) => v,
         Err(out) => return out,
     };
