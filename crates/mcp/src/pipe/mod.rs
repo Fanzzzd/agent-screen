@@ -11,6 +11,7 @@
 //! ⇄ MCP JSON-RPC lines, unchanged
 //! ```
 
+use crate::control::AbortOnDrop;
 use crate::diagnostics::BuildIdentity;
 use crate::endpoint::{Reader, Writer};
 use crate::session::ClientEnv;
@@ -217,14 +218,6 @@ struct App {
     inflight: Inflight,
 }
 
-struct AbortOnDrop(JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// Forward lines between the client and the app until the client closes its
 /// end. `connect` reaches the app, starting it when it isn't running; its
 /// error is the message the client's request gets.
@@ -365,7 +358,7 @@ async fn shutdown_pipe(
     pending_sets: &[Inflight],
     forwarders: &mut JoinSet<()>,
     to_client: mpsc::UnboundedSender<Vec<u8>>,
-    writer: &mut AbortOnDrop,
+    writer: &mut AbortOnDrop<JoinHandle<()>>,
 ) {
     // The client is done. Let every connection with in-flight requests finish
     // (or observe EOF and fail them) within one shared grace window, even if a

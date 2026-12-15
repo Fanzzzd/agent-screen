@@ -42,7 +42,7 @@ impl PreviewToken {
 
 impl fmt::Debug for PreviewToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        f.write_str("PreviewToken([redacted])")
     }
 }
 
@@ -275,6 +275,7 @@ mod tests {
         assert_eq!(hex.len(), 32);
         assert_eq!(hex, "00123456789abcdef0112233445566ff");
         assert_eq!(PreviewToken::parse(&hex), Some(token));
+        assert_eq!(format!("{token:?}"), "PreviewToken([redacted])");
 
         // Uppercase, wrong length, and non-hex all fail so each token has one URL form.
         assert_eq!(PreviewToken::parse(&hex.to_uppercase()), None);

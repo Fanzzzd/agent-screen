@@ -7,7 +7,7 @@ publish = false
 description = "Agent Screen's domain rules: displays, sessions, window fates, key chords. No platform code, so every platform's app shares it."
 
 [dependencies]
-futures.workspace = true
+futures-channel.workspace = true
 hex.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

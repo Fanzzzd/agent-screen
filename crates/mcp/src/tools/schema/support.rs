@@ -31,12 +31,31 @@ pub(crate) struct ReportCallParam {
     pub(crate) result: Option<String>,
 }
 
+/// A `steps` item: advertised as a string in the tool schema, while also
+/// accepting a `{tool, arguments, result}` call object from lenient clients.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StepParam {
+    Note(String),
+    Call(ReportCallParam),
+}
+
+impl JsonSchema for StepParam {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        String::schema_name()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct ReportIssueParams {
     /// One line naming the failure, such as "computer left_click on a Safari tab does nothing".
     pub(crate) title: String,
     /// What you did, in order, as sentences about Agent Screen's tools.
-    pub(crate) steps: Option<Vec<String>>,
+    pub(crate) steps: Option<Vec<StepParam>>,
     /// The Agent Screen tool calls that led to the failure, in order. Arguments keep only handles, coordinates, actions and sizes; text, titles, URLs and paths are removed.
     pub(crate) calls: Option<Vec<ReportCallParam>>,
     /// What you expected to happen.
@@ -53,7 +72,14 @@ pub(crate) struct ReportIssueParams {
 
 impl ReportIssueParams {
     pub(crate) fn into_draft(self) -> Result<Draft, ControlError> {
-        let notes = self.steps.unwrap_or_default().into_iter().map(Step::Note);
+        let notes = self.steps.unwrap_or_default().into_iter().map(|s| match s {
+            StepParam::Note(note) => Step::Note(note),
+            StepParam::Call(c) => Step::Call {
+                tool: c.tool,
+                arguments: c.arguments.unwrap_or_default(),
+                result: c.result,
+            },
+        });
         let calls = self
             .calls
             .unwrap_or_default()

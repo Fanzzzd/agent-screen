@@ -7,7 +7,7 @@ use agent_screen_model::spares::{
 use agent_screen_model::viewer_press::dragged_window_origin;
 
 #[test]
-fn r4_overhanging_and_covered_spares_cause_zero_tidy_churn_while_pick_spare_skips_covered() {
+fn overhanging_and_covered_spares_cause_zero_tidy_churn_while_pick_spare_skips_covered() {
     const READY: usize = 2;
     const MAX_SPARES: usize = 3;
 
@@ -88,7 +88,7 @@ fn r4_overhanging_and_covered_spares_cause_zero_tidy_churn_while_pick_spare_skip
 }
 
 #[test]
-fn r4_closed_connection_tombstones_are_bounded() {
+fn closed_connection_tombstones_are_bounded() {
     let mut sessions = Sessions::default();
     let total = (MAX_CLOSED_CONNECTIONS + 50) as u64;
     for conn in 1..=total {
@@ -102,7 +102,7 @@ fn r4_closed_connection_tombstones_are_bounded() {
 }
 
 #[test]
-fn r4_retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
+fn retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
     let mut state = ReparkState::default();
     let d7 = 7;
     let old = Rect::new(2560.0, -800.0, 1280.0, 800.0);
@@ -190,7 +190,26 @@ fn r4_retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
 
 #[test]
 #[expect(clippy::float_cmp, reason = "exact float equality in drag clamp test")]
-fn r4_very_tall_window_follows_drag_direction() {
+fn very_tall_window_follows_drag_direction_and_keeps_center_on_its_display() {
+    // Second-row 1280x800 display above a display below it (`y = -800..0`):
+    // dragging a 1700 pt tall window downward must keep its center on the
+    // owning display rather than spilling onto the neighbor below.
+    let upper = Rect::new(2560.0, -1600.0, 1280.0, 800.0);
+    let below = Rect::new(2560.0, -800.0, 1280.0, 800.0);
+    let tall = Rect::new(2700.0, -1600.0, 500.0, 1700.0);
+    let (nx, ny) = dragged_window_origin(tall, (2800.0, -1580.0), (2800.0, -1200.0), upper);
+    let moved = Rect::new(nx, ny, tall.width, tall.height);
+    assert!(
+        upper.contains(moved.mid()),
+        "1700 pt window center {:?} must stay on its 800 pt display {:?}, not neighbor {:?}",
+        moved.mid(),
+        upper,
+        below
+    );
+    assert!(!below.contains(moved.mid()));
+
+    // 1300 pt window on a 600 pt display: follows drag direction and clamps
+    // at exact vertical bounds keeping center inside `[0, 600]`.
     let area = Rect::new(0.0, 0.0, 900.0, 600.0);
     let frame = Rect::new(340.0, -100.0, 220.0, 1300.0);
     let (x, y) = dragged_window_origin(frame, (450.0, 20.0), (450.0, 60.0), area);

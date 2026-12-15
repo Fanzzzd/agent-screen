@@ -14,10 +14,10 @@
 //! The socket runs on its own thread; requests go to the main thread as
 //! `Event`s and replies come back through a oneshot channel.
 
-use agent_screen_mcp::AppLink;
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
+use agent_screen_mcp::{AbortOnDrop, AppLink};
 use futures::channel::{mpsc, oneshot};
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
@@ -571,14 +571,6 @@ fn in_process(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
             Box::new(host_writes) as agent_screen_mcp::endpoint::Writer,
         )
     }))
-}
-
-struct AbortOnDrop(JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 /// A v1 connection: app-level NDJSON requests, from a v1 MCP process or an

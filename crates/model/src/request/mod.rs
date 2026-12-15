@@ -15,7 +15,7 @@ use crate::held::Held;
 
 use crate::model::{DisplayId, WindowTarget};
 
-use futures::channel::oneshot;
+use futures_channel::oneshot;
 use serde_json::{Value, json};
 
 pub type RequestId = u64;

@@ -76,7 +76,7 @@ struct Host {
     /// Whether the app has heard that this client loaded the tools.
     announced: AtomicBool,
     /// Aborts any in-flight `agentReady` greeting if `Host` drops early.
-    announce_task: parking_lot::Mutex<Option<AbortOnDrop>>,
+    announce_task: parking_lot::Mutex<Option<AbortOnDrop<tokio::task::AbortHandle>>>,
 }
 
 impl Host {

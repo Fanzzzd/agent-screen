@@ -6,8 +6,8 @@ Two levels:
 1. Crates (hard rules, no ratchet). `cargo metadata` must show each
    workspace crate depending only on the workspace crates CRATE_DEPS allows.
    `crates/model` may not depend (directly or transitively) on OS/IO/runtime
-   crates (MODEL_TRANSITIVE_FORBIDDEN / MODEL_DIRECT_FORBIDDEN);
-   `crates/{model,store,mcp}` may use no macOS binding crate (MACOS_CRATES).
+   crates (MODEL_TRANSITIVE_FORBIDDEN); `crates/{model,store,mcp}` may use no
+   macOS binding crate (MACOS_CRATES).
 2. App modules (ratcheted). Inside apps/macos/src a lower layer must not
    reach up: `mac/` is the OS bridge and names no runtime or UI module,
    `control/` names no `ui/` module, and so on (FORBIDDEN). Existing
@@ -84,14 +84,12 @@ MODEL_TRANSITIVE_FORBIDDEN = re.compile(
     r"tauri-winrt-notification|oo7|ashpd|zbus.*|atspi.*|"
     r"accesskit_(macos|unix|windows|atspi_common)|x11|xcb|wayland.*|dwrote|"
     r"calloop|async-(fs|io|net|process|signal|executor|std|global-executor)|"
-    r"smol|tokio.*|pollster|blocking|scheduler|mio|polling|socket2|rusqlite|"
-    r"rsqlite-vfs|sqlite.*|sqlx.*|sled|redb|reqwest|hyper.*|http_client|"
-    r"tungstenite|rmcp|clap.*|log|zlog|tracing.*|ztracing.*|env_logger|fern|"
-    r"slog.*|wgpu.*|ash|glow|khronos-egl|raw-window-handle|winit.*)$"
+    r"smol|tokio.*|pollster|blocking|futures|futures-executor|scheduler|mio|"
+    r"polling|socket2|rusqlite|rsqlite-vfs|sqlite.*|sqlx.*|sled|redb|reqwest|"
+    r"hyper.*|http_client|tungstenite|rmcp|clap.*|log|zlog|tracing.*|"
+    r"ztracing.*|env_logger|fern|slog.*|wgpu.*|ash|glow|khronos-egl|"
+    r"raw-window-handle|winit.*)$"
 )
-# Additional crates forbidden as direct normal dependencies of model even when
-# a permitted crate (e.g. `futures`) re-exports an internal helper transitively.
-MODEL_DIRECT_FORBIDDEN = re.compile(r"^(futures-executor)$")
 
 PORTABLE_CRATES = {"agent-screen-model", "agent-screen-store", "agent-screen-mcp"}
 MACOS_CRATES = re.compile(
@@ -290,7 +288,7 @@ def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
             if name in PORTABLE_CRATES and MACOS_CRATES.match(dname):
                 errors.append(f"{name} must stay portable but depends on {dname}")
             if name == "agent-screen-model" and dep.get("kind") is None:
-                if MODEL_TRANSITIVE_FORBIDDEN.match(dname) or MODEL_DIRECT_FORBIDDEN.match(dname):
+                if MODEL_TRANSITIVE_FORBIDDEN.match(dname):
                     errors.append(
                         f"agent-screen-model must stay OS-free; {dname} is forbidden ({SCRIPT})"
                     )

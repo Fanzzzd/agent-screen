@@ -33,3 +33,7 @@ jobs:
           INSTA_WORKSPACE_ROOT="$PWD" cargo +nightly miri test \
             -p agent-screen-model --lib --locked -- \
             keychord:: numbers:: tree:: web_preview::
+      - name: Compile standalone fuzz targets against current APIs
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo +nightly check --manifest-path fuzz/Cargo.toml --bins

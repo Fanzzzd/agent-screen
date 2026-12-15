@@ -18,7 +18,11 @@ disallowed-types = [
     { path = "std::fs::File", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::fs::OpenOptions", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::fs::ReadDir", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::net::TcpListener", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::net::TcpStream", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::net::UdpSocket", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::process::Command", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::thread::Builder", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
 ]
 
 disallowed-methods = [
@@ -49,7 +53,13 @@ disallowed-methods = [
     { path = "std::env::var_os", reason = "crates/model holds pure OS-free domain rules; pass values as parameters (AGENTS.md)" },
     { path = "std::env::vars", reason = "crates/model holds pure OS-free domain rules; pass values as parameters (AGENTS.md)" },
     { path = "std::env::vars_os", reason = "crates/model holds pure OS-free domain rules; pass values as parameters (AGENTS.md)" },
+    { path = "std::net::TcpListener::bind", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::net::TcpStream::connect", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::net::UdpSocket::bind", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::process::exit", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::thread::Builder::spawn", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::thread::sleep", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
+    { path = "std::thread::spawn", reason = "crates/model holds pure OS-free domain rules (AGENTS.md)" },
     { path = "std::time::Instant::now", reason = "crates/model holds pure deterministic domain rules; pass timestamps or clocks as parameters" },
     { path = "std::time::SystemTime::now", reason = "crates/model holds pure deterministic domain rules; pass timestamps or clocks as parameters" },
 ]

@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 #[expect(
     clippy::disallowed_types,
-    reason = "crates/model stays dependency-free and binds Arc<std::sync::RwLock<_>> sinks"
+    reason = "crates/model's sinks use std::sync::RwLock because parking_lot pulls libc, which model forbids"
 )]
 mod model_sinks {
     use crate::model::DisplayId;

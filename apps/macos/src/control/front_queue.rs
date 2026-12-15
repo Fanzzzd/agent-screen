@@ -15,6 +15,7 @@ use super::off;
 use super::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::model::DisplayId;
+use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::input_queue::{Front, Look};
 use agent_screen_model::input_queue::{RequestId, Status, Stop};
 use agent_screen_model::real_click;
@@ -78,7 +79,7 @@ fn wait_limit() -> Duration {
 /// call: strips Agent Screen's internal popup marker and structured negotiation
 /// metadata so retries with or without intent fields rejoin the exact same
 /// queued request instead of sending input twice.
-pub(super) fn operation(method: &str, p: &Args<'_>) -> String {
+pub(super) fn operation(method: ControlMethod, p: &Args<'_>) -> String {
     let mut sent = p.0.clone();
     sent.remove(super::agent::AIMED_POPUP);
     sent.remove("purpose");
@@ -86,7 +87,7 @@ pub(super) fn operation(method: &str, p: &Args<'_>) -> String {
     sent.remove("turn");
     sent.remove("inSeconds");
     sent.remove("atStepEnd");
-    format!("{method} {}", Value::Object(sent))
+    format!("{} {}", method.as_ref(), Value::Object(sent))
 }
 
 /// `first`, the reply of a click, key or type call: unless the user's
@@ -97,7 +98,7 @@ pub(super) fn operation(method: &str, p: &Args<'_>) -> String {
 pub(super) async fn queue_if_blocked(
     core: &Entity<Core>,
     connection: u64,
-    method: &str,
+    method: ControlMethod,
     p: &Args<'_>,
     first: Reply,
     operation: Option<String>,
@@ -124,7 +125,7 @@ pub(super) async fn queue_if_blocked(
     // A click runs later only if what is under its point is still there:
     // without a first look, nothing can tell, so it isn't queued.
     let look = match method {
-        "click" => match look_at(core, p, cx).await {
+        ControlMethod::Click => match look_at(core, p, cx).await {
             Some(look) => Some(look),
             None => {
                 return Err(ControlError::failed(format!(
@@ -141,10 +142,10 @@ pub(super) async fn queue_if_blocked(
     let call_expect = super::turn::expect_seconds_arg(p.0)?;
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
-        verb(method)
+        method.front_queue_verb()
     );
     let front = Front {
-        method: method.into(),
+        method: method.as_ref().into(),
         params,
         pid,
         app,
@@ -285,14 +286,6 @@ pub(in crate::control) fn stopped(why: Stop) -> &'static str {
     }
 }
 
-fn verb(method: &str) -> &'static str {
-    match method {
-        "click" => "Click",
-        "key" => "Keys",
-        _ => "Typing",
-    }
-}
-
 /// `input_queue wait` on front request `request`: wait for it to run, as
 /// the call that queued it did.
 pub(super) async fn wait(
@@ -376,7 +369,9 @@ pub(in crate::control) async fn drive(
                 "input request {request} was replaced by a newer action of yours, or its display ended, so it was not sent. Take a screenshot before you act again."
             )));
         };
-        let action = verb(&front.method).to_lowercase();
+        let action = ControlMethod::parse(&front.method)
+            .map_or("Typing", ControlMethod::front_queue_verb)
+            .to_lowercase();
         match status {
             Status::Queued => {}
             // The other loop on it, a call's or the background run, is
