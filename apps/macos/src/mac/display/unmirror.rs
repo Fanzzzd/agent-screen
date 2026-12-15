@@ -421,7 +421,7 @@ pub(super) fn use_mode(id: u32, width: u32, height: u32, scale: u32) -> bool {
         // the whole arrangement for this set of displays, a mirror
         // that formed meanwhile included, and apply it again after
         // logout and restart. Each new display asks for its mode
-        // anyway (`settle_mode`).
+        // anyway (`restore_mode`).
         let done = config.complete(FOR_SESSION);
         tracing::debug!("display {id}: mode set {set}, completed {done}");
     }

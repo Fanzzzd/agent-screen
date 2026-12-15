@@ -207,31 +207,32 @@ impl Forwarder {
             // A field that never changes, as a word typed over the same
             // word, is given up on sooner. A Takeover ends the wait.
             if let Some((field, before)) = field {
-                use agent_screen_model::typing::{READ_EVERY_MS, Readback, readback};
-                let mut shown = before.clone();
-                let mut still = 0;
-                for _ in 0..200 {
-                    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Sent::Typed(text.chars().count());
-                    }
-                    let Some(now) = crate::mac::ax::string_attribute(&field, "AXValue") else {
-                        still = 0;
-                        thread::sleep(Duration::from_millis(READ_EVERY_MS));
-                        continue;
-                    };
-                    still = if now == shown { still + 1 } else { 0 };
-                    shown = now;
-                    let verdict = readback(&text, &before, &shown, still);
-                    // The page may take the key a while after it went out:
-                    // spacing counts from when the field showed it.
-                    if verdict == Readback::Landed {
+                let started = Instant::now();
+                let outcome = wait_readback_with(
+                    &text,
+                    &before,
+                    || stopped.load(std::sync::atomic::Ordering::Relaxed),
+                    || started.elapsed(),
+                    |deadline| {
+                        crate::mac::ax::try_string_attribute_until(
+                            &field,
+                            "AXValue",
+                            started + deadline,
+                        )
+                    },
+                    thread::sleep,
+                );
+                match outcome {
+                    ReadbackOutcome::Landed => {
+                        // The page may take the key a while after it went out:
+                        // spacing counts from when the field showed it.
                         w.last_key = Some(Instant::now());
+                        return Sent::All;
                     }
-                    match verdict {
-                        Readback::Landed | Readback::Unconfirmed => return Sent::All,
-                        Readback::Dropped => return Sent::Dropped(shown),
-                        Readback::Wait => thread::sleep(Duration::from_millis(READ_EVERY_MS)),
-                    }
+                    ReadbackOutcome::Unconfirmed => return Sent::All,
+                    ReadbackOutcome::Dropped(shown) => return Sent::Dropped(shown),
+                    ReadbackOutcome::Unverified => return Sent::Unverified,
+                    ReadbackOutcome::Stopped => return Sent::Typed(text.chars().count()),
                 }
             }
             Sent::All
@@ -590,5 +591,148 @@ impl Forwarder {
         })
         .await
         .flatten()
+    }
+}
+
+const READBACK_DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReadbackOutcome {
+    Landed,
+    Unconfirmed,
+    Dropped(String),
+    Unverified,
+    Stopped,
+}
+
+fn wait_readback_with(
+    text: &str,
+    before: &str,
+    mut stopped: impl FnMut() -> bool,
+    mut elapsed: impl FnMut() -> Duration,
+    mut read_until: impl FnMut(Duration) -> crate::mac::ax::StringRead,
+    mut sleep: impl FnMut(Duration),
+) -> ReadbackOutcome {
+    use crate::mac::ax::StringRead;
+    use agent_screen_model::typing::{READ_EVERY_MS, Readback, readback};
+
+    let deadline = elapsed() + READBACK_DEADLINE;
+    let step = Duration::from_millis(READ_EVERY_MS);
+    let mut shown = before.to_string();
+    let mut still = 0;
+    let mut last_unreadable = false;
+    for _ in 0..200 {
+        if stopped() {
+            return ReadbackOutcome::Stopped;
+        }
+        if elapsed() >= deadline {
+            break;
+        }
+        let read = read_until(deadline);
+        if stopped() {
+            return ReadbackOutcome::Stopped;
+        }
+        match read {
+            StringRead::Text(value) => {
+                last_unreadable = false;
+                still = if value == shown { still + 1 } else { 0 };
+                shown = value;
+                match readback(text, before, &shown, still) {
+                    Readback::Landed => return ReadbackOutcome::Landed,
+                    Readback::Unconfirmed => return ReadbackOutcome::Unconfirmed,
+                    Readback::Dropped => return ReadbackOutcome::Dropped(shown),
+                    Readback::Wait => {}
+                }
+            }
+            StringRead::NoValue | StringRead::Unavailable => {
+                last_unreadable = true;
+                still = 0;
+            }
+        }
+        let remaining = deadline.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        sleep(step.min(remaining));
+    }
+    if stopped() {
+        return ReadbackOutcome::Stopped;
+    }
+    if last_unreadable {
+        ReadbackOutcome::Unverified
+    } else {
+        ReadbackOutcome::Unconfirmed
+    }
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::{READBACK_DEADLINE, ReadbackOutcome, wait_readback_with};
+    use crate::mac::ax::StringRead;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[test]
+    fn persistent_unreadable_readback_caps_at_deadline_and_returns_unverified() {
+        let clock = Cell::new(Duration::ZERO);
+        let calls = Cell::new(0usize);
+        let outcome = wait_readback_with(
+            "abc",
+            "old",
+            || false,
+            || clock.get(),
+            |deadline| {
+                calls.set(calls.get() + 1);
+                // Simulate a hung 1 s AX query each attempt.
+                clock.set(clock.get() + Duration::from_secs(1));
+                assert_eq!(deadline, READBACK_DEADLINE);
+                StringRead::Unavailable
+            },
+            |dt| clock.set(clock.get() + dt),
+        );
+        assert_eq!(outcome, ReadbackOutcome::Unverified);
+        assert!(calls.get() <= 5, "hung AX reads must stop within 5 s");
+    }
+
+    #[test]
+    fn transient_unreadable_readback_recovers_when_text_lands() {
+        let clock = Cell::new(Duration::ZERO);
+        let calls = Cell::new(0usize);
+        let outcome = wait_readback_with(
+            "abc",
+            "old",
+            || false,
+            || clock.get(),
+            |_| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n < 2 {
+                    StringRead::Unavailable
+                } else {
+                    StringRead::Text("oldabc".into())
+                }
+            },
+            |dt| clock.set(clock.get() + dt),
+        );
+        assert_eq!(outcome, ReadbackOutcome::Landed);
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn takeover_during_unreadable_readback_returns_stopped() {
+        let clock = Cell::new(Duration::ZERO);
+        let stopped = Cell::new(false);
+        let outcome = wait_readback_with(
+            "abc",
+            "old",
+            || stopped.get(),
+            || clock.get(),
+            |_| {
+                stopped.set(true);
+                StringRead::Unavailable
+            },
+            |dt| clock.set(clock.get() + dt),
+        );
+        assert_eq!(outcome, ReadbackOutcome::Stopped);
     }
 }
