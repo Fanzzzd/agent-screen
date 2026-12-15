@@ -11,7 +11,7 @@
 //! point, cropped to Agent Screen's own windows there, once two captures
 //! in a row match. The script needs no Screen Recording grant.
 
-use super::agent::Args;
+use super::debug::DebugArgs as Args;
 use super::off;
 use super::server::ControlError;
 use crate::control::server::cast;

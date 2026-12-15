@@ -359,8 +359,7 @@ fn checked_intent(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<(Option<String>, Option<u64>), ControlError> {
-    let purpose = crate::control::turn::purpose_arg(p.0)?;
-    let expect_secs = crate::control::turn::expect_seconds_arg(p.0)?;
+    let (purpose, expect_secs) = super::wire::turn_intent_arg(p)?;
     live_user_display_guard(core, binding, cx)?;
     Ok((purpose, expect_secs))
 }
@@ -478,7 +477,7 @@ pub(super) async fn queued_direct_input(
     let state = input_queue_action_as(
         core,
         connection,
-        &Args(params.as_object().expect("queue params")),
+        &Args::new(params.as_object().expect("queue params")),
         true,
         cx,
     )

@@ -3,7 +3,13 @@
 //! release build). `agent_screen_model::debug_gate` decides which method
 //! each build and instance answers: a release build only reads.
 
-use super::agent::{Args, display};
+mod args;
+#[cfg(test)]
+mod tests;
+pub(super) use args::DebugArgs;
+
+use self::DebugArgs as Args;
+use super::agent::Params;
 use super::off;
 use super::server::ControlError;
 use super::shared_app;
@@ -11,11 +17,31 @@ use crate::control::server::cast;
 use crate::core::Core;
 use crate::mac::relocate::{MoveError, move_to};
 use crate::mac::{ax, devtools, windows};
-use crate::model::WindowTarget;
+use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::debug_gate;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::time::Duration;
+
+fn display(
+    core: &Entity<Core>,
+    p: &DebugArgs<'_>,
+    live: bool,
+    cx: &mut AsyncApp,
+) -> Result<DisplayId, ControlError> {
+    super::agent::display(core, &p.as_args(), live, cx)
+}
+
+fn usable(
+    core: &Entity<Core>,
+    connection: u64,
+    p: &DebugArgs<'_>,
+    id: DisplayId,
+    method: Option<agent_screen_mcp::protocol::ControlMethod>,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    super::agent::usable(core, connection, &p.as_args(), id, method, cx)
+}
 
 /// `?` for `handle`, which answers `Option<Result>`: a missing required
 /// parameter ends the call with its error.
@@ -66,12 +92,13 @@ pub(super) async fn handle(
     core: &Entity<Core>,
     connection: u64,
     method: &str,
-    p: &Args<'_>,
+    raw: &Params,
     cx: &mut AsyncApp,
 ) -> Option<Result<Value, ControlError>> {
     if !enabled() {
         return None;
     }
+    let p = &DebugArgs::new(raw);
     let debug_build = cfg!(debug_assertions);
     let surface =
         (method == "debugShow").then(|| p.string("surface").unwrap_or_else(|| "viewer".into()));

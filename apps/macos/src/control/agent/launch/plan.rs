@@ -9,47 +9,14 @@ use crate::control::server::ControlError;
 use crate::mac::{app, cg, devtools, windows};
 use crate::model::DisplayId;
 use gpui::AsyncApp;
-use serde_json::Value;
 use std::time::Duration;
 
 impl Start {
     pub(in crate::control::agent) fn parse(p: &Args) -> Result<Self, ControlError> {
-        let arguments = match p.0.get("arguments") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(String::from)
-                        .ok_or_else(|| ControlError::invalid("arguments are strings"))
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => return Err(ControlError::invalid("arguments is a list of strings")),
-        };
-        let environment = match p.0.get("environment") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Object(map)) => map
-                .iter()
-                .map(|(k, v)| {
-                    v.as_str()
-                        .map(|v| (k.clone(), v.to_string()))
-                        .ok_or_else(|| ControlError::invalid("environment values are strings"))
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => {
-                return Err(ControlError::invalid(
-                    "environment maps variable names to strings",
-                ));
-            }
-        };
-        if environment
-            .iter()
-            .any(|(k, _)| k.is_empty() || k.contains('='))
-        {
-            return Err(ControlError::invalid(
-                "environment names are non-empty, without =",
-            ));
-        }
+        let super::super::wire::LaunchProcessParams {
+            arguments,
+            environment,
+        } = super::super::wire::launch_process_params(p)?;
         Ok(Self {
             arguments,
             environment,

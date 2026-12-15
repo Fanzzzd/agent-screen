@@ -155,7 +155,7 @@ pub(super) async fn element_action(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
-    let scope = read_scope(p)?;
+    let scope = super::wire::read_scope(p)?;
     let id = input_display(core, p, cx).await?;
     // Bind display kind, lifetime, session ownership, and Forwarder BEFORE any
     // await so detaching or tearing down the display mid-call stops this
@@ -220,7 +220,7 @@ pub(super) async fn element_action(
     // its menu bar goes through the Input Queue as a real click
     // while a text field has focus, where apps ignore shortcuts, or
     // when the agent asks with real_input.
-    let real_input = real_input_param(p, &action)?;
+    let real_input = super::wire::real_input_param(p, &action)?;
     // A press on a menu item takes the app's turn (ADR 0030).
     let menu = MenuAsk {
         core,
@@ -259,7 +259,7 @@ pub(super) async fn element_action(
         &action,
         opens_menu,
         &element,
-        p.string("value"),
+        body_value,
         forwarder.clone(),
         cx,
     )
@@ -377,20 +377,6 @@ async fn read_text(element: &ax::Element, cx: &mut AsyncApp) -> Reply {
         return Err(ControlError::not_found("the element has no text to read"));
     }
     reply(json!({ "text": value, "selected": selected.filter(|s| !s.is_empty()) }))
-}
-
-pub(super) fn real_input_param(p: &Args<'_>, action: &str) -> Result<Option<bool>, ControlError> {
-    let real_input = match p.0.get("realInput") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(value)) => Some(*value),
-        Some(_) => return Err(ControlError::invalid("realInput must be true or false")),
-    };
-    if real_input.is_some() && action != "press" {
-        return Err(ControlError::invalid(
-            "real_input applies to press on a menu item of an Electron app's menu bar",
-        ));
-    }
-    Ok(real_input)
 }
 
 async fn before_action(
@@ -569,40 +555,14 @@ impl MenuAsk<'_> {
                 core,
                 connection,
                 agent_screen_model::input_queue::FrontMethod::Click,
-                &Args(&params),
+                &Args::new(&params),
                 Err(refused),
-                Some(element_operation(p)),
+                Some(super::wire::element_operation(p)),
                 cx,
             )
             .await,
         ))
     }
-}
-
-/// The windows a queued element action's click may go to (`element_click`):
-/// None for an agent's own click, which goes wherever its point is.
-pub(in crate::control) fn own_windows(p: &Args<'_>) -> Option<Vec<u32>> {
-    let own = p.0.get("ownWindows")?.as_array()?;
-    Some(
-        own.iter()
-            .filter_map(|w| w.as_u64().and_then(|w| u32::try_from(w).ok()))
-            .collect(),
-    )
-}
-
-/// What names an element action in the Input Queue, so the same call
-/// again finds the click it waits as (`front_queue::rejoin`).
-pub(super) fn element_operation(p: &Args<'_>) -> String {
-    let field = |key: &str| p.0.get(key).cloned().unwrap_or(Value::Null);
-    let call = json!({
-        "displayId": field("displayId"),
-        "windowId": field("windowId"),
-        "element": field("element"),
-        "action": field("action"),
-        "value": field("value"),
-        "realInput": field("realInput"),
-    });
-    format!("elementAction {call}")
 }
 
 /// What is at an element's center: the window there, by the window its
@@ -687,15 +647,7 @@ async fn element_click(
     // The queue keeps the window at the point only if it is one of these,
     // and the click goes out only to one of them (`own_windows`).
     params.insert("ownWindows".into(), json!(own));
-    if let Some(key) = p.0.get("sessionKey") {
-        params.insert("sessionKey".into(), key.clone());
-    }
-    if let Some(purpose) = p.0.get("purpose") {
-        params.insert("purpose".into(), purpose.clone());
-    }
-    if let Some(expect_secs) = p.0.get("expectSeconds") {
-        params.insert("expectSeconds".into(), expect_secs.clone());
-    }
+    super::wire::copy_element_click_context(p, &mut params);
     Ok(params)
 }
 
@@ -705,8 +657,7 @@ pub(super) async fn window_on(
     p: &Args<'_>,
     cx: &AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    let window = p
-        .int("windowId")
+    let window = super::wire::window_id_arg(p)
         .ok_or_else(|| ControlError::invalid("windowId is required"))?;
     let user = is_user_display(core, id, cx);
     let (found, presence) = off(cx, move || {
@@ -739,22 +690,6 @@ pub(super) async fn window_on(
             "no window {window} on display {id}; see list_windows"
         ))),
     }
-}
-
-/// Optional traversal scope is strict even on the raw control socket.
-pub(super) fn read_scope(p: &Args<'_>) -> Result<agent_screen_model::tree::Scope, ControlError> {
-    let number = |key: &str| match p.0.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .map(Some)
-            .ok_or_else(|| ControlError::invalid(format!("{key} must be a non-negative integer"))),
-    };
-    Ok(agent_screen_model::tree::Scope {
-        root: number("root")?,
-        max_depth: number("maxDepth")?,
-    })
 }
 
 /// A number retained from this window, checked against its live AX parent

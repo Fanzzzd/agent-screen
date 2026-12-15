@@ -2,15 +2,15 @@
 //! `agent_screen_mcp::protocol` is serialized to JSON and decoded through the
 //! exact same production parameter readers called by `apps/macos` handlers.
 
+mod shared_contracts;
+
 use super::*;
 use crate::control::agent::Params;
-use crate::control::agent::elements::real_input_param;
 use crate::control::agent::launch::Start;
 use crate::control::agent::screenshot::zoom_region;
-use crate::control::app_notes::{
-    AppNotesDeleteParams, AppNotesSetParams, parse_delete, parse_get, parse_set,
-};
 use crate::control::turn::{expect_seconds_arg, promise_arg, purpose_arg, turn_arg};
+use crate::mac::input::Button;
+use crate::model::{Disposition, FrameRequest};
 use agent_screen_mcp::ledger::SavedTurn;
 use agent_screen_mcp::protocol::{
     AdoptGroup, AgentReadyRequest, AnswerHelpRequest, AppNotesDeleteRequest, AppNotesGetRequest,
@@ -22,9 +22,14 @@ use agent_screen_mcp::protocol::{
     UsePhoneDisplayRequest, UseScreenDisplayRequest, WaitForChangeRequest, WaitForControlRequest,
     WindowAccessRequest, WindowStateRequest, ZoomScreenshotRequest,
 };
+use agent_screen_model::input_queue::Action;
+use agent_screen_model::report::{self, Via};
+use agent_screen_model::session::Orphans;
+use agent_screen_model::watch;
 use agent_screen_model::window_turn::{Promise, Turn};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 fn wire(req: &impl Serialize) -> Params {
     serde_json::to_value(req)
@@ -575,7 +580,7 @@ fn help_and_control_handover_requests_decode_through_production_parsers() {
         request_control_params(&Args(&req_ctrl_chat)).unwrap(),
         RequestControlParams::Chat {
             words: "hand control back to agent".into(),
-            control: Some("agent".into()),
+            to_user: false,
         }
     );
 
@@ -660,7 +665,7 @@ fn report_and_app_notes_requests_decode_through_production_parsers() {
         bundle_id: Some("com.apple.TextEdit".into()),
     });
     assert_eq!(
-        parse_get(&Args(&notes_get)).unwrap().as_deref(),
+        app_notes_get_params(&Args(&notes_get)).unwrap().as_deref(),
         Some("com.apple.TextEdit")
     );
     let notes_set = wire(&AppNotesSetRequest {
@@ -669,7 +674,7 @@ fn report_and_app_notes_requests_decode_through_production_parsers() {
         append: true,
     });
     assert_eq!(
-        parse_set(&Args(&notes_set)).unwrap(),
+        app_notes_set_params(&Args(&notes_set)).unwrap(),
         AppNotesSetParams {
             bundle_id: "com.apple.TextEdit".into(),
             note: "use cmd+s".into(),
@@ -681,7 +686,7 @@ fn report_and_app_notes_requests_decode_through_production_parsers() {
         reset_defaults: true,
     });
     assert_eq!(
-        parse_delete(&Args(&notes_del)).unwrap(),
+        app_notes_delete_params(&Args(&notes_del)).unwrap(),
         AppNotesDeleteParams {
             bundle_id: Some("com.apple.TextEdit".into()),
             reset_defaults: true,

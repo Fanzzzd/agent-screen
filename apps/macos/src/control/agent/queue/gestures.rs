@@ -82,8 +82,7 @@ pub(in crate::control::agent) async fn queued_drag(
         target.window_id,
         modifier_bits(modifiers)
     );
-    let purpose = crate::control::turn::purpose_arg(p.0)?;
-    let expect_secs = crate::control::turn::expect_seconds_arg(p.0)?;
+    let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
     let owner = core
         .read_with(cx, |c, _| c.input_queue.owner(id, connection))
         .map_err(ControlError::invalid)?;
@@ -109,7 +108,7 @@ pub(in crate::control::agent) async fn queued_drag(
     let state = input_queue_action_as(
         core,
         connection,
-        &Args(params.as_object().expect("queue params")),
+        &Args::new(params.as_object().expect("queue params")),
         true,
         cx,
     )
@@ -207,8 +206,7 @@ pub(in crate::control::agent) async fn queued_click(
     );
     let operation = real_click::operation(target.window_id, at, click, modifier_bits(modifiers));
     let token = operation.clone();
-    let purpose = crate::control::turn::purpose_arg(p.0)?;
-    let expect_secs = crate::control::turn::expect_seconds_arg(p.0)?;
+    let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
     let (owner, request) = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
@@ -243,7 +241,7 @@ pub(in crate::control::agent) async fn queued_click(
     let state = input_queue_action_as(
         core,
         connection,
-        &Args(params.as_object().expect("queue params")),
+        &Args::new(params.as_object().expect("queue params")),
         true,
         cx,
     )
@@ -489,8 +487,7 @@ pub(in crate::control::agent) async fn queued_menu_press(
     path: Vec<(usize, String)>,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let purpose = crate::control::turn::purpose_arg(p.0)?;
-    let expect_secs = crate::control::turn::expect_seconds_arg(p.0)?;
+    let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
     let area = cg::display_bounds(id);
     let app = off(cx, move || app::name(target.pid))
         .await
@@ -529,7 +526,7 @@ pub(in crate::control::agent) async fn queued_menu_press(
     let state = input_queue_action_as(
         core,
         connection,
-        &Args(params.as_object().expect("queue params")),
+        &Args::new(params.as_object().expect("queue params")),
         true,
         cx,
     )

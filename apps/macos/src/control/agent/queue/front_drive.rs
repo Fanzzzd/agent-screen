@@ -340,7 +340,14 @@ impl Drive<'_> {
         if let Err(err) = self.ensure_live(cx) {
             return Step::Done(Err(err));
         }
-        let result = replay(self.core, self.connection, front.method, &Args(&params), cx).await;
+        let result = replay(
+            self.core,
+            self.connection,
+            front.method,
+            &Args::new(&params),
+            cx,
+        )
+        .await;
         forwarder.keys_done().await;
         call_turn.end(self.core, cx);
         if let Err(err) = self.ensure_live(cx) {

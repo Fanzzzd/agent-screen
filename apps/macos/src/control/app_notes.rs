@@ -3,49 +3,11 @@
 //! same notes through `crate::app_notes`.
 
 use super::agent::Args;
+use super::agent::wire::{self, AppNotesDeleteParams, AppNotesSetParams};
 use super::server::ControlError;
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::app_notes::{self, MAX_APPS, NOTE_MAX_BYTES};
 use serde_json::{Value, json};
-
-fn bundle_id(p: &Args<'_>) -> Result<Option<String>, ControlError> {
-    p.string("bundleId")
-        .map(|id| app_notes::bundle_id(&id).map_err(|e| ControlError::invalid(e.to_string())))
-        .transpose()
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct AppNotesSetParams {
-    pub(super) bundle_id: String,
-    pub(super) note: String,
-    pub(super) append: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct AppNotesDeleteParams {
-    pub(super) bundle_id: Option<String>,
-    pub(super) reset_defaults: bool,
-}
-
-pub(super) fn parse_get(p: &Args<'_>) -> Result<Option<String>, ControlError> {
-    bundle_id(p)
-}
-
-pub(super) fn parse_set(p: &Args<'_>) -> Result<AppNotesSetParams, ControlError> {
-    let bundle_id = bundle_id(p)?.ok_or_else(|| ControlError::invalid("bundleId is required"))?;
-    Ok(AppNotesSetParams {
-        bundle_id,
-        note: p.string("note").unwrap_or_default(),
-        append: p.bool("append").unwrap_or(false),
-    })
-}
-
-pub(super) fn parse_delete(p: &Args<'_>) -> Result<AppNotesDeleteParams, ControlError> {
-    Ok(AppNotesDeleteParams {
-        bundle_id: bundle_id(p)?,
-        reset_defaults: p.bool("resetDefaults").unwrap_or(false),
-    })
-}
 
 /// Answer one; `changed` says whether the notes changed, for Settings.
 pub(super) fn handle(method: ControlMethod, p: &Args<'_>) -> Result<(Value, bool), ControlError> {
@@ -54,7 +16,7 @@ pub(super) fn handle(method: ControlMethod, p: &Args<'_>) -> Result<(Value, bool
         // `{bundleId}` gives that app's note, null when it has none;
         // without it every note.
         ControlMethod::AppNotesGet => {
-            if let Some(id) = parse_get(p)? {
+            if let Some(id) = wire::app_notes_get_params(p)? {
                 match crate::app_notes::get(&id) {
                     Some(note) => note.to_json(),
                     None => json!({ "bundleId": id, "note": null, "source": null }),
@@ -76,7 +38,7 @@ pub(super) fn handle(method: ControlMethod, p: &Args<'_>) -> Result<(Value, bool
                 bundle_id: id,
                 note: text,
                 append,
-            } = parse_set(p)?;
+            } = wire::app_notes_set_params(p)?;
             let (note, changed) = crate::app_notes::change(|notes| {
                 if append {
                     notes.append(&id, &text)
@@ -99,7 +61,7 @@ pub(super) fn handle(method: ControlMethod, p: &Args<'_>) -> Result<(Value, bool
             let AppNotesDeleteParams {
                 bundle_id: target_bundle,
                 reset_defaults: reset,
-            } = parse_delete(p)?;
+            } = wire::app_notes_delete_params(p)?;
             if let Some(id) = target_bundle {
                 let removed = crate::app_notes::change(|notes| {
                     Ok(if reset {

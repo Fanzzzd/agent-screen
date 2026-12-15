@@ -10,7 +10,7 @@
 //! route, while the agent's call waits. A call that waits too long answers
 //! `input_pending`; the same call again, or `input_queue wait`, waits on.
 
-use super::agent::{Args, Drive, Step, display, own_windows, target};
+use super::agent::{Args, Drive, Step, display, own_windows, target, wire};
 use super::off;
 use super::server::{ControlError, Reply};
 use crate::core::Core;
@@ -80,14 +80,7 @@ fn wait_limit() -> Duration {
 /// metadata so retries with or without intent fields rejoin the exact same
 /// queued request instead of sending input twice.
 pub(super) fn operation(method: ControlMethod, p: &Args<'_>) -> String {
-    let mut sent = p.0.clone();
-    sent.remove(super::agent::AIMED_POPUP);
-    sent.remove("purpose");
-    sent.remove("expectSeconds");
-    sent.remove("turn");
-    sent.remove("inSeconds");
-    sent.remove("atStepEnd");
-    format!("{} {}", method.as_ref(), Value::Object(sent))
+    wire::front_queue_operation(method, p)
 }
 
 /// `first`, the reply of a click, key or type call: unless the user's
@@ -137,10 +130,9 @@ pub(super) async fn queue_if_blocked(
         },
         FrontMethod::Type | FrontMethod::Key => None,
     };
-    let params = Value::Object(p.0.clone());
+    let params = wire::front_queue_params(p);
     let operation = operation.unwrap_or_else(|| self::operation(control, p));
-    let call_purpose = super::turn::purpose_arg(p.0)?;
-    let call_expect = super::turn::expect_seconds_arg(p.0)?;
+    let (call_purpose, call_expect) = wire::turn_intent_arg(p)?;
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
         control.front_queue_verb()
@@ -184,8 +176,7 @@ pub(super) async fn rejoin(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Option<Reply> {
-    let call_purpose = super::turn::purpose_arg(p.0).ok().flatten();
-    let call_expect = super::turn::expect_seconds_arg(p.0).ok().flatten();
+    let (call_purpose, call_expect) = wire::turn_intent_arg(p).unwrap_or((None, None));
     let (owner, request) = core.read_with(cx, |c, _| {
         let owner = c.input_queue.owner(id, connection).ok()?;
         let req = c.input_queue.retry_front(&owner, operation)?;

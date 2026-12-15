@@ -1,12 +1,12 @@
 //! The `click` action.
 
 use super::super::displays::lifetime::ended_during_lifetime_in;
-use super::super::elements::own_windows;
 use super::super::queue::gestures::{queued_click, real_click_button};
 use super::super::user_display::{
     DisplayBinding, display_binding, hit_user_display_at, live_user_display_guard,
     queued_direct_input,
 };
+use super::super::wire::own_windows;
 use super::super::{Args, reply};
 use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
@@ -398,13 +398,15 @@ impl ClickCall<'_> {
         if stopped {
             return Err(stopped_input(id, "the click", hit.is_some()));
         }
-        Ok(Arm::Finish(match hit {
-            Some(window) => Ok(json!({ "windowId": window.window_id })),
-            None => Err(ControlError::not_found(format!(
+        Ok(Arm::Finish(if let Some(window) = hit {
+            Ok(json!({ "windowId": window.window_id }))
+        } else {
+            let (x, y) = super::super::wire::point_hint(p);
+            Err(ControlError::not_found(format!(
                 "nothing at ({}, {}): no window there to click",
-                crate::num::round_i64(p.number("x").unwrap_or(0.0)),
-                crate::num::round_i64(p.number("y").unwrap_or(0.0))
-            ))),
+                crate::num::round_i64(x),
+                crate::num::round_i64(y)
+            )))
         }))
     }
 }
