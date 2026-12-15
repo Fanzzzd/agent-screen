@@ -8,6 +8,7 @@ use super::window::{
     ax_value, set_position, set_position_if, set_size_if, size_value, window_element,
 };
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::claims::MoveClaim;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFRetained, CFString, CGPoint, CGSize};
 
@@ -109,7 +110,8 @@ pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> usize {
 }
 
 /// Center a window element inside `bounds`, shrunk to fit. A window going
-/// onto a claimed display is claimed first. A claimed window going anywhere
+/// onto a claimed display for an agent is claimed first; one going back to
+/// the user there isn't moved (`claims::returning`). A claimed window going anywhere
 /// else keeps its claim until it is off every claimed display, and keeps it
 /// when it doesn't get off. Blocking.
 pub(crate) fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
@@ -131,7 +133,11 @@ pub(crate) fn move_element_into_if(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let onto_claimed = id.is_some_and(|id| crate::mac::claims::moving_into(id, bounds));
+    let claim = id.map(|id| crate::mac::claims::moving_into(id, bounds));
+    if claim == Some(MoveClaim::Refuse) {
+        return Err(MoveError::Rejected);
+    }
+    let onto_claimed = claim == Some(MoveClaim::Claim);
     let moved = with_moves_direct_if(window, None, still_valid, || {
         fit_into_if(window, bounds, still_valid)
     });

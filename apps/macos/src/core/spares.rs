@@ -504,6 +504,8 @@ fn tidy_every() -> Duration {
 }
 
 /// Releases and the ready spare wait for the user to be idle (`tidy`).
+/// Each round also releases claims stranded on the user's screen
+/// (`claims::heal`), idle or not.
 /// Before each tidy, one check of the input observer's tap off the main
 /// thread, so the tidy's idle read trusts the observer without asking
 /// WindowServer itself (`tap_health`). A check that stalls past
@@ -514,7 +516,10 @@ pub(crate) fn watch_idle(core: Entity<Core>, cx: &mut App) {
         loop {
             cx.background_executor().timer(tidy_every()).await;
             cx.background_executor()
-                .spawn(async { crate::mac::real_input::check_tap_health() })
+                .spawn(async {
+                    crate::mac::real_input::check_tap_health();
+                    crate::mac::claims::heal();
+                })
                 .await;
             core.update(cx, Core::tidy);
         }
@@ -557,6 +562,17 @@ pub(crate) fn evacuate_window_to_user(
 pub(super) fn evacuate_spare_windows(spares: &[DisplayId]) {
     static BACKOFF: std::sync::LazyLock<parking_lot::Mutex<FxHashMap<u32, (u32, Instant)>>> =
         std::sync::LazyLock::new(|| parking_lot::Mutex::new(FxHashMap::default()));
+    // With no display of the user's active, as with the lid closed, macOS
+    // makes a spare the main display and puts the user's windows on it.
+    // They are no strays then, and there is nowhere of the user's to send
+    // them: they wait until a user display is back.
+    #[cfg(debug_assertions)]
+    let stage = crate::mac::cg::user_stage().is_some();
+    #[cfg(not(debug_assertions))]
+    let stage = false;
+    if !stage && crate::mac::cg::user_screen().is_none() {
+        return;
+    }
     let now = Instant::now();
     let mut present = FxHashSet::default();
     for &spare in spares {

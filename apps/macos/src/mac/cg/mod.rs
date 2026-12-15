@@ -11,7 +11,7 @@ pub(crate) use windows::{
     on_screen_frames_with_desktop, on_screen_hit_candidates, on_screen_hit_listed, on_screen_ids,
     on_screen_ids_ordered, on_screen_ids_where, on_screen_listed, on_screen_where,
     on_screen_window_frame, on_screen_windows, own_ui_at, remote_panels, routing_window_bounds,
-    user_display_hit_at, window_bounds, windows_of,
+    user_display_hit_at, window_bounds, window_frames, windows_of,
 };
 
 use crate::model::{DisplayId, Rect};
@@ -316,6 +316,24 @@ pub(crate) fn display_bounds(id: DisplayId) -> Rect {
 
 pub(crate) fn main_display() -> DisplayId {
     CGMainDisplayID()
+}
+
+/// The display a window going back to the user goes to without a home:
+/// the main display while it is the user's, else another active display of
+/// the user's. None while only Agent Displays are active, as with the lid
+/// closed and an Agent Display made main (`give_back_display`).
+pub(crate) fn user_screen() -> Option<crate::model::DisplayId> {
+    let active: Vec<_> = active_displays()
+        .into_iter()
+        .map(|d| {
+            let (vendor, model) = vendor_model(d);
+            (
+                d,
+                crate::model::DisplayRole::from_hardware(vendor, model, false),
+            )
+        })
+        .collect();
+    agent_screen_model::claims::give_back_display(main_display(), &active)
 }
 
 /// Whether one of the user's own displays is awake. While all of them

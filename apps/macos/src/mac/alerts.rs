@@ -27,14 +27,18 @@ fn is_prompt(pid: i32, owner: &str) -> bool {
 static FROM_CLOSET: parking_lot::Mutex<BTreeSet<u32>> = parking_lot::Mutex::new(BTreeSet::new());
 
 /// Move prompts off `displays` and AeroSpace's closet to the middle of the
-/// main display. The ones moved, as "owner window" for the log. Blocking.
+/// main display, or another of the user's while an Agent Display is main. The ones moved, as "owner window" for the log. Blocking.
 pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
     let agents: Vec<Rect> = displays.iter().copied().map(cg::display_bounds).collect();
     let closet: Vec<Rect> = closets().into_iter().map(cg::display_bounds).collect();
     if agents.is_empty() && closet.is_empty() {
         return Vec::new();
     }
-    let home = cg::display_bounds(cg::main_display());
+    // An Agent Display made main, as with the lid closed, is no home.
+    let Some(home) = cg::user_screen() else {
+        return Vec::new();
+    };
+    let home = cg::display_bounds(home);
     let mut moved = Vec::new();
     for window in cg::on_screen_windows() {
         let mid = window.bounds.mid();

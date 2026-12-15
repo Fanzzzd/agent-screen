@@ -197,7 +197,8 @@ pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome
 }
 
 /// A window returns to where it came from when we know that, otherwise to
-/// the main display. True once it is off every Agent Display; a window that
+/// the main display, or another of the user's displays while an Agent
+/// Display is main (`cg::user_screen`). True once it is off every Agent Display; a window that
 /// isn't stays claimed where it is. Blocking.
 pub(crate) fn give_back(
     target: WindowTarget,
@@ -248,7 +249,9 @@ pub(crate) fn give_back(
     }
     // The window stays claimed until it is off every Agent Display.
     // AeroSpace leaves an unclaimed window its app keeps on one where it is,
-    // and the user would never see it again.
+    // and the user would never see it again. No move from here on claims
+    // it, and none puts it on an Agent Display.
+    let _returning = claims::returning();
     let window = target.window_id;
     // One the user had minimized goes back to the Dock (#221).
     if let Some(home) = home.filter(|h| h.minimized) {
@@ -301,9 +304,11 @@ pub(crate) fn give_back(
                 "window {window} didn't leave its Agent Display for workspace {workspace} (moved: {moved}); moving it directly"
             );
         }
-        // Its screen may have gone since, as when a monitor is unplugged.
+        // Its screen may have gone since, as when a monitor is unplugged,
+        // and an Agent Display may sit where it was, as when the lid closed.
         let screen_there = cg::active_displays()
             .into_iter()
+            .filter(|&d| !cg::is_agent_screen(d))
             .any(|d| cg::display_bounds(d).contains(home.frame.mid()));
         // One an agent recovered from another macOS Space, and not
         // AeroSpace's to file, goes back to that Space with its frame
@@ -325,7 +330,16 @@ pub(crate) fn give_back(
             }
         }
     }
-    match windows::place(target, cg::main_display(), main_name) {
+    let main = cg::main_display();
+    let Some(screen) = cg::user_screen() else {
+        tracing::info!(
+            "window {window} not returned yet: no display of the user's is active, and main display {main} is an Agent Display"
+        );
+        return false;
+    };
+    // `main_name` names the main display; another screen goes by its frame.
+    let name = main_name.filter(|_| screen == main);
+    match windows::place(target, screen, name) {
         Ok(()) if claims::release_once_off(window, true) => true,
         Ok(()) => {
             tracing::warn!(

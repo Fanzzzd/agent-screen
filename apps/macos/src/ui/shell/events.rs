@@ -194,6 +194,7 @@ impl Shell {
         self.streams.update(cx, Streams::restart_misrouted);
         self.schedule_guard(cx);
         self.schedule_regather(cx);
+        heal_claims_soon(cx);
     }
 
     /// The displays changed: refresh what shows them.
@@ -581,4 +582,19 @@ impl Shell {
             }
         }
     }
+}
+
+/// The displays changed: a window claimed for an Agent Display may now sit
+/// on the user's screen, as when the built-in display comes back after the
+/// lid was closed. Looked at now and again once the grace is over, so its
+/// claim goes without waiting for the next tidy (`claims::heal`).
+fn heal_claims_soon<T: 'static>(cx: &mut Context<T>) {
+    let executor = cx.background_executor().clone();
+    cx.background_executor()
+        .spawn(async move {
+            crate::mac::claims::heal();
+            executor.timer(std::time::Duration::from_secs(4)).await;
+            crate::mac::claims::heal();
+        })
+        .detach();
 }
