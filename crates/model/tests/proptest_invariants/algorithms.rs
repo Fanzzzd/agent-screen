@@ -107,6 +107,79 @@ proptest! {
     }
 
     #[test]
+    fn arrangement_plan_stays_connected_with_fixed_overhangs_and_pinned_displays(
+        user_w in 1280_u16..=3200,
+        user_h in 720_u16..=1800,
+        fixed_rows in prop::collection::vec((640_u16..=1600, 480_u16..=1000), 1..=3),
+        agent_sizes in prop::collection::vec((640_u16..=1920, 480_u16..=1400), 1..=6),
+        pin_first in any::<bool>(),
+        side_left in any::<bool>(),
+    ) {
+        let side = if side_left { Side::Left } else { Side::Right };
+        let uw = f64::from(user_w);
+        let uh = f64::from(user_h);
+        let mut screens = vec![Screen {
+            id: 1,
+            rect: Rect::new(0.0, 0.0, uw, uh),
+            role: Role::User,
+        }];
+        // Stack connected Fixed displays at the corner, including wider upper
+        // rows that overhang narrower lower rows.
+        let mut fixed_bottom = 0.0;
+        for (idx, (fw, fh)) in fixed_rows.into_iter().enumerate() {
+            let w = f64::from(fw);
+            let h = f64::from(fh);
+            let y = fixed_bottom - h;
+            let x = if side_left { -w } else { uw };
+            screens.push(Screen {
+                id: u32::try_from(50 + idx).unwrap(),
+                rect: Rect::new(x, y, w, h),
+                role: Role::Fixed,
+            });
+            fixed_bottom = y;
+        }
+        // Optionally park the first agent display before adding the rest so
+        // `plan` exercises both pinned and unparked displays together.
+        for (idx, (w, h)) in agent_sizes.into_iter().enumerate() {
+            let order = u64::try_from(idx + 1).unwrap();
+            let id = u32::try_from(100 + idx).unwrap();
+            screens.push(Screen {
+                id,
+                rect: Rect::new(0.0, 0.0, f64::from(w), f64::from(h)),
+                role: Role::Ours { order },
+            });
+            if pin_first && idx == 0 {
+                let first_plan = plan(&screens, side);
+                screens = apply_plan(&screens, &first_plan);
+            }
+        }
+
+        let moves = plan(&screens, side);
+        let placed = apply_plan(&screens, &moves);
+
+        prop_assert!(connected(&placed), "planned arrangement disconnected");
+        let fixed_and_users: Vec<Screen> = placed
+            .iter()
+            .copied()
+            .filter(|s| !matches!(s.role, Role::Ours { .. }))
+            .collect();
+        let ours: Vec<Screen> = placed
+            .iter()
+            .copied()
+            .filter(|s| matches!(s.role, Role::Ours { .. }))
+            .collect();
+        for (i, a) in ours.iter().enumerate() {
+            prop_assert!(parked_safely(a.id, &placed, side), "display {} not parked safely", a.id);
+            for other in &fixed_and_users {
+                prop_assert!(!rects_overlap(a.rect, other.rect), "agent overlaps user/fixed");
+            }
+            for b in &ours[i + 1..] {
+                prop_assert!(!rects_overlap(a.rect, b.rect), "agents overlap each other");
+            }
+        }
+    }
+
+    #[test]
     fn keychord_parse_never_panics_and_preserves_modifiers(
         raw in "\\PC{0,64}",
         cmd in any::<bool>(),

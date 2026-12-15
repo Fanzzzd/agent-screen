@@ -142,10 +142,14 @@ impl<'a> Grid<'a> {
             .filter(|s| s.role == Role::Fixed && s.rect.y < top && s.rect.max_x() > right)
             .map(|s| s.rect)
             .collect();
+        // Only advance `start` across fixed displays that reach down to `top`;
+        // a wider fixed display sitting strictly above `top` stays in `fixed`
+        // for collision checks, so a shorter display of ours can still attach
+        // to the narrower fixed display below it instead of starting in mid-air.
         let mut start = right;
         while let Some(end) = fixed
             .iter()
-            .filter(|f| f.x <= start && f.max_x() > start)
+            .filter(|f| f.x <= start && f.max_x() > start && f.max_y() >= top)
             .map(Rect::max_x)
             .reduce(f64::max)
         {

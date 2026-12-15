@@ -224,3 +224,27 @@ fn narrower_display_above_shorter_left_neighbor_settles_flush_instead_of_floatin
     ];
     assert_plan_safe(&five);
 }
+
+#[test]
+fn fixed_overhang_above_narrower_base_keeps_new_displays_connected() {
+    // Another instance's second row overhangs its first row at the corner; a
+    // short display of ours attaches to the first row under the overhang, and
+    // a taller one clears the overhang and attaches to its right edge.
+    let short = vec![
+        user(1, 0., 0., 2560., 1440.),
+        fixed(50, 2560., -800., 800., 800.),
+        fixed(51, 2560., -1600., 1280., 800.),
+        ours(10, 1, 800., 600.),
+    ];
+    assert_eq!(plan(&short, R), vec![(10, (3360., -600.))]);
+    assert_plan_safe(&short);
+
+    let tall = vec![
+        user(1, 0., 0., 2560., 1440.),
+        fixed(50, 2560., -800., 800., 800.),
+        fixed(51, 2560., -1600., 1280., 800.),
+        ours(10, 1, 800., 1000.),
+    ];
+    assert_eq!(plan(&tall, R), vec![(10, (3840., -1000.))]);
+    assert_plan_safe(&tall);
+}
