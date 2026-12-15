@@ -38,13 +38,21 @@ struct Placement {
     notice: Arc<AtomicBool>,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Mouse {
+    #[default]
+    Attached,
+    Detached,
+    Reconnecting,
+}
+
 #[derive(Default)]
 pub struct PointerTurn {
     generation: u64,
     grant: Option<(Grant, Point)>,
     session: Option<Session>,
     hold: Option<u64>,
-    detached: bool,
+    mouse: Mouse,
     viewer: Option<Placement>,
     // None before arming and after disarming, Some(true) after first touch.
     touched: Option<bool>,
@@ -52,7 +60,10 @@ pub struct PointerTurn {
 
 impl PointerTurn {
     fn available(&self) -> bool {
-        self.grant.is_none() && self.session.is_none() && self.hold.is_none() && !self.detached
+        self.grant.is_none()
+            && self.session.is_none()
+            && self.hold.is_none()
+            && self.mouse == Mouse::Attached
     }
 
     /// Allow reserves the snapshot while the user still controls the mouse.
@@ -61,7 +72,7 @@ impl PointerTurn {
         !self.armed()
             && self.session.is_none()
             && self.hold.is_none()
-            && !self.detached
+            && self.mouse == Mouse::Attached
             && self.viewer.as_ref().is_none_or(|p| !p.display.contains(at))
     }
 
@@ -122,10 +133,16 @@ impl PointerTurn {
             .is_some_and(|t| !core::mem::replace(t, true))
     }
 
-    pub fn restore(&self, id: Grant, by_mode: bool) -> Option<Point> {
+    /// Replay always uses the grant's original point, even during recovery.
+    pub fn saved_position(&self, id: Grant) -> Option<Point> {
         let (current, point) = self.grant?;
-        (current == id && self.session.is_none() && !self.detached && (by_mode || !self.touched()))
-            .then_some(point)
+        (current == id).then_some(point)
+    }
+
+    pub fn restore(&self, id: Grant, by_mode: bool) -> Option<Point> {
+        self.saved_position(id).filter(|_| {
+            self.session.is_none() && self.mouse != Mouse::Detached && (by_mode || !self.touched())
+        })
     }
 
     pub fn end(&mut self, id: Grant) {
@@ -141,7 +158,7 @@ impl PointerTurn {
         }
         let allowed = match session {
             Session::KeyboardBorrow => self.available(),
-            Session::Input { .. } => self.armed(),
+            Session::Input { .. } => self.armed() && self.mouse != Mouse::Reconnecting,
         };
         if !allowed {
             return None;
@@ -182,15 +199,19 @@ impl PointerTurn {
     }
 
     pub fn detach(&mut self) -> bool {
-        self.armed() && !core::mem::replace(&mut self.detached, true)
+        if !self.armed() || self.mouse != Mouse::Attached {
+            return false;
+        }
+        self.mouse = Mouse::Detached;
+        true
     }
 
     pub fn attached(&mut self) {
-        self.detached = false;
+        self.mouse = Mouse::Attached;
     }
 
-    pub fn needs_reconnect(&self) -> bool {
-        self.detached && self.grant.is_none()
+    pub fn reconnecting(&mut self) {
+        self.mouse = Mouse::Reconnecting;
     }
 }
 
@@ -256,9 +277,13 @@ mod tests {
         let (grant, _) = turns.save(HOME).unwrap();
         turns.arm(grant);
         assert!(turns.detach());
-        assert!(!turns.needs_reconnect());
+        turns.reconnecting();
+        assert!(turns.touch());
+        assert_eq!(turns.restore(grant, true), Some(HOME));
+        assert_eq!(turns.saved_position(grant), Some(HOME));
+        assert!(turns.start(Session::Input { loan: None }).is_none());
         turns.end(grant);
-        assert!(turns.needs_reconnect());
+        assert!(turns.saved_position(grant).is_none());
         assert!(!turns.guards(HOME));
         assert!(turns.save(HOME).is_none());
         turns.attached();

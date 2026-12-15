@@ -33,6 +33,32 @@ fn drain_at_ms(
 }
 
 #[test]
+fn reconnecting_mouse_replays_the_press_at_the_saved_user_point() {
+    let _serial = serial();
+    let mut turn = agent_screen_model::pointer_turn::PointerTurn::default();
+    let home = (10., 20.);
+    let (grant, _) = turn.save(home).unwrap();
+    turn.arm(grant);
+    assert!(turn.detach());
+    let (kind, event) = held_mouse_down();
+    CGEvent::set_location(Some(&event.0), CGPoint::new(800., 600.));
+    let id = arm(
+        Mode::Yolo,
+        Armed::new(),
+        vec![(kind, event), held_mouse_up()],
+    );
+    turn.reconnecting();
+    assert_eq!(turn.restore(grant, true), Some(home));
+    assert_eq!(
+        drain_located(id, turn.saved_position(grant)),
+        vec![
+            (MOUSE_DOWN, CGPoint::new(10., 20.)),
+            (MOUSE_UP, CGPoint::new(10., 20.)),
+        ]
+    );
+}
+
+#[test]
 fn start_refuses_while_draining_and_drain_never_clobbers_replacement_hold() {
     let _serial = serial();
     let id1 = arm(Mode::Yolo, Armed::new(), vec![held_key()]);

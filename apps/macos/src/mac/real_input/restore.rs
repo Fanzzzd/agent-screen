@@ -1,5 +1,5 @@
 use super::turn::{TURN, return_pointer};
-use super::{CGAssociateMouseAndMouseCursorPosition, CGWarpMouseCursorPosition, touched};
+use super::{CGWarpMouseCursorPosition, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
 use agent_screen_model::pointer_turn::Grant;
@@ -35,7 +35,7 @@ impl Saved {
         TURN.lock().arm(self.grant);
     }
     pub(crate) fn pointer(&self) -> Option<(f64, f64)> {
-        TURN.lock().restore(self.grant, true)
+        TURN.lock().saved_position(self.grant)
     }
 }
 
@@ -148,10 +148,7 @@ fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> bool {
             return false;
         };
         // SAFETY: this grant still owns the saved global point under TURN.
-        unsafe {
-            CGWarpMouseCursorPosition(CGPoint::new(point.0, point.1));
-            CGAssociateMouseAndMouseCursorPosition(true);
-        }
+        unsafe { CGWarpMouseCursorPosition(CGPoint::new(point.0, point.1)) };
     }
     if !touched()
         && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())

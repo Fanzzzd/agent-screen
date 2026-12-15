@@ -54,19 +54,36 @@ pub(crate) struct Detached;
 impl Drop for Detached {
     fn drop(&mut self) {
         let mut turn = TURN.lock();
-        if !reconnect(&mut turn) && !reconnect(&mut turn) {
-            tracing::error!("input queue: mouse still detached, retaining pointer ownership");
+        if !associate() {
+            turn.reconnecting();
+            tracing::warn!("input queue: retrying mouse association in the background");
+            std::thread::spawn(|| {
+                recover_mouse(&TURN, associate, || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                });
+            });
+        } else {
+            turn.attached();
         }
     }
 }
 
-fn reconnect(turn: &mut PointerTurn) -> bool {
+fn associate() -> bool {
     // SAFETY: reconnect the session mouse under TURN, excluding other holders.
-    let ok = unsafe { CGAssociateMouseAndMouseCursorPosition(true) == 0 };
-    if ok {
-        turn.attached();
+    unsafe { CGAssociateMouseAndMouseCursorPosition(true) == 0 }
+}
+
+// The cursor guard sleeps indefinitely on physical-only configurations.
+// Only Detached can start recovery, and another detach waits for success.
+fn recover_mouse(turn: &Mutex<PointerTurn>, mut connect: impl FnMut() -> bool, wait: impl Fn()) {
+    loop {
+        wait();
+        let mut turn = turn.lock();
+        if connect() {
+            turn.attached();
+            return;
+        }
     }
-    ok
 }
 
 pub(crate) fn detach_mouse() -> Option<Detached> {
@@ -89,10 +106,37 @@ pub(crate) fn try_cursor_guard_turn<R>(at: (f64, f64), f: impl FnOnce() -> R) ->
 }
 
 pub(crate) fn with_cursor_guard_turn<R>(f: impl FnOnce((f64, f64)) -> Option<R>) -> Option<R> {
-    let mut turn = TURN.lock();
-    if turn.needs_reconnect() {
-        reconnect(&mut turn);
-    }
+    let turn = TURN.lock();
     let at = super::cursor_location()?;
     if turn.guards(at) { f(at) } else { None }
+}
+
+#[test]
+fn physical_only_recovery_retries_without_a_cursor_guard_or_another_grant() {
+    let turn = Mutex::new(PointerTurn::default());
+    let (grant, _) = turn.lock().save((5., 6.)).unwrap();
+    turn.lock().arm(grant);
+    assert!(turn.lock().detach());
+    turn.lock().reconnecting();
+    turn.lock().end(grant);
+    let mut attempts = 0;
+    recover_mouse(
+        &turn,
+        || {
+            attempts += 1;
+            attempts == 4
+        },
+        || {
+            assert!(
+                turn.try_lock()
+                    .unwrap()
+                    .start(Session::KeyboardBorrow)
+                    .is_none()
+            );
+        },
+    );
+    assert_eq!(attempts, 4);
+    assert!(turn.lock().start(Session::KeyboardBorrow).is_some());
+    turn.lock().finish();
+    assert!(turn.lock().save((5., 6.)).is_some());
 }
