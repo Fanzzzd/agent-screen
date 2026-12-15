@@ -199,6 +199,30 @@ mod tests {
     }
 
     #[test]
+    fn release_during_reconfiguration_uses_the_latest_valid_screen_edges() {
+        let (_, a) = captured();
+        let mut turn = PointerTurn::default();
+        let id = turn.place(a.picture.bounds, (30., 40.), 10, USERS).unwrap();
+        assert!(turn.track(id, a.token, 11, false));
+        let at = a.picture.bounds.mid();
+        let latest = [Rect::new(0., 0., 50., 100.)];
+        turn.pointer_input(LeftDrag((10., 2.)), 12, at, &latest);
+        let release = (49., 45.);
+        assert_eq!(
+            turn.pointer_input(LeftDrag((20., 3.)), 13, at, &[]),
+            Some(PointerAction::Follow(release))
+        );
+        assert_eq!(
+            turn.pointer_input(LeftUp, 14, at, &[]),
+            Some(PointerAction::Follow(release))
+        );
+        assert_eq!(turn.drawn(&[]), None);
+        assert_eq!(turn.return_point(id, &[]), None);
+        assert_eq!(turn.return_point(id, &latest), Some(release));
+        assert_eq!(turn.return_point(id, USERS), Some((60., 45.)));
+    }
+
+    #[test]
     fn motion_during_an_empty_layout_survives_recovery_once() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();

@@ -3,6 +3,7 @@
 //! Run transitions and their pointer effects under the same adapter lock.
 use crate::model::Rect;
 use crate::viewer_gesture::{PointerInput, STALE_NS, Token};
+use alloc::vec::Vec;
 
 type Point = (f64, f64);
 
@@ -65,6 +66,7 @@ struct Placement {
     display: Rect,
     origin: Point,
     delta: Point,
+    event_layout: Vec<Rect>,
     serial: ReleasePointer,
 }
 
@@ -74,6 +76,19 @@ impl Placement {
             (self.origin.0 + self.delta.0, self.origin.1 + self.delta.1),
             users,
         )
+    }
+
+    /// Only event routing can use old geometry. Drawing and warping
+    /// always require a current layout.
+    fn event_point(&mut self, users: &[Rect]) -> Option<Point> {
+        let Some(point) = self.point(users) else {
+            return self.point(&self.event_layout);
+        };
+        if self.event_layout != users {
+            self.event_layout.clear();
+            self.event_layout.extend_from_slice(users);
+        }
+        Some(point)
     }
 }
 
@@ -159,6 +174,7 @@ impl PointerTurn {
             display,
             origin: home,
             delta: (0., 0.),
+            event_layout: users.to_vec(),
             serial,
         });
         Some(serial)
@@ -261,9 +277,7 @@ impl PointerTurn {
         let (dx, dy) = delta.unwrap_or_default();
         p.delta.0 += dx;
         p.delta.1 += dy;
-        // During reconfiguration only event routing falls back to the
-        // captured origin. Drawing and restoration require a valid layout.
-        let home = p.point(users).unwrap_or(p.origin);
+        let home = p.event_point(users)?;
         // Location belongs to the placement even on up or a zero-delta
         // drag. Only a live placement may move the cursor or return it.
         Some(if completed || p.recovering {
