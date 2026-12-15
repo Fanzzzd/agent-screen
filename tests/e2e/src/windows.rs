@@ -115,8 +115,13 @@ pub fn on_screen_below_menu_bar(card: &Frame) -> bool {
 
 /// Check that the card in floating panel `window` is drawn and whole on a
 /// screen below the menu bar, not only that AppKit shows its window: a
-/// card whose window shows clear (0.1.55's Window Request card) fails.
-pub fn check_card_drawn(what: &str, name: &str, window: &Frame) {
+/// card whose window shows clear (0.1.55's Window Request card) fails,
+/// and so does no window at all.
+pub fn check_card_drawn(what: &str, name: &str, window: Option<&Frame>) {
+    let Some(window) = window else {
+        check(&format!("{what}: its card draws"), false, "no window found");
+        return;
+    };
     let drawn = card_drawn(name, window);
     check(
         &format!("{what}: its card draws"),
