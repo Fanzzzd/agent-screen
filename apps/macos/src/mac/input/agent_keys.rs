@@ -213,12 +213,8 @@ impl Forwarder {
                     &before,
                     || stopped.load(std::sync::atomic::Ordering::Relaxed),
                     || started.elapsed(),
-                    |deadline| {
-                        crate::mac::ax::try_string_attribute_until(
-                            &field,
-                            "AXValue",
-                            started + deadline,
-                        )
+                    |budget| {
+                        crate::mac::ax::try_string_attribute_with_timeout(&field, "AXValue", budget)
                     },
                     thread::sleep,
                 );
@@ -595,6 +591,7 @@ impl Forwarder {
 }
 
 const READBACK_DEADLINE: Duration = Duration::from_secs(5);
+const READBACK_SLICE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReadbackOutcome {
@@ -610,10 +607,10 @@ fn wait_readback_with(
     before: &str,
     mut stopped: impl FnMut() -> bool,
     mut elapsed: impl FnMut() -> Duration,
-    mut read_until: impl FnMut(Duration) -> crate::mac::ax::StringRead,
+    mut read_with_budget: impl FnMut(Duration) -> crate::mac::ax::StringRead,
     mut sleep: impl FnMut(Duration),
 ) -> ReadbackOutcome {
-    use crate::mac::ax::StringRead;
+    use crate::mac::ax::{MIN_READ_TIMEOUT, StringRead};
     use agent_screen_model::typing::{READ_EVERY_MS, Readback, readback};
 
     let deadline = elapsed() + READBACK_DEADLINE;
@@ -625,10 +622,14 @@ fn wait_readback_with(
         if stopped() {
             return ReadbackOutcome::Stopped;
         }
-        if elapsed() >= deadline {
+        let Some(remaining) = deadline.checked_sub(elapsed()) else {
+            break;
+        };
+        if remaining < MIN_READ_TIMEOUT {
             break;
         }
-        let read = read_until(deadline);
+        let budget = remaining.min(READBACK_SLICE);
+        let read = read_with_budget(budget);
         if stopped() {
             return ReadbackOutcome::Stopped;
         }
@@ -650,7 +651,7 @@ fn wait_readback_with(
             }
         }
         let remaining = deadline.saturating_sub(elapsed());
-        if remaining.is_zero() {
+        if remaining < MIN_READ_TIMEOUT {
             break;
         }
         sleep(step.min(remaining));
@@ -667,31 +668,43 @@ fn wait_readback_with(
 
 #[cfg(test)]
 mod readback_tests {
-    use super::{READBACK_DEADLINE, ReadbackOutcome, wait_readback_with};
-    use crate::mac::ax::StringRead;
+    use super::{READBACK_DEADLINE, READBACK_SLICE, ReadbackOutcome, wait_readback_with};
+    use crate::mac::ax::{MIN_READ_TIMEOUT, StringRead};
     use std::cell::Cell;
     use std::time::Duration;
 
     #[test]
-    fn persistent_unreadable_readback_caps_at_deadline_and_returns_unverified() {
-        let clock = Cell::new(Duration::ZERO);
-        let calls = Cell::new(0usize);
-        let outcome = wait_readback_with(
-            "abc",
-            "old",
-            || false,
-            || clock.get(),
-            |deadline| {
-                calls.set(calls.get() + 1);
-                // Simulate a hung 1 s AX query each attempt.
-                clock.set(clock.get() + Duration::from_secs(1));
-                assert_eq!(deadline, READBACK_DEADLINE);
-                StringRead::Unavailable
-            },
-            |dt| clock.set(clock.get() + dt),
-        );
-        assert_eq!(outcome, ReadbackOutcome::Unverified);
-        assert!(calls.get() <= 5, "hung AX reads must stop within 5 s");
+    fn persistent_unreadable_readback_caps_each_read_and_total_wait_within_deadline() {
+        for (initial_skew, read_cost) in [
+            (Duration::ZERO, Duration::from_secs(1)),
+            (Duration::from_millis(37), Duration::from_secs(1)),
+            (Duration::ZERO, Duration::from_millis(60)),
+        ] {
+            let clock = Cell::new(initial_skew);
+            let max_budget = Cell::new(Duration::ZERO);
+            let outcome = wait_readback_with(
+                "abc",
+                "old",
+                || false,
+                || clock.get(),
+                |budget| {
+                    assert!(budget >= MIN_READ_TIMEOUT);
+                    assert!(budget <= READBACK_SLICE);
+                    max_budget.set(max_budget.get().max(budget));
+                    // Hung AX query blocks up to the per-element timeout `budget`.
+                    clock.set(clock.get() + read_cost.min(budget));
+                    StringRead::Unavailable
+                },
+                |dt| clock.set(clock.get() + dt),
+            );
+            assert_eq!(outcome, ReadbackOutcome::Unverified);
+            let total = clock.get().saturating_sub(initial_skew);
+            assert!(
+                total <= READBACK_DEADLINE,
+                "elapsed {total:?} exceeded {READBACK_DEADLINE:?}"
+            );
+            assert_eq!(max_budget.get(), READBACK_SLICE);
+        }
     }
 
     #[test]

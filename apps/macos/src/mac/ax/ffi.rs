@@ -154,6 +154,17 @@ pub(crate) enum StringRead {
 /// their deadline.
 pub(crate) const MIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
 
+fn decode_string_read(result: Result<Option<CFRetained<CFType>>, AXError>) -> StringRead {
+    match result {
+        Ok(Some(value)) => match value.downcast_ref::<CFString>() {
+            Some(s) => StringRead::Text(s.to_string()),
+            None => StringRead::NoValue,
+        },
+        Ok(None) => StringRead::NoValue,
+        Err(_) => StringRead::Unavailable,
+    }
+}
+
 /// Read a string attribute bounded by an absolute `deadline` without mutating
 /// the messaging timeout on `element` (which may be shared across overlapping
 /// calls via the numbered-element cache). Callers bound wall-clock latency
@@ -175,14 +186,27 @@ pub(crate) fn try_string_attribute_until(
     if std::time::Instant::now() >= deadline {
         return StringRead::Unavailable;
     }
-    match result {
-        Ok(Some(value)) => match value.downcast_ref::<CFString>() {
-            Some(s) => StringRead::Text(s.to_string()),
-            None => StringRead::NoValue,
-        },
-        Ok(None) => StringRead::NoValue,
-        Err(_) => StringRead::Unavailable,
+    decode_string_read(result)
+}
+
+/// Read a string attribute on a private (unshared) `element` with a bounded
+/// per-element Accessibility messaging timeout (`timeout >= MIN_READ_TIMEOUT`),
+/// restoring the system default (`0.0`) before returning.
+pub(crate) fn try_string_attribute_with_timeout(
+    element: &AXUIElement,
+    name: &str,
+    timeout: std::time::Duration,
+) -> StringRead {
+    if timeout < MIN_READ_TIMEOUT {
+        return StringRead::Unavailable;
     }
+    // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
+    unsafe { element.set_messaging_timeout(timeout.as_secs_f32()) };
+    scopeguard::defer! {
+        // SAFETY: `element` is a live AX element, and setting its messaging timeout only stores the value on it.
+        unsafe { element.set_messaging_timeout(0.0) };
+    }
+    decode_string_read(try_attribute(element, name))
 }
 
 /// Whether the app lets clients change the attribute.
