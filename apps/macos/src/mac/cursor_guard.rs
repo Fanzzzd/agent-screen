@@ -287,6 +287,17 @@ pub(crate) fn notify_displays_changed(change: DisplayChangeState) {
     SHARED.wake.notify_one();
 }
 
+/// The private tap uses this snapshot without querying WindowServer on
+/// every motion. Callers already holding Pointer Turn take this lock last.
+pub(super) fn with_user_displays<R>(read: impl FnOnce(&[crate::model::Rect]) -> R) -> R {
+    let state = SHARED.state.lock();
+    if state.tap_ready(cg::display_change_state()) {
+        read(&state.layout.users)
+    } else {
+        read(&[])
+    }
+}
+
 /// Build the current guard layout outside `SHARED.state`.
 /// Uses `display::is_ours` in addition to `owned_virtual` and `filler_ids` so
 /// displays are owned from creation (before Core publishes them) through

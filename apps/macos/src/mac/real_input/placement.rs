@@ -3,6 +3,7 @@
 use super::turn::{TURN, warp};
 use crate::mac::{
     activity, cg,
+    cursor_guard::with_user_displays,
     input::uptime_ns,
     viewer_input::{GESTURE, private_press},
     windows,
@@ -101,7 +102,7 @@ pub(crate) fn post_viewer(
         turn.placement()
     } else {
         home.filter(|h| super::cursor_location() == Some(*h))
-            .and_then(|h| turn.place(bounds, h, now))
+            .and_then(|h| with_user_displays(|users| turn.place(bounds, h, now, users)))
     };
     if let Some(serial) = serial {
         if turn.track(serial, post.token, now, up) && warp(at) {
@@ -185,11 +186,25 @@ pub(crate) fn stop_tracking(token: Token) {
 }
 
 fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
-    let home = turn.return_point(serial)?;
     if !turn.recovery(serial, true) {
-        return Some(home);
+        return None;
     }
-    if warp(home) {
+    // Display geometry may have changed since the last tap sample. Keep
+    // the reservation and retry if no stable User Display is available.
+    let before = cg::display_change_state();
+    let home = if before.reconfiguring {
+        None
+    } else {
+        let users: Vec<_> = cg::physical_displays()
+            .into_iter()
+            .map(cg::display_bounds)
+            .collect();
+        turn.return_point(serial, &users)
+    };
+    if let Some(point) = home
+        && cg::display_change_state() == before
+        && warp(point)
+    {
         let end = uptime_ns();
         turn.released(serial, Some(end));
         super::release_log::returned(serial, end);
@@ -198,17 +213,19 @@ fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
         turn.recovery(serial, false);
         tracing::error!("viewer: could not schedule pointer recovery");
     }
-    Some(home)
+    home
 }
 
 pub(crate) fn cancel_release() {
-    GESTURE.lock().interrupt_release();
-    preempt(&mut TURN.lock());
+    preempt(&mut for_loan());
 }
 
 pub(crate) fn session_pause(reason: Pause, paused: bool) {
-    TURN.lock().pause(reason, paused);
-    cancel_release();
+    let mut gesture = GESTURE.lock();
+    let mut turn = TURN.lock();
+    turn.pause(reason, paused);
+    gesture.interrupt_release();
+    preempt(&mut turn);
 }
 
 /// A loan that starts and ends while the worker is waiting still
@@ -229,7 +246,7 @@ pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: u64, at: Point) -
     let mut gesture = GESTURE.lock();
     gesture.sample(input, timestamp);
     let mut turn = TURN.lock();
-    match turn.pointer_input(input, timestamp, at)? {
+    match with_user_displays(|users| turn.pointer_input(input, timestamp, at, users))? {
         PointerAction::Follow(home) => {
             cursor::follow();
             Some(home)
@@ -239,8 +256,7 @@ pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: u64, at: Point) -
             if let Some(token) = turn.held() {
                 gesture.stop_tracking(token);
             }
-            preempt(&mut turn);
-            Some(home)
+            preempt(&mut turn).or(Some(home))
         }
     }
 }

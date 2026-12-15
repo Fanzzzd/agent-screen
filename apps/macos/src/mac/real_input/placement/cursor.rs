@@ -25,6 +25,9 @@ pub(super) fn show(post: Post) -> Option<Point> {
         let Some(at) = super::super::cursor_location() else {
             return;
         };
+        if !super::with_user_displays(|users| users.iter().any(|r| r.contains(at))) {
+            return;
+        }
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -67,7 +70,11 @@ pub(super) fn follow() {
     }
     DispatchQueue::main().exec_async(|| {
         PENDING.store(false, Ordering::Relaxed);
-        let Some((x, y)) = TURN.lock().drawn() else {
+        let drawn = {
+            let turn = TURN.lock();
+            super::with_user_displays(|users| turn.drawn(users))
+        };
+        let Some((x, y)) = drawn else {
             return;
         };
         PANEL.with(|slot| {
