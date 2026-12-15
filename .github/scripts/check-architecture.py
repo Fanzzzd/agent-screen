@@ -219,7 +219,16 @@ def check_model_transitive(meta: Dict[str, Any]) -> List[str]:
         return []
     pkgs = {p["id"]: p["name"] for p in meta["packages"] if "id" in p}
     nodes = {n["id"]: n for n in resolve.get("nodes", [])}
-    model_id = next((pid for pid, pname in pkgs.items() if pname == "agent-screen-model"), None)
+    member_ids = set(meta["workspace_members"]) if "workspace_members" in meta else None
+    model_id = next(
+        (
+            pid
+            for pid, pname in pkgs.items()
+            if pname == "agent-screen-model"
+            and (member_ids is None or pid in member_ids)
+        ),
+        None,
+    )
     if model_id is None or model_id not in nodes:
         return []
     seen: Set[str] = {model_id}
