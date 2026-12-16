@@ -12,15 +12,15 @@ use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
 use super::{
-    Arm, foreign_point_error, guard_agent_point, guard_prompt_point, outside_menu_bar,
-    show_pointer, stopped_input, target,
+    Arm, check_pointer_bounds, foreign_point_error, guard_agent_point, guard_prompt_point,
+    outside_menu_bar, show_pointer, stopped_input, target_with_bounds,
 };
 use crate::control::server::ControlError;
 use crate::control::shared_app::Beside;
 use crate::control::{off, shared_app};
 use crate::core::Core;
 use crate::mac::cg;
-use crate::mac::input::Button;
+use crate::mac::input::{AgentClickRoute, Button};
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::{ClickEnd, Front, bound_click_reaches};
 use gpui::{AsyncApp, Entity};
@@ -32,7 +32,7 @@ pub(in crate::control::agent) async fn click_action(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
-    let (id, point) = target(core, p, cx).await?;
+    let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let super::super::wire::ClickParams {
         button,
@@ -60,13 +60,21 @@ pub(in crate::control::agent) async fn click_action(
     // A User Display's click goes through the Input Queue: only an Agent
     // Display's needs the forwarder and its threads.
     call.forwarder = Some(core.update(cx, |c, _| c.forwarder(id)));
+    let forwarder = call.forwarder()?;
+    let route = forwarder
+        .prepare_click(real_input)
+        .await
+        .map_err(|error| super::mouse::prepare_error(core, error, cx))?;
+    // Waiting for the previous release can outlast this display or a Takeover.
+    call.still_acting(cx)?;
+    check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
     // The pop-up the agent's screenshot showed at the point, if the click
     // is aimed at one: no press goes anywhere else (#348).
     let aim = aimed_popup(p);
     // The agent saw a background click have no effect and asks for
     // the user's pointer (ADR 0013, "Clicks"). Nothing goes out on
     // the background route meanwhile.
-    if real_input {
+    if route == AgentClickRoute::RealInput {
         return call.queue_real(aim, cx).await;
     }
     // Check foreign-display ownership and find the top window in one

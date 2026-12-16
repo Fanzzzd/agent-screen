@@ -1,6 +1,6 @@
 use super::ViewerDragGuard;
 use super::routing::{Hit, hits, topmost_hit_in};
-use super::stamping::{deliver, stamp_routing};
+use super::stamping::stamp_routing;
 use super::{Button, Refused, SSEventSetIntegerField};
 use crate::mac::click_diagnostics as diagnostics;
 use crate::mac::click_diagnostics::Event as ClickEvent;
@@ -13,12 +13,28 @@ use objc2_core_graphics::{
 };
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Press {
+    SingleCall,
+    Viewer(agent_screen_model::viewer_gesture::Token),
+    AgentHeld,
+    ReleaseOnly,
+    TakeoverRelease,
+}
+
+impl Press {
+    pub(super) fn split(self) -> bool {
+        matches!(
+            self,
+            Self::AgentHeld | Self::ReleaseOnly | Self::TakeoverRelease
+        )
+    }
+}
+
 pub(super) struct PostedDown {
     pub(super) target: WindowTarget,
     pub(super) group: i64,
-    pub(super) viewer: Option<agent_screen_model::viewer_gesture::Token>,
-    /// Pressed by an agent's `left_mouse_down`, which holds it across calls.
-    pub(super) agent: bool,
+    pub(super) press: Press,
     /// Where the pointer last was in this gesture.
     pub(super) at: (f64, f64),
     /// Whether the button moved since the press.
@@ -124,28 +140,7 @@ impl Worker {
         i64::try_from(self.seed % range).unwrap_or(0) + 1
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "SkyLight pointer event poster takes target, coordinates, event type, and flags"
-    )]
-    pub(super) fn post(
-        &self,
-        kind: CGEventType,
-        at: (f64, f64),
-        target: WindowTarget,
-        button: Button,
-        click_state: i64,
-        group: i64,
-        flags: CGEventFlags,
-    ) {
-        if let Some(event) = self.mouse_event(kind, at, target, button, click_state, group, flags) {
-            // One route only: posting through SkyLight and the public API
-            // both delivers every event twice to AppKit targets.
-            deliver(&event, target.pid, false);
-        }
-    }
-
-    /// The mouse event `post` sends, stamped for `target`, not sent.
+    /// Build a mouse event stamped for `target` without sending it.
     #[expect(
         clippy::too_many_arguments,
         reason = "CGEvent builder takes target, coordinates, event type, button, click count, and flags"

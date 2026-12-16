@@ -1,7 +1,7 @@
 use super::Button;
 use super::ViewerDragGuard;
 use super::drag::{held, keep_on_display};
-use super::mouse::PointerSource;
+use super::mouse::{PointerSource, ViewerHit};
 use super::probe::{Probe, inspect_loop};
 use super::routing::hits;
 use super::worker::Worker;
@@ -26,6 +26,7 @@ type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 #[derive(Clone)]
 pub(crate) struct Forwarder {
     jobs: mpsc::Sender<Job>,
+    display: Option<crate::model::DisplayId>,
     /// Set while the user has taken the display over: an agent's typing or
     /// drag still running stops at its next step.
     pub(super) stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -99,6 +100,7 @@ impl Forwarder {
             .expect("focus thread");
         Self {
             jobs,
+            display,
             stopped,
             takeover_epoch: std::sync::Arc::default(),
             probe,
@@ -189,7 +191,7 @@ impl Forwarder {
     pub(crate) fn takeover(&self, takeover: agent_screen_model::takeover_end::Takeover) {
         self.takeover_epoch
             .store(takeover.epoch, std::sync::atomic::Ordering::Relaxed);
-        self.stop_agent(takeover.on);
+        self.set_stopped(takeover.on, Worker::release_for_takeover);
     }
 
     pub(crate) fn takeover_epoch(&self) -> u64 {
@@ -200,12 +202,14 @@ impl Forwarder {
     /// Stop the agent's long input at its next step, while the user is in
     /// control.
     pub(crate) fn stop_agent(&self, stop: bool) {
+        self.set_stopped(stop, Worker::release_agent_button);
+    }
+
+    fn set_stopped(&self, stop: bool, cleanup: fn(&mut Worker)) {
         self.stopped
             .store(stop, std::sync::atomic::Ordering::Relaxed);
-        // A takeover lets go of the agent's held button at once, so the
-        // user's pointer reaches apps again.
         if stop {
-            self.send(Worker::release_agent_button);
+            self.send(cleanup);
         }
     }
 
@@ -222,16 +226,23 @@ impl Forwarder {
         &self,
         job: impl FnOnce(&mut Worker) -> T + Send + 'static,
     ) -> Option<T> {
+        let (out, busy) = self.run_with_busy(job).await?;
+        *self.busy.lock() = busy;
+        Some(out)
+    }
+
+    /// Deliver the refusal on the job's own channel. Another queued job
+    /// may finish before the caller gets to read this reply.
+    pub(super) async fn run_with_busy<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Worker) -> T + Send + 'static,
+    ) -> Option<(T, Option<crate::mac::app_turn::Busy>)> {
         let (tx, rx) = oneshot::channel();
-        let busy = self.busy.clone();
         self.send(move |worker| {
-            *busy.lock() = None;
             let out = job(worker);
-            if let Some(refused) = crate::mac::app_turn::job_done() {
-                *busy.lock() = Some(refused);
-            }
+            let busy = crate::mac::app_turn::job_done();
             // The caller may have stopped waiting; the result is then unwanted.
-            tx.send(out).ok();
+            tx.send((out, busy)).ok();
         });
         rx.await.ok()
     }
@@ -260,7 +271,16 @@ impl Forwarder {
         }
         self.send(move |w| {
             let locate = |point| global(point, cg::display_bounds(post.display));
-            let point = locate(post.at);
+            let point = if post.phase == Step::Down {
+                if !GESTURE.lock().live(post.token) {
+                    return;
+                }
+                w.viewer_hit_point(post.at, ViewerHit::Press, || {
+                    cg::display_bounds(post.display)
+                })
+            } else {
+                locate(post.at)
+            };
             if point.is_none() && post.phase != Step::Up {
                 return;
             }
@@ -360,9 +380,28 @@ impl Forwarder {
     }
 
     pub(crate) fn mouse_moved(&self, to: (f64, f64), flags: CGEventFlags) {
+        let Some(display) = self.display else { return };
+        self.mouse_moved_in(to, flags, move || cg::display_bounds(display));
+    }
+
+    pub(super) fn mouse_moved_in(
+        &self,
+        to: (f64, f64),
+        flags: CGEventFlags,
+        bounds: impl Fn() -> Rect + Send + 'static,
+    ) {
+        // Unlike a Viewer press, hover arrives in global coordinates.
+        // Keep its display-local position across the queue and release wait.
+        let original = bounds();
+        if !original.contains(to) {
+            return;
+        }
+        let local = (to.0 - original.x, to.1 - original.y);
         self.send(move |w| {
             w.drag_guard = None;
-            w.mouse_moved(to, flags, PointerSource::Viewer);
+            if let Some(at) = w.viewer_hit_point(local, ViewerHit::Hover, bounds) {
+                w.mouse_moved(at, flags, PointerSource::Viewer);
+            }
         });
     }
 
