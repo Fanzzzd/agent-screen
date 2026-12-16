@@ -269,6 +269,30 @@ fn converting_a_mode_grant_stops_a_right_click_behind_the_running_loan() {
 }
 
 #[test]
+fn hands_line_offers_allow_only_for_work_that_can_run_without_a_popup_hold() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    let open = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    gate::advance_ms(30_000);
+    assert!(!input.hands_line(a.display));
+    assert!(input.mode_waits(open));
+
+    let move_item = submit(&mut input, &b, "move", "Drag", Some(drag(1.0)));
+    gate::advance_ms(29_999);
+    assert!(!input.hands_line(b.display));
+    gate::advance_ms(1);
+    assert!(!input.hands_line(a.display));
+    assert!(input.hands_line(b.display));
+    assert!(input.approve_hands(b.display, input.queue.approval()));
+    run_loan(&mut input, move_item);
+    input.loan_done(&b, move_item);
+    settle(&mut input);
+
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(open));
+}
+
+#[test]
 fn hands_approval_stops_only_right_clicks_on_its_display_even_before_dispatch() {
     set_mode(Mode::Auto);
     let (mut input, a, b) = two();
