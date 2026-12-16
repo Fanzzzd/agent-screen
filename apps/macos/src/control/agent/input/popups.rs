@@ -6,7 +6,7 @@ use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{cg, windows};
-use crate::model::{DisplayId, Rect};
+use crate::model::{DisplayId, Displays, Rect};
 use agent_screen_mcp::protocol::ControlMethod;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -346,8 +346,23 @@ fn reported_popup(popup: &Value) -> Option<ReportedPopup> {
     })
 }
 
+/// A successful input replaces the last snapshot and reported frame.
+/// A display reclaimed as a Spare must never inherit the old call's reply.
+pub(in crate::control::agent) fn record_input_popup<H>(
+    displays: &mut Displays<H>,
+    id: DisplayId,
+    generation: u64,
+    reply: &super::super::Params,
+) {
+    if displays.is_same_live_display(id, generation)
+        && let Some(display) = displays.get_mut(id)
+    {
+        SHOWN.with(|m| m.borrow_mut().remove(&id));
+        display.reported_popup = reply.get("popup").and_then(reported_popup);
+    }
+}
+
 pub(in crate::control::agent) async fn update_menus(
-    core: &Entity<Core>,
     id: DisplayId,
     method: Option<ControlMethod>,
     seen: Vec<u32>,
@@ -360,8 +375,7 @@ pub(in crate::control::agent) async fn update_menus(
     };
     // An input may have chosen an item of a menu open before it, which
     // stays on screen a moment (#276). Other calls change no menu.
-    let chooses = m.chooses_menu_item();
-    let waited = !chooses || reply.is_err();
+    let waited = !m.chooses_menu_item() || reply.is_err();
     let before = seen.clone();
     // A screenshot's pop-ups were read as it was taken: what it shows,
     // not what is left once a grant has put the user's front app back
@@ -376,26 +390,22 @@ pub(in crate::control::agent) async fn update_menus(
         }
         None => off(cx, move || windows::menus_after_input(id, &before, waited)).await,
     };
-    // The agent's own input may have closed the pop-ups it saw, and a
-    // pointer move may not: a hover opens a submenu.
-    if m.clears_shown_popups_on_ok()
-        && let Ok(object) = reply
-    {
-        SHOWN.with(|m| m.borrow_mut().remove(&id));
-        // Ask may restore the user's app before the follow-up screenshot.
-        // Keep the reported frame across reads until another input runs.
-        let popup = object.get("popup").and_then(reported_popup);
-        core.update(cx, |c, _| {
-            if let Some(display) = c.displays.get_mut(id) {
-                display.reported_popup = popup;
-            }
-        });
-    }
+    finish_menu_check(id, m, &seen, held, reply, menus);
+}
+
+fn finish_menu_check(
+    id: DisplayId,
+    m: ControlMethod,
+    seen: &[u32],
+    held: bool,
+    reply: &mut Reply,
+    menus: Vec<u32>,
+) {
     // Under a pop-up's hold, typing is meant for the field the real
     // click focused, as a search box whose results the pop-up shows.
     if m == ControlMethod::Type
         && !held
-        && agent_screen_model::open_menu::typed_into_menu(&seen, &menus)
+        && agent_screen_model::open_menu::typed_into_menu(seen, &menus)
         && let Ok(object) = reply
     {
         let note = match object.get("note").and_then(Value::as_str) {
@@ -404,11 +414,48 @@ pub(in crate::control::agent) async fn update_menus(
         };
         object.insert("note".into(), json!(note));
     }
-    if chooses {
-        let closed = agent_screen_model::open_menu::closed_by(&seen, &menus);
+    if m.chooses_menu_item() {
+        let closed = agent_screen_model::open_menu::closed_by(seen, &menus);
         CLOSED.with(|m| m.borrow_mut().insert(id, closed));
     }
     MENUS.with(|m| m.borrow_mut().insert(id, menus));
+}
+
+#[test]
+fn older_menu_check_cannot_clear_a_newer_reported_popup() {
+    let id = 43;
+    let mut displays = Displays::default();
+    displays.add(id, String::new(), (800.0, 600.0), None, ());
+    let generation = displays.live_generation(id).unwrap();
+    let mut key = super::super::reply(json!({}));
+    record_input_popup(&mut displays, id, generation, key.as_ref().unwrap());
+    let mut click = super::super::reply(json!({"popup": {
+        "windowId": 2, "frame": {"x": 100, "y": 100, "width": 200, "height": 100}
+    }}));
+    record_input_popup(&mut displays, id, generation, click.as_ref().unwrap());
+    // The key's menu is still fading when the click finishes its check.
+    finish_menu_check(id, ControlMethod::Click, &[], false, &mut click, vec![]);
+    finish_menu_check(id, ControlMethod::Key, &[1], false, &mut key, vec![]);
+    let popup = displays.get(id).unwrap().reported_popup;
+    assert_eq!(popup.map(|p| p.window), Some(2));
+}
+
+#[test]
+fn an_old_input_cannot_clear_the_reclaimed_displays_popup() {
+    let id = 44;
+    let mut displays = Displays::default();
+    displays.add(id, String::new(), (800.0, 600.0), None, ());
+    let old = displays.live_generation(id).unwrap();
+    displays.remove(id).unwrap();
+    displays.add(id, String::new(), (800.0, 600.0), None, ());
+    let display = displays.get_mut(id).unwrap();
+    let popup = ReportedPopup {
+        window: 3,
+        frame: Rect::new(100.0, 100.0, 200.0, 100.0),
+    };
+    display.reported_popup = Some(popup);
+    record_input_popup(&mut displays, id, old, &super::super::Params::new());
+    assert_eq!(displays.get(id).unwrap().reported_popup, Some(popup));
 }
 
 #[test]
