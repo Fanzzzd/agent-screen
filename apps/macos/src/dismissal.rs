@@ -390,8 +390,9 @@ fn user_desktops() -> Vec<u64> {
 /// A window on a hidden Space can have no listed frame. Only a confirmed
 /// empty Space list also tells us it has gone. Blocking.
 pub(crate) fn window_gone(target: WindowTarget) -> bool {
-    cg::routing_window_bounds(target).is_none()
-        && cg::window_spaces(target.window_id).is_some_and(|spaces| spaces.is_empty())
+    agent_screen_model::stranding::window_gone(cg::routing_window_bounds(target), || {
+        cg::window_spaces(target.window_id)
+    })
 }
 
 /// Verify the frame on a user screen before moving to a Space that may

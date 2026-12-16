@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn a_hidden_space_return_treats_zero_bounds_as_unreadable() {
+    let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
+    let zero = Some(Rect::default());
+    assert!(landed_on_space(42, &[42], &[42], zero, &[main], true));
+    assert!(!landed_on_space(42, &[42], &[42], zero, &[main], false));
+    assert!(!landed_on_space(42, &[41], &[42], zero, &[main], true));
+    assert!(!landed_on_space(42, &[42], &[41], zero, &[main], true));
+}
+
+#[test]
+fn a_transit_sweep_needs_confirmed_empty_membership_when_bounds_are_missing() {
+    assert!(!window_gone(None, || Some(vec![42])));
+    assert!(!window_gone(None, || None));
+    assert!(window_gone(None, || Some(vec![])));
+    assert!(!window_gone(Some(rect(10.0, 20.0, 600.0, 400.0)), || Some(
+        vec![]
+    )));
+}
+
+#[test]
 fn a_hidden_space_return_can_lose_its_bounds_after_a_verified_move() {
     let main = screen(1, rect(0.0, 0.0, 1500.0, 980.0), User);
     let (target, space) = return_to(centered(), 1, &[main])

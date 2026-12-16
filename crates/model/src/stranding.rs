@@ -388,6 +388,12 @@ pub fn landed(frame: Option<Rect>, screens: &[Screen]) -> bool {
         .is_some_and(|frame| users_only_at(frame.mid(), screens))
 }
 
+/// Give-back and the Transit sweep keep a window missing from the list
+/// unless the window server confirms that no Space holds it.
+pub fn window_gone(frame: Option<Rect>, membership: impl FnOnce() -> Option<Vec<u64>>) -> bool {
+    frame.is_none() && membership().is_some_and(|spaces| spaces.is_empty())
+}
+
 /// After a verified landing and a move to another Space, the window list
 /// can omit the frame. Trust the earlier check only in the same layout.
 /// A frame we can still read must itself be safe.
@@ -401,7 +407,9 @@ pub fn landed_on_space(
 ) -> bool {
     membership.contains(&space)
         && eligible.contains(&space)
-        && (landed(frame, screens) || (frame.is_none() && unchanged))
+        && frame
+            .and_then(usable_frame)
+            .map_or(unchanged, |frame| users_only_at(frame.mid(), screens))
 }
 
 /// Whether an interrupted return landed (`landed`), asked again after each

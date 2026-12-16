@@ -611,12 +611,8 @@ impl Core {
             .collect();
         let ended: Vec<DisplayId> = held.iter().map(|(id, _, _)| *id).collect();
         let transit = self.displays.transit.display;
-        let waiting: Vec<WindowId> = self
-            .displays
-            .transit
-            .windows()
-            .map(|w| w.target.window_id)
-            .collect();
+        let waiting: Vec<WindowTarget> =
+            self.displays.transit.windows().map(|w| w.target).collect();
         if ended.is_empty() && transit.is_none() {
             return;
         }
@@ -631,10 +627,12 @@ impl Core {
             let (snap, closed, away) = cx
                 .background_executor()
                 .spawn(async move {
-                    // A window its app closed has left the Transit Display.
+                    // A failed return may still be on a hidden Space with
+                    // no bounds. Use the same evidence as give-back.
                     let closed: Vec<WindowId> = waiting
                         .into_iter()
-                        .filter(|&w| crate::mac::cg::window_bounds(w).is_none())
+                        .filter(|&target| crate::dismissal::window_gone(target))
+                        .map(|target| target.window_id)
                         .collect();
                     let snap = Self::probe_spares(&probe_ids, &scope);
                     // Asked only of a display that shows nothing: one
