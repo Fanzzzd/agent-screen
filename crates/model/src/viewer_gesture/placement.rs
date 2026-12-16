@@ -1,8 +1,29 @@
-use super::{Phase, PointerInput, Post, Token, ViewerGesture};
+use super::{Phase, Point, PointerInput, Post, Token, ViewerGesture};
 use crate::model::Rect;
 
 /// Longer than the first drag's eight 16 ms steps and 100 ms settle.
 pub const STALE_NS: u64 = 500_000_000;
+
+/// Hardware events can carry Mach ticks, while posted events already
+/// carry nanoseconds. Keep the interpretation nearest the tap's uptime.
+pub fn hid_timestamp_ns(raw: u64, now: u64, numer: u32, denom: u32) -> u64 {
+    if numer == denom || denom == 0 || numer == 0 {
+        return raw;
+    }
+    let ns = u128::from(raw) * u128::from(numer) / u128::from(denom);
+    if let Ok(ns) = u64::try_from(ns)
+        && ns.abs_diff(now) < raw.abs_diff(now)
+    {
+        ns
+    } else {
+        raw
+    }
+}
+
+pub fn within_click_slop(a: Point, b: Point) -> bool {
+    let (dx, dy) = (a.0 - b.0, a.1 - b.1);
+    dx * dx + dy * dy < 9.
+}
 
 impl ViewerGesture {
     /// Called before the tap queues this event. Samples keep their HID
@@ -25,19 +46,31 @@ impl ViewerGesture {
         }
     }
 
-    pub fn can_place(&self, post: Post, bounds: Rect, now: u64) -> bool {
-        let Some(a) = self.tracking else { return false };
-        a.token == post.token
-            && self.picture == Some(a.picture)
-            && a.picture.bounds == bounds
-            && a.sample != 0
-            && a.sample == post.sample
-            && now.saturating_sub(a.sample) < STALE_NS
-            && match post.phase {
-                Phase::Down => false,
-                Phase::Drag => post.moved && self.captured[0].is_some() && self.live(post.token),
-                Phase::Up => self.captured[0].is_none(),
+    pub fn check_placement(&self, post: Post, bounds: Rect, now: u64) -> Result<(), &'static str> {
+        let a = self.tracking.ok_or("tracking_interrupted")?;
+        if a.token != post.token || a.sample != post.sample {
+            return Err("superseded");
+        }
+        if self.picture != Some(a.picture) || a.picture.bounds != bounds {
+            return Err("picture_changed");
+        }
+        if a.sample == 0 {
+            return Err("missing_hid_time");
+        }
+        if now.saturating_sub(a.sample) >= STALE_NS {
+            return Err("expired");
+        }
+        match post.phase {
+            Phase::Drag if post.moved && self.captured[0].is_some() && self.live(post.token) => {
+                Ok(())
             }
+            Phase::Up if self.captured[0].is_none() => Ok(()),
+            _ => Err("ineligible_phase"),
+        }
+    }
+
+    pub fn can_place(&self, post: Post, bounds: Rect, now: u64) -> bool {
+        self.check_placement(post, bounds, now).is_ok()
     }
 }
 
@@ -50,6 +83,29 @@ mod tests {
         PointerInput::{Down, LeftDrag, LeftUp, Motion, Scroll},
         tests::captured,
     };
+
+    #[test]
+    fn physical_click_with_subpixel_jitter_uses_the_same_clock_as_the_post() {
+        // First physical release in the hand test on 2a4b4a30.
+        let raw = 58_845_788_480_512;
+        let post_ns = 2_451_907_861_247_500;
+        let up_ns = hid_timestamp_ns(raw, post_ns, 125, 3);
+        assert_eq!(up_ns, 2_451_907_853_354_666);
+        assert_eq!(hid_timestamp_ns(up_ns, post_ns, 125, 3), up_ns);
+        assert_eq!(hid_timestamp_ns(up_ns, post_ns, 1, 1), up_ns);
+        let (mut g, a) = captured();
+        g.down(a, (10.484_375, 20.964_843_75)).unwrap();
+        g.sample(LeftUp, up_ns);
+        let receipt = g.follow(0, true).unwrap();
+        let post = g.motion(receipt, (10.75, 20.625), true).unwrap();
+        assert!(g.can_place(post, a.picture.bounds, post_ns));
+        assert!(within_click_slop(post.at, post.from));
+        assert!(!within_click_slop(post.at, (post.at.0 + 3., post.at.1)));
+        assert_eq!(
+            g.check_placement(post, a.picture.bounds, up_ns + STALE_NS),
+            Err("expired")
+        );
+    }
 
     #[test]
     fn drag_latches_on_excursion_and_only_the_latest_sample_can_place() {

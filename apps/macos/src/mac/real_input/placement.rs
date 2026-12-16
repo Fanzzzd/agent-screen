@@ -11,7 +11,7 @@ use crate::mac::{
 use agent_screen_model::{
     model::{DisplayRole, WindowTarget},
     pointer_turn::{Pause, PointerAction, PointerTurn, ReleasePointer},
-    viewer_gesture::{PointerInput, Post, STALE_NS, Token, global},
+    viewer_gesture::{PointerInput, Post, STALE_NS, Token, global, within_click_slop},
     viewer_press::Phase,
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
@@ -34,20 +34,23 @@ pub(crate) fn set_release_cap(ms: u64) -> serde_json::Value {
     super::release_log::take()
 }
 
-fn still_owned(post: Post, target: WindowTarget) -> bool {
-    if !private_press()
-        || activity::session_pause().is_some()
-        || cg::window_display_role(post.display) != DisplayRole::Agent
-    {
-        return false;
+fn still_owned(post: Post, target: WindowTarget) -> Result<(), &'static str> {
+    if !private_press() {
+        return Err("tap_disabled");
+    }
+    if activity::session_pause().is_some() {
+        return Err("session_paused");
+    }
+    if cg::window_display_role(post.display) != DisplayRole::Agent {
+        return Err("not_agent_display");
     }
     if !post.moved {
-        return true;
+        return Ok(());
     }
     let Some((pid, layer, frame)) = cg::on_screen_window_frame(target.window_id) else {
-        return false;
+        return Err("window_missing");
     };
-    pid == target.pid
+    (pid == target.pid
         && layer != crate::mac::native::LEVEL_POP_UP_MENU as i64
         && windows::recorded_owner(target.window_id).is_none_or(|id| id == post.display)
         && agent_screen_model::arrangement::effective_agent_display(
@@ -55,11 +58,15 @@ fn still_owned(post: Post, target: WindowTarget) -> bool {
             &windows::online_display_areas(),
             None,
         )
-        .is_some_and(|(id, _)| id == post.display)
+        .is_some_and(|(id, _)| id == post.display))
+    .then_some(())
+    .ok_or("drag_target_changed")
 }
 
-fn plain(post: Post, send: impl FnOnce()) -> bool {
-    if post.phase != Phase::Up && !GESTURE.lock().live(post.token) {
+fn plain(post: Post, send: impl FnOnce(), reason: &'static str) -> bool {
+    if post.phase == Phase::Up {
+        super::release_log::refused(post.token, reason);
+    } else if !GESTURE.lock().live(post.token) {
         return false;
     }
     send();
@@ -76,67 +83,92 @@ pub(crate) fn post_viewer(
 ) -> bool {
     let up = post.phase == Phase::Up;
     let bounds = cg::display_bounds(post.display);
-    if !GESTURE.lock().can_place(post, bounds, uptime_ns()) {
-        return plain(post, send);
+    let check = GESTURE.lock().check_placement(post, bounds, uptime_ns());
+    if let Err(reason) = check {
+        return plain(post, send, reason);
     }
     let continuing = TURN.lock().held() == Some(post.token);
-    let home = if continuing { None } else { cursor::show(post) };
-    if !still_owned(post, target) {
+    let home = (!continuing).then(|| cursor::show(post));
+    if let Err(reason) = still_owned(post, target) {
         stop_tracking(post.token);
-        if home.is_some() {
+        if matches!(home, Some(Ok(_))) {
             cursor::hide();
         }
-        return plain(post, send);
+        return plain(post, send, reason);
     }
     let bounds = cg::display_bounds(post.display);
     let at = (point.x, point.y);
     let mut gesture = GESTURE.lock();
     let mut turn = TURN.lock();
     let now = uptime_ns();
-    let ready = gesture.can_place(post, bounds, now)
-        && bounds.contains(at)
-        && (!continuing || with_user_displays(|users| !users.is_empty()))
-        && (!up || global(post.at, bounds) == Some(at));
-    let serial = if !ready {
-        None
-    } else if continuing && turn.held() == Some(post.token) {
-        turn.placement()
-    } else {
-        home.filter(|h| super::cursor_location() == Some(*h))
-            .and_then(|h| with_user_displays(|users| turn.place(bounds, h, now, users)))
-    };
-    if let Some(serial) = serial {
-        if turn.track(serial, post.token, now, up) && warp(at) {
-            send();
-            if up {
-                gesture.stop_tracking(post.token);
-                super::release_log::placed(post.token, serial, now);
-                let ms = CAP.load(Ordering::Relaxed);
-                if ms == 0 || !schedule(serial, Duration::from_millis(ms), Timer::Release) {
+    let check = gesture.check_placement(post, bounds, now).and_then(|()| {
+        if !bounds.contains(at)
+            || (up && !global(post.at, bounds).is_some_and(|mapped| within_click_slop(mapped, at)))
+        {
+            return Err("target_mismatch");
+        }
+        if continuing && !with_user_displays(|users| !users.is_empty()) {
+            return Err("layout_unavailable");
+        }
+        Ok(())
+    });
+    let reservation = check.and_then(|()| {
+        if let Some(home) = home {
+            let saved = home?;
+            let current = super::cursor_location().ok_or("cursor_unavailable")?;
+            if !within_click_slop(saved, current) {
+                return Err("cursor_moved");
+            }
+            with_user_displays(|users| turn.place(bounds, saved, now, users))
+                .ok_or("placement_unavailable")
+        } else {
+            turn.placement()
+                .filter(|_| turn.held() == Some(post.token))
+                .ok_or("drag_ended")
+        }
+    });
+    let reason = match reservation {
+        Err(reason) => reason,
+        Ok(serial) => {
+            let tracked = turn.track(serial, post.token, now, up);
+            if tracked && warp(at) {
+                send();
+                if up {
+                    gesture.stop_tracking(post.token);
+                    super::release_log::placed(post.token, serial, now);
+                    let ms = CAP.load(Ordering::Relaxed);
+                    if ms == 0 || !schedule(serial, Duration::from_millis(ms), Timer::Release) {
+                        restore(&mut turn, serial);
+                    }
+                } else if !continuing
+                    && !schedule(serial, Duration::from_nanos(STALE_NS), Timer::Drag)
+                {
+                    gesture.stop_tracking(post.token);
                     restore(&mut turn, serial);
                 }
-            } else if !continuing && !schedule(serial, Duration::from_nanos(STALE_NS), Timer::Drag)
-            {
-                gesture.stop_tracking(post.token);
-                restore(&mut turn, serial);
+                return true;
             }
-            return true;
+            if continuing {
+                restore(&mut turn, serial);
+            } else {
+                turn.released(serial, None);
+            }
+            if tracked {
+                "warp_failed"
+            } else {
+                "tracking_refused"
+            }
         }
-        if continuing {
-            restore(&mut turn, serial);
-        } else {
-            turn.released(serial, None);
-        }
-    }
-    if ready {
+    };
+    if check.is_ok() {
         gesture.stop_tracking(post.token);
     }
     drop(turn);
     drop(gesture);
-    if home.is_some() {
+    if matches!(home, Some(Ok(_))) {
         cursor::hide();
     }
-    plain(post, send)
+    plain(post, send, reason)
 }
 
 enum Timer {

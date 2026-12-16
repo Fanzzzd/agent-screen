@@ -85,6 +85,8 @@ fn delivered<'a>(events: &'a Value, stamp: &Value) -> Option<&'a Value> {
 }
 
 fn report_hand(log: &Value, samples: &[Value]) {
+    let placed = samples.iter().filter(|s| s["placed"].is_u64()).count();
+    e2e_println!("hand: {placed}/{} releases placed", samples.len());
     for (i, sample) in samples.iter().enumerate() {
         let down = delivered(&log["downs"], &sample["postedDown"]);
         let up = delivered(&log["ups"], &sample["postedUp"]);

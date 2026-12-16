@@ -259,7 +259,9 @@ unsafe extern "C-unwind" fn private_press_seen(
         wait_for_presses();
         return event.as_ptr();
     }
-    restore_before_input(kind, cg);
+    let raw = CGEvent::timestamp(Some(cg));
+    let timestamp = event_uptime_ns(raw);
+    restore_before_input(kind, cg, timestamp);
     let Some(press) = private_kind(kind, cg) else {
         return event.as_ptr();
     };
@@ -279,14 +281,14 @@ unsafe extern "C-unwind" fn private_press_seen(
     let Some(admission) = receipt else {
         return event.as_ptr();
     };
-    let timestamp = CGEvent::timestamp(Some(cg));
     if matches!(kind, CGEventType::LeftMouseDown | CGEventType::LeftMouseUp) {
         crate::mac::real_input::release_log::hid(admission.token, press.down, timestamp);
     }
     // Inform `real_input` right here with the button number and HID timestamp
     // before swallowing, so stale drops never hide a release and older passed
     // events on the passive observer thread never clobber newer presses.
-    crate::mac::real_input::user_event_at(kind, press.button, timestamp);
+    // Keep the same ordering key as the passive observer.
+    crate::mac::real_input::user_event_at(kind, press.button, raw);
     let taken = Taken {
         kind: press.kind,
         button: press.button,
@@ -308,9 +310,37 @@ unsafe extern "C-unwind" fn private_press_seen(
     std::ptr::null_mut()
 }
 
+fn event_uptime_ns(raw: u64) -> u64 {
+    use mach2::mach_time::mach_timebase_info;
+    static SCALE: std::sync::LazyLock<mach_timebase_info> = std::sync::LazyLock::new(|| {
+        let mut scale = mach_timebase_info::default();
+        // SAFETY: the out parameter points to writable storage for the call.
+        unsafe { mach_timebase_info(&raw mut scale) };
+        scale
+    });
+    agent_screen_model::viewer_gesture::hid_timestamp_ns(
+        raw,
+        crate::mac::input::uptime_ns(),
+        SCALE.numer,
+        SCALE.denom,
+    )
+}
+
+#[test]
+fn hardware_ticks_and_posted_timestamps_share_the_uptime_clock() {
+    let before = crate::mac::input::uptime_ns();
+    // SAFETY: this reads the system clock and has no arguments.
+    let ticks = unsafe { mach2::mach_time::mach_absolute_time() };
+    let ns = event_uptime_ns(ticks);
+    let after = crate::mac::input::uptime_ns();
+    assert!((before.saturating_sub(1)..=after + 1).contains(&ns));
+    assert_eq!(event_uptime_ns(before), before);
+}
+
 fn restore_before_input(
     kind: objc2_core_graphics::CGEventType,
     event: &objc2_core_graphics::CGEvent,
+    timestamp: u64,
 ) {
     use agent_screen_model::viewer_gesture::PointerInput;
     use objc2_core_graphics::{CGEvent, CGEventField as F, CGEventType as T};
@@ -333,11 +363,7 @@ fn restore_before_input(
         _ => return,
     };
     let at = CGEvent::location(Some(event));
-    if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(
-        input,
-        CGEvent::timestamp(Some(event)),
-        (at.x, at.y),
-    ) {
+    if let Some((x, y)) = crate::mac::real_input::interrupt_viewer(input, timestamp, (at.x, at.y)) {
         CGEvent::set_location(Some(event), objc2_core_foundation::CGPoint::new(x, y));
     }
 }

@@ -133,6 +133,7 @@ pub(super) fn viewer_post(
     if post.phase == agent_screen_model::viewer_press::Phase::Up
         && !crate::mac::app_turn::take(target.pid, What::Pointer)
     {
+        crate::mac::real_input::release_log::refused(post.token, "app_turn_denied");
         return false;
     }
     prepare_post(event, target.pid);

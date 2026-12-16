@@ -48,7 +48,7 @@ Use **120 ms**. In `viewerchatlist -- sweep` at `28f632f6`, each cap got 40 clic
 
 64 ms was the first cap to pass both sets. Its loaded sample never exceeded 48.11 ms. The 80 ms set missed a 96.55 ms read, so the default allows 120 ms. Even that cannot cover every stall. At 8 ms under load one click took 1017.17 ms between posts and another 1472.42 ms to read the pointer. Timer scheduling can also extend a hold.
 
-The sweep cannot establish native double or triple click counts. Use `viewerchatlist -- hand 120` to compare physical up-to-down gaps, placement intervals and AppKit counts. The cap remains provisional pending that check.
+The first `viewerchatlist -- hand 120` run at `2a4b4a30` preserved AppKit counts but placed none of 34 releases. The tap read hardware timestamps in Mach ticks and compared them directly with uptime nanoseconds. All 34 appeared older than 500 ms. Applying the test Mac's 125/3 timebase puts those releases 1.97 to 145.41 ms before their posts. The tap now chooses the timestamp interpretation nearest current uptime so events already stamped in nanoseconds retain their time. The cap remains provisional pending a hand test with placement active.
 
 ## Consequences
 

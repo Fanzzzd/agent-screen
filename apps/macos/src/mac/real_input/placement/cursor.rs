@@ -15,20 +15,31 @@ thread_local! {
     static PANEL: OnceCell<Retained<NSPanel>> = const { OnceCell::new() };
 }
 
-pub(super) fn show(post: Post) -> Option<Point> {
+pub(super) fn show(post: Post) -> Result<Point, &'static str> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     DispatchQueue::main().exec_async(move || {
         let bounds = cg::display_bounds(post.display);
-        if !GESTURE.lock().can_place(post, bounds, uptime_ns()) || !TURN.lock().can_place() {
+        let refuse = |reason| {
+            tx.send(Err(reason)).ok();
+        };
+        if let Err(reason) = GESTURE.lock().check_placement(post, bounds, uptime_ns()) {
+            refuse(reason);
+            return;
+        }
+        if !TURN.lock().can_place() {
+            refuse("pointer_busy");
             return;
         }
         let Some(at) = super::super::cursor_location() else {
+            refuse("cursor_unavailable");
             return;
         };
         if !super::with_user_displays(|users| users.iter().any(|r| r.contains(at))) {
+            refuse("no_user_display_at_cursor");
             return;
         }
         let Some(mtm) = MainThreadMarker::new() else {
+            refuse("not_main_thread");
             return;
         };
         PANEL.with(|slot| {
@@ -54,12 +65,13 @@ pub(super) fn show(post: Post) -> Option<Point> {
             panel.setFrame_display(NSRect::new(origin, size), false);
             panel.setContentView(Some(&view));
             panel.orderFrontRegardless();
-            if tx.send(at).is_err() {
+            if tx.send(Ok(at)).is_err() {
                 panel.orderOut(None);
             }
         });
     });
-    rx.recv_timeout(Duration::from_millis(50)).ok()
+    rx.recv_timeout(Duration::from_millis(50))
+        .map_err(|_| "cursor_timeout")?
 }
 
 pub(super) fn follow() {

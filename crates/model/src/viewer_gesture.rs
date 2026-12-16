@@ -8,7 +8,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 mod placement;
-pub use placement::STALE_NS;
+pub use placement::{STALE_NS, hid_timestamp_ns, within_click_slop};
 
 type Point = (f64, f64);
 
@@ -371,8 +371,7 @@ impl ViewerGesture {
             .picture
             .map_local(local, true)
             .unwrap_or(press.last.at);
-        let (dx, dy) = (at.0 - press.last.from.0, at.1 - press.last.from.1);
-        let outside = dx * dx + dy * dy >= 9.;
+        let outside = !within_click_slop(at, press.last.from);
         press.last.moved |= !up && outside;
         if up && outside && !press.last.moved && self.tracking.is_some_and(|a| a.token == token) {
             self.tracking = None;

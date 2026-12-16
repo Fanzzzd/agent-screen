@@ -1,5 +1,5 @@
 //! Bounded, e2e-only timing samples. Join tap and worker by gesture, and
-//! the return callback by placement. Only timestamps leave the process.
+//! the return callback by placement. Only timestamps and refusal reasons leave the process.
 use agent_screen_model::{pointer_turn::ReleasePointer, viewer_gesture::Token};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -17,6 +17,7 @@ struct Sample {
     posted_up: Option<u64>,
     placed: Option<u64>,
     returned: Option<u64>,
+    refusal: Option<&'static str>,
 }
 
 static LOG: Mutex<Option<VecDeque<Sample>>> = Mutex::new(None);
@@ -38,7 +39,10 @@ fn update(token: Token, f: impl FnOnce(&mut Sample)) {
 
 pub(crate) fn hid(token: Token, down: bool, ns: u64) {
     if !down {
-        return update(token, |s| s.up = Some(ns));
+        return update(token, |s| {
+            s.up = Some(ns);
+            s.refusal = Some("no_viewer_up");
+        });
     }
     if let Some(log) = LOG.lock().as_mut() {
         if log.len() == 128 {
@@ -53,6 +57,7 @@ pub(crate) fn hid(token: Token, down: bool, ns: u64) {
             posted_up: None,
             placed: None,
             returned: None,
+            refusal: Some("no_hid_up"),
         });
     }
 }
@@ -69,9 +74,14 @@ pub(crate) fn posted(token: Token, down: bool, ns: u64) {
 
 pub(super) fn placed(token: Token, serial: ReleasePointer, ns: u64) {
     update(token, |s| {
+        s.refusal = None;
         s.serial = Some(serial);
         s.placed = Some(ns);
     });
+}
+
+pub(crate) fn refused(token: Token, reason: &'static str) {
+    update(token, |s| s.refusal = Some(reason));
 }
 
 pub(super) fn returned(serial: ReleasePointer, ns: u64) {

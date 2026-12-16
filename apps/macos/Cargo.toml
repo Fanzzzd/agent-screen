@@ -58,6 +58,7 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-application-services = "0.3"
 libc.workspace = true
+mach2 = "0.5"
 rustc-demangle = "0.1"
 dispatch2 = "0.3"
 objc2-user-notifications = "0.3"
