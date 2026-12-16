@@ -7,6 +7,9 @@ use crate::{autonomy::Mode, model::Owner};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde_json::{Value, json};
 
+mod attachment;
+pub use attachment::{AttachAttempt, UsbAttachError};
+
 /// Canonical identifier for a connected phone or mobile simulator.
 pub type PhoneId = String;
 
@@ -164,6 +167,8 @@ pub struct PhoneSession {
     /// detached or from another session) and cleared on `detach`, so an
     /// in-flight call can detect a detach+reattach even by the same session.
     pub attachment_id: u64,
+    /// Calls sharing this generation can finish their first shots out of order.
+    attempts: attachment::Attempts,
 }
 
 impl PhoneSession {
@@ -181,6 +186,7 @@ impl PhoneSession {
             purpose: None,
             expect_secs: None,
             attachment_id: 0,
+            attempts: attachment::Attempts::default(),
         }
     }
 
@@ -551,22 +557,19 @@ pub struct Phones {
 impl Phones {
     /// Merge a fresh discovery snapshot into the registry without losing live
     /// ownership, Takeover, or pointer state for phones that remain connected.
-    /// Phones that disappeared are removed (unless pinned for testing? No, callers
-    /// merge synthetic test phones into `discovered` before calling `sync`).
+    /// Phones missing from the snapshot are removed.
     pub fn sync(&mut self, discovered: Vec<PhoneInfo>) -> Vec<PhoneId> {
         let mut seen = BTreeSet::new();
-        for info in discovered {
+        for mut info in discovered {
             seen.insert(info.id.clone());
             if let Some(existing) = self.devices.get_mut(&info.id) {
-                let preserved_size = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
-                    info.screen_size
-                } else {
-                    existing.info.screen_size
-                };
-                existing.info = PhoneInfo {
-                    screen_size: preserved_size,
-                    ..info
-                };
+                if info.screen_size.0 == 0 || info.screen_size.1 == 0 {
+                    info.screen_size = existing.info.screen_size;
+                }
+                if info.platform == PhonePlatform::IosUsb && !info.available {
+                    existing.attempts.note_probe_miss();
+                }
+                existing.info = info;
             } else {
                 self.devices
                     .insert(info.id.clone(), PhoneSession::new(info));
@@ -1212,21 +1215,22 @@ impl Phones {
             .is_some_and(|(key, conn)| owner_matches(key, *conn, session_key, connection))
     }
 
-    /// Attach `owner` to `phone_id`, clearing any prior Kept mark. Returns the
-    /// phone's `attachment_id` (bumped whenever transitioning from detached or
-    /// another session).
+    /// Attach `owner`, clearing Kept. Same-session retries share a generation
+    /// but get distinct attempts so a late failure cannot undo a success.
     pub fn attach(
         &mut self,
         phone_id: &str,
         owner: Owner,
         user_instruction: Option<String>,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<AttachAttempt, String> {
         if self.is_dismissed(phone_id) {
-            return Err("phone has been removed");
+            return Err("phone has been removed".into());
         }
         let Some(phone) = self.devices.get_mut(phone_id) else {
-            return Err("phone not found");
+            return Err("phone not found".into());
         };
+        // Discovery can time out while the approval card is open. For a USB
+        // phone still listed, finish_usb_attach checks the live route.
         let same_session = phone
             .owner
             .as_ref()
@@ -1239,6 +1243,7 @@ impl Phones {
         if !same_session || phone.attachment_id == 0 {
             self.next_attachment_id += 1;
             phone.attachment_id = self.next_attachment_id;
+            phone.attempts = attachment::Attempts::default();
         }
         if !same_session {
             phone.takeover = false;
@@ -1255,7 +1260,9 @@ impl Phones {
             phone.user_instruction = user_instruction;
         }
         self.kept.remove(phone_id);
-        Ok(phone.attachment_id)
+        Ok(phone
+            .attempts
+            .start(phone.attachment_id, phone.info.platform))
     }
 
     /// Update structured negotiation intent declared on `use_display` (#412).
@@ -1284,6 +1291,7 @@ impl Phones {
         };
         let had = phone.owner.take().is_some();
         phone.attachment_id = 0;
+        phone.attempts = attachment::Attempts::default();
         phone.takeover = false;
         phone.help_reason = None;
         phone.help_steps.clear();
@@ -2554,6 +2562,8 @@ pub fn mjpeg_action(
 
 #[cfg(test)]
 mod tests {
+    mod attachment;
+
     use super::*;
 
     #[test]
@@ -3826,16 +3836,16 @@ mod tests {
             connection: 42,
         };
         let first = phones.attach(&id, owner_t.clone(), None).unwrap();
-        assert!(first > 0);
+        assert!(first.generation > 0);
         // Re-attaching the same already-attached session keeps its generation.
         let reused = phones.attach(&id, owner_t.clone(), None).unwrap();
-        assert_eq!(reused, first);
+        assert_eq!(reused.generation, first.generation);
         // Detaching clears attachment_id; re-attaching even the SAME session
         // gets a strictly newer generation so stale in-flight captures fail.
         assert!(phones.detach(&id, false));
         assert_eq!(phones.get(&id).unwrap().attachment_id, 0);
         let second = phones.attach(&id, owner_t, None).unwrap();
-        assert!(second > first);
+        assert!(second.generation > first.generation);
     }
 
     #[test]
@@ -3987,7 +3997,7 @@ mod tests {
         };
         assert_eq!(
             phones.attach(&usb.id, owner, None),
-            Err("phone has been removed")
+            Err("phone has been removed".into())
         );
 
         // Restoring offline removed devices clears only the offline Android,
@@ -4339,61 +4349,5 @@ mod tests {
         assert!(!with_ipad.is_dismissed(&ipad.id));
         assert_eq!(with_ipad.shown().len(), 1);
         assert_eq!(with_ipad.shown()[0].info.id, ipad.id);
-    }
-
-    #[test]
-    fn phone_attachment_persists_and_clears_negotiation_intent() {
-        let mut phones = Phones::default();
-        let info = PhoneInfo {
-            id: "android:emu-5554".into(),
-            platform: PhonePlatform::Android,
-            name: "Pixel".into(),
-            serial: "emu-5554".into(),
-            os_version: Some("15".into()),
-            screen_size: (1080, 2400),
-            available: true,
-            status_note: None,
-            is_physical: false,
-        };
-        phones.sync(vec![info.clone()]);
-        let o1 = Owner {
-            session_key: "s1".into(),
-            client: "Codex".into(),
-            title: "Run".into(),
-            connection: 1,
-        };
-        phones.attach(&info.id, o1.clone(), None).unwrap();
-        phones.set_intent(&info.id, Some("login check".into()), Some(15));
-        let p = phones.get(&info.id).unwrap();
-        assert_eq!(p.purpose.as_deref(), Some("login check"));
-        assert_eq!(p.expect_secs, Some(15));
-        let j = p.to_json();
-        assert_eq!(j["attachedTo"]["purpose"], "login check");
-        assert_eq!(j["attachedTo"]["expectSeconds"], 15);
-
-        // Same-session reattach preserves prior intent if not overwritten.
-        phones.attach(&info.id, o1, None).unwrap();
-        let p = phones.get(&info.id).unwrap();
-        assert_eq!(p.purpose.as_deref(), Some("login check"));
-        assert_eq!(p.expect_secs, Some(15));
-
-        // New session clears previous session's intent.
-        let o2 = Owner {
-            session_key: "s2".into(),
-            client: "Claude".into(),
-            title: "Next".into(),
-            connection: 2,
-        };
-        phones.attach(&info.id, o2, None).unwrap();
-        let p = phones.get(&info.id).unwrap();
-        assert_eq!(p.purpose, None);
-        assert_eq!(p.expect_secs, None);
-
-        // Detach also clears intent.
-        phones.set_intent(&info.id, Some("tap".into()), Some(5));
-        phones.detach(&info.id, false);
-        let p = phones.get(&info.id).unwrap();
-        assert_eq!(p.purpose, None);
-        assert_eq!(p.expect_secs, None);
     }
 }

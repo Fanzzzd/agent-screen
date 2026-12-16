@@ -4,13 +4,12 @@
 //! and injects touches/swipes/keys directly over localhost HTTP/1.1 tunneled
 //! through `iproxy` without touching the Mac's mouse or keyboard.
 
-use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
+use super::{ActionKind, ActionOutput, ActionRequest};
 use agent_screen_model::phone::{
     PhoneInfo, PhoneKey, PhonePlatform, TunnelRecord, allow_shared_wda_port, ios_usb_id,
     is_leftover_tunnel, parse_tunnel_ledger, scroll_to_swipe, wda_point_scale, wda_type_timeout,
 };
 use agent_screen_model::phone_tree::{PhoneTree, parse_ios_xml};
-use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -717,23 +716,8 @@ fn resolve_or_spawn_tunnel(
     })
 }
 
-/// Resolve a localhost port reaching WDA for `udid` while a session uses the
-/// phone, starting a verified per-UDID `iproxy` tunnel that lasts until
-/// [`stop_tunnels`].
-fn resolve_wda_port(udid: &str) -> Option<ResolvedPort> {
-    let env_port = std::env::var("AGENTSCREEN_WDA_URL")
-        .ok()
-        .and_then(|url| parse_local_port(&url));
-    resolve_or_spawn_tunnel(
-        state(),
-        udid,
-        false,
-        env_port,
-        true,
-        |route| wda_get_for(udid, route, "/status", PROBE_TIMEOUT).is_ok(),
-        || spawn_verified_tunnel(state(), udid, false),
-    )
-}
+mod route;
+use route::resolve_wda_port;
 
 /// How long discovery trusts a probe made through a tunnel of its own.
 const PROBE_TTL: Duration = Duration::from_secs(30);
@@ -1004,7 +988,7 @@ fn require_wda_port(udid: &str) -> Result<ResolvedPort, String> {
     let route = resolve_wda_port(udid).ok_or_else(|| {
         "WebDriverAgent is not reachable; start WDA on port 8100 or install iproxy (libimobiledevice).".to_string()
     })?;
-    wda_get_for(udid, route, "/status", Duration::from_secs(2)).map_err(|e| {
+    wda_get_for(udid, route, "/status", capture::STATUS_TIMEOUT).map_err(|e| {
         format!(
             "WebDriverAgent not responding on 127.0.0.1:{} ({e}). Run WebDriverAgentRunner on the iPhone via Xcode or set AGENTSCREEN_WDA_URL.",
             route.port
@@ -1014,21 +998,10 @@ fn require_wda_port(udid: &str) -> Result<ResolvedPort, String> {
 }
 
 fn scale_for(route: ResolvedPort, udid: &str, pixel_size: Option<(u32, u32)>) -> f64 {
-    if let Some((pw, ph)) = pixel_size
-        && pw > 0
-        && ph > 0
+    if let Some(size) = pixel_size
+        && let Some(measurement) = capture::measure_scale(route, udid, size)
     {
-        let (reported_scale, screen_pt) = query_wda_screen(route, udid, HTTP_TIMEOUT);
-        let logical = screen_pt.or_else(|| query_wda_window_size(route, udid, HTTP_TIMEOUT));
-        if reported_scale.is_some() || logical.is_some() {
-            let scale = wda_point_scale((pw, ph), logical, reported_scale);
-            let (lw, lh) = logical.unwrap_or((pw as f64 / scale, ph as f64 / scale));
-            state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_metric(udid, route, (lw, lh, scale));
-            return scale;
-        }
+        return measurement.scale;
     }
     state()
         .lock()
@@ -1039,22 +1012,8 @@ fn scale_for(route: ResolvedPort, udid: &str, pixel_size: Option<(u32, u32)>) ->
         .unwrap_or(3.0)
 }
 
-/// Capture a screenshot PNG via WDA `GET /screenshot`.
-pub fn capture(udid: &str) -> Result<PhoneShot, String> {
-    let route = require_wda_port(udid)?;
-    let resp = wda_get_for(udid, route, "/screenshot", HTTP_TIMEOUT)?;
-    let b64 = resp
-        .get("value")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "WDA /screenshot returned no image value".to_string())?;
-    let png = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|e| format!("invalid WDA screenshot base64: {e}"))?;
-    let (width, height) = frame::png_dimensions(&png)
-        .ok_or_else(|| "WDA screenshot was not a valid PNG".to_string())?;
-    let _ = scale_for(route, udid, Some((width, height)));
-    Ok(PhoneShot { png, width, height })
-}
+mod capture;
+pub(crate) use capture::{FirstShotError, RouteCheck, capture, capture_for_attach};
 
 /// Fetch and parse the live iOS XCUI accessibility hierarchy via WDA `/source`.
 pub fn ui_tree(udid: &str) -> Result<PhoneTree, String> {
