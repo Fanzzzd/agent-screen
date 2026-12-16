@@ -242,6 +242,27 @@ fn observer_ignores_agent_screen_and_hold_replay_tags() {
 }
 
 #[test]
+fn physical_release_after_a_posted_press_uses_decoded_button_order() {
+    use crate::mac::clock::{Stamp, event_uptime_ns};
+    let now = Stamp(std::time::Duration::from_secs(101));
+    let stamp = |raw| Some(event_uptime_ns(raw, now, (125, 3)).unwrap());
+    let buttons = UserButtonState::new();
+    let posted = stamp(99_990_000_000);
+    let physical = stamp(2_400_000_000);
+    buttons.on_delivered_at(0, true, posted);
+    assert_eq!(buttons.snapshot().delivered, LEFT);
+    buttons.on_delivered_at(0, false, physical);
+    assert_eq!(buttons.snapshot().delivered, 0);
+    buttons.on_replayed(0, true, posted);
+    assert_eq!(buttons.snapshot().delivered, 0);
+    buttons.on_delivered_at(0, true, stamp(100_010_000_000));
+    buttons.on_replayed(0, false, physical);
+    assert_eq!(buttons.snapshot().delivered, LEFT);
+    buttons.on_delivered_at(0, false, stamp(2_400_480_000));
+    assert_eq!(buttons.snapshot().delivered, 0);
+}
+
+#[test]
 fn timestamped_user_buttons_ignore_older_out_of_order_events() {
     let t = |ns| {
         Some(crate::mac::clock::Stamp(std::time::Duration::from_nanos(

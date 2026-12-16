@@ -45,7 +45,7 @@ impl Capture {
         Self {
             raw,
             tap_now,
-            decoded: decode(raw, tap_now, *SCALE),
+            decoded: event_uptime_ns(raw, tap_now, *SCALE),
         }
     }
 }
@@ -63,7 +63,11 @@ impl Held {
     }
 }
 
-fn decode(raw: u64, tap_now: Stamp, (numer, denom): (u32, u32)) -> Result<Stamp, &'static str> {
+pub(super) fn event_uptime_ns(
+    raw: u64,
+    tap_now: Stamp,
+    (numer, denom): (u32, u32),
+) -> Result<Stamp, &'static str> {
     if numer == 0 || denom == 0 {
         return Err("missing_timebase");
     }
@@ -84,13 +88,22 @@ mod tests {
     fn ticks_and_posted_nanos_share_uptime() {
         let now = Stamp(Duration::from_secs(100));
         for scale in [(125, 3), (1, 1)] {
-            assert_eq!(decode(ns(now), now, scale), Ok(now));
-            assert_eq!(decode(ns(now) + 2_000_000, now, scale), Err("future"));
-            assert_eq!(decode(ns(now) - 11_000_000_000, now, scale), Err("expired"));
+            assert_eq!(event_uptime_ns(ns(now), now, scale), Ok(now));
+            assert_eq!(
+                event_uptime_ns(ns(now) + 2_000_000, now, scale),
+                Err("future")
+            );
+            assert_eq!(
+                event_uptime_ns(ns(now) - 11_000_000_000, now, scale),
+                Err("expired")
+            );
         }
-        assert_eq!(decode(2_400_000_000, now, (125, 3)), Ok(now));
-        assert_eq!(decode(2_400_048_000, now, (125, 3)), Err("future"));
-        assert_eq!(decode(2_000_000_000, now, (125, 3)), Err("expired"));
+        assert_eq!(event_uptime_ns(2_400_000_000, now, (125, 3)), Ok(now));
+        assert_eq!(event_uptime_ns(2_400_048_000, now, (125, 3)), Err("future"));
+        assert_eq!(
+            event_uptime_ns(2_000_000_000, now, (125, 3)),
+            Err("expired")
+        );
     }
 
     #[test]
@@ -101,7 +114,7 @@ mod tests {
             .map(|row| {
                 let (raw, posted) = row.split_once(',').unwrap();
                 let post = Stamp(Duration::from_nanos(posted.parse().unwrap()));
-                let up = decode(raw.parse().unwrap(), post, (125, 3)).unwrap();
+                let up = event_uptime_ns(raw.parse().unwrap(), post, (125, 3)).unwrap();
                 post.0.checked_sub(up.0).unwrap().as_micros()
             })
             .collect::<Vec<_>>();

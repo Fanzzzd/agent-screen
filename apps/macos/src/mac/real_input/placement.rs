@@ -285,7 +285,8 @@ pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point)
             if let Some(token) = turn.held() {
                 gesture.stop_tracking(token);
             }
-            preempt(&mut turn).or(Some(home))
+            let restored = preempt(&mut turn);
+            home.map(|fallback| restored.unwrap_or(fallback))
         }
     }
 }

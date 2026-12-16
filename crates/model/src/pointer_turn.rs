@@ -46,12 +46,12 @@ pub enum Pause {
     SwitchedOut = 4,
 }
 
-/// Every action carries the corrected Viewer point, including a return.
 #[derive(Debug, PartialEq)]
 pub enum PointerAction {
     Remap(Point),
     Follow(Point),
-    Interrupt(Point),
+    /// Return the pointer. None preserves the event's own coordinates.
+    Interrupt(Option<Point>),
 }
 
 struct Held {
@@ -268,11 +268,17 @@ impl PointerTurn {
         let queued = self
             .returned
             .as_mut()
-            .filter(|(p, end)| (p.began..=*end).contains(&timestamp) && p.display.contains(at));
+            .filter(|(p, end)| (p.began..=*end).contains(&timestamp));
         let (p, completed) = match queued {
             Some((p, _)) => (p, true),
             None => (self.viewer.as_mut()?, false),
         };
+        // An absolute event elsewhere already has its intended location.
+        // It ends a live hold without contributing motion to the Viewer.
+        let live = !completed && !p.recovering;
+        if !p.display.contains(at) {
+            return live.then_some(PointerAction::Interrupt(None));
+        }
         let delta = input.return_delta();
         let (dx, dy) = delta.unwrap_or_default();
         p.delta.0 += dx;
@@ -280,7 +286,7 @@ impl PointerTurn {
         let home = p.event_point(users)?;
         // Location belongs to the placement even on up or a zero-delta
         // drag. Only a live placement may move the cursor or return it.
-        Some(if completed || p.recovering {
+        Some(if !live {
             PointerAction::Remap(home)
         } else if let Some(held) = &p.held
             && matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
@@ -288,10 +294,10 @@ impl PointerTurn {
             if timestamp < held.expires {
                 PointerAction::Follow(home)
             } else {
-                PointerAction::Interrupt(home)
+                PointerAction::Interrupt(Some(home))
             }
         } else if delta.is_some() {
-            PointerAction::Interrupt(home)
+            PointerAction::Interrupt(Some(home))
         } else {
             PointerAction::Remap(home)
         })
@@ -466,6 +472,25 @@ mod tests {
     }
 
     #[test]
+    fn second_click_outside_the_viewer_interrupts_without_retargeting() {
+        use PointerInput::{Down, LeftUp};
+        let mut turn = PointerTurn::default();
+        let id = turn.place(SCREEN, HOME, t(10), USERS).unwrap();
+        let elsewhere = (-60., -40.);
+        assert!(USERS[0].contains(elsewhere));
+        assert_eq!(
+            turn.pointer_input(Down, t(12), elsewhere, USERS),
+            Some(PointerAction::Interrupt(None))
+        );
+        assert_eq!(turn.return_point(id, USERS), Some(HOME));
+        assert!(turn.recovery(id, true));
+        assert_eq!(turn.pointer_input(LeftUp, t(13), elsewhere, USERS), None);
+        turn.released(id, Some(t(15)));
+        assert_eq!(turn.pointer_input(LeftUp, t(14), elsewhere, USERS), None);
+        assert_eq!(turn.pointer_input(LeftUp, t(16), elsewhere, USERS), None);
+    }
+
+    #[test]
     fn every_event_uses_the_placement_that_owned_its_capture() {
         use PointerAction::{Interrupt, Remap};
         use PointerInput::{Down, LeftDrag, LeftUp, Motion, Scroll, Up};
@@ -482,12 +507,12 @@ mod tests {
                 for (input, active, home) in [
                     (LeftUp, Remap(HOME), HOME),
                     (Up, Remap(HOME), HOME),
-                    (Down, Interrupt(HOME), HOME),
+                    (Down, Interrupt(Some(HOME)), HOME),
                     (LeftDrag((0., 0.)), Remap(HOME), HOME),
-                    (LeftDrag((2., -1.)), Interrupt((3., 1.)), (3., 1.)),
+                    (LeftDrag((2., -1.)), Interrupt(Some((3., 1.))), (3., 1.)),
                     (Motion((0., 0.)), Remap(HOME), HOME),
-                    (Motion((2., -1.)), Interrupt((3., 1.)), (3., 1.)),
-                    (Scroll, Interrupt(HOME), HOME),
+                    (Motion((2., -1.)), Interrupt(Some((3., 1.))), (3., 1.)),
+                    (Scroll, Interrupt(Some(HOME)), HOME),
                 ] {
                     let mut turn = PointerTurn::default();
                     let id = turn.place(SCREEN, HOME, t(10), USERS).unwrap();
@@ -612,7 +637,7 @@ mod tests {
         assert!(turns.start(Session::KeyboardBorrow).is_none());
         assert_eq!(
             turns.pointer_input(PointerInput::Motion((3., -1.)), t(15), (15., 15.), USERS),
-            Some(PointerAction::Interrupt((4., 1.)))
+            Some(PointerAction::Interrupt(Some((4., 1.))))
         );
         assert_eq!(turns.return_point(viewer, USERS), Some((4., 1.)));
         turns.released(viewer, Some(t(20)));

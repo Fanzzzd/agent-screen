@@ -228,6 +228,30 @@ mod tests {
     }
 
     #[test]
+    fn user_display_motion_never_changes_the_viewer_return_point() {
+        let (_, a) = captured();
+        let home = (11., 12.);
+        let outside = (320., 400.);
+        assert!(USERS[0].contains(outside));
+        for input in [Down, LeftDrag((9., -6.)), LeftUp, Motion((4., 1.)), Scroll] {
+            for held in [false, true] {
+                let mut turn = PointerTurn::default();
+                let id = turn.place(a.picture.bounds, home, t(10), USERS).unwrap();
+                assert!(turn.track(id, a.token, t(11), !held));
+                assert_eq!(
+                    turn.pointer_input(input, t(12), outside, USERS),
+                    Some(PointerAction::Interrupt(None)),
+                    "{input:?}, held={held}"
+                );
+                assert_eq!(turn.return_point(id, USERS), Some(home));
+                assert!(turn.recovery(id, true));
+                assert_eq!(turn.pointer_input(input, t(13), outside, USERS), None);
+                assert_eq!(turn.return_point(id, USERS), Some(home));
+            }
+        }
+    }
+
+    #[test]
     fn held_advances_once_per_delta_and_the_release_retires_its_watchdog() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
@@ -379,7 +403,7 @@ mod tests {
         assert!(turn.track(id, a.token, t(10), false));
         assert_eq!(
             turn.pointer_input(LeftUp, Stamp(t(10).0 + STALE), (510., 112.), USERS),
-            Some(PointerAction::Interrupt((0., 0.)))
+            Some(PointerAction::Interrupt(Some((0., 0.))))
         );
         assert!(!turn.track(id, a.token, Stamp(t(10).0 + STALE), false));
         assert!(!turn.track(id, a.token, Stamp(t(10).0 + STALE), true));
