@@ -41,7 +41,7 @@ impl Shell {
     /// placement that drops the mark meanwhile is heeded at the next look.
     pub(super) fn schedule_regather(&mut self, cx: &mut Context<Self>) {
         use agent_screen_model::regather::{self, Regather, Step};
-        let checks = regather::claim_observations(Instant::now());
+        let checks = regather::claim_observations(Instant::now(), Instant::now);
         self.regather_generation += 1;
         let generation = self.regather_generation;
         self.regather_running = Some(generation);

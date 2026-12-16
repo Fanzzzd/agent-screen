@@ -15,6 +15,8 @@ use crate::stranding::{Sighting, Strandings, usable_frame};
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::time::Duration;
 
+pub(crate) const STRANDED_GRACE: Duration = Duration::from_secs(3);
+
 /// A reservation alone never claims a user's window. Once claimed, a
 /// window stays protected until both the claim and the last move end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -352,8 +354,7 @@ impl Publication {
     /// Regather and tidy share one observation history. Time alone never
     /// changes protection. A second frame read must confirm each candidate.
     pub fn observe(&mut self, layout: u64, seen: &[Sighting], now: Instant) -> Vec<Sighting> {
-        self.strandings
-            .due(layout, seen, now, Duration::from_secs(3))
+        self.strandings.due(layout, seen, now, STRANDED_GRACE)
     }
 
     /// Commit only observations that still match under the publication

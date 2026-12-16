@@ -66,10 +66,16 @@ use crate::prelude::*;
 use core::time::Duration;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Sample after the layout settles and again after the stranding grace.
-/// Both deadlines count from the display change, independent of AX work.
-pub fn claim_observations(start: Instant) -> [Instant; 2] {
-    [3, 7].map(|seconds| start + Duration::from_secs(seconds))
+/// Check at 3 and 7 seconds after a layout change. Read the clock when
+/// the caller requests the second check, after the first frame read has
+/// finished, so even a slow read leaves a full grace period.
+pub fn claim_observations(
+    start: Instant,
+    now: impl FnOnce() -> Instant,
+) -> impl Iterator<Item = Instant> {
+    core::iter::once(start + Duration::from_secs(3)).chain(core::iter::once_with(move || {
+        (start + Duration::from_secs(7)).max(now() + crate::claims::STRANDED_GRACE)
+    }))
 }
 
 /// When the first passes run, in milliseconds after the one before; the

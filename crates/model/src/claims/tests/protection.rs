@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn regather_allows_the_full_grace_after_a_delayed_first_observation() {
+    let mut state = Publication::new();
+    let write = |_: &Claims| Ok::<_, ()>(());
+    state.publish(false, |c| c.add_display(3), write).unwrap();
+    state.publish(false, |c| c.claim(7, 3), write).unwrap();
+    let seen = [(7, state.desired().generation_of(7).unwrap())];
+    let start = crate::test_instant();
+    let clock = std::cell::Cell::new(start);
+    let mut checks = crate::regather::claim_observations(start, || clock.get());
+    let first = checks.next().unwrap();
+    // The frame read started at 3 s, but returned at 4.5 s.
+    let observed = first + Duration::from_millis(1500);
+    clock.set(observed);
+    assert!(state.observe(1, &seen, observed).is_empty());
+    let second = checks.next().unwrap();
+    let due = state.observe(1, &seen, second);
+    assert_eq!(state.reconcile(&due, &seen, write).unwrap(), [7]);
+    assert_eq!(state.published().display_of(7), None);
+    assert_eq!(second, start + Duration::from_millis(7500));
+}
+
+#[test]
 fn regather_releases_a_window_back_at_2500_ms_by_seven_seconds() {
     let mut state = Publication::new();
     let write = |_: &Claims| Ok::<_, ()>(());
@@ -11,7 +33,7 @@ fn regather_releases_a_window_back_at_2500_ms_by_seven_seconds() {
     let mut observed = Vec::new();
     // An unrelated window's AX call spans both checks. No tidy runs.
     state.begin_move(8);
-    for now in crate::regather::claim_observations(start) {
+    for now in crate::regather::claim_observations(start, || start + Duration::from_secs(3)) {
         if now < start + Duration::from_millis(2500) {
             continue;
         }
