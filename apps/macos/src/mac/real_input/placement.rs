@@ -330,24 +330,53 @@ pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
 pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point) -> TapPoint {
     let mut gesture = GESTURE.lock();
     let mut turn = TURN.lock();
-    let point = match with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout))
-    {
+    let action = with_pointer_layout(|layout| turn.pointer_input(input, timestamp, at, layout));
+    let point = apply_action(action.as_ref(), at, || {
+        if let Some(token) = turn.held() {
+            gesture.stop_tracking(token);
+        }
+        preempt(&mut turn);
+    });
+    gesture.sample(input, timestamp, point);
+    point
+}
+
+fn apply_action(action: Option<&PointerAction>, at: Point, interrupt: impl FnOnce()) -> TapPoint {
+    match action {
         None => TapPoint::Raw(at),
         Some(PointerAction::Follow(home)) => {
             cursor::follow();
-            TapPoint::Remapped(home)
+            TapPoint::Remapped(*home)
         }
-        Some(PointerAction::Remap(home)) => TapPoint::Remapped(home),
-        Some(PointerAction::Interrupt(home)) => {
-            if let Some(token) = turn.held() {
-                gesture.stop_tracking(token);
-            }
-            let restored = preempt(&mut turn);
-            home.map_or(TapPoint::Raw(at), |fallback| {
-                TapPoint::Remapped(restored.unwrap_or(fallback))
-            })
+        Some(PointerAction::Remap(home)) => TapPoint::Remapped(*home),
+        Some(PointerAction::Interrupt(mapped)) => {
+            // The live cursor may have moved since this event was captured.
+            interrupt();
+            mapped.map_or(TapPoint::Raw(at), TapPoint::Remapped)
         }
+    }
+}
+
+#[test]
+fn queued_down_keeps_its_viewer_point_when_the_live_cursor_has_moved() {
+    use agent_screen_model::pointer_turn::PointerLayout;
+    let users = &[Rect::new(0., 0., 500., 500.)];
+    let layout = PointerLayout {
+        generation: 1,
+        users,
     };
-    gesture.sample(input, timestamp, point);
-    point
+    let display = Rect::new(500., 0., 500., 500.);
+    let viewer = (75., 80.);
+    let live = (450., 400.);
+    let mut turn = PointerTurn::default();
+    let stamp = |ms| Stamp(Duration::from_millis(ms));
+    turn.place(display, viewer, stamp(10), layout).unwrap();
+    let at = display.mid();
+    let action = turn.pointer_input(PointerInput::Down, stamp(12), at, layout);
+    let mut cursor = None;
+    let event = apply_action(action.as_ref(), at, || {
+        cursor = restore_position(users, Some(live), viewer, |_| panic!("unexpected warp"));
+    });
+    assert_eq!(cursor, Some(live));
+    assert_eq!(event.location(), viewer);
 }
