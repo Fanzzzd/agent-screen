@@ -24,9 +24,30 @@ if [[ "$open_displays" != 0 && "${AGENTSCREEN_FORCE_INSTALL:-}" != 1 ]]; then
 fi
 [[ "$open_displays" != 0 ]] && echo "ending $open_displays Agent Display(s)"
 
+installed="/Applications/Agent Screen.app"
+
+# Match the leaf certificate by fingerprint. Renewed certificates can share
+# the same Authority name, and codesign accepts the hash from find-identity.
+installed_identity() (
+  certs="$(mktemp -d)" || return 1
+  trap 'rm -rf "$certs"' EXIT
+  codesign -dvv --extract-certificates="$certs/cert" "$installed" 2>/dev/null || return 1
+  [[ -f "$certs/cert0" ]] || return 1
+  leaf="$(shasum -a 1 < "$certs/cert0")" || return 1
+  security find-identity -v -p codesigning |
+    awk -v hash="${leaf%% *}" '!found && tolower($2) == hash { print $2; found = 1 }'
+)
+
+if [[ -z "${AGENTSCREEN_SIGN_IDENTITY:-}" ]]; then
+  if [[ -d "$installed" ]] && identity="$(installed_identity)" && [[ -n "$identity" ]]; then
+    export AGENTSCREEN_SIGN_IDENTITY="$identity"
+  else
+    echo "warning: no installed app or matching signing identity. Using default signing. macOS will ask for Accessibility and Screen Recording access again." >&2
+  fi
+fi
+
 scripts/bundle.sh release >/dev/null
 built="$(cd ../.. && pwd)/target/Agent Screen.app"
-installed="/Applications/Agent Screen.app"
 
 # A normal quit hands each display's windows back; a kill leaves them to
 # macOS, which moves them onto the user's screen.
