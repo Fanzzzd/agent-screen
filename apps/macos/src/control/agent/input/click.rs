@@ -208,18 +208,15 @@ impl ClickCall<'_> {
     async fn queue_real(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Result<Arm, ControlError> {
         let (core, id, point, modifiers) = (self.core, self.id, self.point, self.modifiers);
         guard_agent_point(core, id, point, cx).await?;
-        // The menu a real right click opens would close when the
-        // user's front app comes back.
-        // So would a Control-held left click's.
         let pressed = real_click_button(self.button);
-        if real_click::opens_menu(pressed, modifiers.control) {
-            return Err(ControlError::invalid(real_click::NO_MENU_CLICK));
-        }
         let click = real_click::Click::new(pressed, self.count).ok_or_else(|| {
             ControlError::invalid(
                 "a click with the user's pointer presses its button one to three times",
             )
         })?;
+        if !click.supported_on_agent_display(modifiers.control) {
+            return Err(ControlError::invalid(real_click::UNSUPPORTED_CLICK));
+        }
         Ok(Arm::Early(
             queued_click(
                 core,

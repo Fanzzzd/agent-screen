@@ -39,6 +39,11 @@ impl InputQueue {
         }
         let now = self.now();
         let id = self.queue.start(now)?;
+        // Allow can replace a mode grant while a right click waits.
+        if !self.grant_suits_plan(id) {
+            self.finish_loan(id, Some(crate::real_click::NO_MENU_CLICK.into()), false);
+            return None;
+        }
         // In a held grant this is its session's next input, and may close
         // the pop-up.
         if let Some(held) = self.held.as_mut() {
@@ -352,10 +357,16 @@ impl InputQueue {
         let ok = self
             .queue
             .active()
-            .is_some_and(|r| self.queue.may_send(r.id, &r.owner));
+            .is_some_and(|r| self.queue.may_send(r.id, &r.owner) && self.grant_suits_plan(r.id));
         self.loan_ok.store(ok, Ordering::Relaxed);
         self.follow_grant();
         was.is_some() || self.queue.grant().is_some()
+    }
+
+    /// Recheck on each grant change, even after the executor took the loan.
+    fn grant_suits_plan(&self, id: RequestId) -> bool {
+        !self.plans.get(&id).is_some_and(Plan::needs_popup_hold)
+            || (self.queue.mode_grant().is_some() && (self.gate.mode)().acts())
     }
 
     /// A new grant, or none, starts with no loans run.

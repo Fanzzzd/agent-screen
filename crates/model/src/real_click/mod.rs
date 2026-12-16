@@ -62,25 +62,17 @@ pub fn forward_step(elapsed: core::time::Duration, activated: bool) -> ForwardSt
 }
 
 /// The `computer` actions that accept `real_input`: a complete drag, a
-/// split press, which only asks, and a complete left click. A right or
-/// middle click is refused with `NO_MENU_CLICK`.
+/// split press, which only asks, and complete clicks. The Input Queue
+/// checks whether a right click can hold its menu (ADR 0028).
 pub fn takes_real_input(action: &str) -> bool {
     matches!(action, "left_click_drag" | "left_mouse_down")
-        || Click::of_action(action).is_some_and(|c| c.button == Button::Left)
+        || Click::of_action(action).is_some_and(|c| c.supported_on_agent_display(false))
 }
 
-/// Why a right, middle or Control click can't use the user's pointer.
-/// The menu or popover it opens belongs to the app the loan brings to the
-/// front, and closes as soon as the user's front app comes back at the
-/// grant's end. The agent would never see it, and might ask the user
-/// again.
-pub const NO_MENU_CLICK: &str = "real_input takes left clicks without Control only: left_click, double_click and triple_click. A menu or popover that a real right, middle or Control click opens closes as soon as the user's front app comes back, so you would never see it. Nothing was sent. For a context menu, use act_on_element's show_menu on the element; for a menu bar item, act_on_element's press, which asks for the user's pointer by itself when an Electron app needs it.";
+/// Manual Allow restores the front without holding a context menu.
+pub const NO_MENU_CLICK: &str = "A real right click on an Agent Display requires Auto or YOLO to open the grant. Ask and manual Allow (including for a Protected App) cannot keep the app in front for your next call, so the menu may close. Nothing was sent. Try act_on_element show_menu on a listed element or request_help.";
 
-/// Whether a click with these held modifiers would open a context menu:
-/// macOS takes a Control-held left click for a right click.
-pub fn opens_menu(button: Button, control: bool) -> bool {
-    button != Button::Left || control
-}
+pub const UNSUPPORTED_CLICK: &str = "real_input supports left clicks and a single right click without Control. Nothing was sent. For a context menu, try act_on_element show_menu on a listed element.";
 
 /// The region a real click compares, just before the loan clicks, with
 /// what it showed when the agent asked: the element at the point, or its
@@ -377,6 +369,13 @@ pub struct Click {
 }
 
 impl Click {
+    /// Control-left is another way to open a menu. Require an explicit
+    /// single right click so the queue can apply the hold rule.
+    pub fn supported_on_agent_display(self, control: bool) -> bool {
+        !control
+            && (self.button == Button::Left || (self.button == Button::Right && self.count == 1))
+    }
+
     /// A click the queue can run: one to three presses of one button.
     pub fn new(button: Button, count: i64) -> Option<Self> {
         let count = u8::try_from(count).ok().filter(|c| (1..=3).contains(c))?;

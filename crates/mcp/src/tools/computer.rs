@@ -57,19 +57,14 @@ impl<'a> Request<'a> {
         control: &'a Control,
     ) -> Result<Self, ControlError> {
         let real_input = p.real_input.unwrap_or(false);
-        if real_input
-            && matches!(
-                p.action,
-                ComputerActionParam::RightClick | ComputerActionParam::MiddleClick
-            )
-        {
+        if real_input && p.action == ComputerActionParam::MiddleClick {
             return Err(ControlError::invalid(
-                agent_screen_model::real_click::NO_MENU_CLICK,
+                agent_screen_model::real_click::UNSUPPORTED_CLICK,
             ));
         }
         if real_input && !agent_screen_model::real_click::takes_real_input(p.action.as_ref()) {
             return Err(ControlError::invalid(
-                "real_input applies to left_click, double_click, triple_click, left_click_drag and left_mouse_down only",
+                "real_input applies to left_click, right_click, double_click, triple_click, left_click_drag and left_mouse_down only",
             ));
         }
         // Parsed before the action runs: a bad argument must fail first.

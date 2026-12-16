@@ -26,6 +26,14 @@ A held grant runs only what the holding session asks next on that display. Anoth
 
 Only a grant the mode opened is held. A grant the user opened with Allow still ends with the click, once its session has nothing more waiting (ADR 0013): the user allowed one click, and a hold would keep their pointer and front app for longer than they agreed to. The reply names the pop-up there too and says it may have closed. In Ask an agent can't yet choose in such a pop-up.
 
+## Context menus (2026-12-16)
+
+A posted right click already uses the same focus handshake as a left click. Neither brings the app to the front or moves the real pointer. An app may ignore the click while inactive, dismiss its menu immediately or place it at the real pointer on another display. A message bubble missing from the accessibility tree has no element for `show_menu`.
+
+After a background attempt fails, an agent can retry a single `right_click` with `real_input: true` on an Agent Display. Both `computer` and `act_on_element` use the click loan in ADR 0013. For an element the click must hit its own window at its center. The queue refuses the retry in Ask, for a target that requires explicit approval, or during a manual Allow. It checks the grant again when the loan starts and while it runs. Only Auto and YOLO can keep the app in front for the next call.
+
+The agent checks the display screenshot and chooses a visible item immediately with `computer` `left_click` and `real_input: true`. The second loan runs under the existing hold and checks the menu shown at that point. No new hold or exception to containment is needed.
+
 ## A click meant for a pop-up that closed is refused
 
 `open_menu` refused an input meant for a menu that closed since the agent's last call (#48, #79, #276). It knew only windows at level 101 and read the window list after the call returned, which for a mode's grant was after the restore.

@@ -408,7 +408,7 @@ fn refused_clicks(fx: &Fixture) -> Result<()> {
         "a right click with realInput is refused at once, says why and what to use, and sends and queues nothing",
         right.as_ref().is_err_and(|e| {
             let e = e.to_string();
-            e.contains("left clicks without Control only") && e.contains("show_menu")
+            e.contains("Auto or YOLO") && e.contains("show_menu")
         }) && seen(&now, "down") == seen(&before, "down")
             && queue["requests"]
                 .as_array()

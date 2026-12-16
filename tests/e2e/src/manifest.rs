@@ -305,7 +305,7 @@ pub const SCRIPTS: &[Script] = &[
     script("handoverclicks", &[Browser, AgentInput, WindowAccess], Full, Agent, 1).hands_off(),
     script("handoverfront", &[WindowAccess, AgentInput], Full, Hook, 2),
     script("givesearch", &[Viewer, Windows], Full, Real, 1).hands_off(),
-    script("handoverpopups", &[WindowAccess, AgentInput, InputQueue, Autonomy], Full, Real, 2).hands_off(),
+    script("handoverpopups", &[WindowAccess, AgentInput, InputQueue, Autonomy, Elements], Full, Real, 2).hands_off(),
     script("helpanswers", &[Takeover, WindowAccess], Full, Hook, 2).hands_off(),
     script("replykeys", &[Takeover], Full, Real, 2).hands_off(),
     script("helpcard", &[Takeover], Full, Hook, 1).hands_off(),

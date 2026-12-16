@@ -316,6 +316,12 @@ pub struct Click {
 }
 
 impl Plan {
+    /// Only Agent Display right clicks need a second loan to choose a
+    /// context menu item. User Display input follows ADR 0032.
+    fn needs_popup_hold(&self) -> bool {
+        matches!(self, Self::Click(c) if c.click.button == crate::real_click::Button::Right)
+    }
+
     /// Whether `f` holds for any process the loan touches: a drag's start
     /// and drop, a menu item's app, a click's window, its pop-up menu and
     /// the process hosting the clicked element (`ax_pid`).

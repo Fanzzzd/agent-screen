@@ -60,7 +60,7 @@ pub(crate) struct ComputerParams {
     pub(crate) duration: Option<f64>,
     /// false returns only the action's text, without the screenshot, for steps you don't need to see, such as a run of key presses. Default true.
     pub(crate) screenshot: Option<bool>,
-    /// For left_click, double_click, triple_click, left_click_drag or left_mouse_down, after a background attempt visibly had no effect: ask the user to allow their real pointer. It runs only once they allow it, or as their Autonomy Mode permits.
+    /// Use the real pointer after background input failed. Applies to left_click, double_click, triple_click, left_click_drag and left_mouse_down. On an Agent Display, right_click requires a grant opened by Auto or YOLO.
     pub(crate) real_input: Option<bool>,
     /// For type and key: send the keys through the user's input method (pinyin, Japanese, Korean) so they compose; text is then the keys to press, such as "nihao " for 你好. Compose and commit in one call, at most 250 keys. It briefly brings the app to the front and uses the user's keyboard: only to test input-method behavior.
     pub(crate) via_input_method: Option<bool>,
@@ -98,6 +98,9 @@ pub(super) fn tools() -> Vec<Value> {
             "A drag that needs the user's pointer, such as one between windows, returns input_pending: nothing was sent; see input_queue.",
             "Click with the normal background route first. If the screenshot shows a click had no effect, retry the same left,",
             "double or triple click with real_input true, which asks the user to allow their real pointer. Never on the first try.",
+            "If a background right_click opens no context menu, retry right_click with real_input true in Auto or YOLO.",
+            "Check the screenshot and immediately left_click the visible menu item with real_input true on the same display.",
+            "Ask and manual Allow cannot keep the context menu open. Try act_on_element show_menu if the element is listed.",
             "Some apps show their own pop-ups, as a profile card or a more menu, only while in front: the text then says a pop-up",
             "closed at once. Open it with real_input true. In Auto and YOLO its app then stays in front until your next input on",
             "the display has run, 20 s at most: choose in the pop-up in your next call. A click aimed at a pop-up that closed",

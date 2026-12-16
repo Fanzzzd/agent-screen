@@ -199,6 +199,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         "WeCom (AppKit):
 - Accessibility exposes a rich tree: get_window_state with max_depth 4 lists the chat rows and the search textfield; max_depth 2 shows the chat textarea at the bottom without truncation.
 - In the background, computer left_click and act_on_element click on chat-list NSTableView rows do not switch chats while WeCom is unfocused.
+- To forward one message, locate its bubble in a screenshot. It may be missing from the tree. Try computer right_click on the bubble. If no menu appears, retry with real_input: true in Auto or YOLO. In the returned screenshot, find the Forward command and immediately use computer left_click with real_input: true on that item. If the menu is missing or closes, do not click the old coordinates. Verify the message and recipient before confirming.
 - Before a real_input click on a chat-list row, dismiss search with Escape and clear the search field with act_on_element set_value \"\". Take a fresh screenshot, verify the row, then use computer left_click with real_input: true if permitted.
 - Search results may stay hidden in the background until WeCom comes forward, then cover the chat list. For background search, focus a previously unfocused search field and set_value to a new query. Verify the dropdown and selected result in a screenshot before pressing Return.
 - Send a message: find the chat textarea with get_window_state (max_depth 2, image false), act_on_element insert_text, read_text to check it, focus, then computer key Return.",

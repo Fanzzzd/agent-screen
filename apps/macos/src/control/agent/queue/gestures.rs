@@ -191,6 +191,15 @@ pub(in crate::control::agent) async fn queued_click(
     // pop-up is at its point, and the loan clicks only then (#348).
     aimed_at(id, p, aim, at, cx).await?;
     let plan = click_plan(id, at, click, modifiers, aim, cx).await?;
+    // A window may have covered the element since its center was read.
+    // Bind the actual hit, including a menu, before the loan takes over.
+    if let Some(own) = super::super::wire::own_windows(p)
+        && !own.contains(&plan.menu.map_or(plan.target, |(menu, _)| menu).window_id)
+    {
+        return Err(ControlError::failed(
+            "the element's window is no longer at its center. Nothing was sent. Call get_window_state again",
+        ));
+    }
     let area = plan.area;
     let target = plan.target;
     let (x, y) = real_click::display_point(at, area);
@@ -261,7 +270,7 @@ pub(in crate::control::agent) async fn queued_click(
         // The pop-up the click opened, in screenshot pixels, and whether
         // its app stays in front for the next action (ADR 0028).
         if let Some((popup, held)) = popup {
-            describe_popup(core, id, popup, held, &mut out, cx);
+            describe_popup(core, id, popup, held, click.button, &mut out, cx);
         }
         return reply(out);
     }
@@ -408,6 +417,7 @@ fn describe_popup(
     id: DisplayId,
     popup: agent_screen_model::popup_hold::Transient,
     held: bool,
+    button: real_click::Button,
     out: &mut Value,
     cx: &mut AsyncApp,
 ) {
@@ -432,6 +442,13 @@ fn describe_popup(
         "The click opened a pop-up: window {}, at ({x}, {y}), {w}×{h}.",
         popup.window
     );
+    if held && button == real_click::Button::Right {
+        out["note"] = json!(format!(
+            "{named} The app stays in front for up to {} s. Check the menu in the display screenshot and choose the visible item now with computer left_click and real_input: true.",
+            agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000
+        ));
+        return;
+    }
     out["note"] = json!(if held {
         format!(
             "{named} Agent Screen keeps its app in front, with the user's front app waiting behind it, until your next click, scroll, drag or element action on this display has run, the pop-up closes, the user touches the mouse or keyboard, or {} s pass. Choose in the pop-up now with a normal click. If the click focused a field, as a search box, type into it first with key and type: they keep the app in front and restart the {} s, so its results can show. Return, Escape and Tab end the hold unless a pop-up is still open after them. Use real_input again only for a click that opens a further pop-up.",

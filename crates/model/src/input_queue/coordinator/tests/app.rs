@@ -158,6 +158,80 @@ fn held_popup() -> (InputQueue, Owner, RequestId) {
     (input, owner, click)
 }
 
+fn right_click() -> Plan {
+    click_plan(7, None, 8, "right_click", "Chat")
+}
+
+#[test]
+fn a_real_right_click_needs_a_grant_that_can_hold_the_menu() {
+    for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+        set_mode(mode);
+        for protected in [false, true] {
+            protect(if protected { &[8] } else { &[] });
+            let (mut input, owner) = one();
+            let result = input.submit(
+                owner.clone(),
+                "open".into(),
+                "Menu".into(),
+                Some(right_click()),
+            );
+            if protected || mode == Mode::Ask {
+                assert_eq!(result, Err(crate::real_click::NO_MENU_CLICK.into()));
+                assert_eq!(input.queue.requests().count(), 0);
+                continue;
+            }
+            let open = result.unwrap();
+            assert!(input.open_by_mode(mode));
+            assert_eq!(start_id(&mut input), Some(open));
+            assert!(input.popup_opened(open, 7, CARD));
+            input.finish_loan(open, None, true);
+            input.loan_done(&owner, open);
+            assert_eq!(input.queue.mode_grant(), Some(mode));
+            let pick = click_plan(7, Some(7), 7, "left_click", "Chat");
+            let choose = submit(&mut input, &owner, "pick", "Item", Some(pick));
+            assert_eq!(start_id(&mut input), Some(choose));
+            input.finish_loan(choose, None, true);
+            assert!(input.ending().is_some_and(|end| end.restore));
+        }
+    }
+}
+
+#[test]
+fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
+    set_mode(Mode::Auto);
+    let (mut input, owner) = one();
+    let open = submit(&mut input, &owner, "open", "Menu", Some(right_click()));
+    approve(&mut input);
+    let next = input.submit(
+        owner.clone(),
+        "other".into(),
+        "Menu".into(),
+        Some(right_click()),
+    );
+    assert_eq!(next, Err(crate::real_click::NO_MENU_CLICK.into()));
+    assert!(input.start_loan().is_none());
+    assert!(input.queue.active().is_none());
+    assert_eq!(
+        req_status(&input, &owner, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+}
+
+#[test]
+fn converting_a_running_right_click_to_allow_stops_further_events() {
+    set_mode(Mode::Yolo);
+    protect(&[1]);
+    let (mut input, a, b) = two();
+    let id = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    assert!(input.open_by_mode(Mode::Yolo));
+    assert_eq!(start_id(&mut input), Some(id));
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    submit(&mut input, &b, "drag", "Drag", Some(drag(1.0)));
+    approve(&mut input);
+    assert!(!input.loan_ok.load(Ordering::Relaxed));
+    assert!(!input.popup_opened(id, 7, CARD));
+}
+
 #[test]
 fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
     let (mut input, owner, click) = opened_popup();

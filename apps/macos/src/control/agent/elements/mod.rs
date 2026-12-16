@@ -231,13 +231,9 @@ pub(super) async fn element_action(
         element: &element,
         real_input,
     };
-    let (menu_item, opens_menu, menu_note) = if action == "press" {
-        match menu.press(cx).await? {
-            ControlFlow::Break(arm) => return Ok(arm),
-            ControlFlow::Continue(m) => (m.item, m.opens_menu, m.note),
-        }
-    } else {
-        (false, action == "show_menu", None)
+    let (menu_item, opens_menu, menu_note) = match menu.route(&action, &binding, cx).await? {
+        ControlFlow::Break(arm) => return Ok(arm),
+        ControlFlow::Continue(m) => (m.item, m.opens_menu, m.note),
     };
     // A menu bar command acts on the app's key window, the user's
     // while they work in another window of it (#110).
@@ -435,6 +431,25 @@ struct MenuPress {
 }
 
 impl MenuAsk<'_> {
+    async fn route(
+        &self,
+        action: &str,
+        binding: &super::user_display::DisplayBinding,
+        cx: &mut AsyncApp,
+    ) -> Result<ControlFlow<Arm, MenuPress>, ControlError> {
+        match action {
+            "press" => self.press(cx).await,
+            "right_click" if self.real_input == Some(true) => {
+                self.right_click(binding, cx).await.map(ControlFlow::Break)
+            }
+            _ => Ok(ControlFlow::Continue(MenuPress {
+                item: false,
+                opens_menu: action == "show_menu",
+                note: None,
+            })),
+        }
+    }
+
     async fn press(&self, cx: &mut AsyncApp) -> Result<ControlFlow<Arm, MenuPress>, ControlError> {
         let Self {
             core,
@@ -531,6 +546,51 @@ impl MenuAsk<'_> {
 }
 
 impl MenuAsk<'_> {
+    async fn right_click(
+        &self,
+        binding: &super::user_display::DisplayBinding,
+        cx: &mut AsyncApp,
+    ) -> Result<Arm, ControlError> {
+        use super::input::popups::popup_still_open;
+        use agent_screen_mcp::protocol::ControlMethod;
+        use agent_screen_model::real_click::{Button, Click};
+
+        let params = element_click(
+            self.core,
+            self.id,
+            self.target,
+            "right_click",
+            self.element,
+            self.p,
+            cx,
+        )
+        .await
+        .map_err(|why| ControlError::failed(why.unwrap_or_else(|| "no click target".into())))?;
+        let p = Args::new(&params);
+        let (id, point) = super::input::target(self.core, &p, cx).await?;
+        super::input::outside_menu_bar(id, point)?;
+        super::input::guard_agent_point(self.core, id, point, cx).await?;
+        let aim = popup_still_open(self.core, id, ControlMethod::Click, &p, cx).await?;
+        Ok(Arm::Early(
+            super::queue::gestures::queued_click(
+                self.core,
+                self.connection,
+                id,
+                Some((binding.kind, binding.lifetime)),
+                point,
+                Click {
+                    button: Button::Right,
+                    count: 1,
+                },
+                crate::keychord::Modifiers::default(),
+                aim,
+                &p,
+                cx,
+            )
+            .await,
+        ))
+    }
+
     /// Only the user's front app refused the action, before anything was
     /// sent: it waits in the Input Queue as a click at the element's center
     /// (#219). Element numbers go stale, so the click holds a point.
