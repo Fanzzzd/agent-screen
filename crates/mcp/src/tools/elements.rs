@@ -119,9 +119,14 @@ pub(super) async fn act_on_element(
     let window = p.window_id.0;
     let result = p.result.unwrap_or(ElementResultParam::State);
     let scope = tree_scope(p.root, p.max_depth);
-    if p.real_input.is_some() && p.action != ElementActionParam::Press {
+    if p.real_input.is_some()
+        && !matches!(
+            p.action,
+            ElementActionParam::Press | ElementActionParam::RightClick
+        )
+    {
         return Err(ControlError::invalid(
-            "real_input applies to press on a menu item of an Electron app's menu bar",
+            "real_input applies to right_click or press on a menu item of an Electron app's menu bar",
         ));
     }
     let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
@@ -167,6 +172,36 @@ pub(super) async fn act_on_element(
         }
         (output, _) => output,
     };
+    // Read the tree first. Capture the display last so the menu snapshot
+    // used for the next click matches the image the agent saw (ADR 0028).
+    if p.action == ElementActionParam::RightClick
+        && p.real_input == Some(true)
+        && result != ElementResultParam::None
+    {
+        let mut output =
+            noted(read_after_action(control, display, window, scope, result, false).await)?;
+        let shot = control
+            .call(
+                ControlMethod::Screenshot,
+                &crate::protocol::FollowUpRequest {
+                    display_id: display,
+                    settle: true,
+                    news: true,
+                },
+            )
+            .await;
+        if let Output::Content(content) = &mut output {
+            if let Some(image) = shot.ok().as_ref().and_then(reply_image) {
+                content.push(text(format!("Screenshot of display {display}.")));
+                content.push(image);
+            } else {
+                content.push(text(
+                    "The right click ran. Take a display screenshot before choosing a menu item.",
+                ));
+            }
+        }
+        return Ok(output);
+    }
     // The window state shows the action's result once the display
     // stops changing. Skip the window picture when result is "none".
     if let Err(error) = control

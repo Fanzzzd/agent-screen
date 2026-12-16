@@ -290,9 +290,9 @@ pub(in crate::control) fn real_input_param(
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => return Err(ControlError::invalid("realInput must be true or false")),
     };
-    if real_input.is_some() && action != "press" {
+    if real_input.is_some() && !matches!(action, "press" | "right_click") {
         return Err(ControlError::invalid(
-            "real_input applies to press on a menu item of an Electron app's menu bar",
+            "real_input applies to right_click or press on a menu item of an Electron app's menu bar",
         ));
     }
     Ok(real_input)

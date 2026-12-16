@@ -185,7 +185,7 @@ pub fn input_may_go(seen: &[u32], listed: &[Menu]) -> bool {
 }
 
 /// The pop-up a click is aimed at: the window the agent's last screenshot
-/// showed at the click's point, when that is a pop-up its app drew itself.
+/// showed at the click's point, for native menus and app-drawn pop-ups.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aim {
     pub window: u32,
@@ -202,8 +202,8 @@ fn front_at(listed: &[Listed], at: (f64, f64)) -> Option<(&Listed, &[Listed])> {
     Some((&listed[index], &listed[index + 1..]))
 }
 
-/// What a click at `at`, global points, is aimed at, when that is a pop-up
-/// its app drew itself: the front-most visible window at the point in what
+/// What a click at `at`, global points, is aimed at, when that is a menu
+/// or pop-up: the front-most visible window at the point in what
 /// the agent's last screenshot showed (`shown`, the windows a press can
 /// reach, front to back). None for any other window there, and for a
 /// pop-up behind one: a sheet or a document that covers a pop-up is what
@@ -211,7 +211,7 @@ fn front_at(listed: &[Listed], at: (f64, f64)) -> Option<(&Listed, &[Listed])> {
 pub fn aimed_popup(shown: &[Listed], at: (f64, f64)) -> Option<Aim> {
     let (front, under) = front_at(shown, at)?;
     let popup = Menu::of(front, under)?;
-    (popup.kind == Kind::Transient).then_some(Aim {
+    Some(Aim {
         window: popup.window,
         alpha: popup.alpha,
     })
@@ -374,6 +374,23 @@ mod tests {
                 ..listed[0]
             }]
         ));
+    }
+
+    #[test]
+    fn a_context_menu_that_closed_after_the_screenshot_blocks_the_next_press() {
+        let menu = window(5, 7, MENU_LAYER, Rect::new(2380.0, 180.0, 180.0, 90.0));
+        let shown = [menu, main()];
+        let at = (2400.0, 200.0);
+        assert!(!click_may_go(&shown, at, &[main()]));
+        assert!(!click_may_go(
+            &shown,
+            at,
+            &[Listed { window: 6, ..menu }, main()]
+        ));
+        let aim = aimed_popup(&shown, at).unwrap();
+        assert!(aim_holds(&aim, at, &shown));
+        assert!(press_reaches(aim.window, Some((5, 5))));
+        assert!(!press_reaches(aim.window, Some((1, 1))));
     }
 
     #[test]

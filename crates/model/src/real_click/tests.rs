@@ -35,7 +35,7 @@ fn an_app_that_stays_behind_after_axfrontmost_is_activated_once_then_given_up() 
 }
 
 #[test]
-fn left_clicks_take_real_input_and_others_do_not() {
+fn left_and_right_clicks_take_real_input() {
     for action in [
         "left_click",
         "right_click",
@@ -48,8 +48,7 @@ fn left_clicks_take_real_input_and_others_do_not() {
     for action in ["left_click", "double_click", "triple_click"] {
         assert!(takes_real_input(action), "{action}");
     }
-    // The menu they open would close when the user's app comes back.
-    assert!(!takes_real_input("right_click"));
+    assert!(takes_real_input("right_click"));
     assert!(!takes_real_input("middle_click"));
     assert!(takes_real_input("left_click_drag"));
     assert!(takes_real_input("left_mouse_down"));
@@ -416,11 +415,17 @@ fn times_dates_and_counts_never_name_a_row() {
 }
 
 #[test]
-fn control_and_other_buttons_open_menus() {
-    assert!(!opens_menu(Button::Left, false));
-    assert!(opens_menu(Button::Left, true));
-    assert!(opens_menu(Button::Right, false));
-    assert!(opens_menu(Button::Middle, false));
+fn only_explicit_single_right_clicks_can_request_a_context_menu() {
+    for count in 1..=3 {
+        for button in [Button::Left, Button::Middle, Button::Right] {
+            let click = Click::new(button, count).unwrap();
+            assert!(!click.supported_on_agent_display(true));
+            assert_eq!(
+                click.supported_on_agent_display(false),
+                button == Button::Left || (button == Button::Right && count == 1)
+            );
+        }
+    }
 }
 
 #[test]

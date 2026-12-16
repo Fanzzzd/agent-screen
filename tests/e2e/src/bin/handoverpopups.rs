@@ -29,9 +29,7 @@
 //!   so is a drag that starts there.
 //! - A2: with the card open again, a background click on "more" opens the
 //!   menu at the real pointer, off the display. The reply says so.
-//! - A3, printed only: whether a click in the main window after the card
-//!   closed makes the hidden card the app's main window (the hand-back gap
-//!   of the issue's analysis, not fixed here).
+//! - A right click reaches the inactive app but opens no context menu.
 //!
 //! Part B, your real pointer, in Auto with the hands at rest
 //! (`debugActivity`) and keyholder as your front app:
@@ -43,6 +41,7 @@
 //!   held the same way.
 //! - B2: a background click on the menu's second item chooses it. The hold
 //!   ends with that input: your pointer and front app come back.
+//! - A real right click holds a context menu for a real left click.
 //! - B3: the card opens again with `real_input`; once it closes (SIGUSR1)
 //!   the hold ends by itself.
 //! - B4: a `real_input` click on the search box opens its results pop-up,
@@ -70,6 +69,9 @@ use agent_screen_tests::{
     run, set_autonomy_file, sleep_ms, start_test_app, stop_test_app, tool_app_as,
 };
 use anyhow::{Context, Result, ensure};
+
+#[path = "handoverpopups/context_menu.rs"]
+mod context_menu;
 
 fn main() -> ExitCode {
     e2e_only_main(|| {
@@ -316,6 +318,7 @@ fn background(
         format!("{title:?} / {}", reply.first_text()),
     );
 
+    context_menu::background(client, id, popups, avatar)?;
     // A2. A card in the agent's screenshot closes behind its back.
     let avatar = cursor.point(client, id, "avatar", (40.0, 40.0))?;
     let opened = click(client, id, avatar, false)?;
@@ -678,6 +681,7 @@ fn real_steps(
         ),
     );
 
+    context_menu::choose(stage, client, id, popups, avatar, back)?;
     // B3. The card opens again, and the hold ends once it closes.
     stage.call("debugActivity", json!({ "idleMs": 9000 }))?;
     sleep_ms(1200);

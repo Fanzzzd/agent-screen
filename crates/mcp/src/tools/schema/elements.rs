@@ -60,7 +60,7 @@ pub(crate) struct ActOnElementParams {
     pub(crate) action: ElementActionParam,
     /// Text for set_value and insert_text.
     pub(crate) value: Option<String>,
-    /// Only for press on an Electron app's menu bar item. true: a real click once the user allows it. false: the item's keyboard shortcut, which some apps ignore while a text field has focus. Default: a real click only while a text field has focus.
+    /// For right_click on an Agent Display, true retries a failed background click with the real pointer in Auto or YOLO. For press on an Electron menu bar item, true requests a real click, false uses its shortcut. By default press requests a real click only while a text field has focus.
     pub(crate) real_input: Option<bool>,
     /// What to return after the action. Default state.
     pub(crate) result: Option<ElementResultParam>,
@@ -115,6 +115,8 @@ pub(super) fn tools() -> Vec<Value> {
                 "Act on an element from get_window_state, then return the window's new state. press, show_menu, focus,",
                 "set_value, increment, decrement and scroll_into_view use accessibility actions, which reach the app without",
                 "focusing it; click, double_click and right_click post a click at the element's center, in the background.",
+                "If right_click opens no menu, retry with real_input true in Auto or YOLO. The image then shows the whole",
+                "display. Choose the visible item immediately with computer left_click and real_input true.",
                 "press falls back to that click when the element has no press action; increment and decrement never do.",
                 "Pressing a menubaritem lists that menu's items instead of opening it.",
                 "set_value replaces a field's text. On a popupbutton or a web page's select it takes the exact full title of",

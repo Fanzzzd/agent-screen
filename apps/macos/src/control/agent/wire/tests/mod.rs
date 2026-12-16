@@ -435,7 +435,7 @@ fn access_and_disposition_requests_decode_through_production_parsers() {
 }
 
 #[test]
-fn element_and_watch_requests_decode_through_production_parsers() {
+fn element_requests_decode_through_production_parsers() {
     let state = wire(&WindowStateRequest {
         display_id: 7,
         window_id: 42,
@@ -475,11 +475,19 @@ fn element_and_watch_requests_decode_through_production_parsers() {
         Some(true)
     );
     assert_eq!(
+        real_input_param(&Args(&elem), "right_click").unwrap(),
+        Some(true)
+    );
+    assert!(real_input_param(&Args(&elem), "click").is_err());
+    assert_eq!(
         purpose_arg(&Args(&elem)).unwrap().as_deref(),
         Some("submit dialog")
     );
     assert_eq!(expect_seconds_arg(&Args(&elem)).unwrap(), Some(10));
+}
 
+#[test]
+fn watch_requests_decode_through_production_parsers() {
     let wait = wire(&WaitForChangeRequest {
         display_id: 7,
         window_id: 42,

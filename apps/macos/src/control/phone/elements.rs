@@ -123,6 +123,11 @@ pub(super) async fn element_action(
         action,
         value: input_value,
     } = wire::element_action_body(p)?;
+    if action == "right_click" && wire::real_input_param(p, &action)? == Some(true) {
+        return Err(ControlError::invalid(
+            "real_input doesn't apply to a phone: input already goes straight to it",
+        ));
+    }
     let number = usize::try_from(element)
         .ok()
         .filter(|v| *v >= 1)

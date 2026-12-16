@@ -38,7 +38,19 @@ impl InputQueue {
             return None;
         }
         let now = self.now();
-        let id = self.queue.start(now)?;
+        // Allow can replace a mode grant while a right click waits.
+        let can_hold = self.grant_can_hold_popup();
+        let Some(id) = self.queue.start_if(now, |id| {
+            if !can_hold && self.plans.get(&id).is_some_and(Plan::needs_popup_hold) {
+                self.failures
+                    .insert(id, crate::real_click::NO_MENU_CLICK.into());
+                return false;
+            }
+            true
+        }) else {
+            self.tick();
+            return None;
+        };
         // In a held grant this is its session's next input, and may close
         // the pop-up.
         if let Some(held) = self.held.as_mut() {
@@ -213,6 +225,25 @@ impl InputQueue {
         changed
     }
 
+    /// Ask rules out a hold for every waiting click, even before a grant
+    /// opens. In Auto or YOLO a manual Allow rules it out only for the
+    /// requests it admits. Neither case can wait for dispatch: a later
+    /// mode grant must not revive the click.
+    fn stop_clicks_without_popup_hold(&mut self) -> bool {
+        let ask = !(self.gate.mode)().acts();
+        if !ask && (self.queue.grant().is_none() || self.queue.mode_grant().is_some()) {
+            return false;
+        }
+        self.queue.refuse_waiting(self.now(), |id, admitted| {
+            if (ask || admitted) && self.plans.get(&id).is_some_and(Plan::needs_popup_hold) {
+                self.failures
+                    .insert(id, crate::real_click::NO_MENU_CLICK.into());
+                return true;
+            }
+            false
+        })
+    }
+
     pub fn decline(&mut self, approval: u64) {
         let approved = &self.approved;
         self.queue
@@ -285,6 +316,7 @@ impl InputQueue {
     /// open the once-a-second shell tick updates elapsed time too.
     pub fn tick(&mut self) -> bool {
         let was = self.queue.grant().map(|grant| grant.id);
+        let stopped = self.stop_clicks_without_popup_hold();
         let admitted: Vec<_> = self
             .queue
             .waiting()
@@ -349,13 +381,19 @@ impl InputQueue {
             stamp(&mut walls.started, r.times.started);
             stamp(&mut walls.ended, r.times.ended);
         }
-        let ok = self
-            .queue
-            .active()
-            .is_some_and(|r| self.queue.may_send(r.id, &r.owner));
+        let ok = self.queue.active().is_some_and(|r| {
+            self.queue.may_send(r.id, &r.owner)
+                && (!self.plans.get(&r.id).is_some_and(Plan::needs_popup_hold)
+                    || self.grant_can_hold_popup())
+        });
         self.loan_ok.store(ok, Ordering::Relaxed);
         self.follow_grant();
-        was.is_some() || self.queue.grant().is_some()
+        stopped || was.is_some() || self.queue.grant().is_some()
+    }
+
+    /// Recheck on each grant change, even after the executor took the loan.
+    fn grant_can_hold_popup(&self) -> bool {
+        self.queue.mode_grant().is_some() && (self.gate.mode)().acts()
     }
 
     /// A new grant, or none, starts with no loans run.

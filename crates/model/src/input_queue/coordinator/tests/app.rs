@@ -158,6 +158,199 @@ fn held_popup() -> (InputQueue, Owner, RequestId) {
     (input, owner, click)
 }
 
+fn right_click() -> Plan {
+    click_plan(7, None, 8, "right_click", "Chat")
+}
+
+#[test]
+fn a_real_right_click_needs_a_grant_that_can_hold_the_menu() {
+    for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+        set_mode(mode);
+        for protected in [false, true] {
+            protect(if protected { &[8] } else { &[] });
+            let (mut input, owner) = one();
+            let result = input.submit(
+                owner.clone(),
+                "open".into(),
+                "Menu".into(),
+                Some(right_click()),
+            );
+            if protected || mode == Mode::Ask {
+                assert_eq!(result, Err(crate::real_click::NO_MENU_CLICK.into()));
+                assert_eq!(input.queue.requests().count(), 0);
+                continue;
+            }
+            let open = result.unwrap();
+            assert!(input.open_by_mode(mode));
+            assert_eq!(start_id(&mut input), Some(open));
+            assert!(input.popup_opened(open, 7, CARD));
+            input.finish_loan(open, None, true);
+            input.loan_done(&owner, open);
+            assert_eq!(input.queue.mode_grant(), Some(mode));
+            let pick = click_plan(7, Some(7), 7, "left_click", "Chat");
+            let choose = submit(&mut input, &owner, "pick", "Item", Some(pick));
+            assert_eq!(start_id(&mut input), Some(choose));
+            input.finish_loan(choose, None, true);
+            assert!(input.ending().is_some_and(|end| end.restore));
+        }
+    }
+}
+
+#[test]
+fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
+    set_mode(Mode::Auto);
+    let (mut input, owner) = one();
+    let open = submit(&mut input, &owner, "open", "Menu", Some(right_click()));
+    approve(&mut input);
+    let next = input.submit(
+        owner.clone(),
+        "other".into(),
+        "Menu".into(),
+        Some(right_click()),
+    );
+    assert_eq!(next, Err(crate::real_click::NO_MENU_CLICK.into()));
+    assert!(input.start_loan().is_none());
+    assert!(input.queue.active().is_none());
+    assert_eq!(
+        req_status(&input, &owner, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+    input.loan_done(&owner, open);
+    let end = input.ending().expect("no other request needs the grant");
+    assert!(!end.restore, "a refused right click never took the pointer");
+    assert!(!end.loaned);
+}
+
+#[test]
+fn revoked_allow_cannot_revive_a_waiting_right_click_in_a_later_mode_grant() {
+    for mode in [Mode::Auto, Mode::Yolo] {
+        set_mode(mode);
+        let (mut input, a, b) = two();
+        let first = submit(&mut input, &a, "first", "Drag", Some(drag(1.0)));
+        let open = submit(&mut input, &b, "open", "Menu", Some(right_click()));
+        approve(&mut input);
+        assert_eq!(start_id(&mut input), Some(first));
+        input.revoke();
+        input.finish_loan(first, None, false);
+        settle(&mut input);
+        let fresh = submit(&mut input, &a, "fresh", "Drag", Some(drag(2.0)));
+        assert!(input.open_by_mode(mode));
+        assert_eq!(start_id(&mut input), Some(fresh));
+        assert_eq!(
+            req_status(&input, &b, open)["failure"],
+            crate::real_click::NO_MENU_CLICK
+        );
+        assert!(input.queue.request(open).unwrap().times.started.is_none());
+    }
+}
+
+#[test]
+fn converting_a_mode_grant_stops_a_right_click_behind_the_running_loan() {
+    set_mode(Mode::Auto);
+    protect(&[99]);
+    let (mut input, a, b) = two();
+    let c = reg(&mut input, 3, 3);
+    let first = submit(&mut input, &a, "first", "Drag", Some(drag(1.0)));
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(first));
+    let open = submit(&mut input, &b, "open", "Menu", Some(right_click()));
+    let protected = click_plan(99, None, 99, "left_click", "Protected");
+    submit(&mut input, &c, "protected", "Click", Some(protected));
+    approve(&mut input);
+    assert_eq!(
+        req_status(&input, &b, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    input.revoke();
+    input.finish_loan(first, None, false);
+    settle(&mut input);
+    assert!(!input.open_by_mode(Mode::Auto));
+}
+
+#[test]
+fn switching_to_ask_before_a_grant_stops_only_the_waiting_right_click() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    input.waiting_on = Some(crate::autonomy::ModeWait::Hands(
+        crate::autonomy::Busy::Active,
+    ));
+    let open = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    let ordinary = submit(&mut input, &b, "drag", "Drag", Some(drag(1.0)));
+    assert_eq!(req_status(&input, &a, open)["waitingOn"], "userActive");
+    assert!(input.queue.grant().is_none());
+
+    set_mode(Mode::Ask);
+    assert!(!input.asks(open));
+    assert!(input.tick());
+    assert_eq!(state(&input, &a, open), "stopped");
+    assert_eq!(
+        req_status(&input, &a, open)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+    assert!(input.queue.request(open).unwrap().times.started.is_none());
+    assert_eq!(input.approval_count(), 1);
+    assert!(input.asks(ordinary));
+    approve(&mut input);
+    run_loan(&mut input, ordinary);
+}
+
+#[test]
+fn hands_line_offers_allow_only_for_work_that_can_run_without_a_popup_hold() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    let open = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    gate::advance_ms(30_000);
+    assert!(!input.hands_line(a.display));
+    assert!(input.mode_waits(open));
+
+    let move_item = submit(&mut input, &b, "move", "Drag", Some(drag(1.0)));
+    gate::advance_ms(29_999);
+    assert!(!input.hands_line(b.display));
+    gate::advance_ms(1);
+    assert!(!input.hands_line(a.display));
+    assert!(input.hands_line(b.display));
+    assert!(input.approve_hands(b.display, input.queue.approval()));
+    run_loan(&mut input, move_item);
+    input.loan_done(&b, move_item);
+    settle(&mut input);
+
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(open));
+}
+
+#[test]
+fn hands_approval_stops_only_right_clicks_on_its_display_even_before_dispatch() {
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    let here = submit(&mut input, &a, "here", "Menu", Some(right_click()));
+    let there = submit(&mut input, &b, "there", "Menu", Some(right_click()));
+    assert!(input.approve_hands(a.display, input.queue.approval()));
+    input.revoke();
+    settle(&mut input);
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(there));
+    assert_eq!(
+        req_status(&input, &a, here)["failure"],
+        crate::real_click::NO_MENU_CLICK
+    );
+}
+
+#[test]
+fn converting_a_running_right_click_to_allow_stops_further_events() {
+    set_mode(Mode::Yolo);
+    protect(&[1]);
+    let (mut input, a, b) = two();
+    let id = submit(&mut input, &a, "open", "Menu", Some(right_click()));
+    assert!(input.open_by_mode(Mode::Yolo));
+    assert_eq!(start_id(&mut input), Some(id));
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    submit(&mut input, &b, "drag", "Drag", Some(drag(1.0)));
+    approve(&mut input);
+    assert!(!input.loan_ok.load(Ordering::Relaxed));
+    assert!(!input.popup_opened(id, 7, CARD));
+}
+
 #[test]
 fn a_pop_up_a_real_click_opened_holds_the_modes_grant_past_the_clicks_reply() {
     let (mut input, owner, click) = opened_popup();

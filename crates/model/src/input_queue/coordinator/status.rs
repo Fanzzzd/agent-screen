@@ -1,4 +1,4 @@
-use super::{EXECUTOR_AVAILABLE, InputQueue};
+use super::{EXECUTOR_AVAILABLE, InputQueue, Plan};
 use crate::input_queue::{Owner, RequestId, Status};
 use crate::model::{DisplayId, Displays};
 use crate::popup_hold;
@@ -27,6 +27,7 @@ impl InputQueue {
         let mode_grant = self.queue.mode_grant().is_some();
         (self.queue.grant().is_none() || mode_grant)
             && !self.approved.contains(&id)
+            && !self.plans.get(&id).is_some_and(Plan::needs_popup_hold)
             && self.queue.request(id).is_some_and(|r| {
                 r.status == Status::Queued
                     && !self.queue.grant_covers(r)
@@ -48,13 +49,15 @@ impl InputQueue {
 
     /// In Auto, whether real input on display `display` has waited
     /// `HANDS_LINE_MS` for the user's hands: its tile says so, with "Let
-    /// the agent continue", which is the user's Allow.
+    /// the agent continue", which is the user's Allow. A click that needs
+    /// a pop-up hold must keep waiting for Auto, so it cannot offer Allow.
     pub fn hands_line(&self, display: DisplayId) -> bool {
         self.hands_preview.contains(&display)
             || ((self.gate.mode)() == crate::autonomy::Mode::Auto
                 && self.queue.waiting().any(|r| {
                     r.owner.display == display
                         && self.mode_waits(r.id)
+                        && !self.plans.get(&r.id).is_some_and(Plan::needs_popup_hold)
                         && r.times.elapsed_ms(self.now()) >= crate::user_activity::HANDS_LINE_MS
                 }))
     }

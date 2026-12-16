@@ -2,6 +2,7 @@ use super::RealClickHit;
 use super::routing::{Hit, hits, hits_fresh, topmost_hit_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::open_menu::{AIM_GONE, Listed, Menu, press_reaches};
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 
 /// The app window at a global point, as a press there would hit it, and
@@ -67,8 +68,61 @@ pub(crate) fn real_click_hit_pid(
     at: (f64, f64),
     window: WindowTarget,
     menu: Option<WindowTarget>,
+    aim: Option<u32>,
+    right_release: Option<(&[Listed], Rect)>,
 ) -> Result<i32, &'static str> {
-    let hit = topmost_hit_in(&hits_fresh(), at).ok_or("no window was found at the click point")?;
+    checked_click_hit(&hits_fresh(), at, window, menu, aim, right_release)
+}
+
+/// Classify the covering window against the same live list that will
+/// verify the original hit. The hit list already excludes zero alpha.
+fn is_popup(top: Hit, behind: &[Hit]) -> bool {
+    let listed = |hit: &Hit| Listed {
+        window: hit.host.window_id,
+        pid: hit.host.pid,
+        layer: hit.layer,
+        alpha: 1.0,
+        bounds: hit.bounds,
+    };
+    let under: Vec<_> = behind.iter().map(listed).collect();
+    Menu::of(&listed(&top), &under).is_some()
+}
+
+pub(super) fn checked_click_hit(
+    hits: &[Hit],
+    at: (f64, f64),
+    window: WindowTarget,
+    menu: Option<WindowTarget>,
+    aim: Option<u32>,
+    right_release: Option<(&[Listed], Rect)>,
+) -> Result<i32, &'static str> {
+    let (mut hit, behind) = hits
+        .iter()
+        .position(|h| h.bounds.contains(at))
+        .map_or((None, &hits[..0]), |i| {
+            (Some(hits[i].at(at)), &hits[i + 1..])
+        });
+    // Only a new, local menu of the clicked app can cover the right
+    // button's release. Check the original hit immediately beneath it in
+    // the same fresh window list, including its hosted view and aim.
+    if let (Some(top), Some((before, area))) = (hit, right_release)
+        && top.target == top.host
+        && top.host.pid == window.pid
+        && top.bounds.kept_inside(&area) == top.bounds
+        && before
+            .iter()
+            .any(|w| w.window == window.window_id && w.pid == window.pid)
+        && !before.iter().any(|w| w.window == top.host.window_id)
+        && is_popup(top, behind)
+    {
+        hit = topmost_hit_in(behind, at);
+    }
+    if let Some(aim) = aim
+        && !press_reaches(aim, hit.map(|h| (h.target.window_id, h.host.window_id)))
+    {
+        return Err(AIM_GONE);
+    }
+    let hit = hit.ok_or("no window was found at the click point")?;
     agent_screen_model::real_click::check_host(menu.unwrap_or(window), hit.host)?;
     let level_ok = if menu.is_some() {
         hit.layer

@@ -71,6 +71,8 @@ func frontmost() -> Bool {
 
 final class Pressed: NSView {
   var onPress: (NSPoint) -> Void = { _ in }
+  var onContext: (() -> Void)?
+  var onRelease: (() -> Void)?
   var onKey: (NSEvent) -> Void = { _ in }
   var paint: (NSRect) -> Void = { _ in }
   override var isFlipped: Bool { true }
@@ -79,6 +81,21 @@ final class Pressed: NSView {
   override func draw(_ dirty: NSRect) { paint(bounds) }
   override func mouseDown(with event: NSEvent) {
     onPress(convert(event.locationInWindow, from: nil))
+  }
+  override func mouseUp(with event: NSEvent) { onRelease?() }
+  override func rightMouseDown(with event: NSEvent) {
+    note("right down front=\(frontmost() ? 1 : 0)")
+    if frontmost() && avatarRect.contains(convert(event.locationInWindow, from: nil)) {
+      note("open context on down")
+      onContext?()
+    }
+  }
+  override func rightMouseUp(with event: NSEvent) {
+    note("right up front=\(frontmost() ? 1 : 0)")
+    if frontmost() && !avatarRect.contains(convert(event.locationInWindow, from: nil)) {
+      note("open context on up")
+      onContext?()
+    }
   }
   override func keyDown(with event: NSEvent) { onKey(event) }
 }
@@ -120,6 +137,7 @@ final class App: NSObject, NSApplicationDelegate {
       label("search " + self.query, at: NSPoint(x: searchRect.minX + 8, y: searchRect.minY + 6))
     }
     content.onKey = { [weak self] event in self?.typed(event) }
+    content.onContext = { [weak self] in self?.openMenu(context: true) }
     content.onPress = { [weak self] at in
       guard let self else { return }
       if searchRect.contains(at) {
@@ -302,10 +320,15 @@ final class App: NSObject, NSApplicationDelegate {
     update()
   }
 
-  func openMenu() {
+  func openMenu(context: Bool = false) {
     closeMenu(why: "reopen")
     var frame: NSRect
-    if anchor == "cursor" {
+    if context {
+      // Cover the press point, including when the menu opens before up.
+      let at = NSEvent.mouseLocation
+      frame = NSRect(x: at.x - 10, y: at.y - menuSize.height + 10,
+                     width: menuSize.width, height: menuSize.height)
+    } else if anchor == "cursor" {
       let at = NSEvent.mouseLocation
       frame = NSRect(x: at.x, y: at.y - menuSize.height, width: menuSize.width, height: menuSize.height)
     } else {
@@ -315,7 +338,7 @@ final class App: NSObject, NSApplicationDelegate {
         width: menuSize.width, height: menuSize.height))
     }
     let panel = Popup(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-    panel.level = NSWindow.Level(rawValue: menuLevel)
+    panel.level = context ? .popUpMenu : NSWindow.Level(rawValue: menuLevel)
     panel.hasShadow = true
     panel.hidesOnDeactivate = false
     panel.isReleasedWhenClosed = false
@@ -331,12 +354,13 @@ final class App: NSObject, NSApplicationDelegate {
       let item = min(3, Int(at.y / itemHeight) + 1)
       note("press item \(item) x=\(Int(at.x)) y=\(Int(at.y))")
       self.got = "item\(item)"
-      self.closeMenu(why: "item")
+      if !context { self.closeMenu(why: "item") }
     }
+    if context { items.onRelease = { [weak self] in self?.closeMenu(why: "item") } }
     panel.contentView = items
     if closePolicy == "resign-key" { panel.makeKeyAndOrderFront(nil) } else { panel.orderFront(nil) }
     menu = panel
-    note("open menu window=\(panel.windowNumber) level=\(menuLevel) anchor=\(anchor) front=\(frontmost() ? 1 : 0)")
+    note("open menu window=\(panel.windowNumber) level=\(panel.level.rawValue) anchor=\(anchor) front=\(frontmost() ? 1 : 0)")
     update()
     checkFront()
   }

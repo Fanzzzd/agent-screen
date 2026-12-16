@@ -95,6 +95,15 @@ impl InputQueue {
         let protected = plan
             .as_ref()
             .is_some_and(|p| p.involves_pid(self.gate.protected));
+        // Allow never holds the app in front. Don't ask the user to
+        // approve a right click that cannot leave its menu open.
+        if plan.as_ref().is_some_and(Plan::needs_popup_hold)
+            && (protected
+                || !(self.gate.mode)().acts()
+                || (self.queue.grant().is_some() && self.queue.mode_grant().is_none()))
+        {
+            return Err(crate::real_click::NO_MENU_CLICK.into());
+        }
         let each = protected || matches!(&plan, Some(Plan::Direct(d)) if d.needs_allow);
         let upgraded_to_each = each
             && self

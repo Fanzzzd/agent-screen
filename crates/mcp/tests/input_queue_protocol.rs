@@ -192,9 +192,9 @@ async fn queue_status_and_drag_failure_never_imply_execution() {
             // nothing: no background click, no screenshot.
             assert_err_text(&mcp.call("computer", &json!({"display_id":7,"action":"double_click","coordinate":[10,20],"real_input":true})), "No click was sent");
             assert_eq!(mcp.call("computer", &json!({"display_id":7,"action":"scroll","coordinate":[10,20],"real_input":true}))["result"]["isError"], true);
-            // A real right click's menu would close when the user's app comes
-            // back: refused before anything reaches the app.
-            assert_err_text(&mcp.call("computer", &json!({"display_id":7,"action":"right_click","coordinate":[10,20],"real_input":true})), "show_menu");
+            // Only the app knows whether the grant can hold a context menu.
+            assert_err_text(&mcp.call("computer", &json!({"display_id":7,"action":"right_click","coordinate":[10,20],"real_input":true})), "No click was sent");
+            assert_err_text(&mcp.call("computer", &json!({"display_id":7,"action":"middle_click","coordinate":[10,20],"real_input":true})), "show_menu");
         },
     )
     .await;
@@ -208,6 +208,7 @@ async fn queue_status_and_drag_failure_never_imply_execution() {
             "drag",
             "drag",
             "screenshot",
+            "click",
             "click"
         ]
     );
@@ -218,11 +219,44 @@ async fn queue_status_and_drag_failure_never_imply_execution() {
     assert_eq!(calls[7]["params"]["realInput"], true);
     assert_eq!(calls[7]["params"]["button"], "left");
     assert_eq!(calls[7]["params"]["count"], 2);
+    assert_eq!(calls[8]["params"]["button"], "right");
+    assert_eq!(calls[8]["params"]["count"], 1);
+    assert_eq!(calls[8]["params"]["realInput"], true);
+}
+
+#[tokio::test]
+async fn a_real_element_right_click_shows_the_display_including_the_context_menu() {
+    let calls = run_session(
+        "contextmenu",
+        |method, _| match method {
+            "elementAction" => Ok(json!({"route":"real_input", "note":"Menu held"})),
+            "screenshot" => Ok(json!({"data":"menu", "mimeType":"image/png"})),
+            "windowState" => Ok(json!({"tree":"[9] button"})),
+            _ => Err(("failed", "unexpected mock control call")),
+        },
+        |mcp| {
+            let result = mcp.call(
+                "act_on_element",
+                &json!({"display_id":7,"window_id":8,"element":9,"action":"right_click","real_input":true}),
+            );
+            let blocks = result["result"]["content"].as_array().unwrap();
+            assert_eq!(blocks[0]["text"], "Menu held");
+            assert!(blocks[1]["text"].as_str().unwrap().contains("[9] button"));
+            assert_eq!(blocks.last().unwrap()["data"], "menu");
+        },
+    )
+    .await;
+    assert_eq!(
+        methods(&calls),
+        ["elementAction", "windowState", "screenshot"]
+    );
+    assert_eq!(calls[1]["params"]["image"], false);
+    assert_eq!(calls[2]["params"]["settle"], true);
 }
 
 /// A menu press that waits for a real click and comes back `input_pending`
-/// reports it and stops: no window state, no second press. `real_input` on
-/// any other action is refused before it reaches the app.
+/// reports it and stops: no window state, no second press. The same applies
+/// to a real right click at an element's center.
 #[tokio::test]
 async fn a_pending_menu_press_is_reported_without_a_fallback() {
     let calls = run_session(
@@ -247,12 +281,15 @@ async fn a_pending_menu_press_is_reported_without_a_fallback() {
                 mcp.call("act_on_element", &json!({"display_id":7,"window_id":8,"element":9,"action":action,"real_input":real}))
             };
             assert_err_text(&call(mcp, "press", json!(true)), "No click was sent");
+            assert_err_text(&call(mcp, "right_click", json!(true)), "No click was sent");
             assert_eq!(call(mcp, "focus", json!(true))["result"]["isError"], true);
             assert_eq!(call(mcp, "press", json!("yes"))["result"]["isError"], true);
         },
     )
     .await;
-    assert_eq!(methods(&calls), ["elementAction"]);
+    assert_eq!(methods(&calls), ["elementAction", "elementAction"]);
     assert_eq!(calls[0]["params"]["action"], "press");
     assert_eq!(calls[0]["params"]["realInput"], true);
+    assert_eq!(calls[1]["params"]["action"], "right_click");
+    assert_eq!(calls[1]["params"]["realInput"], true);
 }

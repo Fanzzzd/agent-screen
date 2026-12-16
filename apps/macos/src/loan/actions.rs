@@ -3,7 +3,7 @@ use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::input_queue::{Click, Drag, MenuItem};
-use agent_screen_model::open_menu::AIM_GONE;
+use agent_screen_model::open_menu::{AIM_GONE, Listed};
 use agent_screen_model::{real_click, real_drag};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -39,7 +39,12 @@ fn hosted_veto(click: &Click, user_allowed: bool, live_pid: i32) -> Option<&'sta
     None
 }
 
-fn click_veto(click: &Click, user_allowed: bool, at: (f64, f64)) -> Option<&'static str> {
+fn click_veto(
+    click: &Click,
+    user_allowed: bool,
+    before_right_down: Option<&[Listed]>,
+) -> Option<&'static str> {
+    let at = click.at;
     if !click.area.contains(at) {
         return Some("the display geometry changed");
     }
@@ -51,14 +56,17 @@ fn click_veto(click: &Click, user_allowed: bool, at: (f64, f64)) -> Option<&'sta
     {
         return Some("the menu closed or moved");
     }
-    if !input::aimed_press_reaches(click.aim, at) {
-        return Some(AIM_GONE);
-    }
     if cg::own_ui_at(at) {
         return Some(OWN_UI);
     }
     let menu_target = click.menu.map(|(m, _)| m);
-    match input::real_click_hit_pid(at, click.target, menu_target) {
+    match input::real_click_hit_pid(
+        at,
+        click.target,
+        menu_target,
+        click.aim,
+        before_right_down.map(|list| (list, click.area)),
+    ) {
         Err(why) => Some(why),
         Ok(live_pid) => hosted_veto(click, user_allowed, live_pid),
     }
@@ -157,9 +165,11 @@ pub(super) fn execute_click(
         click.at,
         click.click,
         objc2_core_graphics::CGEventFlags(click.flags),
-        |at| {
+        |before_right_down| {
             // As for a drag: a moved or covered window must not get the click.
-            check_containment(display, area, ok, || click_veto(click, user_allowed, at))
+            check_containment(display, area, ok, || {
+                click_veto(click, user_allowed, before_right_down)
+            })
         },
         || element_kept("as its window came forward"),
         |current_at| {
