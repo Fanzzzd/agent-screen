@@ -85,7 +85,10 @@ impl Stream {
 
     /// The stream should run, yet no capture runs or is starting.
     pub(super) fn idle(&self) -> bool {
-        self.running.0 > 0 && self.capture.is_none() && !self.starting
+        !self.latest.user_stopped()
+            && self.running.0 > 0
+            && self.capture.is_none()
+            && !self.starting
     }
 
     /// Update subscriber desires and return the platform capture transition
@@ -99,6 +102,9 @@ impl Stream {
         has_frame: bool,
         now: Instant,
     ) -> WantPlan {
+        if self.latest.user_stopped() {
+            return WantPlan::NoOp;
+        }
         let newly_wanted = fps > 0 && !self.wants.contains_key(who);
         if fps > 0 {
             self.wants.insert(who, (fps, pixels));

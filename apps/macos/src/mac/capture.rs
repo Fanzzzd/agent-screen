@@ -11,6 +11,7 @@ use core_foundation::base::TCFType;
 use core_video::pixel_buffer::CVPixelBuffer;
 use parking_lot::Mutex;
 use screencapturekit::cm::{CMSampleBufferSCExt, SCFrameStatus};
+use screencapturekit::error::{SCError, SCStreamErrorCode};
 use screencapturekit::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// latest.
 #[derive(Default)]
 pub(crate) struct Latest {
+    /// Shared across capture replacements until the display is dropped.
+    user_stopped: AtomicBool,
     frame: Mutex<Option<Frame>>,
     current: Mutex<Option<(Frame, u64)>>,
     pub notify: tokio::sync::Notify,
@@ -46,6 +49,23 @@ pub(crate) struct Latest {
 }
 
 impl Latest {
+    pub(crate) fn note_stop(&self, error: &SCError) {
+        if matches!(
+            error,
+            SCError::SCStreamError {
+                code: SCStreamErrorCode::UserStopped,
+                ..
+            }
+        ) {
+            self.user_stopped.store(true, Ordering::Release);
+            self.clear();
+        }
+    }
+
+    pub(crate) fn user_stopped(&self) -> bool {
+        self.user_stopped.load(Ordering::Acquire)
+    }
+
     /// The changes counted so far, once counting compares frames: None
     /// while it is off, or before its first frame, which is what any
     /// change is compared with.
@@ -101,6 +121,11 @@ impl Latest {
         let seq = self.delivered.fetch_add(1, Ordering::AcqRel) + 1;
         *self.current.lock() = Some((Frame(buffer.clone()), seq));
         *self.frame.lock() = Some(Frame(buffer));
+        // A stop can race a frame already inside the output callback.
+        if self.user_stopped() {
+            self.clear();
+            return;
+        }
         self.notify.notify_waiters();
     }
 }
@@ -297,13 +322,16 @@ impl Capture {
         let delegate = {
             let stopped = stopped.clone();
             let on_broken = on_broken.clone();
-            screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_stop(move |error| {
-                let error = error.unwrap_or_default();
-                tracing::warn!("display {display_id}: macOS stopped its stream: {error}");
-                crate::lifecycle::note("stream-stopped", display_id, &error);
-                stopped.store(true, Ordering::Relaxed);
-                on_broken(serial);
-            })
+            let latest = latest.clone();
+            screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_error(
+                move |error| {
+                    latest.note_stop(&error);
+                    tracing::warn!("display {display_id}: macOS stopped its stream: {error}");
+                    crate::lifecycle::note("stream-stopped", display_id, &error.to_string());
+                    stopped.store(true, Ordering::Relaxed);
+                    on_broken(serial);
+                },
+            )
         };
         let mut stream =
             SCStream::new_with_delegate(&filter, &configuration(pixels, fps), delegate)?;
@@ -316,7 +344,8 @@ impl Capture {
             move |sample: CMSampleBuffer, kind: SCStreamOutputType| {
                 // Idle frames repeat the last image: the display did not
                 // change, so there is nothing to draw.
-                if kind != SCStreamOutputType::Screen
+                if latest.user_stopped()
+                    || kind != SCStreamOutputType::Screen
                     || sample.frame_status() != Some(SCFrameStatus::Complete)
                 {
                     return;

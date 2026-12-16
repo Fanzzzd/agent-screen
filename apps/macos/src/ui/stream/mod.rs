@@ -201,6 +201,9 @@ impl Streams {
         let Some(stream) = self.active.get_mut(&id) else {
             return;
         };
+        if stream.latest.user_stopped() {
+            return;
+        }
         stream.starting = true;
         let (fps, pixels) = stream.running;
         let latest = stream.latest.clone();
@@ -210,6 +213,7 @@ impl Streams {
             pending: stream.wake_pending.clone(),
             min_interval_ns: stream.ui_min_interval_ns.clone(),
         };
+        let display = latest.clone();
         let broken = self.broken.clone();
         let bg = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
@@ -218,7 +222,10 @@ impl Streams {
                 .spawn(async move { capture::start(id, pixels, fps, latest, wake, broken, bg) })
                 .await;
             this.update(cx, |streams, cx| {
-                let stream = streams.active.get_mut(&id);
+                let stream = streams
+                    .active
+                    .get_mut(&id)
+                    .filter(|s| Arc::ptr_eq(&s.latest, &display));
                 match (stream, result) {
                     (Some(stream), Ok(capture)) => {
                         stream.starting = false;
@@ -226,7 +233,7 @@ impl Streams {
                         stream.retry_at = None;
                         let capture = Arc::new(capture);
                         let running = stream.running;
-                        if running.0 == 0 {
+                        if running.0 == 0 || stream.latest.user_stopped() {
                             cx.background_spawn(async move { drop(capture) }).detach();
                             return;
                         }
@@ -328,6 +335,18 @@ impl Streams {
         let Some(stream) = self.active.get_mut(&id) else {
             return;
         };
+        // A user stop applies to this display even during resize or startup.
+        if stream.latest.user_stopped() {
+            if let Some(capture) = stream.capture.take() {
+                cx.background_spawn(async move { drop(capture) }).detach();
+            }
+            stream.wants.clear();
+            stream.running = (0, (0, 0));
+            self.frames.remove(&id);
+            cx.emit(NewFrame(id));
+            cx.notify();
+            return;
+        }
         if stream.capture.as_ref().map(|c| c.serial()) != Some(serial) {
             return;
         }
@@ -376,6 +395,7 @@ impl Streams {
                 serde_json::json!({
                     "displayId": id,
                     "running": s.capture.is_some(),
+                    "userStopped": s.latest.user_stopped(),
                     "starting": s.starting,
                     "misrouted": s.capture.as_ref().is_some_and(|c| c.misrouted()),
                     "broken": s.capture.as_ref().is_some_and(|c| c.broken()),
