@@ -235,7 +235,7 @@ pub(crate) async fn handle(
     .await;
     // The menus the agent's next input may be meant for.
     if !user_disp && let Some(id) = shown {
-        update_menus(id, parsed, seen, held.is_some(), &mut reply, cx).await;
+        update_menus(&core, id, parsed, seen, held.is_some(), &mut reply, cx).await;
     }
     // The session's next input on the display is over: once it ran, the
     // grant its real click's pop-up held open ends, and the user's front

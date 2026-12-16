@@ -205,6 +205,30 @@ pub struct Aim {
     pub alpha: f64,
 }
 
+/// A pop-up named in a click reply, in the screenshot pixels the agent received.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReportedPopup {
+    pub window: u32,
+    pub frame: Rect,
+}
+
+impl ReportedPopup {
+    /// The reply can name a panel that closed before the screenshot.
+    /// Keep its identity even if another window now occupies its frame.
+    pub fn real_click_aim(self, pixel: (f64, f64), shown: Option<Aim>) -> Option<Aim> {
+        if !self.frame.contains(pixel) {
+            return shown;
+        }
+        Some(Aim {
+            window: self.window,
+            // Without a screenshot of this panel only visibility is known.
+            alpha: shown
+                .filter(|a| a.window == self.window)
+                .map_or(0.0, |a| a.alpha),
+        })
+    }
+}
+
 /// The front-most visible window at `at` among `listed`, front to back, and
 /// the windows behind it.
 fn front_at(listed: &[Listed], at: (f64, f64)) -> Option<(&Listed, &[Listed])> {
@@ -426,6 +450,40 @@ mod tests {
         assert!(aim_holds(&aim, at, &shown));
         assert!(press_reaches(aim.window, Some((5, 5))));
         assert!(!press_reaches(aim.window, Some((1, 1))));
+    }
+
+    #[test]
+    fn reported_popup_can_close_before_the_follow_up_screenshot() {
+        let popup = ReportedPopup {
+            window: 2,
+            frame: Rect::new(300.0, 150.0, 240.0, 180.0),
+        };
+        let at = (2400.0, 200.0);
+        let shown = aimed_popup(&[main()], at);
+        let aim = popup
+            .real_click_aim((400.0, 200.0), shown)
+            .expect("reported panel");
+        assert!(!aim_holds(&aim, at, &[main()]));
+        assert!(!aim_holds(&aim, at, &[card(3), main()]));
+        let hidden = Listed {
+            alpha: 0.0,
+            ..card(2)
+        };
+        assert!(!aim_holds(&aim, at, &[hidden, main()]));
+        assert!(aim_holds(&aim, at, &[card(2), main()]));
+        assert_eq!(popup.real_click_aim((540.0, 200.0), shown), None);
+    }
+
+    #[test]
+    fn reported_popup_preserves_the_screenshot_fade_check() {
+        let popup = ReportedPopup {
+            window: 2,
+            frame: card(2).bounds,
+        };
+        let at = (2400.0, 200.0);
+        let shown = aimed_popup(&[card(2), main()], at);
+        assert_eq!(popup.real_click_aim(at, shown), shown);
+        assert_eq!(popup.real_click_aim((100.0, 100.0), shown), shown);
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub struct Display<H> {
     /// another still types, so each call returns only its own.
     pub(super) keyboard_borrows: u32,
     pub pointer: Option<AgentPointer>,
+    /// The last input's pop-up, even if it closed before the screenshot.
+    pub reported_popup: Option<crate::open_menu::ReportedPopup>,
     pub(crate) handover_serial: u64,
     /// Monotonic per-window record version on this display, bumped whenever a
     /// record is claimed, moved, handed over, transferred, or forgotten (#413).
