@@ -69,7 +69,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 - **App Notes.** Agents keep short notes on how to operate each app, by bundle id: which controls work in the background, shortcuts and workarounds. The next session gets the note with its first look at the app's window, so it skips the blind clicks. Built-in notes cover WeChat and WeCom. You can read, delete or reset every note in Settings > App Notes, and notes never hold messages, personal data or credentials ([ADR 0037](docs/adr/0037-app-memory.md)).
 
-- **Autonomy modes.** Settings has three modes: **Ask** is the default, **Auto** waits until a window has been idle for 2 min and your input for 5 s and stops if you move or type, and **YOLO** acts right away with a red glow on the screen edge where `⌃⌥⌘.` stops it back to Ask ([ADR 0025](docs/adr/0025-autonomy-modes.md)).
+- **Autonomy modes.** Settings has three modes: **Ask** is the default, **Auto** waits until a window has been idle for 2 min and your input for 5 s and stops if you move or type, and **YOLO** acts right away with a red glow on the screen edge where `⌃⌥⌘.` stops it back to Ask ([ADR 0025](docs/adr/0025-autonomy-modes.md)). If macOS refuses to detach your mouse from the cursor, Agent Screen skips the YOLO action and tells the agent why.
 
 - **Opt-in switches and keychain seal.** Settings has separate opt-in switches for physical screens and Protected Apps ([ADR 0032](docs/adr/0032-user-displays-and-unrestricted-mode.md)). In signed releases, the SQLite database where autonomy settings are stored is sealed with a key from your login keychain, so a shell script cannot raise them ([ADR 0036](docs/adr/0036-seal-autonomy-settings.md)).
 

@@ -86,18 +86,12 @@ fn recover_mouse(turn: &Mutex<PointerTurn>, mut connect: impl FnMut() -> bool, w
     }
 }
 
-pub(crate) fn detach_mouse() -> Option<Detached> {
-    let mut turn = TURN.lock();
-    if !turn.detach() {
-        return None;
-    }
-    // SAFETY: detach only inside an armed grant, paired with Detached::drop.
-    if unsafe { CGAssociateMouseAndMouseCursorPosition(false) } != 0 {
-        turn.attached();
-        tracing::warn!("autonomy: the mouse couldn't be detached for the loan");
-        return None;
-    }
-    Some(Detached)
+pub(crate) fn detach_mouse() -> Result<Detached, &'static str> {
+    TURN.lock().try_detach(|connected| {
+        // SAFETY: detach only inside an armed grant, paired with Detached::drop.
+        unsafe { CGAssociateMouseAndMouseCursorPosition(connected) == 0 }
+    })?;
+    Ok(Detached)
 }
 
 pub(crate) fn try_cursor_guard_turn<R>(at: (f64, f64), f: impl FnOnce() -> R) -> Option<R> {
@@ -116,7 +110,7 @@ fn physical_only_recovery_retries_without_a_cursor_guard_or_another_grant() {
     let turn = Mutex::new(PointerTurn::default());
     let (grant, _) = turn.lock().save((5., 6.)).unwrap();
     turn.lock().arm(grant);
-    assert!(turn.lock().detach());
+    turn.lock().try_detach(|_| true).unwrap();
     turn.lock().reconnecting();
     turn.lock().end(grant);
     let mut attempts = 0;

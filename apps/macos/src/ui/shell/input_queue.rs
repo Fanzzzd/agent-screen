@@ -472,17 +472,20 @@ impl Shell {
                         Ok(turns) => turns,
                         Err(outcome) => return (outcome, None),
                     };
-                    let _detached = detach.then(real_input::detach_mouse).flatten();
-                    let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
-                    let outcome = crate::loan::execute(display, plan, &ok, user_allowed);
-                    drop(turns);
-                    let popup = before
-                        .filter(|_| matches!(outcome, Outcome::Done))
-                        .and_then(|(pid, before)| {
-                            crate::mac::popups::opened_by_click(display, pid, &before, &ok)
-                                .map(|popup| (pid, popup, before))
-                        });
-                    (outcome, popup)
+                    let run = || {
+                        let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
+                        let outcome = crate::loan::execute(display, plan, &ok, user_allowed);
+                        drop(turns);
+                        let popup = before
+                            .filter(|_| matches!(outcome, Outcome::Done))
+                            .and_then(|(pid, before)| {
+                                crate::mac::popups::opened_by_click(display, pid, &before, &ok)
+                                    .map(|popup| (pid, popup, before))
+                            });
+                        (outcome, popup)
+                    };
+                    agent_screen_model::pointer_turn::with_loan_mouse(detach, real_input::detach_mouse, run)
+                        .unwrap_or_else(|why| (Outcome::Refused(why), None))
                 })
                 .await;
             this.update(cx, |shell, cx| {
