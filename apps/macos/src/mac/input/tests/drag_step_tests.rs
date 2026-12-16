@@ -1,4 +1,5 @@
 use super::super::Button;
+use super::super::PrepareError;
 use super::super::mouse::PointerSource;
 use super::super::worker::{PostedDown, Press, Worker};
 use crate::mac::app_turn;
@@ -34,6 +35,58 @@ fn timeout(pid: i32) -> app_turn::Busy {
         },
         secs: 15,
     }
+}
+
+#[test]
+fn a_queued_move_cannot_take_the_refusal_from_a_release_reply() {
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(83);
+        let refusal = timeout(i32::MAX - 12);
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut release = std::pin::pin!(forwarder.run_with_busy(move |w| {
+            w.posted = dragging(refusal.pid(), true).posted;
+            wait.recv().unwrap();
+            app_turn::note(refusal);
+            w.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty())
+        }));
+        assert!(futures::poll!(&mut release).is_pending());
+        let mut movement = std::pin::pin!(forwarder.prepare_agent_move(async { Ok::<_, ()>(()) }));
+        assert!(futures::poll!(&mut movement).is_pending());
+        resume.send(()).unwrap();
+        // Read the release only after the next job has finished.
+        assert_eq!(movement.await, Ok(()));
+        assert_eq!(release.await, Some((false, Some(refusal))));
+    });
+}
+
+#[test]
+fn handback_during_release_cancels_the_waiting_input_but_finishes_the_up() {
+    use agent_screen_model::takeover_end::Takeover;
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(82);
+        let (resume, wait) = std::sync::mpsc::channel();
+        forwarder.send(move |w| {
+            w.posted = dragging(i32::MAX - 13, true).posted;
+            wait.recv().unwrap();
+        });
+        let mut click = std::pin::pin!(forwarder.prepare_click::<()>(true));
+        let mut drag =
+            std::pin::pin!(forwarder.prepare_agent_points(&[PREVIOUS], async |_| Ok::<_, ()>(())));
+        let mut movement = std::pin::pin!(forwarder.prepare_agent_move(async { Ok::<_, ()>(()) }));
+        assert!(futures::poll!(&mut click).is_pending());
+        assert!(futures::poll!(&mut drag).is_pending());
+        assert!(futures::poll!(&mut movement).is_pending());
+        forwarder.takeover(Takeover { on: true, epoch: 1 });
+        forwarder.takeover(Takeover {
+            on: false,
+            epoch: 2,
+        });
+        resume.send(()).unwrap();
+        assert_eq!(click.await, Err(PrepareError::Takeover));
+        assert_eq!(drag.await, Err(PrepareError::Takeover));
+        assert_eq!(movement.await, Err(PrepareError::Takeover));
+        assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
+    });
 }
 
 #[test]
@@ -86,7 +139,12 @@ fn a_timed_out_drag_must_release_before_title_bar_or_devtools_routing() {
 
         // Neither route calls mouse_down or mouse_up on the worker.
         // The preflight alone must stop the next move becoming a drag.
-        assert!(forwarder.prepare_agent_press().await);
+        assert_eq!(
+            forwarder
+                .prepare_agent_points(&[PREVIOUS], async |_| Ok::<_, ()>(()))
+                .await,
+            Ok(())
+        );
         assert_eq!(
             forwarder.run(|worker| worker.posted.is_none()).await,
             Some(true)
@@ -114,7 +172,7 @@ fn complete_drag_routes_start_only_after_the_old_press_is_released() {
             let ready = forwarder
                 .prepare_agent_points(&[PREVIOUS, (50., 60.)], async |_| Ok::<_, ()>(()))
                 .await;
-            assert_eq!(ready, Ok(true), "{route}");
+            assert_eq!(ready, Ok(()), "{route}");
             assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
         }
     });
@@ -144,7 +202,10 @@ fn real_input_and_shared_app_clicks_end_a_timed_out_drag_before_routing() {
 
             // A queued real click and a shared app's accessibility press
             // both finish without a posted click on the worker.
-            assert_eq!(forwarder.prepare_click(real_input).await, Some(expected));
+            assert_eq!(
+                forwarder.prepare_click::<()>(real_input).await,
+                Ok(expected)
+            );
             assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
             assert!(forwarder.move_to((-1e9, -1e9)).await.is_ok());
             // Hover hit-tests the point. A drag would reuse the old target.
@@ -185,7 +246,7 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
             forwarder
                 .prepare_agent_move(async { Ok::<_, ()>(()) })
                 .await,
-            Ok(true)
+            Ok(())
         );
         assert!(forwarder.move_to((-1e9, -1e9)).await.is_ok());
         assert_eq!(
@@ -215,7 +276,7 @@ fn viewer_hover_without_takeover_leaves_the_agents_release_for_retry() {
         let retry = forwarder
             .button(PREVIOUS, false, crate::keychord::Modifiers::default(), None)
             .await;
-        assert!(matches!(retry, Ok(Some(target)) if target.pid == refusal.pid()));
+        assert!(matches!(retry, Ok((Some(target), None)) if target.pid == refusal.pid()));
         assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
     });
 }
@@ -270,7 +331,7 @@ fn agent_move_checks_the_target_after_recovery_but_keeps_a_live_drag() {
             forwarder
                 .prepare_agent_move(async { Ok::<_, ()>(()) })
                 .await,
-            Ok(true)
+            Ok(())
         );
         let released = forwarder
             .run(move |w| {
@@ -294,7 +355,7 @@ fn agent_move_checks_the_target_after_recovery_but_keeps_a_live_drag() {
                 Ok(())
             })
             .await;
-        assert_eq!(result, Err("prompt"));
+        assert_eq!(result, Err(PrepareError::Guard("prompt")));
         assert_eq!(forwarder.run(|w| w.cache.is_none()).await, Some(true));
     });
 }
@@ -324,7 +385,7 @@ fn a_changed_press_or_drag_endpoint_is_refused_after_release() {
                     Ok(())
                 })
                 .await;
-            assert_eq!(result, Err(changed));
+            assert_eq!(result, Err(PrepareError::Guard(changed)));
         }
     });
 }

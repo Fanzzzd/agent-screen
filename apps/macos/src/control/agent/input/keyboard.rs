@@ -443,7 +443,7 @@ async fn keys_refused(
 
 /// The `app_busy` refusal for input another display's App Turn kept out
 /// (ADR 0030), naming that display's session.
-fn busy_error(c: &Core, busy: crate::mac::app_turn::Busy) -> ControlError {
+pub(super) fn busy_error(c: &Core, busy: crate::mac::app_turn::Busy) -> ControlError {
     use crate::mac::app_turn::Busy;
     use agent_screen_model::app_turn::{busy_text, key_window_text};
     let label = |display: DisplayId| {

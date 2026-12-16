@@ -504,15 +504,13 @@ pub(super) async fn move_pointer(
     }
     let generation = live_generation(core, id, cx);
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
-    if !forwarder
+    forwarder
         .prepare_agent_move(async {
             check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
             guard_agent_point(core, id, point, cx).await
         })
-        .await?
-    {
-        return Err(mouse::release_error(core, &forwarder, cx).await);
-    }
+        .await
+        .map_err(|error| mouse::prepare_error(core, error, cx))?;
     ensure_still_acting(core, id, generation, "before the pointer move", cx)?;
     check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
     show_pointer(core, id, point, false, cx);

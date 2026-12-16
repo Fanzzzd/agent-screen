@@ -61,9 +61,10 @@ pub(in crate::control::agent) async fn click_action(
     // Display's needs the forwarder and its threads.
     call.forwarder = Some(core.update(cx, |c, _| c.forwarder(id)));
     let forwarder = call.forwarder()?;
-    let Some(route) = forwarder.prepare_click(real_input).await else {
-        return Err(super::mouse::release_error(core, forwarder, cx).await);
-    };
+    let route = forwarder
+        .prepare_click(real_input)
+        .await
+        .map_err(|error| super::mouse::prepare_error(core, error, cx))?;
     // Waiting for the previous release can outlast this display or a Takeover.
     call.still_acting(cx)?;
     check_pointer_bounds(bounds, cg::display_bounds(id), point)?;

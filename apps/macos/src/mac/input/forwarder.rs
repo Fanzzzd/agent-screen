@@ -224,16 +224,23 @@ impl Forwarder {
         &self,
         job: impl FnOnce(&mut Worker) -> T + Send + 'static,
     ) -> Option<T> {
+        let (out, busy) = self.run_with_busy(job).await?;
+        *self.busy.lock() = busy;
+        Some(out)
+    }
+
+    /// Deliver the refusal on the job's own channel. Another queued job
+    /// may finish before the caller gets to read this reply.
+    pub(super) async fn run_with_busy<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Worker) -> T + Send + 'static,
+    ) -> Option<(T, Option<crate::mac::app_turn::Busy>)> {
         let (tx, rx) = oneshot::channel();
-        let busy = self.busy.clone();
         self.send(move |worker| {
-            *busy.lock() = None;
             let out = job(worker);
-            if let Some(refused) = crate::mac::app_turn::job_done() {
-                *busy.lock() = Some(refused);
-            }
+            let busy = crate::mac::app_turn::job_done();
             // The caller may have stopped waiting; the result is then unwanted.
-            tx.send(out).ok();
+            tx.send((out, busy)).ok();
         });
         rx.await.ok()
     }

@@ -8,7 +8,7 @@ use super::super::user_display::{
 };
 use super::super::{Args, reply};
 use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
-use super::keyboard::{app_busy, forwarder_stopped};
+use super::keyboard::{app_busy, busy_error, forwarder_stopped};
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
 use super::{
     Arm, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, global_in,
@@ -19,7 +19,7 @@ use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
 use crate::core::Core;
 use crate::mac::devtools::Route;
-use crate::mac::input::{Button, Sent};
+use crate::mac::input::{Button, PrepareError, Sent};
 use crate::mac::{ax, cg, devtools, windows};
 use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
@@ -84,15 +84,13 @@ async fn prepare_press(
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
-    if !forwarder
+    forwarder
         .prepare_agent_points(points, async |at| {
             check_pointer_bounds(bounds, cg::display_bounds(id), at)?;
             guard_agent_point(core, id, at, cx).await
         })
-        .await?
-    {
-        return Err(release_error(core, &forwarder, cx).await);
-    }
+        .await
+        .map_err(|error| prepare_error(core, error, cx))?;
     let now = cg::display_bounds(id);
     for &at in points {
         check_pointer_bounds(bounds, now, at)?;
@@ -100,14 +98,21 @@ async fn prepare_press(
     Ok(())
 }
 
-pub(super) async fn release_error(
+pub(super) fn prepare_error(
     core: &Entity<Core>,
-    forwarder: &crate::mac::input::Forwarder,
-    cx: &mut AsyncApp,
+    error: PrepareError<ControlError>,
+    cx: &AsyncApp,
 ) -> ControlError {
-    app_busy(core, forwarder, cx).await.unwrap_or_else(|| {
-        ControlError::failed("could not release the previous press; no new input was sent")
-    })
+    match error {
+        PrepareError::Guard(error) => error,
+        PrepareError::Busy(busy) => core.read_with(cx, |c, _| busy_error(c, busy)),
+        PrepareError::Takeover => ControlError::takeover(
+            "the user took over while input was waiting. Inspect the display before trying again",
+        ),
+        PrepareError::ReleaseFailed => {
+            ControlError::failed("could not release the previous press; no new input was sent")
+        }
+    }
 }
 
 struct DragCall<'a> {
@@ -408,7 +413,7 @@ pub(in crate::control::agent) async fn mouse_button_action(
         }
     }
     let forwarder = show_pointer(core, id, point, down, cx);
-    let Ok(hit) = forwarder
+    let Ok((hit, busy)) = forwarder
         .button(point, down, modifiers, aim.map(|aim| aim.window))
         .await
     else {
@@ -416,9 +421,9 @@ pub(in crate::control::agent) async fn mouse_button_action(
         return Err(popup_closed(id, p));
     };
     if hit.is_none()
-        && let Some(busy) = app_busy(core, &forwarder, cx).await
+        && let Some(busy) = busy
     {
-        return Err(busy);
+        return Err(core.read_with(cx, |c, _| busy_error(c, busy)));
     }
     Ok(Arm::Finish(match hit {
         Some(window) => Ok(json!({ "windowId": window.window_id })),
