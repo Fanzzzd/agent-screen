@@ -10,6 +10,7 @@
 use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
+use crate::stranding::usable_frame;
 use alloc::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -202,7 +203,9 @@ pub fn after_leaving(
     claimed: &[Rect],
     filed: bool,
 ) -> AfterLeaving {
-    let off = frame.is_some_and(|frame| !claimed.iter().any(|b| b.contains(frame.mid())));
+    let off = frame
+        .and_then(usable_frame)
+        .is_some_and(|frame| !claimed.iter().any(|b| b.contains(frame.mid())));
     if moved && (off || filed) {
         AfterLeaving::Release
     } else {
@@ -564,11 +567,26 @@ mod tests {
             after_leaving(true, Some(straddling), &claimed, false),
             AfterLeaving::Keep
         );
-        // Its frame can't be read: nothing says it is off.
-        assert_eq!(
-            after_leaving(true, None, &claimed, false),
-            AfterLeaving::Keep
-        );
+    }
+
+    #[test]
+    fn missing_or_invalid_window_bounds_keep_the_claim_after_a_move() {
+        let claimed = claimed_on_3().claimed_bounds(&ONLINE);
+        for frame in [
+            None,
+            // The window list returns an empty rect when bounds fail to parse.
+            Some(Rect::new(0.0, 0.0, 0.0, 0.0)),
+            Some(Rect::new(100.0, 100.0, 0.0, 600.0)),
+            Some(Rect::new(100.0, 100.0, 800.0, 0.0)),
+            Some(Rect::new(100.0, 100.0, -1.0, 600.0)),
+            Some(Rect::new(f64::NAN, 100.0, 800.0, 600.0)),
+        ] {
+            assert_eq!(
+                after_leaving(true, frame, &claimed, false),
+                AfterLeaving::Keep,
+                "{frame:?}"
+            );
+        }
     }
 
     #[test]
