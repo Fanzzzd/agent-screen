@@ -20,10 +20,11 @@ use super::off;
 use super::server::ControlError;
 use crate::core::Core;
 use crate::model::{DisplayId, DisplayKind, EndReason, Owner};
+use crate::phone::ios_usb::FirstShotError;
 use crate::phone::{self, ActionKind, ActionOutput, ActionRequest};
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::display_policy::{ControlOp, admit};
-use agent_screen_model::phone::{AccessDecision, PhoneId, PhoneInfo, decide_access};
+use agent_screen_model::phone::{AccessDecision, PhoneId, PhoneInfo, PhonePlatform, decide_access};
 use base64::Engine;
 use futures::FutureExt;
 use gpui::{AsyncApp, Entity};
@@ -259,6 +260,12 @@ async fn await_phone_approval(
     Ok(())
 }
 
+struct Attachment {
+    handle: DisplayId,
+    id: u64,
+    reused: bool,
+}
+
 async fn attach_phone(
     core: &Entity<Core>,
     connection: u64,
@@ -266,7 +273,7 @@ async fn attach_phone(
     owner: &Owner,
     params: &UsePhoneParams,
     cx: &mut AsyncApp,
-) -> Result<((DisplayId, u64), bool), ControlError> {
+) -> Result<Attachment, ControlError> {
     let caller_key = &owner.session_key;
     loop {
         let (already_mine, kept, held_by_other) = core.read_with(cx, |c, _| {
@@ -328,10 +335,10 @@ async fn attach_phone(
         // overwrite an owner that attached while `at_rest` was checked.
         let attached = core.update(cx, |c, cx| {
             if c.closed.contains(&connection) {
-                return Ok(Err("the connection closed"));
+                return Ok(Err("the connection closed".to_string()));
             }
             if c.phones.is_dismissed(&target.id) {
-                return Ok(Err("phone has been removed"));
+                return Ok(Err("phone has been removed".to_string()));
             }
             if !user_approved {
                 let now_mine = c.phones.get(&target.id).is_some_and(|p| {
@@ -359,6 +366,8 @@ async fn attach_phone(
                     return Err(());
                 }
             }
+            // Another call may have attached the same session during approval.
+            let previous = c.phones.get(&target.id).map(|p| p.attachment_id);
             let r = c
                 .phones
                 .attach(&target.id, owner.clone(), params.user_instruction.clone());
@@ -367,24 +376,31 @@ async fn attach_phone(
                     .set_intent(&target.id, params.purpose.clone(), params.expect_secs);
             }
             cx.notify();
-            Ok(r.map(|attachment_id| (c.phones.handle(&target.id), attachment_id)))
+            Ok(r.map(|id| Attachment {
+                handle: c.phones.handle(&target.id),
+                id,
+                reused: previous == Some(id),
+            }))
         });
         if let Ok(res) = attached {
-            return Ok((res.map_err(ControlError::failed)?, already_mine));
+            return res.map_err(ControlError::failed);
         }
     }
 }
 
 fn verify_attachment(
     core: &Entity<Core>,
-    connection: u64,
-    caller_key: &str,
-    handle: DisplayId,
-    phone_id: &str,
-    attachment_id: u64,
+    caller: &Owner,
+    target: &PhoneInfo,
+    attachment: &Attachment,
+    error: Option<&FirstShotError>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
-    core.read_with(cx, |c, _| {
+    let caller_key = &caller.session_key;
+    let connection = caller.connection;
+    let handle = attachment.handle;
+    let phone_id = &target.id;
+    core.update(cx, |c, cx| {
         let own = c.phones.was_owned_by(phone_id, caller_key, connection);
         let Some(phone) = c.phones.get(phone_id) else {
             return Err(ended(handle, EndReason::Disconnected, own));
@@ -410,11 +426,37 @@ fn verify_attachment(
                 phone.expect_secs,
             ));
         }
-        if phone.attachment_id != attachment_id {
+        if phone.attachment_id != attachment.id {
             return Err(ended(handle, EndReason::Finished, true));
+        }
+        if target.platform == PhonePlatform::IosUsb {
+            let unavailable = match error {
+                Some(FirstShotError::Unavailable(reason)) => Some(reason.as_str()),
+                _ => None,
+            };
+            c.phones
+                .finish_usb_attach(phone_id, attachment.id, attachment.reused, unavailable)
+                .map_err(|reason| {
+                    cx.notify();
+                    ControlError::failed(reason)
+                })?;
         }
         Ok(())
     })
+}
+
+fn first_screenshot(
+    target: &PhoneInfo,
+) -> Result<(phone::PhoneShot, Option<phone::stream::SendPixelBuffer>), FirstShotError> {
+    let shot = if target.platform == PhonePlatform::IosUsb && !phone::is_test_phone(&target.id) {
+        phone::ios_usb::capture_for_attach(&target.serial)?
+    } else {
+        phone::capture(target).map_err(FirstShotError::Screenshot)?
+    };
+    let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
+        .ok()
+        .map(|(pb, _, _)| phone::stream::SendPixelBuffer(pb));
+    Ok((shot, decoded))
 }
 
 /// `useDisplay` with `phone`: attach the calling Agent Session to a
@@ -472,45 +514,29 @@ pub(super) async fn use_phone(
     }
 
     let owner = Owner {
-        session_key: caller_key.clone(),
+        session_key: caller_key,
         client: params.client.clone(),
         title: params.title.clone(),
         connection,
     };
 
-    let ((handle, attachment_id), already_mine) =
-        attach_phone(core, connection, &target, &owner, &params, cx).await?;
+    let attachment = attach_phone(core, connection, &target, &owner, &params, cx).await?;
 
     // A first screenshot, so the agent sees the screen and Peek and the
     // Viewer have a frame.
     let target_clone = target.clone();
-    let shot = off(cx, move || {
-        let shot = phone::capture(&target_clone)?;
-        let decoded = phone::frame::decode_to_pixel_buffer(&shot.png, Some(1080))
-            .ok()
-            .map(|(pb, _, _)| phone::stream::SendPixelBuffer(pb));
-        Ok::<_, String>((shot, decoded))
-    })
-    .await;
+    let shot = off(cx, move || first_screenshot(&target_clone)).await;
     // Re-verify the phone is still on the exact same attachment generation
     // after the async capture; a detach (even followed by a same-session
     // reattach) or ownership change mid-capture must not return a stale
     // attachment reply or overwrite the newer attachment's screen size.
-    verify_attachment(
-        core,
-        connection,
-        &caller_key,
-        handle,
-        &target.id,
-        attachment_id,
-        cx,
-    )?;
+    verify_attachment(core, &owner, &target, &attachment, shot.as_ref().err(), cx)?;
     let (width, height) = match &shot {
         Ok((shot, _)) => (shot.width, shot.height),
         Err(_) => target.screen_size,
     };
     let mut out = json!({
-        "displayId": handle,
+        "displayId": attachment.handle,
         "displayKind": DisplayKind::Phone.as_str(),
         "phoneId": target.id,
         "name": target.name,
@@ -519,7 +545,7 @@ pub(super) async fn use_phone(
         "width": width,
         "height": height,
         "scale": 1.0,
-        "reused": already_mine,
+        "reused": attachment.reused,
         "autonomyMode": crate::autonomy::mode().as_str(),
         "phones": phones_json(core, cx),
         "note": "Attached to a connected phone. Coordinates are screenshot pixels. computer's left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll swipes the content, type enters text, and key presses phone keys (home, back, recents, power, lock, volume_up, volume_down, mute, enter, backspace). get_window_state with window_id 1 reads the screen's numbered element tree; act_on_element presses, long-presses (show_menu), sets text or reads an element. launch_app opens an app by package or bundle id, or a URL with open. list_windows lists the phone's apps. Input goes straight to the phone and never touches the Mac's pointer or keyboard. If the user takes the phone over in the Viewer, input fails with a takeover error: call wait_for_control. Call end_display to detach.",
@@ -537,7 +563,8 @@ pub(super) async fn use_phone(
                 push_decoded_frame_to_ui(target.id.clone(), pb, cx);
             }
         }
-        Err(err) => out["screenshotError"] = json!(err),
+        Err(FirstShotError::Screenshot(err)) => out["screenshotError"] = json!(err),
+        Err(FirstShotError::Unavailable(reason)) => return Err(ControlError::failed(reason)),
     }
     Ok(out)
 }

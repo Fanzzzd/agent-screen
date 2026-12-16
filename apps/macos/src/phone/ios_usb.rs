@@ -4,13 +4,12 @@
 //! and injects touches/swipes/keys directly over localhost HTTP/1.1 tunneled
 //! through `iproxy` without touching the Mac's mouse or keyboard.
 
-use super::{ActionKind, ActionOutput, ActionRequest, PhoneShot, frame};
+use super::{ActionKind, ActionOutput, ActionRequest};
 use agent_screen_model::phone::{
     PhoneInfo, PhoneKey, PhonePlatform, TunnelRecord, allow_shared_wda_port, ios_usb_id,
     is_leftover_tunnel, parse_tunnel_ledger, scroll_to_swipe, wda_point_scale, wda_type_timeout,
 };
 use agent_screen_model::phone_tree::{PhoneTree, parse_ios_xml};
-use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -1039,22 +1038,8 @@ fn scale_for(route: ResolvedPort, udid: &str, pixel_size: Option<(u32, u32)>) ->
         .unwrap_or(3.0)
 }
 
-/// Capture a screenshot PNG via WDA `GET /screenshot`.
-pub fn capture(udid: &str) -> Result<PhoneShot, String> {
-    let route = require_wda_port(udid)?;
-    let resp = wda_get_for(udid, route, "/screenshot", HTTP_TIMEOUT)?;
-    let b64 = resp
-        .get("value")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "WDA /screenshot returned no image value".to_string())?;
-    let png = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|e| format!("invalid WDA screenshot base64: {e}"))?;
-    let (width, height) = frame::png_dimensions(&png)
-        .ok_or_else(|| "WDA screenshot was not a valid PNG".to_string())?;
-    let _ = scale_for(route, udid, Some((width, height)));
-    Ok(PhoneShot { png, width, height })
-}
+mod capture;
+pub(crate) use capture::{FirstShotError, capture, capture_for_attach};
 
 /// Fetch and parse the live iOS XCUI accessibility hierarchy via WDA `/source`.
 pub fn ui_tree(udid: &str) -> Result<PhoneTree, String> {

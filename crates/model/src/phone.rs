@@ -1220,13 +1220,20 @@ impl Phones {
         phone_id: &str,
         owner: Owner,
         user_instruction: Option<String>,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<u64, String> {
         if self.is_dismissed(phone_id) {
-            return Err("phone has been removed");
+            return Err("phone has been removed".into());
         }
         let Some(phone) = self.devices.get_mut(phone_id) else {
-            return Err("phone not found");
+            return Err("phone not found".into());
         };
+        if phone.info.platform == PhonePlatform::IosUsb && !phone.info.available {
+            return Err(phone
+                .info
+                .status_note
+                .clone()
+                .unwrap_or_else(|| "USB phone is unavailable".into()));
+        }
         let same_session = phone
             .owner
             .as_ref()
@@ -1256,6 +1263,38 @@ impl Phones {
         }
         self.kept.remove(phone_id);
         Ok(phone.attachment_id)
+    }
+
+    /// Commit a USB attachment only while the phone is still reachable.
+    /// Discovery may also have marked it unavailable during the capture.
+    pub fn finish_usb_attach(
+        &mut self,
+        phone_id: &str,
+        attachment_id: u64,
+        reused: bool,
+        unavailable: Option<&str>,
+    ) -> Result<(), String> {
+        let phone = self
+            .devices
+            .get_mut(phone_id)
+            .filter(|p| p.attachment_id == attachment_id && p.owner.is_some())
+            .ok_or("phone attachment ended")?;
+        if let Some(reason) = unavailable {
+            phone.info.available = false;
+            phone.info.status_note = Some(reason.into());
+        }
+        if phone.info.available {
+            return Ok(());
+        }
+        let reason = phone
+            .info
+            .status_note
+            .clone()
+            .unwrap_or_else(|| "USB phone is unavailable".into());
+        if !reused {
+            self.detach(phone_id, false);
+        }
+        Err(reason)
     }
 
     /// Update structured negotiation intent declared on `use_display` (#412).
@@ -2554,6 +2593,8 @@ pub fn mjpeg_action(
 
 #[cfg(test)]
 mod tests {
+    mod attachment;
+
     use super::*;
 
     #[test]
@@ -3987,7 +4028,7 @@ mod tests {
         };
         assert_eq!(
             phones.attach(&usb.id, owner, None),
-            Err("phone has been removed")
+            Err("phone has been removed".into())
         );
 
         // Restoring offline removed devices clears only the offline Android,
@@ -4339,61 +4380,5 @@ mod tests {
         assert!(!with_ipad.is_dismissed(&ipad.id));
         assert_eq!(with_ipad.shown().len(), 1);
         assert_eq!(with_ipad.shown()[0].info.id, ipad.id);
-    }
-
-    #[test]
-    fn phone_attachment_persists_and_clears_negotiation_intent() {
-        let mut phones = Phones::default();
-        let info = PhoneInfo {
-            id: "android:emu-5554".into(),
-            platform: PhonePlatform::Android,
-            name: "Pixel".into(),
-            serial: "emu-5554".into(),
-            os_version: Some("15".into()),
-            screen_size: (1080, 2400),
-            available: true,
-            status_note: None,
-            is_physical: false,
-        };
-        phones.sync(vec![info.clone()]);
-        let o1 = Owner {
-            session_key: "s1".into(),
-            client: "Codex".into(),
-            title: "Run".into(),
-            connection: 1,
-        };
-        phones.attach(&info.id, o1.clone(), None).unwrap();
-        phones.set_intent(&info.id, Some("login check".into()), Some(15));
-        let p = phones.get(&info.id).unwrap();
-        assert_eq!(p.purpose.as_deref(), Some("login check"));
-        assert_eq!(p.expect_secs, Some(15));
-        let j = p.to_json();
-        assert_eq!(j["attachedTo"]["purpose"], "login check");
-        assert_eq!(j["attachedTo"]["expectSeconds"], 15);
-
-        // Same-session reattach preserves prior intent if not overwritten.
-        phones.attach(&info.id, o1, None).unwrap();
-        let p = phones.get(&info.id).unwrap();
-        assert_eq!(p.purpose.as_deref(), Some("login check"));
-        assert_eq!(p.expect_secs, Some(15));
-
-        // New session clears previous session's intent.
-        let o2 = Owner {
-            session_key: "s2".into(),
-            client: "Claude".into(),
-            title: "Next".into(),
-            connection: 2,
-        };
-        phones.attach(&info.id, o2, None).unwrap();
-        let p = phones.get(&info.id).unwrap();
-        assert_eq!(p.purpose, None);
-        assert_eq!(p.expect_secs, None);
-
-        // Detach also clears intent.
-        phones.set_intent(&info.id, Some("tap".into()), Some(5));
-        phones.detach(&info.id, false);
-        let p = phones.get(&info.id).unwrap();
-        assert_eq!(p.purpose, None);
-        assert_eq!(p.expect_secs, None);
     }
 }
