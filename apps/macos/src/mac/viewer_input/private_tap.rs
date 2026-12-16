@@ -7,6 +7,7 @@ use agent_screen_model::viewer_gesture::{Admission, Picture};
 use crate::mac::{
     cg,
     clock::{Capture, Stamp},
+    cursor_guard::with_pointer_layout,
     native,
 };
 use objc2::rc::Retained;
@@ -272,18 +273,29 @@ unsafe extern "C-unwind" fn private_press_seen(
     let location = CGEvent::location(Some(cg));
     let at = (location.x, location.y);
     let number = press.button;
-    let receipt = if press.down {
+    let hit = if press.down {
         let snapshot = GESTURE.lock().snapshot();
-        let hit = snapshot.and_then(|snapshot| {
+        snapshot.and_then(|snapshot| {
             let (picture, _) = snapshot;
             point_on_picture(picture.window, picture.content, at).map(|origin| (snapshot, origin))
-        });
-        GESTURE.lock().capture(number, hit)
+        })
     } else {
-        GESTURE.lock().follow(number, is_release(press.kind))
+        None
     };
-    let Some(admission) = receipt else {
-        return event.as_ptr();
+    // Only a swallowed event may use the gesture's fallback coordinates.
+    // Leave the CGEvent seen by other applications untouched.
+    let (admission, at) = {
+        let mut gesture = GESTURE.lock();
+        let receipt = if press.down {
+            gesture.capture(number, hit)
+        } else {
+            gesture.follow(number, is_release(press.kind))
+        };
+        let Some(admission) = receipt else {
+            return event.as_ptr();
+        };
+        let at = with_pointer_layout(|layout| gesture.captured_point(admission, at, layout));
+        (admission, at)
     };
     if capture.decoded.is_err() {
         crate::mac::real_input::stop_tracking(admission.token);

@@ -1,5 +1,6 @@
-use super::{Phase, Point, PointerInput, Post, Token, ViewerGesture};
+use super::{Admission, Phase, Point, PointerInput, Post, Token, ViewerGesture};
 use crate::model::Rect;
+use crate::pointer_turn::{PointerLayout, PointerTurn, ReleasePointer};
 
 use core::time::Duration;
 
@@ -53,6 +54,43 @@ pub(super) fn within_click_slop(a: Point, b: Point) -> bool {
 }
 
 impl ViewerGesture {
+    /// Only for a press the private tap has already swallowed. When display
+    /// ownership is uncertain, never feed hidden coordinates to `AppKit`.
+    pub fn captured_point(
+        &mut self,
+        receipt: Admission,
+        at: Point,
+        layout: PointerLayout<'_>,
+    ) -> Point {
+        if receipt.button != 0 {
+            return at;
+        }
+        if let Some((token, generation, last)) = self.last_left
+            && token == receipt.token
+            && generation != layout.generation
+            && !layout.users.iter().any(|screen| screen.contains(at))
+        {
+            return last;
+        }
+        self.last_left = Some((receipt.token, layout.generation, at));
+        at
+    }
+
+    /// Check both deadlines at the same instant, after the last OS lookup.
+    pub fn track_post(
+        &self,
+        turn: &mut PointerTurn,
+        serial: ReleasePointer,
+        post: Post,
+        bounds: Rect,
+        now: Stamp,
+    ) -> Result<(), &'static str> {
+        self.check_placement(post, bounds, now)?;
+        turn.track(serial, post.token, now, post.phase == Phase::Up)
+            .then_some(())
+            .ok_or("tracking_refused")
+    }
+
     /// Called before the tap queues this event. Samples keep their HID
     /// time through main dispatch and every interpolated worker post.
     pub fn sample(&mut self, input: PointerInput, stamp: Stamp) {
@@ -109,7 +147,7 @@ mod tests {
         Stamp(Duration::from_nanos(ns))
     }
     use super::*;
-    use crate::pointer_turn::{Pause, PointerAction, PointerLayout, PointerTurn};
+    use crate::pointer_turn::{Pause, PointerAction};
     const USERS: &[Rect] = &[Rect::new(0., 0., 500., 500.)];
     const LAYOUT: PointerLayout<'static> = PointerLayout {
         generation: 1,
@@ -232,6 +270,56 @@ mod tests {
                 let p = g.motion(drag, (18., 10.), false).unwrap();
                 assert!(!g.can_place(p, a.picture.bounds, t(2)));
             }
+        }
+    }
+
+    #[test]
+    fn display_change_recovers_only_the_captured_drag_and_up() {
+        let (mut g, a) = captured();
+        let hidden = a.picture.bounds.mid();
+        let last = (75., 80.);
+        let pending = PointerLayout {
+            generation: 2,
+            users: &[],
+        };
+        g.captured_point(a, (10., 20.), LAYOUT);
+        let drag = g.follow(0, false).unwrap();
+        assert_eq!(g.captured_point(drag, last, LAYOUT), last);
+        for up in [false, true] {
+            let receipt = g.follow(0, up).unwrap();
+            assert_eq!(g.captured_point(receipt, hidden, pending), last);
+        }
+        let next = g
+            .capture(0, Some((g.snapshot().unwrap(), (0., 0.))))
+            .unwrap();
+        assert_eq!(g.captured_point(next, (42., 45.), pending), (42., 45.));
+    }
+
+    #[test]
+    fn display_query_can_expire_either_the_sample_or_the_held_turn() {
+        for held in [false, true] {
+            let (mut g, a) = captured();
+            let bounds = a.picture.bounds;
+            let down = g.down(a, (10., 10.)).unwrap();
+            assert!(g.dispatch(down));
+            let mut turn = PointerTurn::default();
+            let id = turn.place(bounds, (10., 10.), t(1), LAYOUT).unwrap();
+            if held {
+                assert!(turn.track(id, a.token, t(1), false));
+            }
+            g.sample(LeftDrag((5., 0.)), t(if held { 10 } else { 1 }));
+            let receipt = g.follow(0, false).unwrap();
+            let post = g.motion(receipt, (15., 10.), false).unwrap();
+            assert!(g.dispatch(post));
+            let before = Stamp(STALE);
+            assert!(g.can_place(post, bounds, before));
+            let expiry = turn.expiry(id);
+            let after = Stamp(t(1).0 + STALE);
+            assert_eq!(
+                g.track_post(&mut turn, id, post, bounds, after),
+                Err(if held { "tracking_refused" } else { "expired" })
+            );
+            assert_eq!(turn.expiry(id), expiry);
         }
     }
 

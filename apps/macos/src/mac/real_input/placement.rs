@@ -84,7 +84,14 @@ pub(crate) fn post_viewer(
     let up = post.phase == Phase::Up;
     let change = cg::display_change_state();
     let bounds = cg::display_bounds(post.display);
-    let check = GESTURE.lock().check_placement(post, bounds, now());
+    let check = {
+        let mut gesture = GESTURE.lock();
+        let check = gesture.check_placement(post, bounds, now());
+        if check == Err("expired") {
+            stop_locked(&mut gesture, post.token);
+        }
+        check
+    };
     if let Err(reason) = check {
         return plain(post, send, reason);
     }
@@ -100,8 +107,7 @@ pub(crate) fn post_viewer(
     let at = (point.x, point.y);
     let mut gesture = GESTURE.lock();
     let mut turn = TURN.lock();
-    let now = now();
-    let check = gesture.check_placement(post, bounds, now).and_then(|()| {
+    let check = gesture.check_placement(post, bounds, now()).and_then(|()| {
         if !bounds.contains(at) || (up && global(post.at, bounds) != Some(at)) {
             return Err("target_mismatch");
         }
@@ -118,7 +124,7 @@ pub(crate) fn post_viewer(
                 if change.reconfiguring || change.generation != layout.generation {
                     return Err("layout_changed");
                 }
-                turn.place(bounds, saved, now, layout)
+                turn.place(bounds, saved, now(), layout)
                     .ok_or("placement_unavailable")
             })
         } else {
@@ -127,41 +133,39 @@ pub(crate) fn post_viewer(
                 .ok_or("drag_ended")
         }
     });
-    let reason = match reservation {
+    let result = reservation.and_then(|serial| {
+        let stamp = target_time(&turn, serial, post.display, at, change)?;
+        gesture.track_post(&mut turn, serial, post, bounds, stamp)?;
+        warp(at).then_some((serial, stamp)).ok_or("warp_failed")
+    });
+    let reason = match result {
         Err(reason) => reason,
-        Ok(serial) => {
-            let tracked = turn.track(serial, post.token, now, up);
-            let valid = tracked && target_current(&turn, serial, post.display, at, change);
-            if valid && warp(at) {
-                send();
-                if up {
-                    gesture.stop_tracking(post.token);
-                    super::release_log::placed(post.token, serial, now);
-                    let ms = CAP.load(Ordering::Relaxed);
-                    if ms == 0 || !schedule(serial, Duration::from_millis(ms), Timer::Release) {
-                        restore(&mut turn, serial);
-                    }
-                } else if !continuing && !schedule(serial, STALE, Timer::Drag) {
-                    gesture.stop_tracking(post.token);
+        Ok((serial, stamp)) => {
+            send();
+            if up {
+                gesture.stop_tracking(post.token);
+                super::release_log::placed(post.token, serial, stamp);
+                let ms = CAP.load(Ordering::Relaxed);
+                if ms == 0 || !schedule(serial, Duration::from_millis(ms), Timer::Release) {
                     restore(&mut turn, serial);
                 }
-                return true;
-            }
-            if continuing {
+            } else if !continuing && !schedule(serial, STALE, Timer::Drag) {
+                gesture.stop_tracking(post.token);
                 restore(&mut turn, serial);
-            } else {
-                turn.released(serial, None);
             }
-            if !tracked {
-                "tracking_refused"
-            } else if !valid {
-                "layout_changed"
-            } else {
-                "warp_failed"
-            }
+            return true;
         }
     };
-    if check.is_ok() {
+    if let Ok(serial) = reservation {
+        if continuing {
+            restore(&mut turn, serial);
+        } else {
+            turn.released(serial, None);
+        }
+    } else if reason == "expired" && turn.held() == Some(post.token) {
+        preempt(&mut turn);
+    }
+    if check.is_ok() || reason == "expired" {
         gesture.stop_tracking(post.token);
     }
     drop(turn);
@@ -174,18 +178,20 @@ pub(crate) fn post_viewer(
 
 /// Re-read the original display under both locks. Check the change counter
 /// last so a rearrangement during either lookup also cancels this warp.
-fn target_current(
+fn target_time(
     turn: &PointerTurn,
     serial: ReleasePointer,
     display: u32,
     at: Point,
     change: cg::DisplayChangeState,
-) -> bool {
+) -> Result<Stamp, &'static str> {
     let bounds = cg::display_bounds(display);
     let role = cg::window_display_role(display);
-    with_pointer_layout(|layout| turn.can_warp(serial, bounds, role, at, layout))
+    (with_pointer_layout(|layout| turn.can_warp(serial, bounds, role, at, layout))
         && !change.reconfiguring
-        && cg::display_change_state() == change
+        && cg::display_change_state() == change)
+        .then(now)
+        .ok_or("layout_changed")
 }
 
 enum Timer {
@@ -225,7 +231,10 @@ fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
 }
 
 pub(crate) fn stop_tracking(token: Token) {
-    let mut gesture = GESTURE.lock();
+    stop_locked(&mut GESTURE.lock(), token);
+}
+
+fn stop_locked(gesture: &mut agent_screen_model::viewer_gesture::ViewerGesture, token: Token) {
     gesture.stop_tracking(token);
     let mut turn = TURN.lock();
     if turn.held() == Some(token) {

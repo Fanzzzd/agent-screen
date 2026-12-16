@@ -173,6 +173,8 @@ pub struct ViewerGesture {
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
     captured: [Option<Admission>; 3],
+    // Last global Viewer position for the private left press, before main dispatch.
+    last_left: Option<(Token, u64, Point)>,
     // The tap can see the up before main even admits its down.
     early_ups: Vec<Token>,
     // Receipts whose up was lost, until the main queue reaches recovery.
