@@ -11,6 +11,7 @@ use core_foundation::base::TCFType;
 use core_video::pixel_buffer::CVPixelBuffer;
 use parking_lot::Mutex;
 use screencapturekit::cm::{CMSampleBufferSCExt, SCFrameStatus};
+use screencapturekit::error::{SCError, SCStreamErrorCode};
 use screencapturekit::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,8 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// latest.
 #[derive(Default)]
 pub(crate) struct Latest {
-    frame: Mutex<Option<Frame>>,
-    current: Mutex<Option<(Frame, u64)>>,
+    /// Shared across capture replacements until the display is dropped.
+    user_stopped: AtomicBool,
+    frames: Mutex<Frames>,
     pub notify: tokio::sync::Notify,
     pub delivered: AtomicU64,
     /// The serial of the capture that stored the newest frame.
@@ -45,7 +47,31 @@ pub(crate) struct Latest {
     counting: AtomicBool,
 }
 
+/// Publish and discard the UI and off-thread copies together.
+#[derive(Default)]
+struct Frames {
+    pending: Option<Frame>,
+    current: Option<(Frame, u64)>,
+}
+
 impl Latest {
+    pub(crate) fn note_stop(&self, error: &SCError) {
+        if matches!(
+            error,
+            SCError::SCStreamError {
+                code: SCStreamErrorCode::UserStopped,
+                ..
+            }
+        ) {
+            self.user_stopped.store(true, Ordering::Release);
+            self.clear();
+        }
+    }
+
+    pub(crate) fn user_stopped(&self) -> bool {
+        self.user_stopped.load(Ordering::Acquire)
+    }
+
     /// The changes counted so far, once counting compares frames: None
     /// while it is off, or before its first frame, which is what any
     /// change is compared with.
@@ -85,10 +111,13 @@ impl Latest {
 
     /// Store a verified frame for `serial`, update change counting if enabled,
     /// record `good_serial`, and wake waiters.
-    fn record_frame(&self, serial: u64, buffer: CVPixelBuffer, skip: f64) {
+    fn record_frame(&self, serial: u64, buffer: CVPixelBuffer, skip: f64) -> bool {
         self.skip_bits.store(skip.to_bits(), Ordering::Relaxed);
         if self.counting.load(Ordering::Acquire) {
             let mut guard = self.samples.lock();
+            if self.user_stopped() {
+                return false;
+            }
             let (before, now) = &mut *guard;
             luma_grid_into(&buffer, skip, now);
             if changed(before, now) {
@@ -96,12 +125,20 @@ impl Latest {
             }
             std::mem::swap(before, now);
         }
+        // Stop Sharing may have cleared both copies while this callback
+        // verified the frame. Check under the same lock as clear().
+        let mut frames = self.frames.lock();
+        if self.user_stopped() {
+            return false;
+        }
         self.good_serial.fetch_max(serial, Ordering::Relaxed);
         self.from.store(serial, Ordering::Relaxed);
         let seq = self.delivered.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.current.lock() = Some((Frame(buffer.clone()), seq));
-        *self.frame.lock() = Some(Frame(buffer));
+        frames.current = Some((Frame(buffer.clone()), seq));
+        frames.pending = Some(Frame(buffer));
+        drop(frames);
         self.notify.notify_waiters();
+        true
     }
 }
 
@@ -181,21 +218,21 @@ impl Frame {
 
 impl Latest {
     pub(crate) fn take(&self) -> Option<CVPixelBuffer> {
-        self.frame.lock().take().map(|f| f.0)
+        self.frames.lock().pending.take().map(|f| f.0)
     }
 
     /// Retain the latest frame and its `delivered` sequence number without
     /// removing it from `Streams`.
     pub(crate) fn current(&self) -> Option<(Frame, u64)> {
-        self.current
+        self.frames
             .lock()
+            .current
             .as_ref()
             .map(|(f, seq)| (Frame(f.0.clone()), *seq))
     }
 
     pub(crate) fn clear(&self) {
-        *self.frame.lock() = None;
-        *self.current.lock() = None;
+        *self.frames.lock() = Frames::default();
         let mut s = self.samples.lock();
         s.0.clear();
         s.1.clear();
@@ -282,6 +319,7 @@ impl Capture {
         on_frame: impl Fn() + Send + Sync + 'static,
         on_broken: impl Fn(u64) + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(!latest.user_stopped(), "user stopped sharing");
         // The menu bar strip, about 24 to 38 pt, is left out of the change
         // count: it shows the user's own menus and clock.
         let initial_bounds = super::cg::display_bounds(display_id);
@@ -297,13 +335,16 @@ impl Capture {
         let delegate = {
             let stopped = stopped.clone();
             let on_broken = on_broken.clone();
-            screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_stop(move |error| {
-                let error = error.unwrap_or_default();
-                tracing::warn!("display {display_id}: macOS stopped its stream: {error}");
-                crate::lifecycle::note("stream-stopped", display_id, &error);
-                stopped.store(true, Ordering::Relaxed);
-                on_broken(serial);
-            })
+            let latest = latest.clone();
+            screencapturekit::stream::delegate_trait::StreamCallbacks::new().on_error(
+                move |error| {
+                    latest.note_stop(&error);
+                    tracing::warn!("display {display_id}: macOS stopped its stream: {error}");
+                    crate::lifecycle::note("stream-stopped", display_id, &error.to_string());
+                    stopped.store(true, Ordering::Relaxed);
+                    on_broken(serial);
+                },
+            )
         };
         let mut stream =
             SCStream::new_with_delegate(&filter, &configuration(pixels, fps), delegate)?;
@@ -312,11 +353,13 @@ impl Capture {
         let born = super::cg::display_change_stamp();
         let cached_bounds = Mutex::new((born, initial_bounds));
         let test = misroute_test();
+        let display = latest.clone();
         stream.add_output_handler(
             move |sample: CMSampleBuffer, kind: SCStreamOutputType| {
                 // Idle frames repeat the last image: the display did not
                 // change, so there is nothing to draw.
-                if kind != SCStreamOutputType::Screen
+                if latest.user_stopped()
+                    || kind != SCStreamOutputType::Screen
                     || sample.frame_status() != Some(SCFrameStatus::Complete)
                 {
                     return;
@@ -379,11 +422,14 @@ impl Capture {
                 // for this callback. The get rule retains it, so the wrapper owns its own +1.
                 let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(raw.cast()) };
                 let skip = 40.0 / want.height.max(1.0);
-                latest.record_frame(serial, buffer, skip);
-                on_frame();
+                if latest.record_frame(serial, buffer, skip) {
+                    on_frame();
+                }
             },
             SCStreamOutputType::Screen,
         )?;
+        // Looking up shareable content can outlive the previous stream.
+        anyhow::ensure!(!display.user_stopped(), "user stopped sharing");
         stream.start_capture()?;
         Ok(Self {
             stream,
@@ -506,6 +552,27 @@ mod tests {
         }
         buffer.unlock_base_address(0);
         buffer
+    }
+
+    #[test]
+    fn user_stop_discards_both_copies_and_rejects_a_late_frame_and_start() {
+        let latest = Arc::new(Latest::default());
+        assert!(latest.record_frame(1, solid_luma_buffer(40), 0.2));
+        latest.note_stop(&SCStreamErrorCode::SystemStoppedStream.into());
+        assert!(latest.current().is_some());
+
+        latest.note_stop(&SCStreamErrorCode::UserStopped.into());
+        assert!(latest.current().is_none());
+        assert!(latest.take().is_none());
+        assert!(!latest.record_frame(2, solid_luma_buffer(200), 0.2));
+        assert_eq!(latest.delivered.load(Ordering::Acquire), 1);
+        assert!(latest.current().is_none());
+        assert!(latest.take().is_none());
+        let result = Capture::start(0, (320, 200), 1, latest, || {}, |_| {});
+        assert_eq!(
+            result.err().expect("a queued start must stop").to_string(),
+            "user stopped sharing"
+        );
     }
 
     #[test]

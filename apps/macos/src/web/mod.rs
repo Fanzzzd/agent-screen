@@ -227,9 +227,12 @@ pub(crate) fn register_display(
 
 /// Expire `display`'s token and stop any active web preview feed immediately.
 pub(crate) fn expire_display(display: DisplayId) {
-    let Some(state) = SERVER.get() else {
-        return;
-    };
+    if let Some(state) = SERVER.get() {
+        expire_preview(state, display);
+    }
+}
+
+fn expire_preview(state: &ServerState, display: DisplayId) {
     let mut reg = state.registry.lock();
     let _ = reg.tokens.expire(display);
     if let Some(feed) = reg.feeds.remove(&display) {
