@@ -26,9 +26,54 @@ export function withVersion(query, version) {
   return `?${out.join(sep)}`;
 }
 
-// Rewrites every asset URL in one HTML string; versionOf(path) gives the hash for a path such as /styles.css.
+const TEXT_META = /^(?:og:(?:title|description|site_name)|twitter:(?:title|description)|description)$/i;
+const TEXT_ITEM = /^(?:headline|name|description)$/;
+const TEXT_JSON = new Set(["headline", "name", "description", "alternativeHeadline", "caption", "text"]);
+const ATTRIBUTE = /(\s+([^\s=/>]+)\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+)/g;
+
+// Match markup and raw text elements, leaving ordinary text nodes alone.
+const TAG_END = /(?:[^>"']|"[^"]*"|'[^']*')*>/.source;
+const MARKUP = new RegExp(
+  String.raw`<!--[\s\S]*?-->|(<(script|style|title)(?=[\s/>])${TAG_END})(?<!\/>)([\s\S]*?)<\/\2\s*>|<[a-z]${TAG_END}`,
+  "gi",
+);
+
+function textMeta(tag) {
+  for (const [, , key, raw] of tag.matchAll(ATTRIBUTE)) {
+    const value = raw.replace(/^["']|["']$/g, "");
+    if (/^(name|property)$/i.test(key) && TEXT_META.test(value)) return true;
+    if (/^itemprop$/i.test(key) && value.split(/\s+/).some((item) => TEXT_ITEM.test(item))) return true;
+  }
+  return false;
+}
+
+// Array entries and JSON-LD values, lists and sets inherit their enclosing property.
+// Edit string tokens in place to preserve JSON whitespace and escapes.
+function versionJson(json, version) {
+  const parents = [];
+  let field;
+  return json.replace(/"((?:\\.|[^"\\])*)"(\s*:)?|[{}[\]]/g, (token, text, colon) => {
+    if (colon) field = ["@value", "@list", "@set"].includes(text) ? parents.at(-1) : text;
+    else if (token === "{" || token === "[") parents.push(field);
+    else if (token === "}" || token === "]") field = parents.pop();
+    else if (!TEXT_JSON.has(field)) return version(token);
+    return token;
+  });
+}
+
 export function versionUrls(html, versionOf) {
-  return html.replace(ASSET_URL, (_, path, query) => `${path}${withVersion(query, versionOf(path))}`);
+  const version = (text) => text.replace(ASSET_URL, (_, path, query) => path + withVersion(query, versionOf(path)));
+  return html.replace(MARKUP, (block, tag, kind, body) => {
+    if (block.startsWith("<!--")) return block;
+    if (/^title$/i.test(kind)) return version(tag) + block.slice(tag.length);
+    if (/^<meta(?=[\s/>])/i.test(block) && textMeta(block)) {
+      return block.replace(ATTRIBUTE, (attr, prefix, key) => /^content$/i.test(key) ? attr : version(attr));
+    }
+    if (/^script$/i.test(kind) && /\stype\s*=\s*["']?\s*application\/ld\+json\s*["'>]/i.test(tag)) {
+      return version(tag) + versionJson(body, version) + block.slice(tag.length + body.length);
+    }
+    return version(block);
+  });
 }
 
 function collectHtml(dir, out = []) {
