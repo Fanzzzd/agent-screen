@@ -58,8 +58,7 @@ pub(super) const CLAUDE_CODE: Shape = Shape {
     },
 };
 
-/// `mcpServers` with command and args: Cursor, Claude Desktop, Antigravity,
-/// Windsurf, Devin.
+/// Standard `mcpServers` entries with just a command and arguments.
 pub(super) const MCP_SERVERS: Shape = Shape {
     roots: &[&["mcpServers"]],
     preferred: first,

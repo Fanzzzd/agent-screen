@@ -52,7 +52,7 @@
       "mainEntityOfPage": "https://agentscreen.app/phone-screens/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
       "datePublished": "2026-12-08",
-      "dateModified": "2026-12-10",
+      "dateModified": "2026-12-16",
       "author": { "@type": "Person", "name": "Fanzzzd", "url": "https://github.com/Fanzzzd" },
       "publisher": { "@type": "Organization", "name": "Agent Screen", "url": "https://agentscreen.app/", "logo": "https://agentscreen.app/apple-touch-icon.png" }
     },
@@ -138,7 +138,7 @@
         <span>Android (ADB), USB iPhone (WebDriverAgent)</span>
         <span>iPhone Mirroring, Xcode iOS Simulator</span>
         <span><a href="https://github.com/Fanzzzd/agent-screen/blob/main/docs/adr/0033-connected-phone-screens.md">ADR 0033</a></span>
-        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-10">Dec 10, 2026</time></span>
+        <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-16">Dec 16, 2026</time></span>
       </div>
     </header>
 
@@ -212,7 +212,7 @@
       <section id="attach">
         <h2>2. Attach with use_display</h2>
         <p>The agent calls <code>use_display</code> with <code>phone</code>: <code>"any"</code>, a phone's id, part of its name, or a platform. It gets a <code>display_id</code> of kind <code>phone</code>, a first screenshot, and <code>phones</code>, every connected phone with its own <code>display_id</code>. The id lasts for the app's run, so a phone unplugged and plugged back is the same display.</p>
-        <p>Phones need no <strong>Allow agents on your screens</strong>; that switch covers your Mac's own screens. Any of the <a href="/mcp-clients/">14 MCP clients</a> can attach, <a href="/claude-code/">Claude Code</a> and <a href="/codex/">Codex</a> included. Ask in plain words:</p>
+        <p>Phones need no <strong>Allow agents on your screens</strong>; that switch covers your Mac's own screens. Any of the <a href="/mcp-clients/">16 MCP clients</a> can attach, <a href="/claude-code/">Claude Code</a> and <a href="/codex/">Codex</a> included. Ask in plain words:</p>
         <blockquote>Use Agent Screen to attach to my Android emulator and open the app's settings screen.</blockquote>
       </section>
 
@@ -360,7 +360,7 @@
           <a class="guide-card" href="/mcp-clients/">
             <div>
               <span class="guide-kicker">MCP Setup</span>
-              <h3>MCP computer use on macOS for 14 clients</h3>
+              <h3>MCP computer use on macOS for 16 clients</h3>
               <p>Config files and entries for every supported client, and the full tool list.</p>
             </div>
             <span class="guide-more">Read MCP client guide &rarr;</span>

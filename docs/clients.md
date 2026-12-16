@@ -41,6 +41,8 @@ AS="/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
 | Cline (VS Code extension) | `cline` | `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `mcpServers`: `command`, `args`, `timeout: 700` | [Cline MCP docs](https://docs.cline.bot/mcp/configuring-mcp-servers); path and `timeout` unverified |
 | Roo Code (VS Code extension) | `roo-code` | `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` | `mcpServers`: `command`, `args`, `timeout: 700` | [Roo Code MCP docs](https://roocodeinc.github.io/Roo-Code/features/mcp/using-mcp-in-roo); path unverified |
 | Goose | `goose` | `~/.config/goose/config.yaml` (`$XDG_CONFIG_HOME` moves it) | `extensions.agent-screen`: `type: stdio`, `name`, `cmd`, `args`, `enabled`, `envs`, `env_keys`, `timeout: 700` | [Goose config files](https://github.com/block/goose/blob/main/documentation/docs/guides/config-files.md) |
+| Kiro | `kiro` | `~/.kiro/settings/mcp.json` | `mcpServers`: `command`, `args` | [Kiro MCP configuration](https://kiro.dev/docs/mcp/configuration/) |
+| LM Studio | `lm-studio` | `~/.lmstudio/mcp.json` | `mcpServers`: `command`, `args` | [LM Studio MCP setup](https://lmstudio.ai/docs/app/mcp), [config path](https://lmstudio.ai/blog/lmstudio-v0.3.17) |
 
 A client counts as found when this Mac has its app in `/Applications` or `~/Applications`, its command line on `PATH` or in an installer's usual folder (such as `~/.local/bin` or `/opt/homebrew/bin`), its config file, or its config folder. Finding one never asks your shell for its `PATH`, so it can't hang on a slow shell profile.
 
@@ -49,6 +51,7 @@ Notes by client:
 - **Claude Code.** `install` edits `~/.claude.json` directly instead of running `claude mcp add`, so it works without the CLI on the app's `PATH`. The entry is what `claude mcp add --scope user agent-screen -- <path> mcp` writes. If Claude Code saves the file while `install` writes it, `install` reads it again and retries.
 - **Codex** stops a tool call after 60 s and a server start after 10 s by default, hence the two timeouts.
 - **Gemini CLI**'s default timeout is 600,000 ms, the same as the longest wait, so a full wait would fail without `timeout`.
+- **Kiro IDE** allows local tools to stay idle for 30 minutes by default, longer than Agent Screen's longest wait. The installer leaves `requestTimeout` (milliseconds) unset. Kiro CLI uses `timeout` for the connection.
 - **Cline and Roo Code** stop a call after 60 s by default. Their `timeout` is in seconds; Roo Code accepts up to 3600.
 - **Goose** stops a call after 300 s by default. `install` changes only Agent Screen's lines under `extensions:`, then reads the file back; when anything else would change, as with an `extensions` mapping written on one line, it leaves the file for you to edit.
 - **OpenCode** 2 reads servers under `mcp.servers`. A config that already lists its servers straight under `mcp`, as earlier versions did, gets the entry there too, with `"enabled": true`, since OpenCode 2 still reads that form.

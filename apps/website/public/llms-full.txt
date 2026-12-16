@@ -58,7 +58,7 @@ AS="/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
 
 `install` keeps the user's other servers, settings, comments, and their own keys in the entry. It never writes a config it can't read. It also writes the Agent Screen skill to `~/.agents/skills/agent-screen/SKILL.md` and `~/.claude/skills/agent-screen/SKILL.md`, and each app update brings those copies up to date.
 
-### The 14 clients
+### The 16 clients
 
 | Client | --client id | Config file | Entry |
 | --- | --- | --- | --- |
@@ -76,6 +76,8 @@ AS="/Applications/Agent Screen.app/Contents/MacOS/AgentScreen"
 | Cline (VS Code extension) | cline | ~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json | mcpServers: command, args, timeout: 700 |
 | Roo Code (VS Code extension) | roo-code | ~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json | mcpServers: command, args, timeout: 700 |
 | Goose | goose | $XDG_CONFIG_HOME/goose/config.yaml, default ~/.config/goose/config.yaml | extensions.agent-screen: type stdio, name, cmd, args, enabled, envs, env_keys, timeout: 700 |
+| Kiro | kiro | ~/.kiro/settings/mcp.json | mcpServers: command, args |
+| LM Studio | lm-studio | ~/.lmstudio/mcp.json | mcpServers: command, args |
 
 Common entry for clients not in the table:
 
