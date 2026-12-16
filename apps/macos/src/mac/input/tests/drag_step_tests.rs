@@ -181,6 +181,12 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
         assert_eq!(pending, Some(Some(PREVIOUS)));
         assert_eq!(forwarder.take_busy(), Some(refusal));
         forwarder.stop_agent(false);
+        assert_eq!(
+            forwarder
+                .prepare_agent_move(async { Ok::<_, ()>(()) })
+                .await,
+            Ok(true)
+        );
         assert!(forwarder.move_to((-1e9, -1e9)).await.is_ok());
         assert_eq!(
             forwarder
@@ -188,6 +194,85 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
                 .await,
             Some((true, true))
         );
+    });
+}
+
+#[test]
+fn viewer_hover_retries_a_timed_out_takeover_release_without_a_press() {
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(86);
+        let refusal = timeout(i32::MAX - 9);
+        forwarder
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let pending = forwarder
+            .run(move |w| {
+                w.posted = dragging(refusal.pid(), true).posted;
+                app_turn::note(refusal);
+                w.release_agent_button();
+                w.posted
+                    .as_ref()
+                    .is_some_and(|g| g.press == Press::ReleaseOnly)
+            })
+            .await;
+        assert_eq!(pending, Some(true));
+        assert_eq!(forwarder.take_busy(), Some(refusal));
+        // No handback or new press. The first Viewer hover after the
+        // turn frees must both finish the release and reach hit testing.
+        forwarder.mouse_moved((-1e9, -1e9), CGEventFlags::empty());
+        assert_eq!(
+            forwarder
+                .run(|w| (w.posted.is_none(), w.cache.is_some()))
+                .await,
+            Some((true, true))
+        );
+        assert!(forwarder.agent_stopped());
+    });
+}
+
+#[test]
+fn agent_move_checks_the_target_after_recovery_but_keeps_a_live_drag() {
+    futures::executor::block_on(async {
+        let forwarder = super::super::Forwarder::for_display(85);
+        let refusal = timeout(i32::MAX - 10);
+        assert_eq!(
+            forwarder
+                .run(move |w| {
+                    w.posted = dragging(refusal.pid(), true).posted;
+                })
+                .await,
+            Some(())
+        );
+        assert_eq!(
+            forwarder
+                .prepare_agent_move(async { Ok::<_, ()>(()) })
+                .await,
+            Ok(true)
+        );
+        let released = forwarder
+            .run(move |w| {
+                assert!(
+                    w.posted
+                        .as_ref()
+                        .is_some_and(|g| g.press == Press::AgentHeld)
+                );
+                app_turn::note(refusal);
+                w.mouse_up(PREVIOUS, Button::Left, 1, CGEventFlags::empty())
+            })
+            .await;
+        assert_eq!(released, Some(false));
+        assert_eq!(forwarder.take_busy(), Some(refusal));
+        // The point is covered by a prompt by the time the up gets through.
+        let result = forwarder
+            .prepare_agent_move(async {
+                if forwarder.run(|w| w.posted.is_none()).await == Some(true) {
+                    return Err("prompt");
+                }
+                Ok(())
+            })
+            .await;
+        assert_eq!(result, Err("prompt"));
+        assert_eq!(forwarder.run(|w| w.cache.is_none()).await, Some(true));
     });
 }
 

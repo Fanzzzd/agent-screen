@@ -459,8 +459,16 @@ pub(super) async fn move_pointer(
         HOLDS.with(|h| h.borrow_mut().insert(id, drag));
         return Ok(Arm::Early(reply(json!({}))));
     }
-    guard_agent_point(core, id, point, cx).await?;
-    let forwarder = show_pointer(core, id, point, false, cx);
+    let generation = live_generation(core, id, cx);
+    let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    if !forwarder
+        .prepare_agent_move(guard_agent_point(core, id, point, cx))
+        .await?
+    {
+        return Err(mouse::release_error(core, &forwarder, cx).await);
+    }
+    ensure_still_acting(core, id, generation, "before the pointer move", cx)?;
+    show_pointer(core, id, point, false, cx);
     forwarder
         .move_to(point)
         .await

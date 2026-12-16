@@ -368,6 +368,19 @@ impl Worker {
         }
     }
 
+    /// Movement can retry an outstanding up, but must not end a live drag.
+    pub(super) fn ready_for_move(&mut self) -> bool {
+        if self
+            .posted
+            .as_ref()
+            .is_some_and(|g| g.press == Press::ReleaseOnly)
+        {
+            self.release_agent_button();
+            return self.posted.is_none();
+        }
+        true
+    }
+
     pub(super) fn mouse_dragged(&mut self, to: (f64, f64), button: Button, flags: CGEventFlags) {
         self.mouse_dragged_while(to, button, flags, || true);
     }
@@ -484,6 +497,11 @@ impl Worker {
         flags: CGEventFlags,
         source: PointerSource<'_>,
     ) -> bool {
+        // A Viewer hover can be the first input after Takeover. Agent
+        // moves must finish this wait before checking the target instead.
+        if matches!(source, PointerSource::Viewer) && !self.ready_for_move() {
+            return false;
+        }
         if self.posted.is_some() {
             return false;
         }

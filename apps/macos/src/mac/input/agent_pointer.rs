@@ -259,6 +259,23 @@ impl Forwarder {
         .unwrap_or(Ok(None))
     }
 
+    /// A pending release can wait an entire App Turn. Check the point
+    /// only after that wait, before showing or sending the move.
+    pub(crate) async fn prepare_agent_move<E>(
+        &self,
+        guard: impl Future<Output = Result<(), E>>,
+    ) -> Result<bool, E> {
+        if !self
+            .run(super::worker::Worker::ready_for_move)
+            .await
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        guard.await?;
+        Ok(true)
+    }
+
     /// The agent moves the pointer: a drag while it holds the button down.
     pub(crate) async fn move_to(&self, to: (f64, f64)) -> Result<(), Interrupted> {
         let stopped = self.stopped.clone();
@@ -274,7 +291,6 @@ impl Forwarder {
             {
                 w.mouse_dragged_while(to, Button::Left, CGEventFlags::empty(), || source.allowed())
             } else {
-                w.release_agent_button();
                 w.mouse_moved(to, CGEventFlags::empty(), source)
             };
             if !source.allowed() {

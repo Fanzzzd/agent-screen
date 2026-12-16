@@ -96,7 +96,7 @@ pub(super) async fn release_error(
     cx: &mut AsyncApp,
 ) -> ControlError {
     app_busy(core, forwarder, cx).await.unwrap_or_else(|| {
-        ControlError::failed("could not release the previous press; no new press was sent")
+        ControlError::failed("could not release the previous press; no new input was sent")
     })
 }
 
