@@ -45,7 +45,35 @@ fn regather_allows_the_full_grace_after_a_delayed_first_observation() {
     let due = state.observe(1, &seen, second);
     assert_eq!(state.reconcile(&due, &seen, write).unwrap(), [7]);
     assert_eq!(state.published().display_of(7), None);
-    assert_eq!(second, start + Duration::from_millis(7500));
+    assert_eq!(second, start + Duration::from_millis(8500));
+}
+
+#[test]
+fn regather_releases_a_window_first_seen_by_tidy_after_a_slow_check() {
+    let mut state = Publication::new();
+    let write = |_: &Claims| Ok::<_, ()>(());
+    state.publish(false, |c| c.add_display(3), write).unwrap();
+    state.publish(false, |c| c.claim(7, 3), write).unwrap();
+    let start = crate::test_instant();
+    let mut checks = crate::regather::ClaimChecks::default();
+    checks.schedule(start);
+    let first = checks.next_deadline().unwrap();
+    let finished = start + Duration::from_millis(4500);
+    assert!(state.observe(1, &[], finished).is_empty());
+    checks.completed(first, finished);
+
+    // The window leaves after regather's first read. Tidy sees it at 5 s.
+    let seen = [(7, state.desired().generation_of(7).unwrap())];
+    assert!(
+        state
+            .observe(1, &seen, start + Duration::from_secs(5))
+            .is_empty()
+    );
+    let follow_up = checks.next_deadline().unwrap();
+    let due = state.observe(1, &seen, follow_up);
+    assert_eq!(state.reconcile(&due, &seen, write).unwrap(), [7]);
+    assert_eq!(state.published().display_of(7), None);
+    assert_eq!(follow_up, start + Duration::from_millis(8500));
 }
 
 #[test]

@@ -93,12 +93,11 @@ impl ClaimChecks {
         self.pending.keys().next().copied()
     }
 
-    /// Aim for 7 s from the notification, allowing the full grace after
-    /// the first frame read even when it finished late.
+    /// Wait four seconds from completion. Tidy may first see a stranded
+    /// window just after this check and needs the full three-second grace.
     pub fn completed(&mut self, deadline: Instant, finished: Instant) {
         if let Some(ClaimCheck::First) = self.pending.remove(&deadline) {
-            let next =
-                (deadline + Duration::from_secs(4)).max(finished + crate::claims::STRANDED_GRACE);
+            let next = finished + Duration::from_secs(4);
             self.pending.entry(next).or_insert(ClaimCheck::FollowUp);
         }
     }
