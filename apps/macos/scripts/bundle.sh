@@ -4,9 +4,9 @@
 # Usage: scripts/bundle.sh [debug|release]
 #
 # Signing: macOS ties Screen Recording and Accessibility grants to the code
-# signature and bundle id. This bundle signs with the first Apple
-# Development identity, else Developer ID Application, so
-# builds keep the grants.
+# signature and bundle id. install.sh reuses the installed app's signing
+# identity when available. Otherwise we try Apple Development first,
+# then Developer ID Application, then ad-hoc signing.
 # Override with AGENTSCREEN_SIGN_IDENTITY (use "-" for ad-hoc).
 set -euo pipefail
 
