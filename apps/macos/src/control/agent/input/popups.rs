@@ -250,7 +250,13 @@ pub(in crate::control::agent) async fn popup_still_open(
         && let Some(popup) = core.read_with(cx, |c, _| c.displays.get(id)?.reported_popup)
         && super::super::wire::click_params(p)?.real_input
     {
-        aim = popup.real_click_aim(super::super::wire::point_xy(p)?, aim);
+        aim = popup
+            .real_click_aim(super::super::wire::point_xy(p)?, aim)
+            .map_err(|_| {
+                ControlError::failed(format!(
+                    "the screenshot and the previous click reported different pop-ups at this point on display {id}, so nothing was sent. Take a fresh screenshot and check the target before clicking again."
+                ))
+            })?;
     }
     let Some(aim) = aim else {
         return Ok(None);
