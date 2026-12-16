@@ -11,7 +11,7 @@
 # 44635926113, 19 to 20 November, each followed a workflow_run of the
 # attempt before), so MAX_ATTEMPTS is what bounds the reruns.
 #
-# Usage: rerun-unassigned.sh <run id>
+# Usage: rerun-unassigned.sh <run id> | --scheduled
 # Env: GH_TOKEN, GITHUB_REPOSITORY; MAX_ATTEMPTS (default 3: two reruns);
 # DRY_RUN=1 prints the verdict without rerunning; ATTEMPT picks an older
 # attempt, with DRY_RUN, to check the verdict on past runs.
@@ -26,9 +26,32 @@ unassigned='was not acquired by Runner'
 # failed jobs reruns it too.
 summary='CI passed'
 
-IFS=$'\t' read -r latest_attempt event head_sha head_branch workflow_id workflow_name < <(
-  gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_sha, .head_branch, .workflow_id, .name] | @tsv')
-attempt="${ATTEMPT:-$latest_attempt}"
+if [[ "$run" == --scheduled ]]; then
+  # Only CI waits. A delayed Release could overwrite a newer Homebrew cask.
+  since="$(jq -nr 'now - 86400 | todate')"
+  ids="$(gh api --paginate --method GET "repos/$repo/actions/workflows/ci.yml/runs" \
+    -f created=">=$since" -f per_page=100 |
+    jq -r '.workflow_runs[] | select(.run_attempt == 2 and .status == "completed"
+      and (.conclusion == "failure" or .conclusion == "cancelled")
+      and (.updated_at | fromdate) <= (now - 1200)) | .id')"
+  failed=0
+  for id in $ids; do
+    # Re-read the run before acting. It may have been retried manually.
+    EXPECT_ATTEMPT=2 "$0" "$id" || failed=1
+  done
+  exit "$failed"
+fi
+
+IFS=$'\t' read -r latest_attempt event head_branch workflow_id workflow_name status conclusion < <(
+  gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_branch, .workflow_id, .name, .status, .conclusion] | @tsv')
+attempt="$latest_attempt"
+if [[ "${DRY_RUN:-0}" == 1 && -n "${ATTEMPT:-}" ]]; then
+  attempt="$ATTEMPT"
+elif [[ "$latest_attempt" != "${EXPECT_ATTEMPT:-1}" || "$status" != completed ||
+      ( "$conclusion" != failure && "$conclusion" != cancelled ) ]]; then
+  echo "Run $run is no longer eligible for this retry."
+  exit 0
+fi
 jobs="$(gh api --paginate "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=100" \
   --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.id)\t\(.name)"')"
 
@@ -66,10 +89,11 @@ if ((attempt >= max)); then
   exit 0
 fi
 if [[ "$event" == pull_request ]]; then
+  # A branch can return to the same SHA while a retry waits.
   newest="$(gh api --method GET "repos/$repo/actions/workflows/$workflow_id/runs" \
-    -f event=pull_request -f branch="$head_branch" -f per_page=1 --jq '.workflow_runs[0].head_sha')"
-  if [[ "$newest" != "$head_sha" ]]; then
-    echo "Run $run is for $head_sha, but $head_branch has a newer run, for $newest; not rerunning."
+    -f event=pull_request -f branch="$head_branch" -f per_page=1 --jq '.workflow_runs[0].id')"
+  if [[ "$newest" != "$run" ]]; then
+    echo "Run $run is not the latest PR run for $head_branch ($newest). Skipping."
     exit 0
   fi
 fi

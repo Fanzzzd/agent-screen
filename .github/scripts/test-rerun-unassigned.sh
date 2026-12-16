@@ -9,12 +9,23 @@ script="$here/rerun-unassigned.sh"
 fake="$(mktemp -d)"
 trap 'rm -rf "$fake"' EXIT
 
-# The stand-in prints what gh would print after its --jq filter.
+# Use the script's --jq filters for run metadata, including same-SHA runs.
 cat >"$fake/gh" <<'GH'
 #!/usr/bin/env bash
 case "$*" in
-  *"/actions/runs/1 "* | *"/actions/runs/1") printf '1\t%s\tabc\tmain\t9\t%s\n' "${FAKE_EVENT:-push}" "${FAKE_NAME:-CI}" ;;
-  *"/attempts/1/jobs"*) printf '%b' "$FAKE_JOBS" ;;
+  *"/actions/workflows/ci.yml/runs "*)
+    jq -n '{workflow_runs:[{id:1, run_attempt:2, status:"completed", conclusion:"failure",
+      updated_at:(now - 1300 | todate)} | .,
+      (.id=2 | .updated_at=(now - 1190 | todate)), (.id=3 | .run_attempt=3),
+      (.id=4 | .conclusion="success"), (.id=5 | .status="in_progress"), (.id=6 | .run_attempt=1)]}' ;;
+  *"/actions/workflows/9/runs "*)
+    jq -r "${!#}" <<<"{\"workflow_runs\":[{\"id\":${FAKE_NEWEST:-1},\"head_sha\":\"abc\"}]}" ;;
+  *"/actions/runs/1 "* | *"/actions/runs/1")
+    jq -nr --argjson attempt "${FAKE_ATTEMPT:-1}" --arg event "${FAKE_EVENT:-push}" --arg name "${FAKE_NAME:-CI}" \
+      '{id:1, run_attempt:$attempt, event:$event, head_sha:"abc", head_branch:"main",
+        workflow_id:9, name:$name, status:"completed", conclusion:"failure"} | '"${!#}" ;;
+  *"/attempts/1/jobs"*) printf '%b' "$FAKE_FIRST_JOBS" ;;
+  *"/attempts/2/jobs"*) printf '%b' "$FAKE_SECOND_JOBS" ;;
   *"/check-runs/"*"/annotations"*)
     args="$*"
     id="${args#*check-runs/}"
@@ -32,9 +43,14 @@ failed=0
 expect() { # <name> <rerun|keep> <jobs, id TAB name per line> [id=note ...]
   local name="$1" want="$2" jobs="$3" got out
   shift 3
-  local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_JOBS="$jobs" FAKE_NAME="${FAKE_NAME:-CI}" FAKE_EVENT="${FAKE_EVENT:-push}")
+  local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_NAME="${FAKE_NAME:-CI}" FAKE_EVENT="${FAKE_EVENT:-push}")
+  if [[ "${FAKE_ATTEMPT:-1}" == 2 ]]; then
+    env+=(FAKE_FIRST_JOBS='99\told job\n' FAKE_SECOND_JOBS="$jobs")
+  else
+    env+=(FAKE_FIRST_JOBS="$jobs" FAKE_SECOND_JOBS='')
+  fi
   for note in "$@"; do env+=("FAKE_NOTE_${note%%=*}=${note#*=}"); done
-  out="$(env "${env[@]}" "$script" 1 2>&1)" || { echo "FAIL $name: the script failed: $out"; failed=1; return; }
+  out="$(env "${env[@]}" "$script" "${MODE:-1}" 2>&1)" || { echo "FAIL $name: the script failed: $out"; failed=1; return; }
   got=keep
   [[ "$out" == *"(dry run)"* ]] && got=rerun
   if [[ "$got" == "$want" && "$out" == *"${WANT_OUT:-}"* ]]; then
@@ -65,5 +81,19 @@ FAKE_NAME=Nightly FAKE_EVENT=workflow_run WANT_OUT="rerunning the whole run" exp
 # A dispatched Nightly may be forced past the head check: not rerun.
 FAKE_NAME=Nightly FAKE_EVENT=workflow_dispatch expect "a dispatched Nightly had no runner" keep \
   '21\tbuild\n' "21=$none"
+
+export FAKE_ATTEMPT=2
+EXPECT_ATTEMPT=1 expect "stale completion cannot start the second retry" keep '11\tbuild\n' "11=$none"
+EXPECT_ATTEMPT=2 FAKE_NAME=Release WANT_OUT="rerunning --failed" expect \
+  "Release retries immediately and preserves passed jobs" rerun '11\tbuild\n' "11=$none"
+EXPECT_ATTEMPT=2 FAKE_NAME=Nightly WANT_OUT="rerunning the whole run" expect \
+  "Nightly retries immediately and rechecks the head" rerun '11\tbuild\n' "11=$none"
+MODE=--scheduled
+expect "only the old second failure is eligible" rerun '11\tbuild\n' "11=$none"
+expect "the schedule still checks annotations" keep '11\tbuild\n' "11=test failed"
+FAKE_EVENT=pull_request FAKE_NEWEST=1 expect "latest PR run" rerun '11\tbuild\n' "11=$none"
+FAKE_EVENT=pull_request FAKE_NEWEST=3 WANT_OUT="not the latest" expect \
+  "A to B to A supersedes the original run at the same SHA" keep '11\tbuild\n' "11=$none"
+FAKE_ATTEMPT=3 expect "someone retried after the scan" keep '11\tbuild\n' "11=$none"
 
 exit "$failed"
