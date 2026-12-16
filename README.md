@@ -116,6 +116,7 @@ Each session only drives its own display. Agents are guided in their use of the 
 
 - **Typing while an agent opens a menu.** macOS can send your keys to a menu on another display. Agent Screen briefly holds your input while it closes the menu. If the app stays unresponsive, held keystrokes may be lost to keep them from selecting a menu command.
 
+- **Stopped pointer actions.** When Agent Screen stops a click, drag or menu selection, it tells the agent which check failed. If another window of the same app covers a click, the agent gets a reminder to dismiss any pop-up and check a fresh screenshot before retrying.
 - **Drags and shared browsers.** Cross-window drags and unsupported web drags wait in the Input Queue ([ADR 0013](docs/adr/0013-user-approved-input-queue.md)). Non-Chrome browsers that you are typing in defer conflicting clicks and keys until you switch away.
 
 - **Spaces, window managers, and setup fixes.** With "Displays have separate Spaces" off, desktop switches move agent windows onto the active Space. See [docs/aerospace.md](docs/aerospace.md) for AeroSpace (yabai is untested). After a display change you can get stutter, and then you run `AgentScreen colorsync setup` ([ADR 0009](docs/adr/0009-colorsync-registry-reclaim.md)). After an update you can get permission errors, and then you run `AgentScreen permissions reset`.

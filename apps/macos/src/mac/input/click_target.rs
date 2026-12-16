@@ -67,16 +67,20 @@ pub(crate) fn real_click_hit_pid(
     at: (f64, f64),
     window: WindowTarget,
     menu: Option<WindowTarget>,
-) -> Option<i32> {
-    let popup_menu = i64::from(CGWindowLevelForKey(
-        CGWindowLevelKey::PopUpMenuWindowLevelKey,
-    ));
-    let hit = topmost_hit_in(&hits_fresh(), at)?;
-    let matches = match menu {
-        Some(menu) => hit.layer == popup_menu && hit.host == menu,
-        None => (0..=8).contains(&hit.layer) && hit.host == window,
+) -> Result<i32, &'static str> {
+    let hit = topmost_hit_in(&hits_fresh(), at).ok_or("no window was found at the click point")?;
+    agent_screen_model::real_click::check_host(menu.unwrap_or(window), hit.host)?;
+    let level_ok = if menu.is_some() {
+        hit.layer
+            == i64::from(CGWindowLevelForKey(
+                CGWindowLevelKey::PopUpMenuWindowLevelKey,
+            ))
+    } else {
+        (0..=8).contains(&hit.layer)
     };
-    matches.then_some(hit.target.pid)
+    level_ok
+        .then_some(hit.target.pid)
+        .ok_or("the target window level changed")
 }
 
 pub(super) fn resolve_real_click(

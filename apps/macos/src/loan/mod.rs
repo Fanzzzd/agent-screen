@@ -55,17 +55,17 @@ pub(crate) fn resolve_user_display_target(
     (pids, protected)
 }
 
-/// Whether the next step of a loan may post: the loan stands, the display
+/// Check whether the next step of a loan may post: the loan stands, the display
 /// keeps its geometry, the screen is unlocked and awake with this session
 /// on the console (`activity::session_pause`), and `check` passes. Every
 /// click, menu item, drag step and direct action reads it right before it
 /// posts, on an Agent Display and a User Display alike.
-fn containment_ok(
+fn check_containment(
     display: DisplayId,
     area: Rect,
     ok: &AtomicBool,
     check: impl FnOnce() -> Option<&'static str>,
-) -> bool {
+) -> Result<(), &'static str> {
     let why = if !ok.load(Ordering::SeqCst) {
         Some("the loan was cancelled")
     } else if cg::display_bounds(display) != area {
@@ -75,10 +75,10 @@ fn containment_ok(
     } else {
         check()
     };
-    if let Some(why) = why {
-        tracing::debug!("input queue containment: {why}");
+    match why {
+        Some(why) => Err(why),
+        None => Ok(()),
     }
-    why.is_none()
 }
 
 /// The App Turns a loan needs before it runs (ADR 0030): its window's

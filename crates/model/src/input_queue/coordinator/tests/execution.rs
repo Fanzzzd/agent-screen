@@ -198,6 +198,29 @@ fn a_click_loan_runs_only_when_allowed_and_ends_its_grant() {
     input.ended(end);
 }
 
+#[test]
+fn an_unsent_click_reports_the_covering_window_and_recovery_advice() {
+    let (mut input, owner) = one();
+    let click = click_plan(1, None, 1, "left_click", "WeCom");
+    let id = submit(&mut input, &owner, "click", "Click", Some(click));
+    approve(&mut input);
+    let Some((_, Plan::Click(plan))) = input.start_loan() else {
+        panic!("expected an approved click")
+    };
+    let popup = WindowTarget {
+        window_id: 8,
+        ..plan.target
+    };
+    let failure = crate::real_click::check_host(plan.target, popup)
+        .err()
+        .map(str::to_owned);
+    input.finish_loan(id, failure, false);
+    let status = req_status(&input, &owner, id);
+    assert_eq!(status["state"], "stopped");
+    let why = status["failure"].as_str().expect("click refusal");
+    assert!(why.contains("same app") && why.contains("screenshot"));
+}
+
 /// A click refused twice in a row because what was under its point
 /// changed is counted, so the agent hears that the area keeps changing.
 #[test]

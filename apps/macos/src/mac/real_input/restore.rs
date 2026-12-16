@@ -262,15 +262,11 @@ fn write_front(pid: i32) {
 /// manager lays anything out.
 pub(crate) fn come_forward(
     target: WindowTarget,
-    go: impl Fn() -> bool,
+    go: impl Fn() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     use agent_screen_model::real_click::{ForwardStep, forward_step};
     if already_forward(target) {
-        return if go() {
-            Ok(())
-        } else {
-            Err("the approval ended before anything was pressed")
-        };
+        return go();
     }
     let home = crate::mac::cg::window_bounds(target.window_id);
     let aerospace = crate::mac::app::is_running("bobko.aerospace");
@@ -284,9 +280,7 @@ pub(crate) fn come_forward(
     let mut since = asked;
     let mut activated = false;
     loop {
-        if !go() {
-            return Err("the approval ended before anything was pressed");
-        }
+        go()?;
         if aerospace && since.elapsed() < TOUCHING {
             crate::mac::claims::touch();
         }
@@ -376,7 +370,7 @@ pub(crate) fn debug_forward(
                 thread::sleep(Duration::from_millis(2));
             }
         });
-        let came = come_forward(target, || true);
+        let came = come_forward(target, || Ok(()));
         let ready_at = crate::num::elapsed_ms(start);
         let mut moved_after = None;
         while start.elapsed() < watch {

@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn a_search_popup_cannot_replace_the_chat_window_even_in_the_same_process() {
+    let chat = WindowTarget {
+        pid: 7,
+        window_id: 1,
+    };
+    let popup = WindowTarget {
+        window_id: 2,
+        ..chat
+    };
+    assert_eq!(check_host(chat, chat), Ok(()));
+    let reason = check_host(chat, popup).expect_err("covered row");
+    assert!(reason.contains("same app") && reason.contains("clear the search field"));
+    assert!(
+        check_host(chat, WindowTarget { pid: 8, ..popup })
+            .is_err_and(|why| why.contains("another app"))
+    );
+}
+
+#[test]
 fn an_app_that_stays_behind_after_axfrontmost_is_activated_once_then_given_up() {
     use std::time::Duration;
     let ms = Duration::from_millis;
