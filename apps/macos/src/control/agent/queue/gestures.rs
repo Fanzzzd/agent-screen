@@ -433,11 +433,7 @@ fn describe_popup(
         popup.window
     );
     out["note"] = json!(if held {
-        format!(
-            "{named} Agent Screen keeps its app in front, with the user's front app waiting behind it, until your next click, scroll, drag or element action on this display has run, the pop-up closes, the user touches the mouse or keyboard, or {} s pass. Choose in the pop-up now with a normal click. If the click focused a field, as a search box, type into it first with key and type: they keep the app in front and restart the {} s, so its results can show. Return, Escape and Tab end the hold unless a pop-up is still open after them. Use real_input again only for a click that opens a further pop-up.",
-            agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000,
-            agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000
-        )
+        held_popup_note(&named)
     } else {
         // A grant the user opened, or one their touch ended: the
         // front app is back, which closes such a pop-up.
@@ -445,6 +441,14 @@ fn describe_popup(
             "{named} The approval ended with the click and the user's front app came back, and an app that shows its pop-ups only while in front closes them then: check the screenshot before you click in it. Agent Screen keeps such a pop-up open for your next action only in the Auto and YOLO Autonomy Modes."
         )
     });
+}
+
+fn held_popup_note(named: &str) -> String {
+    let idle = agent_screen_model::popup_hold::POPUP_HOLD_CAP_MS / 1000;
+    let max = agent_screen_model::popup_hold::POPUP_HOLD_MAX_MS / 1000;
+    format!(
+        "{named} Agent Screen keeps the app in front of the user's app until your next click, scroll, drag or element action on this display runs, the pop-up closes, the user touches the mouse or keyboard, or the {idle} s timer expires. Choose an item with a normal click. If the click focused a field, use key or type to enter text first. Both restart the {idle} s timer. This hold ends no later than {max} s after the click that opened the pop-up. Return, Escape and Tab end the hold unless a pop-up stays open. Use real_input again only for a click that opens another pop-up. That click starts a new hold."
+    )
 }
 
 /// The Input Queue's token for a real click on a menu item: the same press
@@ -546,4 +550,12 @@ pub(in crate::control::agent) async fn queued_menu_press(
             .map(|f| format!(": {f}"))
             .unwrap_or_default(),
     )))
+}
+
+#[test]
+fn popup_hold_copy_names_both_deadlines_and_a_new_hold() {
+    let note = held_popup_note("The click opened a pop-up.");
+    assert!(note.contains("restart the 20 s timer"), "{note}");
+    assert!(note.contains("60 s after the click"), "{note}");
+    assert!(note.contains("starts a new hold"), "{note}");
 }
