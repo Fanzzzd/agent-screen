@@ -39,7 +39,7 @@ fn reconnecting_mouse_replays_the_press_at_the_saved_user_point() {
     let home = (10., 20.);
     let (grant, _) = turn.save(home).unwrap();
     turn.arm(grant);
-    assert!(turn.detach());
+    turn.try_detach(|_| true).unwrap();
     let (kind, event) = held_mouse_down();
     CGEvent::set_location(Some(&event.0), CGPoint::new(800., 600.));
     let id = arm(

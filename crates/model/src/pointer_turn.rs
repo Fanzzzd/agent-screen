@@ -58,6 +58,16 @@ pub struct PointerTurn {
     touched: Option<bool>,
 }
 
+/// A YOLO loan must keep the detached mouse until its action finishes.
+pub fn with_loan_mouse<G, R>(
+    required: bool,
+    detach: impl FnOnce() -> Result<G, &'static str>,
+    run: impl FnOnce() -> R,
+) -> Result<R, &'static str> {
+    let _guard = required.then(detach).transpose()?;
+    Ok(run())
+}
+
 impl PointerTurn {
     fn available(&self) -> bool {
         self.grant.is_none()
@@ -198,12 +208,15 @@ impl PointerTurn {
         }
     }
 
-    pub fn detach(&mut self) -> bool {
+    pub fn try_detach(&mut self, associate: impl FnOnce(bool) -> bool) -> Result<(), &'static str> {
         if !self.armed() || self.mouse != Mouse::Attached {
-            return false;
+            return Err("the pointer is unavailable for this YOLO action");
+        }
+        if !associate(false) {
+            return Err("macOS refused to detach the mouse from the cursor for this YOLO action");
         }
         self.mouse = Mouse::Detached;
-        true
+        Ok(())
     }
 
     pub fn attached(&mut self) {
@@ -272,11 +285,30 @@ mod tests {
     }
 
     #[test]
+    fn refused_detach_posts_no_input_and_leaves_the_pointer_attached() {
+        let mut turn = PointerTurn::default();
+        let home = (5., 6.);
+        let (grant, _) = turn.save(home).unwrap();
+        turn.arm(grant);
+        let mut posted = 0;
+        let result = with_loan_mouse(
+            true,
+            || turn.try_detach(|connected| connected),
+            || posted += 1,
+        );
+        assert_eq!(posted, 0);
+        assert!(result.unwrap_err().contains("macOS refused"));
+        assert_eq!(turn.restore(grant, true), Some(home));
+        turn.end(grant);
+        assert!(turn.save(home).is_some());
+    }
+
+    #[test]
     fn failed_reconnect_keeps_exclusion_past_grant_end() {
         let mut turns = PointerTurn::default();
         let (grant, _) = turns.save(HOME).unwrap();
         turns.arm(grant);
-        assert!(turns.detach());
+        turns.try_detach(|_| true).unwrap();
         turns.reconnecting();
         assert!(turns.touch());
         assert_eq!(turns.restore(grant, true), Some(HOME));
@@ -310,7 +342,7 @@ mod tests {
         assert!(turns.start(Session::KeyboardBorrow).is_none());
         assert!(turns.hold(7, false));
         turns.arm(grant);
-        assert!(turns.detach());
+        turns.try_detach(|_| true).unwrap();
         assert!(turns.start(Session::Input { loan: Some(42) }).is_some());
         assert!(turns.holding(42));
         assert!(turns.start(Session::Input { loan: None }).is_none());
