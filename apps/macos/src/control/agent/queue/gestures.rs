@@ -281,7 +281,9 @@ pub(in crate::control::agent) async fn queued_click(
     }
     match r["failure"].as_str() {
         Some(AIM_GONE) => {
-            forget_shown(id);
+            if let Some(aim) = aim {
+                aim.forget_if_shown(id);
+            }
             return Err(popup_closed(id, p));
         }
         Some(AIM_GONE_AFTER_PRESS) => forget_shown(id),

@@ -205,6 +205,40 @@ pub struct Aim {
     pub alpha: f64,
 }
 
+/// A pop-up named in a click reply, in the screenshot pixels the agent received.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReportedPopup {
+    pub window: u32,
+    pub frame: Rect,
+}
+
+/// The screenshot and the click reply name different pop-ups at the point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConflictingPopups;
+
+impl ReportedPopup {
+    /// The reply can name a panel that closed before the screenshot.
+    /// Never substitute that panel for a different pop-up shown over it.
+    pub fn real_click_aim(
+        self,
+        pixel: (f64, f64),
+        shown: Option<Aim>,
+    ) -> Result<Option<Aim>, ConflictingPopups> {
+        if !self.frame.contains(pixel) {
+            return Ok(shown);
+        }
+        match shown {
+            Some(aim) if aim.window != self.window => Err(ConflictingPopups),
+            Some(_) => Ok(shown),
+            // Without a screenshot of this panel only visibility is known.
+            None => Ok(Some(Aim {
+                window: self.window,
+                alpha: 0.0,
+            })),
+        }
+    }
+}
+
 /// The front-most visible window at `at` among `listed`, front to back, and
 /// the windows behind it.
 fn front_at(listed: &[Listed], at: (f64, f64)) -> Option<(&Listed, &[Listed])> {
@@ -426,6 +460,57 @@ mod tests {
         assert!(aim_holds(&aim, at, &shown));
         assert!(press_reaches(aim.window, Some((5, 5))));
         assert!(!press_reaches(aim.window, Some((1, 1))));
+    }
+
+    #[test]
+    fn reported_popup_can_close_before_the_follow_up_screenshot() {
+        let popup = ReportedPopup {
+            window: 2,
+            frame: Rect::new(300.0, 150.0, 240.0, 180.0),
+        };
+        let at = (2400.0, 200.0);
+        let shown = aimed_popup(&[main()], at);
+        let aim = popup
+            .real_click_aim((400.0, 200.0), shown)
+            .unwrap()
+            .expect("reported panel");
+        assert!(!aim_holds(&aim, at, &[main()]));
+        assert!(!aim_holds(&aim, at, &[card(3), main()]));
+        let hidden = Listed {
+            alpha: 0.0,
+            ..card(2)
+        };
+        assert!(!aim_holds(&aim, at, &[hidden, main()]));
+        assert!(aim_holds(&aim, at, &[card(2), main()]));
+        assert_eq!(popup.real_click_aim((540.0, 200.0), shown), Ok(None));
+    }
+
+    #[test]
+    fn reported_popup_cannot_receive_a_click_meant_for_the_popup_above_it() {
+        let panel = card(2);
+        let above = window(3, 7, 0, Rect::new(2380.0, 180.0, 120.0, 90.0));
+        let popup = ReportedPopup {
+            window: panel.window,
+            frame: panel.bounds,
+        };
+        let at = (2400.0, 200.0);
+        let shown = aimed_popup(&[above, panel, main()], at);
+        assert_eq!(shown.map(|a| a.window), Some(above.window));
+        let now = [panel, main()];
+        assert!(!aim_holds(&shown.unwrap(), at, &now));
+        assert_eq!(popup.real_click_aim(at, shown), Err(ConflictingPopups));
+    }
+
+    #[test]
+    fn reported_popup_preserves_the_screenshot_fade_check() {
+        let popup = ReportedPopup {
+            window: 2,
+            frame: card(2).bounds,
+        };
+        let at = (2400.0, 200.0);
+        let shown = aimed_popup(&[card(2), main()], at);
+        assert_eq!(popup.real_click_aim(at, shown), Ok(shown));
+        assert_eq!(popup.real_click_aim((100.0, 100.0), shown), Ok(shown));
     }
 
     #[test]

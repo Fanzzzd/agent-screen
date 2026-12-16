@@ -6,7 +6,7 @@ use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{cg, windows};
-use crate::model::DisplayId;
+use crate::model::{DisplayId, Displays, Rect};
 use agent_screen_mcp::protocol::ControlMethod;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -31,7 +31,7 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-use agent_screen_model::open_menu::{Listed, Menu};
+use agent_screen_model::open_menu::{Aim, Listed, Menu, ReportedPopup};
 
 /// What was on a display as its screenshot was taken: its pop-ups, and the
 /// windows a press can reach, front to back.
@@ -56,6 +56,14 @@ pub(in crate::control::agent) struct Aimed {
 impl Aimed {
     pub(in crate::control::agent) fn to_json(self) -> Value {
         json!({ "window": self.window, "x": self.at.0, "y": self.at.1 })
+    }
+
+    /// A refusal based only on a reported frame says nothing about
+    /// pop-ups elsewhere in the screenshot.
+    pub(in crate::control::agent) fn forget_if_shown(self, id: DisplayId) {
+        if shown_aim(id, self.at).is_some_and(|shown| shown.window == self.window) {
+            forget_shown(id);
+        }
     }
 }
 
@@ -117,8 +125,7 @@ pub(in crate::control::agent) fn popup_closed(id: DisplayId, p: &Args<'_>) -> Co
         None => " under the pointer".into(),
     };
     ControlError::failed(format!(
-        "{} It was a pop-up the app drew{at}, and the {action} would have landed on the window under it. Some apps show their pop-ups only while they are in front, and close them when the user's front app comes back. Take a screenshot and open the pop-up again, with real_input: true if a background click opens none: Agent Screen then keeps the app in front until your next action on this display. Choose in the pop-up in that next call",
-        menu_closed(id, action),
+        "the pop-up on display {id}{at} closed before this {action}, so nothing was sent. Take a screenshot and open the pop-up again. If it closes when the user's front app returns, only Auto and YOLO can keep it open after a real_input click. Check that the pop-up is visible before choosing an item."
     ))
 }
 
@@ -150,7 +157,7 @@ pub(in crate::control::agent) async fn aimed_at(
         "input: a press at {at:?} now finds {hit:?} there, not the pop-up {} it is aimed at; nothing sent",
         aim.window
     );
-    forget_shown(id);
+    aim.forget_if_shown(id);
     Err(popup_closed(id, p))
 }
 
@@ -224,10 +231,8 @@ fn menu_closed(id: DisplayId, action: &str) -> String {
     )
 }
 
-/// The pop-up a click, a press or a drag's press is aimed at: one its app
-/// drew itself, as a chat app's profile card or its "more" menu, that the
-/// agent's last screenshot showed in front at the point the press goes to
-/// (`press_point`, `open_menu::aimed_popup`). Refused when it has closed
+/// The pop-up the screenshot showed at the press point, or for a real
+/// click, the one the previous input reported there. Refused when it has closed
 /// since: the press would land on the window under it (#348). Such an app
 /// closes its pop-ups when it leaves the front, as when a grant the
 /// Autonomy Mode opened ends. This is the first look; the route that
@@ -244,27 +249,54 @@ pub(in crate::control::agent) async fn popup_still_open(
     let Some(at) = press_point(core, id, method, p, cx) else {
         return Ok(None);
     };
-    let aim = SHOWN.with(|m| {
-        m.borrow()
-            .get(&id)
-            .and_then(|shown| agent_screen_model::open_menu::aimed_popup(shown, at))
-    });
+    let mut aim = shown_aim(id, at);
+    if method == ControlMethod::Click
+        && let Some(popup) = core.read_with(cx, |c, _| c.displays.get(id)?.reported_popup)
+        && super::super::wire::click_params(p)?.real_input
+    {
+        aim = popup
+            .real_click_aim(super::super::wire::point_xy(p)?, aim)
+            .map_err(|_| {
+                ControlError::failed(format!(
+                    "the screenshot and the previous click reported different pop-ups at this point on display {id}, so nothing was sent. Take a fresh screenshot and check the target before clicking again."
+                ))
+            })?;
+    }
     let Some(aim) = aim else {
         return Ok(None);
     };
     let now = off(cx, crate::mac::input::reachable_listed).await;
-    if agent_screen_model::open_menu::aim_holds(&aim, at, &now) {
-        return Ok(Some(Aimed {
-            window: aim.window,
-            at,
-        }));
+    check_aim(id, p, aim, at, &now).map(Some)
+}
+
+fn shown_aim(id: DisplayId, at: (f64, f64)) -> Option<Aim> {
+    SHOWN.with(|m| {
+        m.borrow()
+            .get(&id)
+            .and_then(|shown| agent_screen_model::open_menu::aimed_popup(shown, at))
+    })
+}
+
+fn check_aim(
+    id: DisplayId,
+    p: &Args<'_>,
+    aim: Aim,
+    at: (f64, f64),
+    now: &[Listed],
+) -> Result<Aimed, ControlError> {
+    let target = Aimed {
+        window: aim.window,
+        at,
+    };
+    if agent_screen_model::open_menu::aim_holds(&aim, at, now) {
+        return Ok(target);
     }
-    forget_shown(id);
+    target.forget_if_shown(id);
     Err(popup_closed(id, p))
 }
 
-/// A click aimed at a pop-up was refused: the same click again goes to
-/// what is there now.
+/// Forget the screenshot after a shown pop-up closes. A reported frame still guards
+/// real clicks until the next successful input.
 pub(in crate::control::agent) fn forget_shown(id: DisplayId) {
     SHOWN.with(|m| m.borrow_mut().remove(&id));
 }
@@ -299,6 +331,37 @@ pub(in crate::control::agent) fn remember_shot(id: DisplayId, shot: Shot) {
     SHOT.with(|s| s.borrow_mut().insert(id, shot));
 }
 
+/// Use the exact screenshot pixels named by `describe_popup`, including
+/// rounding on scaled displays. The live hit test uses global points.
+fn reported_popup(popup: &Value) -> Option<ReportedPopup> {
+    let frame = popup.get("frame")?;
+    Some(ReportedPopup {
+        window: u32::try_from(popup.get("windowId")?.as_u64()?).ok()?,
+        frame: Rect::new(
+            frame.get("x")?.as_f64()?,
+            frame.get("y")?.as_f64()?,
+            frame.get("width")?.as_f64()?,
+            frame.get("height")?.as_f64()?,
+        ),
+    })
+}
+
+/// A successful input replaces the last snapshot and reported frame.
+/// A display reclaimed as a Spare must never inherit the old call's reply.
+pub(in crate::control::agent) fn record_input_popup<H>(
+    displays: &mut Displays<H>,
+    id: DisplayId,
+    generation: u64,
+    reply: &super::super::Params,
+) {
+    if displays.is_same_live_display(id, generation)
+        && let Some(display) = displays.get_mut(id)
+    {
+        SHOWN.with(|m| m.borrow_mut().remove(&id));
+        display.reported_popup = reply.get("popup").and_then(reported_popup);
+    }
+}
+
 pub(in crate::control::agent) async fn update_menus(
     id: DisplayId,
     method: Option<ControlMethod>,
@@ -312,8 +375,7 @@ pub(in crate::control::agent) async fn update_menus(
     };
     // An input may have chosen an item of a menu open before it, which
     // stays on screen a moment (#276). Other calls change no menu.
-    let chooses = m.chooses_menu_item();
-    let waited = !chooses || reply.is_err();
+    let waited = !m.chooses_menu_item() || reply.is_err();
     let before = seen.clone();
     // A screenshot's pop-ups were read as it was taken: what it shows,
     // not what is left once a grant has put the user's front app back
@@ -328,16 +390,22 @@ pub(in crate::control::agent) async fn update_menus(
         }
         None => off(cx, move || windows::menus_after_input(id, &before, waited)).await,
     };
-    // The agent's own input may have closed the pop-ups it saw, and a
-    // pointer move may not: a hover opens a submenu.
-    if reply.is_ok() && m.clears_shown_popups_on_ok() {
-        SHOWN.with(|m| m.borrow_mut().remove(&id));
-    }
+    finish_menu_check(id, m, &seen, held, reply, menus);
+}
+
+fn finish_menu_check(
+    id: DisplayId,
+    m: ControlMethod,
+    seen: &[u32],
+    held: bool,
+    reply: &mut Reply,
+    menus: Vec<u32>,
+) {
     // Under a pop-up's hold, typing is meant for the field the real
     // click focused, as a search box whose results the pop-up shows.
     if m == ControlMethod::Type
         && !held
-        && agent_screen_model::open_menu::typed_into_menu(&seen, &menus)
+        && agent_screen_model::open_menu::typed_into_menu(seen, &menus)
         && let Ok(object) = reply
     {
         let note = match object.get("note").and_then(Value::as_str) {
@@ -346,9 +414,76 @@ pub(in crate::control::agent) async fn update_menus(
         };
         object.insert("note".into(), json!(note));
     }
-    if chooses {
-        let closed = agent_screen_model::open_menu::closed_by(&seen, &menus);
+    if m.chooses_menu_item() {
+        let closed = agent_screen_model::open_menu::closed_by(seen, &menus);
         CLOSED.with(|m| m.borrow_mut().insert(id, closed));
     }
     MENUS.with(|m| m.borrow_mut().insert(id, menus));
+}
+
+#[test]
+fn older_menu_check_cannot_clear_a_newer_reported_popup() {
+    let id = 43;
+    let mut displays = Displays::default();
+    displays.add(id, String::new(), (800.0, 600.0), None, ());
+    let generation = displays.live_generation(id).unwrap();
+    let mut key = super::super::reply(json!({}));
+    record_input_popup(&mut displays, id, generation, key.as_ref().unwrap());
+    let mut click = super::super::reply(json!({"popup": {
+        "windowId": 2, "frame": {"x": 100, "y": 100, "width": 200, "height": 100}
+    }}));
+    record_input_popup(&mut displays, id, generation, click.as_ref().unwrap());
+    // The key's menu is still fading when the click finishes its check.
+    finish_menu_check(id, ControlMethod::Click, &[], false, &mut click, vec![]);
+    finish_menu_check(id, ControlMethod::Key, &[1], false, &mut key, vec![]);
+    let popup = displays.get(id).unwrap().reported_popup;
+    assert_eq!(popup.map(|p| p.window), Some(2));
+}
+
+#[test]
+fn an_old_input_cannot_clear_the_reclaimed_displays_popup() {
+    let id = 44;
+    let mut displays = Displays::default();
+    displays.add(id, String::new(), (800.0, 600.0), None, ());
+    let old = displays.live_generation(id).unwrap();
+    displays.remove(id).unwrap();
+    displays.add(id, String::new(), (800.0, 600.0), None, ());
+    let display = displays.get_mut(id).unwrap();
+    let popup = ReportedPopup {
+        window: 3,
+        frame: Rect::new(100.0, 100.0, 200.0, 100.0),
+    };
+    display.reported_popup = Some(popup);
+    record_input_popup(&mut displays, id, old, &super::super::Params::new());
+    assert_eq!(displays.get(id).unwrap().reported_popup, Some(popup));
+}
+
+#[test]
+fn refusing_a_reported_panel_keeps_the_screenshot_guard_for_another_panel() {
+    let id = 42;
+    let main = Listed {
+        window: 1,
+        pid: 7,
+        layer: 0,
+        alpha: 1.0,
+        bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+    };
+    let reported = ReportedPopup {
+        window: 2,
+        frame: Rect::new(100.0, 100.0, 200.0, 100.0),
+    };
+    let other = Listed {
+        window: 3,
+        bounds: Rect::new(400.0, 100.0, 200.0, 100.0),
+        ..main
+    };
+    SHOWN.with(|m| m.borrow_mut().insert(id, vec![other, main]));
+    let click = |at: (f64, f64), button: &str, now: &[Listed]| {
+        let params = json!({"x": at.0, "y": at.1, "button": button, "realInput": true});
+        let p = Args::new(params.as_object().unwrap());
+        let aim = reported.real_click_aim(at, shown_aim(id, at)).unwrap();
+        aim.map(|a| check_aim(id, &p, a, at, now)).transpose()
+    };
+    assert!(click((150.0, 150.0), "right", &[other, main]).is_err());
+    assert!(click((450.0, 150.0), "left", &[main]).is_err());
 }

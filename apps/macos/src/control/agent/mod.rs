@@ -21,7 +21,8 @@ use self::dispatch::handle_one;
 use self::displays::lifetime::ended_error;
 use self::input::forget_grab;
 use self::input::popups::{
-    TYPED_UNDER_HOLD, finish_menu_close, open_menus, popup_still_open, update_menus,
+    TYPED_UNDER_HOLD, finish_menu_close, open_menus, popup_still_open, record_input_popup,
+    update_menus,
 };
 use self::user_display::is_user_display;
 use self::windows::opened::forget_action;
@@ -179,6 +180,9 @@ pub(crate) async fn handle(
     // included, so the window never stays busy.
     let call_turn = turn_call
         .map(|(id, call)| crate::control::turn::CallTurn::start(&core, id, turn_window, call, cx));
+    let input_generation = shown
+        .filter(|_| !user_disp && parsed.is_some_and(ControlMethod::clears_shown_popups_on_ok))
+        .and_then(|id| input::live_generation(&core, id, cx));
     if let Some(id) = shown {
         before_input(&core, id, parsed, user_disp, &mut p, cx).await?;
     }
@@ -200,6 +204,13 @@ pub(crate) async fn handle(
     // The menus open at the agent's last call, for this input.
     let seen = shown.map(open_menus).unwrap_or_default();
     let mut reply = handle_one(core.clone(), connection, method, p, cx).await;
+    // Turn and menu checks can finish out of order. Record the input's
+    // pop-up before either yields to another call on this display.
+    if let (Some(id), Some(generation), Ok(object)) = (shown, input_generation, &reply) {
+        core.update(cx, |c, _| {
+            record_input_popup(&mut c.displays, id, generation, object);
+        });
+    }
     if let Some(call_turn) = call_turn {
         call_turn.end(&core, cx);
     }
