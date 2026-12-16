@@ -11,7 +11,7 @@ use crate::ui::pointer;
 use crate::ui::stream::Streams;
 use agent_screen_model::request::{Ask, Kind};
 use agent_screen_model::{card, peek as peek_intent};
-use gpui::{App, AppContext, AsyncApp, Bounds, Context, Entity, size};
+use gpui::{App, AppContext, Bounds, Context, size};
 use std::cell::Cell;
 use std::collections::HashSet;
 
@@ -187,7 +187,6 @@ impl Shell {
         self.streams.update(cx, Streams::restart_misrouted);
         self.schedule_guard(cx);
         self.schedule_regather(cx);
-        heal_claims_soon(self.core.clone(), cx);
     }
 
     /// The displays changed: refresh what shows them.
@@ -575,21 +574,4 @@ impl Shell {
             }
         }
     }
-}
-
-/// The displays changed: a window claimed for an Agent Display may now sit
-/// on the user's screen, as when the built-in display comes back after the
-/// lid was closed. Looked at once the layout settled and again once the
-/// grace is over, so its claim goes without waiting for the next tidy
-/// (`claims::heal`).
-fn heal_claims_soon(core: Entity<Core>, cx: &mut App) {
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        for wait in [3, 4] {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(wait))
-                .await;
-            crate::core::heal_claims(&core, cx).await;
-        }
-    })
-    .detach();
 }

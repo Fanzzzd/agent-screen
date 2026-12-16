@@ -504,8 +504,7 @@ fn tidy_every() -> Duration {
 }
 
 /// Releases and the ready spare wait for the user to be idle (`tidy`).
-/// Each round also releases claims stranded on the user's screen
-/// (`claims::heal`), idle or not.
+/// Each round also checks claims stranded on the user's screen, idle or not.
 /// Before each tidy, one check of the input observer's tap off the main
 /// thread, so the tidy's idle read trusts the observer without asking
 /// WindowServer itself (`tap_health`). A check that stalls past
@@ -525,16 +524,26 @@ pub(crate) fn watch_idle(core: Entity<Core>, cx: &mut App) {
     .detach();
 }
 
-/// One round of `claims::heal`, off the main thread, with the windows the
-/// displays hold read first: those keep their claims wherever they are.
+/// Sample during regather and tidy. A window recorded or put in Transit
+/// between the two looks keeps its claim even if its frame hasn't moved.
 pub(crate) async fn heal_claims(core: &Entity<Core>, cx: &mut AsyncApp) {
-    let mut held = core.read_with(cx, |c, _| {
-        agent_screen_model::stranding::Held::of(&c.displays)
-    });
+    use agent_screen_model::stranding::Held;
+    let mut held = core.read_with(cx, |c, _| Held::of(&c.displays));
+    let observation = cx
+        .background_executor()
+        .spawn(async move {
+            held.launching = crate::mac::catch::launching_pids();
+            crate::mac::claims::observe(&held)
+        })
+        .await;
+    let Some(observation) = observation else {
+        return;
+    };
+    let mut held = core.read_with(cx, |c, _| Held::of(&c.displays));
     cx.background_executor()
         .spawn(async move {
             held.launching = crate::mac::catch::launching_pids();
-            crate::mac::claims::heal(&held);
+            observation.confirm(&held);
         })
         .await;
 }

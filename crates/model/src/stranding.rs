@@ -462,7 +462,7 @@ fn only_users_at(point: (f64, f64), claims: &Claims, screens: &[Screen]) -> bool
 /// Stranded claims wait `grace` within one display layout before they go,
 /// so a window claimed just before it moves onto its Agent Display isn't
 /// released on the way, and a layout that changes starts every wait again.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Strandings {
     layout: Option<u64>,
     since: BTreeMap<u32, (Instant, u64)>,

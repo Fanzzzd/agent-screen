@@ -41,6 +41,7 @@ impl Shell {
     /// placement that drops the mark meanwhile is heeded at the next look.
     pub(super) fn schedule_regather(&mut self, cx: &mut Context<Self>) {
         use agent_screen_model::regather::{self, Regather, Step};
+        let core = self.core.clone();
         self.regather_generation += 1;
         let generation = self.regather_generation;
         self.regather_running = Some(generation);
@@ -118,6 +119,9 @@ impl Shell {
                         return;
                     }
                 }
+                // Sample after this pass's moves. A superseded regather
+                // never schedules a separate claim release.
+                crate::core::heal_claims(&core, cx).await;
             }
             this.update(cx, |shell, _| {
                 if shell.regather_running == Some(generation) {
