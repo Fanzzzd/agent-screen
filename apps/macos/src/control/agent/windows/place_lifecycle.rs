@@ -153,7 +153,11 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
     let placed = cx
         .background_executor()
         .spawn(async move {
-            let valid = move || {
+            // The lane and AX both report a stopped guard as a display end.
+            // Capture a changed record at the check that actually stopped
+            // the write, before another transfer can roll back (#518).
+            let record_changed = std::cell::Cell::new(false);
+            let valid = || {
                 let fast_state_ok = || {
                     live_flag.load(std::sync::atomic::Ordering::Acquire)
                         && !forwarder.agent_stopped()
@@ -161,13 +165,17 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
                             .as_ref()
                             .is_none_or(|(a, s)| a.load(std::sync::atomic::Ordering::Acquire) == *s)
                         && expected_record.is_none_or(|(lt, ser)| {
-                            windows::has_record_serial(
+                            let current = windows::has_record_serial(
                                 id,
                                 lt,
                                 target.window_id,
                                 ser,
                                 own_handover_serial,
-                            )
+                            );
+                            if !current {
+                                record_changed.set(true);
+                            }
+                            current
                         })
                 };
                 if !fast_state_ok() {
@@ -197,7 +205,7 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
                         }));
                 allowed && reopened_can_return(target, tok) && fast_state_ok()
             };
-            match review_source {
+            let result = match review_source {
                 Some((src, true)) => {
                     windows::place_stranded_on_review_if(target, id, screen.as_deref(), src, valid)
                 }
@@ -205,7 +213,12 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
                     windows::place_from_review_if(target, id, screen.as_deref(), src, valid)
                 }
                 None => windows::place_for_agent_if(target, id, screen.as_deref(), valid),
-            }
+            };
+            placement_result(
+                result,
+                live_flag.load(std::sync::atomic::Ordering::Acquire),
+                record_changed.get(),
+            )
         })
         .await;
     if placed.is_err()
@@ -227,6 +240,38 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
         }
     }
     placed
+}
+
+fn placement_result(
+    result: Result<(), String>,
+    live: bool,
+    record_changed: bool,
+) -> Result<(), String> {
+    match result {
+        Err(_) if !live => Err("the display ended".into()),
+        Err(_) if record_changed => Err("the window moved meanwhile".into()),
+        other => other,
+    }
+}
+
+#[test]
+fn regression_529_a_superseded_placement_is_not_a_display_end() {
+    let target = WindowTarget {
+        window_id: 10192,
+        pid: 30,
+    };
+    let lane = windows::place_for_agent_if(target, 120, None, || false);
+    let ax = Err(ax::MoveError::Cancelled.to_string());
+    for cancelled in [lane, ax] {
+        assert_eq!(
+            placement_result(cancelled.clone(), false, true).unwrap_err(),
+            "the display ended"
+        );
+        assert_eq!(
+            placement_result(cancelled, true, true).unwrap_err(),
+            "the window moved meanwhile"
+        );
+    }
 }
 
 struct ReturnedReopen {

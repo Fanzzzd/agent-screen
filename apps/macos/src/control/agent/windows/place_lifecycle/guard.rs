@@ -214,6 +214,8 @@ impl Guard {
             "window {} left display {id} after placing, for {now:?}; placing again",
             target.window_id,
         );
+        let w = target.window_id;
+        let token = self.core.update(cx, |c, _| c.displays.turns.placing(w));
         let placed = place_once_for_lifetime(
             &self.core,
             target,
@@ -230,6 +232,8 @@ impl Guard {
             cx,
         )
         .await;
+        self.core
+            .update(cx, |c, _| c.displays.turns.placed(w, token));
         if placed.is_err()
             && let Some(tok) = self.reopen_token
         {

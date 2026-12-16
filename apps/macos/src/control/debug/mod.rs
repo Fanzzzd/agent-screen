@@ -598,7 +598,7 @@ async fn app_methods(
                 .map(|steps| json!({ "steps": steps }))
                 .map_err(ControlError::invalid)
         }
-        "debugInputObserver" => debug_input_observer(p, cx),
+        "debugInputObserver" => debug_input_observer(p, cx).await,
         // The Help Card's width and its buttons' bounds at the last paint.
         "debugCard" => Ok(debug_card(cx)),
         // Which picture the menu bar icon shows: idle, working, asking or setup.

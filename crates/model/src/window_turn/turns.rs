@@ -24,8 +24,7 @@ pub struct Turns {
     /// (`front_queue::look_kept`) invalidate only when a Window Turn crossed
     /// that display while probing (#412).
     move_epochs: BTreeMap<DisplayId, u64>,
-    /// Windows placements between one session's displays move now, with
-    /// each placement's token (`Turns::placing_within`), until it lands or
+    /// Windows being placed, with each placement's token until it lands or
     /// rolls back. Kept apart from the slots so a turn that starts or ends
     /// meanwhile still sees them (#501).
     placing: BTreeMap<WindowId, BTreeSet<u64>>,
@@ -418,11 +417,10 @@ impl Turns {
     /// Whether display `waiter`'s call for `window`, at its timeout, says
     /// the window is arriving (ADR 0030): the mover is moving it to
     /// `waiter`. The call answers `window_pending` and applies no frame;
-    /// the repeat by `window_id` does. A window already there is no
-    /// timeout ([`crate::model::Displays::turn_landed`]).
+    /// the repeat by `window_id` does. A move that already finished is
+    /// judged by its commit time ([`crate::model::Displays::turn_landed_by`]).
     pub fn arriving(&self, window: WindowId, waiter: DisplayId) -> bool {
-        self.slot(window)
-            .is_some_and(|s| s.moving && s.moving_to == Some(waiter))
+        self.moving_to(window, waiter)
     }
 
     pub fn slot_id(&self, window: WindowId) -> Option<u64> {
@@ -569,10 +567,34 @@ impl Turns {
     /// window starts (#501), whether or not it has a turn yet.
     pub fn placing_within(&mut self, window: WindowId, from: DisplayId, to: DisplayId) -> u64 {
         self.moved_within(window, from, to);
+        self.mark_placement(window)
+    }
+
+    /// A stray claim or guard retry moves the window without transferring
+    /// the turn. Invalidate a lookup already in progress as well (#517, #520).
+    pub fn placing(&mut self, window: WindowId) -> u64 {
+        if let Some(slot) = self.slots.get_mut(&window) {
+            slot.moves += 1;
+        }
+        self.mark_placement(window)
+    }
+
+    fn mark_placement(&mut self, window: WindowId) -> u64 {
         self.next_move_token += 1;
         let token = self.next_move_token;
         self.placing.entry(window).or_default().insert(token);
         token
+    }
+
+    /// A minimized window or a hidden app still owns its window id (#521).
+    pub fn forget_if_missing(
+        &mut self,
+        window: WindowId,
+        look: Look,
+        listed_pid: Option<i32>,
+    ) -> bool {
+        self.slot(window).is_some_and(|s| Some(s.pid) != listed_pid)
+            && self.forget_unseen(window, look)
     }
 
     /// The placement `token` landed or rolled back. Other placements of

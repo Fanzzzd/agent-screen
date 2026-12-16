@@ -27,6 +27,60 @@ fn in_line(d: &Displays<()>) -> Vec<DisplayId> {
 }
 
 #[test]
+fn a_guard_retry_invalidates_a_lookup_without_changing_the_holder() {
+    let mut d = waiting();
+    let look = d.turns.look_start(123).unwrap();
+    let retry = d.turns.placing(123);
+    assert_eq!(d.turns.look_start(123), None);
+    d.turns.placed(123, retry);
+    assert!(!d.turns.forget_unseen(123, look));
+    assert_eq!(d.turns.slot(123).unwrap().holder, 7);
+    assert_eq!(in_line(&d), vec![8]);
+    assert!(d.turns.look_start(123).is_some());
+}
+
+#[test]
+fn overlapping_stray_claims_protect_the_line_through_failure_and_success() {
+    let mut d = waiting();
+    let look = d.turns.look_start(123).unwrap();
+    let before = d.get(7).unwrap().records.get(&123).cloned();
+    let (serial, first) = d.claim_stray(7, wecom()).unwrap();
+    let (_, second) = d.claim_stray(7, wecom()).unwrap();
+    d.restore_record_on_if(7, 123, Some(serial), before);
+    d.turns.placed(123, first);
+    assert_eq!(d.turns.look_start(123), None, "second claim still running");
+    d.turns.placed(123, second);
+    assert!(d.turns.look_start(123).is_some());
+    assert!(!d.turns.forget_unseen(123, look));
+    assert_eq!(in_line(&d), vec![8]);
+}
+
+#[test]
+fn a_failed_stray_claim_releases_the_mark_and_keeps_the_turn() {
+    let mut d = waiting();
+    let look = d.turns.look_start(123).unwrap();
+    let before = d.get(7).unwrap().records.get(&123).cloned();
+    let (serial, token) = d.claim_stray(7, wecom()).unwrap();
+    assert!(d.turns.look_start(123).is_none());
+    d.restore_record_on_if(7, 123, Some(serial), before.clone());
+    d.turns.placed(123, token);
+    assert_eq!(d.get(7).unwrap().records.get(&123), before.as_ref());
+    assert!(d.turns.look_start(123).is_some());
+    assert!(!d.turns.forget_unseen(123, look));
+    assert_eq!(in_line(&d), vec![8]);
+}
+
+#[test]
+fn a_hidden_or_minimized_window_is_still_listed_for_its_process() {
+    let mut d = waiting();
+    let look = d.turns.look_start(123).unwrap();
+    assert!(!d.turns.forget_if_missing(123, look, Some(30)));
+    assert_eq!(in_line(&d), vec![8]);
+    // An id reused by a different process is not the window we waited for.
+    assert!(d.turns.forget_if_missing(123, look, Some(31)));
+}
+
+#[test]
 fn a_miss_forgets_the_turn_when_nothing_moved() {
     let mut d = waiting();
     let look = d.turns.look_start(123).unwrap();

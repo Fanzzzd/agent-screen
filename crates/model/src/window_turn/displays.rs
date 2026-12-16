@@ -220,9 +220,15 @@ impl<H> Displays<H> {
     /// the turn mid-move. With no turn left the call answers that, and
     /// its repeat finds the window wherever it is (#513).
     pub fn turn_landed(&self, window: WindowId, id: DisplayId) -> bool {
+        self.turn_landed_by(window, id, u64::MAX)
+    }
+
+    /// The next check may be late. Only a move committed by the deadline
+    /// lets that call apply its frame (#526).
+    pub fn turn_landed_by(&self, window: WindowId, id: DisplayId, deadline_ms: u64) -> bool {
         self.turns
             .slot(window)
-            .is_some_and(|s| s.holder == id && !s.moving)
+            .is_some_and(|s| s.holder == id && !s.moving && s.landed_ms <= deadline_ms)
     }
 
     /// Rule 15: the windows display `id` has that go on by turn, not home
@@ -554,6 +560,7 @@ impl<H> Displays<H> {
         }
         let went = slot.away.as_ref().is_some_and(|a| a.from == prev);
         slot.holder = to;
+        slot.landed_ms = now_ms;
         slot.turn = back.as_ref().map_or(Turn::Use, |b| b.turn);
         slot.released = slot.turn == Turn::Free;
         slot.purpose = back
