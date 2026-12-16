@@ -7,25 +7,52 @@
 //! where its app put it once it has taken it back before, so a window
 //! released while still on an Agent Display can stay there, out of sight.
 
+use crate::host::Instant;
 use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
-use crate::stranding::usable_frame;
+use crate::stranding::{Sighting, Strandings, usable_frame};
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::time::Duration;
+
+pub(crate) const STRANDED_GRACE: Duration = Duration::from_secs(3);
+
+/// A reservation alone never claims a user's window. Once claimed, a
+/// window stays protected until both the claim and the last move end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Protection {
+    #[default]
+    Unclaimed,
+    Claimed {
+        display: u32,
+        generation: u64,
+    },
+    UntilMoveEnds {
+        display: u32,
+    },
+}
+
+impl Protection {
+    fn display(self) -> Option<u32> {
+        match self {
+            Self::Unclaimed => None,
+            Self::Claimed { display, .. } | Self::UntilMoveEnds { display } => Some(display),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Window {
+    moves: usize,
+    protection: Protection,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Claims {
     displays: BTreeSet<u32>,
-    /// Each claimed window, by the display it is on or on its way to.
-    windows: BTreeMap<u32, u32>,
-    /// Each claimed window's generation, new at every claim, the same
-    /// display again included: a claim that changed since it was looked at
-    /// is not the one looked at (`stranding`).
-    generations: BTreeMap<u32, u64>,
+    /// Claimed or moving windows. Only protected windows go in the file.
+    windows: BTreeMap<u32, Window>,
     next_generation: u64,
-    /// Windows a move of Agent Screen's is taking somewhere now, each with
-    /// how many moves.
-    moving: BTreeMap<u32, usize>,
 }
 
 impl Claims {
@@ -33,9 +60,7 @@ impl Claims {
         Self {
             displays: BTreeSet::new(),
             windows: BTreeMap::new(),
-            generations: BTreeMap::new(),
             next_generation: 0,
-            moving: BTreeMap::new(),
         }
     }
 
@@ -46,15 +71,18 @@ impl Claims {
     /// A display gone: its windows are nobody's to claim any more.
     pub fn remove_display(&mut self, display: u32) -> bool {
         let had = self.displays.remove(&display);
-        let before = self.windows.len();
-        self.windows.retain(|_, d| *d != display);
-        let windows = &self.windows;
-        self.generations.retain(|w, _| windows.contains_key(w));
-        had || self.windows.len() != before
+        self.windows.retain(|_, window| {
+            if window.protection.display() == Some(display) {
+                window.protection = Protection::Unclaimed;
+                return window.moves > 0;
+            }
+            true
+        });
+        had
     }
 
     pub fn display_of(&self, window: u32) -> Option<u32> {
-        self.windows.get(&window).copied()
+        self.windows.get(&window)?.protection.display()
     }
 
     pub fn has_display(&self, display: u32) -> bool {
@@ -68,36 +96,49 @@ impl Claims {
             return false;
         }
         self.next_generation += 1;
-        self.generations.insert(window, self.next_generation);
-        self.windows.insert(window, display) != Some(display)
+        let state = self.windows.entry(window).or_default();
+        let changed = state.protection.display() != Some(display);
+        state.protection = Protection::Claimed {
+            display,
+            generation: self.next_generation,
+        };
+        changed
     }
 
     /// A move of a window begins. A claimed window's claim gets a new
     /// generation, so whatever was read of it before isn't trusted.
     pub fn begin_move(&mut self, window: u32) {
-        *self.moving.entry(window).or_insert(0) += 1;
+        self.windows.entry(window).or_default().moves += 1;
         self.renew(window);
     }
 
     /// A move of a window ended, done or not. A claimed window's claim gets
     /// a new generation: a frame read while it moved is stale.
-    pub fn end_move(&mut self, window: u32) {
-        if let Some(count) = self.moving.get_mut(&window) {
-            *count -= 1;
-            if *count == 0 {
-                self.moving.remove(&window);
-            }
+    pub fn end_move(&mut self, window: u32) -> bool {
+        let Some(state) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        state.moves = state.moves.saturating_sub(1);
+        if state.moves == 0 && !matches!(state.protection, Protection::Claimed { .. }) {
+            let released = state.protection.display().is_some();
+            self.windows.remove(&window);
+            return released;
         }
         self.renew(window);
+        false
     }
 
     /// Whether a move of the window is under way.
     pub fn is_moving(&self, window: u32) -> bool {
-        self.moving.contains_key(&window)
+        self.windows.get(&window).is_some_and(|w| w.moves > 0)
     }
 
     fn renew(&mut self, window: u32) {
-        if let Some(generation) = self.generations.get_mut(&window) {
+        if let Some(Window {
+            protection: Protection::Claimed { generation, .. },
+            ..
+        }) = self.windows.get_mut(&window)
+        {
             self.next_generation += 1;
             *generation = self.next_generation;
         }
@@ -105,19 +146,39 @@ impl Claims {
 
     /// The generation of a window's claim, None when it isn't claimed.
     pub fn generation_of(&self, window: u32) -> Option<u64> {
-        self.generations.get(&window).copied()
+        match self.windows.get(&window)?.protection {
+            Protection::Claimed { generation, .. } => Some(generation),
+            Protection::Unclaimed | Protection::UntilMoveEnds { .. } => None,
+        }
     }
 
-    /// The claimed windows with the display each is claimed for, in id
-    /// order.
+    /// The protected windows in file order, with their display.
     pub fn windows(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.windows.iter().map(|(&w, &d)| (w, d))
+        self.windows
+            .iter()
+            .filter_map(|(&id, window)| window.protection.display().map(|display| (id, display)))
+    }
+
+    fn protected_windows(&self) -> impl Iterator<Item = u32> + '_ {
+        self.windows().map(|(id, _)| id)
     }
 
     /// Release a window's claim only while it is still the claim of
     /// `generation`: one made again since stays.
     pub fn release_if(&mut self, window: u32, generation: u64) -> bool {
-        self.generation_of(window) == Some(generation) && self.release(window)
+        !self.is_moving(window)
+            && self.generation_of(window) == Some(generation)
+            && self.release(window)
+    }
+
+    /// A return confirmed off every Agent Display can finish its own move,
+    /// but cannot release a claim made during the frame lookup.
+    pub fn returned(&mut self, window: u32, observed: Option<u64>) -> bool {
+        match self.generation_of(window) {
+            None => true,
+            current if current == observed => self.release(window),
+            _ => false,
+        }
     }
 
     /// The claimed display whose bounds are `target`, among the `online`
@@ -157,13 +218,23 @@ impl Claims {
     }
 
     pub fn release(&mut self, window: u32) -> bool {
-        self.generations.remove(&window);
-        self.windows.remove(&window).is_some()
+        let Some(state) = self.windows.get_mut(&window) else {
+            return false;
+        };
+        let Protection::Claimed { display, .. } = state.protection else {
+            return false;
+        };
+        if state.moves > 0 {
+            state.protection = Protection::UntilMoveEnds { display };
+        } else {
+            self.windows.remove(&window);
+        }
+        true
     }
 
     /// Nothing to claim: the claim file should not exist.
     pub fn is_empty(&self) -> bool {
-        self.displays.is_empty() && self.windows.is_empty()
+        self.displays.is_empty()
     }
 
     /// The claim file's contents, version 1.
@@ -174,7 +245,7 @@ impl Claims {
         format!(
             "{{\"version\":1,\"displays\":[{}],\"windows\":[{}]}}",
             list(&mut self.displays.iter().copied()),
-            list(&mut self.windows.keys().copied())
+            list(&mut self.protected_windows())
         )
     }
 }
@@ -247,6 +318,13 @@ pub fn move_claim(purpose: MoveFor, onto_claimed: bool) -> MoveClaim {
     }
 }
 
+/// Only an unclaimed window can stay in its restored `AeroSpace` workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceReturn {
+    Defer,
+    Ready { previous: Option<u32> },
+}
+
 /// Desired claims survive a failed publication. Only `published` describes
 /// the last successful file, so even an idempotent later operation retries
 /// while desired state and that snapshot differ.
@@ -254,6 +332,7 @@ pub fn move_claim(purpose: MoveFor, onto_claimed: bool) -> MoveClaim {
 pub struct Publication {
     desired: Claims,
     published: Claims,
+    strandings: Strandings,
 }
 
 impl Publication {
@@ -261,6 +340,7 @@ impl Publication {
         Self {
             desired: Claims::new(),
             published: Claims::new(),
+            strandings: Strandings::new(),
         }
     }
 
@@ -271,15 +351,72 @@ impl Publication {
         &self.published
     }
 
-    /// Change what the claim file never shows, such as which windows are
-    /// moving: nothing is written.
-    pub fn note(&mut self, apply: impl FnOnce(&mut Claims)) {
-        apply(&mut self.desired);
+    /// Regather and tidy share one observation history. Time alone never
+    /// changes protection. A second frame read must confirm each candidate.
+    pub fn observe(&mut self, layout: u64, seen: &[Sighting], now: Instant) -> Vec<Sighting> {
+        self.strandings.due(layout, seen, now, STRANDED_GRACE)
+    }
+
+    /// Commit only observations that still match under the publication
+    /// lock. A move or a fresh claim on the same display supersedes them.
+    pub fn reconcile<E>(
+        &mut self,
+        due: &[Sighting],
+        confirmed: &[Sighting],
+        persist: impl FnOnce(&Claims) -> Result<(), E>,
+    ) -> Result<Vec<u32>, E> {
+        let mut released = Vec::new();
+        self.publish(
+            false,
+            |claims| {
+                for &(window, generation) in due {
+                    if confirmed.contains(&(window, generation))
+                        && claims.release_if(window, generation)
+                    {
+                        released.push(window);
+                    }
+                }
+                !released.is_empty()
+            },
+            persist,
+        )?;
+        Ok(released)
+    }
+
+    /// Starting a move changes no file membership. Its end can release a
+    /// protected window, so that goes through `publish`.
+    pub fn begin_move(&mut self, window: u32) {
+        self.desired.begin_move(window);
+    }
+
+    /// A workspace filing needs an immediate withdrawal, never a release
+    /// queued behind a move. If publication fails the command won't run,
+    /// so keep protecting the window on subsequent retries too.
+    pub fn withdraw_for_workspace<E>(
+        &mut self,
+        window: u32,
+        persist: impl FnOnce(&Claims) -> Result<(), E>,
+    ) -> Result<WorkspaceReturn, E> {
+        if self.desired.is_moving(window) {
+            return Ok(WorkspaceReturn::Defer);
+        }
+        let previous = self.desired.display_of(window);
+        if let Err(error) = self.publish(false, |c| c.release(window), persist) {
+            if let Some(display) = previous {
+                self.desired.claim(window, display);
+            }
+            return Err(error);
+        }
+        Ok(WorkspaceReturn::Ready { previous })
     }
 
     /// Whether the last publication failed and the file lags behind.
     pub fn is_dirty(&self) -> bool {
-        self.desired.to_json() != self.published.to_json()
+        self.desired.displays != self.published.displays
+            || self
+                .desired
+                .protected_windows()
+                .ne(self.published.protected_windows())
     }
 
     /// Write the desired claims again if the file lags behind them, as
@@ -295,7 +432,7 @@ impl Publication {
         persist: impl FnOnce(&Claims) -> Result<(), E>,
     ) -> Result<(), E> {
         apply(&mut self.desired);
-        if force || self.desired.to_json() != self.published.to_json() {
+        if force || self.is_dirty() {
             persist(&self.desired)?;
         }
         // The file names windows, not their displays: a claimed window
@@ -335,6 +472,8 @@ pub fn stale_claim_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod protection;
 
     #[test]
     fn only_an_agents_move_onto_a_claimed_display_claims() {

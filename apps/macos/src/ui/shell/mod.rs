@@ -313,10 +313,7 @@ pub(crate) struct Shell {
     /// Whether AeroSpace leaves Agent Displays alone; None without AeroSpace.
     aerospace: Option<Ignoring>,
     guard_generation: u64,
-    /// The latest display change's regather; an older one stops.
-    regather_generation: u64,
-    /// The regather that runs, if one does.
-    regather_running: Option<u64>,
+    regather: regather::RegatherState,
     /// Moves of stray windows to their display's Space asked so far.
     space_moves: agent_screen_model::spaces::MoveTracker,
     /// A look for windows on hidden Spaces runs, and whether another
