@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Decides whether a pull request needs the macOS build: lists the paths
+# Decides whether a change needs the macOS build: lists the paths
 # that changed between two commits, or reads them from stdin, one per
 # line, and prints macos=true or macos=false for $GITHUB_OUTPUT. A rename
 # lists its old and new path.
@@ -7,8 +7,22 @@
 # The build is skipped only when every path is documentation the macOS job
 # never reads. Any other path, or no path at all, runs it. When git fails,
 # the script fails and prints no answer, even if git listed some paths.
-# Usage: ci-paths.sh <base> <head>, or ci-paths.sh < paths
+# Usage: ci-paths.sh --event, ci-paths.sh <base> <head>, or ci-paths.sh < paths
 set -euo pipefail
+
+if [[ "${1:-}" == --event ]]; then
+  if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+    exec "$0" HEAD^1 HEAD
+  fi
+  if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main &&
+        -n "${BEFORE:-}" && -n "${AFTER:-}" ]] &&
+      git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
+      git cat-file -e "$AFTER^{commit}" 2>/dev/null; then
+    exec "$0" "$BEFORE" "$AFTER"
+  fi
+  echo macos=true
+  exit 0
+fi
 
 if (($# == 2)); then
   list="$(git diff --name-only --no-renames "$1" "$2")"

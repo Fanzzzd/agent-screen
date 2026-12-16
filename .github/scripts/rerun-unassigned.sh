@@ -11,7 +11,7 @@
 # 44635926113, 19 to 20 November, each followed a workflow_run of the
 # attempt before), so MAX_ATTEMPTS is what bounds the reruns.
 #
-# Usage: rerun-unassigned.sh <run id>
+# Usage: rerun-unassigned.sh <run id> | --scheduled
 # Env: GH_TOKEN, GITHUB_REPOSITORY; MAX_ATTEMPTS (default 3: two reruns);
 # DRY_RUN=1 prints the verdict without rerunning; ATTEMPT picks an older
 # attempt, with DRY_RUN, to check the verdict on past runs.
@@ -26,9 +26,35 @@ unassigned='was not acquired by Runner'
 # failed jobs reruns it too.
 summary='CI passed'
 
-IFS=$'\t' read -r latest_attempt event head_sha head_branch workflow_id workflow_name < <(
-  gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_sha, .head_branch, .workflow_id, .name] | @tsv')
-attempt="${ATTEMPT:-$latest_attempt}"
+if [[ "$run" == --scheduled ]]; then
+  # Query each workflow separately to exclude unrelated runs. Bound the
+  # scan to one day and let a later tick catch delayed schedules.
+  since="$(jq -nr 'now - 86400 | todate')"
+  failed=0
+  for workflow in ci release nightly; do
+    ids="$(gh api --paginate --method GET "repos/$repo/actions/workflows/$workflow.yml/runs" \
+      -f created=">=$since" -f per_page=100 |
+      jq -r '.workflow_runs[] | select(.run_attempt == 2 and .status == "completed"
+        and (.conclusion == "failure" or .conclusion == "cancelled")
+        and (.updated_at | fromdate) <= (now - 1200)) | .id')"
+    for id in $ids; do
+      # Re-read the run before acting. It may have been retried manually.
+      EXPECT_ATTEMPT=2 "$0" "$id" || failed=1
+    done
+  done
+  exit "$failed"
+fi
+
+IFS=$'\t' read -r latest_attempt event head_sha head_branch workflow_id workflow_name status conclusion < <(
+  gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_sha, .head_branch, .workflow_id, .name, .status, .conclusion] | @tsv')
+attempt="$latest_attempt"
+if [[ "${DRY_RUN:-0}" == 1 && -n "${ATTEMPT:-}" ]]; then
+  attempt="$ATTEMPT"
+elif [[ "$latest_attempt" != "${EXPECT_ATTEMPT:-1}" || "$status" != completed ||
+      ( "$conclusion" != failure && "$conclusion" != cancelled ) ]]; then
+  echo "Run $run is no longer eligible for this retry."
+  exit 0
+fi
 jobs="$(gh api --paginate "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=100" \
   --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.id)\t\(.name)"')"
 
