@@ -155,7 +155,7 @@ pub(crate) const TILE_HINT_DELAY: std::time::Duration = std::time::Duration::fro
 /// A window being dragged by its title bar, from the user's desktop.
 struct Drag {
     target: WindowTarget,
-    frame: Rect,
+    start: agent_screen_model::stranding::HomePosition,
     last_check: Instant,
 }
 

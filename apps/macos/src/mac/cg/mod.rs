@@ -329,6 +329,7 @@ pub(crate) fn screens() -> Vec<agent_screen_model::stranding::Screen> {
             let (vendor, model) = vendor_model(id);
             agent_screen_model::stranding::Screen {
                 id,
+                serial: serial(id),
                 bounds: display_bounds(id),
                 role: crate::model::DisplayRole::from_hardware(vendor, model, false),
             }

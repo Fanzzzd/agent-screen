@@ -299,6 +299,7 @@ proptest! {
 
         let target = WindowTarget { window_id, pid };
         let home = from_handover.then(|| Home {
+            display: None,
             frame: Rect::new(10.0, 20.0, 600.0, 400.0),
             workspace: Some("2".into()),
             minimized: false,

@@ -9,8 +9,15 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
 }
 
 fn screen(id: u32, bounds: Rect, role: DisplayRole) -> Screen {
-    Screen { id, bounds, role }
+    Screen {
+        id,
+        serial: id,
+        bounds,
+        role,
+    }
 }
+
+mod home;
 
 /// The 0.1.54 incident: spares 733 to 737, the built-in back at 0,0.
 fn incident() -> (Claims, Vec<Screen>) {
@@ -462,11 +469,7 @@ enum To {
 fn returns(placement: Placement, main: u32, screens: &[Screen]) -> To {
     match return_to(placement, main, screens) {
         Return::Home { frame, screen } => {
-            assert_eq!(
-                Placement::Restore(frame),
-                placement,
-                "Home is the frame asked"
-            );
+            assert!(matches!(placement, Placement::Restore { frame: asked, .. } if asked == frame));
             To::Home(screen.id)
         }
         Return::Placed { frame, screen } => {
@@ -492,8 +495,12 @@ fn centered() -> Placement {
 }
 
 /// A window to restore, its middle at `x`, `y`.
-fn restore_at(x: f64, y: f64) -> Placement {
-    Placement::Restore(rect(x - 200.0, y - 150.0, 400.0, 300.0))
+fn restore_at(screen: Screen, x: f64, y: f64) -> Placement {
+    let frame = rect(x - 200.0, y - 150.0, 400.0, 300.0);
+    Placement::Restore {
+        frame,
+        display: home_display(frame, &[screen], |_| None),
+    }
 }
 
 #[test]
@@ -542,8 +549,8 @@ fn an_agent_display_main_and_a_closet_on_the_first_user_display() {
 fn a_return_goes_where_the_window_came_from_while_that_is_clear() {
     let built_in = rect(0.0, 0.0, 1512.0, 982.0);
     let external = rect(1512.0, 0.0, 1920.0, 1080.0);
-    let came_from = restore_at(2000.0, 500.0);
     let users = [screen(1, built_in, User), screen(2, external, User)];
+    let came_from = restore_at(users[1], 2000.0, 500.0);
     assert_eq!(returns(came_from, 1, &users), To::Home(2));
     // A spare sits where the built-in was: its point is no user's place.
     let spare_at_origin = [
@@ -551,7 +558,7 @@ fn a_return_goes_where_the_window_came_from_while_that_is_clear() {
         screen(2, external, User),
     ];
     assert_eq!(
-        returns(restore_at(100.0, 100.0), 736, &spare_at_origin),
+        returns(restore_at(users[0], 100.0, 100.0), 736, &spare_at_origin),
         To::Placed(2)
     );
     // The closet covers the point and the external's middle: the main
@@ -569,7 +576,7 @@ fn a_return_goes_where_the_window_came_from_while_that_is_clear() {
         screen(2, external, User),
     ];
     assert_eq!(
-        returns(restore_at(100.0, 100.0), 1, &covered),
+        returns(restore_at(users[0], 100.0, 100.0), 1, &covered),
         To::Placed(2)
     );
 }
@@ -603,7 +610,7 @@ fn a_closet_on_the_home_point_but_not_the_displays_middle_centers() {
     let closet = screen(3, rect(0.0, 0.0, 400.0, 300.0), Closet);
     // The frame's middle is on the closet: never Home, centered instead.
     assert_eq!(
-        return_to(restore_at(100.0, 100.0), 1, &[built_in, closet]),
+        return_to(restore_at(built_in, 100.0, 100.0), 1, &[built_in, closet]),
         Return::Placed {
             frame: rect(556.0, 341.0, 400.0, 300.0),
             screen: built_in
