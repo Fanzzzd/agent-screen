@@ -1,12 +1,13 @@
 use super::super::Button;
 use super::super::PrepareError;
-use super::super::mouse::PointerSource;
+use super::super::mouse::{PointerSource, ViewerHit};
 use super::super::worker::{PostedDown, Press, Worker};
 use crate::mac::app_turn;
-use crate::model::WindowTarget;
+use crate::model::{Rect, WindowTarget};
 use objc2_core_graphics::CGEventFlags;
 
 const PREVIOUS: (f64, f64) = (27.0, 32.0);
+const OFFSCREEN: Rect = Rect::new(-1e9, -1e9, 800., 600.);
 
 // Recovery can post an up only to a synthetic target that cannot
 // name a process or a window on this Mac.
@@ -102,7 +103,7 @@ fn viewer_up_timeout_does_not_block_the_next_hover() {
             display: 42,
             content: [0., 0., 100., 100.],
             height: 100.,
-            bounds: crate::model::Rect::new(500., 100., 101., 101.),
+            bounds: Rect::new(500., 100., 101., 101.),
         }),
         false,
     );
@@ -272,7 +273,7 @@ fn viewer_hover_without_takeover_leaves_the_agents_release_for_retry() {
             .await;
         assert_eq!(released, Some(false));
         assert_eq!(forwarder.take_busy(), Some(refusal));
-        forwarder.mouse_moved((-1e9, -1e9), CGEventFlags::empty());
+        forwarder.mouse_moved_in(OFFSCREEN.mid(), CGEventFlags::empty(), || OFFSCREEN);
         let retry = forwarder
             .button(PREVIOUS, false, crate::keychord::Modifiers::default(), None)
             .await;
@@ -303,7 +304,7 @@ fn viewer_hover_retries_a_timed_out_takeover_release_without_a_press() {
         assert_eq!(forwarder.take_busy(), Some(refusal));
         // No handback or new press. The first Viewer hover after the
         // turn frees must both finish the release and reach hit testing.
-        forwarder.mouse_moved((-1e9, -1e9), CGEventFlags::empty());
+        forwarder.mouse_moved_in(OFFSCREEN.mid(), CGEventFlags::empty(), || OFFSCREEN);
         assert_eq!(
             forwarder
                 .run(|w| (w.posted.is_none(), w.cache.is_some()))
@@ -312,6 +313,35 @@ fn viewer_hover_retries_a_timed_out_takeover_release_without_a_press() {
         );
         assert!(forwarder.agent_stopped());
     });
+}
+
+#[test]
+fn viewer_press_and_hover_locate_after_takeover_recovery_or_cancel_offline() {
+    let refusal = timeout(i32::MAX - 14);
+    app_turn::bind(81);
+    let moved = OFFSCREEN.offset(1400., -200.);
+    for action in [ViewerHit::Press, ViewerHit::Hover] {
+        for current in [moved, Rect::default()] {
+            let mut worker = dragging(refusal.pid(), true);
+            app_turn::note(refusal);
+            worker.release_for_takeover();
+            assert_eq!(app_turn::job_done(), Some(refusal));
+            // While the App Turn is refused, even looking up the
+            // hit-test point would be too early.
+            app_turn::note(refusal);
+            assert_eq!(
+                worker.viewer_hit_point(PREVIOUS, action, || panic!("still waiting")),
+                None
+            );
+            assert_eq!(app_turn::job_done(), Some(refusal));
+            let point = worker.viewer_hit_point(PREVIOUS, action, || current);
+            assert_eq!(app_turn::job_done(), None);
+            assert!(worker.posted.is_none());
+            let expected =
+                (current == moved).then_some((moved.x + PREVIOUS.0, moved.y + PREVIOUS.1));
+            assert_eq!(point, expected);
+        }
+    }
 }
 
 #[test]

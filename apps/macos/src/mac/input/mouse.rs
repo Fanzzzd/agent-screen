@@ -11,12 +11,18 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::{What, release_button};
 use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
-use agent_screen_model::viewer_gesture::{GrabProgress, Token};
+use agent_screen_model::viewer_gesture::{GrabProgress, Token, global};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+
+#[derive(Clone, Copy)]
+pub(super) enum ViewerHit {
+    Press,
+    Hover,
+}
 
 /// Takeover stops queued agent input. The user's own Viewer input
 /// must still get through.
@@ -322,9 +328,6 @@ impl Worker {
         if button != Button::Left {
             return false;
         }
-        if !self.ready_for_press() {
-            return false;
-        }
         let hit = self.hit(at, true);
         record_hit(hit);
         let Some(hit) = hit else {
@@ -501,22 +504,42 @@ impl Worker {
         sent
     }
 
+    /// Resolve the Viewer point only after any pending release. A display
+    /// can move or go offline while the previous app holds its turn.
+    pub(super) fn viewer_hit_point(
+        &mut self,
+        local: (f64, f64),
+        action: ViewerHit,
+        bounds: impl FnOnce() -> Rect,
+    ) -> Option<(f64, f64)> {
+        let ready = match action {
+            ViewerHit::Press => self.ready_for_press(),
+            // Hover alone is not Takeover (ADR 0004).
+            ViewerHit::Hover => {
+                if self
+                    .posted
+                    .as_ref()
+                    .is_some_and(|g| g.press == Press::TakeoverRelease)
+                {
+                    self.release_agent_button();
+                    self.cache = None;
+                }
+                self.posted.is_none()
+            }
+        };
+        if !ready {
+            return None;
+        }
+        let current = bounds();
+        global(local, current).filter(|&at| current.contains(at))
+    }
+
     pub(super) fn mouse_moved(
         &mut self,
         to: (f64, f64),
         flags: CGEventFlags,
         source: PointerSource<'_>,
     ) -> bool {
-        // Hover alone is not Takeover (ADR 0004). Leave an agent's
-        // refused up for its own retry unless Takeover cleanup failed.
-        if matches!(source, PointerSource::Viewer)
-            && self
-                .posted
-                .as_ref()
-                .is_some_and(|g| g.press == Press::TakeoverRelease)
-        {
-            self.release_agent_button();
-        }
         if self.posted.is_some() {
             return false;
         }

@@ -1,7 +1,7 @@
 use super::Button;
 use super::ViewerDragGuard;
 use super::drag::{held, keep_on_display};
-use super::mouse::PointerSource;
+use super::mouse::{PointerSource, ViewerHit};
 use super::probe::{Probe, inspect_loop};
 use super::routing::hits;
 use super::worker::Worker;
@@ -26,6 +26,7 @@ type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 #[derive(Clone)]
 pub(crate) struct Forwarder {
     jobs: mpsc::Sender<Job>,
+    display: Option<crate::model::DisplayId>,
     /// Set while the user has taken the display over: an agent's typing or
     /// drag still running stops at its next step.
     pub(super) stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -99,6 +100,7 @@ impl Forwarder {
             .expect("focus thread");
         Self {
             jobs,
+            display,
             stopped,
             takeover_epoch: std::sync::Arc::default(),
             probe,
@@ -269,7 +271,16 @@ impl Forwarder {
         }
         self.send(move |w| {
             let locate = |point| global(point, cg::display_bounds(post.display));
-            let point = locate(post.at);
+            let point = if post.phase == Step::Down {
+                if !GESTURE.lock().live(post.token) {
+                    return;
+                }
+                w.viewer_hit_point(post.at, ViewerHit::Press, || {
+                    cg::display_bounds(post.display)
+                })
+            } else {
+                locate(post.at)
+            };
             if point.is_none() && post.phase != Step::Up {
                 return;
             }
@@ -369,9 +380,28 @@ impl Forwarder {
     }
 
     pub(crate) fn mouse_moved(&self, to: (f64, f64), flags: CGEventFlags) {
+        let Some(display) = self.display else { return };
+        self.mouse_moved_in(to, flags, move || cg::display_bounds(display));
+    }
+
+    pub(super) fn mouse_moved_in(
+        &self,
+        to: (f64, f64),
+        flags: CGEventFlags,
+        bounds: impl Fn() -> Rect + Send + 'static,
+    ) {
+        // Unlike a Viewer press, hover arrives in global coordinates.
+        // Keep its display-local position across the queue and release wait.
+        let original = bounds();
+        if !original.contains(to) {
+            return;
+        }
+        let local = (to.0 - original.x, to.1 - original.y);
         self.send(move |w| {
             w.drag_guard = None;
-            w.mouse_moved(to, flags, PointerSource::Viewer);
+            if let Some(at) = w.viewer_hit_point(local, ViewerHit::Hover, bounds) {
+                w.mouse_moved(at, flags, PointerSource::Viewer);
+            }
         });
     }
 
