@@ -67,8 +67,10 @@ jobs:
           # several base branches, so never guess which one requested CI.
           PR_NUMBER="$(jq -r '.workflow_run.pull_requests[]?.number' "$GITHUB_EVENT_PATH")"
           if [[ -z "$PR_NUMBER" ]]; then
-            PR_NUMBER="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" -f state=open \
-              --paginate --jq '.[].number')"
+            # The PR that requested CI may already have closed.
+            PR_NUMBER="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$HEAD" -f state=all --paginate |
+              jq -r --argjson fork "$FORK_ID" --arg branch "${HEAD#*:}" --arg sha "$SHA" '
+                .[] | select(.head.repo.id == $fork and .head.ref == $branch and .head.sha == $sha) | .number')"
           fi
           if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
             echo "No unique pull request for this CI run. Skipping the reminder."
