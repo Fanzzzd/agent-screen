@@ -4,14 +4,14 @@ use super::turn::{TURN, warp};
 use crate::mac::{
     activity, cg,
     cursor_guard::with_user_displays,
-    input::uptime_ns,
+    real_input::clock::{Stamp, now},
     viewer_input::{GESTURE, private_press},
     windows,
 };
 use agent_screen_model::{
     model::{DisplayRole, WindowTarget},
     pointer_turn::{Pause, PointerAction, PointerTurn, ReleasePointer},
-    viewer_gesture::{PointerInput, Post, STALE_NS, Token, global, within_click_slop},
+    viewer_gesture::{PointerInput, Post, STALE, Token, global},
     viewer_press::Phase,
 };
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
@@ -83,7 +83,7 @@ pub(crate) fn post_viewer(
 ) -> bool {
     let up = post.phase == Phase::Up;
     let bounds = cg::display_bounds(post.display);
-    let check = GESTURE.lock().check_placement(post, bounds, uptime_ns());
+    let check = GESTURE.lock().check_placement(post, bounds, now());
     if let Err(reason) = check {
         return plain(post, send, reason);
     }
@@ -100,11 +100,9 @@ pub(crate) fn post_viewer(
     let at = (point.x, point.y);
     let mut gesture = GESTURE.lock();
     let mut turn = TURN.lock();
-    let now = uptime_ns();
+    let now = now();
     let check = gesture.check_placement(post, bounds, now).and_then(|()| {
-        if !bounds.contains(at)
-            || (up && !global(post.at, bounds).is_some_and(|mapped| within_click_slop(mapped, at)))
-        {
+        if !bounds.contains(at) || (up && global(post.at, bounds) != Some(at)) {
             return Err("target_mismatch");
         }
         if continuing && !with_user_displays(|users| !users.is_empty()) {
@@ -116,7 +114,7 @@ pub(crate) fn post_viewer(
         if let Some(home) = home {
             let saved = home?;
             let current = super::cursor_location().ok_or("cursor_unavailable")?;
-            if !within_click_slop(saved, current) {
+            if saved != current {
                 return Err("cursor_moved");
             }
             with_user_displays(|users| turn.place(bounds, saved, now, users))
@@ -140,9 +138,7 @@ pub(crate) fn post_viewer(
                     if ms == 0 || !schedule(serial, Duration::from_millis(ms), Timer::Release) {
                         restore(&mut turn, serial);
                     }
-                } else if !continuing
-                    && !schedule(serial, Duration::from_nanos(STALE_NS), Timer::Drag)
-                {
+                } else if !continuing && !schedule(serial, STALE, Timer::Drag) {
                     gesture.stop_tracking(post.token);
                     restore(&mut turn, serial);
                 }
@@ -191,10 +187,8 @@ fn schedule(serial: ReleasePointer, delay: Duration, timer: Timer) -> bool {
                     let Some(end) = turn.expiry(serial) else {
                         return;
                     };
-                    let remaining = end.saturating_sub(uptime_ns());
-                    if remaining > 0
-                        && schedule(serial, Duration::from_nanos(remaining), Timer::Drag)
-                    {
+                    let remaining = end.0.saturating_sub(now().0);
+                    if !remaining.is_zero() && schedule(serial, remaining, Timer::Drag) {
                         return;
                     }
                     if let Some(token) = turn.held() {
@@ -238,7 +232,7 @@ fn restore(turn: &mut PointerTurn, serial: ReleasePointer) -> Option<Point> {
         && cg::display_change_state() == before
         && warp(point)
     {
-        let end = uptime_ns();
+        let end = now();
         turn.released(serial, Some(end));
         super::release_log::returned(serial, end);
         cursor::hide();
@@ -277,7 +271,7 @@ pub(super) fn preempt(turn: &mut PointerTurn) -> Option<Point> {
 }
 
 /// Invalidate even a queued up before the tap tests the next press.
-pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: u64, at: Point) -> Option<Point> {
+pub(crate) fn interrupt_viewer(input: PointerInput, timestamp: Stamp, at: Point) -> Option<Point> {
     let mut gesture = GESTURE.lock();
     gesture.sample(input, timestamp);
     let mut turn = TURN.lock();

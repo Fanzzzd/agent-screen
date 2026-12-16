@@ -1,5 +1,5 @@
 //! A click-through copy of the attached cursor at its saved hot spot.
-use super::{DispatchQueue, Duration, GESTURE, Point, Post, TURN, cg, uptime_ns};
+use super::{DispatchQueue, Duration, GESTURE, Point, Post, TURN, cg, now};
 use crate::mac::native;
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
@@ -22,7 +22,7 @@ pub(super) fn show(post: Post) -> Result<Point, &'static str> {
         let refuse = |reason| {
             tx.send(Err(reason)).ok();
         };
-        if let Err(reason) = GESTURE.lock().check_placement(post, bounds, uptime_ns()) {
+        if let Err(reason) = GESTURE.lock().check_placement(post, bounds, now()) {
             refuse(reason);
             return;
         }

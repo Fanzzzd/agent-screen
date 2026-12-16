@@ -293,11 +293,12 @@ mod held_release_tests {
         };
         s.downs.insert(36, Down::Raw);
 
+        let t = |ns| agent_screen_model::viewer_gesture::Stamp(std::time::Duration::from_nanos(ns));
         let (drag, bounds) = {
             let mut g = s.gesture.lock();
             g.sample(
                 agent_screen_model::viewer_gesture::PointerInput::LeftDrag((5., 0.)),
-                10,
+                t(10),
             );
             let a = g.follow(0, false).unwrap();
             let drag = g.motion(a, a.local((80., 90.)), false).unwrap();
@@ -305,12 +306,12 @@ mod held_release_tests {
         };
         // A stale retry must not schedule even a pointer cancellation.
         assert!(plan_release_after_takeover(&mut s, 10).is_none());
-        assert!(s.gesture.lock().can_place(drag, bounds, 11));
+        assert!(s.gesture.lock().can_place(drag, bounds, t(11)));
         assert_eq!(s.gesture.lock().held(), Some(0));
 
         // Matching display 20 releases both mouse and keys and clears held watch.
         let plan = plan_release_after_takeover(&mut s, 20).unwrap();
-        assert!(!s.gesture.lock().can_place(drag, bounds, 12));
+        assert!(!s.gesture.lock().can_place(drag, bounds, t(12)));
         assert!(plan.release.is_some());
         let (forwarder, up, _) = plan.release.expect("planned mouse_up");
         assert_eq!((forwarder, up.button, up.at), (200, 0, (80.0, 90.0)));

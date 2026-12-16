@@ -53,7 +53,7 @@ const MOUSE_DOWN: CGEventType = CGEventType::LeftMouseDown;
 const MOUSE_UP: CGEventType = CGEventType::LeftMouseUp;
 
 fn held_ev(kind: Kind, cg: CGEventType) -> (Kind, Held) {
-    (kind, Held(synthetic_event(cg)))
+    (kind, Held::new(synthetic_event(cg)))
 }
 
 fn held_key() -> (Kind, Held) {

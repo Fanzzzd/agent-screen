@@ -318,7 +318,7 @@ pub(super) fn handle_seen_with(
             let hold_deadline = *deadline.get_or_insert_with(|| {
                 now_instant + Duration::from_millis(agent_screen_model::key_hold::MAX_HOLD_MS)
             });
-            held.push(Queued::pre_expiry(input, Held(copy)));
+            held.push(Queued::pre_expiry(input, Held::new(copy)));
             crate::mac::real_input::note_user_input();
             account_held(cg);
             let id = *id;
@@ -360,7 +360,7 @@ fn queue_copy(
     let Some(copy) = CGEvent::new_copy(Some(cg)) else {
         return false;
     };
-    let event = Held(copy);
+    let event = Held::new(copy);
     held.push(if post_expiry {
         Queued::post_expiry(input, event)
     } else {

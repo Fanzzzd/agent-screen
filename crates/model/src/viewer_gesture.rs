@@ -8,7 +8,11 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 mod placement;
-pub use placement::{STALE_NS, hid_timestamp_ns, within_click_slop};
+use placement::within_click_slop;
+pub use placement::{STALE, Stamp};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SampleId(u64);
 
 type Point = (f64, f64);
 
@@ -48,7 +52,7 @@ pub struct Admission {
     pub button: i64,
     // Origin for the tap's global top-left coordinates.
     origin: Point,
-    sample: u64,
+    sample: SampleId,
 }
 
 impl Admission {
@@ -70,7 +74,7 @@ pub struct Post {
     pub at: Point,
     pub phase: Phase,
     pub moved: bool,
-    sample: u64,
+    sample: SampleId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,18 +124,11 @@ pub enum PointerInput {
 }
 
 impl PointerInput {
-    pub(crate) fn delta(self) -> Point {
+    pub fn return_delta(self) -> Option<Point> {
         match self {
-            Self::Motion(delta) | Self::LeftDrag(delta) => delta,
-            _ => (0., 0.),
-        }
-    }
-
-    pub(crate) fn interrupts(self, from: Point, to: Point) -> bool {
-        match self {
-            Self::Motion(_) | Self::LeftDrag(_) => !within_click_slop(from, to),
-            Self::Down | Self::Scroll => true,
-            Self::LeftUp | Self::Up => false,
+            Self::Motion(delta) | Self::LeftDrag(delta) if delta != (0., 0.) => Some(delta),
+            Self::Down | Self::Scroll => Some((0., 0.)),
+            Self::Motion(_) | Self::LeftDrag(_) | Self::LeftUp | Self::Up => None,
         }
     }
 }
@@ -170,7 +167,8 @@ pub struct ViewerGesture {
     last_down: u64,
     // The last physical sample can overtake both dispatch queues.
     tracking: Option<Admission>,
-    pending_motion: Point,
+    sample_id: SampleId,
+    sampled_at: Option<Stamp>,
     picture: Option<Picture>,
     // Routing receipts for swallowed hardware events, including a menu
     // dismissal. Only an admitted, forwarded down creates a Press.
@@ -270,7 +268,7 @@ impl ViewerGesture {
                 serial: self.serial,
             },
             button,
-            sample: 0,
+            sample: SampleId::default(),
             origin,
         })
     }
@@ -285,7 +283,7 @@ impl ViewerGesture {
         *self.captured.get_mut(index)? = receipt;
         if index == 0 {
             self.tracking = receipt;
-            self.pending_motion = (0., 0.);
+            self.sampled_at = None;
         }
         receipt
     }
@@ -340,7 +338,7 @@ impl ViewerGesture {
             at,
             phase: Phase::Down,
             moved: false,
-            sample: 0,
+            sample: SampleId::default(),
         };
         let press = Press {
             admission: receipt,

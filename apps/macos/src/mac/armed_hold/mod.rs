@@ -22,9 +22,9 @@ mod tests;
 
 use self::delivery::{finish_matching_with_hooks, is_release};
 use self::tap::{TAP, install, seen, tap_still_enabled};
+use super::real_input::clock::Held;
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::key_hold::{Armed, Kind};
-use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGEventType};
 use parking_lot::Mutex;
 use std::ptr::NonNull;
@@ -33,12 +33,6 @@ use std::time::{Duration, Instant};
 
 /// Marks the user's events this module sends on: "ASAH".
 pub(crate) const TAG: i64 = 0x4153_4148;
-
-struct Held(CFRetained<CGEvent>);
-
-// SAFETY: a CGEvent is a CoreFoundation object. Each `Held` is owned by one holder at a time, and is only moved between
-// the tap and release threads under `STATE`.
-unsafe impl Send for Held {}
 
 /// One event queued in `State::Armed` or `State::Draining`.
 ///

@@ -4,7 +4,10 @@ use super::{GESTURE, KEY_AT_PRESS, STATE};
 use super::{State, window_at, window_number};
 use agent_screen_model::viewer_gesture::{Admission, Picture};
 
-use crate::mac::{cg, native};
+use crate::mac::{
+    cg, native,
+    real_input::clock::{Capture, Stamp},
+};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
@@ -210,7 +213,7 @@ struct Taken {
     clicks: i64,
     pub(super) flags: u64,
     /// Nanoseconds since startup.
-    timestamp: u64,
+    timestamp: Stamp,
     admission: Admission,
 }
 
@@ -259,8 +262,8 @@ unsafe extern "C-unwind" fn private_press_seen(
         wait_for_presses();
         return event.as_ptr();
     }
-    let raw = CGEvent::timestamp(Some(cg));
-    let timestamp = event_uptime_ns(raw);
+    let capture = Capture::read(cg);
+    let timestamp = capture.decoded.unwrap_or(Stamp(std::time::Duration::ZERO));
     restore_before_input(kind, cg, timestamp);
     let Some(press) = private_kind(kind, cg) else {
         return event.as_ptr();
@@ -281,14 +284,17 @@ unsafe extern "C-unwind" fn private_press_seen(
     let Some(admission) = receipt else {
         return event.as_ptr();
     };
+    if capture.decoded.is_err() {
+        crate::mac::real_input::stop_tracking(admission.token);
+    }
     if matches!(kind, CGEventType::LeftMouseDown | CGEventType::LeftMouseUp) {
-        crate::mac::real_input::release_log::hid(admission.token, press.down, timestamp);
+        crate::mac::real_input::release_log::hid(admission.token, press.down, capture);
     }
     // Inform `real_input` right here with the button number and HID timestamp
     // before swallowing, so stale drops never hide a release and older passed
     // events on the passive observer thread never clobber newer presses.
     // Keep the same ordering key as the passive observer.
-    crate::mac::real_input::user_event_at(kind, press.button, raw);
+    crate::mac::real_input::user_event_at(kind, press.button, capture.decoded.ok());
     let taken = Taken {
         kind: press.kind,
         button: press.button,
@@ -310,37 +316,10 @@ unsafe extern "C-unwind" fn private_press_seen(
     std::ptr::null_mut()
 }
 
-fn event_uptime_ns(raw: u64) -> u64 {
-    use mach2::mach_time::mach_timebase_info;
-    static SCALE: std::sync::LazyLock<mach_timebase_info> = std::sync::LazyLock::new(|| {
-        let mut scale = mach_timebase_info::default();
-        // SAFETY: the out parameter points to writable storage for the call.
-        unsafe { mach_timebase_info(&raw mut scale) };
-        scale
-    });
-    agent_screen_model::viewer_gesture::hid_timestamp_ns(
-        raw,
-        crate::mac::input::uptime_ns(),
-        SCALE.numer,
-        SCALE.denom,
-    )
-}
-
-#[test]
-fn hardware_ticks_and_posted_timestamps_share_the_uptime_clock() {
-    let before = crate::mac::input::uptime_ns();
-    // SAFETY: this reads the system clock and has no arguments.
-    let ticks = unsafe { mach2::mach_time::mach_absolute_time() };
-    let ns = event_uptime_ns(ticks);
-    let after = crate::mac::input::uptime_ns();
-    assert!((before.saturating_sub(1)..=after + 1).contains(&ns));
-    assert_eq!(event_uptime_ns(before), before);
-}
-
 fn restore_before_input(
     kind: objc2_core_graphics::CGEventType,
     event: &objc2_core_graphics::CGEvent,
-    timestamp: u64,
+    timestamp: Stamp,
 ) {
     use agent_screen_model::viewer_gesture::PointerInput;
     use objc2_core_graphics::{CGEvent, CGEventField as F, CGEventType as T};
@@ -506,15 +485,6 @@ fn private_kind(
     Some(PrivateKind { kind, button, down })
 }
 
-/// Nanoseconds as the seconds `NSEvent` timestamps use.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "an event timestamp in ns since startup stays far below 2^53"
-)]
-fn nanos_to_secs(nanos: u64) -> f64 {
-    nanos as f64 / 1e9
-}
-
 /// The taken event as the `NSEvent` AppKit would have made of it for the
 /// Viewer's window, with that window. None once the Viewer shows no display.
 fn viewer_event(taken: &Taken) -> Option<(Retained<NSWindow>, Retained<NSEvent>)> {
@@ -536,7 +506,7 @@ fn viewer_event(taken: &Taken) -> Option<(Retained<NSWindow>, Retained<NSEvent>)
         taken.kind,
         at,
         flags,
-        nanos_to_secs(taken.timestamp),
+        taken.timestamp.0.as_secs_f64(),
         window.windowNumber(),
         None,
         0,

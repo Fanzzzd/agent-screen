@@ -6,6 +6,7 @@
 //! any untagged mouse or key event is the user taking control back.
 
 mod buttons;
+pub(crate) mod clock;
 mod direct;
 mod gestures;
 mod menu;

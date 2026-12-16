@@ -1,26 +1,40 @@
 use super::{Phase, Point, PointerInput, Post, Token, ViewerGesture};
 use crate::model::Rect;
 
-/// Longer than the first drag's eight 16 ms steps and 100 ms settle.
-pub const STALE_NS: u64 = 500_000_000;
+use core::time::Duration;
 
-/// Hardware events can carry Mach ticks, while posted events already
-/// carry nanoseconds. Keep the interpretation nearest the tap's uptime.
-pub fn hid_timestamp_ns(raw: u64, now: u64, numer: u32, denom: u32) -> u64 {
-    if numer == denom || denom == 0 || numer == 0 {
-        return raw;
+/// Longer than the first drag's eight 16 ms steps and 100 ms settle.
+pub const STALE: Duration = Duration::from_millis(500);
+
+/// Elapsed uptime, on the same clock as the tap and synthetic posts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Stamp(pub Duration);
+
+impl Stamp {
+    pub fn fresh_at(self, now: Self) -> Result<(), &'static str> {
+        if self.0.is_zero() {
+            return Err("missing_hid_time");
+        }
+        let age = now.0.checked_sub(self.0).ok_or("future")?;
+        (age < STALE).then_some(()).ok_or("expired")
     }
-    let ns = u128::from(raw) * u128::from(numer) / u128::from(denom);
-    if let Ok(ns) = u64::try_from(ns)
-        && ns.abs_diff(now) < raw.abs_diff(now)
-    {
-        ns
-    } else {
-        raw
+
+    /// Only one distinct interpretation may be inside the capture window.
+    pub fn resolve(now: Self, nanos: Self, ticks: Self) -> Result<Self, &'static str> {
+        match (nanos.fresh_at(now), ticks.fresh_at(now)) {
+            (Ok(()), Ok(())) if nanos != ticks => Err("ambiguous_time"),
+            (Ok(()), _) => Ok(nanos),
+            (_, Ok(())) => Ok(ticks),
+            (Err(a), Err(b)) => Err(if nanos.0.abs_diff(now.0) <= ticks.0.abs_diff(now.0) {
+                a
+            } else {
+                b
+            }),
+        }
     }
 }
 
-pub fn within_click_slop(a: Point, b: Point) -> bool {
+pub(super) fn within_click_slop(a: Point, b: Point) -> bool {
     let (dx, dy) = (a.0 - b.0, a.1 - b.1);
     dx * dx + dy * dy < 9.
 }
@@ -28,21 +42,17 @@ pub fn within_click_slop(a: Point, b: Point) -> bool {
 impl ViewerGesture {
     /// Called before the tap queues this event. Samples keep their HID
     /// time through main dispatch and every interpolated worker post.
-    pub fn sample(&mut self, input: PointerInput, ns: u64) {
+    pub fn sample(&mut self, input: PointerInput, stamp: Stamp) {
         if matches!(input, PointerInput::LeftDrag(_) | PointerInput::LeftUp)
             && let Some(a) = &mut self.captured[0]
             && self.tracking.is_some_and(|t| t.token == a.token)
         {
-            a.sample = ns;
+            self.sample_id.0 += 1;
+            a.sample = self.sample_id;
+            self.sampled_at = Some(stamp);
             self.tracking = Some(*a);
-            self.pending_motion = (0., 0.);
-        } else if self.tracking.is_some() {
-            let (dx, dy) = input.delta();
-            self.pending_motion.0 += dx;
-            self.pending_motion.1 += dy;
-            if input.interrupts((0., 0.), self.pending_motion) {
-                self.interrupt_release();
-            }
+        } else if input.return_delta().is_some() {
+            self.interrupt_release();
         }
     }
 
@@ -52,7 +62,12 @@ impl ViewerGesture {
         }
     }
 
-    pub fn check_placement(&self, post: Post, bounds: Rect, now: u64) -> Result<(), &'static str> {
+    pub fn check_placement(
+        &self,
+        post: Post,
+        bounds: Rect,
+        now: Stamp,
+    ) -> Result<(), &'static str> {
         let a = self.tracking.ok_or("tracking_interrupted")?;
         if a.token != post.token || a.sample != post.sample {
             return Err("superseded");
@@ -60,12 +75,7 @@ impl ViewerGesture {
         if self.picture != Some(a.picture) || a.picture.bounds != bounds {
             return Err("picture_changed");
         }
-        if a.sample == 0 {
-            return Err("missing_hid_time");
-        }
-        if now.saturating_sub(a.sample) >= STALE_NS {
-            return Err("expired");
-        }
+        self.sampled_at.ok_or("missing_hid_time")?.fresh_at(now)?;
         match post.phase {
             Phase::Drag if post.moved && self.captured[0].is_some() && self.live(post.token) => {
                 Ok(())
@@ -75,13 +85,16 @@ impl ViewerGesture {
         }
     }
 
-    pub fn can_place(&self, post: Post, bounds: Rect, now: u64) -> bool {
+    pub fn can_place(&self, post: Post, bounds: Rect, now: Stamp) -> bool {
         self.check_placement(post, bounds, now).is_ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    fn t(ns: u64) -> Stamp {
+        Stamp(Duration::from_nanos(ns))
+    }
     use super::*;
     use crate::pointer_turn::{Pause, PointerAction, PointerTurn};
     const USERS: &[Rect] = &[Rect::new(0., 0., 500., 500.)];
@@ -91,54 +104,41 @@ mod tests {
     };
 
     #[test]
-    fn physical_click_with_subpixel_jitter_uses_the_same_clock_as_the_post() {
-        // First physical release in the hand test on 2a4b4a30.
-        let raw = 58_845_788_480_512;
-        let post_ns = 2_451_907_861_247_500;
-        let up_ns = hid_timestamp_ns(raw, post_ns, 125, 3);
-        assert_eq!(up_ns, 2_451_907_853_354_666);
-        assert_eq!(hid_timestamp_ns(up_ns, post_ns, 125, 3), up_ns);
-        assert_eq!(hid_timestamp_ns(up_ns, post_ns, 1, 1), up_ns);
-        let (mut g, a) = captured();
-        g.down(a, (10.484_375, 20.964_843_75)).unwrap();
-        g.sample(LeftUp, up_ns);
-        let receipt = g.follow(0, true).unwrap();
-        let post = g.motion(receipt, (10.75, 20.625), true).unwrap();
-        let jitter = (0.25, -0.125);
-        assert!(g.can_place(post, a.picture.bounds, post_ns));
-        let mapped = super::super::global(post.at, a.picture.bounds).unwrap();
-        assert!(within_click_slop(
-            mapped,
-            (mapped.0 + jitter.0, mapped.1 + jitter.1)
-        ));
-        let saved = (802.5, 585.875);
-        assert!(within_click_slop(
-            saved,
-            (saved.0 + jitter.0, saved.1 + jitter.1)
-        ));
-        assert!(!within_click_slop(post.at, (post.at.0 + 3., post.at.1)));
-        assert_eq!(
-            g.check_placement(post, a.picture.bounds, up_ns + STALE_NS),
-            Err("expired")
-        );
-        let mut turn = PointerTurn::default();
-        turn.place(a.picture.bounds, (10., 10.), post_ns, USERS)
-            .unwrap();
-        // The same motion can arrive while the up is queued or after the post.
-        for i in 1..=10 {
-            g.sample(Motion(jitter), up_ns + i);
-            assert!(g.can_place(post, a.picture.bounds, post_ns));
-            assert!(matches!(
-                turn.pointer_input(Motion(jitter), post_ns + i, mapped, USERS),
-                Some(PointerAction::Remap(_))
-            ));
+    fn all_hand_releases_are_fresh_at_their_posts() {
+        // Raw up, postedUp on 2a4b4a30. The original log lacked tapNow,
+        // so use the later post time as an upper bound on capture age.
+        let rows = include_str!("hand_times.csv");
+        assert_eq!(rows.lines().count(), 34);
+        for row in rows.lines() {
+            let (raw, posted) = row.split_once(',').unwrap();
+            let raw: u64 = raw.parse().unwrap();
+            let now = t(posted.parse().unwrap());
+            let up = Stamp::resolve(now, t(raw), t(raw * 125 / 3)).unwrap();
+            let (mut g, a) = captured();
+            g.down(a, (10., 20.)).unwrap();
+            g.sample(LeftUp, up);
+            let receipt = g.follow(0, true).unwrap();
+            let post = g.motion(receipt, (10., 20.), true).unwrap();
+            assert_eq!(
+                g.check_placement(post, a.picture.bounds, now),
+                Ok(()),
+                "{row}"
+            );
         }
-        g.sample(Motion(jitter), up_ns + 11);
-        assert!(!g.can_place(post, a.picture.bounds, post_ns));
+    }
+
+    #[test]
+    fn only_one_fresh_clock_interpretation_is_accepted() {
+        let now = t(900_000_000);
+        assert_eq!(Stamp::resolve(now, now, now), Ok(now));
+        assert_eq!(Stamp::resolve(now, now, t(1)), Ok(now));
         assert_eq!(
-            turn.pointer_input(Motion(jitter), post_ns + 11, mapped, USERS),
-            Some(PointerAction::Interrupt((12.75, 8.625)))
+            Stamp::resolve(now, now, t(899_999_999)),
+            Err("ambiguous_time")
         );
+        assert_eq!(Stamp::resolve(now, t(1), t(900_000_001)), Err("future"));
+        assert_eq!(Stamp::resolve(now, t(1), t(400_000_000)), Err("expired"));
+        assert_eq!(Stamp::resolve(now, t(0), t(0)), Err("missing_hid_time"));
     }
 
     #[test]
@@ -148,27 +148,27 @@ mod tests {
         let down = g.down(a, (10., 10.)).unwrap();
         assert!(g.dispatch(down));
         let mut drag = |ns, x| {
-            g.sample(LeftDrag((1., 0.)), ns);
+            g.sample(LeftDrag((1., 0.)), t(ns));
             let receipt = g.follow(0, false).unwrap();
             let p = g.motion(receipt, (x, 10.), false).unwrap();
             assert!(g.dispatch(p));
-            (p, g.can_place(p, b, ns))
+            (p, g.can_place(p, b, t(ns)))
         };
         assert!(!drag(1, 11.).1);
         let (first, eligible) = drag(2, 13.);
         assert!(eligible);
-        let (back, eligible) = drag(3, 10.);
+        let (back, eligible) = drag(2, 10.);
         assert!(eligible && back.moved);
-        assert!(!g.can_place(first, b, 3));
-        assert!(!g.can_place(back, b, 3 + STALE_NS));
-        assert!(!g.can_place(back, b.offset(1., 0.), 3));
-        g.sample(LeftUp, 4);
+        assert!(!g.can_place(first, b, t(3)));
+        assert!(!g.can_place(back, b, Stamp(t(3).0 + STALE)));
+        assert!(!g.can_place(back, b.offset(1., 0.), t(3)));
+        g.sample(LeftUp, t(4));
         let up = g.follow(0, true).unwrap();
-        assert!(!g.can_place(back, b, 4));
+        assert!(!g.can_place(back, b, t(4)));
         let up = g.motion(up, (10., 10.), true).unwrap();
-        assert!(up.moved && g.dispatch(up) && g.can_place(up, b, 5));
+        assert!(up.moved && g.dispatch(up) && g.can_place(up, b, t(5)));
         g.invalidate();
-        assert!(!g.can_place(up, b, 6));
+        assert!(!g.can_place(up, b, t(6)));
     }
 
     #[test]
@@ -176,17 +176,17 @@ mod tests {
         for input in [Down, Motion((2., -4.)), Scroll] {
             let (mut g, a) = captured();
             g.down(a, (10., 10.)).unwrap();
-            g.sample(LeftUp, 1);
+            g.sample(LeftUp, t(1));
             let up = g.follow(0, true).unwrap();
             let p = g.motion(up, (11., 10.), true).unwrap();
-            assert!(g.can_place(p, a.picture.bounds, 2));
-            g.sample(input, 3);
-            assert!(!g.can_place(p, a.picture.bounds, 3));
+            assert!(g.can_place(p, a.picture.bounds, t(2)));
+            g.sample(input, t(3));
+            assert!(!g.can_place(p, a.picture.bounds, t(3)));
         }
         let (mut g, a) = captured();
         g.down(a, (10., 10.)).unwrap();
         let local = g.motion(a, (10., 10.), true).unwrap();
-        assert!(!g.can_place(local, a.picture.bounds, 1));
+        assert!(!g.can_place(local, a.picture.bounds, t(1)));
     }
 
     #[test]
@@ -195,21 +195,21 @@ mod tests {
             let (mut g, a) = captured();
             let down = g.down(a, (10., 10.)).unwrap();
             assert!(g.dispatch(down));
-            g.sample(LeftDrag((5., 0.)), 1);
+            g.sample(LeftDrag((5., 0.)), t(1));
             let drag = g.follow(0, false).unwrap();
             let p = g.motion(drag, (15., 10.), false).unwrap();
-            assert!(g.can_place(p, a.picture.bounds, 1));
+            assert!(g.can_place(p, a.picture.bounds, t(1)));
             if loss {
                 g.disable();
             } else {
                 g.layout(None, false);
                 g.layout(Some(a.picture), false);
             }
-            g.sample(LeftDrag((3., 0.)), 2);
-            assert!(!g.can_place(p, a.picture.bounds, 2));
+            g.sample(LeftDrag((3., 0.)), t(2));
+            assert!(!g.can_place(p, a.picture.bounds, t(2)));
             if let Some(drag) = g.follow(0, false) {
                 let p = g.motion(drag, (18., 10.), false).unwrap();
-                assert!(!g.can_place(p, a.picture.bounds, 2));
+                assert!(!g.can_place(p, a.picture.bounds, t(2)));
             }
         }
     }
@@ -218,25 +218,27 @@ mod tests {
     fn held_advances_once_per_delta_and_the_release_retires_its_watchdog() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
-        let id = turn.place(a.picture.bounds, (11., 12.), 10, USERS).unwrap();
-        assert!(turn.track(id, a.token, 10, false));
+        let id = turn
+            .place(a.picture.bounds, (11., 12.), t(10), USERS)
+            .unwrap();
+        assert!(turn.track(id, a.token, t(10), false));
         let at = (510., 112.);
         assert_eq!(
-            turn.pointer_input(LeftDrag((2., -4.)), 12, at, USERS),
+            turn.pointer_input(LeftDrag((2., -4.)), t(12), at, USERS),
             Some(PointerAction::Follow((13., 8.)))
         );
-        assert!(turn.track(id, a.token, 14, false));
+        assert!(turn.track(id, a.token, t(14), false));
         assert_eq!(turn.drawn(USERS), Some((13., 8.)));
-        assert_eq!(turn.expiry(id), Some(14 + STALE_NS));
+        assert_eq!(turn.expiry(id), Some(Stamp(t(14).0 + STALE)));
         assert_eq!(
-            turn.pointer_input(LeftUp, 15, at, USERS),
+            turn.pointer_input(LeftUp, t(15), at, USERS),
             Some(PointerAction::Follow((13., 8.)))
         );
-        assert!(turn.track(id, a.token, 16, true));
+        assert!(turn.track(id, a.token, t(16), true));
         assert_eq!(turn.expiry(id), None);
         assert_eq!(turn.return_point(id, USERS), Some((13., 8.)));
-        turn.released(id, Some(18));
-        assert!(!turn.track(id, a.token, 19, false));
+        turn.released(id, Some(t(18)));
+        assert!(!turn.track(id, a.token, t(19), false));
     }
 
     #[test]
@@ -249,24 +251,24 @@ mod tests {
         ];
         let hidden = a.picture.bounds;
         assert!(hidden.contains((510., 110.)));
-        assert!(turn.place(hidden, (510., 110.), 1, &users).is_none());
-        let id = turn.place(hidden, (490., 90.), 10, &users).unwrap();
-        assert!(turn.track(id, a.token, 11, false));
+        assert!(turn.place(hidden, (510., 110.), t(1), &users).is_none());
+        let id = turn.place(hidden, (490., 90.), t(10), &users).unwrap();
+        assert!(turn.track(id, a.token, t(11), false));
         let follow = |point| Some(PointerAction::Follow(point));
         assert_eq!(
-            turn.pointer_input(LeftDrag((20., 20.)), 12, hidden.mid(), &users),
+            turn.pointer_input(LeftDrag((20., 20.)), t(12), hidden.mid(), &users),
             follow((499., 99.))
         );
         assert_eq!(turn.drawn(&users), Some((499., 99.)));
         assert_eq!(
-            turn.pointer_input(LeftDrag((-505., 0.)), 13, hidden.mid(), &users),
+            turn.pointer_input(LeftDrag((-505., 0.)), t(13), hidden.mid(), &users),
             follow((5., 99.))
         );
         assert_eq!(
-            turn.pointer_input(LeftDrag((-11., 0.)), 14, hidden.mid(), &users),
+            turn.pointer_input(LeftDrag((-11., 0.)), t(14), hidden.mid(), &users),
             follow((-6., 99.))
         );
-        assert!(turn.track(id, a.token, 15, true));
+        assert!(turn.track(id, a.token, t(15), true));
         assert_eq!(turn.return_point(id, &[]), None);
         assert_eq!(turn.placement(), Some(id));
         // The left screen disappeared before the return.
@@ -277,10 +279,12 @@ mod tests {
     fn rejected_layout_does_not_move_the_drag_origin() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
-        let id = turn.place(a.picture.bounds, (30., 40.), 10, USERS).unwrap();
-        assert!(turn.track(id, a.token, 11, false));
+        let id = turn
+            .place(a.picture.bounds, (30., 40.), t(10), USERS)
+            .unwrap();
+        assert!(turn.track(id, a.token, t(11), false));
         let at = a.picture.bounds.mid();
-        turn.pointer_input(LeftDrag((5., -8.)), 12, at, USERS);
+        turn.pointer_input(LeftDrag((5., -8.)), t(12), at, USERS);
         let transient = [Rect::new(-500., 0., 500., 500.)];
         // The display generation changed before this candidate could be used.
         assert_eq!(turn.return_point(id, &transient), Some((-1., 32.)));
@@ -292,18 +296,20 @@ mod tests {
     fn release_during_reconfiguration_uses_the_latest_valid_screen_edges() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
-        let id = turn.place(a.picture.bounds, (30., 40.), 10, USERS).unwrap();
-        assert!(turn.track(id, a.token, 11, false));
+        let id = turn
+            .place(a.picture.bounds, (30., 40.), t(10), USERS)
+            .unwrap();
+        assert!(turn.track(id, a.token, t(11), false));
         let at = a.picture.bounds.mid();
         let latest = [Rect::new(0., 0., 50., 100.)];
-        turn.pointer_input(LeftDrag((10., 2.)), 12, at, &latest);
+        turn.pointer_input(LeftDrag((10., 2.)), t(12), at, &latest);
         let release = (49., 45.);
         assert_eq!(
-            turn.pointer_input(LeftDrag((20., 3.)), 13, at, &[]),
+            turn.pointer_input(LeftDrag((20., 3.)), t(13), at, &[]),
             Some(PointerAction::Follow(release))
         );
         assert_eq!(
-            turn.pointer_input(LeftUp, 14, at, &[]),
+            turn.pointer_input(LeftUp, t(14), at, &[]),
             Some(PointerAction::Follow(release))
         );
         assert_eq!(turn.drawn(&[]), None);
@@ -316,18 +322,20 @@ mod tests {
     fn motion_during_an_empty_layout_survives_recovery_once() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
-        let id = turn.place(a.picture.bounds, (30., 40.), 10, USERS).unwrap();
-        assert!(turn.track(id, a.token, 11, false));
+        let id = turn
+            .place(a.picture.bounds, (30., 40.), t(10), USERS)
+            .unwrap();
+        assert!(turn.track(id, a.token, t(11), false));
         let at = a.picture.bounds.mid();
-        turn.pointer_input(LeftDrag((5., -8.)), 12, at, &[]);
+        turn.pointer_input(LeftDrag((5., -8.)), t(12), at, &[]);
         assert_eq!(turn.drawn(&[]), None);
         assert!(turn.recovery(id, true));
         assert_eq!(turn.return_point(id, &[]), None);
-        turn.pointer_input(Motion((-2., 3.)), 13, at, &[]);
+        turn.pointer_input(Motion((-2., 3.)), t(13), at, &[]);
         assert!(turn.recovery(id, false));
         assert_eq!(turn.drawn(USERS), Some((33., 35.)));
         assert_eq!(turn.return_point(id, USERS), Some((33., 35.)));
-        turn.released(id, Some(14));
+        turn.released(id, Some(t(14)));
         assert_eq!(turn.placement(), None);
     }
 
@@ -336,12 +344,14 @@ mod tests {
         let (_, a) = captured();
         for reason in [Pause::Sleep, Pause::SwitchedOut, Pause::Lock] {
             let mut turn = PointerTurn::default();
-            let id = turn.place(a.picture.bounds, (20., 30.), 1, USERS).unwrap();
-            assert!(turn.track(id, a.token, 2, false));
+            let id = turn
+                .place(a.picture.bounds, (20., 30.), t(1), USERS)
+                .unwrap();
+            assert!(turn.track(id, a.token, t(2), false));
             turn.pause(reason, true);
-            assert!(!turn.track(id, a.token, 3, false));
-            assert!(!turn.track(id, a.token, 4, true));
-            assert_eq!(turn.expiry(id), Some(2 + STALE_NS));
+            assert!(!turn.track(id, a.token, t(3), false));
+            assert!(!turn.track(id, a.token, t(4), true));
+            assert_eq!(turn.expiry(id), Some(Stamp(t(2).0 + STALE)));
             assert_eq!(turn.return_point(id, USERS), Some((20., 30.)));
         }
     }
@@ -350,13 +360,15 @@ mod tests {
     fn expired_drag_cannot_be_renewed_by_a_stalled_worker() {
         let (_, a) = captured();
         let mut turn = PointerTurn::default();
-        let id = turn.place(a.picture.bounds, (0., 0.), 10, USERS).unwrap();
-        assert!(turn.track(id, a.token, 10, false));
+        let id = turn
+            .place(a.picture.bounds, (0., 0.), t(10), USERS)
+            .unwrap();
+        assert!(turn.track(id, a.token, t(10), false));
         assert_eq!(
-            turn.pointer_input(LeftUp, 10 + STALE_NS, (510., 112.), USERS),
+            turn.pointer_input(LeftUp, Stamp(t(10).0 + STALE), (510., 112.), USERS),
             Some(PointerAction::Interrupt((0., 0.)))
         );
-        assert!(!turn.track(id, a.token, 10 + STALE_NS, false));
-        assert!(!turn.track(id, a.token, 10 + STALE_NS, true));
+        assert!(!turn.track(id, a.token, Stamp(t(10).0 + STALE), false));
+        assert!(!turn.track(id, a.token, Stamp(t(10).0 + STALE), true));
     }
 }

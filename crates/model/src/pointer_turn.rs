@@ -2,7 +2,7 @@
 //! and one session operation. A Keyboard Borrow takes the session instead.
 //! Run transitions and their pointer effects under the same adapter lock.
 use crate::model::Rect;
-use crate::viewer_gesture::{PointerInput, STALE_NS, Token};
+use crate::viewer_gesture::{PointerInput, STALE, Stamp, Token};
 use alloc::vec::Vec;
 
 type Point = (f64, f64);
@@ -56,17 +56,16 @@ pub enum PointerAction {
 
 struct Held {
     token: Token,
-    expires: u64,
+    expires: Stamp,
 }
 
 struct Placement {
     held: Option<Held>,
-    began: u64,
+    began: Stamp,
     recovering: bool,
     display: Rect,
     origin: Point,
     delta: Point,
-    posted_delta: Point,
     event_layout: Vec<Rect>,
     serial: ReleasePointer,
 }
@@ -109,7 +108,7 @@ pub struct PointerTurn {
     hold: Option<u64>,
     mouse: Mouse,
     viewer: Option<Placement>,
-    returned: Option<(Placement, u64)>,
+    returned: Option<(Placement, Stamp)>,
     pauses: u8,
     // None before arming and after disarming, Some(true) after first touch.
     touched: Option<bool>,
@@ -160,7 +159,7 @@ impl PointerTurn {
         &mut self,
         display: Rect,
         home: Point,
-        began: u64,
+        began: Stamp,
         users: &[Rect],
     ) -> Option<ReleasePointer> {
         if !self.can_place() || !users.iter().any(|r| r.contains(home)) {
@@ -175,7 +174,6 @@ impl PointerTurn {
             display,
             origin: home,
             delta: (0., 0.),
-            posted_delta: (0., 0.),
             event_layout: users.to_vec(),
             serial,
         });
@@ -196,7 +194,7 @@ impl PointerTurn {
         p.point(users)
     }
 
-    pub fn expiry(&self, serial: ReleasePointer) -> Option<u64> {
+    pub fn expiry(&self, serial: ReleasePointer) -> Option<Stamp> {
         let p = self
             .viewer
             .as_ref()
@@ -206,7 +204,7 @@ impl PointerTurn {
 
     /// Only this drag can reuse its placement. An up retires the drag
     /// watchdog and starts the same post-release hold as a click.
-    pub fn track(&mut self, serial: ReleasePointer, token: Token, now: u64, up: bool) -> bool {
+    pub fn track(&mut self, serial: ReleasePointer, token: Token, now: Stamp, up: bool) -> bool {
         if self.pauses != 0 {
             return false;
         }
@@ -223,10 +221,9 @@ impl PointerTurn {
         {
             return false;
         }
-        p.posted_delta = p.delta;
         p.held = (!up).then_some(Held {
             token,
-            expires: now.saturating_add(STALE_NS),
+            expires: Stamp(now.0.saturating_add(STALE)),
         });
         true
     }
@@ -248,7 +245,7 @@ impl PointerTurn {
         core::mem::replace(&mut p.recovering, pending) != pending
     }
 
-    pub fn released(&mut self, serial: ReleasePointer, ended: Option<u64>) {
+    pub fn released(&mut self, serial: ReleasePointer, ended: Option<Stamp>) {
         if self.placement() != Some(serial) {
             return;
         }
@@ -264,7 +261,7 @@ impl PointerTurn {
     pub fn pointer_input(
         &mut self,
         input: PointerInput,
-        timestamp: u64,
+        timestamp: Stamp,
         at: Point,
         users: &[Rect],
     ) -> Option<PointerAction> {
@@ -276,9 +273,8 @@ impl PointerTurn {
             Some((p, _)) => (p, true),
             None => (self.viewer.as_mut()?, false),
         };
-        // Every delta moves the drawn point, including subpixel motion.
-        // Only the accumulated displacement decides when to give it back.
-        let (dx, dy) = input.delta();
+        let delta = input.return_delta();
+        let (dx, dy) = delta.unwrap_or_default();
         p.delta.0 += dx;
         p.delta.1 += dy;
         let home = p.event_point(users)?;
@@ -294,7 +290,7 @@ impl PointerTurn {
             } else {
                 PointerAction::Interrupt(home)
             }
-        } else if input.interrupts(p.posted_delta, p.delta) {
+        } else if delta.is_some() {
             PointerAction::Interrupt(home)
         } else {
             PointerAction::Remap(home)
@@ -415,6 +411,9 @@ impl PointerTurn {
 
 #[cfg(test)]
 mod tests {
+    fn t(ns: u64) -> Stamp {
+        Stamp(core::time::Duration::from_nanos(ns))
+    }
     use super::*;
     const USERS: &[Rect] = &[Rect::new(-100., -100., 200., 110.)];
     const HOME: Point = (1., 2.);
@@ -430,36 +429,39 @@ mod tests {
         use PointerAction::Remap;
         use PointerInput::{Down, Motion, Scroll, Up};
         let mut turn = PointerTurn::default();
-        let id = turn.place(SCREEN, HOME, 10, USERS).unwrap();
-        turn.released(id, Some(20));
+        let id = turn.place(SCREEN, HOME, t(10), USERS).unwrap();
+        turn.released(id, Some(t(20)));
         let target = (15., 15.);
-        let refused = turn.place(SCREEN, HOME, 21, USERS).unwrap();
+        let refused = turn.place(SCREEN, HOME, t(21), USERS).unwrap();
         turn.released(refused, None);
-        assert_eq!(turn.pointer_input(Down, 9, target, USERS), None);
-        assert_eq!(turn.pointer_input(Up, 12, HOME, USERS), None);
+        assert_eq!(turn.pointer_input(Down, t(9), target, USERS), None);
+        assert_eq!(turn.pointer_input(Up, t(12), HOME, USERS), None);
         // Both events were captured before the timer ran at 20.
         assert_eq!(
-            turn.pointer_input(Down, 14, target, USERS),
-            Some(Remap(HOME))
-        );
-        assert_eq!(turn.pointer_input(Up, 15, target, USERS), Some(Remap(HOME)));
-        assert_eq!(
-            turn.pointer_input(Motion((0., 0.)), 16, target, USERS),
+            turn.pointer_input(Down, t(14), target, USERS),
             Some(Remap(HOME))
         );
         assert_eq!(
-            turn.pointer_input(Motion((2., 1.)), 18, target, USERS),
+            turn.pointer_input(Up, t(15), target, USERS),
+            Some(Remap(HOME))
+        );
+        assert_eq!(
+            turn.pointer_input(Motion((0., 0.)), t(16), target, USERS),
+            Some(Remap(HOME))
+        );
+        assert_eq!(
+            turn.pointer_input(Motion((2., 1.)), t(18), target, USERS),
             Some(Remap((3., 3.)))
         );
         assert_eq!(
-            turn.pointer_input(Scroll, 19, target, USERS),
+            turn.pointer_input(Scroll, t(19), target, USERS),
             Some(Remap((3., 3.)))
         );
         assert_eq!(
-            turn.pointer_input(Up, 20, target, USERS),
+            turn.pointer_input(Up, t(20), target, USERS),
             Some(Remap((3., 3.)))
         );
-        assert_eq!(turn.pointer_input(Up, 21, target, USERS), None);
+        assert_eq!(turn.pointer_input(Up, t(21), target, USERS), None);
         assert_eq!(turn.placement(), None);
     }
 
@@ -482,19 +484,17 @@ mod tests {
                     (Up, Remap(HOME), HOME),
                     (Down, Interrupt(HOME), HOME),
                     (LeftDrag((0., 0.)), Remap(HOME), HOME),
-                    (LeftDrag((2., -1.)), Remap((3., 1.)), (3., 1.)),
-                    (LeftDrag((3., 0.)), Interrupt((4., 2.)), (4., 2.)),
+                    (LeftDrag((2., -1.)), Interrupt((3., 1.)), (3., 1.)),
                     (Motion((0., 0.)), Remap(HOME), HOME),
-                    (Motion((2., -1.)), Remap((3., 1.)), (3., 1.)),
-                    (Motion((3., 0.)), Interrupt((4., 2.)), (4., 2.)),
+                    (Motion((2., -1.)), Interrupt((3., 1.)), (3., 1.)),
                     (Scroll, Interrupt(HOME), HOME),
                 ] {
                     let mut turn = PointerTurn::default();
-                    let id = turn.place(SCREEN, HOME, 10, USERS).unwrap();
+                    let id = turn.place(SCREEN, HOME, t(10), USERS).unwrap();
                     let expected = match state {
                         State::Active => Some(active),
                         State::Returned => {
-                            turn.released(id, Some(20));
+                            turn.released(id, Some(t(20)));
                             (timestamp <= 20).then_some(Remap(home))
                         }
                         State::Recovering => {
@@ -503,7 +503,7 @@ mod tests {
                         }
                     };
                     assert_eq!(
-                        turn.pointer_input(input, timestamp, (15., 15.), USERS),
+                        turn.pointer_input(input, t(timestamp), (15., 15.), USERS),
                         expected,
                         "{state:?} {timestamp} {input:?}"
                     );
@@ -517,34 +517,34 @@ mod tests {
         use PointerAction::Remap;
         use PointerInput::{Down, LeftDrag, LeftUp};
         let mut turn = PointerTurn::default();
-        let id = turn.place(SCREEN, HOME, 10, USERS).unwrap();
+        let id = turn.place(SCREEN, HOME, t(10), USERS).unwrap();
         assert!(turn.recovery(id, true));
         for input in [Down, LeftDrag((0., 0.)), LeftUp] {
             assert_eq!(
-                turn.pointer_input(input, 21, (15., 15.), USERS),
+                turn.pointer_input(input, t(21), (15., 15.), USERS),
                 Some(Remap(HOME))
             );
             assert!(!turn.recovery(id, true));
         }
         assert!(turn.recovery(id, false));
-        turn.released(id, Some(30));
+        turn.released(id, Some(t(30)));
         assert_eq!(turn.placement(), None);
         assert_eq!(
-            turn.pointer_input(LeftUp, 29, (15., 15.), USERS),
+            turn.pointer_input(LeftUp, t(29), (15., 15.), USERS),
             Some(Remap(HOME))
         );
-        assert_eq!(turn.pointer_input(LeftUp, 31, (15., 15.), USERS), None);
+        assert_eq!(turn.pointer_input(LeftUp, t(31), (15., 15.), USERS), None);
     }
 
     #[test]
     fn recovery_has_one_timer_and_keeps_motion_until_success() {
         let mut turn = PointerTurn::default();
-        let id = turn.place(SCREEN, HOME, 10, USERS).unwrap();
+        let id = turn.place(SCREEN, HOME, t(10), USERS).unwrap();
         for _ in 0..3 {
             assert!(turn.recovery(id, true));
             for _ in 0..4 {
                 assert!(matches!(
-                    turn.pointer_input(PointerInput::Motion((1., -1.)), 15, (15., 15.), USERS),
+                    turn.pointer_input(PointerInput::Motion((1., -1.)), t(15), (15., 15.), USERS),
                     Some(PointerAction::Remap(_))
                 ));
                 assert!(!turn.recovery(id, true));
@@ -553,7 +553,7 @@ mod tests {
             assert!(turn.recovery(id, false));
         }
         assert_eq!(turn.return_point(id, USERS), Some((13., -10.)));
-        turn.released(id, Some(20));
+        turn.released(id, Some(t(20)));
         assert!(!turn.recovery(id, true));
         assert!(turn.save(HOME).is_some());
     }
@@ -563,25 +563,25 @@ mod tests {
         let mut turn = PointerTurn::default();
         for why in [Pause::Sleep, Pause::SwitchedOut, Pause::Lock] {
             turn.pause(why, true);
-            assert!(turn.place(SCREEN, HOME, 10, USERS).is_none());
+            assert!(turn.place(SCREEN, HOME, t(10), USERS).is_none());
         }
         for why in [Pause::Lock, Pause::Sleep, Pause::SwitchedOut] {
-            assert!(turn.place(SCREEN, HOME, 10, USERS).is_none());
+            assert!(turn.place(SCREEN, HOME, t(10), USERS).is_none());
             turn.pause(why, false);
         }
-        assert!(turn.place(SCREEN, HOME, 10, USERS).is_some());
+        assert!(turn.place(SCREEN, HOME, t(10), USERS).is_some());
     }
 
     #[test]
     fn grant_preempts_only_after_return_and_stale_releases_cannot_warp() {
         let mut turns = PointerTurn::default();
-        let viewer = turns.place(SCREEN, HOME, 10, USERS).unwrap();
+        let viewer = turns.place(SCREEN, HOME, t(10), USERS).unwrap();
         assert!(!turns.guards((11., 11.)));
         assert!(turns.guards((111., 11.)));
         assert!(turns.save((11., 11.)).is_none());
         let home = turns.return_point(viewer, USERS).unwrap();
         assert_eq!(home, HOME);
-        turns.released(viewer, Some(20));
+        turns.released(viewer, Some(t(20)));
         let grant = turns.save(home).unwrap();
         assert_eq!(turns.restore(grant, false), Some(HOME));
         turns.end(grant);
@@ -597,7 +597,7 @@ mod tests {
         let grant = turns.save(HOME).unwrap();
         assert!(turns.guards((11., 11.)));
         assert!(turns.save(HOME).is_none());
-        assert!(turns.place(SCREEN, HOME, 10, USERS).is_none());
+        assert!(turns.place(SCREEN, HOME, t(10), USERS).is_none());
         assert!(turns.start(Session::KeyboardBorrow).is_none());
         turns.arm(grant);
         assert!(!turns.guards((11., 11.)));
@@ -608,20 +608,20 @@ mod tests {
     #[test]
     fn borrow_returns_a_placement_before_taking_the_session() {
         let mut turns = PointerTurn::default();
-        let viewer = turns.place(SCREEN, HOME, 10, USERS).unwrap();
+        let viewer = turns.place(SCREEN, HOME, t(10), USERS).unwrap();
         assert!(turns.start(Session::KeyboardBorrow).is_none());
         assert_eq!(
-            turns.pointer_input(PointerInput::Motion((3., -1.)), 15, (15., 15.), USERS),
+            turns.pointer_input(PointerInput::Motion((3., -1.)), t(15), (15., 15.), USERS),
             Some(PointerAction::Interrupt((4., 1.)))
         );
         assert_eq!(turns.return_point(viewer, USERS), Some((4., 1.)));
-        turns.released(viewer, Some(20));
+        turns.released(viewer, Some(t(20)));
         turns.start(Session::KeyboardBorrow).unwrap();
-        assert!(turns.place(SCREEN, HOME, 10, USERS).is_none());
+        assert!(turns.place(SCREEN, HOME, t(10), USERS).is_none());
         turns.finish();
-        let next = turns.place(SCREEN, HOME, 10, USERS).unwrap();
+        let next = turns.place(SCREEN, HOME, t(10), USERS).unwrap();
         assert_eq!(turns.return_point(viewer, USERS), None);
-        turns.released(viewer, Some(20));
+        turns.released(viewer, Some(t(20)));
         assert_eq!(turns.placement(), Some(next));
     }
 
